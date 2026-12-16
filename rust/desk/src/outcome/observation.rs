@@ -67,6 +67,8 @@ mod overlay;
 mod plans;
 mod pricing;
 mod regions;
+mod source;
+pub use source::Source;
 mod statistic;
 pub use delta::{ForecastDelta, ForecastOutput, SegmentId};
 pub use regions::{ConditionalLaw, FixingRegion, Fixings, Forecast, CELL_PLACES};
@@ -1639,7 +1641,7 @@ impl Head {
         kinds: &mut BTreeMap<String, u64>,
         view: &view::Folded,
     ) -> Result<Forecast, String> {
-        self.forecast(lowered, scoped, issued, kinds, view, None)
+        self.forecast(lowered, scoped, issued, kinds, view, (view.cut_u64(), view.last_stamp()), None)
     }
 
     /// Update the governing projection relative to the two published
@@ -1651,7 +1653,8 @@ impl Head {
         scoped: &Scoped,
         issued: view::Stamp,
         kinds: &mut BTreeMap<String, u64>,
-        view: &view::Folded,
+        source: &dyn Source,
+        (cut, custody): (u64, Option<view::Stamp>),
         delta: &super::menu::MenuDelta,
         semantic: &reading::semantic::publication::Delta,
     ) -> Result<Forecast, String> {
@@ -1669,16 +1672,18 @@ impl Head {
             streams: &delta.changed_series,
             declarations: &delta.changed_listings,
         };
-        self.forecast(lowered, scoped, issued, kinds, view, Some(changes))
+        self.forecast(lowered, scoped, issued, kinds, source, (cut, custody), Some(changes))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forecast(
         &self,
         lowered: &LoweredJointRelation,
         scoped: &Scoped,
         issued: view::Stamp,
         kinds: &mut BTreeMap<String, u64>,
-        view: &view::Folded,
+        view: &dyn Source,
+        (cut, custody): (u64, Option<view::Stamp>),
         changes: Option<plans::Changes<'_>>,
     ) -> Result<Forecast, String> {
         // The market read can advance while the custody prefix stays fixed.
@@ -1689,10 +1694,8 @@ impl Head {
                 scoped.menus.iter().all(|menu| menu.cut == scoped.cut && menu.at == issued && menu.now == at)
             }
         };
-        if view.cut_u64() != scoped.cut
-            || view
-                .last_stamp()
-                .is_none_or(|stamp| stamp.monotonic_ns > issued.monotonic_ns)
+        if cut != scoped.cut
+            || custody.is_none_or(|stamp| stamp.monotonic_ns > issued.monotonic_ns)
             || !aligned
         {
             return Err("observation: market and menu disagree on decision cut or clock".into());

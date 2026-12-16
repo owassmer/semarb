@@ -1,5 +1,7 @@
 use super::*;
 use crate::outcome::forecast::{append, Basis, Issue, Model, Subject, CELLS};
+use exact::name::{Agreement, Scoped};
+use view::Folded;
 use intake::{forecast::number, order_wire::format_ratio};
 use serde_json::{json, Value};
 use std::{fs, io::Write};
@@ -359,7 +361,8 @@ fn withdrawal_invalidates_just_the_dependent_calibration() -> Result<(), String>
     view.apply(1, at(1), &f.book);
     view.view.advance(n + 2, at(n + 2));
     let current = |view: &Folded, now, disputes: &Disputes| {
-        let (laws, next) = before.applicable(view, now, disputes);
+        let snapshot = crate::outcome::menu::PricingSnapshot::of_market(view).unwrap();
+        let (laws, next) = before.applicable(&snapshot, now, disputes);
         (laws.len(), next)
     };
     let clean = Disputes::default();

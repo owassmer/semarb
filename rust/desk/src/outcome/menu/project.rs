@@ -1,0 +1,907 @@
+//! The tradable projection, maintained on the fold thread. A book enters it when the desk can
+//! trade it (its origin has a funded pool, its listing is declared, and it displays a level) or
+//! when the desk holds or works its listing. For each book it holds the terms the book's courses
+//! bind under, resolved from the ledger view once per change to the declarations they read, and
+//! the book's cell as published. The pricing worker binds, compiles and prices from a
+//! [`PricingSnapshot`] of it alone, and never reads the view.
+//!
+//! Resolution here is exactly what [`super::books::Courses`] read from the view before: the
+//! current listing, each clearing account's course, the declarations a change to which
+//! re-resolves it, and what compiling the listing's settlement reads ([`CompileInput`]). Its
+//! invalidation is the directory's former ledger tracking, moved here unchanged.
+
+use super::books::{BookIndex, Course};
+use super::{scoped_key, Arc, BTreeMap, BTreeSet, Key};
+use crate::markout::{cash::Venue, Fold};
+use crate::outcome::world::BankrollState;
+use exact::instant::UtcInstant;
+use exact::num::Mag;
+use reading::outcome::CompileInput;
+use view::{market::Cell, state::LifecycleRecord, LifecycleKind, Listing, Stamp, VenueTermRecord};
+
+/// A book: its origin and its listing's scoped key.
+pub type Name = (String, Key);
+
+/// Each clearing account's course on a book, or why no account clears it.
+pub(super) type Accounts = Result<Vec<(String, Result<Course, String>)>, String>;
+
+/// What binding one book's courses reads from the ledger view at one cut.
+pub struct Resolution {
+    pub(super) listing: Arc<Listing>,
+    pub(super) accounts: Accounts,
+    /// What compiling the listing's settlement reads, where any course is a claim.
+    pub(super) compile: Option<Result<CompileInput, String>>,
+    /// The declarations a change to which re-resolves the book: its agreement's lineage, its
+    /// constituting source and every source its parameters cite.
+    pub(super) readers: Vec<Key>,
+    /// The venue's price grid on the listing for no particular account: what reward anchors read.
+    pub(super) grid: Option<crate::outcome::reward::VenueGrid>,
+}
+
+/// Whether the listing stands open for trading, as the view states it at the cut.
+#[derive(Clone)]
+pub(super) struct Standing {
+    payout_fixed: bool,
+    lifecycle: Option<LifecycleRecord>,
+    /// The desk holds the listing.
+    pub(super) held: bool,
+}
+
+impl Standing {
+    fn of(view: &view::Folded, origin: &str, listing: &exact::name::Agreement) -> Self {
+        Self {
+            payout_fixed: view.payout_fix(listing).is_some(),
+            lifecycle: view.lifecycle(origin, listing).cloned(),
+            held: view.holds_listing(listing),
+        }
+    }
+
+    /// Open for trading at `now`: not fixed, and not halted, closed or finalized by then.
+    pub(super) fn active(&self, now: &UtcInstant) -> bool {
+        if self.payout_fixed {
+            return false;
+        }
+        let Some(rec) = &self.lifecycle else { return true };
+        if !matches!(rec.kind, LifecycleKind::Halted | LifecycleKind::Closed | LifecycleKind::Finalized) {
+            return true;
+        }
+        rec.effective_at.as_ref().is_some_and(|eff| eff.ticks_ns().compare(now.ticks_ns()) == exact::num::Cmp::Greater)
+    }
+
+    /// The wall-clock nanosecond the lifecycle record takes effect, where it is still ahead.
+    pub(super) fn takes_effect_after(&self, wall_ns: u64) -> Option<u64> {
+        use exact::num::{Int, Sign};
+        let time = self.lifecycle.as_ref()?.effective_at.as_ref()?;
+        let Int::Of { sign: Sign::Pos, mag } = time.ticks_ns() else { return None };
+        let ticks = mag.as_mag();
+        let ns = ticks.limb_at(0);
+        (ticks.limb_len() == 1 && ns > wall_ns).then_some(ns)
+    }
+}
+
+/// One projected book at the snapshot's cut.
+pub struct Projected {
+    pub(super) slot: usize,
+    pub(super) cell: Arc<Cell>,
+    pub(super) resolution: Result<Arc<Resolution>, String>,
+    pub(super) standing: Standing,
+}
+
+/// Everything the pricing worker reads of the ledger and the market at one cut, owned. Each
+/// entry is shared with the projector until the projector replaces it, so taking a snapshot
+/// costs one pointer per projected book.
+pub struct PricingSnapshot {
+    pub cut: u64,
+    pub(super) books: Arc<BTreeMap<Name, Arc<Projected>>>,
+    /// Books whose entry changed since the previous snapshot, entered or left included, with
+    /// their market slot.
+    pub(super) changed: BTreeMap<Name, usize>,
+    /// Listings whose declarations changed since the previous snapshot.
+    pub(super) listings: BTreeSet<Key>,
+    /// Published series whose clock changed since the previous snapshot.
+    pub(super) series: BTreeSet<(Key, Key)>,
+    /// Books outside the projection, counted by why.
+    pub(super) excluded: BTreeMap<String, u64>,
+    pub index: Arc<BookIndex>,
+    pub bankroll: Arc<BankrollState>,
+    /// Every held or worked listing's terms, whether or not a book shows it.
+    pub(super) claims: Arc<BTreeMap<Name, Arc<ClaimTerms>>>,
+    /// Every open request for quote at a funded origin, with its listing's terms.
+    pub(super) solicitations: Arc<Vec<Arc<Solicitation>>>,
+    pub(super) inventory: ProjectedInventory,
+    /// Every authenticated quote the desk made, with its fill, as the view records it.
+    pub(crate) quotes: Arc<Vec<QuoteTicket>>,
+    /// The declared listing of every book, in a snapshot of the whole market only.
+    market_listings: BTreeMap<Name, Arc<Listing>>,
+    /// Books at origins the desk does not trade, which observation reads as drivers and
+    /// references: their cells and declared listings.
+    pub(crate) drivers: Arc<Drivers>,
+    /// Every published series value at the cut.
+    pub(crate) ticks: Arc<BTreeMap<view::state::StreamTickKey, view::StreamTickState>>,
+    /// The bound the ledger clock states on the instant it reads.
+    pub(crate) clock_bound_ns: Option<u64>,
+}
+
+/// Record `name`'s exclusion for `reason`, or its admission where there is none, keeping the
+/// count by reason with it.
+fn exclude(excluded: &mut BTreeMap<Name, String>, counts: &mut BTreeMap<String, u64>, name: &Name, reason: Option<String>) {
+    let replaced = match reason {
+        Some(reason) => {
+            *counts.entry(reason.clone()).or_default() += 1;
+            excluded.insert(name.clone(), reason)
+        }
+        None => excluded.remove(name),
+    };
+    let Some(old) = replaced else { return };
+    let Some(count) = counts.get_mut(&old) else { return };
+    match count.checked_sub(1) {
+        Some(0) | None => {
+            counts.remove(&old);
+        }
+        Some(left) => *count = left,
+    }
+}
+
+/// Books outside the projection that observation reads as drivers: every book at an origin
+/// without a funded pool. Small beside the tradable books.
+#[derive(Clone, Default)]
+pub struct Drivers {
+    books: BTreeMap<Name, Arc<Driver>>,
+    slots: BTreeMap<usize, Name>,
+    by_key: BTreeMap<Key, BTreeSet<usize>>,
+}
+
+pub struct Driver {
+    slot: usize,
+    cell: Arc<Cell>,
+    listing: Option<Arc<Listing>>,
+}
+
+impl Drivers {
+    fn insert(&mut self, name: Name, driver: Driver) {
+        self.slots.insert(driver.slot, name.clone());
+        self.by_key.entry(name.1.clone()).or_default().insert(driver.slot);
+        self.books.insert(name, Arc::new(driver));
+    }
+
+    fn remove(&mut self, name: &Name) {
+        let Some(old) = self.books.remove(name) else { return };
+        self.slots.remove(&old.slot);
+        if let Some(slots) = self.by_key.get_mut(&name.1) {
+            slots.remove(&old.slot);
+            if slots.is_empty() {
+                self.by_key.remove(&name.1);
+            }
+        }
+    }
+
+    /// A driver's cell.
+    pub fn cell(&self, name: &Name) -> Option<&Arc<Cell>> {
+        self.books.get(name).map(|d| &d.cell)
+    }
+
+    /// The driver at market slot `slot`.
+    pub fn cell_at(&self, slot: usize) -> Option<&Arc<Cell>> {
+        self.cell(self.slots.get(&slot)?)
+    }
+
+    /// Every driver slot of the listing keyed `key`.
+    pub fn slots(&self, key: &Key) -> impl Iterator<Item = usize> + '_ {
+        self.by_key.get(key).into_iter().flatten().copied()
+    }
+
+    /// A driver's declared listing.
+    pub fn listing(&self, name: &Name) -> Option<&Listing> {
+        self.books.get(name)?.listing.as_deref()
+    }
+}
+
+fn quotes_of(view: &view::Folded) -> Vec<QuoteTicket> {
+    view.quote_contacts().map(|ticket| QuoteTicket {
+        origin: ticket.origin.to_owned(),
+        exercises: ticket.exercises.to_vec(),
+        fill: ticket.fill.map(|(side, q)| (side, q.clone())),
+    }).collect()
+}
+
+/// One authenticated quote the desk made: its origin, the exercises it permits and its fill.
+pub struct QuoteTicket {
+    pub origin: String,
+    pub exercises: Vec<view::state::QuoteExercise>,
+    pub fill: Option<(exact::schema::Side, exact::num::Q)>,
+}
+
+impl PricingSnapshot {
+    /// The tradable projection of `view` read cold: every slot observed at once and stepped
+    /// once. A projection stepped drain by drain to the same cut prices exactly as this does.
+    pub fn cold(view: &view::Folded, bankroll: Arc<BankrollState>, at: Stamp) -> Result<Self, String> {
+        let clocks = Arc::new(view::market::MarketClocks::at(&view.market, view.cut_u64()));
+        let slots = (0..view.market.cells().len()).collect();
+        let mut projector = Projector::default();
+        projector.observe(&slots, &clocks);
+        projector.advance(view, bankroll, clocks, at)
+    }
+
+    /// `index` alone as a snapshot, with nothing projected: what a directory reads in a test.
+    #[cfg(test)]
+    pub(super) fn of_index(index: Arc<BookIndex>, cut: u64) -> Self {
+        Self {
+            cut,
+            books: Arc::default(),
+            changed: BTreeMap::new(),
+            listings: BTreeSet::new(),
+            series: BTreeSet::new(),
+            excluded: BTreeMap::new(),
+            index,
+            bankroll: Arc::new(BankrollState::new((Vec::new(), Vec::new()), Vec::new(), Vec::new(), Vec::new()).expect("an empty bankroll")),
+            claims: Arc::default(),
+            solicitations: Arc::default(),
+            inventory: ProjectedInventory::default(),
+            quotes: Arc::default(),
+            market_listings: BTreeMap::new(),
+            drivers: Arc::default(),
+            ticks: Arc::default(),
+            clock_bound_ns: None,
+        }
+    }
+
+    /// The whole market as a snapshot, with every book's declared listing and the desk's
+    /// quotes, and nothing projected: what a cold read of one cut's laws prices from.
+    pub fn of_market(view: &view::Folded) -> Result<Self, String> {
+        let index = Arc::new(BookIndex::at(view));
+        let listings = index.books.keys().filter_map(|name| {
+            let agreement = exact::name::Agreement::of(exact::name::Scoped::of(&name.1 .0, &name.1 .1));
+            view.listing(&agreement).map(|listing| (name.clone(), Arc::new(listing)))
+        }).collect();
+        Ok(Self {
+            cut: view.cut_u64(),
+            books: Arc::default(),
+            changed: BTreeMap::new(),
+            listings: BTreeSet::new(),
+            series: BTreeSet::new(),
+            excluded: BTreeMap::new(),
+            index,
+            bankroll: Arc::new(BankrollState::new((Vec::new(), Vec::new()), Vec::new(), Vec::new(), Vec::new())?),
+            claims: Arc::default(),
+            solicitations: Arc::default(),
+            inventory: ProjectedInventory::default(),
+            quotes: Arc::new(quotes_of(view)),
+            market_listings: listings,
+            drivers: Arc::default(),
+            ticks: Arc::new(view.market.stream_ticks().clone()),
+            clock_bound_ns: view.clock_bound_ns(),
+        })
+    }
+
+    /// The view states a payout fix on a projected book's listing.
+    pub fn payout_fixed(&self, name: &Name) -> bool {
+        self.books.get(name).is_some_and(|p| p.standing.payout_fixed)
+    }
+
+    /// A projected book's venue price grid for no particular account.
+    pub fn grid(&self, name: &Name) -> Option<crate::outcome::reward::VenueGrid> {
+        match &self.books.get(name)?.resolution {
+            Ok(resolution) => resolution.grid.clone(),
+            // An unresolved book is refused by its reason in the projection's exclusions.
+            Err(_) => None,
+        }
+    }
+
+    /// A projected book's or a held claim's listing, as resolved at the cut.
+    pub fn listing(&self, name: &Name) -> Option<&Listing> {
+        let resolved = match self.books.get(name) {
+            Some(projected) => Some(&projected.resolution),
+            None => self.claims.get(name).map(|terms| &terms.resolution),
+        };
+        let resolution = match resolved {
+            Some(Ok(resolution)) => Some(resolution),
+            // An unresolved book or claim states no listing; its reason is refused where it prices.
+            Some(Err(_)) | None => None,
+        };
+        match resolution {
+            Some(r) => Some(&*r.listing),
+            None => self.market_listings.get(name).map(|listing| &**listing),
+        }
+    }
+
+    /// The latest instant a held or worked claim's award can be determined at, as its
+    /// declaration states it ([`super::release_of`]).
+    pub(super) fn release(&self, origin: &str, key: &Key) -> Option<UtcInstant> {
+        self.claims.get(&(origin.to_owned(), key.clone()))?.release.clone()
+    }
+}
+
+/// A held or worked listing's terms: its resolution, a course for each account an order works
+/// it from (funded or not), and the latest instant its award can be determined at.
+pub struct ClaimTerms {
+    pub(super) resolution: Result<Arc<Resolution>, String>,
+    pub(super) working: BTreeMap<String, Result<Course, String>>,
+    pub(super) release: Option<UtcInstant>,
+}
+
+/// One open request for quote, with the origin's quote form and its listing's terms. The worker
+/// prices it from the snapshot's books.
+pub struct Solicitation {
+    pub(super) rfq: view::state::RfqRecord,
+    pub(super) form: Result<view::QuoteForm, String>,
+    pub(super) resolution: Result<Arc<Resolution>, String>,
+    pub(super) standing: Standing,
+}
+
+/// The inventory the fold thread keeps beside the projection: the depth index over every
+/// projected book's reach, the reservations the view states, and the books whose routes a
+/// mirror, reservation or authority change replaced.
+#[derive(Clone, Default)]
+pub struct ProjectedInventory {
+    pub(super) inventory: Arc<view::liquidity::PortfolioInventory>,
+    pub(super) reserved: Arc<Vec<exact::liquidity::RouteUse>>,
+    pub(super) routes_changed: BTreeSet<Name>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ApplicableTerm {
+    term: VenueTermRecord,
+    records: Vec<Mag>,
+    at_issue: bool,
+    at_ledger: bool,
+}
+
+/// The fold thread's half of the menu: which books the desk can trade, and the terms each binds
+/// under, kept current from the view's changes.
+#[derive(Default)]
+pub struct Projector {
+    books: Arc<BTreeMap<Name, Arc<Projected>>>,
+    index: Arc<BookIndex>,
+    changed: BTreeMap<Name, usize>,
+    excluded: BTreeMap<Name, String>,
+    /// The excluded books counted by why, kept with each exclusion and admission.
+    excluded_counts: BTreeMap<String, u64>,
+    /// Every published series value, kept from the series each drain moved.
+    ticks: Arc<BTreeMap<view::state::StreamTickKey, view::StreamTickState>>,
+    listings: BTreeSet<Key>,
+    series: BTreeSet<(Key, Key)>,
+    /// Market slots published since the last step, accumulated while the worker is busy.
+    slots: BTreeSet<usize>,
+    readers: BTreeMap<Key, BTreeSet<Name>>,
+    claims: Arc<BTreeMap<Name, Arc<ClaimTerms>>>,
+    drivers: Arc<Drivers>,
+    solicited: BTreeMap<Name, Result<Arc<Resolution>, String>>,
+    depth: view::liquidity::DepthIndex,
+    pools: Vec<(String, String, Key, exact::num::Q, exact::num::Q)>,
+    roster: BTreeMap<Name, (exact::name::Agreement, Vec<Option<view::liquidity::OrderReach>>)>,
+    by_origin: BTreeMap<String, BTreeSet<Name>>,
+    retry: BTreeSet<Name>,
+    accounts: BTreeSet<(String, String)>,
+    recourse: BTreeSet<(String, String, view::state::AccountKey)>,
+    terms: BTreeMap<String, Vec<ApplicableTerm>>,
+    cut: Option<u64>,
+}
+
+impl Projector {
+    /// Take the market slots one drain published and the series whose clock it moved. Taken on
+    /// every drain, whether or not the worker is busy, so no step loses a change.
+    pub fn observe(&mut self, slots: &BTreeSet<usize>, clocks: &view::market::MarketClocks) {
+        self.slots.extend(slots);
+        self.series.extend(clocks.changed_series().iter().cloned());
+    }
+
+    /// The worker has dropped the last snapshot: a step now edits the projection in place.
+    pub fn ready(&self) -> bool {
+        Arc::strong_count(&self.books) == 1 && Arc::strong_count(&self.index) == 1
+            && Arc::strong_count(&self.claims) == 1 && Arc::strong_count(&self.drivers) == 1
+            && Arc::strong_count(&self.ticks) == 1
+    }
+
+    /// Bring the projection to the view's cut, from everything observed since the last step.
+    /// Call only when [`Self::ready`]. Returns the snapshot the pricing worker reads.
+    pub fn advance(
+        &mut self,
+        view: &view::Folded,
+        bankroll: Arc<BankrollState>,
+        clocks: Arc<view::market::MarketClocks>,
+        at: Stamp,
+    ) -> Result<PricingSnapshot, String> {
+        let utc = view::terms::utc_from_wall_ns(at.wall_ns);
+        self.series.extend(clocks.changed_series().iter().cloned());
+        self.step_ticks(view);
+        let slots = std::mem::take(&mut self.slots);
+        // Books whose terms must be resolved again, and books whose cell alone changed.
+        let resolve = self.invalidate(view, &bankroll, &utc)?;
+        let mut invalid = resolve.clone();
+        for &slot in &slots {
+            let cell = &view.market.cells()[slot];
+            invalid.insert((cell.origin.clone(), scoped_key(cell.listing.id())));
+        }
+        // A held or worked listing stays priceable whatever its book shows.
+        let exposed: BTreeSet<Name> = bankroll.holdings.iter()
+            .map(|h| (h.origin.clone(), h.holding.listing.clone()))
+            .chain(bankroll.working_orders.iter().map(|w| (w.origin.clone(), scoped_key(w.listing.id()))))
+            .collect();
+        invalid.extend(exposed.iter().cloned());
+        let acting: BTreeSet<&str> = bankroll.pools.iter().map(|p| p.origin.as_str()).collect();
+        let Self { books, index, changed, excluded, excluded_counts, readers, by_origin, drivers, .. } = self;
+        let books = Arc::make_mut(books);
+        let index = Arc::make_mut(index);
+        let drivers = Arc::make_mut(drivers);
+        index.set_clocks(clocks);
+        let mut resolver = view.listing_resolver();
+        for name in invalid {
+            // A book at an origin the desk does not trade is observation's driver.
+            drivers.remove(&name);
+            if !acting.contains(name.0.as_str()) && !exposed.contains(&name) {
+                let agreement = exact::name::Agreement::of(exact::name::Scoped::of(&name.1 .0, &name.1 .1));
+                if let Some(slot) = view.market.slot(&name.0, &agreement) {
+                    let cell = &view.market.cells()[slot];
+                    if cell.book.is_some() || cell.top.is_some() {
+                        let listing = view.listing(&agreement).map(Arc::new);
+                        drivers.insert(name.clone(), Driver { slot, cell: Arc::new(cell.clone()), listing });
+                    }
+                }
+            }
+            let entry = Self::entry(view, &mut resolver, &name, &exposed, &acting, &resolve, books, &bankroll, &utc);
+            match entry {
+                Ok(projected) => {
+                    if let Ok(r) = &projected.resolution {
+                        for key in &r.readers {
+                            readers.entry(key.clone()).or_default().insert(name.clone());
+                        }
+                    }
+                    exclude(excluded, excluded_counts, &name, None);
+                    by_origin.entry(name.0.clone()).or_default().insert(name.clone());
+                    index.update(projected.slot, &projected.cell);
+                    changed.insert(name.clone(), projected.slot);
+                    books.insert(name, Arc::new(projected));
+                }
+                Err(reason) => {
+                    if let Some(old) = books.remove(&name) {
+                        index.remove(old.slot, &name);
+                        changed.insert(name.clone(), old.slot);
+                    }
+                    if let Some(names) = by_origin.get_mut(&name.0) {
+                        names.remove(&name);
+                    }
+                    exclude(excluded, excluded_counts, &name, reason);
+                }
+            }
+        }
+        let pools_moved = self.pools_moved(&bankroll);
+        let claims = self.claims(view, &mut resolver, &exposed, &resolve, &bankroll, &utc);
+        let solicitations = self.solicitations(view, &mut resolver, &acting, &resolve, &bankroll, &utc);
+        let inventory = self.inventory(view, &slots, &exposed, pools_moved, &bankroll, &utc)?;
+        self.cut = Some(view.cut_u64());
+        let excluded = self.excluded_counts.clone();
+        Ok(PricingSnapshot {
+            cut: view.cut_u64(),
+            books: Arc::clone(&self.books),
+            changed: std::mem::take(&mut self.changed),
+            listings: std::mem::take(&mut self.listings),
+            series: std::mem::take(&mut self.series),
+            excluded,
+            index: Arc::clone(&self.index),
+            bankroll,
+            claims,
+            solicitations,
+            inventory,
+            quotes: Arc::new(quotes_of(view)),
+            market_listings: BTreeMap::new(),
+            drivers: Arc::clone(&self.drivers),
+            ticks: Arc::clone(&self.ticks),
+            clock_bound_ns: view.clock_bound_ns(),
+        })
+    }
+
+    /// Bring the series values to the view's cut: a fresh projection copies them all, a linked
+    /// one re-reads only the series moved since the last step, under every label.
+    fn step_ticks(&mut self, view: &view::Folded) {
+        let published = view.market.stream_ticks();
+        let ticks = Arc::make_mut(&mut self.ticks);
+        if self.cut.is_none() {
+            ticks.clone_from(published);
+            return;
+        }
+        for (party, quantity) in &self.series {
+            let start = (party.clone(), quantity.clone(), String::new());
+            let within = |key: &view::state::StreamTickKey| key.0 == *party && key.1 == *quantity;
+            let stale: Vec<_> = ticks.range(start.clone()..).map(|(key, _)| key).take_while(|key| within(key)).cloned().collect();
+            for key in stale {
+                ticks.remove(&key);
+            }
+            for (key, value) in published.range(start..).take_while(|(key, _)| within(key)) {
+                ticks.insert(key.clone(), value.clone());
+            }
+        }
+    }
+
+    /// Whether any pool's spendable cash moved since the last step: every reach reads it.
+    fn pools_moved(&mut self, bankroll: &BankrollState) -> bool {
+        let pools: Vec<_> = bankroll.pools.iter()
+            .map(|p| (p.origin.clone(), p.account.clone(), p.asset.clone(), p.available_cash.clone(), p.maintenance_floor.clone()))
+            .collect();
+        let moved = pools != self.pools;
+        self.pools = pools;
+        moved
+    }
+
+    /// Every held or worked listing's terms. A worked listing's course is resolved for the
+    /// order's own account, funded or not, as the order was placed from it.
+    fn claims(
+        &mut self,
+        view: &view::Folded,
+        resolver: &mut view::ListingResolver<'_>,
+        exposed: &BTreeSet<Name>,
+        resolve: &BTreeSet<Name>,
+        bankroll: &BankrollState,
+        utc: &UtcInstant,
+    ) -> Arc<BTreeMap<Name, Arc<ClaimTerms>>> {
+        let mut working = BTreeMap::<Name, BTreeSet<String>>::new();
+        for order in &bankroll.working_orders {
+            working.entry((order.origin.clone(), scoped_key(order.listing.id()))).or_default().insert(order.account.clone());
+        }
+        let claims = Arc::make_mut(&mut self.claims);
+        claims.retain(|name, _| exposed.contains(name));
+        for name in exposed {
+            let accounts = working.get(name);
+            let current = claims.get(name).filter(|terms| {
+                !resolve.contains(name) && terms.working.keys().eq(accounts.into_iter().flatten())
+            });
+            if current.is_some() {
+                continue;
+            }
+            let agreement = exact::name::Agreement::of(exact::name::Scoped::of(&name.1 .0, &name.1 .1));
+            let resolution = Self::resolve(resolver, view, &agreement, &name.0, bankroll, utc);
+            let listing = view.listing(&agreement);
+            let working = accounts.into_iter().flatten().map(|account| {
+                let course = match &listing {
+                    Some(listing) => course_of(view, &name.0, listing, account, utc),
+                    None => Err("book: no listing declaration".to_owned()),
+                };
+                (account.clone(), course)
+            }).collect();
+            let release = listing.as_ref().and_then(super::release_of);
+            if let Ok(r) = &resolution {
+                for key in &r.readers {
+                    self.readers.entry(key.clone()).or_default().insert(name.clone());
+                }
+            }
+            claims.insert(name.clone(), Arc::new(ClaimTerms { resolution, working, release }));
+        }
+        Arc::clone(&self.claims)
+    }
+
+    /// Every open request for quote at a funded origin, with its listing's terms, resolved once
+    /// per change to the declarations they read.
+    fn solicitations(
+        &mut self,
+        view: &view::Folded,
+        resolver: &mut view::ListingResolver<'_>,
+        acting: &BTreeSet<&str>,
+        resolve: &BTreeSet<Name>,
+        bankroll: &BankrollState,
+        utc: &UtcInstant,
+    ) -> Arc<Vec<Arc<Solicitation>>> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for rfq in view.open_rfqs().values() {
+            if !acting.contains(rfq.origin.as_str()) {
+                continue;
+            }
+            let key = (rfq.origin.clone(), scoped_key(rfq.listing.id()));
+            let form = view.order_endpoint_config(&rfq.origin, utc)
+                .and_then(|cfg| cfg.endpoints.iter().find_map(|rule| rule.quote.as_deref()))
+                .cloned()
+                .ok_or_else(|| "undeclared quote endpoint".to_owned());
+            let resolution = match self.solicited.get(&key).filter(|_| !resolve.contains(&key)) {
+                Some(kept) => kept.clone(),
+                None => {
+                    let fresh = Self::resolve(resolver, view, &rfq.listing, &rfq.origin, bankroll, utc);
+                    if let Ok(r) = &fresh {
+                        for reader in &r.readers {
+                            self.readers.entry(reader.clone()).or_default().insert(key.clone());
+                        }
+                    }
+                    self.solicited.insert(key.clone(), fresh.clone());
+                    fresh
+                }
+            };
+            let standing = Standing::of(view, &rfq.origin, &rfq.listing);
+            seen.insert(key);
+            out.push(Arc::new(Solicitation { rfq: rfq.clone(), form, resolution, standing }));
+        }
+        self.solicited.retain(|key, _| seen.contains(key));
+        Arc::new(out)
+    }
+
+    /// The inventory at the step's cut: the reach of every projected book whose entry changed
+    /// (every one, where a pool's cash moved), folded into the depth index with the slots
+    /// published since the last step.
+    fn inventory(
+        &mut self,
+        view: &view::Folded,
+        slots: &BTreeSet<usize>,
+        exposed: &BTreeSet<Name>,
+        pools_moved: bool,
+        bankroll: &BankrollState,
+        utc: &UtcInstant,
+    ) -> Result<ProjectedInventory, String> {
+        let names: Vec<Name> = if pools_moved {
+            self.books.keys().chain(self.roster.keys()).cloned().collect::<BTreeSet<_>>().into_iter().collect()
+        } else {
+            self.changed.keys().cloned().collect()
+        };
+        let mut changes = Vec::new();
+        for name in names {
+            let reaches = match self.books.get(&name) {
+                Some(p) => Self::reaches(p, bankroll, exposed.contains(&name), utc),
+                None => Vec::new(),
+            };
+            if reaches.is_empty() {
+                if let Some((agreement, _)) = self.roster.remove(&name) {
+                    changes.push((name.0, agreement, Vec::new()));
+                }
+                continue;
+            }
+            let agreement = exact::name::Agreement::of(exact::name::Scoped::of(&name.1 .0, &name.1 .1));
+            let row = (agreement.clone(), reaches.clone());
+            if self.roster.get(&name) != Some(&row) {
+                self.roster.insert(name.clone(), row);
+                changes.push((name.0, agreement, reaches));
+            }
+        }
+        let inventory = self.depth.snapshot(&view.view, &view.market, utc, slots, changes);
+        let reserved = Arc::new(inventory.reserved_uses(&view.view).map_err(|e| format!("{e:?}"))?);
+        let routes_changed = self.depth.changed_books().iter().cloned().collect();
+        Ok(ProjectedInventory { inventory, reserved, routes_changed })
+    }
+
+    /// Each immediately executable course's reach on `projected`, as the directory's live books
+    /// state it: what the inventory's roster reads.
+    fn reaches(projected: &Projected, bankroll: &BankrollState, held: bool, utc: &UtcInstant) -> Vec<Option<view::liquidity::OrderReach>> {
+        let Ok(resolution) = &projected.resolution else { return Vec::new() };
+        let Ok(courses) = &resolution.accounts else { return Vec::new() };
+        if !projected.standing.active(utc) {
+            return Vec::new();
+        }
+        let (bids, asks) = match (&projected.cell.book, &projected.cell.top) {
+            (Some(book), _) => (&book.bids, &book.asks),
+            (None, Some(top)) => (&top.bids, &top.asks),
+            (None, None) => return Vec::new(),
+        };
+        let payout = match &resolution.compile {
+            Some(Ok(input)) => match input.payout_asset(&resolution.listing) {
+                Ok(asset) => Some(scoped_key(asset.id())),
+                // A listing with no stated payout asset reaches no inventory term.
+                Err(_) => None,
+            },
+            Some(Err(_)) | None => None,
+        };
+        let origin = projected.cell.origin.as_str();
+        let mut out = Vec::new();
+        for (account, course) in courses {
+            let Ok(course) = course else { continue };
+            if course.venue.terms().require_fees(true, false).is_err() {
+                continue;
+            }
+            let (admits_buy, admits_sell) = match &*course.venue {
+                Venue::Claim(_) => (true, course.admits_sell),
+                Venue::Delivery(_, exchange) => {
+                    let buy = super::can_spend(bankroll, origin, account, &scoped_key(exchange.quote.id()));
+                    let sell = course.admits_sell && super::can_spend(bankroll, origin, account, &scoped_key(exchange.base.id()));
+                    if !buy && !sell {
+                        continue;
+                    }
+                    (buy, sell)
+                }
+            };
+            let terms = super::ReachTerms {
+                origin, account, venue: &course.venue, lot: &course.lot, tick: &course.tick,
+                admits_buy, admits_sell, payout: payout.clone(), bid: bids.first(), ask: asks.first(),
+            };
+            let principal = match held {
+                true => None,
+                false => super::principal_reach(&terms, bankroll),
+            };
+            out.push(principal.as_ref().map(|p| super::executable_reach(&terms, p)));
+        }
+        out
+    }
+
+    /// `name`'s entry at the view's cut, or why it stands outside the projection (none where
+    /// the market holds no book for it).
+    #[allow(clippy::too_many_arguments)]
+    fn entry(
+        view: &view::Folded,
+        resolver: &mut view::ListingResolver<'_>,
+        name: &Name,
+        exposed: &BTreeSet<Name>,
+        acting: &BTreeSet<&str>,
+        resolve: &BTreeSet<Name>,
+        books: &BTreeMap<Name, Arc<Projected>>,
+        bankroll: &BankrollState,
+        utc: &UtcInstant,
+    ) -> Result<Projected, Option<String>> {
+        let agreement = exact::name::Agreement::of(exact::name::Scoped::of(&name.1 .0, &name.1 .1));
+        let slot = view.market.slot(&name.0, &agreement).ok_or(None)?;
+        let cell = &view.market.cells()[slot];
+        let (bids, asks) = match (&cell.book, &cell.top) {
+            (Some(book), _) => (&book.bids, &book.asks),
+            (None, Some(top)) => (&top.bids, &top.asks),
+            (None, None) => return Err(None),
+        };
+        let held = exposed.contains(name);
+        if !held && !acting.contains(name.0.as_str()) {
+            return Err(Some(format!("book: no funded pool at its origin ({})", name.0)));
+        }
+        if !held && bids.is_empty() && asks.is_empty() {
+            return Err(Some("book: no displayed level".to_owned()));
+        }
+        let kept = match books.get(name).map(|p| &p.resolution) {
+            Some(Ok(kept)) if !resolve.contains(name) => Some(kept),
+            // A failed resolution is attempted again, as is any book whose terms changed.
+            Some(Ok(_) | Err(_)) | None => None,
+        };
+        let resolution = match kept {
+            Some(kept) => Ok(Arc::clone(kept)),
+            None => Self::resolve(resolver, view, &cell.listing, &name.0, bankroll, utc),
+        };
+        if let Err(reason) = &resolution {
+            if !held {
+                return Err(Some(reason.clone()));
+            }
+        }
+        Ok(Projected {
+            slot,
+            cell: Arc::new(cell.clone()),
+            resolution,
+            standing: Standing::of(view, &name.0, &cell.listing),
+        })
+    }
+
+    /// Books whose resolution the view's changes since the last step invalidate, as the
+    /// directory tracked them: changed declarations they read, origins whose clearing accounts,
+    /// recourse, account terms or venue terms changed, and bodies awaiting a retry.
+    fn invalidate(&mut self, view: &view::Folded, bankroll: &BankrollState, issued: &UtcInstant) -> Result<BTreeSet<Name>, String> {
+        let ledger = view.current_utc().ok_or("market without a custody clock")?;
+        let mut terms = BTreeMap::<String, Vec<ApplicableTerm>>::new();
+        for term in view.all_structural_venue_terms() {
+            terms.entry(term.origin.clone()).or_default().push(ApplicableTerm {
+                term: term.clone(),
+                records: view.venue_term_records(&term.origin, &term.id).to_vec(),
+                at_issue: view::terms::is_term_active_at(term, issued),
+                at_ledger: view::terms::is_term_active_at(term, &ledger),
+            });
+        }
+        let accounts: BTreeSet<_> = bankroll.pools.iter().map(|p| (p.origin.clone(), p.account.clone())).collect();
+        let recourse: BTreeSet<_> = view.accounts().values()
+            .flat_map(|l| l.recourse.iter().map(|key| (l.origin.clone(), l.account.clone(), key.clone())))
+            .collect();
+        let mut origins = BTreeSet::new();
+        for (origin, _) in accounts.symmetric_difference(&self.accounts) {
+            origins.insert(origin.clone());
+        }
+        for (origin, _, _) in recourse.symmetric_difference(&self.recourse) {
+            origins.insert(origin.clone());
+        }
+        let mut invalid: BTreeSet<Name> = std::mem::take(&mut self.retry);
+        match self.cut.and_then(|first| view.menu_changes_since(first).map(|changes| (first, changes))) {
+            Some((first, changes)) => {
+                self.listings.extend(changes.listings.iter().cloned());
+                // A changed listing or lifecycle re-reads the book at every funded origin,
+                // an excluded one included: a declaration can admit it.
+                for key in changes.lifecycle.iter().chain(&changes.listings) {
+                    let agreement = exact::name::Agreement::of(exact::name::Scoped::of(&key.0, &key.1));
+                    for (origin, _) in &accounts {
+                        if view.market.slot(origin, &agreement).is_some() {
+                            invalid.insert((origin.clone(), key.clone()));
+                        }
+                    }
+                }
+                for key in changes.listings.iter().chain(&changes.agreements).chain(&changes.sources) {
+                    if let Some(names) = self.readers.get(key) {
+                        invalid.extend(names.iter().cloned());
+                    }
+                }
+                for (origin, account) in &accounts {
+                    if view.account_terms_changed_since(origin, account, first) {
+                        origins.insert(origin.clone());
+                    }
+                }
+                for origin in self.terms.keys().chain(terms.keys()) {
+                    if self.terms.get(origin) != terms.get(origin) {
+                        origins.insert(origin.clone());
+                    }
+                }
+                if !changes.sources.is_empty() {
+                    for (origin, rules) in &terms {
+                        let cited = rules.iter().flat_map(|r| r.term.contract_citations())
+                            .any(|c| changes.sources.contains(&scoped_key(c.version.source.id())));
+                        if cited {
+                            origins.insert(origin.clone());
+                        }
+                    }
+                }
+            }
+            None => {
+                // No linked cut: every book the market holds is resolved afresh.
+                Arc::make_mut(&mut self.books).clear();
+                self.index = Arc::default();
+                self.drivers = Arc::default();
+                self.readers.clear();
+                self.by_origin.clear();
+                self.excluded.clear();
+                self.excluded_counts.clear();
+                for cell in view.market.cells() {
+                    if cell.book.is_some() || cell.top.is_some() {
+                        invalid.insert((cell.origin.clone(), scoped_key(cell.listing.id())));
+                    }
+                }
+            }
+        }
+        for origin in &origins {
+            if let Some(names) = self.by_origin.get(origin) {
+                invalid.extend(names.iter().cloned());
+            }
+            let first = (origin.clone(), Key::default());
+            invalid.extend(self.excluded.range(first..).map(|(name, _)| name).take_while(|name| name.0 == *origin).cloned());
+        }
+        self.accounts = accounts;
+        self.recourse = recourse;
+        self.terms = terms;
+        Ok(invalid)
+    }
+
+    /// Resolve `name`'s courses from the view: what [`super::books::Courses`] read.
+    fn resolve(
+        resolver: &mut view::ListingResolver<'_>,
+        view: &view::Folded,
+        agreement: &exact::name::Agreement,
+        origin: &str,
+        bankroll: &BankrollState,
+        at: &UtcInstant,
+    ) -> Result<Arc<Resolution>, String> {
+        let (current, _) = reading::outcome::CurrentListing::from_batch(resolver, agreement)
+            .ok_or("book: no listing declaration")?;
+        let listing = current.into_listing();
+        let eligible = bankroll.pools.iter().filter(|p| p.origin == origin).map(|p| p.account.as_str());
+        let accounts = intake::clearing::clearing_accounts(view, origin, &listing, at, eligible)
+            .map_err(|reason| format!("book: {reason}"));
+        let accounts = accounts.map(|selected| {
+            selected.into_iter().map(|a| (a.to_owned(), course_of(view, origin, &listing, a, at))).collect::<Vec<_>>()
+        });
+        let claim = |course: &Result<Course, String>| matches!(course, Ok(c) if matches!(&*c.venue, Venue::Claim(_)));
+        let compile = match &accounts {
+            Ok(courses) if courses.iter().any(|(_, course)| claim(course)) => Some(CompileInput::of(view, &listing)),
+            Ok(_) | Err(_) => None,
+        };
+        let mut readers: Vec<_> = view.agreement_lineage(agreement).iter().map(|a| scoped_key(a.id())).collect();
+        readers.push(scoped_key(listing.constituting_source.id()));
+        for param in &listing.params {
+            if let super::ParamValue::Source { source } = &param.value {
+                readers.push(scoped_key(source.id()));
+            }
+        }
+        readers.sort();
+        readers.dedup();
+        let grid = match Fold::venue_for(view, origin, &listing, None, at) {
+            Ok((Ok(Venue::Claim(terms) | Venue::Delivery(terms, _)), _, tick, _, _)) => {
+                Some((tick, crate::outcome::reward::reserve_step_for_terms(&terms)))
+            }
+            Ok((Err(_), _, tick, _, _)) => Some((tick, None)),
+            Err(_) => None,
+        };
+        Ok(Arc::new(Resolution { listing: Arc::new(listing), accounts, compile, readers, grid }))
+    }
+
+    /// A settlement body the worker could not read may arrive outside the receipt stream:
+    /// re-resolve `name` at the next step.
+    pub fn retry(&mut self, name: Name) {
+        self.retry.insert(name);
+    }
+}
+
+/// The course `account` binds under on `listing` at `origin`, as the venue's terms state it.
+fn course_of(view: &view::Folded, origin: &str, listing: &Listing, account: &str, at: &UtcInstant) -> Result<Course, String> {
+    let (venue, lot, tick, units, admits_sell) = Fold::venue_for(view, origin, listing, Some(account), at)
+        .map_err(|e| format!("book: venue terms: {e}"))?;
+    let venue = venue.map_err(|e| format!("book: venue terms: {e}"))?;
+    Ok(Course { venue: Arc::new(venue), lot, tick, units, admits_sell, plans: Arc::default() })
+}

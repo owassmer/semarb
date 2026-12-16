@@ -85,6 +85,76 @@ impl<'a> CurrentListing<'a> {
     }
 }
 
+/// What compiling one listing's settlement reads from the ledger view, owned, so a compiler can
+/// compile it away from the view: the applicable public terms, each distinct contract citation's
+/// recorded publication (or, absent one, whether a lineage forbids the archive), the term's
+/// records, the cut and its clock, and the contract-listing check.
+#[derive(Clone)]
+pub struct CompileInput {
+    term: VenueTermRecord,
+    spec: view::terms::ContractSpecRule,
+    editions: Vec<CitedEdition>,
+    records: Vec<Mag>,
+    cut: Mag,
+    cut_u64: u64,
+    at_ns: Option<u64>,
+    contract_listing: Result<(), &'static str>,
+}
+
+#[derive(Clone)]
+struct CitedEdition {
+    citation: TermCitation,
+    recorded: Option<view::state::SourceRevision>,
+    lineage: bool,
+}
+
+impl CompileInput {
+    /// The asset `listing`'s settlement pays in, chosen as compiling it chooses: the exchange's
+    /// quote asset, else the stated settlement currency, else the listing's quote currency.
+    pub fn payout_asset(&self, listing: &Listing) -> Result<Asset, String> {
+        if let Some(exchange) = self.spec.exchange(listing)? {
+            return Ok(exchange.quote.clone());
+        }
+        let quote = match field(listing, b"quote_currency")? {
+            Some(ParamValue::Asset { asset }) => Some(asset),
+            None => None,
+            Some(_) => return Err("invalid quote unit".into()),
+        };
+        match self.spec.settlement_currency.as_ref().or(quote) {
+            Some(asset) => Ok(asset.clone()),
+            None => Err("missing native payout asset".into()),
+        }
+    }
+
+    /// The input of `listing`'s settlement as `view` states it at its cut.
+    pub fn of(view: &View, listing: &Listing) -> Result<Self, String> {
+        let (term, spec) = view
+            .public_spec(listing)?
+            .ok_or("no applicable settlement terms")?;
+        let mut editions: Vec<CitedEdition> = Vec::new();
+        for citation in term.contract_citations() {
+            if editions.iter().any(|e| &e.citation == citation) {
+                continue;
+            }
+            editions.push(CitedEdition {
+                citation: citation.clone(),
+                recorded: view.term_publication(citation).cloned(),
+                lineage: view.source_lineage(&citation.version.source).is_some(),
+            });
+        }
+        Ok(Self {
+            records: view.venue_term_records(&term.origin, &term.id).to_vec(),
+            term: term.clone(),
+            spec: spec.clone(),
+            editions,
+            cut: view.cut(),
+            cut_u64: view.cut_u64(),
+            at_ns: view.last_stamp().map(|stamp| stamp.wall_ns),
+            contract_listing: view.check_contract_listing(listing),
+        })
+    }
+}
+
 type Checked = RwLock<BTreeMap<(String, String), Cached>>;
 
 struct Cached {
@@ -227,23 +297,19 @@ impl Compiler {
 
     fn witnesses(
         &mut self,
-        view: &View,
-        term: &VenueTermRecord,
+        input: &CompileInput,
         retry: &mut dyn FnMut(&SourceVersion),
     ) -> Result<Arc<[Witness]>, String> {
+        let term = &input.term;
         if term.provenance.is_empty() {
             return Err("uncited settlement terms".into());
         }
         let name = (term.origin.clone(), term.id.clone());
-        let mut citations = Vec::new();
-        for citation in term.contract_citations() {
-            if !citations.contains(&citation) {
-                citations.push(citation);
-            }
-        }
+        let citations: Vec<&TermCitation> = input.editions.iter().map(|e| &e.citation).collect();
         let mut editions = Vec::with_capacity(citations.len());
-        for &c in &citations {
-            if let Some(revision) = view.term_publication(c) {
+        for edition in &input.editions {
+            let c = &edition.citation;
+            if let Some(revision) = &edition.recorded {
                 editions.push((
                     Some(revision),
                     Provenance::Recorded(revision.record.clone()),
@@ -252,11 +318,11 @@ impl Compiler {
             }
             // A rival, disputed, unavailable or superseded edition never
             // falls through to the archive, including on a cache hit.
-            if view.source_lineage(&c.version.source).is_some() {
+            if edition.lineage {
                 return Err("competing, absent-body or superseded settlement source".into());
             }
             let prior = self.prior.as_ref().ok_or("absent settlement source")?;
-            let at_ns = view.last_stamp().ok_or("missing cut clock")?.wall_ns;
+            let at_ns = input.at_ns.ok_or("missing cut clock")?;
             prior.check(c, at_ns, || retry(&c.version))?;
             editions.push((None, Provenance::Archived(prior.pin().clone())));
         }
@@ -281,7 +347,7 @@ impl Compiler {
                 self.prior
                     .as_ref()
                     .ok_or("no historical witness")?
-                    .document(c, view.last_stamp().ok_or("missing cut clock")?.wall_ns)
+                    .document(c, input.at_ns.ok_or("missing cut clock")?)
                     .inspect_err(|_| retry(&c.version))?
             };
             let layer = SourceText::read(&doc).map_err(|e| e.to_string())?;
@@ -340,17 +406,27 @@ impl Compiler {
         listing: &Listing,
         retry: &mut dyn FnMut(&SourceVersion),
     ) -> Result<Settlement, String> {
-        let (term, spec) = view
-            .public_spec(listing)?
-            .ok_or("no applicable settlement terms")?;
-        let witnesses = self.witnesses(view, term, retry)?;
+        let input = CompileInput::of(view, listing)?;
+        self.compile_input(&input, listing, retry)
+    }
+
+    /// Compile `listing`'s settlement from what the view stated for it at one cut, without the
+    /// view: the same settlement [`Self::compile_tracking`] compiles there.
+    pub fn compile_input(
+        &mut self,
+        input: &CompileInput,
+        listing: &Listing,
+        retry: &mut dyn FnMut(&SourceVersion),
+    ) -> Result<Settlement, String> {
+        let (term, spec) = (&input.term, &input.spec);
+        let witnesses = self.witnesses(input, retry)?;
         let mut records = listing.records.clone();
-        records.extend_from_slice(view.venue_term_records(&term.origin, &term.id));
+        records.extend_from_slice(&input.records);
         records.extend(witnesses.iter().filter_map(|w| match &w.provenance {
             Provenance::Recorded(record) => Some(record.clone()),
             Provenance::Archived(_) => None,
         }));
-        if records.iter().any(|r| r.compare(&view.cut()) != Cmp::Less) {
+        if records.iter().any(|r| r.compare(&input.cut) != Cmp::Less) {
             return Err("settlement evidence is after the cut".into());
         }
         let mut schedule = Schedule::default();
@@ -392,7 +468,7 @@ impl Compiler {
                 spec.award(listing)?
             };
             if let Some(m) = &measured {
-                view.check_contract_listing(listing)?;
+                input.contract_listing?;
                 schedule.payment_business_days = m.payment_business_days;
                 if let Some(rule) = &spec.measured {
                     fixing = rule.observation.as_ref().map(|observation| FixingEvidence {
@@ -441,7 +517,7 @@ impl Compiler {
             (asset.clone(), law)
         };
         Ok(Settlement {
-            cut: view.cut_u64(),
+            cut: input.cut_u64,
             listing: scoped_key(listing.agreement.id()),
             origin: term.origin.clone(),
             term_id: term.id.clone(),

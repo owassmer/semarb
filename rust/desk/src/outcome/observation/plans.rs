@@ -88,34 +88,13 @@ impl Changes<'_> {
     }
 }
 
-/// Market cells have immutable listing identities and append-only slots.
-/// Read the current touch directly from the frozen market on every issue.
+/// Each menu listing's origins. The source names the books of a listing on every issue.
 #[derive(Clone, Default)]
 pub(super) struct Projection {
     pub(super) members: Arc<BTreeMap<Key, BTreeSet<String>>>,
-    pub(super) slots: Arc<BTreeMap<Key, Vec<usize>>>,
-    indexed: usize,
 }
 
 impl Projection {
-    fn append(&mut self, market: &view::Market) {
-        let cells = market.cells();
-        if self.indexed > cells.len() {
-            self.indexed = 0;
-            self.slots = Arc::default();
-        }
-        if self.indexed == cells.len() {
-            return;
-        }
-        let slots = Arc::make_mut(&mut self.slots);
-        for (index, cell) in cells.iter().enumerate().skip(self.indexed) {
-            slots
-                .entry(view::scoped_key(cell.listing.id()))
-                .or_default()
-                .push(index);
-        }
-        self.indexed = cells.len();
-    }
 }
 
 pub(super) struct Snapshot {
@@ -161,7 +140,6 @@ impl Plans {
         &self,
         lowered: &LoweredJointRelation,
         scoped: &Scoped,
-        market: &view::Market,
         changes: Option<&Changes<'_>>,
         reset: bool,
     ) -> Result<Snapshot, String> {
@@ -207,20 +185,19 @@ impl Plans {
                         input(claim, scoped.cut)
                     })
             });
-            return self.update(scoped.cut, market, &lowered.claims, inputs, changes);
+            return self.update(scoped.cut, &lowered.claims, inputs, changes);
         }
         let inputs = scoped
             .menus
             .iter()
             .flat_map(|m| &m.domain.claims)
             .map(|claim| input(claim, scoped.cut));
-        self.update(scoped.cut, market, &lowered.claims, inputs, changes)
+        self.update(scoped.cut, &lowered.claims, inputs, changes)
     }
 
     pub(super) fn update<'a>(
         &self,
         cut: u64,
-        market: &view::Market,
         lowered: &[super::LoweredClaim],
         inputs: impl IntoIterator<Item = Result<Input<'a>, Refusal>>,
         changes: Option<&Changes<'_>>,
@@ -326,7 +303,6 @@ impl Plans {
                 }
             }
         }
-        state.projection.append(market);
         state.revision = current;
         Ok(Snapshot {
             listings,

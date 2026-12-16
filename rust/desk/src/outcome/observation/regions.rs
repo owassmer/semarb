@@ -74,7 +74,7 @@ pub const CELL_PLACES: u8 = 18;
 /// When an arithmetic payoff partition cannot describe the path, bind
 /// valuation to the exact publication in the cell writer's normalized unit.
 pub(super) fn publication(
-    market: &view::Market,
+    market: &dyn super::Source,
     series: &Series,
     path: &Path,
     law: &Law,

@@ -218,8 +218,8 @@ impl Fills {
         self.flow.print(origin, listing, side, price, size);
     }
 
-    pub(crate) fn contact(&self, view: &Folded, leg: &super::Leg, at: view::Stamp) -> Option<resting::Contact> {
-        self.flow.contact(view, leg, at)
+    pub(crate) fn contact(&self, snapshot: &super::menu::PricingSnapshot, leg: &super::Leg, at: view::Stamp) -> Option<resting::Contact> {
+        self.flow.contact(snapshot, leg, at)
     }
 
     /// Take one item the markout fold emitted, with the routes as measured at its cut.
@@ -429,8 +429,9 @@ impl Fills {
                 }
             }
         }
+        let snapshot = super::menu::PricingSnapshot::of_market(view)?;
         let (groups, refusals) = self.price_orders(
-            view, scoped, &BookIndex::at(view), &mut FillIndex::default(), routes, |key| priced.contains(key),
+            &snapshot, scoped, &snapshot.index, &mut FillIndex::default(), routes, |key| priced.contains(key),
         )?;
         Ok((CredalSet { laws: groups.iter().cloned().collect() }, refusals))
     }
@@ -440,7 +441,7 @@ impl Fills {
     /// laws, so only the forecast supplies the World events at this stage.
     pub fn laws_indexed(
         &self,
-        view: &Folded,
+        snapshot: &super::menu::PricingSnapshot,
         scoped: &Scoped,
         forecast: &super::observation::ForecastDelta,
         books: &BookIndex,
@@ -448,14 +449,14 @@ impl Fills {
         routes: &RoundTrips,
     ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
         let incidence = forecast.incidence();
-        self.price_orders(view, scoped, books, index, routes, |key| {
+        self.price_orders(snapshot, scoped, books, index, routes, |key| {
             incidence.get(key).is_some_and(|output| !output.laws.is_empty())
         })
     }
 
     fn price_orders(
         &self,
-        view: &Folded,
+        snapshot: &super::menu::PricingSnapshot,
         scoped: &Scoped,
         books: &BookIndex,
         index: &mut FillIndex,
@@ -465,14 +466,14 @@ impl Fills {
         let statistics = &self.statistics;
         let mut bands = BTreeMap::new();
         let mut bilateral = BTreeMap::<_, QuoteContacts>::new();
-        for ticket in view.quote_contacts() {
+        for ticket in snapshot.quotes.iter() {
             let mut offered: Offered = ticket.exercises.iter().map(|s| {
                 (s.side == Side::Buy, format_ratio(&s.limit), format_ratio(&s.quantity))
             }).collect();
             offered.sort();
-            for side in ticket.exercises {
-                let filled = ticket.fill.filter(|(selected, _)| *selected == side.side).map(|(_, q)| q);
-                let cohort = bilateral.entry((ticket.origin, offered.len(), side.side == Side::Buy)).or_default();
+            for side in &ticket.exercises {
+                let filled = ticket.fill.as_ref().filter(|(selected, _)| *selected == side.side).map(|(_, q)| q);
+                let cohort = bilateral.entry((ticket.origin.as_str(), offered.len(), side.side == Side::Buy)).or_default();
                 cohort.cohort.observe(&side.quantity, filled);
                 cohort.local.entry(offered.clone()).or_default().observe(&side.quantity, filled);
             }
@@ -493,8 +494,8 @@ impl Fills {
                 continue;
             }
             visited += 1;
-            let inputs = segments::Inputs::of(menu, &self.flow, view, books, &priced, &index.segments);
-            let cold = |name: &(String, Key)| depth::Read::at(view, books, &self.activity, routes, name, menu.at.monotonic_ns);
+            let inputs = segments::Inputs::of(menu, &self.flow, books, &priced, &index.segments);
+            let cold = |name: &(String, Key)| depth::Read::at(books, &self.activity, routes, name, menu.at.monotonic_ns);
             if let Some(key) = &inputs {
                 if let Some(reused) = index.segments.get_mut(&key.name) {
                     let prior = reused.seen != index.seen;
@@ -534,7 +535,7 @@ impl Fills {
                     continue;
                 }
                 let name = (leg.origin.clone(), leg.listing.clone());
-                let touch = books.touch(&view.market, &name);
+                let touch = books.touch(&name);
                 let bid = touch.and_then(|t| t.0.as_ref());
                 let ask = touch.and_then(|t| t.1.as_ref());
                 let opposite = if order.buy { ask } else { bid };
@@ -632,7 +633,7 @@ impl Fills {
                         estimated(cohort.siblings(local, IOC))
                     }
                 } else {
-                    match self.contact(view, leg, menu.at) {
+                    match self.contact(snapshot, leg, menu.at) {
                         Some(flow) => estimated(flow.whole),
                         None => {
                             missing_contact = true;
@@ -921,14 +922,15 @@ mod tests {
             bids: vec![level(bid)], asks: vec![level(ask)], sequence: Some(1),
         });
         let books = BookIndex::at(&view);
+        let snapshot = crate::outcome::menu::PricingSnapshot::of_market(&view).unwrap();
         let fills = tracked(&view, &leg);
         let mut cache = FillIndex::default();
-        let mut price = |priced| fills.price_orders(&view, &scoped, &books, &mut cache, &routes, |_| priced).unwrap();
+        let mut price = |priced| fills.price_orders(&snapshot, &scoped, &books, &mut cache, &routes, |_| priced).unwrap();
         let (first, _) = price(true);
         let (second, counts) = price(true);
         assert!(first.law_count() > 0);
         assert!(std::ptr::eq(first.iter().next().unwrap(), second.iter().next().unwrap()));
-        let (fresh, expected) = fills.price_orders(&view, &scoped, &books, &mut FillIndex::default(), &routes, |_| true).unwrap();
+        let (fresh, expected) = fills.price_orders(&snapshot, &scoped, &books, &mut FillIndex::default(), &routes, |_| true).unwrap();
         assert_eq!(counts, expected);
         let dense = CredalSet { laws: fresh.iter().cloned().collect() };
         let rates = BTreeMap::new();
@@ -941,11 +943,11 @@ mod tests {
         assert_eq!(cache.segments.len(), 1);
         let mut empty = scoped;
         let menus = std::mem::take(&mut empty.menus);
-        let (retired, _) = fills.price_orders(&view, &empty, &books, &mut cache, &routes, |_| true).unwrap();
+        let (retired, _) = fills.price_orders(&snapshot, &empty, &books, &mut cache, &routes, |_| true).unwrap();
         assert_eq!(retired.law_count(), 0);
         assert!(cache.segments.is_empty());
         empty.menus = menus;
-        let (restored, _) = fills.price_orders(&view, &empty, &books, &mut cache, &routes, |_| true).unwrap();
+        let (restored, _) = fills.price_orders(&snapshot, &empty, &books, &mut cache, &routes, |_| true).unwrap();
         assert_eq!(restored.law_count(), first.law_count());
         assert!(!std::ptr::eq(first.iter().next().unwrap(), restored.iter().next().unwrap()));
     }
@@ -965,8 +967,9 @@ mod tests {
             bids: vec![level(bid.clone())], asks: vec![level(ask.clone())], sequence: Some(1),
         });
         let books = BookIndex::at(&view);
+        let snapshot = crate::outcome::menu::PricingSnapshot::of_market(&view).unwrap();
         let price = |fills: &Fills, index: &mut FillIndex| {
-            fills.price_orders(&view, &scoped, &books, index, &routes, |_| true).unwrap().0
+            fills.price_orders(&snapshot, &scoped, &books, index, &routes, |_| true).unwrap().0
         };
         let bounds = |rows: &FillLaws| rows.iter().map(|law| match law {
             Law::Event { lower, .. } => (None, lower.clone()),

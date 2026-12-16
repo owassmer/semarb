@@ -1163,7 +1163,7 @@ fn publication_guard_tracks_the_cell_quantity_and_the_actual_clock() {
         .law;
     let path = &head.paths[&brti()];
     let mut folded = view::Folded::default();
-    assert!(regions::publication(&folded.market, &brti(), path, &law).is_err());
+    assert!(regions::publication(&folded, &brti(), path, &law).is_err());
     let cents = row.value.mul(&Q::from_u64(100));
     let mut tick = spot(row.ms, &cents);
     let Event::StreamTick { unit, .. } = &mut tick else {
@@ -1182,7 +1182,7 @@ fn publication_guard_tracks_the_cell_quantity_and_the_actual_clock() {
         },
         &tick,
     );
-    let guard = regions::publication(&folded.market, &brti(), path, &law).unwrap();
+    let guard = regions::publication(&folded, &brti(), path, &law).unwrap();
     let Event::StreamTick { unit, valid_at, .. } = &tick else { panic!() };
     let cell = intake::book_cells::series_value(
         &cents, unit, valid_at.as_ref(), 1, tape::clock::Stamp { wall_ns: 1, monotonic_ns: 1 }, 1,
@@ -1198,7 +1198,7 @@ fn publication_guard_tracks_the_cell_quantity_and_the_actual_clock() {
         },
         &spot(file[81].ms, &file[81].value),
     );
-    assert!(regions::publication(&folded.market, &brti(), path, &law).is_err());
+    assert!(regions::publication(&folded, &brti(), path, &law).is_err());
 }
 
 #[test]
@@ -1971,17 +1971,17 @@ fn check_declared_strike(claim: &mut LoweredClaim) {
         names: if changed { &names } else { &empty },
     };
     let input = |award| Some(Ok(plans::Input { exchange: false, origin: &origin, listing: &key, award: Some(award) }));
-    let original = cache.update(7, &view.market, std::slice::from_ref(claim), input(&award), Some(&change(1, 1, true))).unwrap();
-    let reused = cache.update(7, &view.market, &[], std::iter::once_with(|| panic!("unchanged menu scanned")), Some(&change(2, 1, false))).unwrap();
+    let original = cache.update(7, std::slice::from_ref(claim), input(&award), Some(&change(1, 1, true))).unwrap();
+    let reused = cache.update(7, &[], std::iter::once_with(|| panic!("unchanged menu scanned")), Some(&change(2, 1, false))).unwrap();
     assert!(std::sync::Arc::ptr_eq(&original.active, &reused.active));
-    let withdrawn = cache.update(7, &view.market, &[], input(&award), Some(&change(2, 2, false))).unwrap();
+    let withdrawn = cache.update(7, &[], input(&award), Some(&change(2, 2, false))).unwrap();
     assert!(withdrawn.active.is_empty());
     assert_eq!(withdrawn.refusals.values().sum::<u64>(), 1);
-    let removed = cache.update(7, &view.market, &[], None, Some(&change(3, 2, true))).unwrap();
+    let removed = cache.update(7, &[], None, Some(&change(3, 2, true))).unwrap();
     assert!(removed.active.is_empty() && removed.refusals.is_empty());
     let mut revised = award.clone();
     revised.determination = Some((Q::zero(), Q::one()));
-    let jumped = cache.update(7, &view.market, std::slice::from_ref(claim), input(&revised), Some(&change(5, 2, false))).unwrap();
+    let jumped = cache.update(7, std::slice::from_ref(claim), input(&revised), Some(&change(5, 2, false))).unwrap();
     assert!(lower(&original.active[&name].regions).is_positive());
     assert!(lower(&jumped.active[&name].regions).is_zero());
     award.determination = Some((Q::zero(), Q::one()));

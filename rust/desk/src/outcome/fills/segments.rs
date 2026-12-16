@@ -1,6 +1,6 @@
 //! Immutable per-claim fill rows. Only orders with no mutable queue
 //! evidence can carry an arrival law through a clock change.
-use super::{resting, BookIndex, Folded, Key, Law, Q};
+use super::{resting, BookIndex, Key, Law, Q};
 use crate::outcome::{
     joint::FillBlock,
     menu::{BatchId, Menu},
@@ -175,7 +175,6 @@ impl Inputs {
     pub fn of(
         menu: &Menu,
         flow: &resting::Flow,
-        view: &Folded,
         books: &BookIndex,
         priced: &impl Fn(&Name) -> bool,
         prior: &BTreeMap<Name, Cached>,
@@ -207,7 +206,7 @@ impl Inputs {
             }
         }
         Some(Self {
-            touch: books.touch(&view.market, &name).cloned(),
+            touch: books.touch(&name).cloned(),
             priced: priced(&name),
             name,
         })

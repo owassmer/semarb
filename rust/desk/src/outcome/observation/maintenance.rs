@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
-use view::{scoped_key, Folded, Stamp};
+use view::{scoped_key, Stamp};
 
 mod links;
 type Name = (String, Key);
@@ -50,7 +50,7 @@ pub(super) struct Cut<'a> {
     pub lowered: &'a LoweredJointRelation,
     pub scoped: &'a Scoped,
     pub issued: Stamp,
-    pub view: &'a Folded,
+    pub view: &'a dyn super::Source,
     pub changes: Option<&'a Changes<'a>>,
 }
 
@@ -156,7 +156,6 @@ impl Engine {
         let snapshot = head.plans.resolve(
             cut.lowered,
             cut.scoped,
-            &cut.view.market,
             cut.changes,
             reset,
         )?;
@@ -194,7 +193,6 @@ impl State {
         if reset {
             sources.extend(
                 cut.view
-                    .market
                     .stream_ticks()
                     .keys()
                     .map(|(p, q, _)| (p.clone(), q.clone())),
@@ -206,8 +204,7 @@ impl State {
             for slot in change.slots {
                 let cell = cut
                     .view
-                    .market
-                    .cell(*slot)
+                    .cell_at(*slot)
                     .ok_or("changed slot outside frozen market")?;
                 let key = scoped_key(cell.listing.id());
                 if let Some(users) = self.books.get(&(cell.origin.clone(), key.clone())) {
@@ -566,7 +563,7 @@ impl Price {
         let law = &calibrated.law;
         if law.n_observed < law.n_window {
             let path = &head.paths[&self.series];
-            let guard = regions::publication(&market.view.market, &self.series, path, law)?;
+            let guard = regions::publication(market.view, &self.series, path, law)?;
             let cells = if calibrated.statistic.arithmetic() {
                 match regions::compile(path, &self.series, law, regions, at_ms) {
                     Ok(cells) => cells,
@@ -745,7 +742,7 @@ impl State {
 #[cfg(test)]
 pub(super) fn check_replay(
     head: &Head,
-    view: &Folded,
+    view: &view::Folded,
     issued: Stamp,
     fixing: view::terms::Fixing,
     claims: [(Key, super::ClaimRegions); 2],

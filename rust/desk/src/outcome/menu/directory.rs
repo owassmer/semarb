@@ -4,9 +4,8 @@
 //! next valuation. Ledger time boundaries and monotonic evidence deadlines
 //! are independent.
 use super::{
-    validity_ns, Arc, BTreeMap, BTreeSet, BookIndex, Folded, Key, LiveBook, Stamp,
+    validity_ns, Arc, BTreeMap, BTreeSet, BookIndex, Key, LiveBook, Stamp,
 };
-use exact::num::{Int, Sign};
 
 type Name = (String, Key);
 type Refusals = BTreeMap<String, u64>;
@@ -50,7 +49,6 @@ pub(super) struct Directory {
     pub dirty: BTreeSet<usize>,
     admitted: BTreeMap<Name, Vec<Arc<LiveBook>>>,
     refusals: BTreeMap<Name, Refusals>,
-    changed: BTreeSet<Name>,
     refresh: BTreeSet<Name>,
     ordered: Vec<Arc<LiveBook>>,
     generation: Arc<()>,
@@ -66,10 +64,6 @@ impl Directory {
         )
     }
 
-    pub fn take_changes(&mut self) -> BTreeSet<Name> {
-        std::mem::take(&mut self.changed)
-    }
-
     pub fn active(&self, name: &Name) -> impl Iterator<Item = &Arc<LiveBook>> + Clone {
         self.admitted
             .get(name)
@@ -80,7 +74,6 @@ impl Directory {
 
     fn remove(&mut self, name: &Name) {
         if self.admitted.remove(name).is_some() {
-            self.changed.insert(name.clone());
             self.refresh.insert(name.clone());
         }
         if let Some(refused) = self.refusals.remove(name) {
@@ -103,7 +96,6 @@ impl Directory {
             self.refusals.insert(name.clone(), entry.refused);
         }
         if !entry.books.is_empty() {
-            self.changed.insert(name.clone());
             self.refresh.insert(name.clone());
             self.admitted.insert(name, entry.books);
         }
@@ -165,15 +157,13 @@ impl Directory {
 
     pub fn advance(
         &mut self,
-        view: &Folded,
-        index: &BookIndex,
+        snapshot: &super::PricingSnapshot,
+        names: &[Option<Name>],
         pending: &BTreeSet<usize>,
         at: Stamp,
     ) -> BTreeSet<usize> {
-        let name = |slot: usize| {
-            let cell = &view.market.cells()[slot];
-            (cell.origin.clone(), view::scoped_key(cell.listing.id()))
-        };
+        let index = &*snapshot.index;
+        let name = |slot: usize| names[slot].clone().expect("a projected slot is named");
         let reset = self
             .last
             .is_none_or(|last| at.monotonic_ns < last.monotonic_ns || at.wall_ns < last.wall_ns);
@@ -208,9 +198,8 @@ impl Directory {
             if self.dirty.contains(&slot) {
                 continue;
             }
-            let cell = &view.market.cells()[slot];
-            if cell.book.is_some() || cell.top.is_some() {
-                let key = name(slot);
+            let key = name(slot);
+            if index.books.contains_key(&key) {
                 let clock = Clock::selected(index, &key, slot);
                 if self.members.get(&slot) == Some(&clock) {
                     changed.insert(clock);
@@ -252,23 +241,9 @@ impl Directory {
                 .insert(slot);
             self.members.insert(slot, clock.clone());
             changed.insert(clock);
-            let agreement = &view.market.cells()[slot].listing;
-            if let Some(time) = view
-                .lifecycle(&key.0, agreement)
-                .and_then(|record| record.effective_at.as_ref())
-            {
-                if let Int::Of {
-                    sign: Sign::Pos,
-                    mag,
-                } = time.ticks_ns()
-                {
-                    let ticks = mag.as_mag();
-                    let ns = ticks.limb_at(0);
-                    if ticks.limb_len() == 1 && ns > at.wall_ns {
-                        self.lifecycle.insert((ns, slot));
-                        self.scheduled.insert(slot, ns);
-                    }
-                }
+            if let Some(ns) = snapshot.books.get(&key).and_then(|p| p.standing.takes_effect_after(at.wall_ns)) {
+                self.lifecycle.insert((ns, slot));
+                self.scheduled.insert(slot, ns);
             }
         }
         // Every publication still rebinds economic depth and authority.

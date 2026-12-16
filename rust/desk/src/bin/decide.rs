@@ -13,7 +13,7 @@
 //! constraints with checked prices can enter the opportunity cost of capital.
 
 use desk::markout::{latency::{RoundTrips, Routes}, Fold as Markout};
-use desk::outcome::menu::{BookIndex, MENU_VERSION, current_at, validity_ns};
+use desk::outcome::menu::{BookIndex, MENU_VERSION, PricingSnapshot, Projector, current_at, validity_ns};
 use desk::outcome::{
     credal::{source_risk, CredalSet},
     fills::Fills,
@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
@@ -683,8 +683,16 @@ fn decide_at(
     change: Option<Arc<conditional::Change>>,
     replay_after: Option<usize>,
 ) -> Result<Option<Made>, String> {
+    let custody = view.last_stamp().ok_or("decision without a receipt stamp")?;
+    let issued = match evidence.market.as_ref() {
+        Some(read) => read.at(custody)?,
+        None => custody,
+    };
+    let Some(fold) = Folding::cold(view).freeze(view, compiler, issued, evidence.sleeves)? else {
+        return Ok(None);
+    };
     prepare_at(
-        view,
+        &fold,
         compiler,
         evidence,
         kinds,
@@ -694,7 +702,6 @@ fn decide_at(
         change,
         replay_after,
         &mut EconomicState::default(),
-        Arc::new(BookIndex::at(view)),
         None,
     )?
     .map(|work| work())
@@ -705,14 +712,13 @@ fn decide_at(
 /// snapshot and cannot refresh an expiring order by reading a later book.
 type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
 
+/// The pricing worker's caches: everything prepare_at keeps between valuations. None of it
+/// reads the view; the fold thread's [`Folding`] does.
 #[derive(Default)]
 struct EconomicState {
     amounts: Arc<amounts::State>,
     forecast_deadline: (Option<u64>, Option<u64>),
-    books: desk::outcome::menu::BookChanges,
     inputs: inputs::Index,
-    clocks: view::market::MarketClockIndex,
-    bankroll: desk::outcome::world::BankrollIndex,
     system_laws: desk::outcome::credal::SystemLaws,
     funding: Arc<desk::outcome::joint::FundingState>,
     admissions: Arc<conditional::Selections>,
@@ -721,40 +727,80 @@ struct EconomicState {
     rewards: desk::outcome::reward::RewardIndex,
 }
 
-impl EconomicState {
-    /// Warm the reusable book directory at a provisional clock. Nothing
-    /// here authorizes a trade. prepare_at binds fresh time, funding and
-    /// every intervening publication after the final market drain.
-    fn warm(
-        &mut self,
-        view: &Folded,
-        compiler: &mut Compiler,
-        at: view::Stamp,
-        books: &BookIndex,
-    ) -> Result<(), String> {
-        let bankroll = self.bankroll.freeze(view, compiler, numeraire(), at, &books.clocks)?;
-        if !bankroll.pools.is_empty() {
-            self.menus.warm_books(view, compiler, &bankroll, at, books)?;
-        }
-        Ok(())
+/// The fold thread's half of the economy: the market clocks, the bankroll and the tradable
+/// projection, taken from every drain. It prices nothing.
+#[derive(Default)]
+struct Folding {
+    clocks: view::market::MarketClockIndex,
+    bankroll: desk::outcome::world::BankrollIndex,
+    projector: Projector,
+    current: Arc<view::market::MarketClocks>,
+    /// The market was reset since the last snapshot: the worker starts its caches afresh.
+    reset: bool,
+}
+
+/// What the pricing worker reads of the ledger at one cut, owned: the tradable projection's
+/// snapshot and the custody figures the decision records.
+struct Fold {
+    snapshot: PricingSnapshot,
+    custody: view::Stamp,
+    ledgers: Vec<Value>,
+    equity: AccountEquity,
+    realized_cash: Vec<Value>,
+    reset: bool,
+}
+
+impl Folding {
+    /// A fold over the whole of `view`'s market at once: what a cold valuation reads.
+    fn cold(view: &Folded) -> Self {
+        let mut folding = Self::default();
+        let slots = (0..view.market.cells().len()).collect();
+        folding.current = Arc::new(view::market::MarketClocks::at(&view.market, view.cut_u64()));
+        folding.bankroll.observe(&slots);
+        folding.projector.observe(&slots, &folding.current);
+        folding
     }
 
-    /// Drain each publication batch once. Each consumer keeps its own
-    /// pending changes through in-flight solves and unfunded cuts.
-    fn freeze_books(
-        &mut self,
-        market: &mut view::Market,
-        cut: u64,
-        reset: bool,
-    ) -> (Arc<BookIndex>, std::collections::BTreeSet<usize>) {
-        if reset {
-            *self = Self::default();
-        }
-        let changed = market.take_changed_slots();
+    /// Take the market's publications since the last drain into the clocks, the bankroll and
+    /// the projection. A reset market starts all three afresh.
+    fn observe(&mut self, market: &mut view::Market, cut: u64, reset: bool) -> (Arc<view::market::MarketClocks>, BTreeSet<usize>) {
+        let pending = market.take_changed_slots();
+        // A reset market is new in every slot.
+        let changed = match reset {
+            true => {
+                *self = Self { reset: true, ..Self::default() };
+                (0..market.cells().len()).collect()
+            }
+            false => pending,
+        };
         self.bankroll.observe(&changed);
-        let clocks = self.clocks.freeze(market, cut, &changed);
-        let books = self.books.freeze(market, &mut self.menus, &changed, clocks);
-        (books, changed)
+        self.current = self.clocks.freeze(market, cut, &changed);
+        self.projector.observe(&changed, &self.current);
+        (Arc::clone(&self.current), changed)
+    }
+
+    /// The worker has dropped the last snapshot.
+    fn ready(&self) -> bool {
+        self.projector.ready()
+    }
+
+    /// Everything the pricing worker reads at the view's cut, for a market read at `issued`.
+    /// `None` where no pool is funded: there is nothing to decide with.
+    fn freeze(&mut self, view: &Folded, compiler: &mut Compiler, issued: view::Stamp, sleeves: &SleeveLedger) -> Result<Option<Fold>, String> {
+        let cut = view.cut_u64();
+        let custody = view.last_stamp().ok_or("decision without a receipt stamp")?;
+        let bankroll = self.bankroll.freeze(view, compiler, numeraire(), issued, &self.current)?;
+        let ledgers = ledger_report(&view.view, &bankroll)?;
+        if bankroll.pools.is_empty() {
+            if !ledgers.is_empty() {
+                eprintln!("decide cut {cut} has no funded pool: {}", Value::Array(ledgers));
+            }
+            return Ok(None);
+        }
+        let equity = account_equity(&view.view, &bankroll);
+        let realized_cash = sleeves.realized_cash(&view.view);
+        let snapshot = self.projector.advance(view, Arc::new(bankroll), Arc::clone(&self.current), issued)?;
+        Ok(Some(Fold { snapshot, custody, ledgers, equity, realized_cash, reset: std::mem::take(&mut self.reset) }))
     }
 }
 
@@ -778,7 +824,7 @@ fn input_refusal(why: String, origin: &str, carrier: &str, quiet_ns: Option<u64>
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_at(
-    view: &Folded,
+    fold: &Fold,
     compiler: &mut Compiler,
     evidence: EvidenceRef<'_>,
     kinds: &mut BTreeMap<String, u64>,
@@ -788,15 +834,19 @@ fn prepare_at(
     change: Option<Arc<conditional::Change>>,
     replay_after: Option<usize>,
     state: &mut EconomicState,
-    books: Arc<BookIndex>,
     reaction: Option<(&mut reaction::Snapshot, Duration)>,
 ) -> Result<Option<Valuation>, String> {
-    let cut = view.cut_u64();
+    let snapshot = &fold.snapshot;
+    let cut = snapshot.cut;
     if evidence.cut > cut {
         return Err("evidence read past the decision's cut".into());
     }
+    if fold.reset {
+        *state = EconomicState::default();
+    }
     let (lowered, fills, rewards) = (evidence.lowered, evidence.fills, evidence.rewards);
-    let custody = view.last_stamp().ok_or("decision without a receipt stamp")?;
+    let books = Arc::clone(&snapshot.index);
+    let custody = fold.custody;
     let issued = match evidence.market.as_ref() {
         Some(read) => read.at(custody)?,
         None => custody,
@@ -815,25 +865,19 @@ fn prepare_at(
     };
     let now = view::terms::utc_from_wall_ns(issued.wall_ns);
     let at_ns = now.ticks_ns().to_q();
-    let bankroll = state.bankroll.freeze(view, compiler, numeraire(), issued, &books.clocks)?;
-    let ledgers = ledger_report(&view.view, &bankroll)?;
-    if bankroll.pools.is_empty() {
-        if !ledgers.is_empty() {
-            eprintln!("decide cut {cut} has no funded pool: {}", Value::Array(ledgers));
-        }
-        return Ok(None);
-    }
+    let bankroll = Arc::clone(&snapshot.bankroll);
+    let ledgers = fold.ledgers.clone();
     let cash = bankroll.total_liquid_numeraire()?.to_q();
-    let equity = account_equity(&view.view, &bankroll);
+    let equity = fold.equity.clone();
     let rate = ledger.rate(&equity, &at_ns)?;
     // A realized change in account equity is a performance observation.
     // Opportunity costs come from marginal constraints on today's actions.
     let rates = BTreeMap::new();
     let t0 = Instant::now();
     let t_anchors = Instant::now();
-    let anchors = rewards.anchors(view, &books, &now, issued.monotonic_ns, &mut state.rewards);
+    let anchors = rewards.anchors(snapshot, &now, issued.monotonic_ns, &mut state.rewards);
     let t_menu = Instant::now();
-    let mut scoped = Scoped::from_view_cached(view, compiler, lowered, chain, &bankroll, &anchors, issued, &mut state.menus, &books)?;
+    let mut scoped = Scoped::from_snapshot(snapshot, compiler, lowered, chain, &bankroll, &anchors, issued, &mut state.menus)?;
     let t1 = Instant::now();
     // `K`: the observation head over published fixing series (CF Benchmarks, etc.), the second
     // source of the desk's risk (`source_risk(1)`).
@@ -845,7 +889,7 @@ fn prepare_at(
         conditional,
         by_engine,
     } = evidence.obs.laws_incremental(
-        lowered, &scoped, issued, kinds, view, state.menus.delta(), evidence.semantic_delta,
+        lowered, &scoped, issued, kinds, snapshot, (cut, Some(custody)), state.menus.delta(), evidence.semantic_delta,
     )?;
     let t_observed = Instant::now();
     state.forecast_deadline = forecast_delta.next_deadline();
@@ -870,10 +914,10 @@ fn prepare_at(
     // RFQs carry their own evidence even on the same agreement.
     let mut listings = conditional::Listings::new();
     let context = InputContext {
-        market: &view.market, books: &books, fixings: &fixings, dependencies: &dependencies, issued,
+        books: &books, fixings: &fixings, dependencies: &dependencies, issued,
         replacements: &replacements,
     };
-    times.makers = state.inputs.begin(&view.market, state.menus.delta());
+    times.makers = state.inputs.begin(|slot| state.menus.name(slot), state.menus.delta());
     let mut next_slot = 0;
     state.menus.require_inputs(
         &mut scoped,
@@ -924,7 +968,7 @@ fn prepare_at(
     // Pricing and arrival share the same contingent settlement coordinates.
     let mut active_only = CredalSet::vacuous();
     let t_fills = Instant::now();
-    let (fill_laws, refused) = fills.laws_indexed(view, &scoped, &forecast_delta, &books, &mut state.fills, &evidence.routes)?;
+    let (fill_laws, refused) = fills.laws_indexed(snapshot, &scoped, &forecast_delta, &books, &mut state.fills, &evidence.routes)?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
@@ -938,7 +982,7 @@ fn prepare_at(
     let zstar_history = evidence.zstar_reads.and_then(|r| r.citation);
     let (zstar, crossing) = match evidence.zstar_reads {
         Some(source) if evidence.sleeves.is_active(Sleeve::ZStarLatent) =>
-            source.applicable(view, issued.monotonic_ns, evidence.disputes),
+            source.applicable(snapshot, issued.monotonic_ns, evidence.disputes),
         Some(_) | None => (Vec::new(), None),
     };
     state.forecast_deadline.0 = state.forecast_deadline.0.into_iter().chain(crossing).min();
@@ -946,7 +990,7 @@ fn prepare_at(
     // Retained reward and adverse fills refer to the same exposure horizon.
     let t_rewards = Instant::now();
     let (reward_laws, refused) = rewards.laws(
-        view, &scoped, fills, &at_ns, state.menus.admission(), &mut state.rewards,
+        snapshot, &scoped, fills, &at_ns, state.menus.admission(), &mut state.rewards,
     )?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
@@ -992,7 +1036,7 @@ fn prepare_at(
     let semantic_lowered_claims = evidence.semantic_delta.lowered_claims;
     let system_one = lowered_summary(&evidence.census, &evidence.totals, lowered, branch_laws + active_only.laws.len() + zstar_law_count);
     let sleeves = evidence.sleeves.clone();
-    let realized_cash = sleeves.realized_cash(&view.view);
+    let realized_cash = fold.realized_cash.clone();
     let series = evidence.obs.paths.len();
     let fill_kinds = fills.kinds().len();
     let unmeasured = fills.unmeasured;
@@ -2211,9 +2255,71 @@ impl ValuationJob {
 }
 
 struct Portfolio {
-    answers: std::sync::mpsc::Receiver<Result<bool, String>>,
+    answers: std::sync::mpsc::Receiver<Answered>,
     searching: Option<Search>,
     last_decided_cut: u64,
+    /// When the last priced menu's books and forecast next change, once the worker answered.
+    deadlines: Option<Vec<(Option<u64>, Option<u64>)>>,
+    /// The worker's funding state, whose background refinement wakes the fold thread. A reset
+    /// worker answers with its new one.
+    funding: Arc<desk::outcome::joint::FundingState>,
+}
+
+/// One valuation the fold thread hands the pricing worker: the snapshot of the tradable
+/// projection at its cut, the evidence read beside it, and how the decision was issued.
+struct PricingJob {
+    fold: Fold,
+    evidence: Evidence,
+    zstar: Option<zstar::Snapshot>,
+    market: market::Read,
+    cursor: PolicyCursor,
+    chain: [u8; 32],
+    ledger: Ledger,
+    change: Arc<conditional::Change>,
+    issue: PricingCut,
+    reaction: reaction::Snapshot,
+    refresh: Duration,
+}
+
+/// The worker's answer: whether a decision went out, and when the priced menu's books and its
+/// forecast next change.
+struct Answered {
+    decided: Result<bool, String>,
+    deadlines: Vec<(Option<u64>, Option<u64>)>,
+    funding: Arc<desk::outcome::joint::FundingState>,
+}
+
+impl PricingJob {
+    /// Price the snapshot and search it, on the pricing worker. The fold thread waits for none
+    /// of it, and takes its next snapshot once this one is dropped.
+    fn price(
+        self,
+        economic: &mut EconomicState,
+        compiler: &mut Compiler,
+        kinds: &mut BTreeMap<String, u64>,
+        submit: &Arc<(Mutex<SubmitterSlot>, Condvar)>,
+        publication: &mut intake::markets::Markets,
+    ) -> Answered {
+        let Self { fold, evidence, zstar, market, cursor, chain, ledger, change, issue, mut reaction, refresh } = self;
+        let mut read = evidence.as_ref();
+        read.cursor = Some(cursor);
+        read.market = Some(market);
+        read.zstar_reads = zstar.as_ref();
+        let prepared = prepare_at(
+            &fold, compiler, read, kinds, chain, &ledger, 0, Some(change), None, economic,
+            Some((&mut reaction, refresh)),
+        );
+        let deadlines = vec![economic.menus.next_deadline(), economic.forecast_deadline];
+        // The snapshot goes before the search runs and before the answer: the fold thread steps
+        // the projection in place only once no reader holds it.
+        drop(fold);
+        let decided = match prepared {
+            Ok(Some(work)) => dispatch(submit, ValuationJob { work, issue, snapshot: reaction }.complete(publication)),
+            Ok(None) => Ok(false),
+            Err(reason) => dispatch(submit, issue.finish(Err(reason))),
+        };
+        Answered { decided, deadlines, funding: Arc::clone(&economic.funding) }
+    }
 }
 
 impl Portfolio {
@@ -2237,9 +2343,11 @@ impl Portfolio {
                 }
             }
         };
-        if answered? {
+        if answered.decided? {
             self.last_decided_cut = search.cut;
         }
+        self.deadlines = Some(answered.deadlines);
+        self.funding = answered.funding;
         self.searching = None;
         Ok(())
     }
@@ -2469,7 +2577,6 @@ struct InputTimes {
 }
 
 struct InputContext<'a> {
-    market: &'a view::Market,
     books: &'a BookIndex,
     fixings: &'a Fixings,
     dependencies: &'a BTreeMap<(String, Key), Vec<QuoteGuard>>,
@@ -2552,7 +2659,7 @@ impl InputTimes {
         leg: &desk::outcome::Leg,
         joint: bool,
     ) -> Result<(), String> {
-        let InputContext { market, books, fixings, dependencies, issued, replacements } = *context;
+        let InputContext { books, fixings, dependencies, issued, replacements } = *context;
         let at = issued.monotonic_ns;
         let native = match &leg.quote {
             Some(quote) => self.oldest(quote.oldest_input_ns, &quote.guards, at)?,
@@ -2573,7 +2680,7 @@ impl InputTimes {
         }
         if leg.quote.is_none() && !leg.mode.immediate() {
             if !self.makers.contains_key(key) {
-                let (bid, ask) = books.touch(market, key).ok_or("maker lacks priced book")?;
+                let (bid, ask) = books.touch(key).ok_or("maker lacks priced book")?;
                 Arc::get_mut(&mut self.makers).ok_or("maker snapshot already issued")?
                     .insert(key.clone(), MakerTouch { bid: bid.clone(), ask: ask.clone() });
             }
@@ -2750,7 +2857,11 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         .map_err(|e| format!("ring: {e}"))?;
     let reactor = reaction::Handle::start(&tape, &ring, follower.writer())?;
     let mut snapshot = reactor.snapshot(&ring)?;
-    let mut economic = EconomicState::default();
+    // The fold thread's half of the economy. The pricing worker owns the other half.
+    let mut folding = Folding::default();
+    let mut fold_compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(blobs.clone())));
+    let economic = EconomicState::default();
+    let funding = Arc::clone(&economic.funding);
     let mut tally = Tally::new(Meaning::subscribe(&tape)?)?;
     if state_path.exists() {
         let seed = load_seed_evidence(&state_path)?;
@@ -2823,24 +2934,26 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             })
             .map_err(|e| format!("the submitter's thread: {e}"))?;
     }
-    let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(blobs.clone())));
-    let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    // A single worker owns the global search. There is no pending queue
-    // of stale valuations. The next job takes the newest coherent cut.
-    let (schedule, jobs) = std::sync::mpsc::sync_channel::<ValuationJob>(1);
+    // The pricing worker owns all of pricing and the search: the compiler, the economic caches
+    // and the kinds. It takes one snapshot at a time, newest first, and never blocks the fold.
+    let (schedule, jobs) = std::sync::mpsc::sync_channel::<PricingJob>(1);
     let (send_result, answers) = std::sync::mpsc::sync_channel(1);
-    let mut portfolio = Portfolio { answers, searching: None, last_decided_cut: 0 };
+    let mut portfolio = Portfolio { answers, searching: None, last_decided_cut: 0, deadlines: None, funding };
     // Use a separate handle to the live writer for attachment and
     // priming. No historical overlay or portfolio poll stands between
     // a completed solve and the custody submitter.
     let mut publication = intake::markets::Markets::open(&ring).map_err(|e| e.to_string())?;
     let submit = Arc::clone(&slot);
+    let worker_bodies = desk::tape_bodies(blobs.clone());
     std::thread::Builder::new()
         .name("portfolio".into())
         .spawn(move || {
+            let mut economic = economic;
+            let mut compiler = Compiler::default().with_bodies(Some(worker_bodies));
+            let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
             while let Ok(job) = jobs.recv() {
-                let done = dispatch(&submit, job.complete(&mut publication));
-                if send_result.send(done).is_err() {
+                let answer = job.price(&mut economic, &mut compiler, &mut kinds, &submit, &mut publication);
+                if send_result.send(answer).is_err() {
                     break;
                 }
             }
@@ -2908,6 +3021,11 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
         }
         let terminal = until == Some(tally.cut);
+        if let Some(deadlines) = portfolio.deadlines.take() {
+            let mut all = deadlines;
+            all.push(folding.bankroll.next_deadline());
+            wake = ValuationWake::priced(&all);
+        }
         let (submitter_idle, cursor) = {
             let mut guard = lock.lock().map_err(|_| "the submitter lock is poisoned")?;
             if let Some(reason) = &guard.stopped {
@@ -2984,24 +3102,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         if let Some(reader) = &mut zstar_tailer {
             wake.pending |= reader.refresh(tally.cut)?;
         }
-        wake.pending |= economic.funding.take_improvement();
-        // Prepare from the previously delivered books while the market
-        // lane keeps advancing. The one overlay below consumes the new
-        // evidence and supplies the actual valuation clock. A first wake
-        // discovered in that overlay goes straight to exact preparation.
-        if paired && submitter_idle && portfolio.searching.is_none() && standby.is_none()
-            && wake.due(tape::clock::now())
-        {
-            let (provisional, changed) = economic.freeze_books(
-                follower.market_mut(), tally.cut, std::mem::take(&mut tally.reset_market),
-            );
-            pulse.stage(pulse::Stage::Warming);
-            snapshot.refresh(&follower.folded().market, &mut market.source, &provisional.clocks, &changed)?;
-            let clock = tape::clock::now();
-            economic.warm(follower.folded(), &mut compiler, view::Stamp {
-                wall_ns: clock.wall_ns, monotonic_ns: clock.monotonic_ns,
-            }, &provisional)?;
-        }
+        wake.pending |= portfolio.funding.take_improvement();
         pulse.stage(pulse::Stage::Draining);
         let changed_market = market.drain(&mut follower, &mut tally)?;
         let observed = tape::clock::now();
@@ -3009,13 +3110,13 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         // Index actual new receipts while solving or awaiting custody.
         // The old snapshot still owns its priced inputs and issuance chain.
         // Draining here neither consumes a wake nor advances the WAL read.
-        if (portfolio.searching.is_some() || !submitter_idle)
-            && (changed_market || tally.cut != before_drain || tally.reset_market)
-        {
-            let (books, changed) = economic.freeze_books(
+        // Every drain reaches the clocks, the bankroll and the projection, whether or not the
+        // worker is busy: the projection accumulates until the worker takes its next snapshot.
+        if changed_market || tally.cut != before_drain || tally.reset_market {
+            let (clocks, changed) = folding.observe(
                 follower.market_mut(), tally.cut, std::mem::take(&mut tally.reset_market),
             );
-            snapshot.advance(&follower.folded().market, &mut market.source, &books.clocks, &changed)?;
+            snapshot.advance(&follower.folded().market, &mut market.source, &clocks, &changed)?;
         }
         if submitter_idle && portfolio.searching.is_none() && standby.is_none() {
             attachment.maintain(&follower, &tally, market, &ledger)?;
@@ -3066,57 +3167,49 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             );
             return Ok(());
         }
+        // No search is running, so the worker has dropped every snapshot it read: one still
+        // held would leave the projection unable to step, and no valuation would follow.
+        if !folding.ready() {
+            return Err("a pricing snapshot outlived its valuation".into());
+        }
         if paired && submitter_idle && wake.due(observed) {
             pulse.stage(pulse::Stage::Pricing);
             let started = Instant::now();
             let cut = follower.view().cut_u64();
-            let zstar_reads = zstar_tailer.as_ref().map(zstar::Live::current);
             let read = market.read_drained(&tally, observed)?;
+            let custody = follower.view().last_stamp().ok_or("decision without a receipt stamp")?;
             let refreshing = Instant::now();
-            let (frozen_books, changed) = economic.freeze_books(
-                follower.market_mut(),
-                cut,
-                std::mem::take(&mut tally.reset_market),
+            let (clocks, changed) = folding.observe(
+                follower.market_mut(), cut, std::mem::take(&mut tally.reset_market),
             );
-            snapshot.refresh(&follower.folded().market, &mut market.source, &frozen_books.clocks, &changed)?;
+            snapshot.refresh(&follower.folded().market, &mut market.source, &clocks, &changed)?;
             let refresh = refreshing.elapsed();
-            let change = Arc::new(conditional::Change::default());
-            let prepared = tally.borrow_evidence(zstar_reads).and_then(|mut evidence| {
-                evidence.cursor = Some(cursor);
-                evidence.market = Some(read);
-                prepare_at(
-                    follower.folded(),
-                    &mut compiler,
-                    evidence,
-                    &mut kinds,
-                    chain,
-                    &ledger,
-                    0,
-                    Some(Arc::clone(&change)),
-                    None,
-                    &mut economic,
-                    frozen_books,
-                    Some((&mut snapshot, refresh)),
-                )
-            });
+            let issue = PricingCut { cut, started, seed: FrozenSeed::capture(&tally, chain) };
             // A failed or unfunded read cannot rearm a spent timer. Only
             // deadlines computed for the new menu describe future work.
             wake = ValuationWake::default();
-            match prepared {
-                Ok(Some(work)) => {
-                    wake = ValuationWake::priced(&[
-                        economic.menus.next_deadline(),
-                        economic.forecast_deadline,
-                        economic.bankroll.next_deadline(),
-                    ]);
-                    let issue = PricingCut { cut, started, seed: FrozenSeed::capture(&tally, chain) };
-                    schedule.send(ValuationJob { work, issue, snapshot: snapshot.publication() })
-                        .map_err(|_| "portfolio worker stopped")?;
-                    portfolio.searching = Some(Search { cut, change });
-                }
-                Ok(None) => wake = ValuationWake::priced(&[economic.bankroll.next_deadline()]),
+            let frozen = read.at(custody).and_then(|issued| {
+                folding.freeze(follower.folded(), &mut fold_compiler, issued, &tally.sleeves)
+            });
+            match frozen {
+                Ok(Some(fold)) => match tally.evidence() {
+                    Ok(evidence) => {
+                        let change = Arc::new(conditional::Change::default());
+                        schedule.send(PricingJob {
+                            fold, evidence,
+                            zstar: zstar_tailer.as_ref().map(|reader| reader.current().clone()),
+                            market: read, cursor, chain, ledger: ledger.clone(),
+                            change: Arc::clone(&change), issue,
+                            reaction: snapshot.publication(), refresh,
+                        }).map_err(|_| "portfolio worker stopped")?;
+                        portfolio.searching = Some(Search { cut, change });
+                    }
+                    Err(reason) => {
+                        dispatch(&slot, issue.finish(Err(reason)))?;
+                    }
+                },
+                Ok(None) => wake = ValuationWake::priced(&[folding.bankroll.next_deadline()]),
                 Err(reason) => {
-                    let issue = PricingCut { cut, started, seed: FrozenSeed::capture(&tally, chain) };
                     dispatch(&slot, issue.finish(Err(reason)))?;
                 }
             }
@@ -3222,6 +3315,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     // The next decision is due once the tape's clock has passed the last one's time plus what it
     // took to make: as often as deciding allows, as it would have run live.
     let mut economic = EconomicState::default();
+    let mut folding = Folding::default();
     let mut due_ns = Q::zero();
     let mut decided = 0u64;
     let mut unfunded = 0u64;
@@ -3273,15 +3367,19 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         let started = Instant::now();
         let zstar_reads = zstar_tailer.as_mut().map(|t| t.poll(view.cut_u64())).transpose()?;
         let cut = view.cut_u64();
-        let (books, _) = economic.freeze_books(
-            &mut fold.folded_mut().market,
-            cut,
-            std::mem::take(&mut tally.reset_market),
-        );
+        folding.observe(&mut fold.folded_mut().market, cut, std::mem::take(&mut tally.reset_market));
         let view = fold.folded();
         let made = tally.borrow_evidence(zstar_reads).and_then(|evidence| {
+            let custody = view.last_stamp().ok_or("decision without a receipt stamp")?;
+            let issued = match evidence.market.as_ref() {
+                Some(read) => read.at(custody)?,
+                None => custody,
+            };
+            let Some(frozen) = folding.freeze(view, &mut compiler, issued, evidence.sleeves)? else {
+                return Ok(None);
+            };
             prepare_at(
-                view,
+                &frozen,
                 &mut compiler,
                 evidence,
                 &mut kinds,
@@ -3291,7 +3389,6 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 Some(Arc::new(conditional::Change::shadow(started))),
                 None,
                 &mut economic,
-                books,
                 None,
             )?
             .map(|work| work())
@@ -4196,6 +4293,8 @@ mod tests {
                 answers,
                 searching: Some(Search { cut, change: Arc::default() }),
                 last_decided_cut: 0,
+                deadlines: None,
+                funding: Arc::default(),
             };
             let (mut after, mut continued, mut resumed_feed) =
                 attachment::verify_recorded_attachment(dir, &ring, &follower, &tally, &feed)?;
@@ -4219,7 +4318,8 @@ mod tests {
             // Even an interrupted answer carries precisely the issued read.
             assert_ne!(tally.prediction.market_cursor(), original_market);
             let result = issue.finish(Err("interrupted".into()));
-            answer.send(Ok(result.made.is_ok())).map_err(|_| "missing search receiver")?;
+            answer.send(Answered { decided: Ok(result.made.is_ok()), deadlines: Vec::new(), funding: Arc::default() })
+                .map_err(|_| "missing search receiver")?;
             pending.ready(&tally, false)?;
             assert!(pending.searching.is_none());
             assert_eq!(pending.last_decided_cut, 0);
@@ -4383,14 +4483,16 @@ mod tests {
         })?;
         if gap_mode == Some(false) && !tamper_digest && !use_catalog {
             let mut retained = EconomicState::default();
+            let mut folding = Folding::default();
             for (reset, stop) in [(true, None), (false, Some(0)), (false, None), (true, None)] {
-                let (provisional, _) = retained.freeze_books(follower.market_mut(), cut, reset);
-                let stamp = follower.folded().last_stamp().ok_or("missing provisional clock")?;
-                retained.warm(follower.folded(), &mut compiler, stamp, &provisional)?;
-                drop(provisional);
-                let (books, _) = retained.freeze_books(follower.market_mut(), cut, false);
+                folding.observe(follower.market_mut(), cut, reset);
+                // A replayed read issues at its custody stamp, as decide_at's does.
+                let issued = follower.folded().last_stamp().ok_or("missing provisional clock")?;
+                let frozen = folding
+                    .freeze(follower.folded(), &mut compiler, issued, &evidence.sleeves)?
+                    .expect("funded retained fold");
                 let warm = prepare_at(
-                    follower.folded(),
+                    &frozen,
                     &mut compiler,
                     evidence.as_ref(),
                     &mut BTreeMap::new(),
@@ -4400,9 +4502,9 @@ mod tests {
                     None,
                     stop,
                     &mut retained,
-                    books,
                     None,
                 )?.expect("funded retained read")()?;
+                drop(frozen);
                 let cold = decide_at(
                     follower.folded(),
                     &mut Compiler::default().with_bodies(Some(desk::tape_bodies(blobs.clone()))),
@@ -4482,6 +4584,8 @@ mod tests {
                 answers,
                 searching: Some(Search { cut, change: Arc::default() }),
                 last_decided_cut: 0,
+                deadlines: None,
+                funding: Arc::default(),
             };
             let issue = || PricingCut { cut, started: Instant::now(), seed: FrozenSeed::capture(&tally, chain) };
             let mut answer = Some(issue().finish(Ok(made)));
@@ -4501,7 +4605,7 @@ mod tests {
                 dir, follower.take_replica(), cut + 1, &mut tally, &mut prefix,
                 |state, _| {
                     if let Some(answer) = answer.take() {
-                        tx.send(dispatch(&slot, answer)).map_err(|_| "answer receiver lost")?;
+                        tx.send(Answered { decided: dispatch(&slot, answer), deadlines: Vec::new(), funding: Arc::default() }).map_err(|_| "answer receiver lost")?;
                         // The submitter already has the exact answer. The
                         // reader has not polled its completion even once.
                         assert!(portfolio.searching.is_some());
@@ -4532,7 +4636,7 @@ mod tests {
             assert!(tally.cut > cut);
             assert_ne!(chain, prefix);
             portfolio.searching = Some(Search { cut, change: Arc::default() });
-            tx.send(dispatch(&slot, delayed)).map_err(|_| "answer receiver lost")?;
+            tx.send(Answered { decided: dispatch(&slot, delayed), deadlines: Vec::new(), funding: Arc::default() }).map_err(|_| "answer receiver lost")?;
             portfolio.ready(&tally, true)?;
             let delayed = slot.0.lock().unwrap().pending.take().ok_or("missing delayed answer")?;
             assert!(delayed.made.is_err());
@@ -5470,7 +5574,7 @@ mod tests {
         let dependencies: BTreeMap<(String, Key), Vec<QuoteGuard>> = BTreeMap::new();
         let replacements: BTreeMap<(String, Key), Vec<&ConditionalLaw>> = BTreeMap::new();
         let read = |ns| InputContext {
-            market: &folded.market, books: &books, fixings: &fixings, dependencies: &dependencies,
+            books: &books, fixings: &fixings, dependencies: &dependencies,
             issued: view::Stamp { monotonic_ns: ns, wall_ns: ns }, replacements: &replacements,
         };
         let window = validity_ns(true);

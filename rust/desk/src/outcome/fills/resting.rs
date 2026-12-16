@@ -2,12 +2,9 @@
 //! prints as evidence about that flow, never as fills of our own order.
 use super::{q_f64, Side, Trials};
 use crate::outcome::{bootstrap::print_probability, sleeve::u64_to_f64, Leg};
-use exact::{
-    name::{Agreement, Scoped},
-    num::{Cmp, Q},
-};
+use exact::num::{Cmp, Q};
 use std::collections::BTreeMap;
-use view::{Folded, Key};
+use view::Key;
 
 #[derive(Clone, Default)]
 struct Volume {
@@ -94,13 +91,14 @@ impl Flow {
         [true, false].iter().any(|&buy| self.prices.contains_key(&(name.0.clone(), name.1.clone(), buy)))
     }
 
-    pub fn contact(&self, view: &Folded, leg: &Leg, now: view::Stamp) -> Option<Contact> {
+    pub fn contact(&self, snapshot: &crate::outcome::menu::PricingSnapshot, leg: &Leg, now: view::Stamp) -> Option<Contact> {
         let buy = leg.side == Side::Buy;
         let prices = self
             .prices
             .get(&(leg.origin.clone(), leg.listing.clone(), buy))?;
-        let listing = Agreement::of(Scoped::of(&leg.listing.0, &leg.listing.1));
-        let book = view.market.book(&leg.origin, &listing)?;
+        let name = (leg.origin.clone(), leg.listing.clone());
+        let cell = snapshot.index.cell(&name)?;
+        let book = cell.book.as_ref()?;
         let mut volume = Volume::default();
         let crosses = |price: &Q| match price.compare(&leg.limit) {
             Cmp::Less => buy,
@@ -135,7 +133,11 @@ impl Flow {
         }
         // A full-fill floor uses no more future time than the flow
         // observed. Do not extrapolate today's rate to an annual expiry.
-        let ns = match view.scheduled_trading_close(&listing) {
+        let close = match snapshot.listing(&name) {
+            Some(listing) => listing.scheduled_trading_close(),
+            None => view::state::ScheduledTradingClose::Absent,
+        };
+        let ns = match close {
             view::state::ScheduledTradingClose::Declared(t) => {
                 q_f64(&t.ticks_ns().to_q().sub(&Q::from_u64(now.wall_ns))).min(elapsed)
             }

@@ -152,9 +152,12 @@ struct Touch {
     monotonic_ns: u64,
 }
 
-fn touch(market: &view::Market, origin: &str, instrument: &Agreement) -> Option<Touch> {
-    let book = market.book(origin, instrument);
-    let top = market.top(origin, instrument);
+fn touch(source: &dyn super::Source, origin: &str, instrument: &Agreement) -> Option<Touch> {
+    touch_cell(source.cell_of(origin, instrument)?, origin, instrument)
+}
+
+fn touch_cell(cell: &view::market::Cell, origin: &str, instrument: &Agreement) -> Option<Touch> {
+    let (book, top) = (cell.book.as_ref(), cell.top.as_ref());
     let (bid, ask, cut, stamp) = match (book, top) {
         (Some(b), t) if t.is_none_or(|q| q.cut <= b.cut) => {
             (b.bids.first()?, b.asks.first()?, b.cut, b.updated_at)
@@ -309,7 +312,7 @@ impl Anchors {
         let mut out = Self::default();
         if let Some(m) = market {
             for cell in m.cells() {
-                if let Some(t) = touch(m, &cell.origin, &cell.listing) {
+                if let Some(t) = touch_cell(cell, &cell.origin, &cell.listing) {
                     if t.bid > 0.0 {
                         // classified(wire_fact): arithmetic midpoint coefficient
                         let half = 0.5_f64;
@@ -1009,7 +1012,7 @@ impl Public {
         self.record_at(
             |(origin, key)| {
                 let id = Agreement::of(Scoped::of(&key.0, &key.1));
-                let t = touch(&view.market, origin, &id)?;
+                let t = touch(view, origin, &id)?;
                 // classified(wire_fact): arithmetic midpoint coefficient
                 let half = 0.5_f64;
                 (t.bid > 0.0).then_some(Midpoint {
@@ -1335,7 +1338,7 @@ impl Public {
 
     pub(super) fn indexed_market<'a>(
         &'a self,
-        view: &'a Folded,
+        view: &'a dyn super::Source,
         units: &'a BTreeMap<Series, UnitSpec>,
         surfaces: Arc<Surfaces>,
     ) -> Market<'a> {
@@ -1353,7 +1356,7 @@ impl Public {
 type LeadKey = (Series, i64, u64, (i64, i64), u64, bool);
 
 pub(super) struct Market<'a> {
-    pub(super) view: &'a Folded,
+    pub(super) view: &'a dyn super::Source,
     public: &'a Public,
     units: &'a BTreeMap<Series, UnitSpec>,
     surfaces: Arc<Surfaces>,
@@ -1584,7 +1587,6 @@ impl Market<'_> {
         let start = (series.publisher.clone(), q.clone(), String::new());
         let tick = self
             .view
-            .market
             .stream_ticks()
             .range(start..)
             .take_while(|((p, k, _), _)| *p == series.publisher && *k == q)
@@ -1626,7 +1628,7 @@ impl Market<'_> {
                 return;
             }
             let instrument = Agreement::of(Scoped::of(&key.0, &key.1));
-            let Some(t) = touch(&self.view.market, origin, &instrument) else {
+            let Some(t) = touch(self.view, origin, &instrument) else {
                 return;
             };
             if b.reference_ms != law.reference_ms
@@ -1727,7 +1729,7 @@ impl Market<'_> {
                     }
                     Source::Book(origin, key) => {
                         let instrument = Agreement::of(Scoped::of(&key.0, &key.1));
-                        let Some(t) = touch(&self.view.market, origin, &instrument) else {
+                        let Some(t) = touch(self.view, origin, &instrument) else {
                             continue;
                         };
                         if t.cut != prediction.source.cut || t.bid <= 0.0 {

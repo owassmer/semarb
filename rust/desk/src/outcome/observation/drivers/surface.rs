@@ -1,7 +1,7 @@
 //! Interpolate total variance in forward log-moneyness and time. Indicative IV
 //! marks are predictors only. Never treat them as executable options or a
 //! risk-neutral measure which certifies a physical payout probability.
-use super::{instant_ns, q_f64, BTreeMap, Folded, GuardSource, Key, Law, QuoteGuard, YEAR};
+use super::{instant_ns, q_f64, BTreeMap, GuardSource, Key, Law, QuoteGuard, YEAR};
 use exact::{
     schema::{Param, ParamValue},
     unit::{Denominator, Dimension},
@@ -243,11 +243,11 @@ impl Surfaces {
     /// A vanished label invalidates its former subject and quote relations.
     pub fn update(
         &mut self,
-        view: &Folded,
+        view: &dyn crate::outcome::observation::Source,
         sources: &BTreeSet<Source>,
         listings: &BTreeSet<Key>,
     ) -> (BTreeSet<Pair>, BTreeSet<Vec<u8>>) {
-        let ticks = view.market.stream_ticks();
+        let ticks = view.stream_ticks();
         let mut dirty = BTreeSet::new();
         let mut labels = BTreeSet::new();
         for (party, quantity) in sources {
@@ -342,10 +342,10 @@ impl Surfaces {
         (pairs, labels)
     }
 
-    fn instrument(&self, view: &Folded, key: &Key) -> Option<(Slice, Node)> {
+    fn instrument(&self, view: &dyn crate::outcome::observation::Source, key: &Key) -> Option<(Slice, Node)> {
         let mut instrument = Instrument::default();
         for id in self.instruments.get(key)? {
-            let tick = view.market.stream_ticks().get(id)?;
+            let tick = view.stream_ticks().get(id)?;
             let (Ok(who), Ok(measure)) = (
                 std::str::from_utf8(tick.party.id().code()),
                 std::str::from_utf8(tick.quantity.id().registry()),
@@ -388,8 +388,8 @@ impl Surfaces {
         }
         let subject = exact::name::Agreement::of(exact::name::Scoped::of(&key.0, &key.1));
         let listing = view.listing(&subject)?;
-        let params = listing.params;
-        let Some(ParamValue::Instant { value }) = field(&params, b"expiration") else {
+        let params = &listing.params;
+        let Some(ParamValue::Instant { value }) = field(params, b"expiration") else {
             return None;
         };
         let Ok(expiry) =
@@ -398,12 +398,12 @@ impl Surfaces {
             return None;
         };
         let (Some(base), Some(counter)) = (
-            asset_code(&params, b"base currency"),
-            asset_code(&params, b"counter currency"),
+            asset_code(params, b"base currency"),
+            asset_code(params, b"counter currency"),
         ) else {
             return None;
         };
-        let node = Node::of(instrument, &params)?;
+        let node = Node::of(instrument, params)?;
         Some((((base, counter), expiry), node))
     }
 

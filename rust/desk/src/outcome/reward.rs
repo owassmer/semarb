@@ -42,7 +42,7 @@ use super::{
     credal::{Accrual, CredalSet, Law, OrderRef},
     observation::{down, q_f64, up},
     sleeve::u64_to_f64,
-    menu::{BookIndex, Scoped},
+    menu::Scoped,
 };
 use chrono::{DateTime, LocalResult, TimeZone};
 use exact::{
@@ -739,12 +739,12 @@ fn spread_tier(bid: Option<&Q>, ask: Option<&Q>, tick: &PosQ) -> Option<u8> {
 }
 
 type ReserveStep = (PosQ, Option<Q>);
-type VenueGrid = (PosQ, Option<ReserveStep>);
+pub(crate) type VenueGrid = (PosQ, Option<ReserveStep>);
 
 /// Declarative per-contract reserve quantum (`balance_grid / least_fill`) when coarser than
 /// `price_tick` (e.g. Kalshi's `$0.0001 / 0.01 = $0.01` ceil-to-cent reserve step over `$0.001`
 /// sub-cent ticks, `#2869`).
-fn reserve_step_for_terms(terms: &view::ResolvedVenueTerms) -> Option<ReserveStep> {
+pub(crate) fn reserve_step_for_terms(terms: &view::ResolvedVenueTerms) -> Option<ReserveStep> {
     let step_q = terms.balance_grid.to_q().over(Sign::Pos, &terms.least_fill);
     if step_q.compare(&terms.price_tick.to_q()) == Cmp::Greater {
         positive(&step_q).map(|step| (step, terms.full_payout.clone()))
@@ -1879,7 +1879,8 @@ impl Rewards {
     /// by `(origin, market, buy)`. `Scoped::from_view` includes these beside `[touch, touch + 1 tick]`
     /// sized to the pool's concave efficiency knee `S / m` rather than saturating a thin pool with
     /// 100% of cash.
-    pub fn anchors(&self, view: &Folded, books: &BookIndex, at: &UtcInstant, issued_ns: u64, index: &mut RewardIndex) -> Anchors {
+    pub fn anchors(&self, snapshot: &super::menu::PricingSnapshot, at: &UtcInstant, issued_ns: u64, index: &mut RewardIndex) -> Anchors {
+        let books = &*snapshot.index;
         let now = &at.ticks_ns().to_q();
         let mut out = Anchors::default();
         let per_second = PosQ::whole(PosMag::from_u64(NS_PER_SECOND).expect("positive seconds"));
@@ -1895,14 +1896,14 @@ impl Rewards {
         let build = |chunk: &[(&Key, &Vec<Key>, usize)], _: &mut ()| {
             let mut rows = Vec::new();
             for &(market, ids, slot) in chunk {
-                let cell = &view.market.cells()[slot];
+                let Some(cell) = books.cell_at(slot) else { continue };
                 let book = cell.book.as_ref().expect("eligible full book");
                 let grid = std::cell::OnceCell::new();
                 for id in ids {
                     let Some(program) = self.programs.get(id) else { continue };
                     let Some((_, _, end)) = program.window_at(now) else { continue };
                     let key = (slot, id.clone());
-                    let Some(grid) = grid.get_or_init(|| Self::venue_grid(view, &cell.origin, &cell.listing, at)) else {
+                    let Some(grid) = grid.get_or_init(|| snapshot.grid(&(cell.origin.clone(), market.clone()))) else {
                         rows.push((market.clone(), program.asset.clone(), key, None));
                         continue;
                     };
@@ -1929,7 +1930,7 @@ impl Rewards {
             out.assets.entry(market.clone()).or_default().insert(asset);
             let Some((pair, quotes, reused)) = row else { continue };
             unchanged += usize::from(reused);
-            let origin = &view.market.cells()[key.0].origin;
+            let Some(origin) = books.cell_at(key.0).map(|cell| &cell.origin) else { continue };
             next.insert(key, pair);
             for (buy, quote) in quotes {
                 let entry = out.quotes.entry((origin.clone(), market.clone(), buy)).or_default();
@@ -1947,7 +1948,7 @@ impl Rewards {
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
             eprintln!("anchor_pairs {}", serde_json::json!({
                 "books_visited": visited, "program_markets": self.of_market.len(), "matched_books": markets.len(),
-                "cut": view.cut_u64(), "visited": next.len(), "invalidated": prior.len() - unchanged,
+                "cut": snapshot.cut, "visited": next.len(), "invalidated": prior.len() - unchanged,
                 "recomputed": next.len() - unchanged, "unchanged": unchanged,
             }));
         }
@@ -1960,7 +1961,7 @@ impl Rewards {
     /// duration. Count adverse contact directly on this horizon.
     pub fn laws(
         &self,
-        view: &Folded,
+        snapshot: &super::menu::PricingSnapshot,
         scoped: &Scoped,
         fills: &super::fills::Fills,
         now: &Q,
@@ -2012,10 +2013,8 @@ impl Rewards {
                     };
                     let buy = leg.side == Side::Buy;
                     let display = displays.entry((&leg.origin, &leg.listing)).or_insert_with(|| {
-                        let listing = exact::name::Agreement::of(exact::name::Scoped::of(
-                            &leg.listing.0, &leg.listing.1,
-                        ));
-                        view.market.book(&leg.origin, &listing).map(|book| Display {
+                        let name = (leg.origin.clone(), leg.listing.clone());
+                        snapshot.index.cell(&name).and_then(|cell| cell.book.as_ref()).map(|book| Display {
                             levels: std::sync::Arc::new((book.bids.clone(), book.asks.clone())),
                             book,
                             walks: BTreeMap::new(),
@@ -2130,7 +2129,7 @@ impl Rewards {
                         continue;
                     }
                     let tail_price = is_tail_price(&leg.limit, &tick);
-                    let contact = fills.contact(view, leg, menu.at).map(|p| up(p.any));
+                    let contact = fills.contact(snapshot, leg, menu.at).map(|p| up(p.any));
                     let single = match active.as_slice() {
                         [(_, _, left, credited)] => Some((left, credited)),
                         _ => None,
@@ -2765,7 +2764,7 @@ mod tests {
             (10_001, 1500, 101, 20),
         ] {
             revision += 1;
-            let (scoped, _, leg) = one_quote(lots);
+            let (scoped, bankroll, leg) = one_quote(lots);
             let wall_ns = seconds * NS_PER_SECOND;
             view.market.snapshot(
                 &leg.origin, 1, &listing, exact::schema::BookExtent::Full,
@@ -2778,8 +2777,10 @@ mod tests {
             let edit = AdmissionDelta {
                 parent: Some(revision - 1), revision, len: scoped.menus.len(), changed: [0].into(),
             };
+            let stamp = view::Stamp { wall_ns, monotonic_ns: wall_ns };
+            let snapshot = crate::outcome::menu::PricingSnapshot::cold(&view, Arc::new(bankroll), stamp).unwrap();
             let evaluate = |index: &mut RewardIndex| rewards.laws(
-                &view, &scoped, &Default::default(), &Q::from_u64(wall_ns), &edit, index,
+                &snapshot, &scoped, &Default::default(), &Q::from_u64(wall_ns), &edit, index,
             ).unwrap();
             let mut cold = RewardIndex::default();
             let (left, refusals) = evaluate(&mut maintained);

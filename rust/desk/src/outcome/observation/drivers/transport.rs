@@ -126,17 +126,17 @@ fn quote_side(qcode: &str, label: &str) -> Option<bool> {
 }
 
 impl Market<'_> {
-    fn quotes(&self, needed: &BTreeSet<Key>, index: &Projection) -> BTreeMap<Key, Vec<Indication>> {
+    fn quotes(&self, needed: &BTreeSet<Key>) -> BTreeMap<Key, Vec<Indication>> {
         let mut quotes = BTreeMap::<Key, Vec<Indication>>::new();
         if needed.is_empty() {
             return quotes;
         }
         for key in needed {
-            for &slot in index.slots.get(key).into_iter().flatten() {
-                let Some(cell) = self.view.market.cell(slot) else {
+            for slot in self.view.slots_of(key) {
+                let Some(cell) = self.view.cell_at(slot) else {
                     continue;
                 };
-                let Some(t) = touch(&self.view.market, &cell.origin, &cell.listing) else {
+                let Some(t) = touch(self.view, &cell.origin, &cell.listing) else {
                     continue;
                 };
                 quotes.entry(key.clone()).or_default().push(Indication {
@@ -171,7 +171,7 @@ impl Market<'_> {
         for tick in needed_by_code
             .keys()
             .flat_map(|label| self.surfaces.labeled(label))
-            .filter_map(|id| self.view.market.stream_ticks().get(id))
+            .filter_map(|id| self.view.stream_ticks().get(id))
         {
             let Some(targets) = needed_by_code.get(tick.stream_label.as_bytes()) else {
                 continue;
@@ -263,7 +263,7 @@ impl Market<'_> {
             })
             .flat_map(|factor| factor.claims.iter().map(claim_key))
             .collect();
-        let sources = self.quotes(&needed, index);
+        let sources = self.quotes(&needed);
         let mut unique = BTreeSet::new();
         for factor in factors {
             let Allowed::Rows(rows) = &factor.allowed else {
@@ -379,7 +379,7 @@ mod tests {
         let key = (b"polymarket-intl market".to_vec(), slug.as_bytes().to_vec());
         let prices = Public::default()
             .at(&folded, &BTreeMap::new())
-            .quotes(&BTreeSet::from([key.clone()]), &Projection::default());
+            .quotes(&BTreeSet::from([key.clone()]));
         let quote = &prices[&key][0];
         assert_eq!((quote.bid, quote.ask), (0.38, 0.39));
         assert_eq!(quote.guards.len(), 2);

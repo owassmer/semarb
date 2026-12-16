@@ -36,9 +36,10 @@ fn price(
     routes: &RoundTrips,
     index: &mut FillIndex,
 ) -> (Floors, BTreeMap<String, u64>) {
+    let snapshot = crate::outcome::menu::PricingSnapshot::of_market(view).unwrap();
     let evaluate = |index: &mut FillIndex| {
         let (laws, refusals) = fills
-            .price_orders(view, scoped, &BookIndex::at(view), index, routes, |_| true)
+            .price_orders(&snapshot, scoped, &snapshot.index, index, routes, |_| true)
             .unwrap();
         (rows(&laws), refusals)
     };
@@ -244,7 +245,7 @@ fn market_change_feed_and_tape_order_share_coverage_until_a_gap() {
     assert_eq!(full.digest(), split.digest());
     assert!(
         after
-            .touch(&fold.folded().market, &name)
+            .touch(&name)
             .unwrap()
             .0
             .as_ref()

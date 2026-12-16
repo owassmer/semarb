@@ -8,7 +8,6 @@ use crate::outcome::{
         Digest, Disputes, Publication,
     },
 };
-use exact::name::{Agreement, Scoped};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -20,7 +19,6 @@ use std::{
     sync::{mpsc, Arc},
 };
 use tape::blob::BlobStore;
-use view::Folded;
 
 type Id = (Digest, u64);
 fn reason(e: impl std::fmt::Display) -> String {
@@ -89,22 +87,21 @@ impl Snapshot {
     /// Return the earliest monotonic crossing with this valuation's reads.
     pub fn applicable(
         &self,
-        view: &Folded,
+        snapshot: &crate::outcome::menu::PricingSnapshot,
         now: u64,
         disputes: &Disputes,
     ) -> (Vec<Arc<Bound>>, Option<u64>) {
         let mut next: Option<u64> = None;
         let mut ready = Vec::new();
         for bound in self.supported(disputes) {
-            if bound.receipt >= view.cut_u64() || now >= bound.until {
+            if bound.receipt >= snapshot.cut || now >= bound.until {
                 continue;
             }
             let subject = &bound.order;
-            let listing = Agreement::of(Scoped::of(&subject.listing.0, &subject.listing.1));
-            if view.view.payout_fix(&listing).is_some()
-                || view
-                    .market
-                    .book(&subject.origin, &listing)
+            let name = (subject.origin.clone(), subject.listing.clone());
+            if snapshot.payout_fixed(&name)
+                || snapshot.index.cell(&name)
+                    .and_then(|cell| cell.book.as_ref())
                     .is_none_or(|b| b.cut != bound.book)
             {
                 continue;

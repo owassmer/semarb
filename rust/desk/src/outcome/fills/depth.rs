@@ -2,7 +2,7 @@
 //! every change as potentially adverse, since the change feed does not
 //! identify the volume removed behind the touch. The survival model and
 //! measured median response horizon are predictive inputs only.
-use super::{BookIndex, Folded, Key, RoundTrips, activity::Activity, down};
+use super::{BookIndex, Key, RoundTrips, activity::Activity, down};
 use crate::outcome::sleeve::u64_to_f64;
 use exact::{
     num::{Cmp, Q},
@@ -42,7 +42,6 @@ pub(super) struct Read {
 
 impl Read {
     pub(super) fn at(
-        view: &Folded,
         books: &BookIndex,
         activity: &Activity,
         routes: &RoundTrips,
@@ -61,7 +60,7 @@ impl Read {
                 })
             });
         Self {
-            levels: books.displayed(&view.market, name).cloned(),
+            levels: books.displayed(name).cloned(),
             exposure,
         }
     }

@@ -343,15 +343,19 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         assert!(book_breached(&sell, Some(bid), None));
     }
     let mut economic = crate::EconomicState::default();
+    let mut folding = crate::Folding::default();
     let book_key = (origin.to_owned(), view::scoped_key(listing.id()));
     let stream_key = (
         view::scoped_key(party.id()),
         view::scoped_key(quantity.id()),
     );
-    let (books, changed) = economic.freeze_books(&mut market, priced.cut, false);
+    let (books, changed) = freeze(&mut folding, &mut market, priced.cut);
     let mut delta = desk::outcome::menu::MenuDelta::default();
     delta.revision = 1;
-    let mut touches = economic.inputs.begin(&market, &delta);
+    let mut touches = {
+        let names = names(&market);
+        economic.inputs.begin(|slot| names.get(slot)?.as_ref(), &delta)
+    };
     let Event::BookSnapshot { listing: sibling_id, .. } = &sibling else { panic!() };
     let peer_key = (origin.to_owned(), view::scoped_key(sibling_id.id()));
     for key in [&book_key, &peer_key] {
@@ -361,7 +365,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         }).unwrap();
     }
     assert_eq!(economic.inputs.reads, 1);
-    let (bid, ask) = books.touch(&market, &book_key).unwrap();
+    let (bid, ask) = books.touch(&book_key).unwrap();
     assert!(bid == &external.bid);
     assert!(ask == &external.ask);
     Arc::get_mut(&mut touches).unwrap().insert(book_key.clone(), external);
@@ -394,7 +398,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         publish(1);
         head.overlay(&mut market, &mut source, |_| {}).unwrap();
         assert_eq!(source.revision(series).unwrap().0, 4);
-        let (next, changes) = economic.freeze_books(&mut market, priced.cut, false);
+        let (next, changes) = freeze(&mut folding, &mut market, priced.cut);
         assert!(next.clocks.changed_series().contains(&stream_key));
         snapshot.advance(&market, &mut source, &next.clocks, &changes).unwrap();
         assert_ne!(next.clocks.stream(&stream_key), snapshot.clocks.stream(&stream_key));
@@ -459,7 +463,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         }
         orders.push(peer);
     }
-    let (next, changed) = economic.freeze_books(&mut market, priced.cut, false);
+    let (next, changed) = freeze(&mut folding, &mut market, priced.cut);
     snapshot.advance(&market, &mut source, &next.clocks, &changed).unwrap();
     assert!(next.clocks.stream(&stream_key).is_none());
     let stale = next.clocks.clone();
@@ -819,11 +823,11 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     assert!(socket.try_begin().unwrap().is_none());
     drop(socket);
     let previous = std::sync::Arc::clone(&snapshot.clocks);
-    let (next, changed) = economic.freeze_books(&mut market, priced.cut, false);
+    let (next, changed) = freeze(&mut folding, &mut market, priced.cut);
     snapshot.advance(&market, &mut source, &next.clocks, &changed).unwrap();
     assert!(snapshot.priced(&stream, 2, version, age).is_ok());
     drop(next);
-    let (books, changed) = economic.freeze_books(&mut market, priced.cut, false);
+    let (books, changed) = freeze(&mut folding, &mut market, priced.cut);
     let clocks = books.clocks.clone();
     drop(books);
     snapshot
@@ -845,12 +849,15 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         rebuilt.stream(&stream_key)
     );
     market.retire_subscription(origin, 7, sibling_id, BookExtent::Full, 0);
-    let (next, changed) = economic.freeze_books(&mut market, priced.cut, false);
+    let (next, changed) = freeze(&mut folding, &mut market, priced.cut);
     assert_eq!(changed.len(), 1);
     delta.parent = Some(priced.cut);
     delta.revision += 1;
     delta.changed_slots.clone_from(&changed);
-    let previous_touches = economic.inputs.begin(&market, &delta);
+    let previous_touches = {
+        let names = names(&market);
+        economic.inputs.begin(|slot| names.get(slot)?.as_ref(), &delta)
+    };
     assert!(previous_touches.contains_key(&book_key));
     economic.inputs.check(&book_key, &next, false, true, false, |observed| {
         assert_eq!(observed, Some(stamp.monotonic_ns));
@@ -864,11 +871,9 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     economic.inputs.finish(&previous_touches);
     snapshot.advance(&market, &mut source, &next.clocks, &changed).unwrap();
     assert_eq!(snapshot.clocks.observed(&book_key), Some(later.monotonic_ns));
-    let ptr = Arc::as_ptr(&next);
     drop(next);
-    let (books, changed) = economic.freeze_books(&mut market, priced.cut, false);
+    let (books, changed) = freeze(&mut folding, &mut market, priced.cut);
     assert!(changed.is_empty());
-    assert_eq!(ptr, Arc::as_ptr(&books));
     let clocks = books.clocks.clone();
     drop(books);
     snapshot
@@ -889,10 +894,13 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         stamp.monotonic_ns
     );
     market.retire_origin(origin);
-    let (next, changed) = economic.freeze_books(&mut market, priced.cut, false);
+    let (next, changed) = freeze(&mut folding, &mut market, priced.cut);
     delta.revision += 1;
     delta.changed_slots.clone_from(&changed);
-    let retired = economic.inputs.begin(&market, &delta);
+    let retired = {
+        let names = names(&market);
+        economic.inputs.begin(|slot| names.get(slot)?.as_ref(), &delta)
+    };
     assert!(previous_touches.contains_key(&book_key));
     assert!(!retired.contains_key(&book_key));
     economic.inputs.check(&book_key, &next, false, true, false, |observed| {
@@ -902,7 +910,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     snapshot.advance(&market, &mut source, &next.clocks, &changed).unwrap();
     assert!(snapshot.priced(&depth, 2, version, age).is_ok());
     drop(next);
-    let (books, changed) = economic.freeze_books(&mut market, priced.cut, false);
+    let (books, changed) = freeze(&mut folding, &mut market, priced.cut);
     let clocks = books.clocks.clone();
     drop(books);
     snapshot
@@ -913,4 +921,25 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     assert!(snapshot.clocks.observed(&book_key).is_none());
     assert_eq!(previous.observed(&book_key).unwrap(), later.monotonic_ns);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The fold thread's read of a bare market at `cut`: its clocks and the slots it published
+/// through [`crate::Folding`], with every book indexed under those clocks.
+fn freeze(
+    folding: &mut crate::Folding,
+    market: &mut view::Market,
+    cut: u64,
+) -> (Arc<desk::outcome::menu::BookIndex>, std::collections::BTreeSet<usize>) {
+    let (clocks, changed) = folding.observe(market, cut, false);
+    let folded = view::Folded { view: view::View::new(), market: market.clone() };
+    let mut index = desk::outcome::menu::BookIndex::at(&folded);
+    index.clocks = clocks;
+    (Arc::new(index), changed)
+}
+
+/// Each market slot's book name.
+fn names(market: &view::Market) -> Vec<Option<(String, view::Key)>> {
+    market.cells().iter()
+        .map(|cell| Some((cell.origin.clone(), view::scoped_key(cell.listing.id()))))
+        .collect()
 }

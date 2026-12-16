@@ -38,9 +38,11 @@ pub(super) struct Index {
 }
 
 impl Index {
-    pub(super) fn begin(
+    /// Start a valuation's input checks: forget every touch of a slot the menu delta changed.
+    /// `name` names a slot's book.
+    pub(super) fn begin<'a>(
         &mut self,
-        market: &view::Market,
+        name: impl Fn(usize) -> Option<&'a Book>,
         delta: &desk::outcome::menu::MenuDelta,
     ) -> Touches {
         if delta.parent.is_none() || self.revision.checked_add(1) != Some(delta.revision) {
@@ -59,10 +61,9 @@ impl Index {
             if self.native.is_empty() && rows.is_empty() {
                 break;
             }
-            let cell = &market.cells()[slot];
-            let key = (cell.origin.clone(), view::scoped_key(cell.listing.id()));
-            self.changed += usize::from(self.native.remove(&key).is_some());
-            rows.remove(&key);
+            let Some(key) = name(slot) else { continue };
+            self.changed += usize::from(self.native.remove(key).is_some());
+            rows.remove(key);
         }
         self.sockets.clear();
         self.revision = delta.revision;

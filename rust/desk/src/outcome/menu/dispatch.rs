@@ -248,7 +248,7 @@ impl MenuState {
     ) -> Self {
         let pool = &bankroll.pools[0];
         let book = fold.market.book(&pool.origin, name).unwrap();
-        let (venue, lot, tick, units, admits_sell) = Fold::venue(fold, &pool.origin, name).unwrap();
+        let (venue, lot, tick, units, admits_sell) = crate::markout::Fold::venue(fold, &pool.origin, name).unwrap();
         let listing = fold.listing(name).unwrap();
         let market = LiveBook {
             origin: pool.origin.clone(),

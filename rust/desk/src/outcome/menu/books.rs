@@ -6,18 +6,22 @@ use view::{market::Cell, scoped_key, Market};
 type Name = (String, Key);
 pub(super) type Levels = (Arc<[BookLevel]>, Arc<[BookLevel]>);
 
+#[derive(Clone)]
 pub(super) struct IndexedBook {
     pub slot: usize,
+    /// The book's cell as published: what its levels and touch are read from.
+    pub cell: Arc<Cell>,
     pub levels: OnceLock<Levels>,
     touch: OnceLock<(Option<Q>, Option<Q>)>,
     full_ns: Option<u64>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct BookIndex {
     by_key: BTreeMap<Key, BTreeSet<usize>>,
     full: BTreeMap<(u64, usize), Key>,
     pub(super) books: BTreeMap<Name, IndexedBook>,
+    slot_names: BTreeMap<usize, Name>,
     pub clocks: Arc<view::market::MarketClocks>,
 }
 
@@ -30,17 +34,38 @@ impl BookIndex {
     fn build(market: &Market, clocks: Arc<view::market::MarketClocks>) -> Self {
         let mut index = Self {
             books: BTreeMap::new(),
+            slot_names: BTreeMap::new(),
             by_key: BTreeMap::new(),
             full: BTreeMap::new(),
             clocks,
         };
         for (slot, cell) in market.cells().iter().enumerate() {
-            index.update(slot, cell);
+            index.update(slot, &Arc::new(cell.clone()));
         }
         index
     }
 
-    fn update(&mut self, slot: usize, cell: &Cell) {
+    /// The clocks of the market read the index's books were frozen at.
+    pub(super) fn set_clocks(&mut self, clocks: Arc<view::market::MarketClocks>) {
+        self.clocks = clocks;
+    }
+
+    /// Withdraw a book, as a retired cell does.
+    pub(super) fn remove(&mut self, slot: usize, name: &Name) {
+        let Some(row) = self.books.remove(name) else { return };
+        self.slot_names.remove(&slot);
+        if let Some(old) = row.full_ns {
+            self.full.remove(&(old, slot));
+        }
+        if let Some(slots) = self.by_key.get_mut(&name.1) {
+            slots.remove(&slot);
+            if slots.is_empty() {
+                self.by_key.remove(&name.1);
+            }
+        }
+    }
+
+    pub(super) fn update(&mut self, slot: usize, cell: &Arc<Cell>) {
         let name = (cell.origin.clone(), scoped_key(cell.listing.id()));
         let full_ns = cell.book.as_ref().map(|book| book.updated_at.monotonic_ns);
         let prior = self.books.get(&name).and_then(|row| row.full_ns);
@@ -54,6 +79,7 @@ impl BookIndex {
         }
         if cell.book.is_none() && cell.top.is_none() {
             self.books.remove(&name);
+            self.slot_names.remove(&slot);
             if let Some(slots) = self.by_key.get_mut(&name.1) {
                 slots.remove(&slot);
                 if slots.is_empty() {
@@ -66,16 +92,19 @@ impl BookIndex {
             // Slot identity is stable within a market. A publication changes
             // the levels and their touch, not the listing's reverse incidence.
             debug_assert_eq!(current.slot, slot);
+            current.cell = Arc::clone(cell);
             current.levels.take();
             current.touch.take();
             current.full_ns = full_ns;
             return;
         }
         self.by_key.entry(name.1.clone()).or_default().insert(slot);
+        self.slot_names.insert(slot, name.clone());
         self.books.insert(
             name,
             IndexedBook {
                 slot,
+                cell: Arc::clone(cell),
                 levels: OnceLock::new(),
                 touch: OnceLock::new(),
                 full_ns,
@@ -100,14 +129,10 @@ impl BookIndex {
         self.by_key.get(listing).into_iter().flatten().copied()
     }
 
-    pub fn touch(
-        &self,
-        market: &Market,
-        key: &Name,
-    ) -> Option<&(Option<Q>, Option<Q>)> {
+    pub fn touch(&self, key: &Name) -> Option<&(Option<Q>, Option<Q>)> {
         let entry = self.books.get(key)?;
         Some(entry.touch.get_or_init(|| {
-            let cell = &market.cells()[entry.slot];
+            let cell = &entry.cell;
             let (bids, asks) = match (&cell.book, &cell.top) {
                 (Some(book), _) => (&book.bids, &book.asks),
                 (None, Some(top)) => (&top.bids, &top.asks),
@@ -122,10 +147,10 @@ impl BookIndex {
 
     /// The same immutable depth the menu reads, including quantities
     /// behind the touch. The next update replaces both ladders together.
-    pub(in crate::outcome) fn displayed(&self, market: &Market, key: &Name) -> Option<&Levels> {
+    pub(in crate::outcome) fn displayed(&self, key: &Name) -> Option<&Levels> {
         let entry = self.books.get(key)?;
         Some(entry.levels.get_or_init(|| {
-            let cell = &market.cells()[entry.slot];
+            let cell = &entry.cell;
             let (bids, asks) = match (&cell.book, &cell.top) {
                 (Some(book), _) => (&book.bids, &book.asks),
                 (None, Some(top)) => (&top.bids, &top.asks),
@@ -138,42 +163,20 @@ impl BookIndex {
     pub fn observed(&self, key: &Name) -> Option<u64> {
         self.clocks.observed(key)
     }
-}
 
-/// One drain per linked cut. Keep changes until a menu actually consumes
-/// them, including across unfunded cuts and failed builds.
-#[derive(Default)]
-pub struct BookChanges {
-    index: Option<Arc<BookIndex>>,
-}
+    /// The book's cell as published.
+    pub fn cell(&self, key: &Name) -> Option<&Arc<Cell>> {
+        self.books.get(key).map(|entry| &entry.cell)
+    }
 
-impl BookChanges {
-    pub fn freeze(
-        &mut self,
-        market: &Market,
-        menus: &mut MenuState,
-        slots: &BTreeSet<usize>,
-        clocks: Arc<view::market::MarketClocks>,
-    ) -> Arc<BookIndex> {
-        menus.pending_series.extend(clocks.changed_series().iter().cloned());
-        if let Some(index) = self.index.as_mut().and_then(Arc::get_mut) {
-            index.clocks = clocks;
-            for &slot in slots {
-                index.update(slot, &market.cells()[slot]);
-            }
-        } else {
-            self.index = Some(Arc::new(BookIndex::build(market, clocks)));
-        }
-        menus.pending_books.extend(slots);
-        Arc::clone(self.index.as_ref().expect("frozen market"))
+    /// The cell of the book at `slot`.
+    pub fn cell_at(&self, slot: usize) -> Option<&Arc<Cell>> {
+        self.slot_names.get(&slot).and_then(|name| self.cell(name))
     }
 }
 
-use crate::markout::{cash::Venue, Fold};
-use exact::{
-    instant::UtcInstant,
-    num::{PosQ, Q},
-};
+use crate::markout::cash::Venue;
+use exact::num::{PosQ, Q};
 use view::Listing;
 
 /// Values derived from the applicable terms. Never includes balance, depth,
@@ -196,6 +199,8 @@ pub(super) struct Binding {
     retry_body: bool,
     pub settlement: Option<Arc<super::Settlement>>,
     readers: Vec<Key>,
+    /// The fold thread's resolution this binding compiled: a new one rebinds the book.
+    pub resolution: Arc<super::project::Resolution>,
 }
 
 #[derive(Default)]
@@ -210,92 +215,54 @@ impl Courses {
         self.0.get().is_some_and(|binding| !binding.retry_body)
     }
 
-    /// Each cell has one worker. Invalidations run before workers start.
+    /// Bound from exactly this resolution of the fold thread's.
+    pub fn bound_to(&self, resolution: &Result<Arc<super::project::Resolution>, String>) -> bool {
+        match (self.0.get(), resolution) {
+            (Some(binding), Ok(r)) => Arc::ptr_eq(&binding.resolution, r),
+            (Some(_) | None, _) => false,
+        }
+    }
+
+    /// Bind the book's courses from the terms the fold thread resolved, compiling the
+    /// listing's settlement where a course is a claim. Each cell has one worker.
+    /// Invalidations run before workers start.
     pub fn bind(
         &self,
-        resolver: &mut view::ListingResolver<'_>,
-        origin: &str,
-        agreement: &super::Agreement,
-        bankroll: &super::BankrollState,
-        at: &UtcInstant,
+        resolution: &Arc<super::project::Resolution>,
         compiler: &mut super::Compiler,
     ) -> Result<&Binding, String> {
         if let Some(binding) = self.0.get() {
             return Ok(binding);
         }
-        let view = resolver.view();
-        // Resolve once at this immutable cut. Only the checked pair may
-        // skip the foreign-listing comparison in compile_tracking.
-        let (current, _) = reading::outcome::CurrentListing::from_batch(resolver, agreement)
-            .ok_or("book: no listing declaration")?;
-        let listing = current.listing();
-        let eligible = bankroll
-            .pools
-            .iter()
-            .filter(|p| p.origin == origin)
-            .map(|p| p.account.as_str());
-        let accounts = intake::clearing::clearing_accounts(view, origin, listing, at, eligible)
-            .map_err(|reason| format!("book: {reason}"));
-        let resolve = |account: &str| -> Result<Course, String> {
-            let (venue, lot, tick, units, admits_sell) =
-                Fold::venue_for(view, origin, listing, Some(account), at)
-                    .map_err(|e| format!("book: venue terms: {e}"))?;
-            let venue = venue.map_err(|e| format!("book: venue terms: {e}"))?;
-            Ok(Course {
-                venue: Arc::new(venue),
-                lot,
-                tick,
-                units,
-                admits_sell,
-                plans: Arc::default(),
-            })
-        };
         let mut settlement = None;
         let mut retry_body = false;
-        let accounts = accounts.map(|selected| {
-            let mut courses: AccountCourses = selected.into_iter()
-                .map(|a| (a.to_owned(), resolve(a)))
-                .collect();
+        let mut accounts = resolution.accounts.clone();
+        if let (Some(input), Ok(courses)) = (&resolution.compile, &mut accounts) {
             let claim = |course: &Result<Course, String>| {
                 matches!(course, Ok(c) if matches!(&*c.venue, Venue::Claim(_)))
             };
-            if courses.iter().any(|(_, course)| claim(course)) {
-                match current.compile(compiler, &mut |_| retry_body = true) {
-                    Ok(s) => settlement = Some(Arc::new(s)),
-                    Err(reason) => {
-                        for (_, course) in &mut courses {
-                            if claim(course) {
-                                *course = Err(format!("book: settlement terms: {reason}"));
-                            }
+            let compiled = match input {
+                Ok(input) => compiler.compile_input(input, &resolution.listing, &mut |_| retry_body = true),
+                Err(reason) => Err(reason.clone()),
+            };
+            match compiled {
+                Ok(s) => settlement = Some(Arc::new(s)),
+                Err(reason) => {
+                    for (_, course) in courses.iter_mut() {
+                        if claim(course) {
+                            *course = Err(format!("book: settlement terms: {reason}"));
                         }
                     }
                 }
             }
-            courses
-        });
-        // Rejected routes read the same declarations and ancestors. Register
-        // them so a new account, term or previously absent parent wakes them.
-        // Dependency traversal follows both parent declarations and
-        // parent listings, even when inheritance masks one of them.
-        let mut readers: Vec<_> = view
-            .agreement_lineage(agreement)
-            .iter()
-            .map(|a| scoped_key(a.id()))
-            .collect();
-        readers.push(scoped_key(listing.constituting_source.id()));
-        for param in &listing.params {
-            if let super::ParamValue::Source { source } = &param.value {
-                readers.push(scoped_key(source.id()));
-            }
         }
-        readers.sort();
-        readers.dedup();
         Ok(self.0.get_or_init(|| Binding {
-            listing: Arc::new(current.into_listing()),
+            listing: Arc::clone(&resolution.listing),
             accounts,
             retry_body,
             settlement,
-            readers,
+            readers: resolution.readers.clone(),
+            resolution: Arc::clone(resolution),
         }))
     }
 }
@@ -323,20 +290,11 @@ impl Solicited {
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct ApplicableTerm {
-    term: view::VenueTermRecord,
-    records: Vec<exact::num::Mag>,
-    at_issue: bool,
-    at_ledger: bool,
-}
-
 #[derive(Default)]
 pub struct MenuState {
     pub(super) layout: super::layout::Cache,
     pub(super) directory: super::directory::Directory,
     pub(super) worlds: super::super::world::WorldCache,
-    pub(super) depth: view::liquidity::DepthIndex,
     // Directory work is consumed on each warm step. Depth and prediction
     // retain the union of all publications until a successful menu cut.
     pending_books: BTreeSet<usize>,
@@ -344,21 +302,17 @@ pub struct MenuState {
     pending_series: BTreeSet<(Key, Key)>,
     pending_listings: BTreeSet<Key>,
     lost_parent: bool,
-    roster: BTreeMap<Name, Roster>,
-    exposed: BTreeSet<Name>,
     prior: Vec<Option<Arc<super::WorldDomain>>>,
     delta: MenuDelta,
     pub(super) admitted: super::admission::History,
     pub(super) courses: Vec<Courses>,
+    /// Each slot's book, as the projection last named it.
+    pub(super) names: Vec<Option<Name>>,
     pub(super) solicited: Solicited,
-    readers: BTreeMap<Key, BTreeSet<usize>>,
     by_account: BTreeMap<(String, String), BTreeSet<usize>>,
-    recourse: BTreeSet<(String, String, view::state::AccountKey)>,
     retry: BTreeSet<usize>,
     pub(super) funding: super::scope::Funding,
-    terms: BTreeMap<String, Vec<ApplicableTerm>>,
     cut: Option<u64>,
-    accounts: BTreeSet<(String, String)>,
     /// Why the last directory step invalidated the slots it did: slots by cause, and the
     /// origins invalidated whole. Read by the profile line alone.
     pub(super) invalidated: (BTreeMap<&'static str, usize>, BTreeSet<String>),
@@ -430,151 +384,19 @@ fn same_claim(left: &super::ClaimEntry, right: &super::ClaimEntry) -> bool {
             .all(|(x, y)| x.version == y.version && x.provenance == y.provenance)
 }
 
-struct Roster {
-    agreement: super::Agreement,
-    exposed: bool,
-    accounts: Vec<AccountReach>,
-}
-
-struct AccountReach {
-    principal: Option<super::OrderReach>,
-    reach: Option<super::OrderReach>,
-    funding: Option<Arc<()>>,
-    plans: Arc<super::plan::Plans>,
-    settlement: Option<Arc<super::Settlement>>,
-    bid: Option<Q>,
-    ask: Option<Q>,
-    buy: bool,
-    sell: bool,
-}
-
-impl AccountReach {
-    fn matches(&self, m: &super::LiveBook) -> bool {
-        Arc::ptr_eq(&self.plans, &m.plans)
-            && self.bid.as_ref() == m.bids.first().map(|level| &level.price)
-            && self.ask.as_ref() == m.asks.first().map(|level| &level.price)
-            && self.buy == m.admits_buy
-            && self.sell == m.admits_sell
-            && self.settlement.as_ref().map(|s| &s.asset) == m.settlement.as_ref().map(|s| &s.asset)
-    }
-}
-
 impl MenuState {
     /// The first unprocessed monotonic book boundary and UTC lifecycle change.
     pub fn next_deadline(&self) -> (Option<u64>, Option<u64>) {
         self.directory.next_deadline()
     }
 
-    pub(super) fn inventory(
-        &mut self,
-        view: &view::Folded,
-        now: &UtcInstant,
-        bankroll: &super::BankrollState,
-    ) -> Arc<super::PortfolioInventory> {
-        let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some().then(std::time::Instant::now);
-        let mut reached = 0;
-        let mut reused = 0;
-        let mut principal_time = std::time::Duration::ZERO;
-        let exposed: BTreeSet<_> = bankroll
-            .holdings
-            .iter()
-            .map(|h| (h.origin.clone(), h.holding.listing.clone()))
-            .chain(
-                bankroll
-                    .working_orders
-                    .iter()
-                    .map(|w| (w.origin.clone(), scoped_key(w.listing.id()))),
-            )
-            .collect();
-        let mut changes = Vec::new();
-        let mut affected = self.directory.take_changes();
-        if std::mem::take(&mut self.directory.rebased) {
-            affected.extend(self.roster.keys().cloned());
-        }
-        affected.extend(exposed.symmetric_difference(&self.exposed).cloned());
-        self.exposed = exposed;
-        for name in affected {
-            let active = self.directory.active(&name);
-            let Some(first) = active.clone().next() else {
-                if let Some(old) = self.roster.remove(&name) {
-                    for account in &old.accounts {
-                        account.plans.invalidate();
-                    }
-                    changes.push((name.0, old.agreement, Vec::new()));
-                }
-                continue;
-            };
-            let held = self.exposed.contains(&name);
-            let prior = self.roster.get(&name).filter(|old| old.exposed == held);
-            let accounts: Vec<_> = active.enumerate().map(|(i, m)| {
-                let funding = self.funding.account(&m.origin, &m.account);
-                let existing = prior.and_then(|old| old.accounts.get(i))
-                    .filter(|a| a.matches(m) && a.funding.as_ref().zip(funding)
-                        .is_some_and(|(a, b)| Arc::ptr_eq(a, b)));
-                let principal = match existing {
-                    Some(old) => {
-                        reused += 1;
-                        old.principal.clone()
-                    }
-                    None if held => None,
-                    None => {
-                        let begin = profile.map(|_| std::time::Instant::now());
-                        let result = super::principal_reach(m, bankroll);
-                        if let Some(begin) = begin {
-                            principal_time += begin.elapsed();
-                        }
-                        reached += 1;
-                        result
-                    }
-                };
-                AccountReach {
-                    funding: funding.cloned(),
-                    reach: principal.as_ref().map(|p| super::executable_reach(m, p)),
-                    principal,
-                    plans: m.plans.clone(),
-                    settlement: m.settlement.clone(),
-                    bid: m.bids.first().map(|level| level.price.clone()),
-                    ask: m.asks.first().map(|level| level.price.clone()),
-                    buy: m.admits_buy,
-                    sell: m.admits_sell,
-                }
-            }).collect();
-            // Depth consumes the agreement and reaches. The independent
-            // slot, term, mirror and reservation feeds still reach snapshot.
-            if !prior.is_some_and(|old| old.agreement == first.agreement
-                && old.accounts.iter().map(|a| &a.reach).eq(accounts.iter().map(|a| &a.reach)))
-            {
-                let reaches = accounts.iter().map(|a| a.reach.clone()).collect();
-                changes.push((name.0.clone(), first.agreement.clone(), reaches));
-            }
-            self.roster.insert(
-                name.clone(),
-                Roster {
-                    agreement: first.agreement.clone(),
-                    exposed: held,
-                    accounts,
-                },
-            );
-        }
-        let snapshot = std::time::Instant::now();
-        let inventory = self.depth.snapshot(&view.view, &view.market, now, &self.pending, changes);
-        if let Some(begin) = profile {
-            eprintln!("reach {}", serde_json::json!({
-                "cut": view.cut_u64(), "visited": reused + reached, "unchanged": reused,
-                "recomputed": reached, "principal": principal_time.as_secs_f64(),
-                "roster": (snapshot - begin).as_secs_f64(), "snapshot": snapshot.elapsed().as_secs_f64(),
-            }));
-        }
-        // A mirror, standing reservation or authority change can replace a
-        // native route even if this listing received no price update.
-        for name in self.depth.changed_books() {
-            self.directory.clear_routes(name);
-        }
-        inventory
-    }
-
     pub fn delta(&self) -> &MenuDelta {
         &self.delta
+    }
+
+    /// The book at market slot `slot`, as the projection last named it.
+    pub fn name(&self, slot: usize) -> Option<&(String, Key)> {
+        self.names.get(slot)?.as_ref()
     }
 
     pub(super) fn publish(&mut self, menus: &[super::Menu], issued: view::Stamp) -> Result<(), String> {
@@ -654,12 +476,11 @@ impl MenuState {
 
     pub(super) fn changed_books(
         &mut self,
-        view: &view::Folded,
-        index: &BookIndex,
+        snapshot: &super::PricingSnapshot,
         at: view::Stamp,
     ) -> BTreeSet<usize> {
         *self.invalidated.0.entry("books").or_default() += self.pending_books.len();
-        let dirty = self.directory.advance(view, index, &self.pending_books, at);
+        let dirty = self.directory.advance(snapshot, &self.names, &self.pending_books, at);
         if self.pending.is_empty() {
             self.pending = std::mem::take(&mut self.pending_books);
         } else {
@@ -668,7 +489,7 @@ impl MenuState {
         dirty
     }
 
-    pub(super) fn register(&mut self, market: &Market, slots: Vec<usize>) {
+    pub(super) fn register(&mut self, slots: Vec<usize>) {
         for slot in slots {
             let Some(binding) = self.courses[slot].0.get() else {
                 self.directory.dirty.insert(slot);
@@ -678,10 +499,7 @@ impl MenuState {
                 // A missing body can arrive outside the receipt stream.
                 self.retry.insert(slot);
             }
-            for key in &binding.readers {
-                self.readers.entry(key.clone()).or_default().insert(slot);
-            }
-            let origin = &market.cells()[slot].origin;
+            let Some((origin, _)) = &self.names[slot] else { continue };
             if let Ok(courses) = &binding.accounts {
                 for (account, _) in courses {
                     self.by_account.entry((origin.clone(), account.clone()))
@@ -691,22 +509,15 @@ impl MenuState {
         }
     }
 
-    fn retire(&mut self, market: &Market, slot: usize) {
+    fn retire(&mut self, slot: usize) {
         self.directory.dirty.insert(slot);
         let Some(binding) = self.courses[slot].0.take() else {
             return;
         };
-        for key in binding.readers {
-            if let Some(readers) = self.readers.get_mut(&key) {
-                readers.remove(&slot);
-                if readers.is_empty() {
-                    self.readers.remove(&key);
-                }
-            }
-        }
+        let Some((origin, _)) = &self.names[slot] else { return };
         if let Ok(courses) = binding.accounts {
             for (account, _) in courses {
-                let key = (market.cells()[slot].origin.clone(), account);
+                let key = (origin.clone(), account);
                 if let Some(slots) = self.by_account.get_mut(&key) {
                     slots.remove(&slot);
                     if slots.is_empty() {
@@ -717,131 +528,59 @@ impl MenuState {
         }
     }
 
+    /// Take the projection's changes since the last snapshot this state read: a book whose
+    /// resolution the fold thread replaced, or which left the projection, binds again; one whose
+    /// cell alone changed keeps its binding. A cash edit reaches only the books bound to that
+    /// account.
     pub(super) fn advance(
         &mut self,
-        view: &view::Folded,
+        snapshot: &super::PricingSnapshot,
         bankroll: &super::BankrollState,
-        issued: &UtcInstant,
-        index: &BookIndex,
     ) -> Result<(), String> {
-        // Public payout selects schedules at the ledger clock. Execution
-        // terms use the overlay clock. Either interval boundary matters.
-        let ledger = view.current_utc().ok_or("market without a custody clock")?;
-        let mut terms = BTreeMap::<String, Vec<ApplicableTerm>>::new();
-        for term in view.all_structural_venue_terms() {
-            terms
-                .entry(term.origin.clone())
-                .or_default()
-                .push(ApplicableTerm {
-                    term: term.clone(),
-                    records: view.venue_term_records(&term.origin, &term.id).to_vec(),
-                    at_issue: view::terms::is_term_active_at(term, issued),
-                    at_ledger: view::terms::is_term_active_at(term, &ledger),
-                });
-        }
-        let accounts: BTreeSet<_> = bankroll
-            .pools
-            .iter()
-            .map(|pool| (pool.origin.clone(), pool.account.clone()))
-            .collect();
-        let recourse: BTreeSet<_> = view
-            .accounts()
-            .values()
-            .flat_map(|ledger| {
-                ledger
-                    .recourse
-                    .iter()
-                    .map(|key| (ledger.origin.clone(), ledger.account.clone(), key.clone()))
-            })
-            .collect();
-        let mut origins = BTreeSet::new();
-        for (origin, _) in accounts.symmetric_difference(&self.accounts) {
-            origins.insert(origin.clone());
-        }
-        for (origin, _, _) in recourse.symmetric_difference(&self.recourse) {
-            origins.insert(origin.clone());
-        }
-        self.recourse = recourse;
         self.invalidated = Default::default();
-        let mut invalid = std::mem::take(&mut self.retry);
-        self.invalidated.0.insert("retry", invalid.len());
-        let dirty_before = self.directory.dirty.len();
-        // No previous directory means no dependency readers. The full
-        // current book image seeds the first publication, just as after
-        // restoration. Only a linked cut needs the intervening edits.
-        if let Some((first, changes)) = self.cut.and_then(|first| {
-            view.menu_changes_since(first).map(|changes| (first, changes))
-        }) {
-            self.pending_listings.extend(changes.listings.iter().cloned());
-            for key in changes.lifecycle.iter().chain(&changes.listings) {
-                self.directory.dirty.extend(index.slots(key));
-            }
-            self.invalidated.0.insert("changes", self.directory.dirty.len() - dirty_before);
-            let invalid_before = invalid.len();
-            for key in changes
-                .listings
-                .iter()
-                .chain(&changes.agreements)
-                .chain(&changes.sources)
-            {
-                if !self.solicited.rows.is_empty() {
-                    self.solicited.changed.insert(key.clone());
-                }
-                if let Some(slots) = self.readers.get(key) {
-                    invalid.extend(slots);
-                }
-            }
-            for (origin, account) in &accounts {
-                if view.account_terms_changed_since(origin, account, first) {
-                    origins.insert(origin.clone());
-                }
-            }
-            for origin in self.terms.keys().chain(terms.keys()) {
-                if self.terms.get(origin) != terms.get(origin) {
-                    origins.insert(origin.clone());
-                }
-            }
-            if !changes.sources.is_empty() {
-                for (origin, rules) in &terms {
-                    if rules
-                        .iter()
-                        .flat_map(|r| r.term.contract_citations())
-                        .any(|citation| {
-                            changes
-                                .sources
-                                .contains(&scoped_key(citation.version.source.id()))
-                        })
-                    {
-                        origins.insert(origin.clone());
-                    }
-                }
-            }
-            if !self.solicited.rows.is_empty() {
-                self.solicited.origins.extend(origins.iter().cloned());
-            }
-            self.invalidated.0.insert("readers", invalid.len() - invalid_before);
-            let invalid_before = invalid.len();
-            for origin in &origins {
-                if let Some(slots) = self.directory.by_origin.get(origin) {
-                    invalid.extend(slots);
-                }
-            }
-            self.invalidated.0.insert("origins", invalid.len() - invalid_before);
-            self.invalidated.1 = origins;
-            for slot in invalid {
-                self.retire(&view.market, slot);
-            }
-        } else {
+        let fresh = self.cut.is_none();
+        if fresh {
             self.directory = super::directory::Directory::default();
             self.lost_parent = true;
             self.courses.clear();
+            self.names.clear();
             self.solicited = Solicited::default();
-            self.readers.clear();
             self.by_account.clear();
         }
-        // Account membership changes above re-resolve clearing even for
-        // previously unfunded books. A cash edit only changes the reachable
-        // levels and funded quantities of books mapped to that account.
+        let mut invalid = std::mem::take(&mut self.retry);
+        self.invalidated.0.insert("retry", invalid.len());
+        // A fresh state reads every projected book: the projector's changes since its previous
+        // snapshot are another reader's history, not this state's.
+        let entries: Vec<(&super::project::Name, usize)> = match fresh {
+            true => snapshot.books.iter().map(|(name, projected)| (name, projected.slot)).collect(),
+            false => snapshot.changed.iter().map(|(name, &slot)| (name, slot)).collect(),
+        };
+        if let Some(last) = entries.iter().map(|&(_, slot)| slot).max() {
+            if self.courses.len() <= last {
+                self.courses.resize_with(last + 1, Courses::default);
+                self.names.resize(last + 1, None);
+            }
+        }
+        let before = invalid.len();
+        for (name, slot) in entries {
+            self.names[slot] = Some(name.clone());
+            self.pending_books.insert(slot);
+            let current = snapshot.books.get(name).map(|p| &p.resolution);
+            let rebind = match (self.courses[slot].0.get(), current) {
+                (Some(bound), Some(Ok(r))) => !Arc::ptr_eq(&bound.resolution, r),
+                (Some(_), Some(Err(_)) | None) => true,
+                (None, _) => false,
+            };
+            if rebind {
+                invalid.insert(slot);
+            }
+        }
+        self.pending_listings.extend(snapshot.listings.iter().cloned());
+        self.pending_series.extend(snapshot.series.iter().cloned());
+        self.invalidated.0.insert("resolutions", invalid.len() - before);
+        for slot in invalid {
+            self.retire(slot);
+        }
         let dirty_before = self.directory.dirty.len();
         for key in self.funding.update(&bankroll.pools) {
             if let Some(slots) = self.by_account.get(&key) {
@@ -849,23 +588,7 @@ impl MenuState {
             }
         }
         self.invalidated.0.insert("funding", self.directory.dirty.len() - dirty_before);
-        self.accounts = accounts;
-        self.terms = terms;
-        self.cut = Some(view.cut_u64());
-        self.courses
-            .resize_with(view.market.cells().len(), Courses::default);
-        let removed: Vec<_> = self
-            .pending_books
-            .iter()
-            .copied()
-            .filter(|&slot| {
-                let cell = &view.market.cells()[slot];
-                cell.book.is_none() && cell.top.is_none()
-            })
-            .collect();
-        for slot in removed {
-            self.retire(&view.market, slot);
-        }
+        self.cut = Some(snapshot.cut);
         Ok(())
     }
 }
@@ -877,7 +600,7 @@ mod tests {
         name::{Agreement, Scoped},
         schema::BookExtent,
     };
-    use view::{market::MarketClockIndex, Event, OriginState, Stamp, View};
+    use view::{market::MarketClockIndex, Event, OriginState, Stamp};
 
     #[test]
     fn initial_directory_skips_history_then_tracks_new_and_retired_listings() {
@@ -905,11 +628,12 @@ mod tests {
         let mut state = MenuState::default();
         let usd = (b"asset".to_vec(), b"USD".to_vec());
         let funds = BankrollState::new(usd, vec![], vec![], vec![]).unwrap();
-        let publish = |state: &mut MenuState, view: &view::Folded| {
+        let mut projector = super::super::Projector::default();
+        let mut publish = |state: &mut MenuState, view: &view::Folded| {
             let at = view.last_stamp().unwrap();
-            let index = BookIndex::at(view);
-            state.advance(view, &funds, &view.current_utc().unwrap(), &index).unwrap();
-            state.changed_books(view, &index, at);
+            let clocks = Arc::new(view::market::MarketClocks::at(&view.market, view.cut_u64()));
+            let snapshot = projector.advance(view, Arc::new(funds.clone()), clocks, at).unwrap();
+            state.update_books(&snapshot, &mut reading::outcome::Compiler::default(), &funds, at).unwrap();
             state.publish(&[], at).unwrap();
         };
         view.apply(0, stamp(1), &declared(old.clone()));
@@ -936,87 +660,61 @@ mod tests {
         assert!(state.delta().changed_listings.is_empty());
     }
 
+    /// Step `projector` to the fold's cut under `funds`, with no new market publication.
+    fn step(projector: &mut super::super::Projector, fold: &intake::Fold, funds: &crate::outcome::world::BankrollState) -> super::super::PricingSnapshot {
+        let view = fold.folded();
+        let clocks = Arc::new(view::market::MarketClocks::at(&view.market, view.cut_u64()));
+        projector.advance(view, Arc::new(funds.clone()), clocks, view.last_stamp().unwrap()).unwrap()
+    }
+
     #[test]
     fn refused_clearing_route_wakes_on_new_account_without_another_tick() {
         use crate::outcome::world::{BankrollState, PoolAccount};
         let (fold, _) = crate::markout::tests::coinbase_book();
-        let view = fold.folded();
         let listing = fold.view().resolved_listing_by_code("coinbase", "BTC-USD").unwrap();
-        let key = scoped_key(listing.agreement.id());
-        let books = BookIndex::at(view);
-        let slot = books.books[&("coinbase".to_owned(), key.clone())].slot;
-        let now = fold.view().current_utc().unwrap();
-        let mut compiler = reading::outcome::Compiler::default();
-        let mut state = MenuState::default();
+        let name = ("coinbase".to_owned(), scoped_key(listing.agreement.id()));
         let delivery = intake::forecast::delivery(fold.view(), &listing).unwrap().unwrap();
         let asset = scoped_key(delivery.exchange.quote.id());
         let mut funds = BankrollState::new(asset.clone(), vec![], vec![], vec![]).unwrap();
-        state.advance(view, &funds, &now, &books).unwrap();
-        let dirty = state.changed_books(view, &books, fold.view().last_stamp().unwrap());
-        assert!(dirty.contains(&slot));
-        let binding = state.courses[slot].bind(
-            &mut fold.view().listing_resolver(), "coinbase", &listing.agreement, &funds, &now, &mut compiler,
-        ).unwrap();
-        assert!(matches!(&binding.accounts, Err(reason) if reason == "book: no eligible clearing account"));
-        state.register(&view.market, vec![slot]);
-        assert!(state.retry.is_empty());
-        assert!(state.readers[&key].contains(&slot));
-        state.advance(view, &funds, &now, &books).unwrap();
-        assert!(state.courses[slot].compiled());
+        let mut projector = super::super::Projector::default();
+        // No pool at the book's origin: the book is observation's driver, not a tradable book.
+        let unfunded = step(&mut projector, &fold, &funds);
+        assert!(!unfunded.books.contains_key(&name));
+        assert!(unfunded.drivers.cell(&name).is_some());
+        drop(unfunded);
         funds.pools.push(PoolAccount {
             origin: "coinbase".into(), account: "account".into(), asset,
             available_cash: Q::one(), maintenance_floor: Q::zero(), numeraire_rate: Q::one(),
         });
-        state.advance(view, &funds, &now, &books).unwrap();
-        assert!(!state.courses[slot].compiled());
-        let rebound = state.courses[slot].bind(
-            &mut fold.view().listing_resolver(), "coinbase", &listing.agreement, &funds, &now, &mut compiler,
-        ).unwrap();
-        let accounts = rebound.accounts.as_ref().unwrap();
+        // The new account alone, with no new tick, admits the book and binds its course.
+        let funded = step(&mut projector, &fold, &funds);
+        let projected = &funded.books[&name];
+        let accounts = projected.resolution.as_ref().unwrap().accounts.as_ref().unwrap();
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].0, "account");
         assert!(accounts[0].1.is_ok());
+        assert!(funded.changed.contains_key(&name));
+        assert!(funded.drivers.cell(&name).is_none());
     }
 
     #[test]
-    fn solicited_course_follows_listing_readers_and_eligibility_without_a_public_slot() {
+    fn a_book_resolves_again_on_its_declaration_s_revision_and_never_on_its_restatement() {
         use crate::outcome::world::{BankrollState, PoolAccount};
         let (mut fold, _) = crate::markout::tests::coinbase_book();
         let listing = fold.view().resolved_listing_by_code("coinbase", "BTC-USD").unwrap();
-        let key = ("coinbase".to_owned(), scoped_key(listing.agreement.id()));
+        let name = ("coinbase".to_owned(), scoped_key(listing.agreement.id()));
         let delivery = intake::forecast::delivery(fold.view(), &listing).unwrap().unwrap();
         let asset = scoped_key(delivery.exchange.quote.id());
-        let mut funds = BankrollState::new(asset.clone(), vec![], vec![], vec![]).unwrap();
-        let mut state = MenuState::default();
-        let advance = |state: &mut MenuState, fold: &intake::Fold, funds: &BankrollState| {
-            let view = fold.folded();
-            state.advance(view, funds, &view.current_utc().unwrap(), &BookIndex::at(view)).unwrap();
-        };
-        let compile = |fold: &intake::Fold, funds: &BankrollState| {
-            let courses = Box::<Courses>::default();
-            courses.bind(
-                &mut fold.view().listing_resolver(), "coinbase", &listing.agreement, funds,
-                &fold.view().current_utc().unwrap(), &mut reading::outcome::Compiler::default(),
-            ).unwrap();
-            assert!(courses.reusable());
-            courses
-        };
-        advance(&mut state, &fold, &funds);
-        state.solicited.rows.insert(key.clone(), compile(&fold, &funds));
-        advance(&mut state, &fold, &funds);
-        let retained = state.solicited.take(&key).unwrap();
-        assert!(retained.0.get().unwrap().accounts.is_err());
-        state.solicited.rows.insert(key.clone(), retained);
-        funds.pools.push(PoolAccount {
-            origin: key.0.clone(), account: "account".into(), asset,
+        let funds = BankrollState::new(asset.clone(), vec![PoolAccount {
+            origin: "coinbase".into(), account: "account".into(), asset,
             available_cash: Q::one(), maintenance_floor: Q::zero(), numeraire_rate: Q::one(),
-        });
-        advance(&mut state, &fold, &funds);
-        assert!(state.solicited.take(&key).is_none());
-        state.solicited = Solicited::default();
-        let rebound = compile(&fold, &funds);
-        assert!(rebound.0.get().unwrap().accounts.is_ok());
-        state.solicited.rows.insert(key.clone(), rebound);
+        }], vec![], vec![]).unwrap();
+        let mut projector = super::super::Projector::default();
+        let resolution = |snapshot: &super::super::PricingSnapshot| {
+            Arc::clone(snapshot.books[&name].resolution.as_ref().unwrap())
+        };
+        let first = resolution(&step(&mut projector, &fold, &funds));
+        // Restating the same source with no new terms is a no-op.
         let cut = fold.view().cut_u64();
         let at = fold.view().last_stamp().unwrap();
         fold.folded_mut().apply(cut, at, &Event::ListingDeclared {
@@ -1025,11 +723,11 @@ mod tests {
             params: Vec::new(),
             legs: Vec::new(),
         });
-        // Restating the same source with no new terms is a no-op.
-        advance(&mut state, &fold, &funds);
-        assert!(!fold.view().menu_changes_since(cut).unwrap().listings.contains(&key.1));
-        let same = state.solicited.take(&key).unwrap();
-        state.solicited.rows.insert(key.clone(), same);
+        assert!(!fold.view().menu_changes_since(cut).unwrap().listings.contains(&name.1));
+        let restated = step(&mut projector, &fold, &funds);
+        assert!(Arc::ptr_eq(&first, &resolution(&restated)));
+        assert!(!restated.changed.contains_key(&name));
+        drop(restated);
         let edited = fold.view().cut_u64();
         fold.folded_mut().apply(edited, at, &Event::ListingDeclared {
             listing: listing.agreement.clone(),
@@ -1037,10 +735,11 @@ mod tests {
             params: Vec::new(),
             legs: Vec::new(),
         });
-        assert!(fold.view().menu_changes_since(edited).unwrap().listings.contains(&key.1));
-        advance(&mut state, &fold, &funds);
-        advance(&mut state, &fold, &funds);
-        assert!(state.solicited.take(&key).is_none());
+        assert!(fold.view().menu_changes_since(edited).unwrap().listings.contains(&name.1));
+        let revised = step(&mut projector, &fold, &funds);
+        assert!(!Arc::ptr_eq(&first, &resolution(&revised)));
+        assert!(revised.changed.contains_key(&name));
+        assert!(revised.listings.contains(&name.1));
     }
 
     #[test]
@@ -1092,13 +791,18 @@ mod tests {
         .unwrap();
         let origin = full["origin"].as_str().unwrap();
         let mut market = Market::default();
-        let mut changes = BookChanges::default();
         let mut clocks = MarketClockIndex::default();
-        let mut menus = MenuState::default();
+        let mut index = Arc::new(BookIndex::default());
+        // Step the index over each drain's slots, as the projector steps its own.
         let mut freeze = |market: &mut Market, cut| {
             let changed = market.take_changed_slots();
             let clock = clocks.freeze(market, cut, &changed);
-            let frozen = changes.freeze(market, &mut menus, &changed, clock);
+            let edit = Arc::make_mut(&mut index);
+            edit.set_clocks(clock);
+            for &slot in &changed {
+                edit.update(slot, &Arc::new(market.cells()[slot].clone()));
+            }
+            let frozen = Arc::clone(&index);
             let cold = view::market::MarketClocks::at(market, cut);
             let rebuilt = BookIndex::build(market, frozen.clocks.clone());
             assert_eq!(frozen.by_key, rebuilt.by_key);
@@ -1167,16 +871,20 @@ mod tests {
             let first = freeze(&mut market, 4_000_000_001);
             let mut directory = super::super::directory::Directory::default();
             let slot = first.books[&key].slot;
-            let mut advance = |market: &Market, index: &BookIndex, slots: BTreeSet<usize>, ns| {
-                let view = view::Folded { view: View::new(), market: market.clone() };
-                directory.advance(&view, index, &slots, Stamp { wall_ns: ns, monotonic_ns: ns })
+            let mut advance = |market: &Market, index: &Arc<BookIndex>, slots: BTreeSet<usize>, ns| {
+                let names: Vec<Option<(String, Key)>> = market.cells().iter()
+                    .map(|cell| Some((cell.origin.clone(), scoped_key(cell.listing.id()))))
+                    .collect();
+                let at = Stamp { wall_ns: ns, monotonic_ns: ns };
+                let snapshot = super::super::PricingSnapshot::of_index(Arc::clone(index), ns);
+                directory.advance(&snapshot, &names, &slots, at)
             };
             assert!(advance(&market, &first, BTreeSet::new(), 4_000_000_001).contains(&slot));
             assert!(advance(&market, &first, BTreeSet::new(), 5_000_000_000).is_empty());
             // The book's clock passing its immediate window rebuilds nothing: each leg
             // carries its book's clock and the valuation judges its age.
             assert!(advance(&market, &first, BTreeSet::new(), 6_000_000_000).is_empty());
-            assert!(first.touch(&market, &key).unwrap().0.is_some());
+            assert!(first.touch(&key).unwrap().0.is_some());
             assert_eq!(first.clocks.continuity(&key), (stream != 0).then_some((stream, 0)));
             let sibling = apply(&mut market, &other, 7, 10_000_000_000);
             let next = freeze(&mut market, 10_000_000_001);
@@ -1206,7 +914,7 @@ mod tests {
             assert!(refreshed.contains(&slot));
             assert!(!refreshed.contains(&sibling_slot), "a sibling's clock moving rebuilds nothing");
             assert_eq!(renewal.observed(&key), Some(13_000_000_000));
-            assert!(renewal.touch(&market, &key).unwrap().0.is_some());
+            assert!(renewal.touch(&key).unwrap().0.is_some());
             drop(renewal);
             apply(&mut market, &full, 9, 14_000_000_000);
             let replacement = freeze(&mut market, 14_000_000_001);
@@ -1232,7 +940,7 @@ mod tests {
             assert!(advance(&market, &retired, BTreeSet::new(), 18_000_000_000).is_empty());
             assert!(retired.observed(&key).is_none());
             assert!(retired.clocks.continuity(&key).is_none());
-            assert!(retired.touch(&market, &key).is_none());
+            assert!(retired.touch(&key).is_none());
         }
     }
 }

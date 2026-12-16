@@ -14,7 +14,7 @@ use exact::{
 use intake::admission::LimitMode;
 use reading::outcome::Settlement;
 use std::sync::Arc;
-use view::{scoped_key, Act, Folded, GuardSource, QuoteGuard, RfqRecord, Stamp};
+use view::{scoped_key, Act, GuardSource, QuoteGuard, RfqRecord, Stamp};
 
 #[derive(Clone)]
 pub struct QuotePlan {
@@ -44,7 +44,6 @@ impl QuotePlan {
 /// The child touches are proposal inputs, not probabilities. The common
 /// settlement worlds and conditional fill laws determine whether to act.
 pub(super) fn price(
-    view: &Folded,
     rfq: &RfqRecord,
     form: &view::QuoteForm,
     index: &BookIndex,
@@ -52,12 +51,12 @@ pub(super) fn price(
     let mut guards = Vec::new();
     let mut oldest_input_ns = rfq.stamp.monotonic_ns;
     let mut touch = |listing: &exact::name::Agreement| {
-        let (bids, asks) = match view.market.book(&rfq.origin, listing) {
-            Some(book) => (&book.bids, &book.asks),
-            None => {
-                let top = view.market.top(&rfq.origin, listing).ok_or("missing underlying book")?;
-                (&top.bids, &top.asks)
-            }
+        let cell = index.cell(&(rfq.origin.clone(), view::scoped_key(listing.id())))
+            .ok_or("missing underlying book")?;
+        let (bids, asks) = match (&cell.book, &cell.top) {
+            (Some(book), _) => (&book.bids, &book.asks),
+            (None, Some(top)) => (&top.bids, &top.asks),
+            (None, None) => return Err("missing underlying book"),
         };
         let low = bids.first().ok_or("missing underlying bid")?.price;
         let high = asks.first().ok_or("missing underlying ask")?.price;
