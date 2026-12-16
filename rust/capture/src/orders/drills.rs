@@ -4422,6 +4422,11 @@ mod plane1_custody_drills {
             .expect("submit prepared trigger")
             .finish().expect("admit against the prebound listing and market");
         assert!(!take_ack.is_empty(), "take ack: {take_ack:?}");
+        // Dispatch appends the ACK before replying. Fold that committed prefix
+        // before the resting order samples funding on the same account.
+        assert!(ledger
+            .committed(|f| f.view.has_client_order_id("kalshi", "drill-key", "p1-take-1"))
+            .expect("fold custody through the take acknowledgment"));
 
         // B. Resting post_only order on KXKA (zero book read) + GuardBreach cancel (< 5 ms).
         let rest_req = OrderRequest {
