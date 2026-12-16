@@ -81,6 +81,42 @@ use crate::source_text::{PassageText, SourceText};
 type Parent = (String, String);
 type Terms = Arc<Vec<(String, String)>>;
 type Scalars = Arc<Vec<(String, Q)>>;
+type FieldIds = Arc<BTreeMap<usize, usize>>;
+
+/// Inherited scalar parameters commonly recur in exactly the same order.
+/// Keep one comparison witness. Even equal scalar names with distinct
+/// values must retain their relative order, so check every occurrence.
+struct ScalarRun {
+    ordered: Vec<(String, Q)>,
+    sorted: Scalars,
+    ids: FieldIds,
+}
+
+impl ScalarRun {
+    fn matches(&self, listing: &Listing) -> bool {
+        let mut expected = self.ordered.iter();
+        for param in &listing.params {
+            let name = param.quantity.id().code();
+            match &param.value {
+                ParamValue::Scalar { value } => {
+                    let Some((field, prior)) = expected.next() else { return false };
+                    if name != field.as_bytes() || value != prior {
+                        return false;
+                    }
+                }
+                ParamValue::Source { .. } | ParamValue::Instant { .. }
+                | ParamValue::Asset { .. } | ParamValue::Legs { .. } => {
+                    if self.sorted.binary_search_by(|(key, _)| key.as_bytes().cmp(name)).is_ok() {
+                        return false;
+                    }
+                }
+                ParamValue::Flag { .. } | ParamValue::Quantity { .. }
+                | ParamValue::Inline { .. } | ParamValue::Agreement { .. } => {}
+            }
+        }
+        expected.next().is_none()
+    }
+}
 /// Only the bucket selector is cached. Equality covers the complete pool
 /// and every ordered term, even for two distinct families in one bucket.
 #[derive(Clone, PartialEq, Eq)]
@@ -272,7 +308,8 @@ struct Read {
     /// Every value it declares that is no categorical term, agreement or text, by its parameter's
     /// name, each as the id the fold holds it under ([`intern`]): what a slot of one of its texts
     /// may write.
-    fields: Arc<BTreeMap<usize, usize>>,
+    fields: FieldIds,
+    scalar_fields: Option<FieldIds>,
     /// What the declaration says some of its parameters are, by role: `outcome` names the
     /// parameter whose text is the name of the outcome the listing pays on. (A `grouping`,
     /// which a listing may state several of, sets the parameter it names beside the agreements
@@ -494,6 +531,7 @@ fn intern(
 fn read(
     view: &View,
     listing: &Listing,
+    last: &mut Option<ScalarRun>,
     intern: &mut dyn FnMut(String, Vec<Declared>) -> (usize, usize),
 ) -> Result<Read, Unread> {
     let (registry, code) = scoped(listing.agreement.id())?;
@@ -507,7 +545,11 @@ fn read(
     let mut roles = BTreeMap::new();
     let mut groupings = BTreeSet::new();
     let mut named = Vec::new();
+    let prior = last.as_ref().filter(|run| run.matches(listing));
     for p in &listing.params {
+        if prior.is_some() && matches!(p.value, ParamValue::Scalar { .. }) {
+            continue;
+        }
         let name = utf8(p.quantity.id().code())?;
         match &p.value {
             ParamValue::Quantity { quantity } => {
@@ -602,7 +644,6 @@ fn read(
     parents.dedup();
     texts.sort();
     texts.dedup();
-    scalars.sort_by(|a, b| a.0.cmp(&b.0));
     if texts.is_empty() {
         return Err(Unread::NoText);
     }
@@ -626,6 +667,33 @@ fn read(
             numerals.push((q, t.span));
         }
     }
+    let mut local = BTreeMap::new();
+    let (scalars, scalar_fields) = if let Some(run) = prior {
+        local.extend(fields.into_iter().map(|(name, value)| intern(name, value)));
+        (Arc::clone(&run.sorted), Some(Arc::clone(&run.ids)))
+    } else {
+        let mut ids = BTreeMap::new();
+        let mut mixed = false;
+        for (name, values) in fields {
+            let number = |v: &Declared| matches!(v, Declared::Number(_));
+            let all = !values.is_empty() && values.iter().all(number);
+            mixed |= !all && values.iter().any(number);
+            let (field, value) = intern(name, values);
+            if all {
+                ids.insert(field, value);
+            } else {
+                local.insert(field, value);
+            }
+        }
+        let ordered = (!mixed && !ids.is_empty()).then(|| scalars.clone());
+        scalars.sort_by(|a, b| a.0.cmp(&b.0));
+        let sorted = Arc::new(scalars);
+        let ids = (!ids.is_empty()).then(|| Arc::new(ids));
+        if let (Some(ordered), Some(ids)) = (ordered, &ids) {
+            *last = Some(ScalarRun { ordered, sorted: Arc::clone(&sorted), ids: Arc::clone(ids) });
+        }
+        (sorted, ids)
+    };
     Ok(Read {
         claim: ClaimKey { registry, code },
         pool: format!("{source_registry} {source_code}"),
@@ -639,17 +707,13 @@ fn read(
             .into_iter()
             .map(|(name, body)| (name, Arc::from(body)))
             .collect(),
-        scalars: Arc::new(scalars),
+        scalars,
         numerals,
         sources,
         dependencies,
         legs,
-        fields: Arc::new(
-            fields
-                .into_iter()
-                .map(|(name, value)| intern(name, value))
-                .collect(),
-        ),
+        fields: Arc::new(local),
+        scalar_fields,
         roles,
         text_spans,
     })
@@ -1538,6 +1602,7 @@ pub struct SystemOne {
     names: BTreeMap<String, usize>,
     /// Every value a listing has declared, by the id its families pair ([`intern`]).
     values: BTreeMap<Vec<Declared>, usize>,
+    scalar_run: Option<ScalarRun>,
     /// For each text family, which of its slots name what its listings observe.
     observing: BTreeMap<TextFamily, Vec<bool>>,
     /// The listings under each agreement.
@@ -1844,6 +1909,7 @@ impl SystemOne {
             combinations_by_leg: BTreeMap::new(),
             aligned: Families::new(ALIGNMENT_CELLS),
             values: BTreeMap::new(),
+            scalar_run: None,
             names: BTreeMap::new(),
             observing: BTreeMap::new(),
             under: BTreeMap::new(),
@@ -2743,7 +2809,7 @@ impl SystemOne {
             self.scope_index.entry(claim.registry.clone()).or_default().record(&claim, listing);
         }
         let mut fresh = match held.as_ref().map(CurrentListing::listing) {
-            Some(listing) => match read(view, listing, &mut |name, value| {
+            Some(listing) => match read(view, listing, &mut self.scalar_run, &mut |name, value| {
                 intern(&mut self.names, &mut self.values, name, value)
             }) {
                 Ok(r) => Some(r),
@@ -3182,6 +3248,7 @@ impl SystemOne {
             // A combination read by its legs' function names no observation in its own texts.
             let texts = if binding.combination.is_some() { Vec::new() } else { families_of(form, &read) };
             let fields = read.fields.clone();
+            let scalar_fields = read.scalar_fields.clone();
             self.listings.insert(
                 claim.clone(),
                 Listed {
@@ -3195,13 +3262,14 @@ impl SystemOne {
             );
             // One key for every family it is filed in.
             for (key, text) in texts {
-                let delta = self.aligned.add(
+                let delta = self.aligned.add_shared(
                     key.clone(),
                     Member {
                         id: Arc::clone(&shared),
                         text,
                         fields: fields.clone(),
                     },
+                    scalar_fields.clone(),
                 )?;
                 touched.extend(self.realigned(&key, &delta)?);
             }
@@ -4523,6 +4591,40 @@ mod tests {
         let families = HashMap::from([(first.clone(), 1), (other.clone(), 2)]);
         assert_eq!(families[&first], 1);
         assert_eq!(families[&other], 2);
+    }
+
+    #[test]
+    fn repeated_scalar_fields_preserve_duplicates_and_mixed_names() {
+        let recorded = include_bytes!("../../tests/fixtures/kalshi_kxhighny_markets_reply.json");
+        let events = codec::declared_frame("kalshi", "rest/markets", "", 1, recorded).unwrap();
+        let mut view = view::Folded::default();
+        let mut listing = events.iter().find_map(|event| {
+            let Event::ListingDeclared { listing, .. } = event else { return None };
+            view.apply(0, view::Stamp { monotonic_ns: 0, wall_ns: 1_797_134_400_000_000_000 }, event);
+            view.listing(listing).filter(|row| row.params.iter().any(|p| matches!(p.value, ParamValue::Scalar { .. })))
+        }).expect("recorded bucket");
+        let mut names = BTreeMap::new();
+        let mut values = BTreeMap::new();
+        let mut ids = |n, v| intern(&mut names, &mut values, n, v);
+        let mut last = None;
+        let original = read(&view, &listing, &mut last, &mut ids).unwrap();
+        let repeated = read(&view, &listing, &mut last, &mut ids).unwrap();
+        assert!(Arc::ptr_eq(&original.scalars, &repeated.scalars));
+        assert!(Arc::ptr_eq(original.scalar_fields.as_ref().unwrap(), repeated.scalar_fields.as_ref().unwrap()));
+        let mut scalar = listing.params.iter().find(|p| matches!(p.value, ParamValue::Scalar { .. })).unwrap().clone();
+        let mut instant = listing.params.iter().find(|p| matches!(p.value, ParamValue::Instant { .. })).unwrap().clone();
+        instant.quantity = scalar.quantity.clone();
+        scalar.value = ParamValue::Scalar { value: Q::one() };
+        listing.params.push(scalar);
+        let duplicate = read(&view, &listing, &mut last, &mut ids).unwrap();
+        assert!(duplicate != original);
+        assert!(duplicate == read(&view, &listing, &mut None, &mut ids).unwrap());
+        listing.params.push(instant);
+        let mixed = read(&view, &listing, &mut last, &mut ids).unwrap();
+        assert!(mixed != duplicate);
+        assert!(mixed == read(&view, &listing, &mut None, &mut ids).unwrap());
+        listing.params.pop();
+        assert!(duplicate == read(&view, &listing, &mut last, &mut ids).unwrap());
     }
 
     #[test]

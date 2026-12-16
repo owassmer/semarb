@@ -367,6 +367,7 @@ struct Held<F, V> {
     /// How many tokens its text has.
     length: usize,
     fields: Arc<BTreeMap<F, V>>,
+    shared: Option<Arc<BTreeMap<F, V>>>,
     /// Its alignment to the representative; none while it is held unaligned.
     aligned: Option<Alignment>,
     /// Its fill of each slot, a byte range of its own text, while it is aligned.
@@ -385,7 +386,7 @@ fn pair_member<F: Ord + Clone, V: Ord + Clone>(
             .get(range.clone())
             .ok_or("a fill outside its member's text")?;
         let slot = pairings.get_mut(k).ok_or("a slot the family does not have")?;
-        for (field, value) in held.fields.iter() {
+        for (field, value) in held.fields.iter().chain(held.shared.iter().flat_map(|m| m.iter())) {
             pair(slot, field, bytes, value);
         }
     }
@@ -557,7 +558,7 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
     }
 
     /// Hold `member`, which the family does not hold yet.
-    fn arrive(&mut self, member: Member<M, F, V>, cells: usize) -> Result<FamilyDelta<M, F>, String> {
+    fn arrive(&mut self, member: Member<M, F, V>, shared: Option<Arc<BTreeMap<F, V>>>, cells: usize) -> Result<FamilyDelta<M, F>, String> {
         let Member { id, text, fields } = member;
         let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
         let length = spans(&text).len();
@@ -569,6 +570,7 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
                 digest,
                 length,
                 fields,
+                shared,
                 aligned: None,
                 fills: Vec::new(),
             },
@@ -690,7 +692,7 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
         for (k, range) in held.fills.iter().enumerate() {
             let fill = held.text.as_bytes().get(range.clone()).ok_or("a fill outside its text")?;
             let slot = self.pairings.get_mut(k).ok_or("missing slot")?;
-            for (field, value) in held.fields.iter() {
+            for (field, value) in held.fields.iter().chain(held.shared.iter().flat_map(|m| m.iter())) {
                 if let Some(pairing) = slot.get_mut(field).ok_or("missing paired field")? {
                     pairing.retract(fill, value)?;
                     if pairing.support() == 0 {
@@ -708,7 +710,7 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
                 let mut remaining = Pairing::new();
                 let statements = self.members.iter().rev().filter_map(|(other, member)| {
                     let span = member.fills.get(k)?;
-                    Some((other, &member.text.as_bytes()[span.clone()], member.fields.get(field)?))
+                    Some((other, &member.text.as_bytes()[span.clone()], member.fields.get(field).or_else(|| member.shared.as_ref()?.get(field))?))
                 });
                 for (other, bytes, stated) in statements.clone() {
                     if !remaining.add(bytes, stated) {
@@ -794,16 +796,24 @@ impl<K: Ord + Clone, M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Families<K,
     /// File `member` under `key`. A member the family already holds under that id is stated again:
     /// it leaves, and arrives as it is now stated.
     pub fn add(&mut self, key: K, member: Member<M, F, V>) -> Result<FamilyDelta<M, F>, String> {
+        self.add_shared(key, member, None)
+    }
+
+    /// Additional fields are disjoint from the local ones. Each field still
+    /// contributes independently on arrival, realignment and departure.
+    pub(super) fn add_shared(
+        &mut self, key: K, member: Member<M, F, V>, shared: Option<Arc<BTreeMap<F, V>>>,
+    ) -> Result<FamilyDelta<M, F>, String> {
         let cells = self.cells;
         let family = self.families.entry(key).or_insert_with(Family::new);
         if !family.members.contains_key(&member.id) {
-            return family.arrive(member, cells);
+            return family.arrive(member, shared, cells);
         }
         let template = family.template();
         let before = family.choices();
         let id = member.id.clone();
         family.depart(&id, cells)?.ok_or("the family does not hold this member")?;
-        family.arrive(member, cells)?;
+        family.arrive(member, shared, cells)?;
         if family.template() != template {
             return family.whole();
         }
@@ -984,7 +994,13 @@ mod tests {
             let event = row["event_ticker"].as_str().unwrap();
             member(row["ticker"].as_str().unwrap(), label, &[("label", label), ("event", event)])
         }).collect();
-        let mut held = built(&members, ALIGNMENT_CELLS);
+        let mut held = Families::new(ALIGNMENT_CELLS);
+        for member in members.clone() {
+            let mut fields = member.fields.as_ref().clone();
+            let shared = fields.split_off("label");
+            held.add_shared(key(), Member { fields: Arc::new(fields), ..member }, Some(Arc::new(shared))).unwrap();
+        }
+        assert_eq!(whole(&held), whole(&built(&members, ALIGNMENT_CELLS)));
         let mut saw_conflict = false;
         let mut lost_witness = false;
         while members.len() > 1 {
