@@ -88,7 +88,14 @@ fn candidate(
     if ordinary.is_empty() {
         return Err("no ordinary common fixing assignment".into());
     }
-    let mut exceptions = vec![Vec::new(); exceptional.len()];
+    // One all-refund completion bounds any nonnegative order vector
+    // by zero at nonnegative fees. The zero vector attains that bound
+    // in every completion. Validate the other awards too; only the LP
+    // drops redundant inequalities, never the domain valued by the desk.
+    let mut refund_bound = exceptional.iter().any(|w| members.iter().all(|(_, j)| {
+        w.resolutions[*j] == Resolution::VoidRefund
+    }));
+    let mut payouts = Vec::new();
     let mut legs = Vec::new();
     let mut lots = Lots::new();
     let mut ladders = Vec::new();
@@ -107,11 +114,20 @@ fn candidate(
             }
             let native = cache.get_or_init(|| RouteLadder::build(book, side, levels, &menu.inventory));
             let mut ladder = Ladder { book, side, levels: vec![] };
-            let payment = |r: &Resolution, refund: &Q| match r {
-                Resolution::Determined(q) => settlement.pay(side, &Q::one(), q),
-                Resolution::VoidRefund => Ok(refund.clone()),
-                Resolution::Pending => Err("unresolved interval award".to_owned()),
-            };
+            let mut payments = BTreeMap::new();
+            for world in &menu.domain.worlds {
+                let r = &world.resolutions[j];
+                if !payments.contains_key(r) {
+                    match r {
+                        Resolution::Determined(q) => {
+                            payments.insert(r.clone(), settlement.pay(side, &Q::one(), q)?);
+                        }
+                        Resolution::VoidRefund => {}
+                        Resolution::Pending => return Err("unresolved interval award".into()),
+                    }
+                }
+            }
+            let payments = Arc::new(payments);
             for (level, &(route_id, _)) in levels.iter().zip(native.0.iter()) {
                 let route = menu.inventory.route_capacity(route_id).ok_or("unbound cover route")?;
                 let resource = menu.inventory.resource_capacity(route.resource_id).ok_or("unbound cover resource")?;
@@ -121,15 +137,15 @@ fn candidate(
                 let Opt::Some { value: cost } = funding.outlay(side, &level.price) else {
                     return Err("unavailable interval principal".into());
                 };
-                let awards = ordinary.iter().map(|w| payment(&w.resolutions[j], &cost))
-                    .collect::<Result<Vec<_>, _>>()?;
-                for (row, w) in exceptions.iter_mut().zip(&exceptional) {
-                    row.push((id, payment(&w.resolutions[j], &cost)?));
-                }
+                let awards = ordinary.iter().map(|w| payments.get(&w.resolutions[j])
+                    .ok_or("noncash ordinary award").cloned()).collect::<Result<Vec<_>, _>>()?;
+                let fee = fee_floor(book, &level.price)?;
+                refund_bound &= !fee.is_negative();
                 legs.push(interval_cover::Leg {
                     id, route_id, strips: strips(&awards)?,
-                    cash: cost.add(&fee_floor(book, &level.price)?).neg(),
+                    cash: cost.add(&fee).neg(),
                 });
+                payouts.push((id, j, cost, payments.clone()));
                 limits.push(Limit { terms: vec![(id, Q::one())], bound: level.qty.clone() });
                 lots.insert(id, book.lot.to_q());
                 ladder.levels.push((id, level.price.clone()));
@@ -140,6 +156,19 @@ fn candidate(
     if legs.is_empty() {
         return Ok(None);
     }
+    let detailed = || exceptional.iter().map(|w| payouts.iter().map(|(id, j, cost, payments)| {
+        let payment = match &w.resolutions[*j] {
+            Resolution::VoidRefund => cost,
+            value @ Resolution::Determined(_) => payments.get(value).ok_or("unknown interval payment")?,
+            Resolution::Pending => return Err("unresolved interval award"),
+        };
+        Ok((*id, payment.clone()))
+    }).collect()).collect::<Result<Vec<Vec<_>>, _>>();
+    let exceptions = if refund_bound {
+        vec![payouts.iter().map(|(id, _, cost, _)| (*id, cost.clone())).collect()]
+    } else {
+        detailed()?
+    };
     // Another route may consume the same source. Bring its reservation
     // into this local inventory even if it is not a proposed level.
     let mut reserved = Vec::new();
@@ -156,13 +185,27 @@ fn candidate(
         limits, reserved, exceptions,
     };
     let (proof, reused) = memo.solve(group, program, lots)?;
+    if refund_bound && (!proof.full.upper.is_zero() || !proof.full.lower.is_zero()
+        || proof.full.quantities.values().any(|q| !q.is_zero()))
+    {
+        return Err("all-refund bound does not establish the zero witness".into());
+    }
+    #[cfg(test)]
+    if refund_bound {
+        let mut cold = proof.program.clone();
+        cold.exceptions = detailed()?;
+        let full = interval_cover::solve_grid(&cold, &proof.lots).unwrap();
+        interval_cover::verify_grid(&cold, &proof.lots, &full).unwrap();
+        assert!(full.lower == proof.full.lower && full.upper == proof.full.upper
+            && full.quantities == proof.full.quantities);
+    }
     let chosen = match &proof.conditional {
         Some(ordinary) => ordinary,
         None => &proof.full,
     };
     if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
-        eprintln!("interval_cover books={} levels={} cells={} exceptions={} reused={reused} full_positive={} conditional_positive={}",
-            members.len(), proof.program.legs.len(), ordinary.len(), exceptional.len(),
+        eprintln!("interval_cover books={} levels={} cells={} exceptions={} constraints={} reused={reused} full_positive={} conditional_positive={}",
+            members.len(), proof.program.legs.len(), ordinary.len(), exceptional.len(), proof.program.exceptions.len(),
             proof.full.lower.is_positive(), proof.conditional.is_some() && chosen.lower.is_positive());
     }
     if !chosen.lower.is_positive() {
@@ -266,10 +309,11 @@ mod basket_tests {
         // Controlled common-fixing question on a recorded claim. The
         // ordinary completion pays; the independent void still refunds.
         let rows = ScopeFactor::Rows {
-            claims: vec![0], rows: vec![vec![Some(Resolution::Determined(Q::one()))]],
+            claims: vec![0], rows: vec![vec![Some(Resolution::Determined(Q::one()))], vec![None]],
             observation: true,
         };
         menu.domain = Arc::new(WorldDomain::compile(menu.domain.claims.clone(), &[rows], &[]).unwrap());
+        assert!(menu.domain.worlds.len() > 2);
         menu.alternatives.truncate(1);
         let book = Arc::new(LiveBook {
             account: funds.pools[0].account.clone(), origin: leg.origin.clone(),

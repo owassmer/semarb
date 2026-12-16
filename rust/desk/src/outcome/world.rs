@@ -105,9 +105,54 @@ impl PartialOrd for OrderedAssignment {
     }
 }
 
-/// One factor of a world domain: the claims it determines jointly, and each
-/// joint determination it admits.
-type Factor = (Vec<usize>, Vec<Vec<(Resolution, RuleBasisTag)>>);
+type Outcome = (Resolution, RuleBasisTag);
+
+/// Distinct awards and exceptional bases are interned only within a
+/// factor. Row order still follows first occurrence, including the order
+/// of partial outages. No hash or symbol escapes into replay evidence.
+struct Factor {
+    columns: Vec<usize>,
+    outcomes: Vec<Outcome>,
+    rows: Vec<Arc<[usize]>>,
+}
+
+#[derive(Default)]
+struct OutcomeClosure {
+    ids: BTreeMap<Outcome, usize>,
+    outcomes: Vec<Outcome>,
+    seen: std::collections::HashSet<Arc<[usize]>>,
+    rows: Vec<Arc<[usize]>>,
+    visited: usize,
+}
+
+impl OutcomeClosure {
+    fn symbol(&mut self, value: Outcome) -> usize {
+        *self.ids.entry(value.clone()).or_insert_with(|| {
+            self.outcomes.push(value);
+            self.outcomes.len() - 1
+        })
+    }
+
+    fn push(&mut self, row: Vec<usize>) {
+        self.visited += 1;
+        let row: Arc<[usize]> = row.into();
+        if self.seen.insert(row.clone()) {
+            self.rows.push(row);
+        }
+    }
+
+    fn void(&mut self, col: usize) {
+        let refund = self.symbol((Resolution::VoidRefund, RuleBasisTag::VoidRefund));
+        for prior in 0..self.rows.len() {
+            if self.rows[prior][col] == refund {
+                continue;
+            }
+            let mut row = self.rows[prior].to_vec();
+            row[col] = refund;
+            self.push(row);
+        }
+    }
+}
 
 /// One of System One's certified factors over a scope's claims, by their index in the scope.
 #[derive(Clone, PartialEq, Eq)]
@@ -367,13 +412,13 @@ impl WorldDomain {
                     if idx.iter().any(|&i| i >= n_claims) {
                         return Err("a factor names a claim outside its scope".into());
                     }
-                    let mut table: Vec<Vec<(Resolution, RuleBasisTag)>> = Vec::new();
+                    let mut table = OutcomeClosure::default();
                     for row in rows {
                         if row.len() != idx.len() {
                             return Err("a factor's row does not state every claim it covers".into());
                         }
                         // Each open outcome is every award its claim's terms allow.
-                        let mut partial: Vec<Vec<(Resolution, RuleBasisTag)>> = vec![Vec::new()];
+                        let mut partial = vec![Vec::with_capacity(idx.len())];
                         for (k, outcome) in row.iter().enumerate() {
                             let options: Vec<(Resolution, RuleBasisTag)> = match outcome {
                                 Some(Resolution::VoidRefund) => {
@@ -394,37 +439,34 @@ impl WorldDomain {
                                     })
                                     .collect(),
                             };
+                            let options: Vec<_> = options.into_iter().map(|o| table.symbol(o)).collect();
                             let mut next = Vec::with_capacity(partial.len() * options.len());
                             for prefix in &partial {
                                 for o in &options {
                                     let mut v = prefix.clone();
-                                    v.push(o.clone());
+                                    v.push(*o);
                                     next.push(v);
                                 }
                             }
                             partial = next;
                         }
                         for v in partial {
-                            if !table.contains(&v) {
-                                table.push(v);
-                            }
+                            table.push(v);
                         }
                     }
-                    // Close the relation under each independently admissible void in
-                    // turn. The next coordinate also applies to rows introduced by the
-                    // previous one. Singles plus the all-void row miss partial outages.
+                    let seeds = table.rows.len();
+                    // A void on this coordinate also applies to variants
+                    // introduced by each previous independent void.
                     for (col, &i) in idx.iter().enumerate() {
                         if claims[i].admits_void_refund {
-                            for prior in 0..table.len() {
-                                let mut v = table[prior].clone();
-                                v[col] = (Resolution::VoidRefund, RuleBasisTag::VoidRefund);
-                                if !table.contains(&v) {
-                                    table.push(v);
-                                }
-                            }
+                            table.void(col);
                         }
                     }
-                    if table.is_empty() {
+                    if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+                        eprintln!("world_closure claims={} seeds={seeds} visited={} recomputed={} unchanged={} outcomes={}",
+                            idx.len(), table.visited, table.rows.len(), table.visited - table.rows.len(), table.outcomes.len());
+                    }
+                    if table.rows.is_empty() {
                         return Err("a certified factor admits no joint resolution".into());
                     }
                     for &i in idx {
@@ -433,7 +475,7 @@ impl WorldDomain {
                             observed_with[i] = Some(f);
                         }
                     }
-                    tables.push((idx.clone(), table));
+                    tables.push(Factor { columns: idx.clone(), outcomes: table.outcomes, rows: table.rows });
                 }
                 ScopeFactor::Function {
                     claims: idx,
@@ -452,7 +494,11 @@ impl WorldDomain {
             .collect();
         for i in 0..n_claims {
             if !covered[i] {
-                tables.push((vec![i], own[i].iter().map(|b| vec![b.clone()]).collect()));
+                tables.push(Factor {
+                    columns: vec![i],
+                    outcomes: own[i].clone(),
+                    rows: (0..own[i].len()).map(|index| Arc::from([index])).collect(),
+                });
             }
         }
 
@@ -460,7 +506,7 @@ impl WorldDomain {
         let mut assignments: Vec<Vec<Option<(Resolution, RuleBasisTag)>>> =
             vec![vec![None; n_claims]];
         let mut assigned_cols = vec![false; n_claims];
-        for (indices, rows) in &tables {
+        for Factor { columns: indices, outcomes, rows } in &tables {
             // A combination's own terms resolve it only where its legs leave it open.
             if indices.len() == 1 && outputs.contains(&indices[0]) {
                 continue;
@@ -472,9 +518,9 @@ impl WorldDomain {
                 for row in rows {
                     if overlaps {
                         let mut agrees = true;
-                        for (&claim_idx, val) in indices.iter().zip(row) {
+                        for (&claim_idx, &symbol) in indices.iter().zip(row.iter()) {
                             if let Some((held, _)) = &prefix[claim_idx] {
-                                if *held != val.0 {
+                                if *held != outcomes[symbol].0 {
                                     agrees = false;
                                     break;
                                 }
@@ -485,9 +531,9 @@ impl WorldDomain {
                         }
                     }
                     let mut candidate = prefix.clone();
-                    for (&claim_idx, val) in indices.iter().zip(row) {
+                    for (&claim_idx, &symbol) in indices.iter().zip(row.iter()) {
                         if candidate[claim_idx].is_none() {
-                            candidate[claim_idx] = Some(val.clone());
+                            candidate[claim_idx] = Some(outcomes[symbol].clone());
                         }
                     }
                     if !overlaps || seen.insert(OrderedAssignment(candidate.clone())) {
@@ -500,6 +546,7 @@ impl WorldDomain {
             }
             assignments = next;
         }
+        drop(tables);
         // Each combination's award from its legs', where every leg is determined; where a leg is
         // voided or pending, the combination resolves by its own terms.
         for (idx, program) in &functions {
@@ -581,23 +628,26 @@ impl WorldDomain {
         let mark_combos: Vec<Arc<[AssetMark]>> =
             mark_combos.into_iter().map(Arc::from).collect();
         let mut worlds = Vec::with_capacity(assignments.len() * mark_combos.len());
-        for assign in &assignments {
+        for assign in assignments {
             let mut resolutions = Vec::with_capacity(n_claims);
             let mut basis_tags = Vec::with_capacity(n_claims);
             for slot in assign {
                 let (res, tag) = slot
-                    .as_ref()
                     .ok_or("incomplete claim assignment in world domain")?;
-                resolutions.push(res.clone());
-                basis_tags.push(tag.clone());
+                resolutions.push(res);
+                basis_tags.push(tag);
             }
-            for marks in &mark_combos {
+            let Some((last, rest)) = mark_combos.split_last() else {
+                return Err("asset marks admit no endpoint".into());
+            };
+            for marks in rest {
                 worlds.push(WorldPoint {
                     resolutions: resolutions.clone(),
                     basis_tags: basis_tags.clone(),
                     asset_marks: marks.clone(),
                 });
             }
+            worlds.push(WorldPoint { resolutions, basis_tags, asset_marks: last.clone() });
         }
 
         Ok(Self::bind(claims, Arc::new(WorldGrid {
@@ -1104,6 +1154,54 @@ fn own_branches(entry: &ClaimEntry) -> Vec<(Resolution, RuleBasisTag)> {
 mod basket_tests {
     use super::*;
     use proposer::bracket::{solve_tier1_bracket, BookLevel, InstrumentBook};
+
+    #[test]
+    fn compact_closure_retains_exact_order_and_every_partial_outage() {
+        let (scoped, _, _) = crate::outcome::tests::decision::one_take(10);
+        let claim = &scoped.menus[0].domain.claims[0];
+        let mut claims = vec![claim.clone(); 7];
+        claims[3].admits_void_refund = false;
+        let high = Some(Resolution::Determined(Q::one()));
+        let low = Some(Resolution::Determined(Q::zero()));
+        let mut rows = vec![vec![high.clone(); claims.len()], vec![low; claims.len()]];
+        let mut partial = rows[0].clone();
+        partial[0] = Some(Resolution::VoidRefund);
+        rows.push(partial);
+        rows.push(rows[0].clone());
+        let factor = ScopeFactor::Rows {
+            claims: (0..claims.len()).collect(), rows: rows.clone(), observation: true,
+        };
+        let domain = WorldDomain::compile(claims.clone(), &[factor], &[]).unwrap();
+        let mut cold = Vec::new();
+        for row in rows {
+            if !cold.contains(&row) {
+                cold.push(row);
+            }
+        }
+        for (j, member) in claims.iter().enumerate() {
+            if member.admits_void_refund {
+                for prior in 0..cold.len() {
+                    let mut variant = cold[prior].clone();
+                    variant[j] = Some(Resolution::VoidRefund);
+                    if !cold.contains(&variant) {
+                        cold.push(variant);
+                    }
+                }
+            }
+        }
+        assert_eq!(domain.worlds.len(), 128);
+        assert_eq!(domain.worlds.len(), cold.len());
+        for (world, row) in domain.worlds.iter().zip(cold) {
+            for (j, value) in row.into_iter().enumerate() {
+                assert!(value.as_ref() == Some(&world.resolutions[j]));
+                assert!(world.basis_tags[j] == if value == Some(Resolution::VoidRefund) {
+                    RuleBasisTag::VoidRefund
+                } else {
+                    RuleBasisTag::Nominal
+                });
+            }
+        }
+    }
 
     #[test]
     fn recorded_claim_rebinds_basis_only_to_its_same_eligible_roster() {
