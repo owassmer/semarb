@@ -11,7 +11,7 @@ use exact::{
     unit::{Dimension, UnitSpec},
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use view::{scoped_key, Event, Folded, GuardSource, Key, QuoteGuard};
 
@@ -237,14 +237,14 @@ impl Vintages {
         &mut self,
         generation: u128,
         updates: &BTreeMap<u128, Book>,
-        midpoint: &impl Fn(&str, &Key) -> Option<Midpoint>,
+        midpoint: &impl Fn(&Book) -> Option<Midpoint>,
     ) {
         if generation == self.through {
             return;
         }
         for (&version, book) in updates.range(self.through + 1..) {
             let history = self.history.entry(book.clone()).or_default();
-            let current = midpoint(&book.0, &book.1);
+            let current = midpoint(book);
             let changed = history.last_key_value().is_some_and(|(_, previous)| {
                 previous.map(|p| p.value) != current.map(|p| p.value)
             });
@@ -342,7 +342,7 @@ impl Anchors {
         listing: &Agreement,
         top: tape::shm::changes::Top,
         made: tape::shm::changes::Made,
-    ) {
+    ) -> Book {
         let key = (origin.to_owned(), scoped_key(listing.id()));
         let mid = match (top.held, top.bid, top.ask) {
             (true, Some(bid), Some(ask))
@@ -368,12 +368,17 @@ impl Anchors {
         };
         match mid {
             Some(m) => {
-                self.0.insert(key, m);
+                if let Some(current) = self.0.get_mut(&key) {
+                    *current = m;
+                } else {
+                    self.0.insert(key.clone(), m);
+                }
             }
             None => {
                 self.0.remove(&key);
             }
         }
+        key
     }
 }
 
@@ -529,13 +534,13 @@ pub(super) struct Public {
     readers: BTreeMap<Book, BTreeSet<Series>>,
     network: response::Network,
     updates: BTreeMap<u128, (String, Key)>,
-    latest: BTreeMap<(String, Key), u128>,
+    latest: HashMap<Book, u128>,
     generation: u128,
     basis: BTreeMap<(Series, String, Key), Basis>,
     // Only promoted edges participate in price, surface and guard walks.
     coherence: BTreeMap<LeadId, Coherence>,
     studies: BTreeMap<LeadId, Coherence>,
-    study_readers: BTreeMap<Book, BTreeSet<Series>>,
+    study_readers: HashMap<Book, BTreeSet<Series>>,
     study_edits: BTreeMap<Series, BTreeSet<Book>>,
     quiet: BTreeMap<Series, Quiet>,
     last_discovery: BTreeMap<Series, (i64, f64, u128)>,
@@ -605,7 +610,7 @@ impl Public {
             readers: BTreeMap::new(),
             network: Default::default(),
             updates: BTreeMap::new(),
-            latest: BTreeMap::new(),
+            latest: HashMap::new(),
             generation: 0,
             basis: BTreeMap::new(),
             coherence: BTreeMap::new(),
@@ -643,15 +648,26 @@ impl Public {
     }
 
     pub(super) fn index_book(&mut self, origin: &str, key: &Key) {
-        let entry = (origin.to_owned(), key.clone());
+        self.index((origin.to_owned(), key.clone()));
+    }
+
+    pub(super) fn index(&mut self, entry: Book) {
         // One live position per book. Each series reads just the changes
         // since its previous publication, regardless of elapsed wall time.
         self.generation += 1;
-        let previous = self.latest.insert(entry.clone(), self.generation);
-        if let Some(old) = previous {
-            self.updates.remove(&old);
-        }
-        self.updates.insert(self.generation, entry.clone());
+        // Transfer this receipt's owned identity straight to the update
+        // queue. Only the first observation needs another key for lookup.
+        let previous = match self.latest.get_mut(&entry) {
+            Some(slot) => {
+                let old = std::mem::replace(slot, self.generation);
+                self.updates.remove(&old);
+                Some(old)
+            }
+            None => {
+                self.latest.insert(entry.clone(), self.generation);
+                None
+            }
+        };
         // A study consumes its pending book only at discovery. Keep every
         // generation for pricing and provenance, but wake each reader once
         // between its reads. The shared vintage rules out all reads at once.
@@ -669,8 +685,11 @@ impl Public {
             }
         }
         if previous.is_some() || self.catalog.price_books.contains(&entry) {
+            self.updates.insert(self.generation, entry);
             return;
         }
+        self.updates.insert(self.generation, entry.clone());
+        let (origin, key) = &entry;
         let cat = Arc::make_mut(&mut self.catalog);
         cat.price_books.insert(entry.clone());
         cat.origins_of_key
@@ -981,7 +1000,7 @@ impl Public {
             }
         }
         self.record_at(
-            |origin, key| {
+            |(origin, key)| {
                 let id = Agreement::of(Scoped::of(&key.0, &key.1));
                 let t = touch(&view.market, origin, &id)?;
                 // classified(wire_fact): arithmetic midpoint coefficient
@@ -1012,7 +1031,7 @@ impl Public {
         units: &BTreeMap<Series, UnitSpec>,
     ) -> Result<(), String> {
         self.record_at(
-            |origin, key| anchors.0.get(&(origin.to_owned(), key.clone())).copied(),
+            |book| anchors.0.get(book).copied(),
             std::slice::from_ref(event),
             cut,
             stamp,
@@ -1023,7 +1042,7 @@ impl Public {
 
     fn record_at(
         &mut self,
-        midpoint: impl Fn(&str, &Key) -> Option<Midpoint>,
+        midpoint: impl Fn(&Book) -> Option<Midpoint>,
         events: &[Event],
         cut: u64,
         stamp: view::Stamp,
@@ -1078,11 +1097,12 @@ impl Public {
             // Layer A: Tick-0 declared metadata links with continuous prospective e-process accountability.
             let declared = self.declared_books_for(&series, units);
             let mut declared_set = BTreeSet::new();
-            for (origin, key) in declared {
-                declared_set.insert((origin.clone(), key.clone()));
-                let Some(t) = midpoint(&origin, &key) else {
+            for book in declared {
+                declared_set.insert(book.clone());
+                let Some(t) = midpoint(&book) else {
                     continue;
                 };
+                let (origin, key) = book;
                 if t.cut >= cut || t.wall_ns > stamp.wall_ns || t.value <= 0.0 {
                     continue;
                 }
@@ -1221,12 +1241,12 @@ impl Public {
                     .advance(prev_disc.map(|(_, _, version)| version));
                 responses.commit(&series, &mut self.commitment);
                 self.propagate(&series, anchor)?;
-                for ((origin, key), change) in candidates {
+                for (book, change) in candidates {
                     let (source, nominated) = match change {
                         Some(row) => row,
-                        None => (midpoint(&origin, &key), false),
+                        None => (midpoint(&book), false),
                     };
-                    let coh_key = (series.clone(), origin, key);
+                    let coh_key = (series.clone(), book.0, book.1);
                     let source = source
                         .filter(|t| t.cut < cut && t.wall_ns <= stamp.wall_ns && t.value > 0.0);
                     let live = self.coherence.remove(&coh_key);
@@ -1816,6 +1836,25 @@ record!(Public {
     ; derive commitment,aliases,leads,updates,study_readers,study_edits
 });
 
+// The hot index is queried by full identity. Version order comes only
+// from updates. Keep the canonical book order on the checkpoint wire.
+impl Store for HashMap<Book, u128> {
+    fn save(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        let mut ordered: Vec<_> = self.iter().collect();
+        ordered.sort_unstable_by_key(|(book, _)| *book);
+        ordered.len().save(out)?;
+        for (book, version) in ordered {
+            book.save(out)?;
+            version.save(out)?;
+        }
+        Ok(())
+    }
+
+    fn load(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        Ok(BTreeMap::<Book, u128>::load(input)?.into_iter().collect())
+    }
+}
+
 impl Store for Anchors {
     fn save(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
         self.0.save(out)
@@ -1852,9 +1891,7 @@ mod tests {
         let mut public = Public::default();
         anchors.index(&mut public);
         public.index_book(&origin, &key);
-        public.vintages.freeze(public.generation, &public.updates, &|o, k| {
-            anchors.0.get(&(o.to_owned(), k.clone())).copied()
-        });
+        public.vintages.freeze(public.generation, &public.updates, &|book| anchors.0.get(book).copied());
         assert!(public.vintages.moved.is_empty());
         let book = (origin.clone(), key.clone());
         let original = anchors.0[&book];
@@ -1866,7 +1903,7 @@ mod tests {
             public.index_book(&origin, &key);
             public
                 .vintages
-                .freeze(public.generation, &public.updates, &|_, _| current);
+                .freeze(public.generation, &public.updates, &|_| current);
             assert_eq!(public.vintages.moved.len(), 1);
         }
         assert_eq!(public.vintages.movement[&book], public.generation - 1);
@@ -1893,7 +1930,7 @@ mod tests {
         assert_eq!(observed(&attached), observed(&frozen));
         assert!(observed(&attached).1 < attached.latest[&book]);
         for state in [&mut public, &mut attached] {
-            state.vintages.freeze(state.generation, &state.updates, &|_, _| None);
+            state.vintages.freeze(state.generation, &state.updates, &|_| None);
             assert_eq!(observed(state), (state.generation, state.generation, None));
         }
         assert_eq!(observed(&frozen).2, Some(original.cut));
@@ -1911,9 +1948,10 @@ mod tests {
                 assert!(live.vintages.movement.is_empty());
                 assert_eq!(live.latest, expected);
                 assert_eq!(live.updates, changes);
-                assert!(active.0.keys().eq(expected.keys()));
-                assert!(live.vintages.history.keys().eq(expected.keys()));
-                assert!(live.catalog.price_books.iter().eq(expected.keys()));
+                let roster: BTreeSet<_> = expected.keys().collect();
+                assert!(active.0.keys().eq(roster.iter().copied()));
+                assert!(live.vintages.history.keys().eq(roster.iter().copied()));
+                assert!(live.catalog.price_books.iter().eq(roster.iter().copied()));
                 assert_eq!(live.catalog.origins_of_key[&key], BTreeSet::from([peer.0.clone()]));
                 assert!(frozen.catalog.origins_of_key[&key].contains(&origin));
             }
@@ -1936,7 +1974,7 @@ mod tests {
         };
         let public = &mut head.public;
         public.index_book(&book.0, &book.1);
-        public.vintages.freeze(public.generation, &public.updates, &|_, _| None);
+        public.vintages.freeze(public.generation, &public.updates, &|_| None);
         public.vintages.advance(None);
         public.last_discovery.insert(target.clone(), (0, spot, public.generation));
         public.studies.insert((target.clone(), book.0.clone(), book.1.clone()), Coherence {
@@ -1968,10 +2006,10 @@ mod tests {
             let public = &mut head.public;
             if i == 1 {
                 // A faster publisher freezes this book but the study still owes a read.
-                public.vintages.freeze(generation, &public.updates, &|_, _| None);
+                public.vintages.freeze(generation, &public.updates, &|_| None);
             }
             if i == 2 {
-                public.vintages.freeze(generation, &public.updates, &|_, _| None);
+                public.vintages.freeze(generation, &public.updates, &|_| None);
                 public.vintages.advance(Some(public.last_discovery[&target].2));
                 public.last_discovery.insert(target.clone(), (1, q_f64(&row.value), generation));
                 public.study_edits.remove(&target);
@@ -2014,7 +2052,7 @@ mod tests {
         let reads = std::cell::Cell::new(0);
         for i in 1..=4u128 {
             let updates = BTreeMap::from([(i, book.clone())]);
-            let point = |_: &str, _: &Key| {
+            let point = |_: &Book| {
                 reads.set(reads.get() + 1);
                 Some(Midpoint {
                     cut: u64::try_from(i).unwrap(),

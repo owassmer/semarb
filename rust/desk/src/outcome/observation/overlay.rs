@@ -93,8 +93,8 @@ impl Head {
                             receipt: depth.receipt, stream_id: depth.stream_id,
                             wall_ns: depth.wall_ns, monotonic_ns: depth.monotonic_ns,
                         };
-                        anchors.book(origin, listing, *top, selected);
-                        self.public.index_book(origin, &view::scoped_key(listing.id()));
+                        let book = anchors.book(origin, listing, *top, selected);
+                        self.public.index(book);
                     }
                     Observed::Series(tick) => batch.push(self.consume(tick.clone(), &anchors)),
                     Observed::Discontinuity { .. } => {
