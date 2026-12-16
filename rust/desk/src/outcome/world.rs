@@ -278,7 +278,9 @@ impl WorldDomain {
         }
         let next = {
             let mut slots = self.grid.baskets.lock().expect("basket index");
-            slots.get(&roster).and_then(std::sync::Weak::upgrade).unwrap_or_else(|| {
+            if let Some(prior) = slots.get(&roster).and_then(std::sync::Weak::upgrade) {
+                prior
+            } else {
                 let next = Arc::new(RosterBasis {
                     grid: Arc::downgrade(&self.grid),
                     roster: roster.clone(),
@@ -286,7 +288,7 @@ impl WorldDomain {
                 });
                 slots.insert(roster, Arc::downgrade(&next));
                 next
-            })
+            }
         };
         *owner = Some(next.clone());
         next
