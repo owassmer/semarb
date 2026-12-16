@@ -328,6 +328,7 @@ struct Alloc {
     by_listing: HashMap<(Vec<u8>, Vec<u8>), Vec<u32>>,
     /// Listings that have ended, so a slot named after the end starts ended.
     ended: HashSet<(Vec<u8>, Vec<u8>)>,
+    seeded: bool,
     owners: HashMap<u32, u64>,
     writers: HashMap<u32, Arc<Mutex<BookWriters>>>,
     /// Each series slot's unit, as its writer stated it when it named the series.
@@ -565,6 +566,30 @@ impl Cells {
     pub fn end(&self, slot: u32) {
         let (map, base) = self.desc(slot);
         map.atomic_u64(base + D_ENDED).store(1, Ordering::Release);
+    }
+
+    /// Install the catalog's terminal keys before any descriptor is named.
+    /// They are facts at the writer boundary, not new socket deliveries.
+    pub fn seed_ended<'a>(
+        &self,
+        keys: impl Iterator<Item = &'a (Vec<u8>, Vec<u8>)>,
+    ) -> io::Result<()> {
+        let mut alloc = self.lock();
+        if alloc.seeded || alloc.next != 0 || !alloc.ended.is_empty() {
+            return Err(invalid("market seed requires unused cells"));
+        }
+        let mut prior = None;
+        let mut ended = HashSet::new();
+        for key in keys {
+            if prior.is_some_and(|p| p >= key) {
+                return Err(invalid("unordered or repeated ended listing"));
+            }
+            prior = Some(key);
+            ended.insert(key.clone());
+        }
+        alloc.ended = ended;
+        alloc.seeded = true;
+        Ok(())
     }
 
     /// The listing `code` in `registry` has ended: every origin's book of it reads as no book
@@ -1463,6 +1488,35 @@ mod tests {
         assert!(!cells.claim(slot, 8), "only the holder releases it");
         cells.release(slot, 7);
         assert!(cells.claim(slot, 8));
+    }
+
+    #[test]
+    fn a_seed_retires_only_the_exact_scoped_keys_before_any_socket() {
+        let files = Files::new("seed");
+        let cells = Cells::create(&files.0, 1).unwrap();
+        let a = (b"kalshi market".to_vec(), b"A".to_vec());
+        let b = (b"kalshi market".to_vec(), b"B".to_vec());
+        assert!(cells.seed_ended([&b, &a].into_iter()).is_err());
+        assert!(cells.seed_ended([&b, &b].into_iter()).is_err());
+        cells.seed_ended(std::iter::once(&a)).unwrap();
+        assert!(cells.seed_ended(std::iter::empty()).is_err());
+        let mut reader = CellsReader::open(&files.0).unwrap();
+        assert_eq!(reader.named(), 0);
+        let origin = cells.origin_slot("kalshi").unwrap();
+        for (registry, code, ended) in [
+            (&a.0, &a.1, true), (&b.0, &b.1, false), (&b"other".to_vec(), &a.1, false),
+        ] {
+            let slot = cells.slot("kalshi", registry, code).unwrap();
+            let seq = cells.write(slot, &book(&[(5, 1)], &[(6, 1)], 1)).unwrap();
+            let mut read = CellRead::default();
+            assert!(reader.read(slot, &mut read));
+            assert_eq!(read.flags & NO_BOOK != 0, ended);
+            assert_eq!(reader.prepare_book(slot, origin, read.epoch, seq).is_none(), ended);
+        }
+        let late = Files::new("seed-late");
+        let cells = Cells::create(&late.0, 2).unwrap();
+        cells.origin_slot("kalshi").unwrap();
+        assert!(cells.seed_ended(std::iter::once(&a)).is_err());
     }
 
     #[test]
