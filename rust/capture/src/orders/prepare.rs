@@ -211,15 +211,13 @@ struct Authorization {
     book: Option<intake::liquidity::PreparedBook>,
     owners: BTreeSet<(String, String)>,
     addresses: BTreeMap<String, String>,
-    split: bool,
 }
 
 impl Slot {
     fn authorize(&mut self, folded: &view::Folded, rights: &Arc<Rights>, dirty: &Arc<AtomicBool>) -> Result<(), Refusal> {
         self.group.check().map_err(Refusal::reply)?;
         if let Some((origin, key)) = &self.pin {
-            if folded.view.is_custody_only()
-                && folded.view.held_pin(key).is_none_or(|pin| pin.origin != *origin)
+            if folded.view.held_pin(key).is_none_or(|pin| pin.origin != *origin)
             {
                 return Err(Refusal::reply("custody_listing_unbound"));
             }
@@ -236,7 +234,7 @@ impl Slot {
         }
         let mut book = None;
         let admission = check_admission(folded, &[], &wire, &local, None,
-            folded.market.is_apart().then_some(&mut book))?;
+            Some(&mut book))?;
         if admission.account != self.account || admission.cancel != self.cancel {
             return Err(Refusal::reply("prepared_account_changed"));
         }
@@ -255,13 +253,9 @@ impl Slot {
             addresses = folded.view.cancellation_addresses(&wire.origin, &self.account, target);
         }
         self.authorization = Some(Authorization {
-            admission, book, owners, addresses, split: folded.market.is_apart(),
+            admission, book, owners, addresses,
         });
         Ok(())
-    }
-
-    pub(super) fn local_exercise(&self) -> bool {
-        self.authorization.as_ref().is_some_and(|proof| proof.split)
     }
 
     pub(super) fn activate(
@@ -389,11 +383,6 @@ impl Slot {
 
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         self.group.check()?;
-        // Unsplit orders always repeat admission against the live ledger
-        // and outstanding WAL. Their commit fence uses that fresh proof.
-        if !self.local_exercise() {
-            return Ok(());
-        }
         if self.wire.funding.as_ref().is_some_and(|proof| !proof.current()) {
             return Err("funding_changed_before_commit");
         }
@@ -504,7 +493,7 @@ fn bind(
         if let Some(reason) = failures.get(&(origin.clone(), key.clone())) {
             return Err(reason.clone());
         }
-        if view.is_custody_only() && view.held_pin(&key).is_none_or(|pin| pin.origin != *origin) {
+        if view.held_pin(&key).is_none_or(|pin| pin.origin != *origin) {
             return Err("custody_listing_unbound".into());
         }
         let code = std::str::from_utf8(listing.id().code()).map_err(|_| "listing_code_is_not_text")?;
@@ -575,27 +564,31 @@ impl Context {
         let scan = templates.clone();
         let missing = self.ledger.view_at(Seq(seq.checked_add(1).ok_or("invalid_decision_seq")?), move |v| {
             let mut missing = BTreeSet::new();
-            if v.is_custody_only() {
-                for template in scan.iter() {
-                    let request = &template.request;
-                    if let Ok(targets) = listings(v, request) {
-                        for listing in targets {
-                            let key = view::scoped_key(listing.id());
-                            if v.held_pin(&key).is_none_or(|pin| pin.origin != request.origin) {
-                                missing.insert((request.origin.clone(), key));
-                            }
+            if !v.is_custody_only() {
+                return Err("split_custody_required");
+            }
+            for template in scan.iter() {
+                let request = &template.request;
+                if let Ok(targets) = listings(v, request) {
+                    for listing in targets {
+                        let key = view::scoped_key(listing.id());
+                        if v.held_pin(&key).is_none_or(|pin| pin.origin != request.origin) {
+                            missing.insert((request.origin.clone(), key));
                         }
                     }
                 }
             }
-            missing
-        }).map_err(|_| "custody_ledger_ended")?;
+            Ok(missing)
+        }).map_err(|_| "custody_ledger_ended")??;
         let failures = pins::preload(missing, &mut self.catalog, writer, &self.ledger, &self.stop)?;
         let locals: Vec<_> = templates.iter().map(|exercise| {
             Local::deployment(&exercise.request.origin, &self.hosts, &self.credentials)
         }).collect();
         let work = templates.clone();
-        let (through, split, bound) = self.ledger.now(move |folded| {
+        let (through, bound) = self.ledger.now(move |folded| {
+            if !folded.market.is_apart() {
+                return Err("split_market_required");
+            }
             folded.view.prune_custody_bindings();
             let mut venues = BTreeMap::new();
             let mut invitations = Invitations::default();
@@ -605,8 +598,8 @@ impl Context {
                 let row = bind(folded, exercise, expiry, &mut local, &failures, &mut venues)?;
                 Ok::<_, String>((row, local))
             }).collect::<Vec<_>>();
-            (folded.view.cut_u64(), folded.market.is_apart(), rows)
-        }).map_err(|_| "custody_ledger_ended")?;
+            Ok((folded.view.cut_u64(), rows))
+        }).map_err(|_| "custody_ledger_ended")??;
         let mut result = GrantReady {
             binding: bindings.policy()?.clone(),
             seq, through, orders: u64::try_from(templates.len()).map_err(|_| "grant_count_overflow")?, ready: Vec::new(), failed: BTreeMap::new(),
@@ -624,7 +617,7 @@ impl Context {
             for (i, row) in rows {
                 match row {
                     Ok(((wire, account, binding), local)) => {
-                        match self.sources.bind(&templates[i], split) {
+                        match self.sources.bind(&templates[i]) {
                             Ok(market) => {
                                 members.push((i, wire, account, market, local));
                                 evidence.push(binding);

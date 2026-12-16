@@ -43,6 +43,21 @@ fn await_boundary(
     runner
 }
 
+fn catalog_pin(dir: &std::path::Path, code: &str) -> view::custody::PinListing {
+    let blobs = tape::blob::BlobStore::for_tape_dir(dir);
+    let mut catalog = intake::bus::Publisher::new(
+        intake::Fold::with_blob_store(blobs).for_plane(codec::Plane::Catalog),
+    );
+    let mut reader = TapeReader::open(dir).expect("drill catalog");
+    while let Some(env) = reader.read_next().expect("catalog frame") {
+        catalog.take(&env).expect("catalog step");
+    }
+    let view = &catalog.folded().view;
+    let listing = view.resolved_listing_by_code("kalshi", code).expect("seeded listing");
+    view.extract_pin_listing("kalshi", &listing.agreement, catalog.chain(), None)
+        .expect("read contract terms").expect("pin seeded listing")
+}
+
 fn run(cfg: CaptureConfig, stop: StopSignal, ticker: Option<&str>) -> Result<String, String> {
     assert!(!cfg.enable_feeds && cfg.tws.is_none());
     assert!(cfg.host_overrides.values().all(|addr| addr
@@ -63,18 +78,7 @@ fn run(cfg: CaptureConfig, stop: StopSignal, ticker: Option<&str>) -> Result<Str
     // Drive the same promotion into custody as the desk's catalog publisher.
     // The pin comes from these recorded declarations, including any halt.
     let target = ticker.map(|code| {
-        let blobs = tape::blob::BlobStore::for_tape_dir(&cfg.directory);
-        let mut catalog = intake::bus::Publisher::new(
-            intake::Fold::with_blob_store(blobs).for_plane(codec::Plane::Catalog),
-        );
-        let mut reader = TapeReader::open(&cfg.directory).expect("drill catalog");
-        while let Some(env) = reader.read_next().expect("catalog frame") {
-            catalog.take(&env).expect("catalog step");
-        }
-        let view = &catalog.folded().view;
-        let listing = view.resolved_listing_by_code("kalshi", code).expect("seeded listing");
-        let pin = view.extract_pin_listing("kalshi", &listing.agreement, catalog.chain(), None)
-            .expect("read contract terms").expect("pin seeded listing");
+        let pin = catalog_pin(&cfg.directory, code);
         (code, pin)
     });
     crate::run_with(cfg, stop, |sink, streams| {
@@ -2971,16 +2975,10 @@ mod guard_cancel_drills {
         let stop = StopSignal::new();
 
         // Spawn the real fold applier and seed the exact production source bundle + word.
-        let (fold_handle, ledger) = crate::applier::spawn(
-            Arc::clone(&writer),
-            writer.tap(usize::MAX).expect("tap"),
-            None,
-            None,
-            run_id,
-            Arc::new(crate::latency::LatencyRegistry::new()),
-            stop.clone(),
-        )
-        .expect("spawn applier");
+        let running = crate::applier::spawn_run(
+            &writer, None, None, run_id, &Arc::new(crate::latency::LatencyRegistry::new()), &stop, true,
+        ).expect("start both planes");
+        let (fold_handle, ledger) = running.custody.expect("dedicated custody");
 
         writer
             .append_durable(Record::Began {
@@ -3019,6 +3017,8 @@ mod guard_cancel_drills {
                 withdrawn_bound: None,
             })
             .expect("word");
+        let pin = super::catalog_pin(&dir, "KXKA");
+        writer.append_durable(intake::pin::encode_record(&pin)).expect("pin in custody");
         let _ = ledger.now(|folded| folded.view.cut_u64()).expect("synced");
         // The drill's books as its sockets state them: the fold holds no market (intake::split), so
         // the boundary reads a taking order's depth, and the guards their books, from these cells.
@@ -3281,6 +3281,7 @@ mod guard_cancel_drills {
         boundary.join().expect("boundary join");
         writer.close("guard_cancel_drill_done").expect("close");
         fold_handle.join().expect("fold join");
+        running.exact.0.join().expect("exact join");
         let _ = server.join();
 
         let findings = audited(&dir);
@@ -3377,16 +3378,10 @@ mod guard_cancel_drills {
             Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open_live"));
         let stop = StopSignal::new();
 
-        let (fold_handle, ledger) = crate::applier::spawn(
-            Arc::clone(&writer),
-            writer.tap(usize::MAX).expect("tap"),
-            None,
-            None,
-            run_id,
-            Arc::new(crate::latency::LatencyRegistry::new()),
-            stop.clone(),
-        )
-        .expect("spawn applier");
+        let running = crate::applier::spawn_run(
+            &writer, None, None, run_id, &Arc::new(crate::latency::LatencyRegistry::new()), &stop, true,
+        ).expect("start both planes");
+        let (fold_handle, ledger) = running.custody.expect("dedicated custody");
 
         writer
             .append_durable(Record::Began {
@@ -3425,6 +3420,8 @@ mod guard_cancel_drills {
                 withdrawn_bound: None,
             })
             .expect("word");
+        let pin = super::catalog_pin(&dir, "KXKA");
+        writer.append_durable(intake::pin::encode_record(&pin)).expect("pin in custody");
         let _ = ledger.now(|folded| folded.view.cut_u64()).expect("synced");
         // The drill's books as its sockets state them: the fold holds no market (intake::split), so
         // the boundary reads a taking order's depth, and the guards their books, from these cells.
@@ -3603,6 +3600,7 @@ mod guard_cancel_drills {
         boundary.join().expect("boundary join");
         writer.close("guard_lane_drill_done").expect("close");
         fold_handle.join().expect("fold join");
+        running.exact.0.join().expect("exact join");
         let _ = server.join();
 
         let findings = audited(&dir);

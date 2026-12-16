@@ -3046,9 +3046,8 @@ fn handle_order(
     let (client_order_id, origin, _) = source.parts();
     let renewed = prior.is_some();
     let asked = source.clone();
-    // One reading of the world state, holding everything this process has committed to before
-    // this moment, decides the order. It runs on the fold's thread between two receipts; nothing
-    // here re-reads the tape, and nothing here waits for market data still to be folded.
+    // Prepared orders consume their local authorization. Only direct
+    // submissions need a new custody read.
     let asked_at = (clock::now(), Instant::now());
     let mut local = match &prepared {
         Some(slot) => slot.local.clone(),
@@ -3087,8 +3086,8 @@ fn handle_order(
             }
         }
     };
-    let pin_required = enter_info.as_ref().map(|(listing, _)| {
-        (origin.to_owned(), view::scoped_key(listing.id()))
+    let pin_required = enter_info.as_ref().map(|(listing, passive)| {
+        (origin.to_owned(), view::scoped_key(listing.id()), !passive)
     });
 
     // Plane 2 SHM book cell read (lock-free seqlock copy, ~100 ns) performed strictly on the
@@ -3111,7 +3110,7 @@ fn handle_order(
 
     // A local exercise never sends a question to the custody fold.
     // The exclusive boundary still sees all intents since the proof cut.
-    let admission = if let (Some(slot), Asked::Request(exercise)) = (prepared.as_ref().filter(|s| s.local_exercise()), &asked) {
+    let admission = if let (Some(slot), Asked::Request(exercise)) = (prepared.as_ref(), &asked) {
         let Some(rights) = rights else {
             let _ = pending.reply(false, "missing_funded_rights");
             return;
@@ -3133,7 +3132,6 @@ fn handle_order(
         let overlay = std::mem::take(&mut inbox.pending_intents);
         let mut cursor = std::mem::take(&mut inbox.reserve_cursor);
         let live = std::mem::take(&mut inbox.live_cancels);
-        let bound = prepared.clone();
         let read = move |folded: &view::Folded| {
             let cut = folded.view.cut_u64();
             let closed = cursor.closed(
@@ -3141,31 +3139,22 @@ fn handle_order(
                 live.iter().map(|(key, order)| (key, order.enter_intent_seq)),
             );
             let state = (overlay, cursor, live);
-            let pin = bound.as_ref().and_then(|slot| slot.pin.as_ref()).or(pin_required.as_ref());
-            if let Some((origin, key)) = pin {
-                if folded.view.is_custody_only()
-                    && folded.view.held_pin(key).is_none_or(|pin| pin.origin != *origin)
-                {
-                    return (cut, closed, state, Err(()));
+            if !folded.view.is_custody_only() || !folded.market.is_apart() {
+                return (cut, closed, state, Err("split_custody_required"));
+            }
+            if let Some((origin, key, takes_depth)) = pin_required.as_ref() {
+                if folded.view.held_pin(key).is_none_or(|pin| pin.origin != *origin) {
+                    return (cut, closed, state, Err("custody_listing_unbound"));
+                }
+                if *takes_depth && shm_cell.is_none() {
+                    return (cut, closed, state, Err("missing_market_cells"));
                 }
             }
-            let cell_ref = if folded.market.is_apart() {
-                shm_cell.as_ref().map(|(slot, cell)| (*slot, cell))
-            } else {
-                None
-            };
+            let cell_ref = shm_cell.as_ref().map(|(slot, cell)| (*slot, cell));
             let overlay = &state.0;
             let result = (|| match asked {
                 Asked::Request(exercise) => {
-                    let mut prep = if let Some(slot) = &bound {
-                        slot.check_dispatch().map_err(Refusal::reply)?;
-                        let mut wire = slot.wire.clone();
-                        wire.deadline_monotonic_ns = exercise.request.deadline_monotonic_ns;
-                        wire.authorized = Some(exercise);
-                        wire
-                    } else {
-                        prepare_request_bytes(folded, &exercise.request, &local)?
-                    };
+                    let mut prep = prepare_request_bytes(folded, &exercise.request, &local)?;
                     prep.rights = rights;
                     let admitted = admit_prepared_with_overlay_and_cell(
                         folded,
@@ -3174,9 +3163,6 @@ fn handle_order(
                         &local,
                         cell_ref,
                     )?;
-                    if bound.as_ref().is_some_and(|slot| slot.account != admitted.account) {
-                        return Err(Refusal::reply("prepared_account_changed"));
-                    }
                     if prior.is_some_and(|old| {
                         old.account != admitted.account || old.host != admitted.host
                             || old.wire.wal != prep.prepared.wal || old.wire.wire.asset != prep.asset
@@ -3219,8 +3205,8 @@ fn handle_order(
             }
             let result = match result {
                 Ok(result) => result,
-                Err(_) => {
-                    let _ = pending.reply(false, "custody_listing_unbound");
+                Err(reason) => {
+                    let _ = pending.reply(false, reason);
                     return;
                 }
             };
