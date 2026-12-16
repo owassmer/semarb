@@ -1859,6 +1859,10 @@ mod tests {
         book(&mut f, "X_YES", 33, ("0.6", "1"), ("0.7", "8"));
         let next = freeze(&mut f, false);
         assert!(first.shares_book(&next, &a));
+        let segment = |key| first.route_segment(first.route_id(key).unwrap()).unwrap();
+        assert_eq!(segment(&yes), segment(&no));
+        assert_ne!(segment(&a), segment(&yes));
+        assert_eq!(first.route_segment(0), None);
         assert!(first.shares_route(&next, first.route_id(&a).unwrap()));
         assert!(first.shares_route(&same, first.route_id(&no).unwrap()));
         assert!(!first.shares_route(&next, first.route_id(&no).unwrap()));
@@ -1875,6 +1879,7 @@ mod tests {
         assert!(retired.route_id(&no).is_none() && retired.route_id(&yes).is_none());
         assert!(retired.route_id(&a).is_some());
         assert!(!next.shares_route(&retired, next.route_id(&yes).unwrap()));
+        assert_eq!(retired.route_segment(next.route_id(&yes).unwrap()), None);
     }
 
     #[test]

@@ -24,6 +24,9 @@ pub(super) struct Depth {
     inventory: Arc<PortfolioInventory>,
     reserved: Arc<Vec<RouteUse>>,
     ladder: Vec<Walk>,
+    // A segment is immutable. One representative proves identity for
+    // every level and mirrored route validated in that same segment.
+    representatives: Box<[u64]>,
 }
 
 fn invalid(reason: &str) -> ProposerError {
@@ -39,6 +42,17 @@ impl Depth {
         let Some(menu) = scoped.menus.first() else {
             return Ok(Self::default());
         };
+        let mut representatives = BTreeMap::new();
+        let mut register = |id| -> Result<(), super::BuildError> {
+            budget.check()?;
+            let segment = menu.inventory.route_segment(id).ok_or("unbound depth route")?;
+            representatives.entry(segment).or_insert(id);
+            Ok(())
+        };
+        for usage in menu.reserved_uses.iter() {
+            register(usage.route_id)?;
+        }
+        let mut checked = BTreeSet::new();
         let mut ladder = Vec::new();
         for (c, col) in columns.iter().enumerate() {
             budget.check()?;
@@ -54,6 +68,11 @@ impl Depth {
                 let total = leg.quantity.mul(&col.units);
                 let path = routes.next().ok_or("IOC lacks its native ladder")?;
                 let (_, touch) = path.prefix(&total).next().ok_or("empty IOC prefix")?;
+                if checked.insert(path.0.as_ptr()) {
+                    for &(id, _) in path.0.iter() {
+                        register(id)?;
+                    }
+                }
                 ladder.push(Walk {
                     column: c,
                     per_unit: leg.quantity.clone(),
@@ -69,6 +88,7 @@ impl Depth {
             inventory: menu.inventory.clone(),
             reserved: menu.reserved_uses.clone(),
             ladder,
+            representatives: representatives.into_values().collect(),
         })
     }
 
@@ -84,13 +104,7 @@ impl Depth {
         if Arc::ptr_eq(&self.inventory, &menu.inventory) {
             return true;
         }
-        let shared = |id| self.inventory.shares_route(&menu.inventory, id);
-        let mut checked = BTreeSet::new();
-        self.reserved.iter().all(|usage| shared(usage.route_id))
-            && self.ladder.iter().all(|walk| {
-                !checked.insert(walk.routes.0.as_ptr())
-                    || walk.routes.0.iter().all(|(id, _)| shared(*id))
-            })
+        self.representatives.iter().all(|&id| self.inventory.shares_route(&menu.inventory, id))
     }
 
     /// min(per_unit*x, touch) is concave. Its endpoint chord is a
@@ -318,6 +332,7 @@ mod tests {
             inventory: Arc::new(inventory.into()),
             reserved: Arc::new(Vec::new()),
             ladder: vec![at_touch(0), at_touch(1)],
+            representatives: Box::new([route_id]),
         };
         assert!(depth.conflict(&[Q::one(), Q::one()]).unwrap().is_empty());
         let split = depth.conflict(&[Q::one(), Q::from_u64(2)]).unwrap();
