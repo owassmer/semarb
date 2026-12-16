@@ -28,16 +28,12 @@ fn holds_role(view: &View, origin: &str, account: &str, role: &AccountRole) -> b
 /// The holder of the credentials whose statement binds a dependent account.
 /// Recourse supplies the relationship, never the product selector.
 fn backer<'a>(view: &'a View, origin: &str, account: &str) -> Result<Option<&'a str>, &'static str> {
-    let mut found = None;
-    for ledger in view.accounts().values() {
-        if ledger.origin == origin && ledger.recourse.iter().any(|(o, a, _)| o == origin && a == account) {
-            if found.is_some_and(|prior| prior != ledger.account.as_str()) {
-                return Err("ambiguous clearing parent");
-            }
-            found = Some(ledger.account.as_str());
-        }
+    let mut parents = view.clearing_parents(origin, account);
+    let first = parents.next();
+    if parents.next().is_some() {
+        return Err("ambiguous clearing parent");
     }
-    Ok(found)
+    Ok(first)
 }
 
 /// Resolve listing terms against private keeper statements. A primary

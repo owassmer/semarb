@@ -646,11 +646,7 @@ pub struct WorkingOrder {
 }
 
 impl WorkingOrder {
-    pub(super) fn from_ledger(ledger: &AccountLedger, client_id: &str) -> Option<Self> {
-        let order = ledger
-            .orders
-            .values()
-            .find(|o| !o.terminal && o.client_order_id == client_id)?;
+    fn from_ledger(ledger: &AccountLedger, order: &view::state::OrderRecord) -> Option<Self> {
         let Cumulative::OrderOpen { summed, .. } = ledger.check_order_cumulative(&order.order_id)?
         else {
             return None;
@@ -668,7 +664,7 @@ impl WorkingOrder {
         remaining_qty.is_positive().then(|| Self {
             origin: ledger.origin.clone(),
             account: ledger.account.clone(),
-            client_order_id: client_id.to_owned(),
+            client_order_id: order.client_order_id.clone(),
             listing: order.listing.clone(),
             intent: order.intent,
             limit: order.limit.clone(),
@@ -676,6 +672,9 @@ impl WorkingOrder {
         })
     }
 }
+
+mod marks;
+pub use marks::BankrollIndex;
 
 /// Complete multi-pool, multi-asset bankroll state of the desk at a cut.
 #[derive(Clone)]
@@ -700,7 +699,7 @@ fn funded_pool(
     view: &view::View,
     ledger: &view::state::AccountLedger,
     numeraire: &Key,
-    spot_marks: &BTreeMap<(String, Key), Q>,
+    spot_marks: &marks::Bids,
 ) -> Result<(PoolAccount, Q), String> {
     let domain = intake::clearing::domain(view, ledger)
         .map_err(|reason| format!("clearing domain: {reason}"))?;
@@ -734,6 +733,7 @@ fn funded_pool(
         Q::one()
     } else {
         spot_marks.get(&(ledger.origin.clone(), asset.clone()))
+            .and_then(|rows| rows.last_key_value().map(|(_, price)| price))
             .ok_or("no executable bid in the numeraire")?.clone()
     };
     Ok((PoolAccount {
@@ -790,36 +790,16 @@ impl BankrollState {
         numeraire: Key,
         now: &exact::instant::UtcInstant,
     ) -> Result<Self, String> {
-        // Discover live executable bid marks into `numeraire` for non-numeraire assets.
-        let mut spot_marks: BTreeMap<(String, Key), Q> = BTreeMap::new();
-        let origins: BTreeSet<_> = view.accounts().keys()
-            .filter(|(_, _, asset)| *asset != numeraire)
-            .map(|(origin, _, _)| origin.as_str())
-            .collect();
-        for cell in view.market.cells() {
-            if !origins.contains(cell.origin.as_str()) {
-                continue;
-            }
-            let Some(book) = &cell.book else {
-                continue;
-            };
-            let origin = &cell.origin;
-            let Some(declared) = view.listing(&cell.listing) else {
-                continue;
-            };
-            if let Ok(Some(delivery)) = intake::forecast::delivery(view, &declared) {
-                let base_key = scoped_key(delivery.exchange.base.id());
-                let quote_key = scoped_key(delivery.exchange.quote.id());
-                if quote_key == numeraire {
-                    if let Some(best_bid) = book.bids.first() {
-                        if best_bid.price.is_positive() {
-                            spot_marks.insert((origin.clone(), base_key), best_bid.price);
-                        }
-                    }
-                }
-            }
-        }
+        BankrollIndex::default().freeze(view, compiler, numeraire, now)
+    }
 
+    fn with_marks(
+        view: &Folded,
+        compiler: &mut Compiler,
+        numeraire: Key,
+        now: &exact::instant::UtcInstant,
+        spot_marks: &marks::Bids,
+    ) -> Result<Self, String> {
         let mut pools = Vec::new();
         let mut holdings = Vec::new();
         let mut cash_limits = BTreeMap::new();
@@ -828,7 +808,7 @@ impl BankrollState {
         let mut refuse = |reason: String| *refusals.entry(reason).or_default() += 1;
 
         for (key, ledger) in view.accounts() {
-            match funded_pool(view, ledger, &numeraire, &spot_marks) {
+            match funded_pool(view, ledger, &numeraire, spot_marks) {
                 Ok((pool, owned)) => {
                     cash_limits.insert(key.clone(), owned);
                     pools.push(pool);
@@ -840,10 +820,10 @@ impl BankrollState {
             }
 
             // Collect held claim positions on this production ledger.
-            for pos in view.positions().into_values() {
-                if pos.origin != ledger.origin || pos.account != ledger.account {
-                    continue;
-                }
+            for pos in view.account_positions(&ledger.origin, &ledger.account)
+                .into_iter().flat_map(|inventory| inventory.positions.values())
+                .filter_map(|position| position.attestation.as_ref())
+            {
                 // A position is counted in the pool its asset names, once.
                 if pos.asset.as_ref().is_some_and(|asset| *asset != ledger.asset) {
                     continue;
@@ -896,18 +876,19 @@ impl BankrollState {
 
         // Collect open working orders from open reserves where the listing is known.
         let mut working_orders = Vec::new();
+        let mut live = BTreeMap::new();
+        for (key, ledger) in view.accounts() {
+            for order in ledger.working_orders() {
+                // Keep the first native id on duplicate client ids, as in keeper order.
+                live.entry((key, order.client_order_id.as_str())).or_insert((ledger, order));
+            }
+        }
         for ((origin, account, client_id), reserve) in view.open_reserves() {
-            if let Some(order) = view
-                .account(origin, account, &reserve.asset)
-                .and_then(|ledger| WorkingOrder::from_ledger(ledger, client_id))
+            let key = (origin.clone(), account.clone(), scoped_key(reserve.asset.id()));
+            if let Some(order) = live.get(&(&key, client_id.as_str()))
+                .and_then(|(ledger, order)| WorkingOrder::from_ledger(ledger, order))
             {
-                // An order working at a pool that is not funded is no act of this bankroll's:
-                // cancelling it frees nothing the desk can spend, and its fills post to no pool.
-                let funded = pools.iter().any(|p| {
-                    p.origin == *origin
-                        && p.account == *account
-                        && p.asset == scoped_key(reserve.asset.id())
-                });
+                let funded = cash_limits.contains_key(&key);
                 if !funded {
                     *refusals
                         .entry(format!("working order: no funded pool at its origin ({origin})"))

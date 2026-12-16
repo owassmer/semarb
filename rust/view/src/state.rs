@@ -337,7 +337,12 @@ impl Listing {
     /// Origin qualification is part of the agreement registry, not a
     /// search for a first listing with matching display text.
     pub fn belongs_to(&self, origin: &str) -> bool {
-        stored::registry_belongs_to(self.agreement.id().registry(), origin)
+        Self::registry_belongs_to(self.agreement.id().registry(), origin)
+    }
+
+    /// Qualify a registry before materializing the declaration.
+    pub fn registry_belongs_to(registry: &[u8], origin: &str) -> bool {
+        stored::registry_belongs_to(registry, origin)
     }
 }
 

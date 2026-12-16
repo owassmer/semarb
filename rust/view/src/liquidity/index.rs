@@ -94,9 +94,7 @@ pub struct MenuChanges {
 }
 
 impl View {
-    /// Inclusive receipt interval [first, cut). After restoration the
-    /// retained state supports a full read; older deltas require rebase.
-    pub fn menu_changes_since(&self, first: u64) -> Option<MenuChanges> {
+    fn changes_since(&self, first: u64) -> Option<impl Iterator<Item = &Change>> {
         let events = &self.depth_events;
         let start = match events.start {
             Some(cut) => cut,
@@ -105,9 +103,24 @@ impl View {
         if first > self.cut_u64() || first < start {
             return None;
         }
+        Some(events.by_cut.range(first..).flat_map(|(_, keys)| keys).map(AsRef::as_ref))
+    }
+
+    /// Borrow changed listing, parent and governing source identities without
+    /// copying the complete menu delta into the funding projection.
+    pub fn changed_declarations_since(&self, first: u64) -> Option<impl Iterator<Item = &Key>> {
+        Some(self.changes_since(first)?.filter_map(|change| match change {
+            Change::Listing(key) | Change::Agreement(key) | Change::Source(key) => Some(key),
+            Change::Lifecycle(_) | Change::Account(..) | Change::Origin(_) | Change::Funding => None,
+        }))
+    }
+
+    /// Inclusive receipt interval [first, cut). After restoration the
+    /// retained state supports a full read; older deltas require rebase.
+    pub fn menu_changes_since(&self, first: u64) -> Option<MenuChanges> {
         let mut changes = MenuChanges::default();
-        for change in events.by_cut.range(first..).flat_map(|(_, keys)| keys) {
-            match change.as_ref() {
+        for change in self.changes_since(first)? {
+            match change {
                 Change::Listing(key) => {
                     changes.listings.insert(key.clone());
                 }

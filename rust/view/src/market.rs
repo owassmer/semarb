@@ -1063,6 +1063,14 @@ impl Market {
         &self.cells
     }
 
+    /// Stable slot order within this market epoch, including retired cells.
+    pub fn slots_at(&self, origin: &str) -> &[usize] {
+        match self.by_origin.get(origin) {
+            Some(slots) => slots,
+            None => &[],
+        }
+    }
+
     /// Every cell in the order of (origin, listing): an order that is the same for the same
     /// market whatever order its listings first appeared in.
     pub fn cells_by_listing(&self) -> Vec<&Cell> {
