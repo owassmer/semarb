@@ -65,6 +65,8 @@ use view::{
     QuoteGuard, View,
 };
 
+#[path = "decide/amounts.rs"]
+mod amounts;
 #[path = "decide/attachment.rs"]
 mod attachment;
 #[path = "decide/conditional.rs"]
@@ -646,6 +648,7 @@ type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
 
 #[derive(Default)]
 struct EconomicState {
+    amounts: Arc<amounts::State>,
     forecast_deadline: (Option<u64>, Option<u64>),
     books: desk::outcome::menu::BookChanges,
     inputs: inputs::Index,
@@ -887,6 +890,7 @@ fn prepare_at(
             t1 - t0, refresh + (t1b - t1)
         );
     }
+    let amounts = state.amounts.clone();
     let funding = state.funding.clone();
     let cancel = scoped.menus.iter().any(|menu| !menu.working.is_empty());
     let expiry = times.search_expiry(read_at, issued.monotonic_ns, cancel, deadline_monotonic_ns)?;
@@ -1004,7 +1008,7 @@ fn prepare_at(
                 let mut record = record(
                     &joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests,
                 );
-                record["economics"] = economics(&joint, &decision, &bankroll, &requests[..active], &incentives, &by_engine)?;
+                record["economics"] = economics(&joint, &decision, &bankroll, &requests[..active], &incentives, &by_engine, &amounts)?;
                 if let Some(limit) = selection_limit {
                     ev_obj["selection_limit"] = json!(limit);
                 }
@@ -1538,6 +1542,7 @@ fn economics(
     requests: &[OrderRequest],
     incentives: &[Box<desk::outcome::credal::Accrual>],
     upstream: &BTreeMap<String, u64>,
+    amounts: &amounts::State,
 ) -> Result<Value, String> {
     let mut activity = BTreeMap::<&str,usize>::new();
     for request in requests {
@@ -1585,30 +1590,10 @@ fn economics(
             "credit_due_seconds":terms.and_then(|c| c.release.as_ref()).map(ratio),
         }));
     }
-    let estimate = match &decision.chosen {
-        Some(chosen) if !selected.is_empty() => {
-            let lower = proposer::factored::envelope::cash_difference_floor(
-                &joint.problem.domain,
-                &decision.units,
-                &joint.hold,
-                chosen,
-            ).map_err(|error| error.to_string())?;
-            Some(lower.mul(&joint.wealth_scale.to_q()))
-        }
-        _ => None,
-    };
-    let hourly = match (&estimate,&duration) {
-        (Some(delta),Some(seconds)) if seconds.is_positive() => {
-            // classified(wire_fact): seconds per hour
-            Some(proposer::qmath::q_div(&delta.mul(&Q::from_u64(3600)), seconds).map_err(|e|e.to_string())?)
-        }
-        _ => None,
-    };
-    let recovery_hourly = match (&estimate, &lock) {
-        (Some(delta), Some(seconds)) if seconds.is_positive() => {
-            Some(proposer::qmath::q_div(&delta.mul(&Q::from_u64(3600)), seconds).map_err(|e| e.to_string())?)
-        }
-        _ => None,
+    let [estimate, hourly, recovery_hourly] = if selected.is_empty() {
+        [None, None, None]
+    } else {
+        amounts.report(joint, decision, duration, lock.clone())?
     };
     Ok(json!({
         "priced_by_engine":upstream,
@@ -1616,9 +1601,9 @@ fn economics(
         "selected":selected,
         "entries_by_venue":activity,
         "new_reserve_usd":ratio(&cash_used),
-        "modeled_discounted_net_lower_usd":estimate.as_ref().map(ratio),
-        "modeled_discounted_net_lower_usd_per_exposure_hour":hourly.as_ref().map(ratio),
-        "modeled_discounted_net_lower_usd_per_recovery_hour":recovery_hourly.as_ref().map(ratio),
+        "modeled_discounted_net_lower_usd":estimate,
+        "modeled_discounted_net_lower_usd_per_exposure_hour":hourly,
+        "modeled_discounted_net_lower_usd_per_recovery_hour":recovery_hourly,
         "latest_declared_reuse_seconds":lock.filter(Q::is_positive).as_ref().map(ratio),
     }))
 }
@@ -4673,6 +4658,7 @@ mod tests {
             "IOC unwind must emit no resting guards"
         );
 
+        amounts::check_reuse(&priced.joint, &priced.decision);
         conditional::assert_ready_before_straggler(priced);
 
         // A future book band supplies the missing settlement law. Even a

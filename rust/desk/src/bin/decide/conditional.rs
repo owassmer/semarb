@@ -330,6 +330,7 @@ impl Pricing<'_> {
             &orders,
             &[],
             &BTreeMap::new(),
+            &super::amounts::State::default(),
         )?;
         Ok(Ok(Bid {
             index,
