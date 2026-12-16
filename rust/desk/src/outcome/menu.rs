@@ -551,9 +551,9 @@ fn claim_reach(
     Ok(lot_mul(&book.lot, &Rounding::Down.apply(&PosQ::one(), &count)))
 }
 
-/// The conversion search also reads the touch even when a lot cannot
-/// be funded. Keep it, and let the same reservation rows reject the lot.
-fn order_reach(book: &LiveBook, bankroll: &BankrollState) -> Option<OrderReach> {
+/// Principal depends on the bound course, funding and touch prices.
+/// Displayed quantities affect the executable prefix separately.
+fn principal_reach(book: &LiveBook, bankroll: &BankrollState) -> Option<OrderReach> {
     let reach = |side, levels: &[BookLevel], round: Rounding| {
         let Some(first) = levels.first().filter(|_| book.admits(side)) else {
             return Some(Q::zero());
@@ -565,15 +565,28 @@ fn order_reach(book: &LiveBook, bankroll: &BankrollState) -> Option<OrderReach> 
             Venue::Delivery(..) => delivery_reach(book, bankroll, side, &touch),
             Venue::Claim(..) => claim_reach(book, bankroll, side, &touch),
         };
-        match bound {
-            Ok(q) => Some(q.max(&first.qty)),
-            Err(_) => None,
-        }
+        let Ok(quantity) = bound else { return None };
+        Some(quantity)
     };
     Some(OrderReach {
         buy: reach(Side::Buy, &book.asks, Rounding::Up)?,
         sell: reach(Side::Sell, &book.bids, Rounding::Down)?,
     })
+}
+
+/// Conversion search requires the entire touch even when no lot is funded.
+/// The ordinary joint reservation rows still charge actual executions.
+fn executable_reach(book: &LiveBook, principal: &OrderReach) -> OrderReach {
+    let include = |side, levels: &[BookLevel], bound: &Q| {
+        match levels.first().filter(|_| book.admits(side)) {
+            Some(first) => bound.max(&first.qty),
+            None => Q::zero(),
+        }
+    };
+    OrderReach {
+        buy: include(Side::Buy, &book.asks, &principal.buy),
+        sell: include(Side::Sell, &book.bids, &principal.sell),
+    }
 }
 
 /// Exact spot reservation debits quote for a purchase and base for a
@@ -2477,6 +2490,14 @@ mod tests {
             let funds = BankrollState::new(usd.clone(), pools, vec![], vec![]).unwrap();
             assert!(delivery_reach(&market, &funds, Side::Buy, ask).unwrap() == qty.mul(&lots));
             assert!(delivery_reach(&market, &funds, Side::Sell, bid).unwrap() == qty.mul(&lots));
+            let principal = principal_reach(&market, &funds).unwrap();
+            let mut resized = market.clone();
+            let touch = Arc::make_mut(&mut resized.asks).first_mut().unwrap();
+            touch.qty = principal.buy.add(&qty);
+            assert!(principal_reach(&resized, &funds).unwrap() == principal);
+            assert!(executable_reach(&resized, &principal).buy == resized.asks[0].qty);
+            resized.admits_buy = false;
+            assert!(executable_reach(&resized, &principal).buy.is_zero());
         }
     }
 

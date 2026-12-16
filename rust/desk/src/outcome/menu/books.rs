@@ -355,12 +355,13 @@ struct Roster {
 }
 
 struct AccountReach {
+    principal: Option<super::OrderReach>,
     reach: Option<super::OrderReach>,
     funding: Option<Arc<()>>,
     plans: Arc<super::plan::Plans>,
     settlement: Option<Arc<super::Settlement>>,
-    bids: Arc<[BookLevel]>,
-    asks: Arc<[BookLevel]>,
+    bid: Option<Q>,
+    ask: Option<Q>,
     buy: bool,
     sell: bool,
 }
@@ -368,8 +369,8 @@ struct AccountReach {
 impl AccountReach {
     fn matches(&self, m: &super::LiveBook) -> bool {
         Arc::ptr_eq(&self.plans, &m.plans)
-            && Arc::ptr_eq(&self.bids, &m.bids)
-            && Arc::ptr_eq(&self.asks, &m.asks)
+            && self.bid.as_ref() == m.bids.first().map(|level| &level.price)
+            && self.ask.as_ref() == m.asks.first().map(|level| &level.price)
             && self.buy == m.admits_buy
             && self.sell == m.admits_sell
             && self.settlement.as_ref().map(|s| &s.asset) == m.settlement.as_ref().map(|s| &s.asset)
@@ -424,18 +425,19 @@ impl MenuState {
                 let existing = prior.and_then(|old| old.accounts.get(i))
                     .filter(|a| a.matches(m) && a.funding.as_ref().zip(funding)
                         .is_some_and(|(a, b)| Arc::ptr_eq(a, b)));
-                let reach = match existing {
-                    Some(old) => old.reach.clone(),
+                let principal = match existing {
+                    Some(old) => old.principal.clone(),
                     None if held => None,
-                    None => super::order_reach(m, bankroll),
+                    None => super::principal_reach(m, bankroll),
                 };
                 AccountReach {
                     funding: funding.cloned(),
-                    reach,
+                    reach: principal.as_ref().map(|p| super::executable_reach(m, p)),
+                    principal,
                     plans: m.plans.clone(),
                     settlement: m.settlement.clone(),
-                    bids: m.bids.clone(),
-                    asks: m.asks.clone(),
+                    bid: m.bids.first().map(|level| level.price.clone()),
+                    ask: m.asks.first().map(|level| level.price.clone()),
                     buy: m.admits_buy,
                     sell: m.admits_sell,
                 }
