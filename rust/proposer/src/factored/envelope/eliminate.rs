@@ -83,6 +83,9 @@ impl Index {
         }
         Self { old, new }
     }
+    fn contains(&self, i: usize) -> bool {
+        self.old.get(self.new[i]) == Some(&i)
+    }
     pub(super) fn select<T: Clone>(&self, values: &[T]) -> Vec<T> {
         self.old.iter().map(|&i| values[i].clone()).collect()
     }
@@ -95,11 +98,48 @@ impl Index {
     }
 }
 
+/// Restrict a scope to selected coordinates. An absent fill bit is
+/// fixed at false, so its entire product vanishes, never just the bit.
+pub(super) fn restrict(
+    scope: &FactoredScope,
+    columns: &Index,
+    rows: &Index,
+) -> (FactoredScope, Option<Vec<usize>>) {
+    let used: Vec<_> = scope.legs.iter().map(|l| columns.contains(l.column)).collect();
+    let bits = Index::keep(&used);
+    let mut legs = bits.select(&scope.legs);
+    for leg in &mut legs {
+        leg.column = columns.new[leg.column];
+    }
+    let mut terms = Vec::new();
+    for term in &scope.terms {
+        if !rows.contains(term.row) || term.legs.iter().any(|&i| !used[i]) {
+            continue;
+        }
+        let mut local = term.clone();
+        local.row = rows.new[term.row];
+        for bit in &mut local.legs {
+            *bit = bits.new[*bit];
+        }
+        terms.push(local);
+    }
+    let lift = (legs.len() != scope.legs.len()).then_some(bits.old);
+    let kept = FactoredScope {
+        worlds: scope.worlds,
+        base: scope.base.clone(),
+        continuation: scope.continuation.clone(),
+        legs,
+        terms,
+    };
+    (kept, lift)
+}
+
 struct Extension {
     scopes: Index,
     columns: Index,
     rows: Index,
     resources: Index,
+    fills: Vec<Option<Vec<usize>>>,
     point: FactoredPoint,
 }
 
@@ -112,9 +152,16 @@ impl Extension {
             .into_iter()
             .map(|part| {
                 let mut full = self.point.clone();
-                for ((&s, w), fill) in self.scopes.old.iter().zip(part.worlds).zip(part.fills) {
+                for (i, (w, fill)) in part.worlds.into_iter().zip(part.fills).enumerate() {
+                    let s = self.scopes.old[i];
                     full.worlds[s] = w;
-                    full.fills[s] = fill;
+                    if let Some(bits) = &self.fills[i] {
+                        for (&bit, value) in bits.iter().zip(fill) {
+                            full.fills[s][bit] = value;
+                        }
+                    } else {
+                        full.fills[s] = fill;
+                    }
                 }
                 full
             })
@@ -137,15 +184,29 @@ fn mark(index: &mut Option<usize>, s: usize, coupled: &mut [bool]) {
 fn project(p: &FactoredProblem, hold: &[Q]) -> Result<Option<(FactoredProblem, Extension)>> {
     let d = &p.domain;
     let mut coupled = vec![false; d.scopes.len()];
+    // In a retained scope nature can set a new column's bits to zero
+    // whenever that only increases activity in every E[A] >= b row.
+    // Projecting any feasible law then preserves every remaining payoff
+    // and admits the reverse lift by zero fills. Buying such a column can
+    // never improve the worst case. Keep held units, resource credits and
+    // every possible strict structural surplus for the tie check.
+    let mut required: Vec<_> = hold.iter().map(|q| !q.is_zero()).collect();
+    let mut nonpositive = vec![false; d.columns];
     let mut columns = vec![None; d.columns];
     let mut rows = vec![None; d.bounds.len()];
     for (s, scope) in d.scopes.iter().enumerate() {
         for leg in &scope.legs {
             mark(&mut columns[leg.column], s, &mut coupled);
+            nonpositive[leg.column] |= leg.cash.iter().any(|q| !q.is_positive());
             coupled[s] |= !hold[leg.column].is_zero();
         }
         for term in &scope.terms {
             mark(&mut rows[term.row], s, &mut coupled);
+            if term.coefficient.is_positive() {
+                for &bit in &term.legs {
+                    required[scope.legs[bit].column] = true;
+                }
+            }
         }
     }
     for atom in &d.atoms {
@@ -156,12 +217,13 @@ fn project(p: &FactoredProblem, hold: &[Q]) -> Result<Option<(FactoredProblem, E
             coupled[test.scope] = true;
         }
     }
-    if p.portfolio_a
-        .coefficients
-        .iter()
-        .any(|e| e.column < d.columns && e.value.is_negative())
-    {
-        return Ok(None);
+    for e in &p.portfolio_a.coefficients {
+        if e.column < d.columns && e.value.is_negative() {
+            required[e.column] = true;
+            if let Some(s) = columns[e.column] {
+                coupled[s] = true;
+            }
+        }
     }
     let mut point = seed(d);
     let mut activity = vec![Q::zero(); d.bounds.len()];
@@ -184,22 +246,23 @@ fn project(p: &FactoredProblem, hold: &[Q]) -> Result<Option<(FactoredProblem, E
             None => coupled[s] = true,
         }
     }
-    if coupled.iter().all(|&keep| keep) {
+    let retained = |s: &Option<usize>| s.is_none_or(|i| coupled[i]);
+    let column_mask: Vec<_> = columns.iter().enumerate()
+        .map(|(j, scope)| retained(scope) && (required[j] || !nonpositive[j]))
+        .collect();
+    if coupled.iter().all(|&keep| keep) && column_mask.iter().all(|&keep| keep) {
         return Ok(None);
     }
-    let retained = |s: &Option<usize>| s.is_none_or(|i| coupled[i]);
-    let column_mask: Vec<_> = columns.iter().map(retained).collect();
     let columns = Index::keep(&column_mask);
     let rows = Index::keep(&rows.iter().map(retained).collect::<Vec<_>>());
     let scopes = Index::keep(&coupled);
-    let mut kept = scopes.select(&d.scopes);
-    for scope in &mut kept {
-        for leg in &mut scope.legs {
-            leg.column = columns.new[leg.column];
-        }
-        for term in &mut scope.terms {
-            term.row = rows.new[term.row];
-        }
+    let mut kept = Vec::with_capacity(scopes.old.len());
+    let mut fills = Vec::with_capacity(scopes.old.len());
+    for &s in &scopes.old {
+        check_deadline()?;
+        let (scope, lift) = restrict(&d.scopes[s], &columns, &rows);
+        kept.push(scope);
+        fills.push(lift);
     }
     let mut atoms = d.atoms.clone();
     for atom in &mut atoms {
@@ -262,6 +325,7 @@ fn project(p: &FactoredProblem, hold: &[Q]) -> Result<Option<(FactoredProblem, E
             columns,
             rows,
             resources,
+            fills,
             point,
         },
     )))
@@ -309,7 +373,7 @@ pub(super) fn reduce(
         };
         return Ok(Some((worst, best)));
     }
-    if sub.domain.columns == 0 {
+    if sub.domain.scopes.is_empty() {
         return Ok(None);
     }
     let h = ext.columns.select(hold);
@@ -342,4 +406,53 @@ pub(super) fn reduce(
         best.gain = verdict_to_result(same_law_lower(d, &best.units, hold, &best.worst.dual))?;
     }
     Ok(Some((incumbent, best)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::factored::{FactoredLeg, FactoredTerm};
+    use std::sync::Arc;
+
+    #[test]
+    fn zero_fill_extension_respects_products_held_units_and_credit_rows() {
+        let scope = FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(), Q::one()],
+            continuation: vec![Q::zero(); 2],
+            legs: (0..3).map(|column| FactoredLeg {
+                column,
+                cash: vec![Q::one(), Q::one().neg()],
+            }).collect(),
+            terms: vec![
+                FactoredTerm { world: 0, row: 0, legs: vec![0, 1], coefficient: Q::one().neg() },
+                FactoredTerm { world: 0, row: 1, legs: vec![1, 2], coefficient: Q::one() },
+            ],
+        };
+        let mut p = super::super::tests::problem(vec![scope], vec![Q::zero(), Q::one()], 3);
+        let hold = vec![Q::zero(); 3];
+        let (sub, ext) = project(&p, &hold).unwrap().unwrap();
+        assert_eq!(ext.columns.old, [1, 2]);
+        let terms = &sub.domain.scopes[0].terms;
+        assert_eq!(terms.len(), 1);
+        assert_eq!(terms[0].legs, [0, 1]);
+        let (_, result) = allocate(&p, &hold, &[Q::one(), Q::one(), Q::one()], &Q::one(), 8, Goal::Publish).unwrap();
+        assert!(result.units == [Q::zero(), Q::one(), Q::one()]);
+        assert!(result.worst.support.iter().all(|point| point.fills[0] == [false, true, true]));
+        assert!(project(&p, &[Q::one(), Q::zero(), Q::zero()]).unwrap().is_none());
+
+        p.portfolio_b = vec![Q::zero()].into();
+        p.portfolio_a = SparseMatrix {
+            rows: 1,
+            columns: 4,
+            coefficients: vec![
+                SparseCoefficient { row: 0, column: 0, value: Q::one().neg() },
+                SparseCoefficient { row: 0, column: 3, value: Q::one() },
+            ],
+        }.into();
+        assert!(project(&p, &hold).unwrap().is_none());
+        Arc::make_mut(&mut p.portfolio_a).coefficients[0].value = Q::one();
+        Arc::make_mut(&mut p.domain).scopes[0].terms[0].coefficient = Q::one();
+        assert!(project(&p, &hold).unwrap().is_none());
+    }
 }

@@ -883,13 +883,20 @@ pub(super) mod decision {
     #[test]
     fn withdrawn_last_order_keeps_the_settlement_comparison_and_rejects_conflict() {
         let (mut scoped, bankroll, leg) = one_take(10);
-        scoped.require_inputs(|_| Err("withdrawn input".into()), |_| {});
         let settlement = |probability: Q| Law::World {
             at: vec![(leg.origin.clone(), leg.listing.clone(), Resolution::Determined(Q::one()))],
             lower: probability.clone(),
             upper: probability,
         };
         let mut laws = CredalSet { laws: vec![settlement(q(1, 3))] };
+        let optional = assemble(&scoped, &bankroll, &laws, &BTreeMap::new()).unwrap();
+        assert_eq!(optional.columns.len(), 1);
+        let unfilled = decide(&optional).unwrap();
+        assert!(unfilled.same_law_lower == Some(Q::zero()));
+        assert!(unfilled.portfolio_upper == Some(Q::zero()));
+        let law = unfilled.holding.unwrap();
+        assert!(law.support.iter().all(|point| point.fills[0] == [false]));
+        scoped.require_inputs(|_| Err("withdrawn input".into()), |_| {});
         let price = |laws: &CredalSet| assemble(&scoped, &bankroll, laws, &BTreeMap::new()).unwrap();
         let joint = price(&laws);
         assert!(joint.columns.is_empty());

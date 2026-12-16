@@ -1,7 +1,7 @@
 use super::*;
 use exact::factored::{FactoredLeg, FactoredScope, FactoredTerm};
 
-fn problem(scopes: Vec<FactoredScope>, bounds: Vec<Q>, columns: usize) -> FactoredProblem {
+pub(super) fn problem(scopes: Vec<FactoredScope>, bounds: Vec<Q>, columns: usize) -> FactoredProblem {
     FactoredProblem {
         domain: FactoredDomain {
             atoms: Vec::new(),
