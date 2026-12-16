@@ -358,20 +358,32 @@ fn warm_funding_matches_a_fresh_checkpoint_through_pending_and_durable_intent() 
     };
     assert_cold(&fold.view);
     let unit = usd();
+    let before = fold.view.funding_revision("control", "account").unwrap();
+    assert!(fold.view.funding_revision("control", "missing").is_none());
+    let snapshot = fold.view.clone();
+    let independent = snapshot.funding_revision("control", "account").unwrap();
     let held = q("3");
     let pending = fold.check_funded_with_pending("control", "account", &unit, &q("7"),
         std::iter::once(("control", "account", &unit, &held)));
     assert!(matches!(&pending, Funded::Admits { left } if left.is_zero()));
     assert_cold(&fold.view);
+    assert!(before.current());
     fold.apply(2, stamp(), &Event::OrderSubmitted {
         client_order_id: "one".into(), origin: "control".into(), account: "account".into(),
         asset: unit.clone(), worst_debit: held.clone(), worst_loss: held,
         order_intent: None, listing: None, body_sha256: None, body_bytes: 0,
         governing_term_sources: Vec::new(),
     });
+    assert!(!before.current());
+    assert!(independent.current());
+    drop(snapshot);
+    assert!(!independent.current());
+    let reserved = fold.view.funding_revision("control", "account").unwrap();
+    assert!(reserved.current());
     assert!(pending == fold.check_funded("control", "account", &unit, &q("7")));
     assert_cold(&fold.view);
     fold.apply(3, stamp(), &Event::Maintenance { origin: "control".into(), active: true });
+    assert!(!reserved.current());
     assert!(matches!(fold.check_funded("control", "account", &unit, &q("1")), Funded::Invalid { .. }));
     assert_cold(&fold.view);
 }

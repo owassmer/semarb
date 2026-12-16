@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod funding;
+pub use funding::FundingRevision;
 mod readiness;
 mod reservations;
 pub use readiness::{CustodyBinding, CustodyValidity};

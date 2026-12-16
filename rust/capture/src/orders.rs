@@ -1535,6 +1535,7 @@ struct PreparedSubmission {
     prepared: Arc<PreparedWire>,
     grant: Option<Arc<GrantBytes>>,
     rights: Option<Arc<prepare::Rights>>,
+    funding: Option<view::state::FundingRevision>,
     deadline_monotonic_ns: u64,
     authorized: Option<Arc<view::Exercise>>,
 }
@@ -1612,6 +1613,7 @@ impl NativeWire {
         Ok(PreparedSubmission {
             grant: None,
             rights: None,
+            funding: None,
             prepared: Arc::new(PreparedWire { wire: self, wal: out, liquidity_at, debit, loss }),
             deadline_monotonic_ns,
             authorized: None,
@@ -3118,6 +3120,9 @@ fn handle_order(
                     if bound.as_ref().is_some_and(|slot| slot.account != admitted.account) {
                         return Err(Refusal::reply("prepared_account_changed"));
                     }
+                    if !admitted.cancel {
+                        prep.funding = folded.view.funding_revision(&prep.origin, &admitted.account);
+                    }
                     Ok((HandledSubmission::Prepared(prep), admitted))
                 }
                 #[cfg(test)]
@@ -3609,6 +3614,10 @@ fn handle_order(
                 let _ = pending.reply(false, "grant_not_prepared");
                 return;
             };
+            if !is_cancel && !prep.funding.as_ref().is_some_and(view::state::FundingRevision::current) {
+                let _ = pending.reply(false, "funding_changed_before_commit");
+                return;
+            }
             let consumed = current.consume_live(request, slot, clock::now().monotonic_ns);
             if let Err(reason) = consumed {
                 let _ = pending.reply(false, reason);
@@ -3619,9 +3628,13 @@ fn handle_order(
             }
             writer.append_durable_with_deps(intent, &evidence_seqs)
         }
-        HandledSubmission::Prepared(_) => {
+        HandledSubmission::Prepared(prep) => {
             if !is_cancel && !matches!(inbox.grants.try_lock(), Ok(book) if !book.names(client_order_id)) {
                 let _ = pending.reply(false, "missing_decision_reference");
+                return;
+            }
+            if !is_cancel && !prep.funding.as_ref().is_some_and(view::state::FundingRevision::current) {
+                let _ = pending.reply(false, "funding_changed_before_commit");
                 return;
             }
             writer.append_durable_with_deps(intent, &evidence_seqs)
