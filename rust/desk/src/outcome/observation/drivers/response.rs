@@ -3,6 +3,7 @@
 use super::{allocate, f, identity, lead_id, Commitment, EProcess, Midpoint, Path, Public, Series};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use view::{Key, Stamp};
 
 // Score only the fixing samples a prediction prices, in disjoint
@@ -47,27 +48,34 @@ pub(super) struct Responses {
 
 #[derive(Clone, Default)]
 struct Horizon {
-    fits: BTreeMap<Source, Fit>,
-    pending: BTreeMap<i64, BTreeMap<Source, Trial>>,
+    fits: BTreeMap<Arc<Source>, Fit>,
+    pending: BTreeMap<i64, BTreeMap<Arc<Source>, Trial>>,
     live: BTreeMap<Source, Prediction>,
     own: Option<f64>,
 }
 
 #[derive(Clone)]
 struct Trial {
-    anchor: Anchor,
+    // Both observations must precede the label on all three clocks.
+    through_cut: u64,
+    through: Stamp,
+    spot: f64,
     change: f64,
     forecast: Option<f64>,
     benchmark: Option<f64>,
-    issued: Midpoint,
 }
 
 #[derive(Clone)]
 struct Fit {
-    pending: bool,
+    due: Option<i64>,
     alpha: f64,
     xx: f64,
     xy: f64,
+    evidence: Option<Box<Scores>>,
+}
+
+#[derive(Clone, Default)]
+struct Scores {
     score: EProcess,
     incremental: EProcess,
 }
@@ -86,9 +94,11 @@ pub(super) struct Prediction {
 impl Fit {
     fn score(&mut self, trial: Trial, actual: f64) {
         if let Some(prediction) = trial.forecast {
-            self.score.update(actual, prediction, self.alpha);
+            let evidence = self.evidence.get_or_insert_with(Box::default);
+            evidence.score.update(actual, prediction, self.alpha);
             if let Some(own) = trial.benchmark {
-                self.incremental
+                evidence
+                    .incremental
                     .update(actual - own, prediction - own, self.alpha);
             }
         }
@@ -122,21 +132,17 @@ impl Horizon {
             let label = Self::label(path, first, last);
             for (source, trial) in trials {
                 let fit = self.fits.get_mut(&source).expect("issued response fit");
-                fit.pending = false;
+                debug_assert_eq!(fit.due, Some(last));
+                fit.due = None;
                 let Some(value) = label else {
                     continue;
                 };
-                if now.cut > trial.issued.cut.max(trial.anchor.cut)
-                    && now.stamp.monotonic_ns
-                        > trial
-                            .issued
-                            .monotonic_ns
-                            .max(trial.anchor.stamp.monotonic_ns)
+                if now.cut > trial.through_cut
+                    && now.stamp.monotonic_ns > trial.through.monotonic_ns
                     && i128::from(last) * 1_000_000 <= i128::from(now.stamp.wall_ns)
-                    && i128::from(first) * 1_000_000
-                        > i128::from(trial.issued.wall_ns.max(trial.anchor.stamp.wall_ns))
+                    && i128::from(first) * 1_000_000 > i128::from(trial.through.wall_ns)
                 {
-                    let actual = value.ln() - trial.anchor.spot.ln();
+                    let actual = value.ln() - trial.spot.ln();
                     fit.score(trial, actual);
                 }
             }
@@ -161,7 +167,7 @@ impl Horizon {
 
     fn issue(
         &mut self,
-        source: &Source,
+        source: &Arc<Source>,
         input: Midpoint,
         change: f64,
         anchor: Anchor,
@@ -172,14 +178,17 @@ impl Horizon {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => e.insert(Fit {
                 alpha: allocate()?,
-                pending: false,
+                due: None,
                 xx: 0.0,
                 xy: 0.0,
-                score: EProcess::default(),
-                incremental: EProcess::default(),
+                evidence: None,
             }),
         };
-        if fit.score.refuted || fit.incremental.refuted {
+        if fit
+            .evidence
+            .as_ref()
+            .is_some_and(|e| e.score.refuted || e.incremental.refuted)
+        {
             return Ok(());
         }
         let forecast = if fit.xx > 0.0 {
@@ -187,43 +196,48 @@ impl Horizon {
         } else {
             None
         };
-        let benchmark = if *source == Source::Publication {
+        let benchmark = if **source == Source::Publication {
             self.own = forecast;
             None
         } else {
             // With no innovation the publisher predicts persistence.
             self.own.or(Some(0.0))
         };
-        if let Some(movement) = forecast.filter(|_| {
-            fit.score.is_promoted(fit.alpha)
-                && (benchmark.is_none() || fit.incremental.is_promoted(fit.alpha))
-        }) {
+        let promoted = fit.evidence.as_ref().filter(|e| {
+            e.score.is_promoted(fit.alpha)
+                && (benchmark.is_none() || e.incremental.is_promoted(fit.alpha))
+        });
+        if let (Some(movement), Some(evidence)) = (forecast, promoted) {
             let leverage = change * change / fit.xx;
             self.live.insert(
-                source.clone(),
+                source.as_ref().clone(),
                 Prediction {
                     source: input,
                     reference_ms: anchor.at_ms,
                     reference: anchor.spot,
                     movement,
                     slope: fit.xy / fit.xx,
-                    residual: fit.score.sum_e2 / f(fit.score.trials) * (1.0 + leverage),
-                    baseline: fit.score.sum_r2 / f(fit.score.trials),
+                    residual: evidence.score.sum_e2 / f(evidence.score.trials) * (1.0 + leverage),
+                    baseline: evidence.score.sum_r2 / f(evidence.score.trials),
                 },
             );
         }
         // Only the first issue in a non-overlapping interval enters
         // calibration. Live replacements never rewrite the held-out trial.
-        if !fit.pending {
-            fit.pending = true;
+        if fit.due.is_none() {
+            fit.due = Some(last);
             self.pending.entry(last).or_default().insert(
                 source.clone(),
                 Trial {
-                    anchor,
+                    through_cut: input.cut.max(anchor.cut),
+                    through: Stamp {
+                        wall_ns: input.wall_ns.max(anchor.stamp.wall_ns),
+                        monotonic_ns: input.monotonic_ns.max(anchor.stamp.monotonic_ns),
+                    },
+                    spot: anchor.spot,
                     change,
                     forecast,
                     benchmark,
-                    issued: input,
                 },
             );
         }
@@ -275,6 +289,11 @@ impl Responses {
         {
             return Ok(None);
         }
+        // Equal prices cannot nominate a return study or issue a response.
+        // Existing studies still receive this observation through candidates.
+        if point.value == old.value {
+            return Ok(None);
+        }
         self.issue(source, point, point.value.ln() - old.value.ln(), allocate)?;
         Ok(Some(old.value))
     }
@@ -296,11 +315,12 @@ impl Responses {
         let history = anchor
             .at_ms
             .abs_diff(self.first_ms.expect("anchored response history"));
+        let source = Arc::new(source.clone());
         let mut horizon = NEXT;
         while let Some((first, last)) = block(anchor.at_ms, horizon) {
             if i128::from(first) * 1_000_000 > i128::from(input.wall_ns.max(anchor.stamp.wall_ns)) {
                 self.horizons.entry(horizon).or_default().issue(
-                    source,
+                    &source,
                     input,
                     change,
                     anchor,
@@ -317,6 +337,22 @@ impl Responses {
             horizon = next;
         }
         Ok(())
+    }
+
+    pub fn pricing_snapshot(&self) -> Option<Self> {
+        let mut result = Self::default();
+        for (&h, horizon) in &self.horizons {
+            if !horizon.live.is_empty() {
+                result.horizons.insert(
+                    h,
+                    Horizon {
+                        live: horizon.live.clone(),
+                        ..Horizon::default()
+                    },
+                );
+            }
+        }
+        (!result.horizons.is_empty()).then_some(result)
     }
 
     pub fn promoted(&self) -> impl Iterator<Item = (i64, &Source, &Prediction)> {
@@ -340,40 +376,30 @@ impl Responses {
         }
     }
 
+    // Each source has at most one unresolved trial per horizon. Its fit
+    // owns the due index, so retirement never scans unrelated forecasts.
     pub fn retire(
         &mut self,
         series: &Series,
-        applies: &impl Fn(&str, &Key) -> bool,
-        commitment: &mut Commitment,
-    ) -> bool {
-        self.remove(
-            series,
-            &|source| matches!(source,Source::Book(who,key) if applies(who,key)),
-            commitment,
-        )
-    }
-
-    fn remove(
-        &mut self,
-        series: &Series,
-        remove: &impl Fn(&Source) -> bool,
+        source: &Source,
         commitment: &mut Commitment,
     ) -> bool {
         let mut changed = false;
         for (&h, state) in &mut self.horizons {
-            state.pending.retain(|_, trials| {
-                trials.retain(|source, _| !remove(source));
-                !trials.is_empty()
-            });
-            state.live.retain(|source, _| {
-                if !remove(source) {
-                    return true;
+            let Some(fit) = state.fits.remove(source) else {
+                continue;
+            };
+            if let Some(last) = fit.due {
+                let trials = state.pending.get_mut(&last).expect("issued horizon");
+                trials.remove(source).expect("pending response");
+                if trials.is_empty() {
+                    state.pending.remove(&last);
                 }
+            }
+            if state.live.remove(source).is_some() {
                 commitment.set(response_key(series, h, source), None);
                 changed = true;
-                false
-            });
-            state.fits.retain(|source, _| !remove(source));
+            }
         }
         changed
     }
@@ -448,6 +474,13 @@ impl Public {
         self.network.live.get(series).into_iter().flatten()
     }
 
+    pub(super) fn pricing_network(&self) -> Network {
+        Network {
+            live: self.network.live.clone(),
+            ..Network::default()
+        }
+    }
+
     pub(super) fn invalidate_publisher(&mut self, series: &Series) {
         // The same corrected measurement trained the book basis and
         // the signed responses. Retire only this publisher's incident rows.
@@ -462,6 +495,7 @@ impl Public {
             self.basis.remove(&id);
             self.commitment.set(lead_id(b"basis", &id), None);
         }
+        self.study_edits.remove(series);
         for rows in [&mut self.coherence, &mut self.studies] {
             let keys = rows
                 .range(start.clone()..)
@@ -469,6 +503,13 @@ impl Public {
                 .map(|(id, _)| id.clone())
                 .collect::<Vec<_>>();
             for id in keys {
+                let book = (id.1.clone(), id.2.clone());
+                if let Some(targets) = self.study_readers.get_mut(&book) {
+                    targets.remove(series);
+                    if targets.is_empty() {
+                        self.study_readers.remove(&book);
+                    }
+                }
                 if rows.remove(&id).is_some_and(|c| c.is_promoted()) {
                     self.commitment.set(lead_id(b"coherence", &id), None);
                 }
@@ -483,7 +524,7 @@ impl Public {
         let key = Source::Stream(series.clone());
         for target in net.dependents.remove(series).into_iter().flatten() {
             if let Some(responses) = self.responses.get_mut(&target) {
-                if responses.remove(&target, &|s| *s == key, &mut self.commitment) {
+                if responses.retire(&target, &key, &mut self.commitment) {
                     self.leads.record(&target);
                 }
             }
@@ -569,6 +610,113 @@ impl Public {
     }
 }
 
+use super::super::checkpoint::{malformed, record, Store};
+record!(Anchor {
+    cut,
+    stamp,
+    at_ms,
+    spot
+});
+record!(Responses {
+    horizons,
+    anchor,
+    first_ms
+});
+record!(Trial {
+    through_cut,
+    through,
+    spot,
+    change,
+    forecast,
+    benchmark
+});
+record!(Fit {
+    due,
+    alpha,
+    xx,
+    xy,
+    evidence
+});
+record!(Scores { score, incremental });
+record!(Prediction {
+    source,
+    reference_ms,
+    reference,
+    movement,
+    slope,
+    residual,
+    baseline
+});
+record!(Network {
+    order,
+    latest,
+    dependents,
+    live,
+    generation
+});
+
+impl Store for Source {
+    fn save(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        match self {
+            Self::Publication => 0u8.save(out),
+            Self::Stream(series) => {
+                1u8.save(out)?;
+                series.save(out)
+            }
+            Self::Book(origin, key) => {
+                2u8.save(out)?;
+                origin.save(out)?;
+                key.save(out)
+            }
+        }
+    }
+    fn load(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        match u8::load(input)? {
+            0 => Ok(Self::Publication),
+            1 => Ok(Self::Stream(Series::load(input)?)),
+            2 => Ok(Self::Book(String::load(input)?, Key::load(input)?)),
+            _ => Err(malformed()),
+        }
+    }
+}
+
+// Write each source once with its unresolved trial. The deadline queue
+// is a derived index and shares the fit's key again on attachment.
+impl Store for Horizon {
+    fn save(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        self.fits.len().save(out)?;
+        for (source, fit) in &self.fits {
+            source.save(out)?;
+            fit.save(out)?;
+            if let Some(last) = fit.due {
+                self.pending[&last][source].save(out)?;
+            }
+        }
+        self.live.save(out)?;
+        self.own.save(out)
+    }
+    fn load(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let mut state = Self::default();
+        for _ in 0..usize::load(input)? {
+            let source = Arc::<Source>::load(input)?;
+            let fit = Fit::load(input)?;
+            if let Some(last) = fit.due {
+                state
+                    .pending
+                    .entry(last)
+                    .or_default()
+                    .insert(source.clone(), Trial::load(input)?);
+            }
+            if state.fits.insert(source, fit).is_some() {
+                return Err(malformed());
+            }
+        }
+        state.live = BTreeMap::load(input)?;
+        state.own = Option::load(input)?;
+        Ok(state)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::{q_f64, tests::rows};
@@ -592,11 +740,11 @@ mod tests {
         };
         let mut path = Path::default();
         let mut state = Horizon::default();
-        let own = Source::Publication;
-        let other = Source::Stream(Series {
+        let own = Arc::new(Source::Publication);
+        let other = Arc::new(Source::Stream(Series {
             publisher: (b"publisher".to_vec(), b"control".to_vec()),
             id: b"opaque".to_vec(),
-        });
+        }));
         for i in 0..=5 {
             let now = anchor(i);
             path.note(now.at_ms, &rows[i].value);
@@ -612,15 +760,30 @@ mod tests {
                         .issue(&other, now.point(), change, now, end, &mut || Ok(0.01))
                         .unwrap();
                     assert_eq!(state.pending.len(), 2);
+                    let Source::Stream(series) = other.as_ref() else {
+                        unreachable!()
+                    };
+                    let mut retired = Responses::default();
+                    retired.horizons.insert(4, state.clone());
+                    let mut commitment = Commitment::default();
+                    retired.retire(series, &other, &mut commitment);
+                    let kept = &retired.horizons[&4];
+                    assert_eq!(kept.pending.len(), 1);
+                    assert!(kept.fits.contains_key(&own));
+                    assert!(!kept.fits.contains_key(&other));
+                    assert!(kept
+                        .pending
+                        .values()
+                        .all(|trials| trials.contains_key(&own)));
                 }
             }
             if i == 4 {
-                assert!(!state.fits[&own].pending && state.fits[&other].pending);
+                assert!(state.fits[&own].due.is_none() && state.fits[&other].due.is_some());
                 assert_eq!(state.pending.len(), 1);
             }
         }
         assert!(state.pending.is_empty());
-        assert!(!state.fits[&other].pending);
+        assert!(state.fits[&other].due.is_none());
         let mut sparse = Path::default();
         sparse.note(anchor(3).at_ms, &rows[3].value);
         let first = anchor(3).at_ms;

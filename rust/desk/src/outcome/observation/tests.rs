@@ -1582,10 +1582,20 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
         authority: Party::of(Scoped::of(b"publisher", b"cf benchmarks")),
         server_utc: instant(at_ms), offset_ns: Some(0), uncertainty_ns: Some(123),
     });
-    maintenance::check_replay(&head, &tape_view, stamp, fixing(end), [
-        (claim_key(&range_claim.claim), range_regions.clone()),
-        (claim_key(&bin_claim.claim), evaluate_claim_regions(&bin_claim).unwrap().unwrap()),
-    ]);
+    let causal = fed(&rows[..rows.partition_point(|row| row.ms <= at_ms)], None, None);
+    maintenance::check_replay(
+        &causal,
+        &tape_view,
+        stamp,
+        fixing(end),
+        [
+            (claim_key(&range_claim.claim), range_regions.clone()),
+            (
+                claim_key(&bin_claim.claim),
+                evaluate_claim_regions(&bin_claim).unwrap().unwrap(),
+            ),
+        ],
+    );
     let path = &head.paths[&brti()];
     let branches = regions::compile(
         path,
@@ -2596,7 +2606,7 @@ fn check_output_deltas(branches: &[ConditionalLaw], fixings: &Fixings) {
             Some(delta::Block { laws: rows.to_vec(), guards:guards.clone(),regions:cells.clone(),..Default::default() }));
         updates.insert(SegmentId::Triggers(brti()), Some(delta::Block {branches:branches.to_vec(),..Default::default()}));
         if reset { publisher.reset(); }
-        let forecast = publisher.publish(updates,reset,BTreeMap::new()).unwrap();
+        let forecast = publisher.publish(updates,reset,BTreeMap::new(),(None,None)).unwrap();
         assert_eq!(forecast.conditional.len(),branches.len());
         assert_eq!(forecast.delta.law_count(), rows.len());
         let ordered = forecast.delta.segments().values().flat_map(|segment| segment.iter());
@@ -2816,7 +2826,64 @@ fn check_response(delayed: bool) {
     assert!(!priced.market.is_empty());
     assert!(priced.below(strike, true).unwrap() != unconditioned);
 
-    let mut corrected = head.snapshot();
+    let projected = head.pricing_snapshot();
+    assert_eq!(projected.digest(), head.digest());
+    assert!(projected.write_checkpoint(std::io::sink()).is_err());
+    let bounds = |state: &Head| {
+        state
+            .public
+            .at(&view, &state.units)
+            .response_bounds(&brti(), &law)
+    };
+    assert_eq!(bounds(&projected), bounds(&head));
+
+    // At the first promoted forecast there are unresolved longer trials.
+    // Resolve them after attachment and compare *all* subsequent state,
+    // including dormant scores that the visible prediction digest omits.
+    let bytes = |state: &Head| {
+        let mut data = Vec::new();
+        state.write_checkpoint(&mut data).unwrap();
+        data
+    };
+    let mut initial = bytes(&head);
+    let mut resumed = Head::read_checkpoint(initial.as_slice()).unwrap();
+    assert_eq!(bounds(&resumed), bounds(&head));
+    assert_eq!(bytes(&resumed), initial);
+    assert!(Head::read_checkpoint(&initial[..initial.len() - 1]).is_err());
+    initial[0] ^= 1;
+    assert!(Head::read_checkpoint(initial.as_slice()).is_err());
+    let mut uninterrupted = head.snapshot();
+    let mut successor_view = view.clone();
+    let mut next = seq;
+    for row in file.iter().filter(|row| row.ms > at).take(16) {
+        next += 1;
+        let successor = spot(row.ms, &row.value);
+        let receipt = view::Stamp {
+            wall_ns: u64::try_from(row.ms).unwrap() * 1_000_000,
+            monotonic_ns: next,
+        };
+        successor_view.apply(next, receipt, &successor);
+        for state in [&mut resumed, &mut uninterrupted] {
+            state.observe(&successor).unwrap();
+            state
+                .public
+                .record(
+                    &successor_view,
+                    std::slice::from_ref(&successor),
+                    next,
+                    receipt,
+                    &state.paths,
+                    &state.units,
+                )
+                .unwrap();
+        }
+        assert_eq!(resumed.digest(), uninterrupted.digest());
+    }
+    assert!(next > seq);
+    assert_eq!(bytes(&resumed), bytes(&uninterrupted));
+
+    initial[0] ^= 1;
+    let mut corrected = Head::read_checkpoint(initial.as_slice()).unwrap();
     let correction = spot(at, &strike.add(&Q::one()));
     corrected.observe(&correction).unwrap();
     corrected

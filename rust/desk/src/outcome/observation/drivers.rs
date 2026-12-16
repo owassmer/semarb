@@ -204,6 +204,10 @@ struct Vintages {
     through: u128,
     readers: BTreeMap<u128, usize>,
     history: BTreeMap<Book, BTreeMap<u128, Option<Midpoint>>>,
+    // A restatement changes provenance but cannot nominate a new return.
+    // Index only books whose midpoint changed between publisher reads.
+    movement: BTreeMap<Book, u128>,
+    moved: BTreeMap<u128, Book>,
 }
 
 impl Vintages {
@@ -218,6 +222,15 @@ impl Vintages {
         }
         for (&version, book) in updates.range(self.through + 1..) {
             let history = self.history.entry(book.clone()).or_default();
+            let current = midpoint(&book.0, &book.1);
+            if let Some((_, previous)) = history.last_key_value() {
+                if previous.map(|p| p.value) != current.map(|p| p.value) {
+                    if let Some(old) = self.movement.insert(book.clone(), version) {
+                        self.moved.remove(&old);
+                    }
+                    self.moved.insert(version, book.clone());
+                }
+            }
             let mut end = version;
             let mut expired = Vec::new();
             for &start in history.keys().rev() {
@@ -229,7 +242,7 @@ impl Vintages {
             for start in expired {
                 history.remove(&start);
             }
-            history.insert(version, midpoint(&book.0, &book.1));
+            history.insert(version, current);
         }
         self.through = generation;
     }
@@ -491,6 +504,8 @@ pub(super) struct Public {
     // Only promoted edges participate in price, surface and guard walks.
     coherence: BTreeMap<LeadId, Coherence>,
     studies: BTreeMap<LeadId, Coherence>,
+    study_readers: BTreeMap<Book, BTreeSet<Series>>,
+    study_edits: BTreeMap<Series, BTreeSet<Book>>,
     quiet: BTreeMap<Series, Quiet>,
     last_discovery: BTreeMap<Series, (i64, f64, u128)>,
     vintages: Vintages,
@@ -564,9 +579,35 @@ impl Public {
             basis: BTreeMap::new(),
             coherence: BTreeMap::new(),
             studies: Default::default(),
+            study_readers: Default::default(),
+            study_edits: Default::default(),
             quiet: Default::default(),
             last_discovery: BTreeMap::new(),
             vintages: Default::default(),
+        }
+    }
+
+    // Only promoted responses and active basis rows enter pricing.
+    // In-flight labels and dormant hypotheses stay on the ordered writer.
+    pub(super) fn pricing_snapshot(&self) -> Self {
+        Self {
+            commitment: self.commitment.clone(),
+            catalog: self.catalog.clone(),
+            discontinuity: self.discontinuity,
+            aliases: self.aliases.clone(),
+            leads: self.leads.clone(),
+            nominations: self.nominations,
+            responses: self
+                .responses
+                .iter()
+                .filter_map(|(series, state)| {
+                    state.pricing_snapshot().map(|live| (series.clone(), live))
+                })
+                .collect(),
+            network: self.pricing_network(),
+            basis: self.basis.clone(),
+            coherence: self.coherence.clone(),
+            ..Self::new(self.risk)
         }
     }
 
@@ -579,6 +620,12 @@ impl Public {
             self.updates.remove(&old);
         }
         self.updates.insert(self.generation, entry.clone());
+        for target in self.study_readers.get(&entry).into_iter().flatten() {
+            self.study_edits
+                .entry(target.clone())
+                .or_default()
+                .insert(entry.clone());
+        }
         if self.catalog.price_books.contains(&entry) {
             return;
         }
@@ -650,15 +697,20 @@ impl Public {
         if let Some(version) = self.latest.remove(book) {
             self.updates.remove(&version);
         }
+        for target in self.study_readers.remove(book).into_iter().flatten() {
+            if let Some(edits) = self.study_edits.get_mut(&target) {
+                edits.remove(book);
+            }
+        }
         self.vintages.history.remove(book);
+        if let Some(version) = self.vintages.movement.remove(book) {
+            self.vintages.moved.remove(&version);
+        }
+        let source = Source::Book(book.0.clone(), book.1.clone());
         for series in self.readers.remove(book).into_iter().flatten() {
             let id = (series.clone(), book.0.clone(), book.1.clone());
             if let Some(responses) = self.responses.get_mut(&series) {
-                if responses.retire(
-                    &series,
-                    &|o, k| o == book.0 && k == &book.1,
-                    &mut self.commitment,
-                ) {
+                if responses.retire(&series, &source, &mut self.commitment) {
                     self.leads.record(&series);
                 }
             }
@@ -707,6 +759,8 @@ impl Public {
         self.basis.clear();
         self.coherence.clear();
         self.studies.clear();
+        self.study_readers.clear();
+        self.study_edits.clear();
         self.quiet.clear();
         self.responses.clear();
         self.readers.clear();
@@ -751,8 +805,7 @@ impl Public {
         h.finalize().into()
     }
 
-    #[cfg(test)]
-    pub(super) fn check_commitment(&self) {
+    pub(super) fn rebuild_commitment(&self) -> Commitment {
         let mut cold = Commitment::default();
         for (id, c) in self.coherence.iter().rev() {
             if c.is_promoted() {
@@ -767,7 +820,37 @@ impl Public {
         for (series, responses) in &self.responses {
             responses.commit(series, &mut cold);
         }
-        assert_eq!(cold.root(), self.commitment.root());
+        cold
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_commitment(&self) {
+        assert_eq!(self.rebuild_commitment().root(), self.commitment.root());
+    }
+
+    pub(super) fn restore(&mut self) {
+        self.commitment = self.rebuild_commitment();
+        for (series, origin, key) in self.studies.keys().chain(self.coherence.keys()) {
+            let book = (origin.clone(), key.clone());
+            if self.last_discovery.get(series).is_some_and(|(_, _, seen)| {
+                self.latest.get(&book).is_some_and(|version| version > seen)
+            }) {
+                self.study_edits
+                    .entry(series.clone())
+                    .or_default()
+                    .insert(book.clone());
+            }
+            self.study_readers
+                .entry(book)
+                .or_default()
+                .insert(series.clone());
+        }
+        for (book, &version) in &self.vintages.movement {
+            self.vintages.moved.insert(version, book.clone());
+        }
+        for (book, &version) in &self.latest {
+            self.updates.insert(version, book.clone());
+        }
     }
 
     fn declared_books_for(
@@ -1033,7 +1116,24 @@ impl Public {
                     prior.map(|a| (a.point(), a)),
                     || allocate(risk, &mut self.nominations),
                 )?;
-                for (_, pair) in self.updates.range(first_change..) {
+                // Spending order follows the latest receipt, even when a
+                // later restatement supersedes the price-changing receipt.
+                let mut movements: Vec<_> = self
+                    .vintages
+                    .moved
+                    .range(first_change..)
+                    .map(|(_, book)| (self.latest[book], book))
+                    .collect();
+                movements.sort_unstable_by_key(|(version, _)| *version);
+                // Existing studies must score even a flat return, an
+                // availability transition, or a newer equal-price cut.
+                for book in self.study_edits.remove(&series).into_iter().flatten() {
+                    if !declared_set.contains(&book) {
+                        let source = self.vintages.at(&book, self.generation);
+                        candidates.insert(book, Some((source, None)));
+                    }
+                }
+                for (_, pair) in movements {
                     let source = self.vintages.at(pair, self.generation);
                     let before = prior.zip(prev_disc).and_then(|(a, (_, _, generation))| {
                         self.vintages.at(pair, generation).map(|point| (point, a))
@@ -1109,6 +1209,10 @@ impl Public {
                         let error = (t.value / pb).ln() - r;
                         if error * error < r * r {
                             let alpha = allocate(risk, &mut self.nominations)?;
+                            self.study_readers
+                                .entry((coh_key.1.clone(), coh_key.2.clone()))
+                                .or_default()
+                                .insert(series.clone());
                             self.studies.insert(
                                 coh_key,
                                 Coherence {
@@ -1598,6 +1702,75 @@ impl Market<'_> {
     }
 }
 
+use super::checkpoint::{record, Store};
+record!(BookMeta {
+    base,
+    quote,
+    asset_pair,
+    direct_series
+});
+record!(Catalog {
+    book_meta,
+    series_aliases,
+    origins_of_key,
+    price_books,
+    by_base,
+    by_direct_series
+});
+record!(Midpoint {
+    at_ms,
+    value,
+    cut,
+    wall_ns,
+    monotonic_ns
+});
+record!(Vintages {through,readers,history,movement; derive moved});
+record!(EProcess {
+    trials,
+    log_e,
+    sum_x,
+    sum_x2,
+    sum_r2,
+    sum_e2,
+    refuted
+});
+record!(Basis {
+    reference_ms,
+    cut,
+    price,
+    reference,
+    reference_error,
+    error,
+    trials,
+    eproc
+});
+record!(Quiet { count, loss });
+record!(Coherence {
+    prefix,
+    book,
+    available,
+    alpha,
+    last_ms,
+    cut,
+    last_spot,
+    last_ratio,
+    eproc
+});
+record!(Public {
+    catalog,discontinuity,indexed,risk,nominations,responses,readers,network,latest,
+    generation,basis,coherence,studies,quiet,last_discovery,vintages
+    ; derive commitment,aliases,leads,updates,study_readers,study_edits
+});
+
+impl Store for Anchors {
+    fn save(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        self.0.save(out)
+    }
+    fn load(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        BTreeMap::load(input).map(Self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1628,6 +1801,21 @@ mod tests {
         public.vintages.freeze(public.generation, &public.updates, &|o, k| {
             anchors.0.get(&(o.to_owned(), k.clone())).copied()
         });
+        assert!(public.vintages.moved.is_empty());
+        let book = (origin.clone(), key.clone());
+        let original = anchors.0[&book];
+        public.vintages.advance(None);
+        // Missing and recovered quotes change the candidate population.
+        // A subsequent restatement must keep the transition visible to
+        // a slower reader without nominating it for a current reader.
+        for current in [None, Some(original), Some(original)] {
+            public.index_book(&origin, &key);
+            public
+                .vintages
+                .freeze(public.generation, &public.updates, &|_, _| current);
+            assert_eq!(public.vintages.moved.len(), 1);
+        }
+        assert_eq!(public.vintages.movement[&book], public.generation - 1);
         let frozen = public.clone();
         for listing in [Some(&listing), None] {
             let mut live = frozen.clone();
@@ -1639,6 +1827,8 @@ mod tests {
             changes.retain(|_, book| keep(book));
             for _ in 0..2 {
                 live.retire(&mut active, &origin, listing);
+                assert!(live.vintages.moved.is_empty());
+                assert!(live.vintages.movement.is_empty());
                 assert_eq!(live.latest, expected);
                 assert_eq!(live.updates, changes);
                 assert!(active.0.keys().eq(expected.keys()));

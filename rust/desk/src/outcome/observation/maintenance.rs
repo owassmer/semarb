@@ -423,7 +423,7 @@ impl State {
             updates.insert(id, Some(output));
         }
         for series in groups {
-            self.rebuild(&series, &market, &mut updates, triggers.contains(&series))?;
+            self.rebuild(&series, &market, &mut updates)?;
         }
         let projections = self.links.advance(
             cut,
@@ -445,6 +445,9 @@ impl State {
                 continue;
             };
             self.scheduled.remove(series);
+            if let Some(t) = stream.expires.take() {
+                self.expirations.remove(&(t, series.clone()));
+            }
             let mut fixings = Fixings::new();
             for name in &stream.members {
                 if let Some(output) = block(
@@ -518,7 +521,17 @@ impl State {
             }
             updates.insert(id, Some(output));
         }
-        Ok(self.publisher.publish(updates, reset, snapshot.refusals)?)
+        let monotonic = self.expirations.first().map(|(ns, _)| *ns);
+        // Timers are strictly later than the issuing wall millisecond.
+        // A boundary beyond the representable UTC clock cannot fire.
+        let wall = self.timers.first().and_then(|(ms, _)| {
+            u64::try_from(*ms)
+                .expect("future wall timer")
+                .checked_mul(1_000_000)
+        });
+        Ok(self
+            .publisher
+            .publish(updates, reset, snapshot.refusals, (monotonic, wall))?)
     }
 }
 
@@ -647,7 +660,6 @@ impl State {
         series: &Series,
         market: &Market<'_>,
         updates: &mut Updates,
-        refresh_templates: bool,
     ) -> Result<(), Refusal> {
         let Some(stream) = self.streams.get_mut(series) else {
             return Ok(());
@@ -658,14 +670,12 @@ impl State {
         if let Some(pair) = &stream.pair {
             unlink(&mut self.pairs, pair, series);
         }
-        if refresh_templates {
+        let programs = std::mem::take(&mut stream.changed);
+        if stream.members.is_empty() {
             self.scheduled.remove(series);
             if let Some(t) = stream.expires.take() {
                 self.expirations.remove(&(t, series.clone()));
             }
-        }
-        let programs = std::mem::take(&mut stream.changed);
-        if stream.members.is_empty() {
             for program in programs {
                 updates.insert(SegmentId::Joint(series.clone(), program), None);
             }
@@ -756,6 +766,8 @@ pub(super) fn check_replay(
     let mut retained = State::default();
     let mut prior = None;
     let mut last_size: usize = 0;
+    let mut delivered = BTreeMap::new();
+    let mut first_deadline = None;
     for (step, (elapsed, size)) in [
         (0, 2),
         (0, 2),
@@ -763,6 +775,7 @@ pub(super) fn check_replay(
         (2_000_000, 2),
         (2_000_000, 1),
         (2_000_000, 2),
+        (999_999_875, 2),
         (999_999_876, 2),
         (1_000_000_000, 2),
     ]
@@ -819,7 +832,48 @@ pub(super) fn check_replay(
         let live = issue(&mut retained, step == 0);
         assert_eq!(digest, head.digest());
         let cold = issue(&mut State::default(), true);
+        // Consume only the published edits. A stale surviving joint row
+        // would constrain the portfolio even after its member disappeared.
+        for key in &live.delta.removed {
+            assert!(delivered.remove(key).is_some());
+        }
+        delivered.extend(live.delta.replacements.clone());
+        use crate::outcome::joint::LawBook;
+        let active =
+            LawBook::with_fills(delivered.values().flat_map(|rows| rows.iter()), None, &[]);
+        let reference = LawBook::with_fills(
+            cold.delta.segments().values().flat_map(|rows| rows.iter()),
+            None,
+            &[],
+        );
+        let compare = |a: &LawBook<'_>, b: &LawBook<'_>| {
+            assert_eq!(a.settlement().count(), b.settlement().count());
+            assert!(a
+                .settlement()
+                .zip(b.settlement())
+                .all(|(left, right)| super::delta::same_world(left, right)));
+        };
+        compare(&active, &reference);
+        for (branch, expected) in live.conditional.iter().zip(&cold.conditional) {
+            let price = active.replace(branch).unwrap();
+            compare(&price, &reference.replace(expected).unwrap());
+            assert!(branch.valid_until_ns > stamp.monotonic_ns);
+            assert!(price.settlement().count() > 0);
+        }
+        let joint = active
+            .settlement()
+            .any(|law| matches!(law, CredalLaw::World { at, .. } if at.len() > 1));
+        if step <= 5 {
+            assert_eq!(joint, size == 2);
+        }
         assert_eq!(live.delta.parent, prior);
+        assert_eq!(live.delta.next_deadline(), cold.delta.next_deadline());
+        let (withdraw_at, change_at) = live.delta.next_deadline();
+        assert_eq!(
+            withdraw_at,
+            live.conditional.iter().map(|b| b.valid_until_ns).min()
+        );
+        assert!(change_at.is_none_or(|wall| wall > stamp.wall_ns));
         assert_eq!(live.delta.law_count(), cold.delta.law_count());
         assert!(live.delta.incidence() == cold.delta.incidence());
         assert!(live.regions == cold.regions && live.dependencies == cold.dependencies);
@@ -851,7 +905,10 @@ pub(super) fn check_replay(
                 live.refusals
             );
         }
-        if matches!(step, 1 | 3 | 4 | 6) {
+        if step == 0 {
+            first_deadline = live.conditional.iter().map(|b| b.valid_until_ns).min();
+        }
+        if matches!(step, 1 | 3 | 4 | 6 | 7) {
             assert_eq!(retained.evaluated, 0);
         }
         if matches!(step, 1 | 3) {
@@ -864,6 +921,17 @@ pub(super) fn check_replay(
             assert_eq!(retained.evaluated, 1);
         }
         if step == 6 {
+            assert_eq!(first_deadline, stamp.monotonic_ns.checked_add(1));
+            assert!(!live.conditional.is_empty());
+        }
+        if step == 7 {
+            assert_eq!(first_deadline, Some(stamp.monotonic_ns));
+            assert_eq!(live.delta.changed.len(), size);
+            assert!(live
+                .delta
+                .changed
+                .values()
+                .all(|row| row.conditional.is_empty()));
             assert!(live.conditional.is_empty());
         }
         prior = Some(live.delta.revision);
