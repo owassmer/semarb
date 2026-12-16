@@ -418,6 +418,31 @@ fn written_places_and_independent_words_follow_the_members_that_stated_them() {
     coincidences.reverse();
     assert_eq!(layouts(&coincidences), numeric);
 
+    // First every floor strike is identical, with a counterexample at
+    // another floor. Add a distinct floor, withdraw it, then restore it.
+    // The first value must carry all earlier counterexamples on activation.
+    let mut constant = buckets.clone();
+    for row in &mut constant {
+        row["floor_strike"] = buckets[0]["floor_strike"].clone();
+    }
+    let mut varying = constant.clone();
+    varying[1]["floor_strike"] = buckets[1]["floor_strike"].clone();
+    let mut supported = varying.clone();
+    supported[2]["floor_strike"] = buckets[2]["floor_strike"].clone();
+    let (mut held, mut warm) = folded_on(&[]);
+    for rows in [&constant, &varying, &supported, &constant, &supported] {
+        let bytes = serde_json::to_vec(&json!({"markets": rows})).expect("markets");
+        frame(&mut held, &mut warm, "kalshi", "rest/markets", &bytes);
+        let actual: BTreeMap<_, _> = warm.placements().expect("each placement").into_iter()
+            .map(|placement| {
+                let (_, fields) = placement.construction.rsplit_once(" | writes ").expect("fields");
+                (placement.claim.code.clone(), fields.to_owned())
+            })
+            .collect();
+        assert_eq!(actual, layouts(rows));
+        assert_eq!(actual == numeric, std::ptr::eq(rows, &supported));
+    }
+
     // Change a single declaration, preserving every byte of its texts and all other strikes.
     let changed = buckets[0]["ticker"].as_str().expect("code").to_owned();
     let floor = buckets[0]["floor_strike"].take();

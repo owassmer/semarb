@@ -78,6 +78,9 @@ use crate::source_text::{PassageText, SourceText};
 
 /// An agreement a listing is declared under, by registry and code.
 type Parent = (String, String);
+type Terms = Arc<Vec<(String, String)>>;
+type FamilyKey = (String, Terms);
+type Ancestors = Arc<[view::Key]>;
 
 /// One declared text of the listings of one form: the digest of their construction and
 /// agreements, the text's parameter, and which of a listing's texts of that parameter it is.
@@ -219,7 +222,7 @@ struct Read {
     claim: ClaimKey,
     pool: String,
     /// The categorical terms it declares: (parameter, value), sorted.
-    terms: Vec<(String, String)>,
+    terms: Terms,
     /// The agreements it is declared under, sorted.
     parents: Vec<Parent>,
     // Receiving an agreement may discharge the last obligation without
@@ -284,13 +287,18 @@ impl Read {
         self.layer.clone()
     }
 
-    fn family(&self) -> (String, Vec<(String, String)>) {
+    fn family(&self) -> FamilyKey {
         (self.pool.clone(), self.terms.clone())
     }
 
     /// A numeric place is local to one declared text. Pair a field only with exact occurrences
     /// of its value. Keep every occurrence so a coincident day before a strike cannot hide it.
-    fn matches(&self) -> impl Iterator<Item = (Place, &Q, &Range<usize>)> {
+    fn matches<'a, 'b>(
+        &'a self, scalars: &'b [(&'a str, &'a Q)],
+    ) -> impl Iterator<Item = (Place, &'a Q, &'a Range<usize>)> + 'b
+    where
+        'a: 'b,
+    {
         self.text_spans.iter().flat_map(move |(text, body)| {
             let first = self.numerals.partition_point(|(_, span)| span.start < body.start);
             self.numerals[first..]
@@ -298,16 +306,24 @@ impl Read {
                 .take_while(move |(_, span)| span.end <= body.end)
                 .enumerate()
                 .flat_map(move |(index, (number, span))| {
-                    self.scalars.iter()
-                        .filter(move |(_, value)| value == number)
-                        .map(move |(field, value)| ((field.clone(), text.clone(), index), value, span))
+                    scalars.iter().copied()
+                        .filter(move |(_, value)| *value == number)
+                        .map(move |(field, value)| ((field.to_owned(), text.clone(), index), value, span))
                 })
         })
     }
 
     fn numbers(&self, places: &BTreeSet<Place>) -> Vec<(Place, &Q, &Range<usize>)> {
+        if places.is_empty() {
+            return Vec::new();
+        }
+        let names: BTreeSet<_> = places.iter().map(|place| place.0.as_str()).collect();
+        let scalars: Vec<_> = self.scalars.iter()
+            .filter(|(field, _)| names.contains(field.as_str()))
+            .map(|(field, q)| (field.as_str(), q))
+            .collect();
         let mut numbers = BTreeMap::new();
-        for (place, value, span) in self.matches() {
+        for (place, value, span) in self.matches(&scalars) {
             if places.contains(&place) {
                 numbers.entry(place.0.clone()).or_insert((place, value, span));
             }
@@ -565,7 +581,7 @@ fn read(
     Ok(Read {
         claim: ClaimKey { registry, code },
         pool: format!("{source_registry} {source_code}"),
-        terms,
+        terms: Arc::new(terms),
         parents,
         references_closed: listing.obligations.is_empty(),
         layer: digest(text.as_bytes()),
@@ -1387,8 +1403,9 @@ pub struct SystemOne {
     unread: BTreeMap<ClaimKey, Unread>,
     // Inheritance follows even shadowed links. These extra edges invalidate
     // terms without making the ancestor a sibling grouping for inference.
-    hidden: BTreeMap<ClaimKey, BTreeSet<view::Key>>,
-    inheritors: BTreeMap<view::Key, BTreeSet<ClaimKey>>,
+    hidden: BTreeMap<ClaimKey, Ancestors>,
+    cohorts: BTreeMap<Ancestors, BTreeSet<ClaimKey>>,
+    inheritors: BTreeMap<view::Key, BTreeSet<Ancestors>>,
     constructions: BTreeMap<String, Construction>,
     decision: DecisionCensus,
     recount: BTreeSet<String>,
@@ -1436,7 +1453,7 @@ pub struct SystemOne {
     kinds: BTreeMap<(String, String), BTreeSet<ClaimKey>>,
     untried: BTreeMap<ClaimKey, Untried>,
     /// Each family's active pairings and independent outcome names.
-    families: BTreeMap<(String, Vec<(String, String)>), Family>,
+    families: BTreeMap<FamilyKey, Family>,
     /// The declared path's compiler: each listing's terms as the desk compiles them.
     compiler: Compiler,
     /// Why a listing's declared terms compile it no program.
@@ -1534,6 +1551,10 @@ impl Occurrences {
 #[derive(Default)]
 struct Family {
     members: BTreeSet<ClaimKey>,
+    // A single distinct value cannot witness two pairs. When a second appears,
+    // build the full witness counts once, including earlier counterexamples.
+    first: BTreeMap<String, Q>,
+    varying: BTreeSet<String>,
     pairs: BTreeMap<(String, Declared), Occurrences>,
     support: BTreeMap<Place, usize>,
     places: BTreeSet<Place>,
@@ -1581,36 +1602,29 @@ impl Family {
     /// against the new tuples, using the declarations held even for retired siblings.
     fn tally(&mut self, read: &Read, add: bool, listings: &BTreeMap<ClaimKey, Listed>) -> bool {
         let before: Vec<_> = self.words.keys().cloned().collect();
+        let mut activate = BTreeSet::new();
+        if add {
+            for (name, value) in &read.scalars {
+                if self.varying.contains(name) {
+                    continue;
+                }
+                if let Some(first) = self.first.get(name) {
+                    if first != value {
+                        activate.insert(name.clone());
+                    }
+                } else {
+                    self.first.insert(name.clone(), value.clone());
+                }
+            }
+        }
         let mut affected = BTreeSet::new();
-        let mut matches = BTreeMap::<_, BTreeSet<Place>>::new();
-        for (name, value) in &read.scalars {
-            matches.entry((name.clone(), Declared::Number(value.clone()))).or_default();
+        if !activate.is_empty() {
+            for claim in &self.members {
+                Self::witness(&listings[claim].read, true, &activate, &mut self.pairs, &mut self.support, &mut affected);
+            }
+            self.varying.extend(activate);
         }
-        for (place, value, _) in read.matches() {
-            matches.entry((place.0.clone(), Declared::Number(value.clone()))).or_default().insert(place);
-        }
-        for (key, places) in matches {
-            let pairs = self.pairs.entry(key.clone()).or_default();
-            for place in pairs.witnesses() {
-                affected.insert(place.clone());
-                count(&mut self.support, place.clone(), false);
-            }
-            if add {
-                pairs.declarations += 1;
-            } else {
-                pairs.declarations -= 1;
-            }
-            for place in places {
-                count(&mut pairs.written, place, add);
-            }
-            for place in pairs.witnesses() {
-                affected.insert(place.clone());
-                count(&mut self.support, place.clone(), true);
-            }
-            if pairs.declarations == 0 {
-                self.pairs.remove(&key);
-            }
-        }
+        Self::witness(read, add, &self.varying, &mut self.pairs, &mut self.support, &mut affected);
         let mut moved = false;
         for place in affected {
             if self.support.get(&place).is_some_and(|n| *n > 1) {
@@ -1630,6 +1644,49 @@ impl Family {
             self.outcome(read, add);
         }
         moved || self.words.keys().ne(before.iter())
+    }
+
+    fn witness(
+        read: &Read, add: bool, fields: &BTreeSet<String>,
+        pairs_by_value: &mut BTreeMap<(String, Declared), Occurrences>,
+        support: &mut BTreeMap<Place, usize>, affected: &mut BTreeSet<Place>,
+    ) {
+        if fields.is_empty() {
+            return;
+        }
+        let mut matches = BTreeMap::<_, BTreeSet<Place>>::new();
+        let mut scalars = Vec::new();
+        for (name, value) in &read.scalars {
+            if fields.contains(name) {
+                matches.entry((name.clone(), Declared::Number(value.clone()))).or_default();
+                scalars.push((name.as_str(), value));
+            }
+        }
+        for (place, value, _) in read.matches(&scalars) {
+            matches.entry((place.0.clone(), Declared::Number(value.clone()))).or_default().insert(place);
+        }
+        for (key, places) in matches {
+            let pairs = pairs_by_value.entry(key.clone()).or_default();
+            for place in pairs.witnesses() {
+                affected.insert(place.clone());
+                count(support, place.clone(), false);
+            }
+            if add {
+                pairs.declarations += 1;
+            } else {
+                pairs.declarations -= 1;
+            }
+            for place in places {
+                count(&mut pairs.written, place, add);
+            }
+            for place in pairs.witnesses() {
+                affected.insert(place.clone());
+                count(support, place.clone(), true);
+            }
+            if pairs.declarations == 0 {
+                pairs_by_value.remove(&key);
+            }
+        }
     }
 }
 
@@ -1651,6 +1708,7 @@ impl SystemOne {
             listings: BTreeMap::new(),
             unread: BTreeMap::new(),
             hidden: BTreeMap::new(),
+            cohorts: BTreeMap::new(),
             inheritors: BTreeMap::new(),
             constructions: BTreeMap::new(),
             decision: DecisionCensus::default(),
@@ -2194,8 +2252,10 @@ impl SystemOne {
                     affected.extend(children.iter().cloned());
                 }
             }
-            if let Some(children) = self.inheritors.get(&key) {
-                affected.extend(children.iter().cloned());
+            if let Some(groups) = self.inheritors.get(&key) {
+                for group in groups {
+                    affected.extend(self.cohorts[group].iter().cloned());
+                }
             }
             if matches!(event, Event::ListingDeclared { .. }) || view.holds_listing(target) {
                 let (registry, code) = scoped(target.id())
@@ -2482,6 +2542,43 @@ impl SystemOne {
         view.holds_listing(&agreement).then_some(agreement)
     }
 
+    fn inherit_membership(&mut self, claim: &ClaimKey, hidden: Vec<view::Key>) {
+        if let Some(old) = self.hidden.get(claim) {
+            if old.as_ref() == hidden {
+                return;
+            }
+            let members = self.cohorts.get_mut(old).expect("the listing's inherited terms");
+            members.remove(claim);
+            if members.is_empty() {
+                self.cohorts.remove(old);
+                for parent in old.iter() {
+                    if let Some(groups) = self.inheritors.get_mut(parent) {
+                        groups.remove(old);
+                        if groups.is_empty() {
+                            self.inheritors.remove(parent);
+                        }
+                    }
+                }
+            }
+            self.hidden.remove(claim);
+        }
+        if hidden.is_empty() {
+            return;
+        }
+        let group = match self.cohorts.get_key_value(hidden.as_slice()) {
+            Some((key, _)) => Arc::clone(key),
+            None => {
+                let key: Ancestors = hidden.into();
+                for parent in key.iter() {
+                    self.inheritors.entry(parent.clone()).or_default().insert(Arc::clone(&key));
+                }
+                key
+            }
+        };
+        self.cohorts.entry(Arc::clone(&group)).or_default().insert(claim.clone());
+        self.hidden.insert(claim.clone(), group);
+    }
+
     /// Update the pairings on declaration, amendment and withdrawal. Restate siblings when
     /// the supported places or independent words change.
     fn declared(
@@ -2527,31 +2624,19 @@ impl SystemOne {
             }
         };
         self.declarations.recomputed += 1;
-        let mut hidden = BTreeSet::new();
+        let mut hidden = Vec::new();
         for ancestor in lineage.into_iter().skip(1) {
             if fresh.as_ref().is_some_and(|read| read.parents.iter().any(|(registry, code)| {
                 registry.as_bytes() == ancestor.0 && code.as_bytes() == ancestor.1
             })) {
                 continue;
             }
-            hidden.insert(ancestor);
+            hidden.push(ancestor);
         }
-        if let Some(old) = self.hidden.remove(&claim) {
-            for parent in old {
-                if let Some(children) = self.inheritors.get_mut(&parent) {
-                    children.remove(&claim);
-                    if children.is_empty() {
-                        self.inheritors.remove(&parent);
-                    }
-                }
-            }
-        }
-        if !hidden.is_empty() {
-            for parent in &hidden {
-                self.inheritors.entry(parent.clone()).or_default().insert(claim.clone());
-            }
-            self.hidden.insert(claim.clone(), hidden);
-        }
+        // View visits each ancestor once. Index a repeated inherited set once for
+        // the whole cohort, retaining the exact ancestry of every member.
+        hidden.sort_unstable();
+        self.inherit_membership(&claim, hidden);
         if let Some(previous) = self.listings.get(&claim) {
             if Some(&previous.read) == fresh.as_ref() {
                 self.declarations.unchanged += 1;
@@ -2564,7 +2649,7 @@ impl SystemOne {
         }
         self.declarations.invalidated += usize::from(self.listings.contains_key(&claim));
         // The family learns what this listing declares, in place of what it declared before.
-        let mut moved: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        let mut moved: Vec<FamilyKey> = Vec::new();
         if let Some(previous) = self.listings.get(&claim) {
             let key = previous.read.family();
             if let Some(family) = self.families.get_mut(&key) {
