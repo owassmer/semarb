@@ -101,27 +101,36 @@ pub(super) fn land(
             return Ok((follower, None));
         }
         if let Some(frontier) = target {
-            if let Some(catalog) = open(&catalog_dir, blobs, carried.heads.catalog, from, frontier, |_, _| Ok(()))? {
-                let mut policy_run = tally.policy_run;
-                let sleeves = &mut tally.sleeves;
-                let custody = open(&custody_dir, blobs, carried.heads.custody, from, frontier, |replica, applied| {
-                    let cut = applied.outcome.cut;
-                    if cut < carried.attributed {
-                        return Ok(());
-                    }
-                    if let Receipt::Began { run_id, .. } = &applied.receipt {
-                        policy_run = Some((cut, *run_id));
-                    } else if matches!(applied.receipt, Receipt::Stopped { .. }) {
-                        policy_run = None;
-                    }
-                    sleeves.observe_receipt(&applied.receipt, cut, policy_run)?;
-                    sleeves.observe_step(replica.view(), &applied.outcome);
-                    Ok(())
-                })?;
-                if let Some(custody) = custody {
-                    tally.policy_run = policy_run;
-                    break (frontier, catalog, custody);
-                }
+            // Both planes read their checkpoints at once, before either can be replaced, and
+            // decode side by side. The attribution custody's steps reach is kept only if both open.
+            let mut policy_run = tally.policy_run;
+            let mut sleeves = tally.sleeves.clone();
+            let attributed = carried.attributed;
+            let (catalog, custody) = thread::scope(|scope| {
+                let custody = scope.spawn(|| {
+                    open(&custody_dir, blobs, carried.heads.custody, from, frontier, |replica, applied| {
+                        let cut = applied.outcome.cut;
+                        if cut < attributed {
+                            return Ok(());
+                        }
+                        if let Receipt::Began { run_id, .. } = &applied.receipt {
+                            policy_run = Some((cut, *run_id));
+                        } else if matches!(applied.receipt, Receipt::Stopped { .. }) {
+                            policy_run = None;
+                        }
+                        sleeves.observe_receipt(&applied.receipt, cut, policy_run)?;
+                        sleeves.observe_step(replica.view(), &applied.outcome);
+                        Ok(())
+                    })
+                });
+                let catalog = open(&catalog_dir, blobs, carried.heads.catalog, from, frontier, |_, _| Ok(()));
+                (catalog, custody.join())
+            });
+            let custody = custody.map_err(|_| "the custody store's opening panicked".to_owned())?;
+            if let (Some(catalog), Some(custody)) = (catalog?, custody?) {
+                tally.policy_run = policy_run;
+                tally.sleeves = sleeves;
+                break (frontier, catalog, custody);
             }
         }
         if asked.elapsed() > STORES_STALLED {
