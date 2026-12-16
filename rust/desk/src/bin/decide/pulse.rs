@@ -154,12 +154,15 @@ impl Pulse {
     }
 }
 
+/// Per stage: its total refusals, and each reason with its count.
+type Stages<'a> = BTreeMap<&'a str, (u64, Vec<(u64, &'a str)>)>;
+
 /// What the latest decision considered, refused and did, from its report row.
 /// Refusals are grouped by their stage: the text before the first colon.
 pub(super) fn funnel(row: &Value) -> Value {
     let decision = &row["decision"];
     let count = |value: &Value| value.as_array().map(Vec::len);
-    let mut stages: BTreeMap<&str, (u64, Vec<(u64, &str)>)> = BTreeMap::new();
+    let mut stages: Stages<'_> = BTreeMap::new();
     if let Some(refusals) = decision["refusals"].as_object() {
         for (reason, number) in refusals {
             let Some(number) = number.as_u64() else { continue };

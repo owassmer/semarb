@@ -331,6 +331,7 @@ impl Storage {
         let view = view::View::from_planes(catalog, custody, outcomes).map_err(invalid)?;
         // The books are read as the cells hold them now. Recorded market
         // history serves offline replay and audit, never this restart.
+        let resumed = control.feed.position();
         let feed = control.feed.attach(ring, source.cut)?;
         let term_clock = TermClock::at(&view);
         // No partially decoded state reaches a consumer. The follower will
@@ -344,7 +345,11 @@ impl Storage {
         tally.reset_market = true;
         tally.semantic_next = root.semantic_next;
         tally.prediction = prediction;
-        tally.prediction.interrupt();
+        // Market reads after the root are not replayed. Only when the cells
+        // have moved past it do the observations that spanned it stop.
+        if (feed.source.run(), feed.source.position()) != resumed {
+            tally.prediction.interrupt();
+        }
         tally.policy_run = Some(control.policy_run);
         tally.sleeves = control.sleeves;
         tally.gaps = control.gaps;
