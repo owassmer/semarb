@@ -292,7 +292,13 @@ pub(crate) fn serve(
     #[derive(Deserialize)]
     struct Header { kind: String }
     let result = crate::orders::serve_records(submissions, &stop, |pending| {
-        if matches!(serde_json::from_slice::<Header>(&pending.payload), Ok(h) if h.kind == "prepare_grant") {
+        let header = serde_json::from_slice::<Header>(&pending.payload);
+        if matches!(&header, Ok(h) if h.kind == "policy_cursor") {
+            match serde_json::to_string(&publication.cursor) {
+                Ok(body) => { let _ = pending.reply(true, &body); }
+                Err(error) => { let _ = pending.reply(false, &error.to_string()); }
+            }
+        } else if matches!(header, Ok(h) if h.kind == "prepare_grant") {
             if let Err(error) = tx.try_send(pending) {
                 let pending = match error {
                     std::sync::mpsc::TrySendError::Full(p) | std::sync::mpsc::TrySendError::Disconnected(p) => p,

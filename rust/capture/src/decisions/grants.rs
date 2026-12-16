@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use intake::execution::{ExerciseId, PolicyBinding, PolicyOwner};
+use intake::execution::{ExerciseId, PolicyBinding, PolicyOwner, PolicyCursor, Issuance};
 use serde::Deserialize;
 use tape::blob::{digest_hex, sha256_bytes};
 use tape::record::{Record, Seq, ECONOMIC_INLINE_SCHEMA};
@@ -65,17 +65,25 @@ pub(crate) struct Bindings {
 pub(crate) type Shared = Arc<Mutex<Grants>>;
 
 pub(crate) enum PublicationChange {
+    Retry(Seq),
     Replace(Grants),
     Retain { cut: u64, chain: String },
 }
 
 impl PublicationChange {
-    pub(crate) fn read(record: &Record) -> Result<Self, String> {
+    pub(crate) fn read(record: &Record, cursor: &PolicyCursor, digest: [u8; 32]) -> Result<Self, String> {
         let Record::EconomicDecision { cut, schema: ECONOMIC_INLINE_SCHEMA, payload } = record else {
             // Archived witnesses cannot issue live orders.
             return Ok(Self::Replace(Grants::default()));
         };
-        let value: serde_json::Value = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+        let mut value: serde_json::Value = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+        if value.get("authorizations").is_some() || value.get("retain_grant").is_some() {
+            let issuance: Issuance = serde_json::from_value(value["issuance"].take())
+                .map_err(|_| "invalid_decision_issuance")?;
+            if let Some(seq) = cursor.compare(&issuance.cursor, digest)? {
+                return Ok(Self::Retry(Seq(seq)));
+            }
+        }
         let retain = value.get("retain_grant") == Some(&serde_json::Value::Bool(true));
         if retain {
             let empty = serde_json::json!([]);
@@ -334,7 +342,7 @@ impl TapeChain {
 /// The exact publisher, not the projected custody chain, authenticates the
 /// decision's exclusive evidence cut. Only the decision recorder reads this.
 pub(crate) struct Publication {
-    owner: PolicyOwner,
+    pub(crate) cursor: PolicyCursor,
     pub(crate) grants: Shared,
     ring: Option<(PathBuf, u64)>,
     reader: Option<RingReader>,
@@ -345,7 +353,7 @@ pub(crate) struct Publication {
 impl Publication {
     pub(crate) fn new(path: Option<PathBuf>, owner: PolicyOwner) -> Self {
         let ring = path.map(|path| (path, owner.run));
-        Self { owner, grants: Shared::default(), ring, reader: None, standalone: TapeChain::default(), last: None }
+        Self { cursor: PolicyCursor::new(owner), grants: Shared::default(), ring, reader: None, standalone: TapeChain::default(), last: None }
     }
 
     pub(crate) fn chain(&mut self, writer: &TapeWriter, cut: u64) -> Result<[u8; 32], String> {
@@ -395,7 +403,12 @@ impl Publication {
     }
 
     pub(crate) fn record(&mut self, writer: &TapeWriter, record: Record, evidence: &[Seq]) -> Result<Seq, String> {
-        let mut grants = match PublicationChange::read(&record)? {
+        let Record::EconomicDecision { ref payload, .. } = record else {
+            return Err("invalid_policy_record".into());
+        };
+        let payload_hash = sha256_bytes(payload);
+        let mut grants = match PublicationChange::read(&record, &self.cursor, payload_hash)? {
+            PublicationChange::Retry(seq) => return Ok(seq),
             PublicationChange::Replace(grants) => grants,
             PublicationChange::Retain { cut, chain } => {
                 if digest_hex(&self.chain(writer, cut)?) != chain {
@@ -403,9 +416,10 @@ impl Publication {
                 }
                 // No change to slot ownership. A concurrent exercise can
                 // reserve and spend its slot while the interruption is logged.
-                return writer.append_durable_with_deps(record, evidence)
-                    .map(|env| env.seq)
-                    .map_err(|e| format!("decision_wal_failed:{:?}", e.kind()));
+                let env = writer.append_durable_with_deps(record, evidence)
+                    .map_err(|e| format!("decision_wal_failed:{:?}", e.kind()))?;
+                self.cursor.commit(env.seq.0, payload_hash, true)?;
+                return Ok(env.seq);
             }
         };
         if let Some((_, first)) = grants.bindings.entries.values().next() {
@@ -413,14 +427,11 @@ impl Publication {
                 return Err("decision_chain_mismatch".into());
             }
         }
-        let Record::EconomicDecision { ref payload, .. } = record else {
-            return Err("invalid_policy_record".into());
-        };
-        let payload_hash = sha256_bytes(payload);
         let mut current = self.grants.lock().map_err(|_| "decision_publication_lost")?;
-        grants.bind(&self.owner, &current, payload_hash)?;
+        grants.bind(&self.cursor.owner, &current, payload_hash)?;
         let env = writer.append_durable_with_deps(record, evidence)
             .map_err(|e| format!("decision_wal_failed:{:?}", e.kind()))?;
+        self.cursor.commit(env.seq.0, payload_hash, false)?;
         grants.seq = Some(env.seq.0);
         let previous = std::mem::replace(&mut *current, grants);
         drop(previous.active);
@@ -479,16 +490,16 @@ mod tests {
         let mut foreign = Publication::new(Some(path), PolicyOwner { run: run ^ 1, ..owner });
         assert_eq!(foreign.chain(&writer, through), Err("foreign_decision_ring".into()));
         let pending = publication.grants.lock().expect("active grant").validity();
-        let hold = |orders: Vec<&str>| Record::EconomicDecision {
+        let hold = |orders: Vec<&str>, cursor: &PolicyCursor| Record::EconomicDecision {
             cut: next.seq,
             schema: ECONOMIC_INLINE_SCHEMA,
             payload: serde_json::to_vec(&serde_json::json!({
                 "cut": next.seq.0, "chain": digest_hex(&published.chain),
                 "menu": digest_hex(&[0; 32]), "acts": [],
-                "orders": orders, "authorizations": [],
+                "orders": orders, "authorizations": [], "issuance": Issuance { cursor: cursor.clone(), content: [0;32] },
             })).expect("decision"),
         };
-        assert!(publication.record(&writer, hold(vec!["ungranted"]), &[]).is_err());
+        assert!(publication.record(&writer, hold(vec!["ungranted"], &publication.cursor), &[]).is_err());
         assert_eq!(pending.strong_count(), 1, "a refusal cannot revoke an active decision");
         let charged = Arc::new(crate::orders::prepare::Rights::default());
         {
@@ -503,15 +514,21 @@ mod tests {
             payload: serde_json::to_vec(&serde_json::json!({
                 "cut": next.seq.0, "chain": digest_hex(&published.chain),
                 "menu": digest_hex(&[0; 32]), "acts": [], "orders": [], "authorizations": [],
+                "issuance": Issuance { cursor: publication.cursor.clone(), content: [1;32] },
                 "retain_grant": true, "search_interrupted": true,
                 "evidence": {"search_budget_hit": true}, "sleeves": {"halted": []},
                 "chosen": null, "holding": null, "tier": null,
             })).unwrap(),
         };
-        publication.record(&writer, interrupted, &[began.seq]).expect("retain published rights");
+        let stale = hold(Vec::new(), &publication.cursor);
+        let seq = publication.record(&writer, interrupted.clone(), &[began.seq]).expect("retain published rights");
+        let through = writer.next_seq();
+        assert_eq!(publication.record(&writer, interrupted, &[began.seq]), Ok(seq));
+        assert_eq!(writer.next_seq(), through);
+        assert_eq!(publication.record(&writer, stale, &[began.seq]), Err("stale_or_conflicting_issuance".into()));
         let direct = || publication.grants.lock().unwrap().check_direct("manual", Some(&charged));
         assert_eq!(direct(), Ok(()));
-        publication.record(&writer, hold(Vec::new()), &[began.seq]).expect("publish hold");
+        publication.record(&writer, hold(Vec::new(), &publication.cursor), &[began.seq]).expect("publish hold");
         assert_eq!(publication.grants.lock().unwrap().check_direct("manual", Some(&charged)),
             Err("grant_rights_changed_before_commit"));
         assert_eq!(pending.strong_count(), 0, "superseded before the network write");

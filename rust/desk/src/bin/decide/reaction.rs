@@ -568,13 +568,7 @@ impl Handle {
     /// Durable supersession revokes the previous grant even when preparing
     /// the replacement fails or the winning decision is to hold.
     pub(super) fn recorded(&self, cut: u64, receipt: &str, payload: [u8; 32]) -> Result<Publication, String> {
-        let ("recorded", value) = receipt.split_once(':').ok_or("missing decision receipt")? else {
-            return Err("unexpected decision receipt".into());
-        };
-        let seq = value.parse::<u64>().map_err(|_| "invalid decision sequence")?;
-        if seq < cut {
-            return Err("receipt precedes the decision cut".into());
-        }
+        let seq = receipt_seq(cut, receipt)?;
         self.current
             .try_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
                 (seq > previous).then_some(seq)
@@ -582,6 +576,17 @@ impl Handle {
             .map_err(|_| "conditional grant sequence did not advance")?;
         Ok(Publication { cut, seq, payload })
     }
+}
+
+pub(super) fn receipt_seq(cut: u64, receipt: &str) -> Result<u64, String> {
+    let ("recorded", value) = receipt.split_once(':').ok_or("missing decision receipt")? else {
+        return Err("unexpected decision receipt".into());
+    };
+    let seq = value.parse::<u64>().map_err(|_| "invalid decision sequence")?;
+    if seq < cut {
+        return Err("receipt precedes the decision cut".into());
+    }
+    Ok(seq)
 }
 
 /// The evidence prefix can be identical across successive custody grants.

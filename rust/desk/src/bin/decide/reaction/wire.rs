@@ -241,10 +241,10 @@ impl Tracker {
                     match event {
                         Event::Qualified { entries, displaced } => {
                             state.displaced += displaced;
-                            for (menu, column, id, leg, future) in entries {
+                            for (issuance, column, id, leg, future) in entries {
                                 let group = state
                                     .opportunities
-                                    .entry((menu, column))
+                                    .entry((issuance, column))
                                     .or_insert_with(|| Opportunity {
                                         future,
                                         ids: Vec::new(),
@@ -302,6 +302,7 @@ impl Tracker {
         if orders.is_empty() && displaced.is_none() {
             return;
         }
+        let issuance = tape::blob::sha256_bytes(record["issuance"].to_string().as_bytes());
         let entries = orders
             .iter()
             .filter_map(|order| {
@@ -312,7 +313,7 @@ impl Tracker {
                     ..Leg::default()
                 };
                 Some((
-                    decision.menu,
+                    issuance,
                     decision.alternative,
                     order.client_order_id.clone(),
                     leg,
