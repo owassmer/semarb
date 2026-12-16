@@ -1210,26 +1210,26 @@ pub struct SourceLineage {
     pub unavailable: Option<SourceArchiveUnavailable>,
 }
 
-fn compare_revision_precedence(a: &SourceRevision, b: &SourceRevision) -> Option<Cmp> {
-    if b.supersedes.as_ref() == Some(&a.version.digest) {
-        return Some(Cmp::Less);
-    }
+fn newer_than(a: &SourceRevision, b: &SourceRevision) -> bool {
     if a.supersedes.as_ref() == Some(&b.version.digest) {
-        return Some(Cmp::Greater);
+        return true;
     }
-    if let (Some(pa), Some(pb)) = (&a.published_at, &b.published_at) {
-        let ord = pa.ticks_ns().compare(pb.ticks_ns());
-        if !matches!(ord, Cmp::Equal) {
-            return Some(ord);
+    if b.supersedes.as_ref() == Some(&a.version.digest) {
+        return false;
+    }
+    for pair in [
+        (&a.published_at, &b.published_at),
+        (&a.effective_at, &b.effective_at),
+    ] {
+        if let (Some(left), Some(right)) = pair {
+            match left.ticks_ns().compare(right.ticks_ns()) {
+                Cmp::Greater => return true,
+                Cmp::Less => return false,
+                Cmp::Equal => {}
+            }
         }
     }
-    if let (Some(ea), Some(eb)) = (&a.effective_at, &b.effective_at) {
-        let ord = ea.ticks_ns().compare(eb.ticks_ns());
-        if !matches!(ord, Cmp::Equal) {
-            return Some(ord);
-        }
-    }
-    None
+    false
 }
 
 impl SourceLineage {
@@ -1245,6 +1245,9 @@ impl SourceLineage {
     }
 
     pub fn active(&self) -> Option<&SourceRevision> {
+        if self.has_conflict() {
+            return None;
+        }
         self.revisions.get(self.active_index)
     }
 
@@ -1256,11 +1259,16 @@ impl SourceLineage {
     /// fetch arrival order to override legal precedence).
     fn record_revision(&mut self, incoming: SourceRevision) {
         self.unavailable = None;
+        let cut = incoming.observed_cut;
         if let Some(existing) = self
             .revisions
             .iter_mut()
             .find(|r| r.version.digest == incoming.version.digest)
         {
+            let precedence_changed = (existing.published_at.is_none() && incoming.published_at.is_some())
+                || (existing.effective_at.is_none() && incoming.effective_at.is_some())
+                || (existing.supersedes.is_none() && incoming.supersedes.is_some());
+            let body_arrived = existing.body.is_none() && incoming.body.is_some();
             if existing.version_tag.is_none() {
                 existing.version_tag = incoming.version_tag;
             }
@@ -1288,55 +1296,54 @@ impl SourceLineage {
             if incoming.body_stored {
                 existing.body_stored = true;
             }
-            return;
-        }
-
-        let Some(active) = self.revisions.get(self.active_index).cloned() else {
+            if !precedence_changed && !body_arrived {
+                return;
+            }
+            // A late amendment link or verified body is part of the evidence cut
+            // even when the bytes have already been observed.
+            existing.record = incoming.record;
+            if !precedence_changed && !self.has_conflict() {
+                return;
+            }
+        } else {
             self.revisions.push(incoming);
-            self.active_index = 0;
-            return;
-        };
+        }
+        self.resolve_precedence(cut);
+    }
 
-        match compare_revision_precedence(&active, &incoming) {
-            Some(Cmp::Less) => {
-                // Incoming revision strictly supersedes / postdates active revision: advance head
-                // cleanly (clearing prior conflicts only if incoming explicitly supersedes them).
-                let supersedes_conflict = incoming.supersedes.is_some();
-                self.revisions.push(incoming);
-                self.active_index = self.revisions.len() - 1;
-                if supersedes_conflict {
-                    self.conflicts.clear();
-                }
-            }
-            Some(Cmp::Greater) => {
-                // Out-of-order fetch of an older historical revision: insert chronologically
-                // before active without downgrading the governing head!
-                let insert_pos = self.active_index;
-                self.revisions.insert(insert_pos, incoming);
-                self.active_index += 1;
-            }
-            Some(Cmp::Equal) | None => {
-                // Two distinct digests with no issuer-established amendment precedence: retain
-                // both competing interpretations explicitly as a genuine normative conflict.
-                let detected_cut = incoming.observed_cut;
-                self.revisions.push(incoming.clone());
-                if let Some(existing_conflict) = self.conflicts.last_mut() {
-                    if !existing_conflict
-                        .competing
-                        .iter()
-                        .any(|r| r.version.digest == incoming.version.digest)
-                    {
-                        existing_conflict.competing.push(incoming);
+    /// Only this source's editions participate. An amendment eliminates its
+    /// predecessors, never an incomparable head. Visit from newest to oldest
+    /// so a cycle cannot manufacture a unique winner.
+    fn resolve_precedence(&mut self, cut: u64) {
+        let mut newer: Vec<_> = self.revisions.iter().map(|edition| {
+            self.revisions.iter().filter(|rival| newer_than(rival, edition)).count()
+        }).collect();
+        let mut heads: Vec<_> = (0..newer.len()).filter(|&i| newer[i] == 0).collect();
+        let mut queue = heads.clone();
+        while let Some(index) = queue.pop() {
+            let edition = &self.revisions[index];
+            for (other, count) in newer.iter_mut().enumerate() {
+                if *count != 0 && newer_than(edition, &self.revisions[other]) {
+                    *count -= 1;
+                    if *count == 0 {
+                        queue.push(other);
                     }
-                } else {
-                    self.conflicts.push(NormativeConflict {
-                        source: self.source.clone(),
-                        competing: vec![active, incoming],
-                        detected_cut,
-                    });
                 }
             }
         }
+        heads.extend((0..newer.len()).filter(|&i| newer[i] != 0));
+        self.conflicts.clear();
+        if let [only] = heads.as_slice() {
+            self.active_index = *only;
+            return;
+        }
+        let mut competing: Vec<_> = heads.into_iter().map(|i| self.revisions[i].clone()).collect();
+        competing.sort_by(|a, b| a.version.digest.bytes().cmp(b.version.digest.bytes()));
+        self.conflicts.push(NormativeConflict {
+            source: self.source.clone(),
+            competing,
+            detected_cut: cut,
+        });
     }
 
     pub fn resolution(&self) -> SourceResolution {
@@ -2184,7 +2191,7 @@ impl View {
             let Some(lineage) = self.source_lineages.get(&sk) else {
                 continue;
             };
-            let Some(rev) = lineage.revisions.get(lineage.active_index) else {
+            let Some(rev) = lineage.active() else {
                 continue;
             };
             let Some(doc) = &rev.body else {

@@ -204,3 +204,42 @@ fn a_stored_body_is_held_by_its_digest_and_read_only_through_the_blob_store() {
         body.as_slice()
     );
 }
+
+#[test]
+fn amendment_links_resolve_only_the_editions_they_order() {
+    use view::SourceResolution;
+    // Actual issuer bodies, deliberately served at a single URL to exercise
+    // unordered alternatives and subsequent authority-only amendments.
+    let documents = [
+        include_bytes!("../../../../rows/evidence/sources/e64e28d630bcfa0a87b766ed275ade18b6542f16f77b48814690d590340f64d6.pdf").as_slice(),
+        include_bytes!("../../../../rows/evidence/sources/710608ce3ce35b339267bb4a666066744c7635f99322f12cb74dff82984f2236.pdf").as_slice(),
+        include_bytes!("../../../../rows/evidence/sources/5463527b5ef90a8bc4c0668d5d0eb78cdd11a6c42b323266ed5ca22ed5bb4144.pdf").as_slice(),
+    ].map(|body| RetainedSourceDocument::from_bytes(source(), body.to_vec()));
+    let amends = |new: usize, old: usize| {
+        let mut event = documents[new].clone().into_event();
+        let Event::SourceServed { supersedes, .. } = &mut event else { unreachable!() };
+        *supersedes = Some(documents[old].version().digest.clone());
+        event
+    };
+    for order in [[0, 1], [1, 0]] {
+        let mut view = Folded::default();
+        for (cut, index) in order.into_iter().enumerate() {
+            apply(&mut view, cut as u64, &documents[index].clone().into_event());
+        }
+        apply(&mut view, 2, &amends(2, 0));
+        let SourceResolution::NormativeConflict { competing } = view.source_resolution(&source()) else {
+            panic!("the independent edition still competes")
+        };
+        assert_eq!(competing.len(), 2);
+        assert!(competing.contains(documents[1].version()));
+        assert!(competing.contains(documents[2].version()));
+        assert!(view.source_lineage(&source()).unwrap().active().is_none());
+        apply(&mut view, 3, &amends(1, 2));
+        assert!(matches!(view.source_resolution(&source()),
+            SourceResolution::Active { version, revision_count: 3, .. } if &version == documents[1].version()));
+        assert!(view.menu_changes_since(3).unwrap().sources.contains(&view::scoped_key(source().id())));
+        apply(&mut view, 4, &amends(0, 1));
+        assert!(matches!(view.source_resolution(&source()),
+            SourceResolution::NormativeConflict { competing } if competing.len() == 3));
+    }
+}
