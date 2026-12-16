@@ -1549,6 +1549,54 @@ fn ladder_on_ticks(fixture: &Value, change: impl Fn(&str, u64, &str) -> String) 
     (view, one)
 }
 
+/// On the recorded hour, change one measured settlement into a word-only
+/// result as observed on the late governing-source receipt 2362553.
+/// It can test word programs, but cannot validate a declared numeric award.
+#[test]
+fn word_only_trial_cannot_validate_late_measured_authority() -> Result<(), String> {
+    let mut fixture: Value = serde_json::from_str(LADDER).expect("recorded ladder");
+    let series = serde_json::to_vec(&fixture["series"]).expect("recorded series");
+    let rows = fixture["events_settled"]["events"][0]["markets"].as_array_mut().expect("markets");
+    rows.truncate(4);
+    // Vary the outcome at a fixed strike so words form a separate slot.
+    let other = rows[1]["ticker"].clone();
+    rows[1] = rows[0].clone();
+    rows[1]["ticker"] = other;
+    rows[1]["yes_sub_title"] = json!("Yes");
+    let number = rows[0]["expiration_value"].clone();
+    rows[0]["expiration_value"] = json!("Yes");
+    let fold = |licensed: bool| {
+        let (mut view, mut one) = folded_on(&[("rest/series", &series)]);
+        if licensed {
+            for (url, body) in GOVERNING {
+                frame(&mut view, &mut one, "issuer", "http/governing", &governing_record(url, body));
+            }
+        }
+        let event = serde_json::to_vec(&fixture["events_settled"]).expect("settlements");
+        frame(&mut view, &mut one, "kalshi", "rest/events_settled", &event);
+        (view, one)
+    };
+    let (mut view, mut warm) = fold(false);
+    let (_, cold) = fold(true);
+    for (url, body) in GOVERNING {
+        frame(&mut view, &mut warm, "issuer", "http/governing", &governing_record(url, body));
+    }
+    for one in [&warm, &cold] {
+        let census = one.census();
+        assert_eq!(census.trials, 4, "{census:?}");
+        assert_eq!(census.contradicted, 0);
+        assert_eq!(census.declared_readings, 0);
+        assert_eq!(census.undeclared.get("settlement did not state input underlying"), Some(&1));
+        assert!(one.lowered()?.factors.iter().all(|factor| !factor.authorities.iter().all(WallAuthority::certified)));
+    }
+    fixture["events_settled"]["events"][0]["markets"][0]["expiration_value"] = number;
+    let (_, corrected) = ladder(&fixture);
+    assert_eq!(corrected.census().declared_readings, 4);
+    assert!(corrected.census().undeclared.is_empty());
+    assert!(reading::semantic::wire::relation_bytes(&warm.lowered()?) == reading::semantic::wire::relation_bytes(&cold.lowered()?));
+    Ok(())
+}
+
 #[test]
 fn revised_awards_are_checked_against_existing_trials_without_retraining() -> Result<(), String> {
     let fixture: Value = serde_json::from_str(LADDER).expect("recorded ladder");

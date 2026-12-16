@@ -898,6 +898,13 @@ fn declared_program(settlement: &Settlement) -> Result<Result<(Graph, WallAuthor
     )))
 }
 
+/// A missing observation and a replayed disagreement both prevent
+/// certification, but only the latter is an observed counterexample.
+enum ValidationFailure {
+    MissingInput(String),
+    DifferentAward,
+}
+
 /// One construction as its determinations met it.
 struct Construction {
     /// The issuer whose programs it adds to.
@@ -913,9 +920,9 @@ struct Construction {
     literals: Option<BTreeSet<Vec<u8>>>,
     /// Its determinations, by record, for a rebuild when one is revised.
     trials: BTreeMap<(Record, ClaimKey), Trial>,
-    /// Its listings whose declared program a recorded settlement contradicted: while any is, no
-    /// listing of it is read as its declared program (D4).
-    contradicted: BTreeSet<ClaimKey>,
+    /// No declared program of this construction is certified while a trial
+    /// fails to reproduce its settlement (D4).
+    failures: BTreeMap<ClaimKey, ValidationFailure>,
     /// How many of its family's coordinates its text writes, and which of them any of its
     /// programs reads: its strikes, kept as its programs change.
     slots: usize,
@@ -1252,7 +1259,7 @@ pub struct LiveCensus {
     pub declared_readings: usize,
     /// Listings whose declared program a recorded settlement contradicted.
     pub contradicted: usize,
-    /// Listings whose declared terms compile no program, by why.
+    /// Listings whose declared terms compile no program or lack a required trial input, by why.
     pub undeclared: BTreeMap<String, usize>,
     /// Listings read at tick zero among the programs their issuer pays by.
     pub tick_zero_readings: usize,
@@ -3066,7 +3073,7 @@ impl SystemOne {
             if let Some(c) = self.constructions.get_mut(previous.construction.as_str()) {
                 c.members.remove(claim);
                 count(&mut c.offers, PortLayout::of(&previous.written), false);
-                if c.contradicted.remove(claim) {
+                if c.failures.remove(claim).is_some() {
                     for m in &c.members {
                         if let Some(l) = self.listings.get(m) {
                             touched.insert(l.read.clause()?);
@@ -3137,7 +3144,7 @@ impl SystemOne {
                     offers: BTreeMap::new(),
                     literals: None,
                     trials: BTreeMap::new(),
-                    contradicted: BTreeSet::new(),
+                    failures: BTreeMap::new(),
                     slots: written.len(),
                     strikes: BTreeSet::new(),
                     coordinates: written.iter().map(|(name, _, _)| name.clone()).collect(),
@@ -3217,7 +3224,7 @@ impl SystemOne {
     }
 
     // A declared program must reproduce the actual award. Only a transition
-    // into or out of contradiction changes the authority of its siblings.
+    // into or out of complete validation changes the authority of its siblings.
     fn validate_declaration(
         &mut self,
         claim: &ClaimKey,
@@ -3225,18 +3232,29 @@ impl SystemOne {
     ) -> Result<(), String> {
         let listed = &self.listings[claim];
         let (_, trial, _) = listed.determined.as_ref().ok_or("missing settlement trial")?;
-        let contradicts = match &listed.binding.declared {
-            Some((program, _)) => program.evaluate(&trial.history)? != trial.awards,
-            None => false,
+        let failure = if let Some((program, _)) = &listed.binding.declared {
+            // A venue may publish a word outcome and later serve terms
+            // requiring a measured value. The word still tests word programs.
+            // Never manufacture the missing number from the realized payout.
+            if let Some(missing) = program.ports().into_iter().find(|port| !trial.history.contains_key(*port)) {
+                program.check_shape()?;
+                Some(ValidationFailure::MissingInput(missing.to_owned()))
+            } else if program.evaluate(&trial.history)? != trial.awards {
+                Some(ValidationFailure::DifferentAward)
+            } else {
+                None
+            }
+        } else {
+            None
         };
         let c = self.constructions.get_mut(listed.construction.as_str()).ok_or("a listing's construction not held")?;
-        let certified = c.contradicted.is_empty();
-        if contradicts {
-            c.contradicted.insert(claim.clone());
+        let certified = c.failures.is_empty();
+        if let Some(failure) = failure {
+            c.failures.insert(claim.clone(), failure);
         } else {
-            c.contradicted.remove(claim);
+            c.failures.remove(claim);
         }
-        if certified != c.contradicted.is_empty() {
+        if certified != c.failures.is_empty() {
             for member in &c.members {
                 touched.insert(self.listings[member].read.clause()?);
             }
@@ -3291,7 +3309,7 @@ impl SystemOne {
                     self.changing(&construction);
                     if let Some(c) = self.constructions.get_mut(&construction) {
                         c.trials.remove(&(Record(record), claim.clone()));
-                        c.contradicted.remove(&claim);
+                        c.failures.remove(&claim);
                     }
                     rebuild.insert(construction);
                 }
@@ -3993,9 +4011,9 @@ impl SystemOne {
             }
         }
         let construction = self.constructions.get(listed.construction.as_str());
-        let uncontradicted = construction.is_some_and(|c| c.contradicted.is_empty());
-        // Its declared program where its terms compile one no settlement of its construction has
-        // contradicted: certified, its own, shared with no other listing. Otherwise its
+        let validated = construction.is_some_and(|c| c.failures.is_empty());
+        // Its declared program where every trial of declared terms in the construction
+        // replays exactly: certified, its own, shared with no other listing. Otherwise its
         // construction's programs induced from settlements: credal, one choice for all of them.
         // Otherwise, at tick zero, every program its issuer pays by that reads only what its
         // texts write: credal, one choice for its construction, counted on its issuer's settled
@@ -4005,7 +4023,7 @@ impl SystemOne {
             Option<String>,
             Option<WallAuthority>,
             bool,
-        ) = match (&listed.binding.declared, uncontradicted) {
+        ) = match (&listed.binding.declared, validated) {
             (Some((program, authority)), true) => {
                 (vec![program.clone()], None, Some(authority.clone()), false)
             }
@@ -4286,7 +4304,7 @@ impl SystemOne {
         c.determinations = self.untried.len();
         for l in self.listings.values() {
             let k = self.constructions.get(l.construction.as_str());
-            if l.binding.declared.is_some() && k.is_some_and(|k| k.contradicted.is_empty()) {
+            if l.binding.declared.is_some() && k.is_some_and(|k| k.failures.is_empty()) {
                 c.declared_readings += 1;
             }
             c.governing_pages += l.binding.governing.len();
@@ -4318,7 +4336,14 @@ impl SystemOne {
             c.constructions += 1;
             c.trials += k.trials.len();
             c.determinations += k.trials.len();
-            c.contradicted += k.contradicted.len();
+            for failure in k.failures.values() {
+                match failure {
+                    ValidationFailure::DifferentAward => c.contradicted += 1,
+                    ValidationFailure::MissingInput(port) => {
+                        *c.undeclared.entry(format!("settlement did not state input {port}")).or_default() += 1;
+                    }
+                }
+            }
             match (&k.space, &k.unexplained) {
                 (Some(_), None) => {
                     c.explained_constructions += 1;
