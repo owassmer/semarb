@@ -55,9 +55,23 @@ fn publication_schedule_is_shared_until_the_decision_is_recorded() {
     let start = Instant::now();
     let encoded = serde_json::to_value(&read).unwrap();
     let encode = start.elapsed();
+    // Control the previous array representation on exactly the same
+    // publications, slots and machine. Include the two vectors only.
+    let start = Instant::now();
+    let arrays = serde_json::to_value((&batch.runs, &batch.reads)).unwrap();
+    let arrays_time = start.elapsed();
+    let arrays_bytes = serde_json::to_vec(&arrays).unwrap().len();
+    drop(arrays);
     let mut bytes_on_wire = Vec::new();
-    schedule::serialize(&read.schedule, &mut serde_json::Serializer::new(&mut bytes_on_wire)).unwrap();
-    assert_eq!(bytes_on_wire, serde_json::to_vec(&[batch.as_ref()]).unwrap());
+    schedule::serialize(
+        &read.schedule,
+        &mut serde_json::Serializer::new(&mut bytes_on_wire),
+    )
+    .unwrap();
+    assert_eq!(
+        bytes_on_wire,
+        serde_json::to_vec(&[batch.as_ref()]).unwrap()
+    );
     let bytes = serde_json::to_vec(&encoded).unwrap().len();
     let restored: Read = serde_json::from_value(encoded).unwrap();
     assert!(restored == read);
@@ -65,7 +79,7 @@ fn publication_schedule_is_shared_until_the_decision_is_recorded() {
         .unwrap();
     assert_eq!(feed.begin, read.end);
     assert!(feed.schedule.is_empty());
-    eprintln!("receipts={} changes={} witnesses={} drain={drain:?} shared_read_ns_p50={} deep_copy_ns_p50={} encode={encode:?} json_bytes={bytes}",
+    eprintln!("receipts={} changes={} witnesses={} drain={drain:?} shared_read_ns_p50={} deep_copy_ns_p50={} encode={encode:?} json_bytes={bytes} arrays_time={arrays_time:?} arrays_bytes={arrays_bytes}",
         batch.runs.len(), read.end, batch.reads.len(), shared_ns[shared_ns.len()/2], copied_ns[copied_ns.len()/2]);
     fs::remove_dir_all(scratch).unwrap();
 }

@@ -12,13 +12,18 @@ use view::{scoped_key, Stamp};
 
 pub(super) use intake::markets::PublicationRun as Run;
 
+#[path = "market/coordinates.rs"]
+mod coordinates;
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub(super) struct Drain {
     pub cut: u64,
     pub end: u64,
+    #[serde(with = "coordinates")]
     pub runs: Vec<Run>,
     // Cell reads may see a newer write than the changes feed. Identify
     // the contributing tape frames independently of physical slot numbers.
+    #[serde(with = "coordinates")]
     pub reads: Vec<Coordinate>,
     pub read_digest: String,
     pub change_digest: Option<String>,
