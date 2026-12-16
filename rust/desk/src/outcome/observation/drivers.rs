@@ -616,15 +616,26 @@ impl Public {
         // One live position per book. Each series reads just the changes
         // since its previous publication, regardless of elapsed wall time.
         self.generation += 1;
-        if let Some(old) = self.latest.insert(entry.clone(), self.generation) {
+        let previous = self.latest.insert(entry.clone(), self.generation);
+        if let Some(old) = previous {
             self.updates.remove(&old);
         }
         self.updates.insert(self.generation, entry.clone());
-        for target in self.study_readers.get(&entry).into_iter().flatten() {
-            self.study_edits
-                .entry(target.clone())
-                .or_default()
-                .insert(entry.clone());
+        // A study consumes its pending book only at discovery. Keep every
+        // generation for pricing and provenance, but wake each reader once
+        // between its reads. The shared vintage rules out all reads at once.
+        if previous.is_none_or(|old| old <= self.vintages.through) {
+            for target in self.study_readers.get(&entry).into_iter().flatten() {
+                if previous.zip(self.last_discovery.get(target))
+                    .is_some_and(|(old, (_, _, seen))| old > *seen)
+                {
+                    continue;
+                }
+                self.study_edits
+                    .entry(target.clone())
+                    .or_default()
+                    .insert(entry.clone());
+            }
         }
         if self.catalog.price_books.contains(&entry) {
             return;
@@ -1841,6 +1852,66 @@ mod tests {
             assert!(live.latest[&(origin.clone(), key.clone())] > frozen.generation);
             assert_eq!(live.catalog.price_books, frozen.catalog.price_books);
         }
+    }
+
+    #[test]
+    fn repeated_touches_preserve_the_pending_book_for_each_reader_across_restart() {
+        let risk = crate::outcome::credal::source_risk(1);
+        let mut head = super::super::Head::new(&risk);
+        let book = ("coinbase".to_owned(), (b"coinbase product".to_vec(), b"BTC-USD".to_vec()));
+        let rows = super::super::tests::rows();
+        let spot = q_f64(&rows[0].value);
+        let target = Series {
+            publisher: (b"publisher".to_vec(), b"cf benchmarks".to_vec()),
+            id: b"BRTI".to_vec(),
+        };
+        let public = &mut head.public;
+        public.index_book(&book.0, &book.1);
+        public.vintages.freeze(public.generation, &public.updates, &|_, _| None);
+        public.vintages.advance(None);
+        public.last_discovery.insert(target.clone(), (0, spot, public.generation));
+        public.studies.insert((target.clone(), book.0.clone(), book.1.clone()), Coherence {
+            prefix: Quiet::default(),
+            alpha: q_f64(&risk),
+            last_ms: 0,
+            last_spot: spot,
+            last_ratio: 1.0,
+            book: spot,
+            available: false,
+            cut: 0,
+            eproc: EProcess::default(),
+        });
+        public.restore();
+        let mut checkpoint = Vec::new();
+        for (i, row) in rows.iter().take(4).enumerate() {
+            let public = &mut head.public;
+            public.index_book(&book.0, &book.1);
+            let generation = public.generation;
+            assert_eq!(public.latest[&book], generation);
+            assert_eq!(public.updates.len(), 1);
+            assert_eq!(public.study_edits[&target], BTreeSet::from([book.clone()]));
+            checkpoint.clear();
+            head.write_checkpoint(&mut checkpoint).unwrap();
+            let restored = super::super::Head::read_checkpoint(&checkpoint[..]).unwrap();
+            assert_eq!(head.public.study_edits, restored.public.study_edits);
+            assert_eq!(head.public.updates, restored.public.updates);
+            head = restored;
+            let public = &mut head.public;
+            if i == 1 {
+                // A faster publisher freezes this book but the study still owes a read.
+                public.vintages.freeze(generation, &public.updates, &|_, _| None);
+            }
+            if i == 2 {
+                public.vintages.freeze(generation, &public.updates, &|_, _| None);
+                public.vintages.advance(Some(public.last_discovery[&target].2));
+                public.last_discovery.insert(target.clone(), (1, q_f64(&row.value), generation));
+                public.study_edits.remove(&target);
+            }
+        }
+        head.public.remove_book(&book);
+        assert!(head.public.study_edits[&target].is_empty());
+        head.public.index_book(&book.0, &book.1);
+        assert!(head.public.study_edits[&target].is_empty());
     }
 
     #[test]
