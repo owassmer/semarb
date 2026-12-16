@@ -1597,6 +1597,9 @@ pub struct SystemOne {
     combinations_by_leg: BTreeMap<ClaimKey, BTreeSet<ClaimKey>>,
     /// Every declared text, filed in its family: one text of the listings of one form.
     aligned: Families<TextFamily, Arc<ClaimKey>, usize, usize>,
+    /// Without a strike, all slots name the observation. If all pairs
+    /// are provably alignable, every member therefore retains every byte.
+    whole_text: BTreeMap<TextFamily, BTreeSet<Arc<ClaimKey>>>,
     /// Every parameter name a listing has declared a value under, by the id its families key
     /// pairings by ([`intern`]).
     names: BTreeMap<String, usize>,
@@ -1908,6 +1911,7 @@ impl SystemOne {
             by_clause: BTreeMap::new(),
             combinations_by_leg: BTreeMap::new(),
             aligned: Families::new(ALIGNMENT_CELLS),
+            whole_text: BTreeMap::new(),
             values: BTreeMap::new(),
             scalar_run: None,
             names: BTreeMap::new(),
@@ -3114,6 +3118,15 @@ impl SystemOne {
             }
             touched.insert(clause);
             for key in previous.families() {
+                if let Some(ids) = self.whole_text.get_mut(&key) {
+                    if !ids.remove(claim) {
+                        return Err("a declaration missing from its text family".into());
+                    }
+                    if ids.is_empty() {
+                        self.whole_text.remove(&key);
+                    }
+                    continue;
+                }
                 let delta = self.aligned.remove(&key, claim)?;
                 touched.extend(self.realigned(&key, &delta)?);
             }
@@ -3248,6 +3261,7 @@ impl SystemOne {
                 c.literals = Some(shared_literals);
             }
             let form = form_of(&c.form_prefix, &read);
+            let no_strike = c.strikes.is_empty();
             // A combination read by its legs' function names no observation in its own texts.
             let texts = if binding.combination.is_some() { Vec::new() } else { families_of(form, &read) };
             let fields = read.fields.clone();
@@ -3265,6 +3279,17 @@ impl SystemOne {
             );
             // One key for every family it is filed in.
             for (key, text) in texts {
+                // The alignment table excludes the common head and tail.
+                // Even without excluding anything, two texts of fewer than
+                // sqrt(cells) tokens always fit. Bytes bound token count.
+                let bound = ALIGNMENT_CELLS.isqrt();
+                if no_strike && self.aligned.family(&key).is_none()
+                    && (text.len() < bound || tokens(&text).len() < bound)
+                {
+                    self.whole_text.entry(key).or_default().insert(Arc::clone(&shared));
+                    continue;
+                }
+                self.align_whole(&key)?;
                 let delta = self.aligned.add_shared(
                     key.clone(),
                     Member {
@@ -3881,9 +3906,35 @@ impl SystemOne {
         self.rekeyed(key, &members)
     }
 
+    /// A first strike or a text outside the pairwise size proof makes
+    /// actual fills relevant. The original texts and field ids still live
+    /// on each declaration. Only the final alignment is published.
+    fn align_whole(&mut self, key: &TextFamily) -> Result<(), String> {
+        let Some(members) = self.whole_text.remove(key) else { return Ok(()) };
+        for id in members {
+            let listed = self.listings.get(&*id).ok_or("a text without its listing")?;
+            let (_, text) = listed.read.texts.iter().filter(|(name, _)| name == &key.1)
+                .nth(key.2).ok_or("a declaration without its indexed text")?;
+            self.aligned.add_shared(
+                key.clone(),
+                Member { id, text: Arc::clone(text), fields: listed.read.fields.clone() },
+                listed.read.scalar_fields.clone(),
+            )?;
+        }
+        Ok(())
+    }
+
     /// The strikes of a family's construction changed: where that changes which of its slots name
     /// the observation, every listing of it to restate.
     fn reobserve(&mut self, key: &TextFamily) -> Result<BTreeSet<ClauseId>, String> {
+        if let Some(ids) = self.whole_text.get(key) {
+            let first = ids.first().and_then(|id| self.listings.get(&**id))
+                .ok_or("a text family without a declaration")?;
+            if self.constructions[first.construction.as_str()].strikes.is_empty() {
+                return Ok(BTreeSet::new());
+            }
+            self.align_whole(key)?;
+        }
         let Some(family) = self.aligned.family(key) else {
             self.observing.remove(key);
             return Ok(BTreeSet::new());
@@ -3905,6 +3956,10 @@ impl SystemOne {
         let texts = families_of(listed.form, &listed.read);
         let mut signature = Signature::new();
         for (family, _) in &texts {
+            if self.whole_text.get(family).is_some_and(|ids| ids.contains(claim)) {
+                signature.insert(family.clone(), Some(Vec::new()));
+                continue;
+            }
             let kept = kept_spans(
                 self.aligned.family(family).and_then(|f| f.fills(claim)),
                 self.observing.get(family),
@@ -4638,6 +4693,51 @@ mod tests {
         assert!(mixed == read(&view, &listing, &mut None, &mut ids).unwrap());
         listing.params.pop();
         assert!(duplicate == read(&view, &listing, &mut last, &mut ids).unwrap());
+    }
+
+    #[test]
+    fn whole_text_activates_the_same_fills_when_settlements_identify_strikes() -> Result<(), String> {
+        let mut view = view::Folded::default();
+        let mut one = SystemOne::new("strikes")?;
+        let mut eager = SystemOne::new("strikes")?;
+        let mut apply = |events: &[Event], one: &mut SystemOne, eager: &mut SystemOne| {
+            let seq = view.cut_u64();
+            for event in events {
+                view.apply(seq, view::Stamp { monotonic_ns: seq, wall_ns: 1_797_134_400_000_000_000 }, event);
+            }
+            one.apply_transition(&view, events)?;
+            eager.apply_transition(&view, events)
+        };
+        let dir = codec::terms::locate_sources_dir().unwrap();
+        for f in codec::provenance::load_scoped_bundle(&dir, |_| false).unwrap().frames {
+            apply(&codec::declared_frame(&f.origin, &f.channel, "", 1, &f.payload).unwrap(), &mut one, &mut eager)?;
+        }
+        let events = codec::declared_frame("kalshi", "rest/markets", "", 1, include_bytes!(
+            "../../tests/fixtures/kalshi_kxhighny_markets_reply.json"
+        )).unwrap();
+        let (listings, rest): (Vec<_>, _) = events.into_iter()
+            .partition(|event| matches!(event, Event::ListingDeclared { .. }));
+        apply(&listings, &mut one, &mut eager)?;
+        let before = one.whole_text.len();
+        assert!(before > 0);
+        let mut changed = BTreeSet::new();
+        while let Some(key) = eager.whole_text.keys().next().cloned() {
+            eager.align_whole(&key)?;
+            changed.extend(eager.reobserve(&key)?);
+        }
+        eager.restate(&changed)?;
+        let same = |one: &SystemOne, eager: &SystemOne| -> Result<(), String> {
+            assert_eq!(one.graph().canonical_digest()?, eager.graph().canonical_digest()?);
+            for (claim, listed) in &one.listings {
+                assert_eq!(one.verbatim(claim, listed).key, eager.verbatim(claim, &eager.listings[claim]).key);
+            }
+            Ok(())
+        };
+        same(&one, &eager)?;
+        apply(&rest, &mut one, &mut eager)?;
+        assert!(one.whole_text.len() < before);
+        assert!(one.observing.values().flatten().any(|v| !v));
+        same(&one, &eager)
     }
 
     #[test]
