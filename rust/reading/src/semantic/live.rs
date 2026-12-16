@@ -43,7 +43,8 @@
 //!   texts, those paying what was paid against those that would have paid otherwise.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -79,28 +80,19 @@ use crate::source_text::{PassageText, SourceText};
 /// An agreement a listing is declared under, by registry and code.
 type Parent = (String, String);
 type Terms = Arc<Vec<(String, String)>>;
-/// The same term allocation is an immediate equality witness. Different
-/// allocations still compare all fields and values, in lexical order.
+type Scalars = Arc<Vec<(String, Q)>>;
+/// Only the bucket selector is cached. Equality covers the complete pool
+/// and every ordered term, even for two distinct families in one bucket.
 #[derive(Clone, PartialEq, Eq)]
-struct FamilyKey(String, Terms);
+struct FamilyKey(String, Terms, u64);
 
-impl Ord for FamilyKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.cmp(&other.0).then_with(|| {
-            if Arc::ptr_eq(&self.1, &other.1) {
-                Ordering::Equal
-            } else {
-                self.1.cmp(&other.1)
-            }
-        })
+impl Hash for FamilyKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        self.2.hash(state);
     }
 }
 
-impl PartialOrd for FamilyKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
 type Ancestors = Arc<[view::Key]>;
 
 /// One declared text of the listings of one form: the digest of their construction and
@@ -255,6 +247,7 @@ struct Read {
     pool: String,
     /// The categorical terms it declares: (parameter, value), sorted.
     terms: Terms,
+    terms_hash: u64,
     /// The agreements it is declared under, sorted.
     parents: Vec<Parent>,
     // Receiving an agreement may discharge the last obligation without
@@ -267,7 +260,7 @@ struct Read {
     /// The layer's name: the digest of its text, taken once.
     layer: String,
     /// Every number it declares, by parameter.
-    scalars: Vec<(String, Q)>,
+    scalars: Scalars,
     /// Every numeral its governing text writes, and where.
     numerals: Vec<(Q, Range<usize>)>,
     /// The governing documents it names, by registry and code.
@@ -341,7 +334,7 @@ impl Read {
     }
 
     fn family(&self) -> FamilyKey {
-        FamilyKey(self.pool.clone(), self.terms.clone())
+        FamilyKey(self.pool.clone(), self.terms.clone(), self.terms_hash)
     }
 
     /// A numeric place is local to one declared text. Pair a field only with exact occurrences
@@ -426,9 +419,9 @@ impl Read {
 }
 
 /// The digest of a listing's form: its construction and the agreements it is declared under.
-fn form_of(construction: &str, read: &Read) -> [u8; 32] {
+fn form_of(prefix: &Sha256, read: &Read) -> [u8; 32] {
     let parents: Vec<String> = read.parents.iter().map(|(r, c)| format!("{r} {c}")).collect();
-    Sha256::digest(format!("{construction}\u{0}{}", parents.join("\u{1}")).as_bytes()).into()
+    prefix.clone().chain_update(parents.join("\u{1}").as_bytes()).finalize().into()
 }
 
 /// Each of a listing's declared texts, with the family of its form it is a member of.
@@ -603,6 +596,8 @@ fn read(
     }
     terms.sort();
     terms.dedup();
+    let mut selector = DefaultHasher::new();
+    terms.hash(&mut selector);
     parents.sort();
     parents.dedup();
     texts.sort();
@@ -635,6 +630,7 @@ fn read(
         claim: ClaimKey { registry, code },
         pool: format!("{source_registry} {source_code}"),
         terms: Arc::new(terms),
+        terms_hash: selector.finish(),
         parents,
         references_closed: listing.obligations.is_empty(),
         layer: digest(text.as_bytes()),
@@ -643,7 +639,7 @@ fn read(
             .into_iter()
             .map(|(name, body)| (name, Arc::from(body)))
             .collect(),
-        scalars,
+        scalars: Arc::new(scalars),
         numerals,
         sources,
         dependencies,
@@ -907,6 +903,9 @@ enum ValidationFailure {
 
 /// One construction as its determinations met it.
 struct Construction {
+    /// Incremental SHA-256 state after the construction and its delimiter.
+    /// Complete the form for each distinct parent sequence without rehashing the terms.
+    form_prefix: Sha256,
     /// The issuer whose programs it adds to.
     pool: String,
     space: Option<VersionSpace>,
@@ -1316,7 +1315,7 @@ struct ScopeIndex {
     fields: BTreeMap<(String, String), BTreeSet<usize>>,
     codes: BTreeMap<String, BTreeSet<Arc<ClaimKey>>>,
     memberships: BTreeMap<Arc<ClaimKey>, ScopeMembership>,
-    identifiers: BTreeMap<Arc<Context>, usize>,
+    identifiers: HashMap<Arc<Context>, usize>,
     groups: BTreeMap<usize, ScopeGroup>,
     next: usize,
 }
@@ -1572,7 +1571,7 @@ pub struct SystemOne {
     kinds: BTreeMap<(String, String), BTreeSet<ClaimKey>>,
     untried: BTreeMap<ClaimKey, Untried>,
     /// Each family's active pairings and independent outcome names.
-    families: BTreeMap<FamilyKey, Family>,
+    families: HashMap<FamilyKey, Family>,
     /// The declared path's compiler: each listing's terms as the desk compiles them.
     compiler: Compiler,
     /// Why a listing's declared terms compile it no program.
@@ -1670,6 +1669,9 @@ impl Occurrences {
 #[derive(Default)]
 struct Family {
     terms: Terms,
+    /// The last declaration's exact ordered vector, including duplicates.
+    /// Siblings frequently inherit thousands of identical coordinates.
+    scalars: Option<Scalars>,
     /// The label includes every categorical term, potentially thousands.
     /// Within this exact family only the ordered coordinate names vary.
     labels: BTreeMap<Vec<String>, Arc<String>>,
@@ -1726,8 +1728,9 @@ impl Family {
     fn tally(&mut self, read: &Read, add: bool, listings: &BTreeMap<ClaimKey, Listed>) -> bool {
         let before: Vec<_> = self.words.keys().cloned().collect();
         let mut activate = BTreeSet::new();
-        if add {
-            for (name, value) in &read.scalars {
+        if add && !self.scalars.as_ref().is_some_and(|last| Arc::ptr_eq(last, &read.scalars)) {
+            self.scalars = Some(Arc::clone(&read.scalars));
+            for (name, value) in read.scalars.iter() {
                 if self.varying.contains(name) {
                     continue;
                 }
@@ -1779,7 +1782,7 @@ impl Family {
         }
         let mut matches = BTreeMap::<_, BTreeSet<Place>>::new();
         let mut scalars = Vec::new();
-        for (name, value) in &read.scalars {
+        for (name, value) in read.scalars.iter() {
             if fields.contains(name) {
                 matches.entry((name.clone(), Declared::Number(value.clone()))).or_default();
                 scalars.push((name.as_str(), value));
@@ -1858,7 +1861,7 @@ impl SystemOne {
             stated_under: BTreeMap::new(),
             kinds: BTreeMap::new(),
             untried: BTreeMap::new(),
-            families: BTreeMap::new(),
+            families: HashMap::new(),
             compiler: Compiler::default(),
             undeclared: BTreeMap::new(),
             reader: None,
@@ -2803,6 +2806,9 @@ impl SystemOne {
                 ..Family::default()
             });
             read.terms = Arc::clone(&family.terms);
+            if let Some(same) = family.scalars.as_ref().filter(|prior| **prior == read.scalars) {
+                read.scalars = Arc::clone(same);
+            }
             if family.tally(read, true, &self.listings) && !moved.contains(&key) {
                 moved.push(key);
             }
@@ -3137,6 +3143,7 @@ impl SystemOne {
             }
             if !self.constructions.contains_key(construction.as_str()) {
                 self.constructions.insert(construction.as_ref().clone(), Construction {
+                    form_prefix: Sha256::new().chain_update(construction.as_bytes()).chain_update([0]),
                     pool: read.pool.clone(),
                     space: None,
                     unexplained: None,
@@ -3171,7 +3178,7 @@ impl SystemOne {
                 }
                 c.literals = Some(shared_literals);
             }
-            let form = form_of(&construction, &read);
+            let form = form_of(&c.form_prefix, &read);
             // A combination read by its legs' function names no observation in its own texts.
             let texts = if binding.combination.is_some() { Vec::new() } else { families_of(form, &read) };
             let fields = read.fields.clone();
@@ -4404,7 +4411,7 @@ impl SystemOne {
     /// can part.
     pub fn family_coordinates(&self) -> Vec<FamilyCoordinates<'_>> {
         let mut out = Vec::with_capacity(self.families.len());
-        for (FamilyKey(pool, terms), family) in &self.families {
+        for (FamilyKey(pool, terms, _), family) in &self.families {
             let held: Vec<&Listed> = family
                 .members
                 .iter()
@@ -4413,7 +4420,7 @@ impl SystemOne {
             let mut fields = BTreeMap::new();
             for listed in &held {
                 let mut seen = BTreeSet::new();
-                for (name, value) in &listed.read.scalars {
+                for (name, value) in listed.read.scalars.iter() {
                     if !seen.insert(name) {
                         continue;
                     }
@@ -4438,6 +4445,7 @@ impl SystemOne {
                 coordinates,
             });
         }
+        out.sort_by(|a, b| a.pool.cmp(b.pool).then_with(|| a.terms.cmp(b.terms)));
         out
     }
 }
@@ -4507,6 +4515,15 @@ fn by_mag(a: &Mag, b: &Mag) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_family_hashes_still_require_the_same_terms() {
+        let first = FamilyKey("pool".to_owned(), Arc::new(vec![("a".to_owned(), "true".to_owned())]), 0);
+        let other = FamilyKey("pool".to_owned(), Arc::new(vec![("a".to_owned(), "false".to_owned())]), 0);
+        let families = HashMap::from([(first.clone(), 1), (other.clone(), 2)]);
+        assert_eq!(families[&first], 1);
+        assert_eq!(families[&other], 2);
+    }
 
     #[test]
     fn shared_scope_tracks_listing_code_overrides_and_splits() -> Result<(), String> {
