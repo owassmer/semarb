@@ -452,9 +452,15 @@ impl Context {
                         continue;
                     }
                 };
+                let identity = bindings.exercise_id(&id)?;
+                let wal = &mut Arc::get_mut(&mut wire.prepared).ok_or("shared_unpublished_wire")?.wal;
+                wal.extend_from_slice(br#","exercise_schema":"#);
+                write_json_str(wal, EXERCISE_SCHEMA);
+                wal.extend_from_slice(br#","exercise_id":"#);
+                serde_json::to_writer(wal, &identity).map_err(|e| e.to_string())?;
                 wire.grant = Some(Arc::new(GrantBytes::prepare(&template)));
                 let slot = Arc::new(Slot {
-                    identity: bindings.exercise_id(&id)?,
+                    identity,
                     local,
                     pin: template.request.pin_target(),
                     cancel: matches!(template.request.act, Act::Cancel { .. }),

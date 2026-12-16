@@ -218,6 +218,15 @@ impl Grants {
         Ok(())
     }
 
+    /// Replay derives this from the durable owner and every predecessor.
+    /// Check before classifying a recovered intent with a missing tape suffix.
+    pub(crate) fn check_identity(&self, client: &str, identity: ExerciseId) -> Result<(), &'static str> {
+        if self.bindings.exercise_id(client)? != identity {
+            return Err("decision_exercise_id_changed");
+        }
+        Ok(())
+    }
+
     /// Check the exact request bytes, including the guards and column zero.
     /// The only mutable field is a deadline, which can only tighten expiry.
     pub(crate) fn consume(&mut self, exercise: &Exercise, now: u64) -> Result<(), &'static str> {

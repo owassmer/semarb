@@ -4558,10 +4558,21 @@ mod plane1_custody_drills {
         let mut intent = None;
         let mut flush = None;
         while let Some(env) = tape.read_next().unwrap() {
-            if matches!(&env.record, Record::OrderIntent { client_order_id, .. }
-                if client_order_id == &order.client_order_id)
-            {
-                assert!(intent.replace(env.seq.0).is_none());
+            if let Record::OrderIntent { client_order_id, payload, .. } = &env.record {
+                if client_order_id == &order.client_order_id {
+                    assert!(intent.replace(env.seq.0).is_none());
+                    let mut meta: serde_json::Value = serde_json::from_slice(payload).unwrap();
+                    assert_eq!(meta["exercise_id"], json!(ready.binding.one_shot(0, 0).unwrap()));
+                    let grants = publication.grants.lock().unwrap();
+                    let verify = |row| crate::orders::audit::check_intent_identity(&grants, client_order_id, row);
+                    assert_eq!(verify(&meta), Ok(()));
+                    meta["exercise_id"]["occurrence"] = json!(1);
+                    assert_eq!(verify(&meta), Err("decision_exercise_id_changed"));
+                    meta.as_object_mut().unwrap().remove("exercise_id");
+                    assert_eq!(verify(&meta), Err("invalid_exercise_id"));
+                    meta.as_object_mut().unwrap().remove("exercise_schema");
+                    assert_eq!(verify(&meta), Err("missing_or_foreign_exercise_schema"));
+                }
             }
             if matches!(&env.record, Record::Frame { origin, channel, .. }
                 if origin == "capture" && channel == intake::transport::CHANNEL)

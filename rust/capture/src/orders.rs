@@ -1687,6 +1687,10 @@ fn write_byte_list(out: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
+// Routed by the recorded capture digest. The first authorized intent
+// of this writer requires an explicit occurrence and its complete witness.
+const EXERCISE_SCHEMA: &str = "semarb.exercise.v1";
+
 /// The WAL holds the complete canonical Exercise as a JSON byte array.
 /// Keep the sections between changing words in final decimal form.
 struct GrantBytes {
