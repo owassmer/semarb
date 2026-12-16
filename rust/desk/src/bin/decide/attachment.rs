@@ -1,0 +1,417 @@
+//! The decision reader owns the intervening market reads and empirical
+//! updates. The ledger owner supplies the view at exactly the same chain.
+//! Keep these parts paired without serializing a second ledger in strategy.
+use super::{
+    format_ratio, market, parse_ratio, prediction, Follower, Ledger, Meaning, SeedEvidence,
+    SeedSource, SleeveLedger, Tally, TapeReader, TermClock,
+};
+use intake::ops;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, OpenOptions},
+    io::{self, BufReader, Read, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    thread::{self, JoinHandle},
+};
+use tape::blob::BlobStore;
+use view::encoding::{decode_all, Encoded};
+
+mod pages;
+use pages::{Digest, Reader, Writer};
+
+const FORM: &str = "semarb/decision-attachment/1";
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct Identity {
+    form: String,
+    prediction: String,
+    epoch: Digest,
+    code: Digest,
+    ledger: Digest,
+    meaning: Digest,
+    full_observations: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Root {
+    identity: Identity,
+    source: SeedSource,
+    empirical: Option<String>,
+    semantic_next: u64,
+    parent_through_ns: Option<u64>,
+    control: Vec<Digest>,
+    market: Vec<Digest>,
+    prediction: Vec<Digest>,
+}
+
+impl Root {
+    fn pages(&self) -> impl Iterator<Item = &Digest> {
+        self.control.iter().chain(&self.market).chain(&self.prediction)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Control {
+    feed: market::Retained,
+    sleeves: SleeveLedger,
+    gaps: Vec<(u64, u64)>,
+    opening: Vec<((String, String), String)>,
+    first_ns: Option<String>,
+}
+
+impl Control {
+    fn ledger(&self) -> Result<Ledger, String> {
+        let mut ledger = Ledger::default();
+        for (key, amount) in &self.opening {
+            let value = parse_ratio(amount)?;
+            if format_ratio(&value) != *amount || ledger.opening.insert(key.clone(), value).is_some() {
+                return Err("invalid opening equity in decision attachment".into());
+            }
+        }
+        ledger.first_ns = self.first_ns.as_deref().map(parse_ratio).transpose()?;
+        if ledger.opening.is_empty() != ledger.first_ns.is_none() {
+            return Err("opening equity and opening clock disagree".into());
+        }
+        Ok(ledger)
+    }
+}
+
+struct Frozen {
+    source: SeedSource,
+    semantic_next: u64,
+    parent_through_ns: Option<u64>,
+    control: Control,
+    market: view::Market,
+    prediction: prediction::Frozen,
+}
+
+impl Frozen {
+    fn pin(
+        follower: &Follower,
+        tally: &Tally,
+        feed: &market::Feed,
+        ledger: &Ledger,
+    ) -> Result<Self, String> {
+        let cut = tally.cut;
+        let retained = feed.retain()?;
+        if cut == 0 || tally.checkpoint.is_some() || follower.view().cut_u64() != cut
+            || tally.prediction.next() != cut || tally.semantic_next > cut
+            || tally.prediction.market_cursor() != Some(retained.position())
+        {
+            return Err("unpaired receipt, market or prediction at decision checkpoint".into());
+        }
+        Ok(Self {
+            source: SeedSource {
+                first_ns: tally.first_ns,
+                through_ns: tally.through_ns,
+                cut,
+                chain: follower.chain().ok_or("unverified ledger prefix")?,
+                parent: tally.seed_digest,
+            },
+            semantic_next: tally.semantic_next,
+            parent_through_ns: tally.parent_through_ns,
+            control: Control {
+                feed: retained,
+                sleeves: tally.sleeves.clone(),
+                gaps: tally.gaps.clone(),
+                opening: ledger.opening.iter().map(|(k, q)| (k.clone(), format_ratio(q))).collect(),
+                first_ns: ledger.first_ns.as_ref().map(format_ratio),
+            },
+            market: follower.folded().market.clone(),
+            prediction: tally.prediction.freeze(),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Storage {
+    tape: PathBuf,
+    store: BlobStore,
+    epoch: Digest,
+    code: Digest,
+}
+
+fn invalid(e: impl std::fmt::Display) -> String {
+    format!("decision attachment: {e}")
+}
+
+impl Storage {
+    fn open(tape: &Path) -> Result<Self, String> {
+        let directory = tape.join("decision-attachment");
+        fs::DirBuilder::new().mode(0o700).recursive(true).create(&directory).map_err(invalid)?;
+        let (code, _) = tape::sha256::hash_file(&std::env::current_exe().map_err(invalid)?)
+            .map_err(invalid)?;
+        Ok(Self {
+            tape: tape.to_owned(),
+            store: BlobStore::new(directory),
+            epoch: desk::source_epoch(tape)?,
+            code,
+        })
+    }
+
+    fn identity(&self, full_observations: bool) -> Identity {
+        Identity {
+            form: FORM.into(),
+            prediction: prediction::State::CHECKPOINT_SCHEMA.into(),
+            epoch: self.epoch,
+            code: self.code,
+            ledger: ops::identity(),
+            meaning: reading::semantic::wire::form(),
+            full_observations,
+        }
+    }
+
+    fn head(&self) -> Result<Option<(Digest, Root)>, String> {
+        let bytes = match fs::read(self.store.root().join("current")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(invalid(error)),
+        };
+        let id: Digest = bytes.try_into().map_err(|_| invalid("torn root reference"))?;
+        let root = serde_json::from_slice(&self.store.get_verified(&id).map_err(invalid)?)
+            .map_err(invalid)?;
+        Ok(Some((id, root)))
+    }
+
+    fn write(
+        &self,
+        frozen: Frozen,
+        full_observations: bool,
+        empirical: Option<String>,
+    ) -> Result<(), String> {
+        let mut control = Writer::new(&self.store);
+        serde_json::to_writer(&mut control, &frozen.control).map_err(invalid)?;
+        let control = control.finish().map_err(invalid)?;
+        drop(frozen.control);
+        let mut market = Writer::new(&self.store);
+        {
+            let mut bytes = Vec::new();
+            frozen.market.encode(&mut bytes);
+            drop(frozen.market);
+            market.write_all(&bytes).map_err(invalid)?;
+        }
+        let market = market.finish().map_err(invalid)?;
+        let mut prediction = Writer::new(&self.store);
+        frozen.prediction.write_checkpoint(&mut prediction)?;
+        let root = Root {
+            identity: self.identity(full_observations),
+            source: frozen.source,
+            empirical,
+            semantic_next: frozen.semantic_next,
+            parent_through_ns: frozen.parent_through_ns,
+            control,
+            market,
+            prediction: prediction.finish().map_err(invalid)?,
+        };
+        let id = self.store.put(&serde_json::to_vec(&root).map_err(invalid)?).map_err(invalid)?;
+        let dir = self.store.root();
+        let staging = dir.join("next");
+        let mut out = OpenOptions::new().create(true).truncate(true).write(true)
+            .mode(0o600).open(&staging).map_err(invalid)?;
+        out.write_all(&id).and_then(|()| out.sync_all()).map_err(invalid)?;
+        // Readers pin the old head through verification. Only this off-core
+        // writer can wait for them, never a valuation or an order.
+        let fence = File::open(dir).map_err(invalid)?;
+        fence.lock().map_err(invalid)?;
+        let old = self.head()?;
+        fs::rename(staging, dir.join("current")).map_err(invalid)?;
+        fence.sync_all().map_err(invalid)?;
+        if let Some((old_id, old_root)) = old {
+            let keep: BTreeSet<_> = root.pages().copied().chain([id]).collect();
+            let obsolete: BTreeSet<_> = old_root.pages().copied().chain([old_id]).collect();
+            for digest in obsolete.difference(&keep) {
+                fs::remove_file(self.store.path_for(digest)).map_err(invalid)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn restore(
+        &self,
+        ring: &Path,
+        follower: &mut Follower,
+        tally: &mut Tally,
+        seed: Option<&SeedEvidence>,
+    ) -> Result<Option<(market::Feed, Ledger)>, String> {
+        let fence = File::open(self.store.root()).map_err(invalid)?;
+        fence.lock_shared().map_err(invalid)?;
+        let Some((_, root)) = self.head()? else { return Ok(None) };
+        let source = root.source;
+        if root.identity != self.identity(follower.full_observations())
+            || source.cut == 0 || source.first_ns > source.through_ns
+            || root.semantic_next > source.cut
+            || root.parent_through_ns.is_some_and(|at| at >= source.first_ns)
+            || root.empirical.as_ref() != seed.map(|s| &s.digest)
+        {
+            return Err(invalid("wrong recording, release, forms, clock or empirical parent"));
+        }
+        let dir = ops::store_dir(&self.tape, &root.identity.ledger);
+        let _anchor = ops::ReadAnchor::hold(&dir, source.cut).map_err(invalid)?;
+        let blobs = TapeReader::open(&self.tape).map_err(invalid)?.blob_store();
+        let opened = ops::open_at(&dir, Some(blobs), source.cut - 1, Some(&source.chain))
+            .map_err(invalid)?.ok_or_else(|| invalid("paired publisher checkpoint unavailable"))?;
+        if opened.replica.next() != source.cut || opened.replica.view().cut_u64() != source.cut {
+            return Err(invalid("publisher checkpoint does not reach the exact cut"));
+        }
+        let control: Control = serde_json::from_reader(BufReader::new(
+            Reader::new(&self.store, &root.control),
+        )).map_err(invalid)?;
+        let ledger = control.ledger()?;
+        let prediction = prediction::State::read_checkpoint(Reader::new(&self.store, &root.prediction))?;
+        if prediction.next() != source.cut || prediction.market_cursor() != Some(control.feed.position()) {
+            return Err(invalid("prediction does not pair with market and ledger"));
+        }
+        let market = {
+            let mut bytes = Vec::new();
+            Reader::new(&self.store, &root.market).read_to_end(&mut bytes).map_err(invalid)?;
+            decode_all::<view::Market>(&bytes).map_err(|e| invalid(format!("{e:?}")))?
+        };
+        let feed = control.feed.attach(ring, source.cut)?;
+        let term_clock = TermClock::at(opened.replica.view());
+        // No partially decoded state reaches a consumer. The follower will
+        // check the first unseen step's predecessor against this chain.
+        follower.resume(opened.replica);
+        *follower.market_mut() = market;
+        if let Meaning::Catalog(subscription) = &mut tally.meaning {
+            subscription.observe(source.cut, source.chain);
+        }
+        tally.reset_market = true;
+        tally.semantic_next = root.semantic_next;
+        tally.prediction = prediction;
+        tally.sleeves = control.sleeves;
+        tally.gaps = control.gaps;
+        tally.term_clock = term_clock;
+        tally.seed_digest = source.parent;
+        tally.first_ns = source.first_ns;
+        tally.through_ns = source.through_ns;
+        tally.parent_through_ns = root.parent_through_ns;
+        tally.checkpoint = None;
+        tally.cut = source.cut;
+        Ok(Some((feed, ledger)))
+    }
+}
+
+pub(super) struct Attachment {
+    storage: Storage,
+    writer: Option<JoinHandle<Result<(), String>>>,
+    pending: Option<String>,
+}
+
+impl Attachment {
+    pub(super) fn open(tape: &Path) -> Result<Self, String> {
+        Ok(Self { storage: Storage::open(tape)?, writer: None, pending: None })
+    }
+
+    pub(super) fn restore(
+        &self,
+        ring: &Path,
+        follower: &mut Follower,
+        tally: &mut Tally,
+    ) -> Result<Option<(market::Feed, Ledger)>, String> {
+        let seed = tally.checkpoint.take();
+        let restored = self.storage.restore(ring, follower, tally, seed.as_ref().map(|c| &c.seed))?;
+        if restored.is_none() {
+            tally.checkpoint = seed;
+        }
+        Ok(restored)
+    }
+
+    pub(super) fn acknowledge(&mut self, digest: String) {
+        self.pending = Some(digest);
+    }
+
+    pub(super) fn maintain(
+        &mut self,
+        follower: &Follower,
+        tally: &Tally,
+        feed: &market::Feed,
+        ledger: &Ledger,
+    ) -> Result<(), String> {
+        if self.writer.as_ref().is_some_and(|writer| !writer.is_finished()) {
+            return Ok(());
+        }
+        if let Some(writer) = self.writer.take() {
+            writer.join().map_err(|_| invalid("writer stopped"))??;
+        }
+        if let Some(seed) = self.pending.take() {
+            let state = Frozen::pin(follower, tally, feed, ledger)?;
+            let storage = self.storage.clone();
+            let full = follower.full_observations();
+            self.writer = Some(thread::Builder::new().name("desk-checkpoint".into())
+                .spawn(move || storage.write(state, full, Some(seed))).map_err(invalid)?);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) fn verify_recorded_attachment(
+    tape: &Path,
+    ring: &Path,
+    follower: &Follower,
+    tally: &Tally,
+    feed: &market::Feed,
+) -> Result<(Follower, Tally, market::Feed), String> {
+    use intake::bus::{Publisher, Replica};
+    let mut raw = TapeReader::open(tape).map_err(invalid)?;
+    let blobs = raw.blob_store();
+    let mut source = Publisher::new(super::Intake::exact_with_blob_store(blobs.clone()));
+    let mut publisher = ops::Store::open(tape, &ops::identity()).map_err(invalid)?;
+    while raw.next_seq().0 < tally.cut {
+        let env = raw.read_next().map_err(invalid)?.ok_or("missing recorded receipt")?;
+        if let Some(row) = source.take(&env).map_err(invalid)? {
+            let count = ops::Counted::of(source.fold().count(), &row.step.receipt);
+            publisher.append(&row, count).map_err(invalid)?;
+        }
+    }
+    assert_eq!(Some(source.chain()), follower.chain());
+    let snapshot = source.snapshot().map_err(|_| invalid("missing test publisher session"))?;
+    publisher.checkpoint(&source.chain(), &snapshot).map_err(invalid)?;
+    let mut compiler = super::Compiler::default().with_bodies(Some(desk::tape_bodies(blobs.clone())));
+    let now = follower.view().current_utc().ok_or("missing test clock")?;
+    let bankroll = super::BankrollState::from_view(follower.folded(), &mut compiler, super::numeraire(), &now)?;
+    let mut ledger = Ledger::default();
+    ledger.note(&super::account_equity(follower.view(), &bankroll), &now.ticks_ns().to_q());
+    let seed = super::snapshot_seed_evidence(tally, source.chain());
+    let storage = Storage::open(tape)?;
+    let save = |state| storage.write(state, follower.full_observations(), Some(seed.digest.clone()));
+    let pin = || Frozen::pin(follower, tally, feed, &ledger);
+    let restore = |from: &Storage| {
+        let mut next = Follower::attach(ring, Replica::new(Some(blobs.clone()))).map_err(invalid)?;
+        let mut state = Tally::new(Meaning::subscribe(tape)?)?;
+        let (attached, opening) = from.restore(ring, &mut next, &mut state, Some(&seed))?
+            .ok_or_else(|| invalid("no test attachment"))?;
+        assert!(opening.opening == ledger.opening && opening.first_ns == ledger.first_ns);
+        assert_eq!(state.cut, tally.cut);
+        assert_eq!(next.chain(), follower.chain());
+        assert_eq!(state.evidence_digest(), tally.evidence_digest());
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        follower.folded().market.encode(&mut before);
+        next.folded().market.encode(&mut after);
+        assert_eq!(before, after);
+        Ok::<_, String>((next, state, attached))
+    };
+    let mut wrong = pin()?;
+    wrong.source.chain[0] ^= 1;
+    save(wrong)?;
+    assert!(restore(&storage).is_err());
+    save(pin()?)?;
+    let mut other = storage.clone();
+    other.epoch[0] ^= 1;
+    assert!(restore(&other).is_err());
+    other = storage.clone();
+    other.code[0] ^= 1;
+    assert!(restore(&other).is_err());
+    let (_, root) = storage.head()?.expect("saved root");
+    let page = storage.store.path_for(&root.prediction[0]);
+    let mut bytes = fs::read(&page).map_err(invalid)?;
+    bytes[0] ^= 1;
+    fs::write(&page, bytes).map_err(invalid)?;
+    assert!(restore(&storage).is_err());
+    save(pin()?)?;
+    fs::write(storage.store.root().join("next"), b"torn").map_err(invalid)?;
+    restore(&storage)
+}

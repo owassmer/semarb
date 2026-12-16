@@ -3,7 +3,7 @@
 use super::{hex, Tally};
 use intake::{
     bus::Follower,
-    markets::{Markets, Observed},
+    markets::{MarketCursor, Markets, Observed},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
@@ -87,6 +87,54 @@ pub(super) struct Feed {
     gaps: Vec<(u64, u64, u64)>,
 }
 
+/// Everything since the last acknowledged read travels with the delivered
+/// cell versions. Drains that arrived during a solve belong to its successor.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Retained {
+    cursor: MarketCursor,
+    begin: u64,
+    latest: Option<u64>,
+    last_ns: u64,
+    schedule: Vec<Drain>,
+    gaps: Vec<(u64, u64, u64)>,
+}
+
+impl Retained {
+    pub(super) fn position(&self) -> (u64, u64) {
+        self.cursor.position()
+    }
+
+    pub(super) fn attach(self, ring: &Path, next: u64) -> Result<Feed, String> {
+        let (run, end) = self.position();
+        let mut previous = self.begin;
+        let mut cut = 0;
+        for drain in &self.schedule {
+            if drain.cut < cut || drain.cut > next || drain.end < previous {
+                return Err("checkpoint market drain outside its receipt interval".into());
+            }
+            cut = drain.cut;
+            previous = drain.end;
+        }
+        if previous != end || self.gaps.iter().any(|&(writer, from, to)| {
+            writer != run || from > to || to > end
+        }) {
+            return Err("checkpoint market schedule differs from its cursor".into());
+        }
+        let source = Markets::resume(ring, self.cursor)
+            .map_err(|why| format!("retained market at {run}/{end}: {why:?}"))?;
+        Ok(Feed {
+            source,
+            begin: self.begin,
+            run,
+            latest: self.latest,
+            last_ns: self.last_ns,
+            pending: None,
+            schedule: self.schedule,
+            gaps: self.gaps,
+        })
+    }
+}
+
 // Replay creates its own mappings. A publisher can intern unrelated
 // descriptors before the first copied cell. Require a bijection for the
 // entire run and check the original read order and logical identities.
@@ -116,6 +164,17 @@ impl ReplaySlots {
 }
 
 impl Feed {
+    pub(super) fn retain(&self) -> Result<Retained, String> {
+        Ok(Retained {
+            cursor: self.source.checkpoint()?,
+            begin: self.begin,
+            latest: self.latest,
+            last_ns: self.last_ns,
+            schedule: self.schedule.clone(),
+            gaps: self.gaps.clone(),
+        })
+    }
+
     pub(super) fn open(ring: &Path, resume: bool) -> Result<Self, String> {
         let source = if resume {
             Markets::open(ring)

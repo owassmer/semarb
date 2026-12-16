@@ -65,6 +65,8 @@ use view::{
     QuoteGuard, View,
 };
 
+#[path = "decide/attachment.rs"]
+mod attachment;
 #[path = "decide/conditional.rs"]
 mod conditional;
 #[path = "decide/handoff.rs"]
@@ -545,8 +547,13 @@ fn save_seed_evidence(path: &Path, seed: &SeedEvidence) -> Result<(), String> {
     }
     let tmp = path.with_extension("state.tmp");
     let bytes = serde_json::to_vec(seed).map_err(|e| format!("encode seed: {e}"))?;
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("write seed tmp {}: {e}", tmp.display()))?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut out = File::options().write(true).create(true).truncate(true).mode(0o600)
+        .open(&tmp).map_err(|e| e.to_string())?;
+    out.write_all(&bytes).and_then(|()| out.sync_all())
+        .map_err(|e| format!("write seed tmp {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path)
+        .and_then(|()| tape::segment::sync_parent_dir(path))
         .map_err(|e| format!("rename seed {} -> {}: {e}", tmp.display(), path.display()))
 }
 
@@ -2008,14 +2015,14 @@ impl Portfolio {
 struct SubmitterSlot {
     pending: Option<SubmitJob>,
     idle: bool,
-    recorded_ledger: Option<(AccountEquity, Q)>,
+    recorded_ledger: Option<(AccountEquity, Q, String)>,
     stopped: Option<String>,
 }
 
 fn submitter_loop(
     tape: PathBuf,
     report: PathBuf,
-    state_path: Option<PathBuf>,
+    state_path: PathBuf,
     reactor: reaction::Handle,
     slot: Arc<(Mutex<SubmitterSlot>, Condvar)>,
 ) -> Result<(), String> {
@@ -2096,12 +2103,16 @@ fn submitter_loop(
             }
         }
         out.flush().map_err(|e| e.to_string())?;
-        if let (Some(path), Some(seed)) = (&state_path, job.seed) {
-            save_seed_evidence(path, &seed.finish())?;
-        }
+        let recorded = if let Some((equity, at_ns)) = recorded_ledger {
+            let seed = job.seed.ok_or("missing evidence for recorded decision")?.finish();
+            save_seed_evidence(&state_path, &seed)?;
+            Some((equity, at_ns, seed.digest))
+        } else {
+            None
+        };
         let (lock, _) = &*slot;
         let mut guard = lock.lock().map_err(|_| "the submitter lock is poisoned")?;
-        if let Some(noted) = recorded_ledger {
+        if let Some(noted) = recorded {
             guard.recorded_ledger = Some(noted);
         }
         guard.idle = true;
@@ -2365,7 +2376,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let reactor = reaction::Handle::start(&tape, &ring)?;
     let mut snapshot = reactor.snapshot(&ring)?;
     let mut economic = EconomicState::default();
-    let mut market: Option<market::Feed> = None;
     let mut follower = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
         .map_err(|e| format!("ring: {e}"))?;
     let mut tally = Tally::new(Meaning::subscribe(&tape)?)?;
@@ -2390,9 +2400,18 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let previous_market = tally.checkpoint.as_ref()
         .filter(|c| !c.full_observations)
         .map(|c| c.seed.source.first_ns);
-    let mut chain = [0; 32];
+    let mut attachment = attachment::Attachment::open(&tape)?;
+    let (mut market, mut ledger) = match attachment.restore(&ring, &mut follower, &mut tally)? {
+        Some((feed, ledger)) => {
+            eprintln!("decide live: attached at {} market {}/{}",
+                tally.cut, feed.source.run(), feed.source.position());
+            (Some(feed), ledger)
+        }
+        None => (None, Ledger::default()),
+    };
+    let mut chain = follower.chain().ok_or("attachment missing ledger chain")?;
     let mut anchors = Vec::new();
-    if follower.resumes_at() > 0 {
+    if follower.resumes_at() > tally.cut {
         recover_live_gap(&tape, &mut anchors, &mut follower, &mut tally, &mut chain, |_, _| Ok(()))?;
     }
     let slot = Arc::new((
@@ -2408,7 +2427,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         let (tape, report, state_out, slot) = (
             tape.clone(),
             report.clone(),
-            Some(state_path.clone()),
+            state_path.clone(),
             slot.clone(),
         );
         std::thread::Builder::new()
@@ -2425,7 +2444,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             .map_err(|e| format!("the submitter's thread: {e}"))?;
     }
     let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(blobs.clone())));
-    let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     // A single worker owns the global search. There is no pending queue
     // of stale valuations. The next job takes the newest coherent cut.
@@ -2499,9 +2517,10 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             if let Some(reason) = &guard.stopped {
                 return Err(format!("the submitter stopped: {reason}"));
             }
-            if let Some((equity, at_ns)) = guard.recorded_ledger.take() {
+            if let Some((equity, at_ns, digest)) = guard.recorded_ledger.take() {
                 market.as_mut().ok_or("decision ACK without market feed")?.recorded()?;
                 ledger.note(&equity, &at_ns);
+                attachment.acknowledge(digest);
             }
             guard.idle && guard.pending.is_none()
         };
@@ -2520,6 +2539,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             None => market.insert(market::Feed::open(&ring, previous_market == Some(tally.first_ns))?),
         };
         wake.pending |= market.drain(&mut follower, &mut tally)?;
+        if submitter_idle && portfolio.searching.is_none() && standby.is_none() {
+            attachment.maintain(&follower, &tally, market, &ledger)?;
+        }
         // Decode and lower off this thread. Market and custody changes
         // continue to drain while the matching projection is in flight.
         let paired = tally.cut != 0 && tally.semantics_ready(follower.covered())?;
@@ -3528,6 +3550,8 @@ mod tests {
             // cited by the next decision that reaches custody.
             let skipped = feed.read(&mut follower, &mut tally)?;
             assert_eq!(skipped.schedule.len(), 1);
+            let (mut after, mut continued, mut resumed_feed) =
+                attachment::verify_recorded_attachment(dir, &ring, &follower, &tally, &feed)?;
             let mut wake = ValuationWake::default();
             let custody_cut = follower.covered();
             let now = clock::now();
@@ -3541,6 +3565,14 @@ mod tests {
             wake.pending |= feed.drain(&mut follower, &mut tally)?;
             assert!(wake.due(now));
             let read = feed.read(&mut follower, &mut tally)?;
+            assert!(resumed_feed.drain(&mut after, &mut continued)?);
+            resumed_feed.verify(&continued, &read, &mut market::ReplaySlots::default())?;
+            assert_eq!(continued.evidence_digest(), tally.evidence_digest());
+            let mut uninterrupted = Vec::new();
+            let mut restored = Vec::new();
+            tally.prediction.write_checkpoint(&mut uninterrupted)?;
+            continued.prediction.write_checkpoint(&mut restored)?;
+            assert_eq!(restored, uninterrupted);
             assert_eq!(json!(&read)["last_receipt"], receipt);
             assert_eq!(read.schedule.len(), 2);
             assert_eq!(read.schedule[0].runs, [market::Run(receipt, 7, 1)]);
