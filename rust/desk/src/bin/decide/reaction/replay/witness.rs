@@ -4,10 +4,15 @@
 use super::{market, BTreeMap, BTreeSet, Change, Publication, Split, VecDeque};
 use tape::shm::cells::{CellRead, CellsReader};
 
+#[path = "series.rs"]
+mod series;
+
 type Key = (u64, u64);
 
 #[derive(Default)]
 pub(super) struct Witnesses {
+    tape: std::path::PathBuf,
+    series: series::Bindings,
     order: VecDeque<market::Run>,
     positions: BTreeMap<Key, usize>,
     staged: VecDeque<Publication>,
@@ -20,6 +25,10 @@ pub(super) struct Witnesses {
 }
 
 impl Witnesses {
+    pub(super) fn new(tape: &std::path::Path) -> Self {
+        Self { tape: tape.to_owned(), ..Self::default() }
+    }
+
     pub(super) fn plan(&mut self, drain: &market::Drain) {
         for market::Coordinate(_, receipt, stream) in &drain.reads {
             *self.wanted.entry((*receipt, *stream)).or_default() += 1;
@@ -34,6 +43,7 @@ impl Witnesses {
         if !self.staged.is_empty() {
             return Err("undelivered market publication at writer boundary".into());
         }
+        self.series = series::Bindings::default();
         self.attached = false;
         self.local.clear();
         self.recorded.clear();
@@ -177,9 +187,15 @@ impl Split {
         for (receipt, stream) in tail {
             self.release(receipt, stream)?;
         }
+        self.witness.series.reconcile(
+            &self.witness.tape,
+            self.overlay.feed.source.run(),
+            self.overlay.feed.source.position(),
+            self.witness.staged.make_contiguous().get_mut(..drain.runs.len()).ok_or("missing replay runs")?,
+        )?;
         let mut changed = BTreeSet::new();
         for run in &drain.runs {
-            let (made, changes, mut images) = self.witness.staged.pop_front().ok_or("missing staged publication")?;
+            let (made, changes, images) = self.witness.staged.pop_front().ok_or("missing staged publication")?;
             if (made.receipt, made.stream_id) != (run.0, run.1) {
                 return Err("reordered replay run".into());
             }
@@ -193,7 +209,7 @@ impl Split {
                     }
                 }
             }
-            self.overlay.ordered.publish_images(made, &changes, &mut images).map_err(|e| e.to_string())?;
+            images.publish(&self.overlay.ordered, made, &changes)?;
         }
         let mut images = self.witness.images(&drain.reads, changed)?;
         // An existing pin may outlive its listing. Observe visibility

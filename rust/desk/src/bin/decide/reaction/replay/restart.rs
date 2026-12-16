@@ -308,13 +308,39 @@ fn interleaved_series_keep_the_write_sequence_of_each_socket() {
         "schedule":[drain],"observations":"","gaps":[]
     });
     let mut split = Split::open(&path.0, 1, std::iter::once((later, &cited))).unwrap();
-    let mut sequence = |run| {
-        let (_, changes, _) = split.regenerate(run).unwrap();
-        let [Change::Series { slot, cell_seq, .. }] = changes.as_slice() else { panic!("missing price index") };
-        (*slot, *cell_seq)
-    };
-    let (slot, newest) = sequence(Run(later, 18, 1));
-    let (other, oldest) = sequence(Run(earlier, 20, 1));
+    let (newer, mut second, _) = split.regenerate(Run(later, 18, 1)).unwrap();
+    let (older, mut first, _) = split.regenerate(Run(earlier, 20, 1)).unwrap();
+    let [Change::Series { slot, cell_seq: newest, .. }] = second.as_mut_slice() else { panic!("missing index") };
+    let [Change::Series { slot: other, cell_seq: oldest, .. }] = first.as_mut_slice() else { panic!("missing index") };
     assert_eq!(slot, other);
-    assert_eq!((newest, oldest), (4, 2));
+    assert_eq!((*newest, *oldest), (4, 2));
+    let slot = *slot;
+    let replay = || {
+        let mut split = Split::open(&path.0, 1, std::iter::once((later, &cited)))?;
+        split.replay_drain(&drain)?;
+        let source = &mut split.overlay.feed.source;
+        let seen = source.overlay(split.follower.market_mut(), |_| {}).unwrap();
+        assert_eq!(seen.runs, drain.runs);
+        Ok::<_, String>(source.revision(slot).unwrap())
+    };
+    let absent = std::fs::File::open(path.0.join("market-publications")).unwrap_err();
+    assert_eq!(replay().unwrap_err(), format!("market series evidence at 0: {absent}"));
+    // The other physically possible write order must be decided by
+    // history. Neither the source receipts nor publication order proves it.
+    std::mem::swap(newest, oldest);
+    let archive = ChangesWriter::create(&path.0.join("archive.changes"), 8, 1).unwrap();
+    archive.record(&path.0, |error| panic!("{error}")).unwrap();
+    archive.publish(newer, &second).unwrap();
+    archive.publish(older, &first).unwrap();
+    archive.checkpoint_history().unwrap();
+    assert_eq!(replay().unwrap(), (4, older));
+    drop(archive);
+    use std::os::unix::fs::FileExt;
+    let file = path.0.join("market-publications").join(format!("{:016x}", 1)).join("data");
+    let data = std::fs::OpenOptions::new().read(true).write(true).open(file).unwrap();
+    let mut byte = [0u8];
+    data.read_exact_at(&mut byte, 0).unwrap();
+    byte[0] ^= 1;
+    data.write_all_at(&byte, 0).unwrap();
+    assert_eq!(replay().unwrap_err(), "market series evidence at 0: market publication digest mismatch");
 }

@@ -111,7 +111,31 @@ impl Drop for Scratch {
     }
 }
 
-type Publication = (Made, Vec<Change>, Images);
+// Hold decoded bytes rather than sequence-bound image headers until
+// independently recorded concurrent series writes have been reconciled.
+#[derive(Default)]
+struct Payloads {
+    books: Vec<tape::shm::cells::CellRead>,
+    values: Vec<Vec<u8>>,
+}
+
+type Publication = (Made, Vec<Change>, Payloads);
+
+impl Payloads {
+    fn publish(self, writer: &ChangesWriter, made: Made, changes: &[Change]) -> Result<(), String> {
+        let mut images = Images::default();
+        let mut books = self.books.iter();
+        let mut values = self.values.iter();
+        for (i, change) in changes.iter().enumerate() {
+            if let Change::Book { slot, cell_seq, .. } = change {
+                images.push(i, *slot, *cell_seq, &books.next().ok_or("missing replay depth")?.as_book());
+            } else if change.has_value() {
+                images.push_value(i, change, values.next().ok_or("missing replay value")?);
+            }
+        }
+        writer.publish_images(made, changes, &mut images).map_err(|e| e.to_string())
+    }
+}
 
 struct Overlay {
     decoded: ChangesReader,
@@ -185,7 +209,7 @@ impl Split {
         run: u64,
         reads: impl Iterator<Item = (u64, &'a Value)>,
     ) -> Result<Self, String> {
-        let mut witness = witness::Witnesses::default();
+        let mut witness = witness::Witnesses::new(tape);
         let mut schedule = VecDeque::new();
         let mut remaining = BTreeMap::new();
         let mut largest = 1u64;
@@ -349,17 +373,17 @@ impl Split {
             let cited = self.remaining.contains_key(&key);
             // A later socket write can precede the strategic drain. Keep the
             // decoder's own ladder for each occurrence through reordering.
-            let mut images = Images::default();
+            let mut images = Payloads::default();
             let mut depth = tape::shm::cells::CellRead::default();
             let mut exact = Vec::new();
-            for (i, entry) in self.scratch.iter().enumerate() {
-                if let Change::Book { slot, cell_seq, .. } = entry.change {
+            for entry in &self.scratch {
+                if let Change::Book { slot, .. } = entry.change {
                     self.overlay.decoded.book_image(entry, &mut depth).map_err(|e| e.to_string())?;
                     self.witness.pin(self.overlay.feed.source.cells(), slot, &depth)?;
-                    images.push(i, slot, cell_seq, &depth.as_book());
+                    images.books.push(std::mem::take(&mut depth));
                 } else if entry.change.has_value() {
                     self.overlay.decoded.value_image(entry, &mut exact).map_err(|e| e.to_string())?;
-                    images.push_value(i, &entry.change, &exact);
+                    images.values.push(std::mem::take(&mut exact));
                 }
             }
             if !cited {
@@ -444,10 +468,8 @@ impl Split {
 
     #[cfg(test)]
     fn deliver(&mut self, run: market::Run) -> Result<(), String> {
-        let (made, changes, mut images) = self.regenerate(run)?;
-        self.overlay.ordered
-            .publish_images(made, &changes, &mut images)
-            .map_err(|e| e.to_string())
+        let (made, changes, images) = self.regenerate(run)?;
+        images.publish(&self.overlay.ordered, made, &changes)
     }
 
     pub(crate) fn drain_at(&mut self, cut: u64, tally: &mut Tally) -> Result<(), String> {
