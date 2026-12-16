@@ -2377,6 +2377,13 @@ fn submitter_loop(
     }
 }
 
+/// Once both lookaheads prove the requested prefix, a gap beyond it
+/// belongs to the next valuation. At the live frontier still poll both
+/// writers for replacement, sparse progress and terminal status.
+fn needs_ledger_poll(through: u64, published: u64, covered: u64) -> bool {
+    through >= published || covered < through
+}
+
 /// Advance from the exact paired evidence and replica cursor, not the catalog's genesis.
 fn recover_live_gap(
     tape: &Path,
@@ -2765,7 +2772,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     };
     let mut chain = follower.chain().ok_or("attachment missing ledger chain")?;
     let mut anchors = Vec::new();
-    let mut anchored = Instant::now();
+    let mut anchored: Option<Instant> = None;
     if follower.resumes_at() > tally.cut {
         recover_live_gap(&tape, &mut anchors, &mut follower, &mut tally, &mut chain, |_, _| Ok(()))?;
     }
@@ -2855,6 +2862,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         };
         loop {
             deliver(&mut tally, chain)?;
+            if !needs_ledger_poll(through, published, follower.covered()) {
+                break;
+            }
             match follower
                 .poll_through(through)
                 .map_err(|s| format!("ring stopped: {s:?}"))?
@@ -2880,10 +2890,10 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         // A market drain or a catalog reply can outlive the ring. Retain
         // both current predecessors before leaving the ledger, so recovery
         // can consume the stored transitions instead of decoding the tape.
-        if anchored.elapsed() >= Duration::from_secs(1) {
+        if tally.cut != 0 && anchored.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
             anchors = history::hold(&tape, &follower.heads())
                 .map_err(|e| format!("retain decision history: {e}"))?;
-            anchored = Instant::now();
+            anchored = Some(Instant::now());
         }
         let terminal = until == Some(tally.cut);
         let (submitter_idle, cursor) = {

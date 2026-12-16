@@ -374,7 +374,14 @@ pub(super) fn verify_recorded_catalog(
             subscription.links = witnesses;
         }
         // New arrivals never move an outstanding pairing past its reply.
-        assert_eq!(tally.meaning.valuation_limit(1, final_cut + 1), through);
+        let bound = tally.meaning.valuation_limit(1, final_cut + 1);
+        assert_eq!(bound, through);
+        // Poll to establish the last missing receipt. Once established,
+        // leave a later overrun for the next decision even if the reply
+        // arrived while the ring was being overwritten.
+        assert!(super::needs_ledger_poll(bound, final_cut + 1, through - 1));
+        assert!(!super::needs_ledger_poll(bound, final_cut + 1, through));
+        assert!(super::needs_ledger_poll(bound, through, through));
         assert_eq!(tally.semantics_ready(final_cut)?, through == final_cut);
         if through == 1 {
             assert!(tally.borrow_evidence(&[]).is_err());
