@@ -328,7 +328,10 @@ view::encoded_record!(MarketEntry { cut, ops });
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Mark {
     cut: u64,
-    /// Exclusive receipt frontier proved by the session. Used only for scheduling.
+    /// Exclusive receipt frontier proved by the session: the publisher had taken every receipt
+    /// before it, the store held and flushed every step it published (a carry is handed only
+    /// while the store takes every step, and written only at its last one), and no step lies
+    /// after `cut` and before it. Checkpoints are scheduled by it, and [`covered`] states it.
     /// Snapshot, chain, stream offsets and replay all end at the actual step `cut`.
     through: u64,
     chain: [u8; 32],
