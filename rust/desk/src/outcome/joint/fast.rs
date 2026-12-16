@@ -111,14 +111,15 @@ pub(super) fn decide_exact(
     goal: Goal,
     residual: Option<&Residual<'_>>,
 ) -> Result<Decision, String> {
-    if joint.columns.is_empty() {
+    let domain = &joint.problem.domain;
+    // A retained settlement law or inventory still needs an admissible
+    // joint law and solvent holding point even when the last act vanished.
+    if joint.columns.is_empty() && domain.scopes.is_empty() {
         let mut decision = unchanged(joint);
-        let domain = &joint.problem.domain;
         // Each eliminated scope admits a simultaneous adverse extension.
         // With no remaining uncertainty and a solvent hold, its relative
         // log gain of zero is also an attainable upper bound.
         if !joint.projected.is_empty()
-            && domain.scopes.is_empty()
             && domain.atoms.is_empty()
             && domain.bounds.is_empty()
             && domain.free_wealth.is_positive()
@@ -132,7 +133,6 @@ pub(super) fn decide_exact(
     if !column_sleeves.is_empty() && column_sleeves.len() != joint.columns.len() {
         return Err("one statistical attribution per portfolio column required".into());
     }
-    let domain = &joint.problem.domain;
     let (_, terms) = resolution(domain, &joint.hold, &joint.precision)?;
     let structural = column_sleeves
         .iter()
