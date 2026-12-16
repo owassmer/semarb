@@ -124,6 +124,10 @@ pub(super) struct Activity {
     banked: BTreeMap<(String, Key), Exposure>,
     /// The capture run whose stream identifiers the windows name.
     run: Option<u64>,
+    /// The lifecycle each listing last stated, as encoded kind and detail.
+    /// In tape order a venue restates an unchanged lifecycle with its books;
+    /// as in the market cells, only a different statement is a change.
+    stated: BTreeMap<(String, Key), (Vec<u8>, String)>,
     evidence: Sha256,
 }
 
@@ -140,6 +144,7 @@ record!(Activity {
     books,
     banked,
     run,
+    stated,
     evidence
 });
 
@@ -202,6 +207,20 @@ impl Activity {
     pub(super) fn interrupt(&mut self) {
         self.close_all();
         self.run = None;
+        self.stated.clear();
+    }
+
+    /// Whether a listing's lifecycle statement differs from the last it made.
+    fn lifecycle_changed(&mut self, origin: &str, target: &Agreement, kind: &view::LifecycleKind, detail: &str) -> bool {
+        use view::encoding::Encoded;
+        let mut tag = Vec::new();
+        kind.encode(&mut tag);
+        let key = (origin.to_owned(), view::scoped_key(target.id()));
+        if self.stated.get(&key).is_some_and(|(stated, said)| *stated == tag && said == detail) {
+            return false;
+        }
+        self.stated.insert(key, (tag, detail.to_owned()));
+        true
     }
 
     /// The windows' stream identifiers name nothing after this. Bank what
@@ -449,6 +468,7 @@ impl Fills {
     /// In tape-order shadow mode books arrive in transitions instead of
     /// shared cells. Only an accepted update of the selected book counts.
     pub fn transition_books(&mut self, folded: &Folded, transition: &Transition) {
+        self.flow.start(transition.stamp.monotonic_ns);
         for op in &transition.ops {
             if let Op::RetireSessionBooks = op {
                 self.interrupt();
@@ -477,8 +497,10 @@ impl Fills {
             if let Event::Maintenance { origin, .. } = event {
                 self.activity.retire_origin(origin);
             }
-            if let Event::LifecycleSignal { origin, target, .. } = event {
-                self.activity.retire(origin, target);
+            if let Event::LifecycleSignal { origin, target, kind, detail, .. } = event {
+                if self.activity.lifecycle_changed(origin, target, kind, detail) {
+                    self.activity.retire(origin, target);
+                }
             }
             if let Event::BookSnapshot {
                 origin, listing, ..

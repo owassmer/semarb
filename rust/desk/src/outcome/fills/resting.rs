@@ -164,3 +164,24 @@ pub(super) fn floor(trials: Trials, center: f64) -> Q {
 use crate::outcome::observation::checkpoint::record;
 record!(Flow { start, last, banked_ns, prices, evidence });
 record!(Volume { count, units });
+
+#[cfg(test)]
+mod tests {
+    use super::Flow;
+
+    #[test]
+    fn a_gap_banks_observed_time_and_counts_none_of_its_own() {
+        let mut flow = Flow::default();
+        flow.start(10);
+        flow.start(25);
+        flow.gap();
+        assert_eq!((flow.start, flow.last, flow.banked_ns), (None, None, 15));
+        // Prints in the gap were never counted; its time is not either.
+        flow.start(100);
+        flow.start(130);
+        assert_eq!((flow.start, flow.last, flow.banked_ns), (Some(100), Some(130), 15));
+        flow.gap();
+        flow.gap();
+        assert_eq!(flow.banked_ns, 45);
+    }
+}

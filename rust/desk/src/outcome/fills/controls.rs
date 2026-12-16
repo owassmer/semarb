@@ -386,3 +386,239 @@ fn only_selected_stream_coverage_survives_attach_and_shadow_retirement() {
         .publish(&name.0, &listing, epoch + 1, next(5, ahead.monotonic_ns));
     assert_eq!(model.activity.span(&name, &selected), None);
 }
+
+/// One socket, two books: BTC-USD as recorded and a second, quiet book on the
+/// same socket. Coverage is what the change feed delivered, never more.
+mod coverage {
+    use super::*;
+    use crate::markout::tests::coinbase_book;
+    use tape::shm::changes::{Made, Top};
+    use view::{LevelOp, LevelUpdate, LifecycleKind, Op, Transition};
+
+    // classified(wire_fact): SI nanoseconds in one second
+    const SECOND: u64 = 1_000_000_000;
+
+    struct Socket {
+        fold: intake::Fold,
+        first: Transition,
+        btc: (String, Key),
+        quiet: (String, Key),
+        btc_listing: exact::name::Agreement,
+        quiet_listing: exact::name::Agreement,
+        stream_id: u64,
+        epoch: u64,
+        ask: Q,
+        cell: tape::shm::cells::CellRead,
+    }
+
+    impl Socket {
+        fn new() -> Self {
+            let (mut fold, first) = coinbase_book();
+            let btc_listing = fold.view().resolved_listing_by_code("coinbase", "BTC-USD").unwrap().agreement;
+            let book = fold.folded().market.book("coinbase", &btc_listing).unwrap();
+            let (stream_id, epoch) = (book.stream_id, book.epoch);
+            let (ask, bid) = (book.asks[0].clone(), book.bids[0].clone());
+            let id = btc_listing.id();
+            let quiet_listing = exact::name::Agreement::of(exact::name::Scoped::of(id.registry(), b"QUIET-USD"));
+            let quiet = Transition {
+                cut: first.cut + 1,
+                stamp: view::Stamp {
+                    monotonic_ns: first.stamp.monotonic_ns + SECOND / 2,
+                    wall_ns: first.stamp.wall_ns + SECOND / 2,
+                },
+                ops: vec![Op::Apply {
+                    event: Event::BookSnapshot {
+                        origin: "coinbase".into(),
+                        stream_id,
+                        listing: quiet_listing.clone(),
+                        extent: BookExtent::Full,
+                        bids: vec![bid],
+                        asks: vec![ask.clone()],
+                        sequence: None,
+                    },
+                    sequenced: false,
+                    sending_wall_ns: None,
+                }],
+            };
+            fold.folded_mut().apply_transition(&quiet);
+            Self {
+                btc: ("coinbase".to_owned(), scoped_key(btc_listing.id())),
+                quiet: ("coinbase".to_owned(), scoped_key(quiet_listing.id())),
+                cell: tape::shm::cells::CellRead { stream_id, epoch, ..Default::default() },
+                fold,
+                first,
+                btc_listing,
+                quiet_listing,
+                stream_id,
+                epoch,
+                ask: ask.price,
+            }
+        }
+
+        /// The ordered feed's report of one book changed at `seconds`.
+        fn change(&self, listing: &exact::name::Agreement, cut: u64, seconds: u64) -> Observed<'_> {
+            Observed::Book {
+                depth: &self.cell,
+                slot: 0,
+                listing: Arc::new(listing.clone()),
+                origin: "coinbase".into(),
+                made: Made {
+                    receipt: cut,
+                    stream_id: self.stream_id,
+                    monotonic_ns: self.first.stamp.monotonic_ns + seconds * SECOND,
+                    wall_ns: self.first.stamp.wall_ns + seconds * SECOND,
+                },
+                top: Top { epoch: self.epoch, held: true, ask: None, bid: None },
+            }
+        }
+
+        /// Apply a BTC-USD ask change at `seconds` to the market the clocks read.
+        fn update(&mut self, cut: u64, seconds: u64, sequence: u64) -> BookIndex {
+            let delta = Transition {
+                cut,
+                stamp: view::Stamp {
+                    monotonic_ns: self.first.stamp.monotonic_ns + seconds * SECOND,
+                    wall_ns: self.first.stamp.wall_ns + seconds * SECOND,
+                },
+                ops: vec![Op::Apply {
+                    event: Event::BookUpdates {
+                        origin: "coinbase".into(),
+                        stream_id: self.stream_id,
+                        listing: self.btc_listing.clone(),
+                        sequence: Some(sequence),
+                        updates: vec![LevelUpdate {
+                            side: Side::Sell,
+                            price: self.ask.clone(),
+                            qty: Q::from_u64(sequence),
+                            op: LevelOp::SetLevel,
+                        }],
+                    },
+                    sequenced: true,
+                    sending_wall_ns: None,
+                }],
+            };
+            self.fold.folded_mut().apply_transition(&delta);
+            BookIndex::at(self.fold.folded())
+        }
+
+        fn gap(run: u64, from: u64, to: u64) -> Observed<'static> {
+            Observed::Discontinuity { run, from, to }
+        }
+    }
+
+    /// Both books observed from their first publications, BTC-USD changed once a second in.
+    fn observed() -> (Socket, Fills, BookIndex) {
+        let mut socket = Socket::new();
+        let mut fills = Fills::default();
+        fills.market_change(&Socket::gap(2, 0, 0));
+        fills.market_change(&socket.change(&socket.btc_listing.clone(), socket.first.cut, 0));
+        fills.market_change(&socket.change(&socket.quiet_listing.clone(), socket.first.cut + 1, 0));
+        let books = socket.update(socket.first.cut + 2, 1, 25);
+        fills.market_change(&socket.change(&socket.btc_listing.clone(), socket.first.cut + 2, 1));
+        (socket, fills, books)
+    }
+
+    #[test]
+    fn nothing_skipped_keeps_every_window_exactly() {
+        let (socket, mut fills, books) = observed();
+        let held = fills.clone();
+        assert_eq!(fills.activity.span(&socket.btc, &books), Some((1, SECOND)));
+        assert_eq!(fills.activity.span(&socket.quiet, &books), Some((0, SECOND)));
+        // A reader resumed where the root left it states an empty interval.
+        fills.market_change(&Socket::gap(2, 9, 9));
+        assert_eq!(fills.digest(), held.digest());
+        assert_eq!(fills.activity.span(&socket.btc, &books), Some((1, SECOND)));
+        assert_eq!(fills.activity.span(&socket.quiet, &books), Some((0, SECOND)));
+    }
+
+    #[test]
+    fn skipped_changes_bank_coverage_and_no_window_spans_them() {
+        let (mut socket, mut fills, _) = observed();
+        // Changes 9..12 of run 2 were not delivered: from one second to three.
+        fills.market_change(&Socket::gap(2, 9, 12));
+        let books = socket.update(socket.first.cut + 3, 3, 26);
+        assert_eq!(fills.activity.span(&socket.btc, &books), None);
+        assert_eq!(fills.activity.span(&socket.quiet, &books), None);
+        // The socket resumes at three seconds; its next change comes at four.
+        fills.market_change(&socket.change(&socket.btc_listing.clone(), socket.first.cut + 3, 3));
+        assert_eq!(fills.activity.span(&socket.btc, &books), None);
+        let books = socket.update(socket.first.cut + 4, 4, 27);
+        fills.market_change(&socket.change(&socket.btc_listing.clone(), socket.first.cut + 4, 4));
+        // Before the gap one change in one second; after it one in one second.
+        // Spanning the gap would state two changes over four seconds.
+        assert_eq!(fills.activity.span(&socket.btc, &books), Some((2, 2 * SECOND)));
+        // The quiet book changed in neither span. Its own coverage resumes
+        // with its socket, not before: one second before, one after.
+        assert_eq!(fills.activity.span(&socket.quiet, &books), Some((0, 2 * SECOND)));
+    }
+
+    #[test]
+    fn a_new_run_closes_every_window_even_with_nothing_skipped() {
+        let (mut socket, mut fills, _) = observed();
+        fills.market_change(&Socket::gap(3, 0, 0));
+        let books = socket.update(socket.first.cut + 3, 2, 26);
+        assert_eq!(fills.activity.span(&socket.btc, &books), None);
+        assert_eq!(fills.activity.span(&socket.quiet, &books), None);
+        fills.market_change(&socket.change(&socket.btc_listing.clone(), socket.first.cut + 3, 2));
+        let books = socket.update(socket.first.cut + 4, 3, 27);
+        fills.market_change(&socket.change(&socket.btc_listing.clone(), socket.first.cut + 4, 3));
+        // The new run's own second pooled with the old run's second.
+        assert_eq!(fills.activity.span(&socket.btc, &books), Some((2, 2 * SECOND)));
+        // A book the new run has not published stays unobserved.
+        assert_eq!(fills.activity.span(&socket.quiet, &books), None);
+    }
+
+    #[test]
+    fn a_restated_lifecycle_is_no_change_in_tape_order() {
+        let mut socket = Socket::new();
+        let mut full = Fills::default();
+        let at = socket.first.stamp;
+        let state = |cut: u64, kind: LifecycleKind, detail: &str, listing: &exact::name::Agreement| Transition {
+            cut,
+            stamp: at,
+            ops: vec![Op::Apply {
+                event: Event::LifecycleSignal {
+                    origin: "coinbase".into(),
+                    target: listing.clone(),
+                    kind,
+                    detail: detail.to_owned(),
+                    effective_at: None,
+                },
+                sequenced: false,
+                sending_wall_ns: None,
+            }],
+        };
+        let listing = socket.btc_listing.clone();
+        let opened = state(socket.first.cut, LifecycleKind::Activated, "online", &listing);
+        full.transition_books(socket.fold.folded(), &opened);
+        full.transition_books(socket.fold.folded(), &socket.first);
+        let books = socket.update(socket.first.cut + 2, 1, 25);
+        let delta = Transition {
+            cut: socket.first.cut + 2,
+            stamp: view::Stamp {
+                monotonic_ns: socket.first.stamp.monotonic_ns + SECOND,
+                wall_ns: socket.first.stamp.wall_ns + SECOND,
+            },
+            ops: vec![Op::Apply {
+                event: Event::BookUpdates {
+                    origin: "coinbase".into(),
+                    stream_id: socket.stream_id,
+                    listing: listing.clone(),
+                    sequence: Some(25),
+                    updates: Vec::new(),
+                },
+                sequenced: true,
+                sending_wall_ns: None,
+            }],
+        };
+        full.transition_books(socket.fold.folded(), &delta);
+        let observed = full.activity.span(&socket.btc, &books);
+        assert_eq!(observed, Some((1, SECOND)));
+        // The venue restates the same lifecycle with every book message.
+        full.transition_books(socket.fold.folded(), &opened);
+        assert_eq!(full.activity.span(&socket.btc, &books), observed);
+        // A different statement is a change: the window's history ends.
+        full.transition_books(socket.fold.folded(), &state(socket.first.cut + 3, LifecycleKind::Halted, "halted", &listing));
+        assert_eq!(full.activity.span(&socket.btc, &books), None);
+    }
+}
