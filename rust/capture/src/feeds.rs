@@ -1153,7 +1153,7 @@ pub(crate) fn run_rest_manifest_poller(
                         // whole set), so what the endpoint last recorded is what it recorded.
                         let news = !ep.dedup_unchanged
                             || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body);
-                        if (whole_set || news) && !record_http_body(pool.arrived(), 
+                        if (whole_set || news) && !record_http_body(pool.arrived(),
                             &writer,
                             &stop,
                             stream_id,
@@ -1307,7 +1307,7 @@ pub(crate) fn run_rest_manifest_poller(
                                 || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body);
                             let must_record = record_walk || news;
                             if must_record
-                                && !record_http_body(pool.arrived(), 
+                                && !record_http_body(pool.arrived(),
                                     &writer,
                                     &stop,
                                     stream_id,
@@ -1436,7 +1436,7 @@ pub(crate) fn run_rest_manifest_poller(
                         };
                         let news = !ep.dedup_unchanged
                             || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body);
-                        if (whole_set || news) && !record_http_body(pool.arrived(), 
+                        if (whole_set || news) && !record_http_body(pool.arrived(),
                             &writer,
                             &stop,
                             stream_id,
@@ -1523,7 +1523,7 @@ pub(crate) fn run_rest_manifest_poller(
                             Err(_) => None,
                         };
                         if (!ep.dedup_unchanged
-                            || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body)) && !record_http_body(pool.arrived(), 
+                            || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body)) && !record_http_body(pool.arrived(),
                             &writer,
                             &stop,
                             stream_id,
@@ -3827,7 +3827,7 @@ pub fn run_ibkr_flex_worker(
                                     if writer.codecs().decode(&origin, "flex/statement", "", stream_id, &body2).is_ok() {
                                         let digest = sha256(&body2);
                                         if last_sha256 != Some(digest) {
-                                            if !record_http_body(pool.arrived(), 
+                                            if !record_http_body(pool.arrived(),
                                                 &writer,
                                                 &stop,
                                                 stream_id,
