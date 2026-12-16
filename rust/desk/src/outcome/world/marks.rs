@@ -83,8 +83,22 @@ impl BankrollIndex {
                 }
             }
         }
+        let exchanges: Vec<_> = rules.iter().filter_map(|(origin, rules)| {
+            rules.iter().any(|rule| matches!(&rule.term.rule,
+                VenueTermRule::ContractSpec(spec) if spec.exchange.is_some()))
+                .then_some(origin.clone())
+        }).collect();
+        let eligible = |slot: usize| {
+            let cell = &view.market.cells()[slot];
+            origins.contains(&cell.origin) && exchanges.iter().any(|origin|
+                Listing::registry_belongs_to(cell.listing.id().registry(), origin))
+        };
         for origin in origins.symmetric_difference(&self.origins) {
-            rebind.extend(view.market.slots_at(origin));
+            for &slot in view.market.slots_at(origin) {
+                if self.bindings.contains_key(&slot) || eligible(slot) {
+                    rebind.insert(slot);
+                }
+            }
         }
         if self.rules != rules {
             let changed: BTreeSet<_> = self.rules.keys().chain(rules.keys())
@@ -92,34 +106,30 @@ impl BankrollIndex {
             for origin in origins.intersection(&self.origins) {
                 for &slot in view.market.slots_at(origin) {
                     let registry = view.market.cells()[slot].listing.id().registry();
-                    if changed.iter().any(|key| Listing::registry_belongs_to(registry, key)) {
+                    if (self.bindings.contains_key(&slot) || eligible(slot))
+                        && changed.iter().any(|key| Listing::registry_belongs_to(registry, key))
+                    {
                         rebind.insert(slot);
                     }
                 }
             }
         }
-        self.origins = origins;
-        self.rules = rules;
-        let exchanges: Vec<_> = self.rules.iter().filter_map(|(origin, rules)| {
-            rules.iter().any(|rule| matches!(&rule.term.rule,
-                VenueTermRule::ContractSpec(spec) if spec.exchange.is_some()))
-                .then_some(origin.clone())
-        }).collect();
-        self.pending.extend(&rebind);
+        for &slot in &rebind {
+            self.remove(slot);
+        }
+        self.pending.append(&mut rebind);
         for slot in std::mem::take(&mut self.pending) {
+            if !eligible(slot) {
+                continue;
+            }
             let cell = &view.market.cells()[slot];
             let bid = cell.book.as_ref().and_then(|book| book.bids.first())
                 .filter(|level| level.price.is_positive());
-            if rebind.contains(&slot) || bid.is_none() {
+            let Some(level) = bid else {
                 self.remove(slot);
-            }
-            let Some(level) = bid else { continue };
+                continue;
+            };
             if !self.bindings.contains_key(&slot) {
-                if !self.origins.contains(&cell.origin) || !exchanges.iter().any(|origin|
-                    Listing::registry_belongs_to(cell.listing.id().registry(), origin))
-                {
-                    continue;
-                }
                 let mut dependencies: Vec<_> = view.agreement_lineage(&cell.listing)
                     .iter().map(|a| scoped_key(a.id())).collect();
                 let unit = view.listing(&cell.listing).and_then(|listing| {
@@ -145,6 +155,8 @@ impl BankrollIndex {
                 self.bids.entry(unit.clone()).or_default().insert(slot, level.price);
             }
         }
+        self.origins = origins;
+        self.rules = rules;
         self.cut = Some(view.cut_u64());
         self.numeraire = Some(numeraire.clone());
         BankrollState::with_marks(view, compiler, numeraire, now, &self.bids)
@@ -208,5 +220,23 @@ fn recorded_exchange_bid_tracks_wallet_arrival_and_retirement() {
     view.apply(cut + 1, stamp, &snapshot(Q::one()));
     assert!(check(view) == Some(Q::one()));
     view.apply(cut + 2, stamp, &snapshot(original.price.clone()));
+    assert!(check(view) == Some(original.price.clone()));
+
+    // A new governing dependency fences the mark until its body arrives.
+    // Neither receipt publishes a new market cell.
+    use exact::name::{Quantity, Scoped, Source};
+    let source = Source::of(Scoped::of(b"url", b"exchange-control"));
+    let body = view::RetainedSourceDocument::from_bytes(source.clone(), b"terms".to_vec());
+    view.apply(cut + 3, stamp, &view::Event::ListingDeclared {
+        listing: listing.agreement,
+        constituting_source: listing.constituting_source,
+        params: vec![exact::schema::Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"authority")),
+            value: exact::schema::ParamValue::Source { source },
+        }],
+        legs: vec![],
+    });
+    assert!(check(view).is_none());
+    view.apply(cut + 4, stamp, &body.into_event());
     assert!(check(view) == Some(original.price));
 }
