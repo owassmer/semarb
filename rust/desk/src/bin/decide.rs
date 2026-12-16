@@ -654,12 +654,34 @@ type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
 
 #[derive(Default)]
 struct EconomicState {
+    books: desk::outcome::menu::BookChanges,
+    clocks: view::market::MarketClockIndex,
     bankroll: desk::outcome::world::BankrollIndex,
     system_laws: desk::outcome::credal::SystemLaws,
     funding: Arc<desk::outcome::joint::FundingState>,
     admissions: Arc<conditional::Selections>,
     menus: desk::outcome::menu::MenuState,
     fills: desk::outcome::fills::FillIndex,
+}
+
+impl EconomicState {
+    /// Drain once at the evaluated read. Each consumer keeps its own pending
+    /// changes until it can value them, including across unfunded cuts.
+    fn freeze_books(
+        &mut self,
+        market: &mut view::Market,
+        cut: u64,
+        reset: bool,
+    ) -> (Arc<BookIndex>, std::collections::BTreeSet<usize>) {
+        if reset {
+            *self = Self::default();
+        }
+        let changed = market.take_changed_slots();
+        self.bankroll.observe(&changed);
+        let clocks = self.clocks.freeze(market, cut, &changed);
+        let books = self.books.freeze(market, &mut self.menus, &changed, clocks);
+        (books, changed)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2416,8 +2438,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let reactor = reaction::Handle::start(&tape, &ring)?;
     let mut snapshot = reactor.snapshot(&ring)?;
     let mut economic = EconomicState::default();
-    let mut books = desk::outcome::menu::BookChanges::default();
-    let mut clock_index = view::market::MarketClockIndex::default();
     let mut market: Option<market::Feed> = None;
     let mut follower = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
         .map_err(|e| format!("ring: {e}"))?;
@@ -2621,15 +2641,11 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             };
             let read = market.read(&mut follower, &mut tally)?;
             let refreshing = Instant::now();
-            let changed = follower.market_mut().take_changed_slots();
-            if std::mem::take(&mut tally.reset_market) {
-                clock_index = view::market::MarketClockIndex::default();
-                books = desk::outcome::menu::BookChanges::default();
-                economic = EconomicState::default();
-            }
-            economic.bankroll.observe(&changed);
-            let clocks = clock_index.freeze(follower.market_mut(), cut, &changed);
-            let frozen_books = books.freeze(&follower.folded().market, &mut economic.menus, &changed, clocks);
+            let (frozen_books, changed) = economic.freeze_books(
+                follower.market_mut(),
+                cut,
+                std::mem::take(&mut tally.reset_market),
+            );
             snapshot.refresh(&follower.folded().market, &mut market.source, &frozen_books.clocks, &changed)?;
             let refresh = refreshing.elapsed();
             let prepared = tally.borrow_evidence(zstar_reads).and_then(|mut evidence| {
@@ -2782,6 +2798,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     }
     // The next decision is due once the tape's clock has passed the last one's time plus what it
     // took to make: as often as deciding allows, as it would have run live.
+    let mut economic = EconomicState::default();
     let mut due_ns = Q::zero();
     let mut decided = 0u64;
     let mut unfunded = 0u64;
@@ -2830,8 +2847,15 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             Some(t) => t.poll(view.cut_u64()),
             None => &[],
         };
-        let made = match tally.borrow_evidence(zstar_reads) {
-            Ok(evidence) => decide_at(
+        let cut = view.cut_u64();
+        let (books, _) = economic.freeze_books(
+            &mut fold.folded_mut().market,
+            cut,
+            std::mem::take(&mut tally.reset_market),
+        );
+        let view = fold.folded();
+        let made = tally.borrow_evidence(zstar_reads).and_then(|evidence| {
+            prepare_at(
                 view,
                 &mut compiler,
                 evidence,
@@ -2841,9 +2865,13 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 0,
                 None,
                 None,
-            ),
-            Err(reason) => Err(reason),
-        };
+                &mut economic,
+                books,
+                None,
+            )?
+            .map(|work| work())
+            .transpose()
+        });
         let line = match made {
             Ok(None) => {
                 unfunded += 1;
@@ -3711,6 +3739,46 @@ mod tests {
                 diag
             )
         })?;
+        if gap_mode == Some(false) && !tamper_digest && !deferred_s1 {
+            let mut retained = EconomicState::default();
+            for (reset, stop) in [(true, None), (false, Some(0)), (false, None), (true, None)] {
+                let (books, _) = retained.freeze_books(follower.market_mut(), cut, reset);
+                let warm = prepare_at(
+                    follower.folded(),
+                    &mut compiler,
+                    evidence.as_ref(),
+                    &mut BTreeMap::new(),
+                    chain,
+                    &ledger,
+                    0,
+                    None,
+                    stop,
+                    &mut retained,
+                    books,
+                    None,
+                )?.expect("funded retained read")()?;
+                let cold = decide_at(
+                    follower.folded(),
+                    &mut Compiler::default().with_bodies(Some(desk::tape_bodies(blobs.clone()))),
+                    evidence.as_ref(),
+                    &mut BTreeMap::new(),
+                    chain,
+                    &ledger,
+                    0,
+                    None,
+                    stop,
+                )?.expect("funded independent read");
+                assert_eq!(warm.record, cold.record);
+                let encode = |result: &Made| {
+                    let mut bytes = Vec::new();
+                    for request in &result.requests {
+                        request.encode(&mut bytes);
+                    }
+                    bytes
+                };
+                assert_eq!(encode(&warm), encode(&cold));
+            }
+        }
         let payload = serde_json::to_vec(&made.record).map_err(|e| e.to_string())?;
         writer
             .append(Record::EconomicDecision {
