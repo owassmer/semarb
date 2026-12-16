@@ -212,7 +212,12 @@ impl Witnesses {
                     }
                 }
                 if prior == later.len() {
-                    self.bind_recorded(run, at, drain.runs.len(), &mut changed, &later)?;
+                    // Only the initial scan can cite slots with no delivered
+                    // publication. Resolve their identities from the same
+                    // writer's planned runs staged for those reads. Leave the
+                    // actual delivery cursor and uncited tail untouched.
+                    let available = if optional.is_empty() { drain.runs.len() } else { self.staged.len() };
+                    self.bind_recorded(run, at, available, &mut changed, &later)?;
                     break;
                 }
             }
