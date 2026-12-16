@@ -18,13 +18,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, OnceLock,
 };
-#[cfg(test)]
 use std::time::{Duration, Instant};
 use view::market::MarketClocks;
 use view::{Act, DecisionRef, GuardSource, Market, OrderRequest};
 
 pub(super) type Listings = BTreeMap<Key, BTreeSet<String>>;
 
+#[derive(Clone)]
 pub(super) struct Pricing<'a> {
     pub listings: &'a Listings,
     pub admissions: &'a Selections,
@@ -37,6 +37,7 @@ pub(super) struct Pricing<'a> {
     pub sleeves: &'a SleeveLedger,
     pub sleeve_of: &'a (dyn Fn(&Column) -> Sleeve + Sync),
     pub change: Option<Arc<Change>>,
+    pub expiry: Option<Instant>,
     pub replay_after: Option<usize>,
     pub selection_limit: Option<usize>,
     pub interrupted_branches: Vec<usize>,
@@ -72,6 +73,13 @@ struct Auction<'a> {
     funded: OnceLock<Joint>,
 }
 
+fn remaining(end: Instant) -> Duration {
+    match end.checked_duration_since(Instant::now()) {
+        Some(left) => left,
+        None => Duration::ZERO,
+    }
+}
+
 impl Pricing<'_> {
     fn solve(
         &self,
@@ -88,7 +96,7 @@ impl Pricing<'_> {
             self.sleeves,
             None,
             SearchBudget {
-                duration: None,
+                duration: self.expiry.map(remaining),
                 interrupt: Some(Arc::clone(&auction.stop)),
                 replay_after: match index {
                     Some(id) => self.repriced_branches.get(&id).copied(),
@@ -170,7 +178,7 @@ impl Pricing<'_> {
             self.sleeves,
             &sleeves,
             &|column| self.unavailable(column, branch),
-            None,
+            self.expiry,
         )
     }
 
@@ -589,12 +597,17 @@ type Sender = std::sync::mpsc::Sender<Result<Answer, String>>;
 /// a quiet tape nor a disconnected worker can leave a sender alive here.
 #[derive(Default)]
 pub(super) struct Change {
+    pub(super) shadow_read: Option<Instant>,
     pending: AtomicBool,
     sender: OnceLock<std::sync::Weak<Sender>>,
     solo: OnceLock<Arc<AtomicBool>>,
 }
 
 impl Change {
+    pub(super) fn shadow(read: Instant) -> Self {
+        Self { shadow_read: Some(read), ..Default::default() }
+    }
+
     pub(super) fn notify(&self) {
         if self.changed() || self.pending.swap(true, Ordering::AcqRel) {
             return;
@@ -921,8 +934,85 @@ pub(super) fn price(input: Pricing<'_>) -> Result<Bundle, String> {
     result.ok_or_else(|| "missing price".into())
 }
 
+// Exact checks cannot observe a stop while reducing a rational. Let one
+// valuation retire behind its successor, with no unbounded queue of stale
+// snapshots. The evidence reader and custody threads never take this lock.
+static OCCUPIED: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static AVAILABLE: std::sync::Condvar = std::sync::Condvar::new();
+struct Slot;
+
+impl Slot {
+    fn until(end: Instant) -> Result<Option<Self>, String> {
+        let mut used = OCCUPIED.lock().map_err(|_| "pricing slots poisoned")?;
+        // One current valuation and one retiring predecessor.
+        while *used == 2 {
+            let Some(left) = end.checked_duration_since(Instant::now()) else { return Ok(None) };
+            (used, _) = AVAILABLE.wait_timeout(used, left).map_err(|_| "pricing slots poisoned")?;
+        }
+        if Instant::now() >= end {
+            return Ok(None);
+        }
+        *used += 1;
+        Ok(Some(Self))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut used = OCCUPIED.lock().expect("pricing slots poisoned");
+        *used -= 1;
+        AVAILABLE.notify_one();
+    }
+}
+
 pub(super) fn publish(
+    mut input: Pricing<'_>,
+    finish: impl FnOnce(Bundle) -> Result<(), String>,
+) -> Result<(), String> {
+    let Some(end) = input.expiry else {
+        return run(input, Arc::default(), finish);
+    };
+    // A timed cut has one authority deadline even if assembly, dispatch,
+    // or an exact call uses all of it. Only the receiver can publish.
+    let slot = Slot::until(end)?;
+    std::thread::scope(|scope| {
+        if let Some(slot) = slot {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker_stop = Arc::clone(&stop);
+            let work = input.clone();
+            scope.spawn(move || {
+                let _slot = slot;
+                let output = |answer| tx.send(Ok(answer)).map_err(|_| "expired valuation".to_owned());
+                if let Err(why) = run(work, worker_stop, output) {
+                    let _ = tx.send(Err(why));
+                }
+            });
+            match rx.recv_timeout(remaining(end)) {
+                Ok(Ok(answer)) if Instant::now() < end => return finish(answer),
+                Ok(Err(why)) => return Err(why),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("pricing stopped without a result".into());
+                }
+                Ok(Ok(_)) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    stop.store(true, Ordering::Release);
+                }
+            }
+        }
+        // Use the same zero-comparison path as replay. No partial solve or
+        // branch from this expired cut can become an apparent hold.
+        input.expiry = None;
+        input.change = None;
+        input.replay_after = Some(0);
+        input.interrupted_branches = (0..input.contingent.len()).collect();
+        input.repriced_branches.clear();
+        run(input, Arc::default(), finish)
+    })
+}
+
+fn run(
     input: Pricing<'_>,
+    stop: Arc<AtomicBool>,
     finish: impl FnOnce(Bundle) -> Result<(), String>,
 ) -> Result<(), String> {
     let outputs = if input.contingent.is_empty() {
@@ -954,7 +1044,7 @@ pub(super) fn publish(
         cut: PricingCut::for_family(input.scoped, input.bankroll, input.credal, input.contingent)
             .maintain(input.funding)
             .with_classifier(input.sleeve_of),
-        stop: Arc::default(),
+        stop,
         funded: OnceLock::new(),
     };
     if work.is_empty() {
@@ -1151,7 +1241,7 @@ pub(super) fn publish(
                         handles.push(scope.spawn(move || {
                             let credal = input.credal.replace(law)?;
                             let Some(mut residual) =
-                                auction.cut.assemble_bounded(&credal, rates, None)?
+                                auction.cut.assemble_bounded(&credal, rates, input.expiry)?
                             else {
                                 return Ok(Proposal::Interrupted);
                             };

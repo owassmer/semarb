@@ -701,6 +701,18 @@ fn prepare_at(
         Some(read) => read.at(custody)?,
         None => custody,
     };
+    // Live authority runs on the capture clock. Timed shadow starts its
+    // simulated clock before freezing the books. Replay has no wall budget.
+    let read_at = match &change {
+        Some(_) if evidence.market.is_some() => {
+            let now = Instant::now();
+            let elapsed = tape::clock::now().monotonic_ns.checked_sub(issued.monotonic_ns)
+                .ok_or("valuation clock precedes market read")?;
+            Some(now.checked_sub(Duration::from_nanos(elapsed)).ok_or("valuation clock underflow")?)
+        }
+        Some(signal) => signal.shadow_read,
+        None => None,
+    };
     let now = view::terms::utc_from_wall_ns(issued.wall_ns);
     let at_ns = now.ticks_ns().to_q();
     let bankroll = state.bankroll.freeze(view, compiler, numeraire(), issued, &books.clocks)?;
@@ -865,7 +877,9 @@ fn prepare_at(
         );
     }
     let funding = state.funding.clone();
-    let concurrent = change.is_some() && !conditional.is_empty();
+    let cancel = scoped.menus.iter().any(|menu| !menu.working.is_empty());
+    let expiry = times.search_expiry(read_at, issued.monotonic_ns, cancel, deadline_monotonic_ns)?;
+    let concurrent = change.is_some() && (!conditional.is_empty() || expiry.is_some());
     Ok(Some(conditional::valuation(concurrent, move |ready| {
         let covered = desk::outcome::credal::OrderRef::coverage(&predicted_orders);
         let sleeve_of = |col: &Column| -> Sleeve {
@@ -912,6 +926,7 @@ fn prepare_at(
                 sleeves: &sleeves,
                 sleeve_of: &sleeve_of,
                 change,
+                expiry,
                 replay_after,
                 times: &times,
                 fixings: &fixings,
@@ -2235,6 +2250,7 @@ impl MakerTouch {
 struct InputTimes {
     // A fresh native order can still lack a current observation branch.
     // Only a replacement covering that claim may make it executable.
+    latest: Option<u64>,
     conditional_only: std::collections::BTreeSet<(String, Key, bool)>,
     clocks: Arc<view::market::MarketClocks>,
     makers: BTreeMap<(String, Key), MakerTouch>,
@@ -2247,7 +2263,7 @@ impl InputTimes {
     }
 
     fn from_clocks(clocks: Arc<view::market::MarketClocks>) -> Self {
-        Self { clocks, makers: BTreeMap::new(), conditional_only: Default::default() }
+        Self { latest: None, clocks, makers: BTreeMap::new(), conditional_only: Default::default() }
     }
 
     fn book(&self, origin: &str, listing: &Agreement) -> Result<u64, String> {
@@ -2283,6 +2299,30 @@ impl InputTimes {
         self.oldest(first, &req.guards, at)
     }
 
+    // Stop only when no new order can still carry authority. Individual
+    // orders still have to pass the narrower guard and custody checks.
+    fn search_expiry(
+        &self,
+        read_at: Option<Instant>,
+        issued: u64,
+        cancel: bool,
+        cap: u64,
+    ) -> Result<Option<Instant>, String> {
+        let Some(read) = read_at else { return Ok(None) };
+        let mut last = self.latest;
+        if cancel {
+            last = last.max(Some(issued.checked_add(validity_ns(true)).ok_or("cancel expiry overflow")?));
+        }
+        last.map(|until| {
+            let until = if cap == 0 { until } else { until.min(cap) };
+            if until <= issued {
+                return Ok(read);
+            }
+            read.checked_add(Duration::from_nanos(until - issued))
+                .ok_or_else(|| "search expiry overflow".to_owned())
+        }).transpose()
+    }
+
     fn require_current(
         &mut self,
         market: &view::Market,
@@ -2311,8 +2351,9 @@ impl InputTimes {
             };
             touch.own(leg.side)?;
         }
-        let current = || -> Result<(), String> {
+        let current = || -> Result<u64, String> {
             let mut first = native;
+            let mut cap = u64::MAX;
             if let Some(inputs) = dependencies.get(&key) {
                 first = self.oldest(first, inputs, at)?;
             }
@@ -2322,20 +2363,29 @@ impl InputTimes {
                 if deadline <= at {
                     return Err("fixing expired at decision cut".into());
                 }
+                cap = deadline;
             }
-            current_at(first, at, immediate)
+            current_at(first, at, immediate)?;
+            Ok(cap.min(first.checked_add(validity_ns(immediate)).ok_or("input expiry overflow")?))
         };
-        if let Err(reason) = current() {
-            let covered = replacements.get(&key).is_some_and(|laws| laws.iter().any(|law| {
-                law.valid_until_ns > at && !law.guards.is_empty()
-                    && self.oldest(native, &law.guards, at)
-                        .and_then(|first| current_at(first, at, immediate)).is_ok()
-            }));
-            if !covered {
-                return Err(reason);
+        let replacement = replacements.get(&key).into_iter().flatten()
+            .filter(|law| law.valid_until_ns > at && !law.guards.is_empty())
+            .filter_map(|law| {
+                // The auction reports each invalid guard separately. It
+                // cannot prolong the set of executable authorizations here.
+                let Ok(first) = self.oldest(native, &law.guards, at) else { return None };
+                let last = first.checked_add(validity_ns(immediate))?.min(law.valid_until_ns);
+                (last > at).then_some(last)
+            }).max();
+        let latest = match current() {
+            Ok(until) => Some(until).max(replacement),
+            Err(reason) => {
+                let Some(until) = replacement else { return Err(reason) };
+                self.conditional_only.insert((key.0, key.1, immediate));
+                Some(until)
             }
-            self.conditional_only.insert((key.0, key.1, immediate));
-        }
+        };
+        self.latest = self.latest.max(latest);
         Ok(())
     }
 }
@@ -2890,7 +2940,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 chain,
                 &ledger,
                 0,
-                None,
+                Some(Arc::new(conditional::Change::shadow(started))),
                 None,
                 &mut economic,
                 books,
@@ -4529,7 +4579,7 @@ mod tests {
         assert_eq!(listings.len(), 1);
         let funding = desk::outcome::joint::FundingState::default();
         let admissions = conditional::Selections::default();
-        let price_with_replay = |interrupted_branches: Vec<usize>, repriced: BTreeMap<usize, usize>, force_budget_hit: bool,
+        let price_with_replay = |interrupted_branches: Vec<usize>, repriced: BTreeMap<usize, usize>, force_budget_hit: bool, expiry: Option<Instant>,
                      times: &InputTimes,
                      scoped: &Scoped,
                      prior: &CredalSet,
@@ -4549,6 +4599,7 @@ mod tests {
                 sleeves: &SleeveLedger::new(),
                 sleeve_of: &|_| Sleeve::CertifiedSurplus,
                 change: None,
+                expiry,
                 replay_after: force_budget_hit.then_some(0),
                 times,
                 fixings: &Fixings::new(),
@@ -4569,8 +4620,19 @@ mod tests {
         };
         let price = |missing, timed_out, times: &InputTimes, scoped: &Scoped, prior: &CredalSet,
                      contingent: &[desk::outcome::observation::ConditionalLaw]| {
-            price_with_replay(missing, BTreeMap::new(), timed_out, times, scoped, prior, contingent)
+            price_with_replay(missing, BTreeMap::new(), timed_out, None, times, scoped, prior, contingent)
         };
+        let expired = price_with_replay(
+            vec![], BTreeMap::new(), false, Some(Instant::now()), &times, &scoped, &prior, &contingent,
+        );
+        assert!(expired.priced.decision.timed_out);
+        assert!(expired.priced.decision.holding.is_none());
+        assert!(expired.requests.is_empty() && expired.acts.is_empty());
+        assert_eq!(expired.interrupted, vec![0, 1]);
+        let replay = price(expired.interrupted, true, &times, &scoped, &prior, &contingent);
+        assert_eq!(expired.branches, replay.branches);
+        assert_eq!(expired.priced.decision.refusals, replay.priced.decision.refusals);
+        // A prior expiry cannot poison the warm search or reserve any depth.
         let armed = price(vec![], false, &times, &scoped, &prior, &contingent);
         assert_eq!(armed.active, 0);
         assert_eq!(armed.requests.len(), 1);
@@ -4597,7 +4659,7 @@ mod tests {
         assert!(renewed.iter().any(|law| fresh.requests[0].guards == law.guards));
         let survivor = price(vec![0], false, &times, &scoped, &prior, &contingent);
         let stopped = price_with_replay(
-            vec![], BTreeMap::from([(0, 0)]), false, &times, &scoped, &prior, &contingent,
+            vec![], BTreeMap::from([(0, 0)]), false, None, &times, &scoped, &prior, &contingent,
         );
         assert_eq!(stopped.repriced, BTreeMap::from([(0, 0)]));
         assert!(stopped.interrupted.is_empty());
@@ -4799,6 +4861,22 @@ mod tests {
             assert!(current_at(observed, observed - 1, immediate).is_err());
             assert!(current_at(u64::MAX, u64::MAX, immediate).is_err());
         }
+    }
+
+    #[test]
+    fn search_lifetime_starts_at_the_read_and_replay_has_no_timer() {
+        let mut times = InputTimes::at(&Folded::default());
+        let read = Instant::now();
+        let issued = validity_ns(true);
+        assert_eq!(times.search_expiry(Some(read), issued, false, 0).unwrap(), None);
+        let cancel = read + Duration::from_nanos(validity_ns(true));
+        assert_eq!(times.search_expiry(Some(read), issued, true, 0).unwrap(), Some(cancel));
+        times.latest = Some(issued + 1);
+        assert_eq!(times.search_expiry(Some(read), issued, false, 0).unwrap(),
+            Some(read + Duration::from_nanos(1)));
+        assert_eq!(times.search_expiry(Some(read), issued, true, 0).unwrap(), Some(cancel));
+        assert_eq!(times.search_expiry(Some(read), issued, true, issued).unwrap(), Some(read));
+        assert_eq!(times.search_expiry(None, issued, true, issued).unwrap(), None);
     }
 
     #[test]
