@@ -507,10 +507,16 @@ pub(super) fn verify_recorded_attachment(
             let key = view::scoped_key(listing.agreement.id());
             assert!(early.prediction.obs.indexes_listing(&key), "a crossed declaration is unindexed");
         }
-        // Rewards holds the programs the followed tally built from the declarations themselves.
-        assert!(!tally.prediction.rewards.held_programs().is_empty(), "the recording declares no reward program");
+        // Rewards holds the programs, and refuses the ones it refuses, as the followed tally did
+        // from the declarations themselves.
+        let declared = |state: &Tally| -> (usize, std::collections::BTreeMap<String, u64>) {
+            let rewards = &state.prediction.rewards;
+            (rewards.held_programs().len(), rewards.refusal_counts())
+        };
+        assert!(declared(tally) != (0, std::collections::BTreeMap::new()), "the recording declares no reward program");
         assert!(
-            early.prediction.rewards.held_programs() == tally.prediction.rewards.held_programs(),
+            early.prediction.rewards.held_programs() == tally.prediction.rewards.held_programs()
+                && declared(&early) == declared(tally),
             "the reward programs read from the state differ from the declared ones"
         );
     }
