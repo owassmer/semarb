@@ -49,6 +49,7 @@ pub(crate) struct Split {
     reader: TapeReader,
     sockets: Replay,
     feed: market::Feed,
+    slots: market::ReplaySlots,
     _scratch: Scratch,
 }
 
@@ -73,6 +74,9 @@ impl Split {
                 if drain.cut < previous || drain.cut > cut {
                     return Err(format!("market drain outside custody interval at {cut}"));
                 }
+                // A stable read can precede the publication of its change.
+                // Defer that socket even if its run arrives after the last decision.
+                scheduled.extend(drain.reads.iter().map(|read| (read.receipt, read.stream_id)));
                 let begin = cursor;
                 for market::Run(receipt, stream, count) in &drain.runs {
                     scheduled.insert((*receipt, *stream));
@@ -146,6 +150,7 @@ impl Split {
             reader,
             sockets,
             feed,
+            slots: market::ReplaySlots::default(),
             _scratch: scratch,
         })
     }
@@ -293,8 +298,8 @@ impl Split {
             for run in drain.runs {
                 self.deliver(run)?;
             }
-            for revision in drain.advanced {
-                self.release(revision)?;
+            for witness in drain.reads {
+                self.release(witness.receipt)?;
             }
             self.feed.drain(&mut self.follower, tally)?;
             if self.feed.source.position() != drain.end {
@@ -309,6 +314,6 @@ impl Split {
         if self.schedule.pop_front().is_none_or(|drains| !drains.is_empty()) {
             return Err("incomplete decision publication".into());
         }
-        self.feed.verify(tally, &read)
+        self.feed.verify(tally, &read, &mut self.slots)
     }
 }

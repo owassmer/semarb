@@ -75,9 +75,61 @@ pub enum Observed {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PublicationRun(pub u64, pub u64, pub u64);
 
+/// One stable direct observation. Distinct reads of a slot are never
+/// collapsed into its final revision. The descriptor binds run and unit.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CellWitness {
+    pub slot: u32,
+    pub stream_id: u64,
+    pub epoch: Option<u64>,
+    pub identity: [u8; 32],
+    pub sequence: u64,
+    pub receipt: u64,
+    pub monotonic_ns: u64,
+    pub digest: [u8; 32],
+}
+
+fn descriptor(run: u64, parts: &[&[u8]]) -> [u8; 32] {
+    let mut hash = tape::sha256::Sha256::new();
+    hash.update(b"semarb:cell:descriptor:v3");
+    hash.update(&run.to_le_bytes());
+    for part in parts {
+        hash.update(&(u64::try_from(part.len()).expect("length fits u64")).to_le_bytes());
+        hash.update(part);
+    }
+    hash.finalize()
+}
+
+fn book_digest(book: &CellRead) -> [u8; 32] {
+    let mut hash = tape::sha256::Sha256::new();
+    hash.update(b"semarb:cell:book:v3");
+    for word in [book.book_sequence, book.receipt, book.epoch, book.wall_ns,
+        book.monotonic_ns, book.stream_id, u64::try_from(book.bids.len()).expect("length fits u64"), u64::try_from(book.asks.len()).expect("length fits u64")] {
+        hash.update(&word.to_le_bytes());
+    }
+    hash.update(&[book.bid_scales.0, book.bid_scales.1, book.ask_scales.0, book.ask_scales.1, book.flags]);
+    for (price, quantity) in book.bids.iter().chain(&book.asks) {
+        hash.update(&price.to_le_bytes());
+        hash.update(&quantity.to_le_bytes());
+    }
+    hash.finalize()
+}
+
+fn series_digest(value: &SeriesValue) -> [u8; 32] {
+    let mut hash = tape::sha256::Sha256::new();
+    hash.update(b"semarb:cell:series:v3");
+    for word in [value.value.cast_unsigned(), value.valid_ns, value.receipt, value.wall_ns,
+        value.monotonic_ns, value.stream_id] {
+        hash.update(&word.to_le_bytes());
+    }
+    hash.update(&[value.scale, value.flags]);
+    hash.finalize()
+}
+
 /// What one [`Markets::overlay`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Overlaid {
+    pub reads: Vec<CellWitness>,
     /// Whole receipts' changes taken from the feed.
     pub runs: Vec<PublicationRun>,
     /// Books applied to the market, each once, at its latest.
@@ -158,10 +210,10 @@ impl Markets {
 
     /// Include the initial or post-gap series image in the same revision
     /// index as incremental ticks. Its sequence comes from this very read.
-    pub fn read_series(&mut self, slot: u32, out: &mut SeriesValue) -> bool {
+    pub fn read_series(&mut self, slot: u32, out: &mut SeriesValue) -> Result<Option<CellWitness>, String> {
         if !self.cells.read_series(slot, out) {
             self.revisions.remove(&slot);
-            return false;
+            return Ok(None);
         }
         let made = Made {
             receipt: out.receipt,
@@ -174,7 +226,15 @@ impl Markets {
         } else {
             self.revisions.remove(&slot);
         }
-        true
+        let name = self.cells.series_name(slot).ok_or("series lacks its descriptor")?;
+        let unit = self.cells.series_unit(slot).ok_or("series lacks its unit")?;
+        let identity = descriptor(self.run, &[b"series", &name.party.0, &name.party.1,
+            &name.quantity.0, &name.quantity.1, &name.label, unit]);
+        Ok(Some(CellWitness {
+            slot, stream_id: out.stream_id, epoch: None, identity,
+            sequence: out.seq, receipt: out.receipt, monotonic_ns: out.monotonic_ns,
+            digest: series_digest(out),
+        }))
     }
 
     /// The position this reader takes next in the change feed: one past the last change it took.
@@ -246,7 +306,7 @@ impl Markets {
                 }
             }
         }
-        done.books = self.apply_changed(market, prefix);
+        done.books = self.apply_changed(market, prefix, &mut done.reads);
         if !self.cells.current() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "capture restarted during overlay"));
         }
@@ -325,7 +385,7 @@ impl Markets {
     }
 
     /// Apply each changed book to `market` once, as its cell holds it now. Say how many were held.
-    fn apply_changed(&mut self, market: &mut view::Market, prefix: u32) -> usize {
+    fn apply_changed(&mut self, market: &mut view::Market, prefix: u32, reads: &mut Vec<CellWitness>) -> usize {
         let mut applied = 0;
         // Visit the named prefix at the last gap once, then any new slots
         // published since. Resolve names first to preserve series revisions.
@@ -336,6 +396,12 @@ impl Markets {
             if !self.cells.read(slot, &mut self.read) {
                 continue;
             }
+            reads.push(CellWitness {
+                slot, stream_id: self.read.stream_id, epoch: Some(self.read.epoch), identity: descriptor(self.run,
+                    &[b"book", origin.as_bytes(), listing.id().registry(), listing.id().code()]),
+                sequence: self.read.seq, receipt: self.read.receipt, monotonic_ns: self.read.monotonic_ns,
+                digest: book_digest(&self.read),
+            });
             if market.is_retired(&listing) {
                 continue;
             }
@@ -616,6 +682,8 @@ mod tests {
         let mut seen = Vec::new();
         let done = markets.overlay(&mut market, |observed| seen.push(kind(&observed))).expect("overlay");
         assert_eq!((done.reread, done.books, done.runs.len()), (true, 2, 0));
+        let first = done.reads.iter().find(|r| r.slot == sa).unwrap().clone();
+        assert_eq!((first.sequence, first.receipt), (2, 10));
         assert_eq!(markets.revision(sa), Some((2, made(10))));
         assert_eq!(markets.revision(sb), Some((2, made(11))));
         assert_eq!(seen, vec!["discontinuity 5 0".to_owned()]);
@@ -643,6 +711,10 @@ mod tests {
         seen.clear();
         let done = markets.overlay(&mut market, |observed| seen.push(kind(&observed))).expect("overlay");
         assert_eq!((done.reread, done.books, done.runs.len()), (false, 1, 5));
+        let latest = done.reads.iter().find(|r| r.slot == sa).unwrap();
+        assert_eq!((latest.sequence, latest.receipt), (6, 13));
+        assert_eq!(first.identity, latest.identity);
+        assert_ne!(first.digest, latest.digest);
         assert_eq!(markets.revision(sa), Some((6, made(13))));
         assert_eq!(markets.revision(brti), Some((series_seq, made(14))));
         assert_eq!(markets.revision(sc), None);
@@ -725,6 +797,13 @@ mod tests {
         assert_eq!(accepted.runs, [PublicationRun(23, 9, 1)]);
         let following = markets.overlay(&mut market, |_| {}).unwrap();
         assert_eq!(following.runs, [PublicationRun(24, 9, 1), PublicationRun(25, 9, 1)]);
+        let mut copied = SeriesValue::default();
+        let witness = markets.read_series(brti, &mut copied).unwrap().unwrap();
+        assert_eq!(witness.receipt, 25);
+        assert_eq!(witness.sequence, copied.seq);
+        assert_eq!(witness.digest, series_digest(&copied));
+        copied.valid_ns += 1;
+        assert_ne!(witness.digest, series_digest(&copied));
 
         // Capture begins a new run: the reader opens its files, says so, and reads them whole.
         drop(cells);
@@ -734,6 +813,12 @@ mod tests {
         seen.clear();
         let done = markets.overlay(&mut market, |observed| seen.push(kind(&observed))).expect("overlay");
         assert_eq!((markets.run(), done.reread, done.books), (6, true, 1));
+        assert_ne!(done.reads[0].identity, first.identity);
+        let mut replacement = CellRead::default();
+        assert!(markets.book("kalshi", &a, &mut replacement));
+        assert_eq!(done.reads[0].digest, book_digest(&replacement));
+        replacement.asks[0].1 += 1;
+        assert_ne!(done.reads[0].digest, book_digest(&replacement));
         assert_eq!(markets.revision(brti), None);
         assert_eq!(markets.revision(slot), Some((2, made(3))));
         assert_eq!(seen, vec!["discontinuity 6 0".to_owned()]);
