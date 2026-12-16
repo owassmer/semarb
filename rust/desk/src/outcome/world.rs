@@ -165,6 +165,7 @@ pub struct WorldPoint {
 pub struct WorldDomain {
     pub claims: Vec<ClaimEntry>,
     grid: Arc<WorldGrid>,
+    basket: Arc<std::sync::Mutex<Option<Arc<RosterBasis>>>>,
 }
 
 impl std::ops::Deref for WorldDomain {
@@ -175,8 +176,28 @@ impl std::ops::Deref for WorldDomain {
     }
 }
 
+type Roster = Vec<(String, Key, String, bool, bool)>;
+pub(super) struct RosterBasis {
+    grid: std::sync::Weak<WorldGrid>,
+    roster: Roster,
+    pub(super) basis: proposer::bracket::BracketBasis,
+}
+
+impl Drop for RosterBasis {
+    fn drop(&mut self) {
+        let Some(grid) = self.grid.upgrade() else { return };
+        let mut slots = grid.baskets.lock().expect("basket index");
+        if slots.get(&self.roster).is_some_and(|slot| slot.strong_count() == 0) {
+            slots.remove(&self.roster);
+        }
+    }
+}
+
 /// Immutable settlement coordinates. All claim metadata is rebound at each cut.
 pub struct WorldGrid {
+    // Grids for independent identical claim shapes can share settlement
+    // coordinates. Keep each roster's retained LP separate.
+    baskets: std::sync::Mutex<BTreeMap<Roster, std::sync::Weak<RosterBasis>>>,
     pub assets: Vec<Key>,
     pub worlds: Vec<WorldPoint>,
     /// Per claim: the certified observation it pays on with others, as the index of the factor
@@ -227,7 +248,7 @@ impl WorldCache {
         {
             let grids = self.grids.read().map_err(|_| "world cache poisoned")?;
             if let Some(entry) = grids.get(&key).filter(|entry| entry.factors == factors) {
-                return Ok(WorldDomain { claims, grid: entry.grid.clone() });
+                return Ok(WorldDomain::bind(claims, entry.grid.clone()));
             }
         }
         // The join can be expensive. Never hold the shared lock while compiling.
@@ -246,6 +267,31 @@ impl WorldCache {
 }
 
 impl WorldDomain {
+    fn bind(claims: Vec<ClaimEntry>, grid: Arc<WorldGrid>) -> Self {
+        Self { claims, grid, basket: Arc::default() }
+    }
+
+    pub(super) fn basket(&self, roster: Roster) -> Arc<RosterBasis> {
+        let mut owner = self.basket.lock().expect("scope basket");
+        if let Some(old) = owner.as_ref().filter(|v| v.roster == roster) {
+            return old.clone();
+        }
+        let next = {
+            let mut slots = self.grid.baskets.lock().expect("basket index");
+            slots.get(&roster).and_then(std::sync::Weak::upgrade).unwrap_or_else(|| {
+                let next = Arc::new(RosterBasis {
+                    grid: Arc::downgrade(&self.grid),
+                    roster: roster.clone(),
+                    basis: Default::default(),
+                });
+                slots.insert(roster, Arc::downgrade(&next));
+                next
+            })
+        };
+        *owner = Some(next.clone());
+        next
+    }
+
     pub(super) fn grid_identity(&self) -> std::sync::Weak<WorldGrid> {
         Arc::downgrade(&self.grid)
     }
@@ -520,10 +566,9 @@ impl WorldDomain {
             }
         }
 
-        Ok(Self {
-            claims,
-            grid: Arc::new(WorldGrid { assets, worlds, observed_with }),
-        })
+        Ok(Self::bind(claims, Arc::new(WorldGrid {
+            assets, worlds, observed_with, baskets: Default::default(),
+        })))
     }
 
     /// Verify in `#![no_std]` `exact` (`joint_basis` + `check_multi_basis_payoff_infimum`)
@@ -1019,4 +1064,41 @@ fn own_branches(entry: &ClaimEntry) -> Vec<(Resolution, RuleBasisTag)> {
         branches.push((Resolution::VoidRefund, RuleBasisTag::VoidRefund));
     }
     branches
+}
+
+#[cfg(test)]
+mod basket_tests {
+    use super::*;
+    use proposer::bracket::{solve_tier1_bracket, BookLevel, InstrumentBook};
+
+    #[test]
+    fn recorded_claim_rebinds_basis_only_to_its_same_eligible_roster() {
+        let (scoped, _, leg) = crate::outcome::tests::decision::one_take(10);
+        let domain = &scoped.menus[0].domain;
+        let cache = WorldCache::default();
+        let bind = || cache.compile(domain.claims.clone(), &[], &[]).unwrap();
+        let first = bind();
+        let roster = |sell| vec![(leg.origin.clone(), leg.listing.clone(), String::new(), true, sell)];
+        let prior = first.basket(roster(false));
+        let rows: Vec<_> = domain.worlds.iter().filter_map(|w| match &w.resolutions[0] {
+            Resolution::Determined(q) => Some(vec![q.clone()]),
+            Resolution::VoidRefund | Resolution::Pending => None,
+        }).collect();
+        let book = |quantity| InstrumentBook::new(vec![
+            BookLevel::new(leg.limit.clone(), quantity, Q::zero()).unwrap()
+        ], vec![]);
+        let old = prior.basis.solve(&[book(leg.quantity.clone())], &rows, &[], None).unwrap();
+        assert!(old.simplex_pivots > 0);
+        let next = bind();
+        let rebound = next.basket(roster(false));
+        assert!(Arc::ptr_eq(&prior, &rebound));
+        let changed = [book(leg.quantity.add(&leg.quantity))];
+        let warm = rebound.basis.solve(&changed, &rows, &[], None).unwrap();
+        let cold = solve_tier1_bracket(&changed, &rows, &[], None).unwrap();
+        assert_eq!(warm.simplex_pivots, 0);
+        assert!(warm.primal == cold.primal && warm.dual == cold.dual);
+        assert!(!Arc::ptr_eq(&prior, &next.basket(roster(true))));
+        let replacement = WorldDomain::compile(domain.claims.clone(), &[], &[]).unwrap();
+        assert!(!Arc::ptr_eq(&prior, &replacement.basket(roster(false))));
+    }
 }

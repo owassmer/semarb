@@ -837,7 +837,7 @@ fn surplus_basket(
     claim_books: &[&LiveBook],
     routes: &PortfolioInventory,
 ) -> Result<Option<Alternative>, String> {
-    use proposer::bracket::{solve_tier1_bracket, BookLevel as BracketLevel, InstrumentBook};
+    use proposer::bracket::{BookLevel as BracketLevel, InstrumentBook};
     if claim_books.is_empty() {
         return Ok(None);
     }
@@ -871,7 +871,7 @@ fn surplus_basket(
         }
         if let (Some(p_min), Some(p_max)) = (p_min, p_max) {
             let mut long_possible = false;
-            for l in m.asks.iter() {
+            for l in m.asks.iter().filter(|_| m.admits_buy) {
                 let f = fee_floor(m, &l.price)?;
                 if l.price.add(&f).compare(&p_min) == Cmp::Less {
                     long_possible = true;
@@ -899,7 +899,7 @@ fn surplus_basket(
             .ok_or("bracket book's claim is not in its scope's worlds")?;
         columns.push(ci);
         let mut asks = Vec::with_capacity(m.asks.len());
-        for l in m.asks.iter() {
+        for l in m.asks.iter().filter(|_| m.admits_buy) {
             asks.push(
                 BracketLevel::new(l.price.clone(), l.qty.clone(), fee_floor(m, &l.price)?)
                     .map_err(|e| e.to_string())?,
@@ -934,7 +934,11 @@ fn surplus_basket(
         }
         payoffs.push(row);
     }
-    let bracket = solve_tier1_bracket(&books, &payoffs, &[], None).map_err(|e| e.to_string())?;
+    let roster = claim_books.iter().map(|m| {
+        (m.origin.clone(), m.key.clone(), m.account.clone(), m.admits_buy, m.admits_sell)
+    }).collect();
+    let bracket = domain.basket(roster).basis.solve(&books, &payoffs, &[], None)
+        .map_err(|e| e.to_string())?;
     if !bracket.is_certified_surplus() {
         return Ok(None);
     }
