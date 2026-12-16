@@ -49,7 +49,7 @@ struct Right {
 /// Each right is replaced by its own WAL intent, then by the folded ledger.
 /// A venue rejection releases the intent and cannot rearm the spent right.
 #[derive(Default)]
-pub(super) struct Rights(BTreeMap<(String, String), Vec<Right>>);
+pub(crate) struct Rights(BTreeMap<(String, String), Vec<Right>>);
 
 impl Rights {
     pub(super) fn remaining<'a>(
@@ -93,7 +93,7 @@ impl Rights {
         view: &View,
         mut prepared: Vec<Option<Arc<Slot>>>,
         mut result: GrantReady,
-    ) -> (Vec<Option<Arc<Slot>>>, GrantReady) {
+    ) -> (Vec<Option<Arc<Slot>>>, GrantReady, Arc<Self>) {
         result.through = view.cut_u64();
         let mut rights = Self::default();
         let mut failed = BTreeMap::new();
@@ -145,18 +145,15 @@ impl Rights {
         for rows in rights.0.values_mut() {
             rows.retain(|right| !failed.contains_key(&right.column));
         }
-        let rights = Arc::new(rights);
         for member in &mut prepared {
             let Some(slot) = member else { continue };
             if let Some(reason) = failed.get(&column(slot)) {
                 result.failed.insert(slot.wire.client_order_id.clone(), reason.clone());
                 *member = None;
-            } else {
-                Arc::get_mut(slot).expect("unpublished slot").wire.rights = Some(rights.clone());
             }
         }
         result.ready.retain(|id| !result.failed.contains_key(id));
-        (prepared, result)
+        (prepared, result, Arc::new(rights))
     }
 }
 
@@ -473,7 +470,7 @@ impl Context {
         }
         // Only complete, market-bound alternatives enter the joint funding
         // check. The closure reads every predecessor intent durable at entry.
-        let (prepared, result) = self.ledger.now(move |folded| {
+        let (prepared, result, rights) = self.ledger.now(move |folded| {
             Rights::bind(&folded.view, prepared, result)
         }).map_err(|_| "custody_ledger_ended")?;
         let mut current = grants.lock().map_err(|_| "decision_publication_lost")?;
@@ -481,6 +478,7 @@ impl Context {
             return Err("decision_superseded_or_consumed".into());
         }
         current.prepared = prepared;
+        current.rights = Some(rights);
 
         Ok(result)
     }

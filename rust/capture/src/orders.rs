@@ -2963,24 +2963,31 @@ fn handle_order(
                     }
                     let now = clock::now().monotonic_ns;
                     exercise::check(exercise, now)?;
-                    let slot = inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?
-                        .preflight(exercise, now)?;
+                    let active = inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?;
+                    let slot = active.preflight(exercise, now)?;
+                    let rights = active.rights.clone();
+                    drop(active);
                     slot.bind_full(exercise)?;
-                    return Ok((message, Some(slot)));
+                    return Ok((message, Some(slot), rights));
                 }
-                Asked::Request(_) => {}
+                Asked::Request(exercise) => {
+                    if !matches!(exercise.request.act, Act::Cancel { .. }) {
+                        let active = inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?;
+                        return Ok((message, None, active.rights.clone()));
+                    }
+                }
                 #[cfg(test)]
                 Asked::Wire(_) => {}
             }
-            return Ok((message, None));
+            return Ok((message, None, None));
         };
-        let slot = {
+        let (slot, rights) = {
             let active = inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?;
-            active.slot(trigger.seq, trigger.slot)?.clone()
+            (active.slot(trigger.seq, trigger.slot)?.clone(), active.rights.clone())
         };
-        Ok((Asked::Request(slot.exercise(&trigger)?), Some(slot)))
+        Ok((Asked::Request(slot.exercise(&trigger)?), Some(slot), rights))
     };
-    let (source, prepared) = match read() {
+    let (source, prepared, rights) = match read() {
         Ok(value) => value,
         Err(reason) => {
             let _ = pending.reply(false, reason);
@@ -3106,6 +3113,7 @@ fn handle_order(
                     } else {
                         prepare_request_bytes(folded, &exercise.request, &local)?
                     };
+                    prep.rights = rights;
                     if prep.decision.is_some() {
                         prep.authorized = Some(exercise);
                     }
@@ -3627,12 +3635,17 @@ fn handle_order(
             }
             writer.append_durable_with_deps(intent, &evidence_seqs)
         }
+        HandledSubmission::Prepared(_) if is_cancel => writer.append_durable_with_deps(intent, &evidence_seqs),
         HandledSubmission::Prepared(prep) => {
-            if !is_cancel && !matches!(inbox.grants.try_lock(), Ok(book) if !book.names(client_order_id)) {
-                let _ = pending.reply(false, "missing_decision_reference");
+            let Ok(current) = inbox.grants.try_lock() else {
+                let _ = pending.reply(false, "decision_publication_in_progress");
+                return;
+            };
+            if let Err(reason) = current.check_direct(client_order_id, prep.rights.as_ref()) {
+                let _ = pending.reply(false, reason);
                 return;
             }
-            if !is_cancel && !prep.funding.as_ref().is_some_and(view::state::FundingRevision::current) {
+            if !prep.funding.as_ref().is_some_and(view::state::FundingRevision::current) {
                 let _ = pending.reply(false, "funding_changed_before_commit");
                 return;
             }
