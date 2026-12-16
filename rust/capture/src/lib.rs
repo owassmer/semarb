@@ -326,6 +326,10 @@ pub fn verify_store(tape: &Path, plane: Option<codec::Plane>, blob_dir: Option<P
             intake::ops::plane_dir(tape, &forms, codec::Plane::Custody),
             intake::Fold::custody_with_blob_store(blobs.clone()).for_plane(codec::Plane::Custody),
         ),
+        Some(codec::Plane::Catalog) => (
+            intake::ops::plane_dir(tape, &forms, codec::Plane::Catalog),
+            intake::Fold::exact_with_blob_store(blobs.clone()).for_plane(codec::Plane::Catalog),
+        ),
         Some(other) => {
             return Err(format!("capture folds no {} plane of its own", intake::ops::plane_name(other)));
         }
@@ -752,7 +756,7 @@ fn run_with(
     let started = applier::spawn_run(
         &writer, config.bus.as_ref(), ops.as_ref(), run_id, &latency_registry, &stop,
     );
-    let applier::Running { exact: (applier, ledger), custody: (custody_thread, custody_ledger) } = match started {
+    let applier::Running { catalog: (catalog_thread, catalog_ledger), custody: (custody_thread, custody_ledger) } = match started {
         Ok(pair) => pair,
         Err(reason) => {
             let _ = writer.close("applier_start_error");
@@ -820,8 +824,8 @@ fn run_with(
     let (tape_sink, sink_handle) = AsyncTapeSink::spawn(
         Arc::clone(&writer),
         Arc::clone(&latency_registry),
-        ledger.cells().cloned(),
-        Arc::clone(ledger.guards()),
+        catalog_ledger.cells().cloned(),
+        Arc::clone(catalog_ledger.guards()),
         codecs,
         stop.clone(),
     )?;
@@ -1919,7 +1923,7 @@ fn run_with(
     );
     // Closing wakes any tap still waiting for a live receipt.
     custody_thread.join().map_err(|_| "custody fold panicked".to_owned())?;
-    applier.join().map_err(|_| "exact fold panicked".to_owned())?;
+    catalog_thread.join().map_err(|_| "catalog fold panicked".to_owned())?;
     eprintln!(
         "capture: closing: folds stopped at {}ms",
         stopping.elapsed().as_millis()

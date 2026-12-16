@@ -5082,11 +5082,11 @@ mod plane1_custody_drills {
         let (fold_handle, ledger) = running.custody;
         // The supervisor selects a role by the beginning of the kernel thread name.
         let plan = crate::pinning::Plan::parse("applier=0;custody=1;*=2").expect("thread roles");
-        let exact = running.exact.0.thread().name().expect("exact thread");
+        let catalog = running.catalog.0.thread().name().expect("catalog thread");
         let custody = fold_handle.thread().name().expect("custody thread");
-        assert_eq!(plan.cpus_of(exact), plan.cpus_of("applier"));
+        assert_eq!(plan.cpus_of(catalog), plan.cpus_of("applier"));
         assert_eq!(plan.cpus_of(custody), plan.cpus_of("custody"));
-        assert!(Arc::ptr_eq(ledger.guards(), running.exact.1.guards()));
+        assert!(Arc::ptr_eq(ledger.guards(), running.catalog.1.guards()));
         let submissions = Submissions::bind(&dir).expect("bind order gate");
         let boundary = {
             let orders = ledger.clone();
@@ -5145,7 +5145,7 @@ mod plane1_custody_drills {
         let _ = writer.close("kill9_drill_done");
         boundary.join().expect("boundary");
         fold_handle.join().expect("phase2 join");
-        running.exact.0.join().expect("exact fold");
+        running.catalog.0.join().expect("catalog fold");
         fs::remove_dir_all(fixture).expect("clean endpoint");
         let _ = fs::remove_dir_all(&dir);
     }

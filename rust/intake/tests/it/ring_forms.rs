@@ -18,7 +18,9 @@ fn scratch(name: &str) -> PathBuf {
 /// A ring at `path` whose writer states `stated` as its steps' forms.
 fn ring_stating(path: &Path, stated: &Forms) -> RingWriter {
     let mut preamble = Vec::new();
-    (stated.clone(), true).encode(&mut preamble);
+    // The forms, whether the steps carry every plane's observations, and the one plane they are
+    // of: none, for a publisher of every receipt.
+    (stated.clone(), true, None::<String>).encode(&mut preamble);
     RingWriter::create(path, 1 << 16, 1, 0, &preamble).expect("create the ring")
 }
 

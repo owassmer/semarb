@@ -481,6 +481,16 @@ impl SessionPlane {
             Self::Catalog => place.has(Plane::Catalog),
         }
     }
+
+    /// Whether this session's fold is of the exact state ([`crate::split`]): the custody and
+    /// catalog planes together, or the catalog's alone. Its market is the cells', held apart, and
+    /// no step it publishes keeps a market op, fresh or restarted.
+    fn holds_market_apart(self) -> bool {
+        match self {
+            Self::Exact | Self::Catalog => true,
+            Self::Every | Self::Custody | Self::Market => false,
+        }
+    }
 }
 
 /// Why a fold's carried state was not written ([`Fold::carried`], [`Fold::carried_with`]).
@@ -1268,7 +1278,19 @@ impl Fold {
     /// sequence numbers.
     pub fn for_plane(mut self, plane: codec::Plane) -> Self {
         self.session.plane = SessionPlane::of(plane);
+        self.restore_market_mode();
         self
+    }
+
+    /// The one plane this fold reads, where it reads one ([`Self::for_plane`]): `None` for a fold
+    /// of every receipt or of the exact state's two planes together.
+    pub fn plane(&self) -> Option<codec::Plane> {
+        match self.session.plane {
+            SessionPlane::Custody => Some(codec::Plane::Custody),
+            SessionPlane::Market => Some(codec::Plane::Market),
+            SessionPlane::Catalog => Some(codec::Plane::Catalog),
+            SessionPlane::Every | SessionPlane::Exact => None,
+        }
     }
 
     /// Whether this session retains every plane, including the market half of mixed frames.
@@ -1526,7 +1548,7 @@ impl Fold {
     // Market::apart is a property of the session holding the market. The market's own
     // encoding contains only its data, so both forms of restart must restore that mode.
     fn restore_market_mode(&mut self) {
-        if self.session.plane == SessionPlane::Exact || self.folded.view.is_custody_only() {
+        if self.session.plane.holds_market_apart() || self.folded.view.is_custody_only() {
             self.folded.market = view::Market::apart();
         }
     }
@@ -2542,7 +2564,7 @@ impl Fold {
         }
 
         let mut transition = Transition { cut, stamp, ops: std::mem::take(&mut self.ops) };
-        if session.plane == SessionPlane::Exact {
+        if session.plane.holds_market_apart() {
             crate::split::exact_only(&mut transition);
         }
         FoldOutcome {

@@ -355,6 +355,14 @@ pub fn plane_dir(tape_dir: &Path, identity: &[u8; 32], plane: codec::Plane) -> P
     store_dir(tape_dir, identity).join(plane_name(plane))
 }
 
+/// The ring one plane's fold publishes on, beside the run's bus ring `ring` (the path every
+/// plane's ring and the run's cells are named from): `semarb-T.ring` gives `semarb-T.custody.ring`
+/// and `semarb-T.catalog.ring`. Each plane's fold has its own steps and chain, so a follower of
+/// one plane never reads another's.
+pub fn plane_ring(ring: &Path, plane: codec::Plane) -> PathBuf {
+    ring.with_extension(format!("{}.ring", plane_name(plane)))
+}
+
 /// The directory a plane's store is kept in, under its build's: the plane's name.
 pub fn plane_name(plane: codec::Plane) -> &'static str {
     match plane {
