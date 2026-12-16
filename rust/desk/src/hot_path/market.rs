@@ -194,6 +194,7 @@ impl Cursor {
             version: source.version,
             cut: source.cut,
             observed_ns: source.stamp.monotonic_ns,
+            observed_wall_ns: source.stamp.wall_ns,
             value,
         }
     }

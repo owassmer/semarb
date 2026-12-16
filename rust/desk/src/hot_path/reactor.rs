@@ -27,6 +27,7 @@ pub struct Change {
     pub version: [u8; 32],
     pub cut: u64,
     pub observed_ns: u64,
+    pub observed_wall_ns: u64,
     pub value: Option<i128>,
 }
 
@@ -44,6 +45,7 @@ pub struct Trigger<'a> {
     /// Arrival of the evidence that opened the current uninterrupted interval
     /// of eligibility. A later in-band refresh must not reset this clock.
     pub crossing_ns: u64,
+    pub crossing_wall_ns: u64,
     pub region: usize,
     pub certificate: [u8; 32],
     pub orders: &'a [(OrderRequest, Authorization)],
@@ -91,6 +93,7 @@ struct Plan {
     reads: Vec<Change>,
     dirty: bool,
     crossing_ns: u64,
+    crossing_wall_ns: u64,
     last_cut: Option<u64>,
     state: State,
 }
@@ -128,6 +131,7 @@ impl Plan {
         emit(Trigger {
             region: self.index,
             crossing_ns: self.crossing_ns,
+            crossing_wall_ns: self.crossing_wall_ns,
             certificate: self.region.certificate,
             orders: &self.region.orders,
             reads: &self.reads,
@@ -204,6 +208,7 @@ impl Reactor {
                     version: c.version,
                     cut: 0,
                     observed_ns: 0,
+                    observed_wall_ns: 0,
                     value: None,
                 });
             }
@@ -215,6 +220,7 @@ impl Reactor {
                 reads,
                 dirty: false,
                 crossing_ns: 0,
+                crossing_wall_ns: 0,
                 last_cut: None,
                 state: State::Armed,
             });
@@ -384,6 +390,7 @@ impl Reactor {
                 // itself stayed inside the band throughout the gap.
                 if !plan.dirty && plan.deadlines.first() <= change.observed_ns {
                     plan.crossing_ns = change.observed_ns;
+                    plan.crossing_wall_ns = change.observed_wall_ns;
                 }
                 plan.deadlines.set(pos, deadline);
                 if !plan.dirty {

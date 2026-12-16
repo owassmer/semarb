@@ -235,11 +235,14 @@ impl TwsConnection {
     /// Apply low-latency order-socket tuning (`TCP_NODELAY`, `TCP_QUICKACK`, `SO_BUSY_POLL`) when
     /// connected over a direct TCP socket (no-op over Unix domain sockets).
     pub fn tune_order_socket(
-        &self,
+        &mut self,
         busy_poll_us: u32,
     ) -> io::Result<Option<crate::tcp::OrderSocketTuning>> {
-        match &self.tcp {
-            Channel::Local(stream) => crate::tcp::tune_order_socket(stream, busy_poll_us).map(Some),
+        match &mut self.tcp {
+            Channel::Local(stream) => {
+                stream.track_orders();
+                crate::tcp::tune_order_socket(stream, busy_poll_us).map(Some)
+            }
             Channel::Forwarded(_) => Ok(None),
         }
     }
@@ -297,7 +300,15 @@ fn write_framed(
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(payload);
     if let Some((probe, stop)) = timed {
-        return probe.send(tcp, &out, stop);
+        return match tcp {
+            Channel::Local(stream) => {
+                let first = stream.sent();
+                let result = probe.send(stream, &out, stop);
+                stream.track_write(first, probe);
+                result
+            }
+            Channel::Forwarded(stream) => probe.send(stream, &out, stop),
+        };
     }
     tcp.write_all(&out)?;
     tcp.flush()

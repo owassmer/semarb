@@ -13,6 +13,18 @@ pub enum WriteOutcome {
     Error,
 }
 
+/// TCP payload range including TLS framing. Kernel software time is on
+/// CLOCK_REALTIME. A raw device timestamp has its own, uncalibrated clock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transmission {
+    pub connection: u64,
+    pub first: u64,
+    pub last: u64,
+    pub software_wall_ns: Option<u64>,
+    pub hardware_raw_ns: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Receipt {
@@ -25,6 +37,9 @@ pub struct Receipt {
     pub write_start_monotonic_ns: u64,
     pub write_end_monotonic_ns: u64,
     pub write_outcome: WriteOutcome,
+    /// Absent for paths with no TCP byte witness, including forwarded Unix writes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transmission: Option<Transmission>,
     /// Explicit null if no complete corresponding response was observed.
     #[serde(deserialize_with = "response")]
     pub response_monotonic_ns: Option<u64>,
@@ -44,6 +59,11 @@ impl Receipt {
             || self.client_order_id.is_empty()
         {
             return Err("invalid order transport schema or identity".into());
+        }
+        if self.transmission.as_ref().is_some_and(|tx| {
+            tx.first > tx.last || tx.software_wall_ns == Some(0) || tx.hardware_raw_ns == Some(0)
+        }) {
+            return Err("invalid TCP byte witness".into());
         }
         if self.write_start_monotonic_ns > self.write_end_monotonic_ns
             || self.response_monotonic_ns.is_some_and(|t| {
@@ -115,6 +135,7 @@ mod tests {
             origin: "venue".into(),
             account: "account".into(),
             client_order_id: "test-order".into(),
+            transmission: None,
             write_start_monotonic_ns: 20,
             write_end_monotonic_ns: 25,
             write_outcome: WriteOutcome::Flushed,

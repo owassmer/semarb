@@ -4690,6 +4690,10 @@ impl Dispatch {
                 origin: origin.clone(),
                 account: account.clone(),
                 client_order_id: client_order_id.clone(),
+                transmission: probe.transmission().map(|tx| intake::transport::Transmission {
+                    connection: tx.connection, first: tx.first, last: tx.last,
+                    software_wall_ns: tx.software_wall_ns, hardware_raw_ns: tx.hardware_raw_ns,
+                }),
                 write_start_monotonic_ns: attempt.start_ns,
                 write_end_monotonic_ns: attempt.end_ns,
                 write_outcome: if attempt.flushed {

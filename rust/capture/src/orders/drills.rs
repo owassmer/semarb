@@ -4570,6 +4570,13 @@ mod plane1_custody_drills {
                     assert_eq!(Some(receipt.intent_seq), intent);
                     assert_eq!(receipt.run_id, run_id);
                     assert_eq!(receipt.write_outcome, intake::transport::WriteOutcome::Flushed);
+                    #[cfg(target_os = "linux")]
+                    {
+                        let tx = receipt.transmission.as_ref().expect("tracked order connection");
+                        assert!(tx.last >= tx.first);
+                        assert!(tx.software_wall_ns.is_some(), "missing final TCP byte stamp");
+                        assert_eq!(tx.hardware_raw_ns, None, "loopback has no NIC clock");
+                    }
                     assert!(trigger_ns <= receipt.write_start_monotonic_ns);
                     assert!(receipt.write_end_monotonic_ns < order.deadline_monotonic_ns);
                     assert!(flush.replace(receipt.write_end_monotonic_ns).is_none());
