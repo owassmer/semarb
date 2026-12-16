@@ -656,6 +656,7 @@ struct EconomicState {
     admissions: Arc<conditional::Selections>,
     menus: desk::outcome::menu::MenuState,
     fills: desk::outcome::fills::FillIndex,
+    rewards: desk::outcome::reward::RewardIndex,
 }
 
 impl EconomicState {
@@ -814,7 +815,9 @@ fn prepare_at(
         active_only = active_only.with(z_laws);
     }
     // Retained reward and adverse fills refer to the same exposure horizon.
-    let (reward_laws, refused) = rewards.laws(view, &scoped, fills, &at_ns)?;
+    let (reward_laws, refused) = rewards.laws(
+        view, &scoped, fills, &at_ns, state.menus.admission(), &mut state.rewards,
+    )?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }

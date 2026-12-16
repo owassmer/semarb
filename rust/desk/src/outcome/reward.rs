@@ -964,8 +964,13 @@ impl Retention {
     }
 }
 
+use super::observation::revisions::{Cursor, Revisions};
+
 type RetentionIndex = std::sync::Arc<BTreeMap<Cohort, Retention>>;
 
+
+mod candidates;
+pub use candidates::RewardIndex;
 
 /// The programs the tape has stated and the counts of what a quote joining the touch retained.
 #[derive(Clone, Default)]
@@ -978,6 +983,7 @@ pub struct Rewards {
     // SHA state immediately before the first empirical kind. Only a change
     // in the declared programs invalidates this ordered v3 prefix.
     program_prefix: std::sync::OnceLock<crate::markout::Sha256>,
+    bindings: std::sync::Arc<Revisions<Key>>,
     of_market: std::sync::Arc<BTreeMap<Key, Vec<Key>>>,
     // Per origin, program and side: the open window of each octave.
     open: BTreeMap<Key, Windows>,
@@ -1064,6 +1070,7 @@ impl Rewards {
         self.program_prefix.take();
         self.programs = Default::default();
         self.of_market = Default::default();
+        self.bindings = Default::default();
         self.refused.clear();
     }
 
@@ -1098,6 +1105,7 @@ impl Rewards {
         self.program_prefix.take();
         self.programs = Default::default();
         self.of_market = Default::default();
+        self.bindings = Default::default();
         self.refused.clear();
         for (agreement, params) in agreements.values() {
             self.read(view, agreement, params);
@@ -1144,6 +1152,7 @@ impl Rewards {
             programs: self.programs.clone(),
             program_prefix: self.program_prefix.clone(),
             of_market: self.of_market.clone(),
+            bindings: self.bindings.clone(),
             open: BTreeMap::new(),
             kinds: self.kinds.clone(),
             retention: self.retention.clone(),
@@ -1376,6 +1385,7 @@ impl Rewards {
             }
         }
         self.program_prefix.take();
+        std::sync::Arc::make_mut(&mut self.bindings).mark(id.clone());
         let listed = std::sync::Arc::make_mut(&mut self.of_market)
             .entry(program.market.clone())
             .or_default();
@@ -1710,6 +1720,8 @@ impl Rewards {
         scoped: &Scoped,
         fills: &super::fills::Fills,
         now: &Q,
+        admission: &super::menu::AdmissionDelta,
+        index: &mut RewardIndex,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
         let per_second = PosQ::whole(PosMag::from_u64(NS_PER_SECOND).ok_or("ns")?);
         let mut horizons: Vec<(u32, Q, f64)> = Vec::new();
@@ -1731,25 +1743,7 @@ impl Rewards {
             book: &'a view::SocketBook,
             walks: BTreeMap<Key, (PosQ, QuotedSide, QuotedSide)>,
         }
-        // Pre-deduplicate candidate passive quotes in exact canonical menu order so
-        // independent markets score in parallel with identical laws and refusal counts.
-        let mut seen = BTreeSet::new();
-        let mut jobs: Vec<(usize, Vec<usize>)> = Vec::new();
-        for (m_idx, menu) in scoped.menus.iter().enumerate() {
-            let mut alts = Vec::new();
-            for &a_idx in menu.alternatives.passive_quotes() {
-                let leg = &menu.alternatives[a_idx].legs[0];
-                if !self.of_market.contains_key(&leg.listing) {
-                    continue;
-                }
-                if seen.insert(super::credal::OrderKey::sized(leg)) {
-                    alts.push(a_idx);
-                }
-            }
-            if !alts.is_empty() {
-                jobs.push((m_idx, alts));
-            }
-        }
+        let jobs = index.jobs(self, scoped, admission);
         let score_batch = |batch: &[(usize, Vec<usize>)]| -> Result<(Vec<Law>, BTreeMap<String, u64>), String> {
             let mut laws = Vec::new();
             let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
@@ -2271,6 +2265,47 @@ mod tests {
     }
 
     #[test]
+    fn reward_candidates_follow_admission_rebinding_forks_and_skipped_cuts() {
+        use crate::outcome::{menu::{ActKind, AdmissionDelta}, tests::decision::one_take};
+        let (mut scoped, _, leg) = one_take(10);
+        let quote = &mut scoped.menus[0].alternatives[1];
+        quote.kind = ActKind::PassiveQuote;
+        quote.legs[0].mode = intake::admission::LimitMode::GTC;
+        let duplicate = quote.clone();
+        scoped.menus[0].alternatives.push(duplicate);
+        let mut rewards = Rewards::default();
+        let mut index = RewardIndex::default();
+        let mut check = |rewards: &Rewards, scoped: &Scoped, revision, parent, changed: &[usize], expected| {
+            let edit = AdmissionDelta {
+                parent, revision, len: scoped.menus.len(), changed: changed.iter().copied().collect(),
+            };
+            let jobs = index.jobs(rewards, scoped, &edit);
+            assert_eq!(jobs, RewardIndex::default().jobs(rewards, scoped, &edit));
+            assert_eq!(jobs, expected);
+        };
+        check(&rewards, &scoped, 1, None, &[0], vec![]);
+        let mut p = program(1000, q(1, 2), Q::zero(), false, None);
+        p.market = leg.listing;
+        rewards.state(market(), p.clone());
+        check(&rewards, &scoped, 2, Some(1), &[], vec![(0, vec![1])]);
+        let mut sibling = rewards.clone();
+        p.market = market();
+        rewards.state(market(), p);
+        check(&rewards, &scoped, 3, Some(2), &[], vec![]);
+        sibling.state(market(), program(500, q(1, 2), Q::zero(), false, None));
+        check(&sibling, &scoped, 4, Some(3), &[], vec![]);
+        let mut p = program(500, q(1, 2), Q::zero(), false, None);
+        p.market = scoped.menus[0].alternatives[1].legs[0].listing.clone();
+        sibling.state(market(), p);
+        check(&sibling, &scoped, 5, Some(4), &[], vec![(0, vec![1])]);
+        scoped.menus[0].alternatives.insert(1, one_take(10).0.menus[0].alternatives[1].clone());
+        check(&sibling, &scoped, 6, Some(5), &[0], vec![(0, vec![2])]);
+        check(&sibling, &scoped, 8, Some(7), &[], vec![(0, vec![2])]);
+        scoped.menus.clear();
+        check(&sibling, &scoped, 9, Some(8), &[], vec![]);
+    }
+
+    #[test]
     fn restatement_removes_only_its_own_trials_and_previous_market_binding() {
         let mut rewards = Rewards::default();
         let mut p = program(1000, q(1, 2), Q::zero(), false, None);
@@ -2730,7 +2765,7 @@ mod checkpoint {
     record!(Window { start_ns, price, tail_price, scores, spread_tier, last_ns, factor, integral, filled });
     record!(Program { market, reward, asset, period, target, discount, max_spread, snapshot_seconds,
         anchor_share, both_sides, side_share, whole_level, minimum_payout, payout_business_days });
-    record!(Rewards { rules, waiting, programs, of_market, open, kinds, first_print_ns, refused; derive program_prefix, retention });
+    record!(Rewards { rules, waiting, programs, of_market, open, kinds, first_print_ns, refused; derive program_prefix, retention, bindings });
 
     impl Store for Period {
         fn save(&self, out: &mut impl Write) -> io::Result<()> {

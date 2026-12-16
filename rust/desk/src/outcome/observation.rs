@@ -61,6 +61,7 @@ mod commitment;
 mod delta;
 mod drivers;
 mod graph;
+pub(super) mod revisions;
 mod maintenance;
 mod overlay;
 mod plans;
