@@ -429,7 +429,7 @@ pub(super) mod decision {
 
     /// A read of the take: filled and paid 0.90, filled and unpaid 0.05, unfilled and paid
     /// 0.03, unfilled and unpaid 0.02, within 1/100 in total variation.
-    fn edge(leg: &Leg) -> CredalSet {
+    pub(in crate::outcome) fn edge(leg: &Leg) -> CredalSet {
         let read = JointRead {
             cut: 1,
             orders: vec![OrderRef::of(leg)],

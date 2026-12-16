@@ -8,7 +8,7 @@ use super::{
 use desk::hot_path::market::{Bindings, Dependency, Input, Publication, Source};
 use desk::outcome::{
     credal::Law,
-    joint::{Joint, LawBook, PricingCut, SearchBudget},
+    joint::{Joint, LawBook, PricingCut, Refinement, SearchBudget},
     observation::ConditionalLaw,
 };
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,7 @@ pub(super) struct Pricing<'a> {
     pub change: Option<Arc<Change>>,
     pub expiry: Option<Instant>,
     pub replay_after: Option<usize>,
+    pub replay_refined: bool,
     pub selection_limit: Option<usize>,
     pub interrupted_branches: Vec<usize>,
     pub repriced_branches: BTreeMap<usize, usize>,
@@ -98,6 +99,7 @@ impl Pricing<'_> {
             SearchBudget {
                 duration: self.expiry.map(remaining),
                 interrupt: Some(Arc::clone(&auction.stop)),
+                replay_refined: index.is_none() && self.replay_refined,
                 replay_after: match index {
                     Some(id) => self.repriced_branches.get(&id).copied(),
                     None => self.replay_after,
@@ -560,15 +562,24 @@ fn hold(priced: &mut Priced) {
 // returned result can proceed to the decision WAL.
 pub(super) fn valuation(
     concurrent: bool,
-    run: impl FnOnce(&std::sync::mpsc::Sender<Result<Made, String>>) -> Result<(), String>
+    run: impl FnOnce(&std::sync::mpsc::Sender<Result<Made, String>>) -> Result<Option<Refinement>, String>
         + Send
         + 'static,
 ) -> super::Valuation {
     Box::new(move || {
         let (tx, rx) = std::sync::mpsc::channel();
         let execute = move || {
-            if let Err(reason) = run(&tx) {
-                let _ = tx.send(Err(reason));
+            match run(&tx) {
+                Ok(Some(job)) => {
+                    drop(tx);
+                    if let Err(reason) = job.run() {
+                        eprintln!("global refinement failed: {reason}");
+                    }
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    let _ = tx.send(Err(reason));
+                }
             }
         };
         if concurrent {
@@ -1253,6 +1264,7 @@ fn run(
                                 Some(law),
                             )?;
                             let priced = Priced {
+                                refined: false,
                                 joint: residual,
                                 decision,
                                 rates: rates.clone(),

@@ -37,6 +37,8 @@ mod exposure;
 use exposure::ExposureIndex;
 pub use exposure::ExposureKey;
 mod fast;
+mod refinement;
+pub use refinement::Refinement;
 
 use super::{
     credal::{CredalSet, Law, Part},
@@ -1535,6 +1537,7 @@ pub struct FundingState {
     geometry: std::sync::Mutex<Option<Arc<Geometry>>>,
     incidence: incidence::Cache,
     comparison: std::sync::Mutex<Option<Arc<Comparison>>>,
+    improvement: Arc<refinement::Work>,
 }
 
 /// A new native batch can compile to the same optimization problem. Save
@@ -1549,6 +1552,8 @@ struct Comparison {
     eligible: Vec<bool>,
     goal: Goal,
     decision: Decision,
+    superseded: Arc<AtomicBool>,
+    refined: OnceLock<Option<Decision>>,
 }
 
 impl Comparison {
@@ -2905,6 +2910,8 @@ pub fn decide_remaining(
 
 /// A decision under the rate each pool's capital earns, found with it.
 pub struct Priced {
+    /// First active comparison used a completed global refinement.
+    pub refined: bool,
     pub joint: Joint,
     pub decision: Decision,
     /// The rate, per second, each pool's flows were discounted at in `joint`.
@@ -3094,6 +3101,7 @@ pub fn decide_priced_with_interrupt(
             duration: search_budget,
             interrupt,
             replay_after: force_budget_hit.then_some(0),
+            replay_refined: false,
         },
     )
 }
@@ -3105,6 +3113,8 @@ pub struct SearchBudget {
     pub duration: Option<Duration>,
     pub interrupt: Option<Arc<AtomicBool>>,
     pub replay_after: Option<usize>,
+    /// Cold replay must solve the indicated goal without a timing race.
+    pub replay_refined: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3151,7 +3161,8 @@ impl PricingCut<'_> {
     ) -> Result<Priced, String> {
         let scoped = self.scoped;
         let bankroll = self.bankroll;
-        let SearchBudget { duration: search_budget, interrupt, replay_after } = control;
+        let SearchBudget { duration: search_budget, interrupt, replay_after, replay_refined } = control;
+        let mut refined = false;
         let deadline = search_budget.map(|b| Instant::now() + b);
         let budget = Budget { deadline, interrupt: interrupt.as_deref() };
         let mut rates = base.clone();
@@ -3191,10 +3202,16 @@ impl PricingCut<'_> {
             // shadow repricing and residual reservations have their own K or rows.
             let reusable = self.state.filter(|_| searches == 0 && !joint.columns.is_empty()
                 && self.family.as_ref().is_some_and(|family| std::ptr::eq(family.active, credal)));
-            let solve = || proposer::factored::with_interrupt(interrupt.clone(), || {
-                fast::decide_exact(&joint, sleeves, col_sleeves, deadline, goal, None)
+            let solve = |target| proposer::factored::with_interrupt(interrupt.clone(), || {
+                fast::decide_exact(&joint, sleeves, col_sleeves, deadline, target, None)
             });
-            let decision = if let Some(state) = reusable {
+            let decision = if replay_refined && searches == 0 {
+                if reusable.is_none() || deadline.is_some() || goal != Goal::Publish {
+                    return Err("refinement requires an active untimed replay".into());
+                }
+                refined = true;
+                solve(Goal::CloseGap)?
+            } else if let Some(state) = reusable {
                 let eligible: Vec<_> = col_sleeves.iter().map(|&s| sleeves.is_active(s)).collect();
                 let slot = || state.comparison.lock().map_err(|_| "comparison state poisoned");
                 // A competing or interrupted solve cannot withdraw a completed
@@ -3214,11 +3231,16 @@ impl PricingCut<'_> {
                     if budget.check().is_err() {
                         break;
                     }
-                    let mut decision = saved.decision.clone();
+                    let upgrade = deadline.and_then(|_| saved.refined.get()).and_then(Option::as_ref);
+                    refined = upgrade.is_some();
+                    let mut decision = match upgrade {
+                        Some(better) => better.clone(),
+                        None => saved.decision.clone(),
+                    };
                     decision.refusals.clone_from(&joint.refusals);
                     decision
                 } else {
-                    let decision = solve()?;
+                    let decision = solve(goal)?;
                     if !decision.timed_out {
                         let certificate = Arc::new(Comparison {
                             version: joint.version.clone(),
@@ -3229,13 +3251,18 @@ impl PricingCut<'_> {
                             eligible,
                             goal,
                             decision: decision.clone(),
+                            superseded: Arc::default(),
+                            refined: OnceLock::new(),
                         });
-                        let _retired = slot()?.replace(certificate);
+                        let retired = slot()?.replace(certificate);
+                        if let Some(old) = retired {
+                            old.superseded.store(true, Ordering::Release);
+                        }
                     }
                     decision
                 }
             } else {
-                solve()?
+                solve(goal)?
             };
             if decision.timed_out {
                 break;
@@ -3248,6 +3275,7 @@ impl PricingCut<'_> {
                         last
                     }
                     None => Priced {
+                        refined,
                         joint,
                         decision,
                         rates,
@@ -3258,6 +3286,7 @@ impl PricingCut<'_> {
             taken.push(decision.units.clone());
             let raise = binding_rates(&joint, &decision, bankroll)?;
             let current = Priced {
+                refined,
                 joint,
                 decision,
                 rates: rates.clone(),
@@ -3289,6 +3318,7 @@ impl PricingCut<'_> {
         };
         let joint = assemble(&unevaluated, bankroll, &CredalSet::vacuous(), base)?;
         Ok(Priced {
+            refined: false,
             decision: fast::timed_out_decision(&joint),
             joint,
             rates,

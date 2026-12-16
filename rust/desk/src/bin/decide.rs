@@ -565,6 +565,7 @@ use intake::execution::{Issuance, PolicyCursor};
 struct EvidenceRef<'a> {
     cursor: Option<PolicyCursor>,
     selection_limit: Option<usize>,
+    replay_refined: bool,
     interrupted_branches: Vec<usize>,
     repriced_branches: BTreeMap<usize, usize>,
     market: Option<market::Read>,
@@ -589,6 +590,7 @@ impl Evidence {
         EvidenceRef {
             cursor: None,
             selection_limit: None,
+            replay_refined: false,
             interrupted_branches: Vec::new(),
             repriced_branches: BTreeMap::new(),
             market: None,
@@ -860,6 +862,7 @@ fn prepare_at(
     let admissions = Arc::clone(&state.admissions);
     let cursor = evidence.cursor;
     let selection_limit = evidence.selection_limit;
+    let replay_refined = evidence.replay_refined;
     let interrupted_branches = evidence.interrupted_branches;
     let repriced_branches = evidence.repriced_branches;
     let mut ev_obj = json!({
@@ -955,6 +958,7 @@ fn prepare_at(
             &fill_laws,
             &active_only.laws,
         );
+        let mut improvement = None;
         conditional::publish(conditional::Pricing {
                 funding: &funding,
                 scoped: &scoped,
@@ -964,6 +968,7 @@ fn prepare_at(
                 listings: &listings,
                 admissions: &admissions,
                 selection_limit,
+                replay_refined,
                 interrupted_branches,
                 repriced_branches,
                 rates: &rates,
@@ -978,7 +983,7 @@ fn prepare_at(
                 issued, menu, chain, cut, deadline_monotonic_ns,
             }, |bundle| {
                 let conditional::Bundle { priced, mut requests, mut sleeve_orders, mut branches, acts, active, interrupted, repriced, selection_limit, displaced } = bundle;
-                let Priced { joint, decision, rates: priced, searches } = priced;
+                let Priced { refined, joint, decision, rates: priced, searches } = priced;
                 let t2 = Instant::now();
                 let t3 = t2;
                 let timing = json!({
@@ -1009,6 +1014,9 @@ fn prepare_at(
                     &joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests,
                 );
                 record["economics"] = economics(&joint, &decision, &bankroll, &requests[..active], &incentives, &by_engine, &amounts)?;
+                if refined {
+                    ev_obj["refined_active"] = json!(true);
+                }
                 if let Some(limit) = selection_limit {
                     ev_obj["selection_limit"] = json!(limit);
                 }
@@ -1106,8 +1114,15 @@ fn prepare_at(
                     equity,
                     at_ns,
                     timing,
-                })).map_err(|_| "policy receiver stopped".to_string())
-        })
+                })).map_err(|_| "policy receiver stopped".to_string())?;
+                // Only detached live or timed shadow work may improve a
+                // published solution. Replay follows the recorded goal.
+                if let Some(end) = expiry.filter(|_| concurrent && !decision.timed_out && !refined) {
+                    improvement = funding.refinement(end)?;
+                }
+                Ok(())
+        })?;
+        Ok(improvement)
     })))
 }
 
@@ -1938,6 +1953,7 @@ impl Tally {
         Ok(EvidenceRef {
             cursor: None,
             selection_limit: None,
+            replay_refined: false,
             interrupted_branches: Vec::new(),
             repriced_branches: BTreeMap::new(),
             market: None,
@@ -2729,6 +2745,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         };
         let changed_market = market.drain(&mut follower, &mut tally)?;
         wake.pending |= changed_market;
+        wake.pending |= economic.funding.take_improvement();
         // Index actual new receipts while solving or awaiting custody.
         // The old snapshot still owns its priced inputs and issuance chain.
         // Draining here neither consumes a wake nor advances the WAL read.
@@ -3327,6 +3344,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let mut priced_evidence = evidence.as_ref();
             priced_evidence.cursor = Some(serde_json::from_value(recorded["issuance"]["cursor"].clone())
                 .map_err(|e| format!("invalid issuance cursor: {e}"))?);
+            priced_evidence.replay_refined = recorded["evidence"].get("refined_active") == Some(&Value::Bool(true));
             priced_evidence.selection_limit = recorded["evidence"].get("selection_limit")
                 .map(|n| serde_json::from_value(n.clone())).transpose().map_err(|e| e.to_string())?;
             if let Some(repriced) = recorded["evidence"].get("repriced_branches") {
@@ -4701,6 +4719,7 @@ mod tests {
                 rates: &rates,
                 contingent,
                 selection_limit: None,
+                replay_refined: false,
                 interrupted_branches: interrupted_branches.clone(),
                 repriced_branches: repriced.clone(),
                 sleeves: &SleeveLedger::new(),
