@@ -282,6 +282,27 @@ type Applicable = BTreeMap<String, BTreeMap<Vec<Slot>, Vec<Program>>>;
 /// it (a number's first numeral, an outcome's own text).
 type Written = (String, Coordinate, Range<usize>);
 
+/// Coordinate kinds in slot order. The port names a listing supplies depend on
+/// these kinds alone, independent of values, aliases and issuer labels.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct PortLayout(Vec<bool>);
+
+impl PortLayout {
+    fn of(written: &[Written]) -> Self {
+        Self(written.iter().map(|(_, value, _)| matches!(value, Coordinate::Number(_))).collect())
+    }
+
+    fn offered(&self) -> BTreeMap<String, Port> {
+        let mut offered = ports(self.0.len());
+        offered.retain(|_, port| match *port {
+            Port::Stated => true,
+            Port::Slot(k) | Port::LessSlot(k) => self.0[k],
+            Port::IsSlot(k) => !self.0[k],
+        });
+        offered
+    }
+}
+
 impl Read {
     fn layer(&self) -> String {
         self.layer.clone()
@@ -852,6 +873,8 @@ struct Construction {
     space: Option<VersionSpace>,
     unexplained: Option<String>,
     members: BTreeSet<ClaimKey>,
+    /// Names alone need not distinguish word slots from numeric ones.
+    offers: BTreeMap<PortLayout, usize>,
     /// The numerals every listing of it writes, by their bytes: the only literals its programs
     /// may use. A number that differs from one listing to the next (a date, a strike) is never a
     /// literal.
@@ -973,13 +996,7 @@ impl Listed {
     }
 
     fn offered(&self) -> BTreeMap<String, Port> {
-        let mut offered = ports(self.written.len());
-        offered.retain(|_, port| match *port {
-            Port::Stated => true,
-            Port::Slot(k) | Port::LessSlot(k) => matches!(self.written[k].1, Coordinate::Number(_)),
-            Port::IsSlot(k) => matches!(self.written[k].1, Coordinate::Word(_)),
-        });
-        offered
+        PortLayout::of(&self.written).offered()
     }
 
     /// The whole-page edge contains the entire bound program. Equality of readings therefore
@@ -2392,10 +2409,9 @@ impl SystemOne {
         }
     }
 
-    /// A construction offers the same named ports on every member. If the
-    /// ordered programs that fit those ports stand, alias elimination yields
-    /// the same readings on each member. Changes to the member itself already
-    /// restate its own clause, independently of the issuer's alternatives.
+    /// Compare the ordered issuer programs separately for each actual set of
+    /// offered ports. If that sequence stands, alias elimination gives the
+    /// same readings. A member change already restates its own clause.
     fn changed_readings(
         &self,
         pool: &str,
@@ -2415,19 +2431,24 @@ impl SystemOne {
             if !c.programs().is_empty() {
                 continue;
             }
-            let Some(listed) = c.members.iter().find_map(|m| self.listings.get(m)) else {
-                continue;
-            };
-            let offered = listed.offered();
-            let fits = |(_, need): &&(&Program, BTreeSet<&str>)| {
-                need.iter().all(|port| offered.contains_key(*port))
-            };
-            if old.iter().filter(fits).eq(new.iter().filter(fits)) {
+            let mut changed = BTreeSet::new();
+            for layout in c.offers.keys() {
+                let offered = layout.offered();
+                let fits = |(_, need): &&(&Program, BTreeSet<&str>)| {
+                    need.iter().all(|port| offered.contains_key(*port))
+                };
+                if old.iter().filter(fits).ne(new.iter().filter(fits)) {
+                    changed.insert(layout);
+                }
+            }
+            if changed.is_empty() {
                 continue;
             }
             for m in &c.members {
                 if let Some(l) = self.listings.get(m) {
-                    touched.insert(l.read.clause()?);
+                    if changed.len() == c.offers.len() || changed.contains(&PortLayout::of(&l.written)) {
+                        touched.insert(l.read.clause()?);
+                    }
                 }
             }
         }
@@ -2927,6 +2948,7 @@ impl SystemOne {
             self.changing(&previous.construction);
             if let Some(c) = self.constructions.get_mut(&previous.construction) {
                 c.members.remove(claim);
+                count(&mut c.offers, PortLayout::of(&previous.written), false);
                 if c.contradicted.remove(claim) {
                     for m in &c.members {
                         if let Some(l) = self.listings.get(m) {
@@ -2993,6 +3015,7 @@ impl SystemOne {
                     space: None,
                     unexplained: None,
                     members: BTreeSet::new(),
+                    offers: BTreeMap::new(),
                     literals: None,
                     trials: BTreeMap::new(),
                     contradicted: BTreeSet::new(),
@@ -3010,6 +3033,7 @@ impl SystemOne {
                 .get_mut(&construction)
                 .ok_or("a construction just made")?;
             c.members.insert(claim.clone());
+            count(&mut c.offers, PortLayout::of(&written), true);
             let shared_literals = match &c.literals {
                 Some(prev) => prev.intersection(&numerals).cloned().collect(),
                 None => numerals,
@@ -4316,5 +4340,85 @@ fn by_mag(a: &Mag, b: &Mag) -> Ordering {
         Cmp::Less => Ordering::Less,
         Cmp::Equal => Ordering::Equal,
         Cmp::Greater => Ordering::Greater,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::name::{Quantity, Scoped};
+
+    #[test]
+    fn issuer_program_changes_reach_only_members_offering_the_required_ports() -> Result<(), String> {
+        let recorded = include_bytes!("../../tests/fixtures/kalshi_kxhighny_markets_reply.json");
+        let events = codec::declared_frame("kalshi", "rest/markets", "", 1, recorded)
+            .expect("recorded markets");
+        let fold = |events: &[Event]| -> Result<SystemOne, String> {
+            let mut view = view::Folded::default();
+            let mut one = SystemOne::new("mixed ports")?;
+            let mut apply = |events: &[Event]| -> Result<(), String> {
+                let seq = view.cut_u64();
+                let stamp = view::Stamp { monotonic_ns: seq, wall_ns: 1_797_134_400_000_000_000 };
+                for event in events {
+                    view.apply(seq, stamp, event);
+                }
+                one.apply_transition(&view, events)
+            };
+            let dir = codec::terms::locate_sources_dir().expect("declarations");
+            for f in codec::provenance::load_scoped_bundle(&dir, |_| false).expect("sources").frames {
+                apply(&codec::declared_frame(&f.origin, &f.channel, "", 1, &f.payload).expect("declaration"))?;
+            }
+            apply(events)?;
+            Ok(one)
+        };
+        // In one day's buckets the first two outcomes are named by the
+        // subtitle, the other two by the numeric floor in the same subtitle.
+        // Both kinds of parameter legitimately have the same code.
+        let mut rows = Vec::new();
+        for code in ["KXHIGHNY-26DEC01-B44.5", "KXHIGHNY-26DEC01-B46.5",
+                     "KXHIGHNY-26DEC01-B48.5", "KXHIGHNY-26DEC01-B50.5"] {
+            rows.push(events.iter().find(|event| {
+                matches!(event, Event::ListingDeclared { listing, .. } if listing.id().code() == code.as_bytes())
+            }).ok_or("recorded bucket")?.clone());
+        }
+        for (i, event) in rows.iter_mut().enumerate() {
+            let Event::ListingDeclared { params, .. } = event else { unreachable!() };
+            params.retain_mut(|p| {
+                if !matches!(p.value, ParamValue::Scalar { .. }) {
+                    return true;
+                }
+                if i < 2 || p.quantity.id().code() != b"floor strike" {
+                    return false;
+                }
+                p.quantity = Quantity::of(Scoped::of(b"term", b"yes_sub_title"));
+                true
+            });
+        }
+        let mut one = fold(&rows)?;
+        let (name, family) = one.constructions.iter().find(|(_, c)| c.members.len() == 4)
+            .ok_or("one four-member construction")?;
+        assert_eq!(one.constructions[name].coordinates, ["yes_sub_title"]);
+        assert_eq!(family.offers.len(), 2);
+        let pool = family.pool.clone();
+        let learned = fold(&events)?;
+        let offered = PortLayout(vec![true]).offered();
+        let numeric = learned.pool_programs[&pool].iter().map(|(g, _)| g).find(|g| {
+            let need = g.ports();
+            need.iter().all(|port| offered.contains_key(*port))
+                && (need.contains("slot0") || need.contains("underlying-slot0"))
+        }).ok_or("numeric tail program")?.clone();
+        let expected: BTreeSet<_> = one.listings.values()
+            .filter(|l| l.offered().contains_key("slot0"))
+            .map(|l| l.read.clause()).collect::<Result<_, _>>()?;
+        assert_eq!(expected.len(), 2);
+        let mut changed = BTreeSet::new();
+        one.pool_programs.insert(pool.clone(), vec![(numeric.clone(), 1)]);
+        one.changed_readings(&pool, &[], &mut changed)?;
+        assert!(changed == expected);
+        changed.clear();
+        one.pool_programs.insert(pool.clone(), Vec::new());
+        one.changed_readings(&pool, &[numeric], &mut changed)?;
+        assert!(changed == expected);
+        Ok(())
     }
 }
