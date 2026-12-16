@@ -4125,7 +4125,8 @@ mod tests {
             assert!(resumed_feed.drain(&mut after, &mut continued)?);
             assert!(continued.reset_market);
             let restarted = resumed_feed.verify(&continued, &read, &mut market::ReplaySlots::default());
-            assert!(restarted.as_ref().is_err_and(|e| e.starts_with("market event history differs")), "{restarted:?}");
+            let Err(why) = &restarted else { panic!("a restored reader cited the uninterrupted change history") };
+            assert_eq!(why.rsplit_once(" at ").map(|(what, _)| what), Some("market event history differs"));
             let (mut uninterrupted, mut restored) = (Vec::new(), Vec::new());
             follower.folded().market.encode(&mut uninterrupted);
             after.folded().market.encode(&mut restored);
