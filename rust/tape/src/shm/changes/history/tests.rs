@@ -511,5 +511,5 @@ fn the_window_keeps_recent_history_without_any_holder() {
     for at in (floor..20).step_by(2) {
         Journal::at(&tape.0, 34).recorded(at, &mut ordered).unwrap();
     }
-    assert!(floor >= 2 && floor <= 14, "released through {floor}");
+    assert!((2..=14).contains(&floor), "released through {floor}");
 }
