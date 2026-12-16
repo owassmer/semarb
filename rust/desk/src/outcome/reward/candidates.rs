@@ -14,6 +14,8 @@ pub struct RewardIndex {
     batches: BTreeMap<usize, Vec<(usize, Key)>>,
     quotes: BTreeMap<Key, BTreeSet<Position>>,
     eligible: BTreeSet<Position>,
+    pub(super) counts: Option<std::sync::Arc<BTreeMap<super::Kind, super::Count>>>,
+    pub(super) retained_searches: usize,
     pub(super) scores: BTreeMap<(String, Key), Vec<super::Scored>>,
     pub(super) anchors: BTreeMap<(usize, Key), std::sync::Arc<super::AnchorPair>>,
 }

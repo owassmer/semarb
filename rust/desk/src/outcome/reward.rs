@@ -944,7 +944,7 @@ pub struct Kind {
 }
 
 /// What has been counted of one kind.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Count {
     /// Its order of first appearance: its share of the risk, fixed when it appears.
     pub first: u64,
@@ -1116,7 +1116,7 @@ fn share_rate(pool: &Q, mine: &Q, others: &Q) -> Result<Q, String> {
     })
 }
 
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(PartialEq, Eq)]
 struct QuoteRate {
     id: Key,
     program: Program,
@@ -1133,6 +1133,35 @@ struct Scored {
     levels: std::sync::Arc<(view::Ladder, view::Ladder)>,
     rates: Vec<QuoteRate>,
     payout: Option<(Q, Q, Q)>,
+    binding: Binding,
+    reserve: Q,
+    contact: Option<Q>,
+    left: Option<Q>,
+    winner: Option<Horizon>,
+}
+
+// Keep a weak reference so edits via Arc::make_mut and allocator reuse
+// cannot alias the immutable leg whose reserve was certified.
+struct Binding(super::menu::BatchId, usize);
+
+#[cfg(test)]
+impl PartialEq for Binding {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0) && self.1 == other.1
+    }
+}
+
+impl Scored {
+    // For a single paying program, shortening its remaining time only
+    // removes choices. The objective of each surviving horizon is unchanged.
+    // Payout release time is not in the objective and is always refreshed.
+    fn retains(&self, rate: &QuoteRate, left: &Q) -> bool {
+        self.rates.as_slice() == std::slice::from_ref(rate)
+            && self.left.as_ref().is_some_and(|prior| prior.compare(left) != Cmp::Less)
+            && self.winner.as_ref().is_none_or(|best| {
+                best.seconds.compare(left) != Cmp::Greater && best.clears(rate, left)
+            })
+    }
 }
 
 #[derive(Default)]
@@ -1140,8 +1169,12 @@ struct Scoring {
     scores: Vec<Scored>,
     visited: usize,
     unchanged: usize,
+    searches: usize,
+    retained: usize,
 }
 
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 struct Horizon {
     rate: Q,
     lower: Q,
@@ -1151,7 +1184,18 @@ struct Horizon {
     release: Option<Q>,
 }
 
+fn clears_minimum(rate: &Q, accrued: &Q, left: &Q, minimum: &Q) -> bool {
+    !minimum.is_positive() || sign_of_sum([
+        (Sign::Pos, &[rate, accrued, left]),
+        (Sign::Neg, &[minimum]),
+    ]) != Cmp::Less
+}
+
 impl Horizon {
+    fn clears(&self, rate: &QuoteRate, left: &Q) -> bool {
+        clears_minimum(&rate.rate, &self.lower, left, &rate.program.minimum_payout)
+    }
+
     fn compare(&self, other: &Self, reserve: &Q) -> Cmp {
         sign_of_sum([
             (Sign::Pos, &[&self.lower, &self.rate, &self.seconds]),
@@ -1881,6 +1925,9 @@ impl Rewards {
         let jobs = index.jobs(self, scoped, admission);
         type BatchOutcome = Result<(Vec<Law>, BTreeMap<String, u64>, Scoring), String>;
         let prior = &index.scores;
+        let same_counts = index.counts.as_ref().is_some_and(|old|
+            Arc::ptr_eq(old, &self.kinds) || *old == self.kinds
+        );
         let score_batch = |batch: &[(usize, Vec<usize>)]| -> BatchOutcome {
             let mut scoring = Scoring::default();
             let mut laws = Vec::new();
@@ -1930,12 +1977,20 @@ impl Rewards {
                         book.asks.first().as_ref().map(|l| &l.price),
                         &tick,
                     );
-                    let mut reserve = Q::zero();
-                    for p in leg.reserve()? {
-                        if p.amount.is_negative() {
-                            reserve = reserve.add(&p.amount.neg());
+                    let binding = Binding(menu.alternatives.identity(), a_idx);
+                    let reserve = if let Some(old) = previous.filter(|old|
+                        old.binding.0.ptr_eq(&binding.0) && old.binding.1 == binding.1
+                    ) {
+                        old.reserve.clone()
+                    } else {
+                        let mut amount = Q::zero();
+                        for p in leg.reserve()? {
+                            if p.amount.is_negative() {
+                                amount = amount.add(&p.amount.neg());
+                            }
                         }
-                    }
+                        amount
+                    };
                     // Per program active now where `leg.limit` earns positive score (`m > 0`, covering
                     // both anchor and `#2869` ceil-to-cent reserve-optimal prices): what the whole
                     // quote earns per second at full retention, the seconds left, and its payout lag.
@@ -2010,92 +2065,107 @@ impl Rewards {
                         continue;
                     }
                     let tail_price = is_tail_price(&leg.limit, &tick);
-                    let printed = fills.contact(view, leg, menu.at);
-                    let mut best: Option<Horizon> = None;
-                    for (octave, seconds, hours) in &horizons {
-                        if active
-                            .iter()
-                            .all(|(_, _, left, _)| left.compare(seconds) == Cmp::Less)
-                        {
-                            break;
-                        }
-                        let kind = Kind {
-                            origin: leg.origin.clone(),
-                            buy,
-                            octave: *octave,
-                            tail_price,
-                            spread_tier: spread,
-                        };
-                        let (adverse, retention) = match confidence.entry(kind) {
-                            std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
-                            std::collections::btree_map::Entry::Vacant(entry) => {
-                                let kind = entry.key();
-                                let group = self.retention.get(&kind.cohort());
-                                let cohort = match group {
-                                    Some(group) => group.total,
-                                    None => Trials::default(),
-                                };
-                                let (local, windows, fills) = match self.kinds.get(kind) {
-                                    Some(count) => {
-                                        let local = group.and_then(|g| g.spreads.get(&kind.spread_tier))
-                                            .ok_or("reward window absent from retention index")?;
-                                        (*local, count.windows, count.filled)
-                                    }
-                                    None => (Trials::default(), 0, 0),
-                                };
-                                let adverse = up(adverse_contact(kind.tail_price, *hours, windows, fills));
-                                let retention = down(local.band(cohort.siblings(local, RETENTION)).0);
-                                entry.insert((adverse, retention)).clone()
-                            }
-                        };
-                        // Any contact depletes retained credit. The same
-                        // public flow that can fill a passive quote must also
-                        // widen its adverse execution envelope.
-                        let fill_most = match printed {
-                            Some(contact) => adverse.max(&up(contact.any)),
-                            None => adverse,
-                        };
-                        let accrued = Q::one().sub(&fill_most).mul(&retention);
-                        let mut total_rate = Q::zero();
-                        let mut asset: Option<Key> = None;
-                        let mut release: Option<Q> = Some(Q::zero());
-                        for (program, rate, left, credited) in &active {
-                            if left.compare(seconds) == Cmp::Less {
-                                continue;
-                            }
-                            if sign_of_sum([
-                                (Sign::Pos, &[rate, &accrued, left]),
-                                (Sign::Neg, &[&program.minimum_payout]),
-                            ]) == Cmp::Less
+                    let contact = fills.contact(view, leg, menu.at).map(|p| up(p.any));
+                    let single = match active.as_slice() {
+                        [(_, _, left, credited)] => Some((left, credited)),
+                        _ => None,
+                    };
+                    let retained = single.and_then(|(left, credited)| {
+                        previous.filter(|old| same_counts && old.contact == contact
+                            && old.reserve == reserve && old.retains(&rates[0], left))
+                            .map(|old| old.winner.clone().map(|mut winner| {
+                                winner.release.clone_from(credited);
+                                winner
+                            }))
+                    });
+                    let best = if let Some(best) = retained {
+                        scoring.retained += 1;
+                        best
+                    } else {
+                        scoring.searches += 1;
+                        let mut best: Option<Horizon> = None;
+                        for (octave, seconds, hours) in &horizons {
+                            if active
+                                .iter()
+                                .all(|(_, _, left, _)| left.compare(seconds) == Cmp::Less)
                             {
-                                continue;
+                                break;
                             }
-                            match &asset {
-                                Some(a) if a != &program.asset => continue,
-                                Some(_) => {}
-                                None => asset = Some(program.asset.clone()),
-                            }
-                            total_rate = total_rate.add(rate);
-                            release = match (release, credited) {
-                                (Some(a), Some(b)) => Some(a.max(b)),
-                                (None, _) | (_, None) => None,
+                            let kind = Kind {
+                                origin: leg.origin.clone(),
+                                buy,
+                                octave: *octave,
+                                tail_price,
+                                spread_tier: spread,
                             };
+                            let (adverse, retention) = match confidence.entry(kind) {
+                                std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+                                std::collections::btree_map::Entry::Vacant(entry) => {
+                                    let kind = entry.key();
+                                    let group = self.retention.get(&kind.cohort());
+                                    let cohort = match group {
+                                        Some(group) => group.total,
+                                        None => Trials::default(),
+                                    };
+                                    let (local, windows, fills) = match self.kinds.get(kind) {
+                                        Some(count) => {
+                                            let local = group.and_then(|g| g.spreads.get(&kind.spread_tier))
+                                                .ok_or("reward window absent from retention index")?;
+                                            (*local, count.windows, count.filled)
+                                        }
+                                        None => (Trials::default(), 0, 0),
+                                    };
+                                    let adverse = up(adverse_contact(kind.tail_price, *hours, windows, fills));
+                                    let retention = down(local.band(cohort.siblings(local, RETENTION)).0);
+                                    entry.insert((adverse, retention)).clone()
+                                }
+                            };
+                            // Any contact depletes retained credit. The same
+                            // public flow that can fill a passive quote must also
+                            // widen its adverse execution envelope.
+                            let fill_most = match &contact {
+                                Some(bound) => adverse.max(bound),
+                                None => adverse,
+                            };
+                            let accrued = Q::one().sub(&fill_most).mul(&retention);
+                            let mut total_rate = Q::zero();
+                            let mut asset: Option<Key> = None;
+                            let mut release: Option<Q> = Some(Q::zero());
+                            for (program, rate, left, credited) in &active {
+                                if left.compare(seconds) == Cmp::Less {
+                                    continue;
+                                }
+                                if !clears_minimum(rate, &accrued, left, &program.minimum_payout) {
+                                    continue;
+                                }
+                                match &asset {
+                                    Some(a) if a != &program.asset => continue,
+                                    Some(_) => {}
+                                    None => asset = Some(program.asset.clone()),
+                                }
+                                total_rate = total_rate.add(rate);
+                                release = match (release, credited) {
+                                    (Some(a), Some(b)) => Some(a.max(b)),
+                                    (None, _) | (_, None) => None,
+                                };
+                            }
+                            let Some(asset) = asset else {
+                                continue;
+                            };
+                            let candidate = Horizon {
+                                rate: total_rate,
+                                lower: accrued,
+                                seconds: seconds.clone(),
+                                fill: fill_most,
+                                asset,
+                                release,
+                            };
+                            if best.as_ref().is_none_or(|b| candidate.compare(b, &reserve) == Cmp::Greater) {
+                                best = Some(candidate);
+                            }
                         }
-                        let Some(asset) = asset else {
-                            continue;
-                        };
-                        let candidate = Horizon {
-                            rate: total_rate,
-                            lower: accrued,
-                            seconds: seconds.clone(),
-                            fill: fill_most,
-                            asset,
-                            release,
-                        };
-                        if best.as_ref().is_none_or(|b| candidate.compare(b, &reserve) == Cmp::Greater) {
-                            best = Some(candidate);
-                        }
-                    }
+                        best
+                    };
                     let payout = best.as_ref().map(|winner| {
                         let saved = previous.and_then(|old| old.payout.as_ref())
                             .filter(|(rate, seconds, _)| rate == &winner.rate && seconds == &winner.seconds);
@@ -2107,6 +2177,7 @@ impl Rewards {
                     });
                     scoring.scores.push(Scored {
                         order: order.clone(), tick, levels: levels.clone(), rates, payout: payout.clone(),
+                        binding, reserve, contact, left: single.map(|(left, _)| left.clone()), winner: best.clone(),
                     });
                     let Some(best) = best else {
                         refuse("reward: at its bounded rate the period's end is short of the minimum payout");
@@ -2163,12 +2234,16 @@ impl Rewards {
         let mut next = BTreeMap::new();
         let mut visited = 0;
         let mut unchanged = 0;
+        let mut searches = 0;
+        let mut retained = 0;
         for chunk in results {
             let (chunk_laws, chunk_refusals, scoring) = chunk?;
             laws.extend(chunk_laws);
             for (reason, count) in chunk_refusals {
                 *refusals.entry(reason).or_default() += count;
             }
+            searches += scoring.searches;
+            retained += scoring.retained;
             visited += scoring.visited;
             unchanged += scoring.unchanged;
             for row in scoring.scores {
@@ -2179,10 +2254,13 @@ impl Rewards {
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
             let previous = prior.values().flatten().map(|row| row.rates.len()).sum::<usize>();
             eprintln!("reward_rates {}", serde_json::json!({
+                "searched_horizons": searches, "retained_horizons": retained,
                 "cut": scoped.cut, "visited": visited, "invalidated": previous - unchanged,
                 "recomputed": visited - unchanged, "unchanged": unchanged,
             }));
         }
+        index.retained_searches = retained;
+        index.counts = Some(Arc::clone(&self.kinds));
         index.scores = next;
         Ok((CredalSet { laws }, refusals))
     }
@@ -2567,6 +2645,10 @@ mod tests {
             let (left, refusals) = evaluate(&mut maintained);
             let (right, expected) = evaluate(&mut cold);
             assert_eq!(refusals, expected);
+            if revision == 2 {
+                assert!(maintained.retained_searches > 0);
+                assert_eq!(cold.retained_searches, 0);
+            }
             assert_eq!(cold.scores.is_empty(), seconds == 10_001);
             assert!(maintained.scores == cold.scores);
             assert_eq!(left.laws.len(), right.laws.len());
