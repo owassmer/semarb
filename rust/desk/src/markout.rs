@@ -19,6 +19,7 @@
 //! to a venue is the measured route, never a publisher timestamp.
 pub mod bound;
 pub mod cash;
+mod checkpoint;
 pub mod latency;
 mod table;
 #[cfg(test)]
@@ -321,10 +322,12 @@ pub fn sweep(levels: &[BookLevel], buy: bool, limit: &Q, quantity: &Q) -> (Q, Ve
 }
 /// A private report is usable at once. A book update can arrive later and
 /// settle several delays, some of which fell due before that report.
+#[derive(Clone)]
 struct OwnFills {
     at_delay: Execution,
     pending: VecDeque<(u64, Execution)>,
 }
+#[derive(Clone)]
 struct Execution {
     quantity: Q,
     paid: Option<Q>,
@@ -360,6 +363,7 @@ impl OwnFills {
         }
     }
 }
+#[derive(Clone)]
 struct Trial {
     action: Arc<Action>,
     id: ActionId,
@@ -683,6 +687,32 @@ struct CachedTerms {
     resolved: Result<ResolvedLaunch, String>,
 }
 
+#[derive(Clone)]
+struct Posting {
+    grid: PosQ,
+    basis: Result<PostingBasis, String>,
+}
+
+#[derive(Clone)]
+enum PostingBasis {
+    Claim(exact::funding::AwardFunding),
+    Delivery(Q),
+}
+
+impl Posting {
+    // Own reports can still arrive after a restart. Pin the exact debit
+    // terms that were in force, even in a fills-only markout fold.
+    fn from_venue(venue: &Venue) -> Self {
+        let terms = venue.terms();
+        let basis = match venue {
+            Venue::Claim(_) => terms.award_funding().map(PostingBasis::Claim).map_err(str::to_owned),
+            Venue::Delivery(..) => Ok(PostingBasis::Delivery(terms.contract_size.clone())),
+        };
+        Self { grid: terms.balance_grid.clone(), basis }
+    }
+}
+
+#[derive(Clone)]
 struct Window {
     extent: BookExtent,
     stream: u64,
@@ -692,6 +722,7 @@ struct Window {
     depth: Depth,
     // The venue's terms for this listing as last resolved, and its least fill.
     venue: Option<Arc<Venue>>,
+    posting: Option<Posting>,
     lot: Option<PosQ>,
     cached_terms: Option<CachedTerms>,
     // Every open trial in the order it was issued, and each one's next delay
@@ -1083,6 +1114,7 @@ impl Fold {
                         run,
                         stamp: now,
                         depth,
+                        posting: resolved_venue.as_deref().map(Posting::from_venue),
                         venue: resolved_venue,
                         lot: Some(lot),
                         cached_terms: None,
@@ -1763,6 +1795,7 @@ impl Fold {
                 None
             }
         };
+        w.posting = w.venue.as_deref().map(Posting::from_venue);
         w.lot = Some(lot.clone());
         for side in [Side::Buy, Side::Sell] {
             if side == Side::Sell && !sell {
@@ -2008,6 +2041,7 @@ impl Fold {
             stamp: now,
             depth: depth.clone(),
             venue: None,
+            posting: None,
             lot: None,
             cached_terms: None,
             trials: BTreeMap::new(),
@@ -2142,22 +2176,21 @@ impl Fold {
             return Err("fill on a refused or rejected own order".into());
         }
         // The venue's stated fee is the charge; the principal is its price.
-        let posted = match w.venue.as_deref() {
-            Some(venue) => {
-                let terms = venue.terms();
-                let unit = match venue {
-                    Venue::Claim(_) => match terms.award_funding()?.outlay(side, price) {
+        let posted = match &w.posting {
+            Some(posting) => {
+                let unit = match posting.basis.as_ref().map_err(Clone::clone)? {
+                    PostingBasis::Claim(terms) => match terms.outlay(side, price) {
                         exact::opt::Opt::Some { value } => value,
                         exact::opt::Opt::None => {
                             return Err("own fill outside the native payout range".into())
                         }
                     },
-                    Venue::Delivery(..) => match side {
-                        Side::Buy => price.mul(&terms.contract_size),
-                        Side::Sell => price.mul(&terms.contract_size).neg(),
+                    PostingBasis::Delivery(size) => match side {
+                        Side::Buy => price.mul(size),
+                        Side::Sell => price.mul(size).neg(),
                     },
                 };
-                Some(exact::funding::fill_debit(quantity, &unit, fee, &terms.balance_grid).neg())
+                Some(exact::funding::fill_debit(quantity, &unit, fee, &posting.grid).neg())
             }
             None => None,
         };
@@ -2222,6 +2255,7 @@ impl Fold {
             stamp: now,
             depth: depth.clone(),
             venue: None,
+            posting: None,
             lot: None,
             cached_terms: None,
             trials: BTreeMap::new(),

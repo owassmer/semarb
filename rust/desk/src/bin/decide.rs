@@ -71,6 +71,8 @@ mod conditional;
 mod handoff;
 #[path = "decide/market.rs"]
 mod market;
+#[path = "decide/prediction.rs"]
+pub mod prediction;
 #[path = "decide/reaction.rs"]
 mod reaction;
 #[path = "decide/semantics.rs"]
@@ -411,8 +413,8 @@ impl FrozenSeed {
                 chain,
                 parent: tally.seed_digest,
             },
-            fills: tally.fills.kinds.clone(),
-            rewards: tally.rewards.kinds.clone(),
+            fills: tally.prediction.fills.kinds.clone(),
+            rewards: tally.prediction.rewards.kinds.clone(),
             sleeves: tally.sleeves.clone(),
         }
     }
@@ -507,8 +509,8 @@ fn install_measurements(tally: &mut Tally, seed: &SeedEvidence) -> Result<[u8; 3
             return Err("inconsistent measured reward counts".into());
         }
     }
-    tally.fills.kinds = Arc::new(measured);
-    tally.rewards.kinds = Arc::new(rewards);
+    tally.prediction.fills.kinds = Arc::new(measured);
+    tally.prediction.rewards.kinds = Arc::new(rewards);
     tally.sleeves = seed.sleeves.clone();
     Ok(computed)
 }
@@ -1676,10 +1678,7 @@ struct Tally {
     reset_market: bool,
     meaning: Meaning,
     semantic_next: u64,
-    obs: ObservationHead,
-    panel: Markout,
-    fills: Fills,
-    rewards: Rewards,
+    prediction: prediction::State,
     sleeves: SleeveLedger,
     gaps: Vec<(u64, u64)>,
     term_clock: TermClock,
@@ -1702,15 +1701,7 @@ impl Tally {
             reset_market: true,
             meaning,
             semantic_next: 0,
-            obs: ObservationHead::new(&source_risk(1)),
-            // Only issue counterfactual orders on routes with a measured delay, at that arrival
-            // horizon alone (zero wasted burst work before latency reports arrive).
-            panel: Markout::new(vec![1], Routes::default())?
-                .fills_alone()
-                .one_at_a_time()
-                .at_arrival_only(),
-            fills: Fills::default(),
-            rewards: Rewards::default(),
+            prediction: prediction::State::new()?,
             sleeves: SleeveLedger::new(),
             gaps: Vec::new(),
             term_clock: TermClock::default(),
@@ -1751,6 +1742,9 @@ impl Tally {
                 }
             }
         }
+        // The ring validated its predecessor chain (or recovery relinked
+        // the stored steps). Only that proof can cover a market-only tail.
+        self.prediction.cover(self.cut, applied.outcome.cut)?;
         self.step(&applied.receipt, view, &applied.outcome)?;
         if let Meaning::Catalog(subscription) = &mut self.meaning {
             if view.cut_u64() != self.cut {
@@ -1778,8 +1772,8 @@ impl Tally {
                 // A custody prefix cannot reproduce the independent book and
                 // print reads. Keep closed trials and the original parent.
                 install_measurements(self, &seed)?;
-                self.fills.interrupt();
-                self.rewards.interrupt();
+                self.prediction.fills.interrupt();
+                self.prediction.rewards.interrupt();
             }
             if snapshot_seed_evidence(self, applied.chain).digest != seed.digest {
                 return Err("replayed counts differ from empirical checkpoint".into());
@@ -1826,38 +1820,18 @@ impl Tally {
             self.first_ns = step.stamp.wall_ns;
         }
         self.through_ns = self.through_ns.max(step.stamp.wall_ns);
-        for event in &step.events {
-            if let Err(reason) = self.obs.observe(event) {
-                return Err(format!("observation head: {reason}"));
-            }
-        }
-        self.obs.observe_market(view, step)?;
-        self.panel.routes_mut().observe(receipt, step)?;
-        if step.transition.ops.iter().any(|op| matches!(op, view::Op::RetireSessionBooks)) {
-            self.fills.interrupt();
-        }
-        self.fills.start_flow(step.stamp.monotonic_ns);
-        let items = self.panel.step_with_prints(view, &step.transition, |event| {
-            if let view::Event::TradePrint {origin, listing, side, price, qty, ..} = event {
-                self.fills.print(origin, scoped_key(listing.id()), *side, price, qty);
-            }
-        })?;
-        for item in &items {
-            self.fills.observe(item, self.panel.routes_mut());
-        }
-        self.fills.observe_settlement(view, step);
-        self.rewards.observe(view, step);
+        self.prediction.apply(receipt, view, step)?;
         self.sleeves.observe_receipt(receipt)?;
         self.sleeves.observe_step(&view.view, step);
-        self.cut = step.cut.checked_add(1).ok_or("the tape's last record")?;
+        self.cut = self.prediction.next();
         Ok(())
     }
 
     fn evidence_digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(self.obs.digest());
-        h.update(self.fills.digest());
-        h.update(self.rewards.digest());
+        h.update(self.prediction.obs.digest());
+        h.update(self.prediction.fills.digest());
+        h.update(self.prediction.rewards.digest());
         h.update(self.sleeves.digest());
         h.finalize().into()
     }
@@ -1902,9 +1876,9 @@ impl Tally {
             semantic_delta: publication.delta(),
             census,
             totals: publication.totals().clone(),
-            obs: &self.obs,
-            fills: &self.fills,
-            rewards: &self.rewards,
+            obs: &self.prediction.obs,
+            fills: &self.prediction.fills,
+            rewards: &self.prediction.rewards,
             sleeves: &self.sleeves,
             zstar_reads,
             digest,
@@ -1926,9 +1900,9 @@ impl Tally {
             semantic_delta: Arc::clone(publication.delta()),
             census,
             totals: publication.totals().clone(),
-            obs: self.obs.pricing_snapshot(),
-            fills: self.fills.counts(),
-            rewards: self.rewards.counts(),
+            obs: self.prediction.obs.pricing_snapshot(),
+            fills: self.prediction.fills.counts(),
+            rewards: self.prediction.rewards.counts(),
             sleeves: self.sleeves.clone(),
             digest,
         })
@@ -2684,7 +2658,7 @@ fn learn(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         tally.step_fast_only(&receipt, fold.folded(), &step)?;
         chain = publisher.publish(receipt, step).map_err(|e| format!("publish: {e}"))?.chain;
         if tally.cut.is_power_of_two() {
-            eprintln!("decide learn: cut {} kinds {}", tally.cut, tally.fills.kinds.len());
+            eprintln!("decide learn: cut {} kinds {}", tally.cut, tally.prediction.fills.kinds.len());
         }
     }
     if tally.cut == 0 {
@@ -3470,8 +3444,34 @@ mod tests {
         if gap_before.is_none() {
             assert_eq!(f.resumes_at(), 0, "straight test ring must not wrap");
         }
+        let mut resumed = if let Some(target) = gap_before {
+            let frozen = tally.prediction.freeze();
+            let mut payload = Vec::new();
+            frozen.write_checkpoint(&mut payload)?;
+            let restored = prediction::State::read_checkpoint(payload.as_slice())?;
+            assert_eq!(restored.next(), target);
+            assert!(prediction::State::read_checkpoint(&payload[..payload.len() - 1]).is_err());
+            payload[0] ^= 1;
+            assert!(prediction::State::read_checkpoint(payload.as_slice()).is_err());
+            Some(restored)
+        } else {
+            None
+        };
         while let Followed::Step(applied) = f.poll().map_err(|s| format!("poll: {s:?}"))? {
+            if let Some(restored) = &mut resumed {
+                restored.cover(tally.cut, applied.outcome.cut)?;
+                restored.apply(&applied.receipt, f.folded(), &applied.outcome)?;
+                assert!(restored.apply(&applied.receipt, f.folded(), &applied.outcome).is_err());
+            }
             tally.step_published(&applied, f.folded())?;
+        }
+        if let Some(restored) = resumed {
+            let mut uninterrupted = Vec::new();
+            tally.prediction.write_checkpoint(&mut uninterrupted)?;
+            let mut after = Vec::new();
+            restored.write_checkpoint(&mut after)?;
+            assert_eq!(uninterrupted, after);
+            tally.prediction = restored;
         }
         if use_catalog {
             assert!(tally.borrow_evidence(&[]).is_err());
@@ -4528,7 +4528,7 @@ mod tests {
             spread: Some("1/50".into()),
             quantity: "25/2".into(),
         };
-        Arc::make_mut(&mut t1.fills.kinds).insert(
+        Arc::make_mut(&mut t1.prediction.fills.kinds).insert(
             fk.clone(),
             FillCount {
                 first: 0,
@@ -4547,7 +4547,7 @@ mod tests {
             tail_price: true,
             spread_tier: Some(0),
         };
-        Arc::make_mut(&mut t1.rewards.kinds).insert(
+        Arc::make_mut(&mut t1.prediction.rewards.kinds).insert(
             rk.clone(),
             RewCount {
                 first: 0,
@@ -4561,11 +4561,11 @@ mod tests {
         let path = scratch("seed").with_extension("state.json");
         let expected = snapshot_seed_evidence(&t1, [1; 32]);
         let frozen = FrozenSeed::capture(&t1, [1; 32]);
-        assert!(Arc::ptr_eq(&frozen.fills, &t1.fills.kinds));
-        assert!(Arc::ptr_eq(&frozen.rewards, &t1.rewards.kinds));
+        assert!(Arc::ptr_eq(&frozen.fills, &t1.prediction.fills.kinds));
+        assert!(Arc::ptr_eq(&frozen.rewards, &t1.prediction.rewards.kinds));
         t1.cut += 1;
-        Arc::make_mut(&mut t1.fills.kinds).clear();
-        Arc::make_mut(&mut t1.rewards.kinds).clear();
+        Arc::make_mut(&mut t1.prediction.fills.kinds).clear();
+        Arc::make_mut(&mut t1.prediction.rewards.kinds).clear();
         let seed = frozen.finish();
         assert_eq!(serde_json::to_vec(&seed).unwrap(), serde_json::to_vec(&expected).unwrap());
         save_seed_evidence(&path, &seed).expect("save seed");
@@ -4575,9 +4575,9 @@ mod tests {
         let mut t2 = Tally::reconstruct(desk::tapes_bodies(Vec::new())).unwrap();
         let d = apply_seed_evidence(&mut t2, &loaded).expect("apply seed");
         assert_eq!(hex(&d), seed.digest);
-        assert_eq!(t2.fills.kinds.get(&fk).unwrap().labels, 80);
-        assert_eq!(t2.fills.kinds.keys().next().unwrap().quantity, "25/2");
-        assert_eq!(t2.rewards.kinds.get(&rk).unwrap().windows, 120);
+        assert_eq!(t2.prediction.fills.kinds.get(&fk).unwrap().labels, 80);
+        assert_eq!(t2.prediction.fills.kinds.keys().next().unwrap().quantity, "25/2");
+        assert_eq!(t2.prediction.rewards.kinds.get(&rk).unwrap().windows, 120);
 
         // Adversarial control: tampering with persisted counts must fail digest verification.
         let mut tampered = loaded;

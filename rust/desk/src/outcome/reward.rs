@@ -922,6 +922,7 @@ impl Count {
     }
 }
 
+#[derive(Clone)]
 struct Window {
     start_ns: u64,
     price: Q,
@@ -938,7 +939,7 @@ struct Window {
 type Windows = BTreeMap<(String, bool), Vec<Option<Window>>>;
 
 /// The programs the tape has stated and the counts of what a quote joining the touch retained.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Rewards {
     // Each venue's declared rule, by the registry its programs are agreements of.
     rules: BTreeMap<Vec<u8>, RestingRewardSpec>,
@@ -2645,5 +2646,47 @@ mod tests {
             chosen_21_full == q(30, 1_000),
             "when 0.021 is full past target, 0.030 takes priority ahead of queue at identical $0.03 reserve"
         );
+    }
+}
+
+mod checkpoint {
+    use super::{Count, Kind, Period, Program, Rewards, Window};
+    use crate::outcome::observation::checkpoint::{record, malformed, Store};
+    use std::io::{self, Read, Write};
+
+    record!(Kind { origin, buy, octave, tail_price, spread_tier });
+    record!(Count { first, windows, filled, retained });
+    record!(Window { start_ns, price, tail_price, scores, spread_tier, last_ns, factor, integral, filled });
+    record!(Program { market, reward, asset, period, target, discount, max_spread, snapshot_seconds,
+        anchor_share, both_sides, side_share, whole_level, minimum_payout, payout_business_days });
+    record!(Rewards { rules, waiting, programs, of_market, open, kinds, first_print_ns, refused; derive program_prefix });
+
+    impl Store for Period {
+        fn save(&self, out: &mut impl Write) -> io::Result<()> {
+            match self {
+                Self::Fixed { start, end } => {
+                    false.save(out)?;
+                    start.save(out)?;
+                    end.save(out)
+                }
+                Self::RecurringLocalDay { since, tz, until } => {
+                    true.save(out)?;
+                    since.save(out)?;
+                    tz.name().to_owned().save(out)?;
+                    until.save(out)
+                }
+            }
+        }
+        fn load(input: &mut impl Read) -> io::Result<Self> {
+            Ok(if bool::load(input)? {
+                Self::RecurringLocalDay {
+                    since: Store::load(input)?,
+                    tz: String::load(input)?.parse().map_err(|_| malformed())?,
+                    until: Store::load(input)?,
+                }
+            } else {
+                Self::Fixed { start: Store::load(input)?, end: Store::load(input)? }
+            })
+        }
     }
 }
