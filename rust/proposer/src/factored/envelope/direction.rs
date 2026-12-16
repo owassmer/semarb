@@ -881,4 +881,38 @@ mod tests {
         });
         assert!(propose(&domain).is_none());
     }
+
+    #[test]
+    fn an_outward_held_knot_still_refines_until_the_gain_is_certified() {
+        let base = crate::qmath::q_ratio_u64(10, 3).unwrap();
+        let tick = crate::qmath::q_ratio_u64(1, 10).unwrap();
+        let held_risk = FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(), base],
+            continuation: vec![Q::zero(); 2],
+            legs: vec![],
+            terms: vec![],
+        };
+        let fill = FactoredScope {
+            worlds: 1, base: vec![Q::zero()], continuation: vec![Q::zero()],
+            legs: vec![FactoredLeg { column: 0, cash: vec![tick.clone()] }],
+            terms: vec![FactoredTerm {
+                row: 0, world: 0, legs: vec![0], coefficient: Q::one(),
+            }],
+        };
+        let p = super::super::tests::problem(vec![held_risk.clone(), held_risk, fill], vec![Q::one()], 1);
+        let law = support::feasible(&p.domain).unwrap();
+        let change = Direction {
+            units: vec![Q::one()],
+            multipliers: vec![tick.clone()],
+            marginal: tick,
+        };
+        let held = [Q::zero()];
+        let (_, result) = certify(&p, &held, &[Q::one()], 8, &law, change).unwrap().unwrap();
+        assert!(result.gain.is_positive() && result.worst.dual.breakpoints.len() > 4);
+        let checked = verdict_to_result(same_law_lower(
+            &p.domain, &result.units, &held, &result.worst.dual,
+        )).unwrap();
+        assert!(checked == result.gain);
+    }
 }
