@@ -269,7 +269,6 @@ pub struct MenuState {
     lost_parent: bool,
     roster: BTreeMap<Name, Roster>,
     exposed: BTreeSet<Name>,
-    depth_funding: Arc<[super::super::world::PoolAccount]>,
     prior: Vec<Option<Arc<super::WorldDomain>>>,
     delta: MenuDelta,
     pub(super) courses: Vec<Courses>,
@@ -356,6 +355,8 @@ struct Roster {
 }
 
 struct AccountReach {
+    reach: Option<super::OrderReach>,
+    funding: Option<Arc<()>>,
     plans: Arc<super::plan::Plans>,
     settlement: Option<Arc<super::Settlement>>,
     bids: Arc<[BookLevel]>,
@@ -393,7 +394,6 @@ impl MenuState {
                     .map(|w| (w.origin.clone(), scoped_key(w.listing.id()))),
             )
             .collect();
-        let changed_funding = !Arc::ptr_eq(&self.depth_funding, &self.funding.pools);
         let mut changes = Vec::new();
         let mut affected = self.directory.take_changes();
         if std::mem::take(&mut self.directory.rebased) {
@@ -413,40 +413,36 @@ impl MenuState {
                 continue;
             };
             let held = self.exposed.contains(&name);
-            if !changed_funding
-                && self.roster.get(&name).is_some_and(|old| {
-                    old.exposed == held
-                        && old.accounts.len() == active.clone().count()
-                        && old
-                            .accounts
-                            .iter()
-                            .zip(active.clone())
-                            .all(|(a, m)| a.matches(m))
-                })
-            {
-                continue;
-            }
-            let reaches = active
-                .clone()
-                .map(|m| {
-                    if held {
-                        None
-                    } else {
-                        super::order_reach(m, bankroll)
-                    }
-                })
-                .collect();
-            let accounts = active
-                .map(|m| AccountReach {
+            let prior = self.roster.get(&name).filter(|old| old.exposed == held);
+            let accounts: Vec<_> = active.enumerate().map(|(i, m)| {
+                let funding = self.funding.account(&m.origin, &m.account);
+                let existing = prior.and_then(|old| old.accounts.get(i))
+                    .filter(|a| a.matches(m) && a.funding.as_ref().zip(funding)
+                        .is_some_and(|(a, b)| Arc::ptr_eq(a, b)));
+                let reach = match existing {
+                    Some(old) => old.reach.clone(),
+                    None if held => None,
+                    None => super::order_reach(m, bankroll),
+                };
+                AccountReach {
+                    funding: funding.cloned(),
+                    reach,
                     plans: m.plans.clone(),
                     settlement: m.settlement.clone(),
                     bids: m.bids.clone(),
                     asks: m.asks.clone(),
                     buy: m.admits_buy,
                     sell: m.admits_sell,
-                })
-                .collect();
-            changes.push((name.0.clone(), first.agreement.clone(), reaches));
+                }
+            }).collect();
+            // Depth consumes the agreement and reaches. The independent
+            // slot, term, mirror and reservation feeds still reach snapshot.
+            if !prior.is_some_and(|old| old.agreement == first.agreement
+                && old.accounts.iter().map(|a| &a.reach).eq(accounts.iter().map(|a| &a.reach)))
+            {
+                let reaches = accounts.iter().map(|a| a.reach.clone()).collect();
+                changes.push((name.0.clone(), first.agreement.clone(), reaches));
+            }
             self.roster.insert(
                 name.clone(),
                 Roster {
@@ -456,7 +452,6 @@ impl MenuState {
                 },
             );
         }
-        self.depth_funding = self.funding.pools.clone();
         let inventory = self.depth.snapshot(&view.view, &view.market, now, &self.pending, changes);
         // A mirror, standing reservation or authority change can replace a
         // native route even if this listing received no price update.

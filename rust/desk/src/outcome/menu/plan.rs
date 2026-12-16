@@ -1,7 +1,7 @@
 //! Immutable native alternatives live as long as the funding, depth,
 //! terms and sizing inputs that established them.
 use super::{Alternative, Alternatives, Anchors, Arc, BTreeMap, BookLevel, LiveBook};
-use crate::outcome::{reward::AnchorQuote, world::PoolAccount, Holding};
+use crate::outcome::{reward::AnchorQuote, Holding};
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -14,7 +14,7 @@ struct Plan {
     resting: bool,
     admits_buy: bool,
     admits_sell: bool,
-    funding: Arc<[PoolAccount]>,
+    funding: Arc<()>,
     exposed: bool,
     holdings: Vec<Holding>,
     anchors: [Vec<AnchorQuote>; 2],
@@ -30,7 +30,7 @@ impl Plans {
 
 pub(super) struct Inputs<'a> {
     pub book: &'a LiveBook,
-    pub funding: &'a Arc<[PoolAccount]>,
+    pub funding: &'a Arc<()>,
     pub exposed: bool,
     pub held: Vec<Holding>,
     pub rewards: &'a Anchors,
@@ -159,7 +159,7 @@ mod tests {
         *alt = Alternative::orders(alt.kind, vec![order], alt.lots.clone(), Vec::new()).unwrap();
         let mut cold = alt.clone();
         let _ = std::ops::DerefMut::deref_mut(&mut cold);
-        let funding = funds.pools.clone().into();
+        let funding = Arc::default();
         assert!(alt.compiled().is_some());
         assert!(alt.id() == cold.id());
         let anchors = Anchors::default();

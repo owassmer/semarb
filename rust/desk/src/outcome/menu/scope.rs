@@ -13,24 +13,39 @@ use std::sync::{Mutex, Weak};
 /// identity in the same order as include_pool_marks (first quotation wins).
 #[derive(Default)]
 pub(super) struct Funding {
-    pub pools: Arc<[PoolAccount]>,
+    pools: Vec<PoolAccount>,
+    accounts: BTreeMap<String, BTreeMap<String, Arc<()>>>,
     marks: Arc<()>,
 }
 
 impl Funding {
     pub fn update(&mut self, pools: &[PoolAccount]) -> BTreeSet<(String, String)> {
         let mut affected = BTreeSet::new();
-        if self.pools.as_ref() == pools {
+        if self.pools == pools {
             return affected;
         }
         let mut previous: BTreeMap<_, _> = self.pools.iter().map(|p| (p.key(), p)).collect();
+        let mut resized = BTreeSet::new();
         for pool in pools {
-            if previous.remove(&pool.key()) != Some(pool) {
-                affected.insert((pool.origin.clone(), pool.account.clone()));
+            let old = previous.remove(&pool.key());
+            if old == Some(pool) {
+                continue;
+            }
+            // Conversion sizing reads gross cash. Native ladders and quote
+            // lots read only the available headroom in each payment asset.
+            let account = (pool.origin.clone(), pool.account.clone());
+            affected.insert(account.clone());
+            if !old.is_some_and(|prior| {
+                prior.available_cash.sub(&prior.maintenance_floor)
+                    == pool.available_cash.sub(&pool.maintenance_floor)
+            }) {
+                resized.insert(account);
             }
         }
         for pool in previous.into_values() {
-            affected.insert((pool.origin.clone(), pool.account.clone()));
+            let account = (pool.origin.clone(), pool.account.clone());
+            affected.insert(account.clone());
+            resized.insert(account);
         }
         if !self
             .pools
@@ -40,8 +55,27 @@ impl Funding {
         {
             self.marks = Arc::default();
         }
-        self.pools = pools.into();
+        // Native plans bind orders to one origin and account. Do not pin
+        // every historical wallet snapshot in plans for unrelated accounts.
+        let mut accounts = BTreeMap::<String, BTreeMap<String, Arc<()>>>::new();
+        for pool in pools {
+            let by_name = accounts.entry(pool.origin.clone()).or_default();
+            by_name.entry(pool.account.clone()).or_insert_with(|| {
+                if !resized.contains(&(pool.origin.clone(), pool.account.clone())) {
+                    if let Some(version) = self.account(&pool.origin, &pool.account) {
+                        return version.clone();
+                    }
+                }
+                Arc::default()
+            });
+        }
+        self.accounts = accounts;
+        self.pools = pools.to_vec();
         affected
+    }
+
+    pub fn account(&self, origin: &str, account: &str) -> Option<&Arc<()>> {
+        self.accounts.get(origin)?.get(account)
     }
 }
 

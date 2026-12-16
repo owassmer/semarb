@@ -1638,7 +1638,8 @@ impl Scoped {
             }
             let inputs = plan::Inputs {
                 book: m,
-                funding: &funding.pools,
+                funding: funding.account(&m.origin, &m.account)
+                    .ok_or("native order lacks its bound funding account")?,
                 exposed: !holdings.is_empty() || !working.is_empty(),
                 held: holdings.iter().map(|&i| &bankroll.holdings[i])
                     .filter(|h| h.origin == m.origin && h.account == m.account && h.holding.listing == m.key)
@@ -2322,14 +2323,31 @@ mod tests {
         let first = build(&mut state, &funds);
         assert_eq!(first.menus.len(), 1, "{:?}", first.refusals);
         assert!(first.menus[0].alternatives.len() > 1);
+        let account_version = state.funding.account(&book.origin, "account").unwrap().clone();
+        let outside_version = state.funding.account(&funds.pools[1].origin, "account").unwrap().clone();
         funds.pools[1].available_cash = Q::zero();
         let unrelated = build(&mut state, &funds);
         assert!(Arc::ptr_eq(&first.menus[0].domain, &unrelated.menus[0].domain));
         assert!(first.menus[0].alternatives.identity().ptr_eq(&unrelated.menus[0].alternatives.identity()));
+        assert!(Arc::ptr_eq(&account_version, state.funding.account(&book.origin, "account").unwrap()));
+        assert!(!Arc::ptr_eq(&outside_version, state.funding.account(&funds.pools[1].origin, "account").unwrap()));
+        // A different wallet value within the same reachable lot interval
+        // changes the cash constraint but leaves native depth authoritative.
         let opening = funds.pools[0].available_cash.clone();
+        funds.pools[0].available_cash = opening.add(&Q::one());
+        funds.pools[0].maintenance_floor = Q::one();
+        let adjusted = build(&mut state, &funds);
+        assert!(Arc::ptr_eq(&account_version, state.funding.account(&book.origin, "account").unwrap()));
+        assert!(first.menus[0].alternatives.identity().ptr_eq(&adjusted.menus[0].alternatives.identity()));
+        assert!(Arc::ptr_eq(&first.menus[0].inventory, &adjusted.menus[0].inventory));
+        let cold = build(&mut MenuState::default(), &funds);
+        assert_eq!(adjusted.menus[0].id, cold.menus[0].id);
+        assert_eq!(adjusted.refusals, cold.refusals);
+        funds.pools[0].maintenance_floor = Q::zero();
         for cash in [Q::zero(), opening] {
             funds.pools[0].available_cash = cash;
             let warm = build(&mut state, &funds);
+            assert!(!Arc::ptr_eq(&account_version, state.funding.account(&book.origin, "account").unwrap()));
             let cold = build(&mut MenuState::default(), &funds);
             assert_eq!(warm.refusals, cold.refusals);
             assert_eq!(warm.menus.len(), cold.menus.len());
