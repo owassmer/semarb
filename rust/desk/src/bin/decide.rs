@@ -95,6 +95,9 @@ mod reaction;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+// classified(measured_machine): strategic work quantum shared by live and timed shadow reads
+const STRATEGIC_QUANTUM: Duration = Duration::from_secs(5);
+
 const USAGE: &str = "decide live --ring RING --tape TAPE --report FILE [--standby SOCKET] [--state FILE] [--zstar-reads FILE]\n\
                      decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD] [--state FILE] [--zstar-reads FILE]\n\
                      decide learn --tape TAPE --state-out FILE [--state FILE] [--until RECORD]\n\
@@ -915,7 +918,8 @@ fn prepare_at(
                 rates: &rates,
                 sleeves: &sleeves,
                 sleeve_of: &sleeve_of,
-                search_budget,
+                // Include dispatch and law indexing before the shared auction.
+                search_budget: search_budget.map(|limit| limit - t1b.elapsed().min(limit)),
                 replay_after,
                 times: &times,
                 fixings: &fixings,
@@ -2633,8 +2637,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             tally.publish_semantics(follower.view())?;
             let started = Instant::now();
             let cut = follower.view().cut_u64();
-            // classified(measured_machine): strategic search work quantum
-            let budget = Some(Duration::from_secs(5));
             let zstar_reads: &[JointRead] = match &mut zstar_tailer {
                 Some(t) => t.poll(cut),
                 None => &[],
@@ -2658,7 +2660,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     chain,
                     &ledger,
                     0,
-                    budget,
+                    Some(STRATEGIC_QUANTUM),
                     None,
                     &mut economic,
                     frozen_books,
@@ -2863,7 +2865,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 chain,
                 &ledger,
                 0,
-                None,
+                Some(STRATEGIC_QUANTUM),
                 None,
                 &mut economic,
                 books,
@@ -2881,6 +2883,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 ledger.note(&made.equity, &made.at_ns);
                 decided += 1;
                 Some(json!({
+                    "strategic_budget_ns": STRATEGIC_QUANTUM.as_nanos(),
                     "decision": made.record,
                     "requests_hex": made.requests.iter().map(|request| {
                         let mut bytes = Vec::new();
