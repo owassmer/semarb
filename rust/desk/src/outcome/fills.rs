@@ -21,6 +21,7 @@ use exact::{
 use intake::order_wire::format_ratio;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Weak};
 use view::{scoped_key, Event, Folded, Key, View};
 
 /// A quote is selected by one requester. Displayed queue arrivals cannot
@@ -125,7 +126,8 @@ pub struct Fills {
     /// (at most one trial per distinct market and kind so correlated same-market orders never
     /// inflate settlement counts).
     pending_settlement: BTreeMap<Key, BTreeMap<Kind, bool>>,
-    pub kinds: std::sync::Arc<BTreeMap<Kind, Count>>,
+    kinds: Arc<BTreeMap<Kind, Count>>,
+    statistics: Arc<Statistics>,
     /// Orders issued on a route with no measured delay: never counted.
     pub unmeasured: u64,
 }
@@ -146,6 +148,60 @@ fn spread(bid: Option<&Q>, ask: Option<&Q>) -> Option<String> {
 }
 
 impl Fills {
+    pub fn kinds(&self) -> &Arc<BTreeMap<Kind, Count>> {
+        &self.kinds
+    }
+
+    /// Only a new parent or an attached root enumerates the count population.
+    /// Build its index before publishing either half.
+    pub fn replace_counts(&mut self, kinds: Arc<BTreeMap<Kind, Count>>) -> Result<(), String> {
+        let mut statistics = Statistics::default();
+        for (kind, count) in kinds.iter() {
+            let size = intake::forecast::number(&kind.quantity)?;
+            if !size.is_positive() || format_ratio(&size) != kind.quantity {
+                return Err("invalid fill observation size".into());
+            }
+            statistics.depth(Context::of(kind)?).samples.push((size, count.clone()));
+            if kind.immediate {
+                statistics.peers.entry((kind.origin.clone(), kind.buy)).or_default()
+                    .include(Trials::counts(count.labels, count.whole));
+            }
+        }
+        for data in statistics.contexts.values_mut() {
+            let data = Arc::make_mut(data);
+            data.samples.sort_unstable_by(|(a, _), (b, _)| OrderedQ(b).cmp(&OrderedQ(a)));
+            if data.samples.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err("duplicate fill observation coordinate".into());
+            }
+            data.extend_prefix();
+        }
+        self.kinds = kinds;
+        self.statistics = Arc::new(statistics);
+        Ok(())
+    }
+
+    fn revised(&mut self, kind: &Kind, arrival: Option<bool>) {
+        let statistics = Arc::make_mut(&mut self.statistics);
+        let context = Context::of(kind).expect("validated fill context");
+        let size = intake::forecast::number(&kind.quantity).expect("validated positive order size");
+        statistics.depth(context).replace(size, &self.kinds[kind]);
+        if let Some(whole) = arrival.filter(|_| kind.immediate) {
+            let peer = statistics.peers.entry((kind.origin.clone(), kind.buy)).or_default();
+            // Every integer through 2^53 has an exact binary64 representation.
+            // Above it preserve the canonical sorted summation of the estimator.
+            if peer.n < 9_007_199_254_740_992.0 {
+                peer.include(Trials::counts(1, u64::from(whole)));
+            } else {
+                *peer = Trials::default();
+                for (key, count) in self.kinds.iter() {
+                    if key.immediate && key.origin == kind.origin && key.buy == kind.buy {
+                        peer.include(Trials::counts(count.labels, count.whole));
+                    }
+                }
+            }
+        }
+    }
+
     /// The clock begins with observed coverage, not the first success.
     pub fn start_flow(&mut self, at: u64) {
         self.flow.start(at);
@@ -234,6 +290,7 @@ impl Fills {
                     });
                 count.labels += 1;
                 count.whole += u64::from(whole);
+                self.revised(&open.kind, Some(whole));
                 self.pending_settlement
                     .entry(open.listing)
                     .or_default()
@@ -281,6 +338,7 @@ impl Fills {
                         count.unpaid_whole += 1;
                     }
                 }
+                self.revised(&kind, None);
             }
         }
     }
@@ -292,6 +350,7 @@ impl Fills {
             flow: self.flow.clone(),
             pending_settlement: BTreeMap::new(),
             kinds: self.kinds.clone(),
+            statistics: self.statistics.clone(),
             unmeasured: self.unmeasured,
         }
     }
@@ -368,7 +427,7 @@ impl Fills {
         index: &mut FillIndex,
         priced: impl Fn(&(String, Key)) -> bool,
     ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
-        index.update(&self.kinds)?;
+        let statistics = &self.statistics;
         let mut bands = BTreeMap::new();
         let mut bilateral = BTreeMap::<_, QuoteContacts>::new();
         for ticket in view.quote_contacts() {
@@ -401,12 +460,14 @@ impl Fills {
                         reused.seen = index.seen;
                         unvisited -= 1;
                     }
-                    if reused.matches(menu, key) {
+                    if reused.matches(menu, key, statistics) {
                         output.push(&reused.segment, &mut totals);
                         continue;
                     }
                 }
             }
+            let mut depth_reads = Vec::new();
+            let mut peer_reads = BTreeMap::new();
             let mut laws = Vec::new();
             let mut refusals = BTreeMap::new();
             // All settlement-bearing alternatives on a listing have one
@@ -440,9 +501,13 @@ impl Fills {
                     through: opposite.map(|p| OrderedQ(if order.buy { leg.limit.sub(p) } else { p.sub(&leg.limit) })),
                     spread: bid.zip(ask).map(|(b, a)| OrderedQ(a.sub(b))),
                 };
-                let mut trials = [Trials::default(); 3];
-                if let Some(observations) = index.contexts.get_mut(&context) {
-                    trials = observations.at_size(&leg.quantity);
+                let observed = statistics.contexts.get(&context);
+                let trials = match observed {
+                    Some(data) => data.at_size(&leg.quantity),
+                    None => [Trials::default(); 3],
+                };
+                if inputs.is_some() {
+                    depth_reads.push((context, observed.map(Arc::downgrade)));
                 }
                 let local = trials[0];
                 let conditions = priced(&name);
@@ -458,10 +523,11 @@ impl Fills {
                             .or_default() += 1;
                         continue;
                     }
-                    let cohort = match index.peers.get(&(order.origin.clone(), order.buy)) {
-                        Some(trials) => *trials,
-                        None => Trials::default(),
-                    };
+                    let group = (order.origin.clone(), order.buy);
+                    let cohort = statistics.peer(&group);
+                    if inputs.is_some() {
+                        peer_reads.insert(group, cohort);
+                    }
                     cohort.siblings(local, IOC)
                 } else {
                     match self.contact(view, leg, menu.at) {
@@ -534,7 +600,13 @@ impl Fills {
             let segment = std::sync::Arc::new(segments::Segment { laws: super::joint::FillBlock::new(laws), refusals });
             output.push(&segment, &mut totals);
             if let Some(inputs) = inputs {
-                index.segments.insert(inputs.name.clone(), inputs.bind(menu, segment, index.seen));
+                depth_reads.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                depth_reads.dedup_by(|a, b| a.0 == b.0);
+                let support = Support {
+                    depth: depth_reads.into_boxed_slice(),
+                    peers: peer_reads.into_iter().collect(),
+                };
+                index.segments.insert(inputs.name.clone(), inputs.bind(menu, segment, index.seen, support, statistics));
             }
         }
         if unvisited != 0 {
@@ -560,18 +632,26 @@ struct BandInputs {
 /// Prefix totals for sizes at least as large as the proposed order.
 /// Every trial enters once. A larger full fill is sufficient for the
 /// smaller quantity. A partial is conservatively left out of the hits.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct DepthEvidence {
     samples: Vec<(Q, Count)>,
     prefix: Vec<[Trials; 3]>,
 }
 
 impl DepthEvidence {
-    fn at_size(&mut self, quantity: &Q) -> [Trials; 3] {
-        let end = self
-            .samples
-            .partition_point(|(q, _)| q.compare(quantity) != Cmp::Less);
-        while self.prefix.len() < end {
+    fn replace(&mut self, size: Q, count: &Count) {
+        let at = self.samples.partition_point(|(q, _)| q.compare(&size) == Cmp::Greater);
+        if self.samples.get(at).is_some_and(|(q, _)| q == &size) {
+            self.samples[at].1 = count.clone();
+        } else {
+            self.samples.insert(at, (size, count.clone()));
+        }
+        self.prefix.truncate(at);
+        self.extend_prefix();
+    }
+
+    fn extend_prefix(&mut self) {
+        while self.prefix.len() < self.samples.len() {
             let (_, count) = &self.samples[self.prefix.len()];
             let mut data = match self.prefix.last() {
                 Some(data) => *data,
@@ -582,6 +662,10 @@ impl DepthEvidence {
             data[2].include(Trials::counts(count.unpaid_labels, count.unpaid_whole));
             self.prefix.push(data);
         }
+    }
+
+    fn at_size(&self, quantity: &Q) -> [Trials; 3] {
+        let end = self.samples.partition_point(|(q, _)| q.compare(quantity) != Cmp::Less);
         match end.checked_sub(1) {
             Some(i) => self.prefix[i],
             None => [Trials::default(); 3],
@@ -589,7 +673,7 @@ impl DepthEvidence {
     }
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Context {
     origin: String,
     buy: bool,
@@ -613,69 +697,56 @@ impl Context {
     }
 }
 
-/// The sufficient statistics are independent of current books. A label
-/// revision invalidates its depth prefix and its sibling cohort. Compute
-/// each affected sum in original Kind order to preserve numerical identity.
+type Cohort = (String, bool);
+
+#[derive(Default, Clone)]
+struct Statistics {
+    contexts: BTreeMap<Context, Arc<DepthEvidence>>,
+    peers: BTreeMap<Cohort, Trials>,
+}
+
+impl Statistics {
+    fn depth(&mut self, context: Context) -> &mut DepthEvidence {
+        Arc::make_mut(self.contexts.entry(context).or_default())
+    }
+
+    fn peer(&self, group: &Cohort) -> Trials {
+        match self.peers.get(group) {
+            Some(trials) => *trials,
+            None => Trials::default(),
+        }
+    }
+}
+
+// A weak read never pins the old statistics. Arc::make_mut disassociates
+// readers on a write even when the writer has the only strong reference.
+type DepthRead = (Context, Option<Weak<DepthEvidence>>);
+struct Support {
+    depth: Box<[DepthRead]>,
+    peers: Box<[(Cohort, Trials)]>,
+}
+
+impl Support {
+    fn current(&self, statistics: &Statistics) -> bool {
+        self.peers.iter().all(|(group, prior)| {
+            let next = statistics.peer(group);
+            (next.n, next.hits) == (prior.n, prior.hits)
+        }) && self.depth.iter().all(|(context, prior)| {
+            match (prior, statistics.contexts.get(context)) {
+                (Some(old), Some(new)) => std::ptr::eq(old.as_ptr(), Arc::as_ptr(new)),
+                (None, None) => true,
+                _ => false,
+            }
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct FillIndex {
     seen: bool,
-    directory: std::sync::Arc<segments::Directory>,
+    directory: Arc<segments::Directory>,
     segments: BTreeMap<(String, Key), segments::Cached>,
     bands: BTreeMap<BandInputs, (Q, Q, Q)>,
-    counts: std::sync::Arc<BTreeMap<Kind, Count>>,
-    contexts: BTreeMap<Context, DepthEvidence>,
-    peers: BTreeMap<(String, bool), Trials>,
-}
-
-impl FillIndex {
-    fn update(&mut self, counts: &std::sync::Arc<BTreeMap<Kind, Count>>) -> Result<(), String> {
-        if std::sync::Arc::ptr_eq(&self.counts, counts) {
-            return Ok(());
-        }
-        let mut contexts = BTreeSet::new();
-        let mut peers = BTreeSet::new();
-        for kind in counts.keys().chain(self.counts.keys()) {
-            if counts.get(kind) != self.counts.get(kind) {
-                contexts.insert(Context::of(kind)?);
-                if kind.immediate {
-                    peers.insert((kind.origin.clone(), kind.buy));
-                }
-            }
-        }
-        let mut revised = BTreeMap::<Context, DepthEvidence>::new();
-        let mut totals = BTreeMap::<_, Trials>::new();
-        for (kind, count) in counts.iter() {
-            let cohort = (kind.origin.clone(), kind.buy);
-            if kind.immediate && peers.contains(&cohort) {
-                totals.entry(cohort).or_default().include(Trials::counts(count.labels, count.whole));
-            }
-            let context = Context::of(kind)?;
-            if contexts.contains(&context) {
-                let size = intake::forecast::number(&kind.quantity)?;
-                if !size.is_positive() {
-                    return Err("invalid fill observation size".into());
-                }
-                revised.entry(context).or_default().samples.push((size, count.clone()));
-            }
-        }
-        for data in revised.values_mut() {
-            data.samples.sort_unstable_by(|(a, _), (b, _)| OrderedQ(b).cmp(&OrderedQ(a)));
-        }
-        // Sibling IOC priors depend on the entire origin-side cohort,
-        // including new sizes and the removal of a last observation.
-        let changed: BTreeSet<_> = contexts.iter().map(|context| &context.origin).collect();
-        self.segments.retain(|(origin, _), _| !changed.contains(origin));
-        for context in contexts {
-            self.contexts.remove(&context);
-        }
-        for cohort in peers {
-            self.peers.remove(&cohort);
-        }
-        self.contexts.extend(revised);
-        self.peers.extend(totals);
-        self.counts.clone_from(counts);
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -729,6 +800,70 @@ mod tests {
     }
 
     #[test]
+    fn changed_arrival_and_settlement_reprice_only_dependent_take_rows() {
+        use crate::outcome::tests::{decision::one_take, eth_market};
+        use exact::schema::{BookExtent, BookLevel};
+        let (scoped, _, leg) = one_take(10);
+        let (_, listing, _, _, _, ask, bid) = eth_market();
+        let mut view = Folded::default();
+        let level = |price| BookLevel { price, qty: leg.quantity.clone() };
+        view.apply(1, scoped.menus[0].at, &Event::BookSnapshot {
+            origin: leg.origin.clone(), listing, stream_id: 1, extent: BookExtent::Full,
+            bids: vec![level(bid.clone())], asks: vec![level(ask.clone())], sequence: Some(1),
+        });
+        let books = BookIndex::at(&view);
+        let price = |fills: &Fills, index: &mut FillIndex| {
+            fills.price_orders(&view, &scoped, &books, index, |_| true).unwrap().0
+        };
+        let bounds = |rows: &FillLaws| rows.iter().map(|law| match law {
+            Law::Event { lower, .. } => (None, lower.clone()),
+            Law::ConditionalFill { positive, lower, .. } => (Some(*positive), lower.clone()),
+            _ => panic!("unexpected take law"),
+        }).collect::<Vec<_>>();
+        let mut fills = Fills::default();
+        let mut cache = FillIndex::default();
+        let first = price(&fills, &mut cache);
+        let kind = Kind {
+            origin: leg.origin.clone(), buy: true, immediate: true, post_only: false,
+            through: through(true, &leg.limit, Some(&bid), Some(&ask)),
+            spread: spread(Some(&bid), Some(&ask)), quantity: format_ratio(&leg.quantity),
+        };
+        let arrival = |fills: &mut Fills, key: &Kind, whole: bool| {
+            let first = u64::try_from(fills.kinds.len()).unwrap();
+            let count = Arc::make_mut(&mut fills.kinds).entry(key.clone()).or_insert(Count {
+                first, labels: 0, whole: 0, paid_labels: 0, paid_whole: 0,
+                unpaid_labels: 0, unpaid_whole: 0,
+            });
+            count.labels += 1;
+            count.whole += u64::from(whole);
+            fills.revised(key, Some(whole));
+        };
+        let verify = |live: &Fills, cache: &mut FillIndex| {
+            let mut cold = Fills::default();
+            cold.replace_counts(live.kinds().clone()).unwrap();
+            let actual = price(live, cache);
+            let expected = price(&cold, &mut FillIndex::default());
+            assert!(bounds(&actual) == bounds(&expected));
+            actual
+        };
+        arrival(&mut fills, &Kind { buy: false, ..kind.clone() }, true);
+        let other = verify(&fills, &mut cache);
+        assert!(std::ptr::eq(first.iter().next().unwrap(), other.iter().next().unwrap()));
+        arrival(&mut fills, &kind, true);
+        let after = verify(&fills, &mut cache);
+        assert!(bounds(&first) != bounds(&after));
+        let pinned = fills.counts();
+        Arc::make_mut(&mut fills.kinds).get_mut(&kind).unwrap().paid_labels = 1;
+        Arc::make_mut(&mut fills.kinds).get_mut(&kind).unwrap().paid_whole = 1;
+        fills.revised(&kind, None);
+        let graded = verify(&fills, &mut cache);
+        assert!(bounds(&after) != bounds(&graded));
+        assert!(bounds(&after) == bounds(&verify(&pinned, &mut cache)));
+        fills.replace_counts(Arc::default()).unwrap();
+        assert!(bounds(&first) == bounds(&verify(&fills, &mut cache)));
+    }
+
+    #[test]
     fn settled_joint_counts_distinguish_clean_fills_from_adverse_selection_in_k() {
         // Verify that our conditional fill bounds tighten when fills occur on winners (clean take)
         // and reflect adverse selection when fills occur predominantly on losers.
@@ -762,10 +897,8 @@ mod tests {
             unpaid_labels: 0,
             unpaid_whole: 0,
         };
-        let mut observations = DepthEvidence {
-            samples: vec![(Q::one(), count)],
-            prefix: Vec::new(),
-        };
+        let mut observations = DepthEvidence::default();
+        observations.replace(Q::one(), &count);
         let [all, positive, nonpositive] = observations.at_size(&Q::one());
         assert!(all.hits > 0.0 && positive.hits == all.hits && nonpositive.n == 0.0);
         assert_eq!(observations.at_size(&Q::from_u64(2))[0].n, 0.0);
@@ -776,4 +909,4 @@ use super::observation::checkpoint::record;
 record!(Open { listing, kind, arrival_ns, quantity });
 record!(Kind { origin, buy, immediate, post_only, through, spread, quantity });
 record!(Count { first, labels, whole, paid_labels, paid_whole, unpaid_labels, unpaid_whole });
-record!(Fills { open, flow, pending_settlement, kinds, unmeasured });
+record!(Fills { open, flow, pending_settlement, kinds, unmeasured; derive statistics });

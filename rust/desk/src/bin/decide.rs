@@ -416,7 +416,7 @@ impl FrozenSeed {
                 chain,
                 parent: tally.seed_digest,
             },
-            fills: tally.prediction.fills.kinds.clone(),
+            fills: tally.prediction.fills.kinds().clone(),
             rewards: tally.prediction.rewards.kinds.clone(),
             sleeves: tally.sleeves.clone(),
         }
@@ -512,7 +512,7 @@ fn install_measurements(tally: &mut Tally, seed: &SeedEvidence) -> Result<[u8; 3
             return Err("inconsistent measured reward counts".into());
         }
     }
-    tally.prediction.fills.kinds = Arc::new(measured);
+    tally.prediction.fills.replace_counts(Arc::new(measured))?;
     tally.prediction.rewards.kinds = Arc::new(rewards);
     tally.sleeves = seed.sleeves.clone();
     Ok(computed)
@@ -840,7 +840,7 @@ fn prepare_at(
     let sleeves = evidence.sleeves.clone();
     let realized_cash = sleeves.realized_cash(&view.view);
     let series = evidence.obs.paths.len();
-    let fill_kinds = fills.kinds.len();
+    let fill_kinds = fills.kinds().len();
     let unmeasured = fills.unmeasured;
     let programs = rewards.programs();
     let reward_kinds = rewards.kinds.len();
@@ -2656,7 +2656,7 @@ fn learn(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         tally.step_fast_only(&receipt, fold.folded(), &step)?;
         chain = publisher.publish(receipt, step).map_err(|e| format!("publish: {e}"))?.chain;
         if tally.cut.is_power_of_two() {
-            eprintln!("decide learn: cut {} kinds {}", tally.cut, tally.prediction.fills.kinds.len());
+            eprintln!("decide learn: cut {} kinds {}", tally.cut, tally.prediction.fills.kinds().len());
         }
     }
     if tally.cut == 0 {
@@ -4223,7 +4223,8 @@ mod tests {
         };
         // Only the measured 100-lot whole fills can support a 25-lot unwind.
         let mut fills = Fills::default();
-        Arc::make_mut(&mut fills.kinds).insert(
+        let mut measured = BTreeMap::new();
+        measured.insert(
             FillKind {
                 origin: "polymarket-us".into(),
                 buy: false,
@@ -4243,7 +4244,7 @@ mod tests {
                 unpaid_whole: 0,
             },
         );
-        Arc::make_mut(&mut fills.kinds).insert(
+        measured.insert(
             FillKind {
                 origin: "polymarket-us".into(),
                 buy: false,
@@ -4263,6 +4264,7 @@ mod tests {
                 unpaid_whole: 0,
             },
         );
+        fills.replace_counts(Arc::new(measured)).unwrap();
         let mut folded = Folded::default();
         let listing_ag = Agreement::of(NScoped::of(b"polymarket-us market", b"pmus-test-mkt"));
         let book_event = view::Event::BookSnapshot {
@@ -4535,7 +4537,8 @@ mod tests {
             spread: Some("1/50".into()),
             quantity: "25/2".into(),
         };
-        Arc::make_mut(&mut t1.prediction.fills.kinds).insert(
+        let mut measured = BTreeMap::new();
+        measured.insert(
             fk.clone(),
             FillCount {
                 first: 0,
@@ -4547,6 +4550,7 @@ mod tests {
                 unpaid_whole: 11,
             },
         );
+        t1.prediction.fills.replace_counts(Arc::new(measured)).unwrap();
         let rk = RewKind {
             origin: "kalshi".into(),
             buy: true,
@@ -4568,10 +4572,10 @@ mod tests {
         let path = scratch("seed").with_extension("state.json");
         let expected = snapshot_seed_evidence(&t1, [1; 32]);
         let frozen = FrozenSeed::capture(&t1, [1; 32]);
-        assert!(Arc::ptr_eq(&frozen.fills, &t1.prediction.fills.kinds));
+        assert!(Arc::ptr_eq(&frozen.fills, t1.prediction.fills.kinds()));
         assert!(Arc::ptr_eq(&frozen.rewards, &t1.prediction.rewards.kinds));
         t1.cut += 1;
-        Arc::make_mut(&mut t1.prediction.fills.kinds).clear();
+        t1.prediction.fills.replace_counts(Arc::default()).unwrap();
         Arc::make_mut(&mut t1.prediction.rewards.kinds).clear();
         let seed = frozen.finish();
         assert_eq!(serde_json::to_vec(&seed).unwrap(), serde_json::to_vec(&expected).unwrap());
@@ -4582,8 +4586,8 @@ mod tests {
         let mut t2 = Tally::reconstruct(desk::tapes_bodies(Vec::new())).unwrap();
         let d = apply_seed_evidence(&mut t2, &loaded).expect("apply seed");
         assert_eq!(hex(&d), seed.digest);
-        assert_eq!(t2.prediction.fills.kinds.get(&fk).unwrap().labels, 80);
-        assert_eq!(t2.prediction.fills.kinds.keys().next().unwrap().quantity, "25/2");
+        assert_eq!(t2.prediction.fills.kinds().get(&fk).unwrap().labels, 80);
+        assert_eq!(t2.prediction.fills.kinds().keys().next().unwrap().quantity, "25/2");
         assert_eq!(t2.prediction.rewards.kinds.get(&rk).unwrap().windows, 120);
 
         // Adversarial control: tampering with persisted counts must fail digest verification.

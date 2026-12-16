@@ -193,7 +193,9 @@ impl Fold {
     pub fn read_prediction(input: &mut impl Read) -> io::Result<(Self, Fills, Rewards)> {
         let panel = Self::load(input)?;
         panel.prediction_mode()?;
-        Ok((panel, Fills::load(input)?, Rewards::load(input)?))
+        let mut fills = Fills::load(input)?;
+        fills.replace_counts(fills.kinds().clone()).map_err(|_| malformed())?;
+        Ok((panel, fills, Rewards::load(input)?))
     }
 }
 
@@ -275,7 +277,7 @@ fn restored_arrival_trials_score_once_on_the_same_successor() {
         for item in panel.step(intake.folded(), &update).unwrap() {
             fills.observe(&item, panel.routes_mut());
         }
-        assert!(fills.kinds.values().any(|count| count.labels > 0));
+        assert!(fills.kinds().values().any(|count| count.labels > 0));
         let mut out = Vec::new();
         panel.write_prediction(fills, rewards, &mut out).unwrap();
         out
