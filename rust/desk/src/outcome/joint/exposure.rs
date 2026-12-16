@@ -94,10 +94,11 @@ impl ExposureIndex {
     }
 }
 
-/// Only the original published cut can identify a search. The producer
-/// rotates exposure when bounds or holds change. Weak identities prevent
+/// Only the original published cut can identify a search. A cash revision
+/// can share the matrix while changing the original funding limits. Weak identities prevent
 /// address reuse without retaining the old matrix or market inventory.
 pub struct ExposureKey {
+    version: Weak<()>,
     exposure: Weak<ExposureIndex>,
     columns: Weak<Vec<Column>>,
     matrix: Weak<SparseMatrix>,
@@ -106,7 +107,8 @@ pub struct ExposureKey {
 
 impl ExposureKey {
     pub fn matches(&self, joint: &Joint) -> bool {
-        self.exposure.as_ptr() == Arc::as_ptr(&joint.exposure)
+        self.version.as_ptr() == Arc::as_ptr(&joint.version)
+            && self.exposure.as_ptr() == Arc::as_ptr(&joint.exposure)
             && self.columns.as_ptr() == Arc::as_ptr(&joint.columns)
             && self.matrix.as_ptr() == Arc::as_ptr(&joint.problem.portfolio_a)
             && self.depth.as_ptr() == Arc::as_ptr(&joint.depth)
@@ -116,6 +118,7 @@ impl ExposureKey {
 impl Joint {
     pub fn exposure_key(&self) -> ExposureKey {
         ExposureKey {
+            version: Arc::downgrade(&self.version),
             exposure: Arc::downgrade(&self.exposure),
             columns: Arc::downgrade(&self.columns),
             matrix: Arc::downgrade(&self.problem.portfolio_a),

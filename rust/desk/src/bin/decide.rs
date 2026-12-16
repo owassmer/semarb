@@ -1202,7 +1202,7 @@ fn decision_predicted_return(joint: &Joint, decision: &Decision) -> f64 {
             continue;
         }
         let delta_f = q_f64(&delta);
-        let unit_res: f64 = joint.reserved[c].iter().map(|(_, amount)| q_f64(amount)).sum();
+        let unit_res: f64 = joint.columns[c].debits.iter().map(|(_, amount)| q_f64(amount)).sum();
         new_risk_usd += delta_f * unit_res;
     }
     if new_risk_usd <= 0.0 {
@@ -1478,7 +1478,7 @@ fn economics(
         let recover = combine(&exposure,&joint.release[j]);
         duration = combine(&duration,&exposure);
         lock = combine(&lock,&recover);
-        for (pool, use_per_lot) in &joint.reserved[j] {
+        for (pool, use_per_lot) in &joint.columns[j].debits {
             cash_used = cash_used.add(&use_per_lot.mul(&added).mul(&bankroll.pools[*pool].numeraire_rate));
         }
         selected.push(json!({

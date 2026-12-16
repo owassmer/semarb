@@ -5,7 +5,7 @@
 //! refute strict structural surplus. No draw, route or reward may finance
 //! another action by taking one of these columns.
 use super::{
-    BankrollState, Budget, BuildError, Column, Debits, Key, Law, LawBook, Menu, Q,
+    BankrollState, Budget, BuildError, Column, Key, Law, LawBook, Menu, Q,
 };
 use crate::outcome::{credal::OrderRef, menu::least_role_course, observation::ConditionalLaw, Due};
 use crate::outcome::{
@@ -279,7 +279,7 @@ pub(super) fn remember(
 
 pub(super) fn witness(
     menu: &Menu,
-    columns: &[(usize, Column, Debits)],
+    columns: &[Column],
     bankroll: &BankrollState,
     fills: Requirements,
     budget: &Budget<'_>,
@@ -289,7 +289,7 @@ pub(super) fn witness(
     }
     let claim = &menu.domain.claims[0];
     let mut possible = vec![true; menu.domain.worlds.len()];
-    for (_, column, debits) in columns {
+    for column in columns {
         budget.check()?;
         let [leg] = column.unit.as_slice() else {
             return Ok(None);
@@ -300,7 +300,7 @@ pub(super) fn witness(
             || leg.origin != claim.origin
             || leg.listing != claim.listing
             || leg.asset()? != bankroll.numeraire
-            || debits.iter().any(|(k, _)| {
+            || column.debits.iter().any(|(k, _)| {
                 let pool = &bankroll.pools[*k];
                 pool.available_cash
                     .sub(&pool.maintenance_floor)
@@ -400,6 +400,8 @@ mod tests {
             let cold = price(&scoped, &FundingState::default());
             assert!(!moved.shares_exposure(&first));
             assert_eq!(moved.columns.len(), 1);
+            assert!(Arc::ptr_eq(&first.columns[0].native, &moved.columns[0].native));
+            assert!(moved.columns[0].debits == cold.columns[0].debits);
             assert!(moved.columns[0].source == Source::Menu { scope: current, alternative: 1 });
             assert!(moved.problem.portfolio_a == cold.problem.portfolio_a);
             let bounds = &moved.problem.portfolio_b;

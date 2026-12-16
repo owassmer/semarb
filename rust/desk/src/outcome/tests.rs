@@ -526,7 +526,7 @@ pub(super) mod decision {
         let joint = assemble(&scoped, &bankroll, &CredalSet { laws: Vec::new() }, &BTreeMap::new()).unwrap();
         assert_eq!(joint.columns.len(), 1);
         assert!(joint.columns[0].units == Q::one());
-        assert!(joint.reserved[0] == vec![(0, cap)]);
+        assert!(joint.columns[0].debits == vec![(0, cap)]);
         let scope = &joint.problem.domain.scopes[0];
         assert_eq!(scope.legs.len(), 2);
         for world in 0..scope.worlds {
@@ -601,7 +601,7 @@ pub(super) mod decision {
         // take and not the wealth it risks.)
         let mut short = bankroll.clone();
         // Cash for three of the ten.
-        short.pools[0].available_cash = idle.joint.reserved[0][0].1.mul(&Q::from_u64(3));
+        short.pools[0].available_cash = idle.joint.columns[0].debits[0].1.mul(&Q::from_u64(3));
         short.pools.push(PoolAccount {
             origin: "elsewhere".into(),
             account: "control".into(),
@@ -726,10 +726,9 @@ pub(super) mod decision {
             assert!(next.problem.domain == cold.problem.domain);
             assert!(next.problem.portfolio_a == cold.problem.portfolio_a);
             assert!(next.problem.portfolio_b == cold.problem.portfolio_b);
-            assert!(next.reserved == cold.reserved);
             assert_eq!(next.columns.len(), 3);
             for (a, b) in next.columns.iter().zip(cold.columns.iter()) {
-                assert!(a.source == b.source && a.units == b.units);
+                assert!(a.source == b.source && a.units == b.units && a.debits == b.debits);
             }
             previous = next;
         }
@@ -804,6 +803,51 @@ pub(super) mod decision {
         let resized = price(&scoped, &bankroll, &rates);
         assert!(!changed.shares_exposure(&resized));
         assert!(resized.columns[0].units == Q::one());
+    }
+
+    #[test]
+    fn cash_revisions_share_coefficients_but_reprice_hold_and_revoke_admission() {
+        use super::super::joint::{FundingState, LawBook, PricingCut};
+        let (mut scoped, mut funds, leg) = one_take(10);
+        let leg = leg.in_account(&funds.pools[0].account);
+        let alt = &mut scoped.menus[0].alternatives[1];
+        *alt = Alternative::orders(alt.kind, vec![leg.clone()], alt.lots.clone(), Vec::new()).unwrap();
+        let mut other = funds.pools[0].clone();
+        other.account = "second".into();
+        other.available_cash = Q::from_u64(2);
+        funds.pools.push(other);
+        funds.shared.push(vec![0, 1]);
+        let evidence = edge(&leg);
+        let laws = LawBook::new(&evidence.laws, &[]);
+        let rates = BTreeMap::new();
+        let state = FundingState::default();
+        let price = |funds: &BankrollState| PricingCut::for_family(&scoped, funds, &laws, &[])
+            .maintain(&state).assemble_bounded(&laws, &rates, None).unwrap().unwrap();
+        let first = price(&funds);
+        let requested = BTreeMap::from([(0, first.columns[0].units.clone())]);
+        assert!(first.can_arm(&requested).unwrap());
+        let key = first.exposure_key();
+        for (cash, floor, can_arm) in [(30, 30, false), (30, 0, true), (100, 0, true)] {
+            funds.pools[0].available_cash = Q::from_u64(cash);
+            funds.pools[0].maintenance_floor = Q::from_u64(floor);
+            let warm = price(&funds);
+            let cold = assemble(&scoped, &funds, &evidence, &rates).unwrap();
+            assert!(Arc::ptr_eq(&first.columns, &warm.columns));
+            assert!(Arc::ptr_eq(&first.problem.portfolio_a, &warm.problem.portfolio_a));
+            assert!(!key.matches(&warm));
+            assert!(warm.shares_exposure(&price(&funds)));
+            assert_eq!(warm.can_arm(&requested).unwrap(), can_arm);
+            assert!(warm.problem.portfolio_a == cold.problem.portfolio_a);
+            assert!(warm.problem.portfolio_b == cold.problem.portfolio_b);
+            assert!(warm.problem.domain == cold.problem.domain);
+            assert!(warm.precision == cold.precision && warm.wealth_scale == cold.wealth_scale);
+            let selected = decide(&warm).unwrap();
+            let rebuilt = decide(&cold).unwrap();
+            assert!(selected.units == rebuilt.units && selected.tier == rebuilt.tier);
+            assert!(selected.same_law_lower == rebuilt.same_law_lower);
+        }
+        funds.shared.clear();
+        assert!(!Arc::ptr_eq(&first.problem.portfolio_a, &price(&funds).problem.portfolio_a));
     }
 
     #[test]
@@ -1400,8 +1444,8 @@ pub(super) mod decision {
         let decision = decide_with_sleeves(&joint, &sleeves, &col_sleeves).unwrap();
         assert_eq!(decision.tier, Some(Tier::CredalGrowth));
 
-        let first = joint.reserved[0][0].1.mul(&decision.units[0]);
-        let second = joint.reserved[1][0].1.mul(&decision.units[1]);
+        let first = joint.columns[0].debits[0].1.mul(&decision.units[0]);
+        let second = joint.columns[1].debits[0].1.mul(&decision.units[1]);
         assert!(first.compare(&Q::from_u64(25)) == Cmp::Greater);
         assert!(first.add(&second).compare(&Q::from_u64(100)) != Cmp::Greater);
         let lower = decision.same_law_lower.as_ref().unwrap();
