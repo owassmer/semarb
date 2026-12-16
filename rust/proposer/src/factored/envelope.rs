@@ -39,6 +39,7 @@ mod tests;
 
 type Result<T> = std::result::Result<T, ProposerError>;
 
+#[derive(Clone)]
 pub struct Allocation {
     pub units: Vec<Q>,
     pub worst: WorstCase,
@@ -859,7 +860,58 @@ fn optimize(
     solve_master(problem, hold, upper, tolerance, terms, goal)
 }
 
+// The same residual problem can survive a change to projected markets.
+// Its checked dual, joint scenarios and bound can then be lifted with
+// today's extension. The caller still checks the restored full portfolio.
+struct CertifiedMaster {
+    problem: FactoredProblem,
+    hold: Vec<Q>,
+    upper: Vec<Q>,
+    tolerance: Q,
+    terms: u64,
+    goal: Goal,
+    answer: (WorstCase, Allocation),
+}
+
+static CERTIFIED: std::sync::Mutex<Option<std::sync::Arc<CertifiedMaster>>> =
+    std::sync::Mutex::new(None);
+
 fn solve_master(
+    problem: &FactoredProblem,
+    hold: &[Q],
+    upper: &[Q],
+    tolerance: &Q,
+    terms: u64,
+    goal: Goal,
+) -> Result<(WorstCase, Allocation)> {
+    check_deadline()?;
+    let previous = match CERTIFIED.try_lock() {
+        Ok(saved) => saved.clone(),
+        Err(_) => None,
+    };
+    let saved = previous.filter(|v| v.goal == goal && v.terms == terms && v.tolerance == *tolerance
+        && v.hold == hold && v.upper == upper && v.problem.domain == problem.domain
+        && v.problem.portfolio_a == problem.portfolio_a && v.problem.portfolio_b == problem.portfolio_b);
+    if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+        eprintln!("master_certificate scopes={} reused={}", problem.domain.scopes.len(), saved.is_some());
+    }
+    if let Some(v) = saved {
+        check_deadline()?;
+        return Ok(v.answer.clone());
+    }
+    let answer = solve_fresh(problem, hold, upper, tolerance, terms, goal)?;
+    let checked = std::sync::Arc::new(CertifiedMaster {
+        problem: problem.clone(), hold: hold.to_vec(), upper: upper.to_vec(),
+        tolerance: tolerance.clone(), terms, goal, answer: answer.clone(),
+    });
+    let _previous = match CERTIFIED.try_lock() {
+        Ok(mut slot) => slot.replace(checked),
+        Err(_) => None,
+    };
+    Ok(answer)
+}
+
+fn solve_fresh(
     problem: &FactoredProblem,
     hold: &[Q],
     upper: &[Q],

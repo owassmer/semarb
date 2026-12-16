@@ -710,3 +710,29 @@ fn shared_funding_reprices_local_alternatives_and_proves_the_original_gap() {
     assert!(hold.objective.is_zero());
     assert!(hold.primal[..4].iter().all(Q::is_zero));
 }
+
+#[test]
+fn retained_master_matches_fresh_on_new_capacity_and_law() {
+    let scope = FactoredScope {
+        worlds: 1, base: vec![Q::zero()], continuation: vec![Q::zero()],
+        legs: vec![FactoredLeg { column: 0, cash: vec![Q::one()] }],
+        terms: vec![FactoredTerm { world: 0, row: 0, legs: vec![0], coefficient: Q::one() }],
+    };
+    let mut p = problem(vec![scope], vec![Q::one()], 1);
+    p.portfolio_a = SparseMatrix {
+        rows: 1, columns: 2,
+        coefficients: (0..2).map(|column| SparseCoefficient { row: 0, column, value: Q::one() }).collect(),
+    }.into();
+    for (cap, floor) in [(1, 1), (1, 1), (0, 1), (1, 0), (1, 1)] {
+        p.portfolio_b = vec![Q::from_u64(cap)].into();
+        std::sync::Arc::make_mut(&mut p.domain).bounds[0] = Q::from_u64(floor);
+        let (held, result) = solve_master(&p, &[Q::zero()], &[Q::one()], &Q::one(), 8, Goal::Publish).unwrap();
+        let (cold, fresh) = solve_fresh(&p, &[Q::zero()], &[Q::one()], &Q::one(), 8, Goal::Publish).unwrap();
+        assert!(held.law == cold.law && held.support == cold.support && held.upper == cold.upper);
+        assert!(result.units == fresh.units && result.prices == fresh.prices);
+        assert!(result.gain == fresh.gain && result.upper == fresh.upper);
+        assert!(result.worst.support == fresh.worst.support && result.worst.law == fresh.worst.law);
+        assert!(result.worst.dual.rows == fresh.worst.dual.rows);
+        assert_eq!(result.gain.is_positive(), cap == 1 && floor == 1);
+    }
+}

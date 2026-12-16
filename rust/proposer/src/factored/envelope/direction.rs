@@ -441,9 +441,27 @@ impl Trial {
             scopes.push(eliminate::restrict(scope, &columns, &rows).0);
         }
         let mut atoms: Vec<_> = d.atoms.iter().filter(|a| priced[a.row]).cloned().collect();
+        // A scope contributes exactly zero only when it has no held risk,
+        // surviving fill or priced term and no surviving joint predicate.
+        let mut keep: Vec<_> = scopes.iter().map(|scope| {
+            !scope.legs.is_empty() || !scope.terms.is_empty()
+                || scope.base.iter().any(|v| !v.is_zero())
+                || scope.continuation.iter().any(|v| !v.is_zero())
+        }).collect();
+        for atom in &atoms {
+            for test in &atom.tests {
+                keep[test.scope] = true;
+            }
+        }
+        let index = eliminate::Index::keep(&keep);
         for atom in &mut atoms {
             atom.row = rows.new[atom.row];
+            for test in &mut atom.tests {
+                test.scope = index.new[test.scope];
+            }
         }
+        let scopes = scopes.into_iter().zip(keep)
+            .filter_map(|(scope, retained)| retained.then_some(scope)).collect();
         let domain = FactoredDomain {
             columns: columns.old.len(),
             scopes,
@@ -452,6 +470,54 @@ impl Trial {
             free_wealth: d.free_wealth.clone(),
         };
         Ok(Some(Self { domain, columns, rows }))
+    }
+}
+
+// Repeated comparisons may reach the same projected trial while a
+// previous attempt is still certifying it. Resume completed local rejections
+// only. A positive trial always goes through the live full-domain checks.
+struct TrialProofs {
+    domain: FactoredDomain,
+    held: Vec<Q>,
+    units: Vec<Q>,
+    multipliers: Vec<Q>,
+    marginal: Q,
+    terms: u64,
+    checkpoint: std::sync::Mutex<Option<Checkpoint>>,
+}
+
+#[derive(Clone)]
+struct Checkpoint {
+    index: usize,
+    scale: Q,
+    units: Vec<Q>,
+    prices: Vec<Q>,
+}
+
+static TRIALS: std::sync::Mutex<Option<std::sync::Arc<TrialProofs>>> = std::sync::Mutex::new(None);
+
+impl TrialProofs {
+    fn get(domain: &FactoredDomain, held: &[Q], units: &[Q], multipliers: &[Q], marginal: &Q, terms: u64)
+        -> std::sync::Arc<Self>
+    {
+        let previous = match TRIALS.try_lock() {
+            Ok(slot) => slot.clone(),
+            Err(_) => None,
+        };
+        if let Some(saved) = previous.filter(|old| old.terms == terms && old.units == units
+            && old.marginal == *marginal && old.held == held && old.multipliers == multipliers
+            && old.domain == *domain) {
+            return saved;
+        }
+        let result = std::sync::Arc::new(Self {
+            domain: domain.clone(), held: held.to_vec(), units: units.to_vec(),
+            multipliers: multipliers.to_vec(), marginal: marginal.clone(), terms, checkpoint: Default::default(),
+        });
+        let _previous = match TRIALS.try_lock() {
+            Ok(mut slot) => slot.replace(result.clone()),
+            Err(_) => None,
+        };
+        result
     }
 }
 
@@ -487,12 +553,26 @@ fn certify(
             units.iter().filter(|v| !v.is_zero()).count(), multipliers.iter().filter(|x| !x.is_zero()).count(),
             domain.columns, domain.scopes.iter().map(|s| s.terms.len()).sum::<usize>());
     }
+    let mut multipliers = multipliers;
     let marginal = change.marginal;
+    let proofs = TrialProofs::get(domain, held, &units, &multipliers, &marginal, terms);
+    let mut trial_index = 0;
+    let mut can_resume = true;
     let (held_low, held_high) = wealth_range(domain, held);
     let mut scale = Q::one();
     let two = Q::from_u64(2);
+    if let Some(resume) = proofs.checkpoint.lock().expect("trial state").clone() {
+        trial_index = resume.index;
+        scale = resume.scale;
+        units = resume.units;
+        multipliers = resume.prices;
+        if profile { eprintln!("direction_resume unchanged={trial_index}"); }
+    }
     while units != held {
         check_deadline()?;
+        // Integer rounding can extinguish a whole component. It then has
+        // no marginal value to pay for the component's old shadow prices.
+        support::restrict_prices(domain, held, &units, &mut multipliers);
         let (lo, hi) = wealth_range(domain, &units);
         if lo.is_positive() {
             // The secant from the incumbent to a win discounts that win;
@@ -542,13 +622,17 @@ fn certify(
             loop {
                 check_deadline()?;
                 if profile {
-                    eprintln!("certifying pieces={} seconds={}", dual.breakpoints.len() - 1, start.elapsed().as_secs_f64());
+                    eprintln!("certifying pieces={} scopes={} log_terms={terms} seconds={}", dual.breakpoints.len() - 1, domain.scopes.len(), start.elapsed().as_secs_f64());
                 }
                 let gain = verdict_to_result(same_law_lower(domain, &units, held, &dual))?;
+                trial_index += 1;
                 if profile {
-                    eprintln!("certified positive={} seconds={}", gain.is_positive(), start.elapsed().as_secs_f64());
+                    eprintln!("certified trial={trial_index} positive={} seconds={}", gain.is_positive(), start.elapsed().as_secs_f64());
                 }
                 if gain.is_positive() {
+                    // A positive gain may fail the current funding rows.
+                    // Another cut must reconsider that candidate.
+                    can_resume = false;
                     let restored;
                     let proposed = if let Some(t) = &trial {
                         check_deadline()?;
@@ -619,6 +703,14 @@ fn certify(
                 h.add(&half)
             };
         }
+        if can_resume {
+            let mut checkpoint = proofs.checkpoint.lock().expect("trial state");
+            if checkpoint.as_ref().is_none_or(|prev| prev.index < trial_index) {
+                *checkpoint = Some(Checkpoint {
+                    index: trial_index, scale: scale.clone(), units: units.clone(), prices: multipliers.clone(),
+                });
+            }
+        }
     }
     Ok(None)
 }
@@ -655,7 +747,13 @@ mod tests {
                 ],
             }],
         };
+        let mut domain = domain;
+        domain.scopes.insert(0, FactoredScope {
+            worlds: 2, base: vec![Q::zero(); 2], continuation: vec![Q::zero(); 2],
+            legs: vec![], terms: vec![],
+        });
         let trial = Trial::project(&domain, &hold, &change).unwrap().unwrap();
+        assert_eq!(trial.domain.scopes.len(), 1);
         assert_eq!(trial.columns.old, [0, 2, 3]);
         assert_eq!(trial.domain.scopes[0].terms[0].legs, [1, 2]);
         let mut dual = FactoredDual {
