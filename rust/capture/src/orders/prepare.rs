@@ -27,7 +27,7 @@ pub(crate) struct Context {
 }
 
 pub(crate) struct Slot {
-    identity: intake::execution::ExerciseId,
+    pub(super) identity: intake::execution::ExerciseId,
     receipts: std::sync::Mutex<std::collections::HashSet<Seq>>,
     template: std::sync::Mutex<Arc<Exercise>>,
     pub(super) cancel: bool,

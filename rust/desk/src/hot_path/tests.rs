@@ -835,3 +835,25 @@ fn a_gap_before_acknowledgement_revokes_pending_crossings_permanently() {
     assert_eq!(reactor.state(0), Some(State::Withdrawn));
     assert_eq!(reactor.state(1), None);
 }
+
+#[test]
+fn out_of_band_at_issuance_expires_without_a_second_crossing() {
+    let mut plan = region();
+    plan.valid_from_ns = 20;
+    let sample = Change {
+        key: 1, generation: 7, version: plan.certificate, cut: 2,
+        observed_ns: 10, observed_wall_ns: 110, value: Some(1),
+    };
+    let mut reactor = Reactor::compile(vec![plan]).unwrap();
+    reactor.apply(&[sample, Change { key: 2, ..sample }], 10, |_| panic!()).unwrap();
+    assert!(reactor.waiting());
+    let withdrawn = Change { cut: 3, observed_ns: 15, value: Some(0), ..sample };
+    reactor.apply(&[withdrawn], 15, |_| panic!()).unwrap();
+    assert!(!reactor.waiting());
+    reactor.apply(&[], 20, |_| panic!()).unwrap();
+    assert_eq!(reactor.state(0), Some(State::Armed));
+    reactor.apply(&[], 100, |_| panic!()).unwrap();
+    assert_eq!(reactor.state(0), Some(State::Expired));
+    reactor.apply(&[sample], 101, |_| panic!()).unwrap();
+    assert_eq!(reactor.state(0), Some(State::Expired));
+}

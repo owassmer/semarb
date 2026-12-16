@@ -2558,6 +2558,21 @@ fn cancels(pending: &PendingSubmission, grants: &crate::decisions::grants::Share
 }
 
 impl Asked {
+    fn parts(&self) -> (&str, &str, &[view::QuoteGuard]) {
+        match self {
+            Asked::Request(exercise) => {
+                let request = &exercise.request;
+                (request.client_order_id.as_str(), request.origin.as_str(), request.guards.as_slice())
+            }
+            #[cfg(test)]
+            Asked::Wire(wire) => (
+                wire["client_order_id"].as_str().expect("validated order id"),
+                wire["origin"].as_str().expect("validated origin"),
+                &[][..],
+            ),
+        }
+    }
+
     /// The submission, with the order id and origin it names.
     fn read(payload: &[u8]) -> Result<Self, &'static str> {
         if let Some(exercise) = exercise::decode(payload) {
@@ -2998,19 +3013,7 @@ fn handle_order(
             return;
         }
     };
-    let (client_order_id, origin, guards) = match &source {
-        Asked::Request(exercise) => {
-            let request = &exercise.request;
-            (request.client_order_id.as_str(), request.origin.as_str(), request.guards.as_slice())
-        }
-        #[cfg(test)]
-        Asked::Wire(wire) => (
-            wire["client_order_id"].as_str().expect("validated order id"),
-            wire["origin"].as_str().expect("validated origin"),
-            &[][..],
-        ),
-    };
-    let request_guards = guards.iter().cloned();
+    let (client_order_id, origin, _) = source.parts();
     let asked = source.clone();
     // One reading of the world state, holding everything this process has committed to before
     // this moment, decides the order. It runs on the fold's thread between two receipts; nothing
@@ -3232,7 +3235,8 @@ fn handle_order(
         cell_witness,
         broker_cancel,
     } = admitted;
-    let (method, target, account) = (method.as_str(), target.as_str(), account.as_str());
+    let (owned_method, owned_target, owned_account) = (method, target, account);
+    let (method, target, account) = (owned_method.as_str(), owned_target.as_str(), owned_account.as_str());
     // The reading holds every receipt before its cut. If a decoder refused one of this origin's
     // in this run, the state lacks what that receipt said about this origin, and no new order
     // goes to it; a cancel only lowers what is at risk there and still goes. Other origins'
@@ -3596,6 +3600,7 @@ fn handle_order(
             intent_meta.to_string().into_bytes()
         }
     };
+    let payload_sha256 = prepared.as_ref().map(|_| tape::blob::sha256_bytes(&intent_meta));
     let intent = Record::OrderIntent {
         client_order_id: client_order_id.to_owned(),
         origin: origin.to_owned(),
@@ -3681,6 +3686,107 @@ fn handle_order(
     // A cancel WAL is not proof of cancellation. Only the matching response
     // or the keeper's terminal state can retire the resting order's guard.
 
+    let receipt = prepared.as_ref().zip(payload_sha256).map(|(slot, payload_sha256)| DurableIntent {
+        seq: intent_seq, identity: slot.identity, payload_sha256,
+    });
+    let order = AwaitingDurability {
+        payload_sha256,
+        pending, source, handled, owned_method, owned_target, owned_account,
+        listing_code, asset_code, ep_cfg, resolved_host,
+        is_cancel, priority, deadline_instant, deadline_mono,
+        http_connection, prepared, target_sequence, market_check,
+        publication, quote_receipt, ticket_cancel, cancel_target_client,
+        cancel_native_id, broker_client, resolved_tws_cancel_id,
+    };
+    dispatch_committed(order, intent_seq, ledger, writer, creds, governor, stop, run_id, lane, inbox, receipt);
+}
+
+/// Created by custody only after the ordered intent is durable. Dispatch
+/// consumes this receipt once, before signing or touching either transport.
+struct DurableIntent {
+    seq: u64,
+    identity: intake::execution::ExerciseId,
+    payload_sha256: [u8; 32],
+}
+
+impl DurableIntent {
+    fn verify(
+        receipt: Option<Self>,
+        seq: u64,
+        slot: Option<&prepare::Slot>,
+        expected: Option<[u8; 32]>,
+    ) -> Result<(), &'static str> {
+        match (slot, expected, receipt) {
+            (None, None, None) => Ok(()),
+            (Some(slot), Some(digest), Some(proof))
+                if proof.seq == seq && proof.identity == slot.identity && proof.payload_sha256 == digest => Ok(()),
+            _ => Err("durable_intent_mismatch"),
+        }
+    }
+}
+
+/// Own the socket, native request and original authority together across the durability boundary.
+struct AwaitingDurability {
+    payload_sha256: Option<[u8; 32]>,
+    pending: PendingSubmission,
+    source: Asked,
+    handled: HandledSubmission,
+    owned_method: String,
+    owned_target: String,
+    owned_account: String,
+    listing_code: Option<String>,
+    asset_code: String,
+    ep_cfg: OrderEndpointConfig,
+    resolved_host: String,
+    is_cancel: bool,
+    priority: Priority,
+    deadline_instant: Instant,
+    deadline_mono: u64,
+    http_connection: Option<(HttpConnection, HandleGuard)>,
+    prepared: Option<Arc<prepare::Slot>>,
+    target_sequence: Option<u64>,
+    market_check: Option<Arc<view::Exercise>>,
+    publication: Option<std::sync::Weak<()>>,
+    quote_receipt: Option<String>,
+    ticket_cancel: Option<CancelTemplate>,
+    cancel_target_client: Option<String>,
+    cancel_native_id: Option<String>,
+    broker_client: Option<u32>,
+    resolved_tws_cancel_id: Option<i32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_committed(
+    order: AwaitingDurability,
+    intent_seq: u64,
+    ledger: &Ledger,
+    writer: &Arc<TapeWriter>,
+    creds: &Credentials,
+    governor: &RateGovernor,
+    stop: &StopSignal,
+    run_id: u64,
+    lane: &mut http::Lane,
+    inbox: &mut OrderInbox,
+    receipt: Option<DurableIntent>,
+) {
+    let AwaitingDurability {
+        payload_sha256,
+        pending, source, handled, owned_method, owned_target, owned_account,
+        listing_code, asset_code, ep_cfg, resolved_host,
+        is_cancel, priority, deadline_instant, deadline_mono,
+        http_connection, prepared, target_sequence, market_check,
+        publication, quote_receipt, ticket_cancel, cancel_target_client,
+        cancel_native_id, broker_client, resolved_tws_cancel_id,
+    } = order;
+    let (client_order_id, origin, guards) = source.parts();
+    let request_guards = guards.iter().cloned();
+    let (method, target, account) = (owned_method.as_str(), owned_target.as_str(), owned_account.as_str());
+    if let Err(reason) = DurableIntent::verify(receipt, intent_seq, prepared.as_deref(), payload_sha256) {
+        refuse_pre_send(
+            pending, writer, stop, client_order_id, origin, account, reason, &mut inbox.pending_intents,
+        );
+        return;
+    }
     // The socket was obtained before the WAL. Never sign an expired intent.
     if Instant::now() >= deadline_instant {
         refuse_pre_send(

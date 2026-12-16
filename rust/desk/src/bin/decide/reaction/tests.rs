@@ -490,11 +490,13 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     } else {
         publish(1);
     }
-    assert!(handle.recorded(2, "recorded:1", [1; 32]).is_err());
-    let publication = handle.recorded(2, "recorded:8", [8; 32]).unwrap();
-    assert!(handle.recorded(2, "recorded:8", [8; 32]).is_err());
     let owner = intake::execution::PolicyOwner { tape: [1; 32], epoch: 0, run: start };
     let binding = intake::execution::PolicyBinding::successor(&owner, None, [8; 32]).unwrap();
+    let mut committed = intake::execution::IssuanceReceipt { seq: 1, policy: Some(binding.policy), digest: [8; 32] };
+    assert!(handle.recorded(2, &committed).is_err());
+    committed.seq = 8;
+    let publication = handle.recorded(2, &committed).unwrap();
+    assert!(handle.recorded(2, &committed).is_err());
     let mut ack = intake::execution::GrantReady {
         binding,
         seq: 8,
@@ -508,12 +510,16 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     };
     let mut wrong = ack.clone();
     wrong.binding.policy.digest[0] ^= 1;
-    assert!(handle.arm(publication, &orders, Some(&plan), wrong, &Submitter::new(&dir)).is_err());
+    assert!(handle.arm(publication, &orders, Some(&plan), wrong, vec![], &Submitter::new(&dir)).is_err());
+    let mut fork = ack.clone();
+    fork.binding = intake::execution::PolicyBinding::successor(&owner, Some(ack.binding.policy), [8; 32]).unwrap();
+    fork.binding.verify([8; 32]).unwrap();
+    assert!(handle.arm(publication, &orders, Some(&plan), fork, vec![], &Submitter::new(&dir)).is_err());
     let mut foreign = owner.clone();
     foreign.run ^= 1;
     let mut other = ack.clone();
     other.binding = intake::execution::PolicyBinding::successor(&foreign, None, [8; 32]).unwrap();
-    assert!(handle.arm(publication, &orders, Some(&plan), other, &Submitter::new(&dir)).is_err());
+    assert!(handle.arm(publication, &orders, Some(&plan), other, vec![], &Submitter::new(&dir)).is_err());
     assert!(custody::membership(2, 9, &orders, &ack).is_err());
     let mut stale = ack.clone();
     stale.through = stale.seq;
@@ -532,8 +538,8 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     let lane = Submissions::bind_decisions(&dir).unwrap();
     let tape = dir.clone();
     let response = ack.clone();
-    let templates = thread::scope(|scope| {
-        let server = scope.spawn(move || {
+    let (templates, incoming, refused_socket) = thread::scope(|scope| {
+        let server = scope.spawn(|| {
             let start = Instant::now();
             let request = loop {
                 if let Some(incoming) = lane.try_begin().unwrap() {
@@ -547,12 +553,13 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
             assert_eq!(message["seq"], 8);
             let templates: Vec<Vec<u8>> =
                 serde_json::from_value(message["requests"].clone()).unwrap();
+            let incoming = prewarmed(&socket);
+            let unused = refuse_peer.then(|| prewarmed(&socket));
             request
                 .reply(true, &serde_json::to_string(&response).unwrap())
                 .unwrap();
-            templates
+            (templates, incoming, unused)
         });
-        assert!(socket.try_begin().unwrap().is_none());
         let prepared = handle
             .prepare_grant(
                 publication,
@@ -567,6 +574,9 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         assert!(prepared.unavailable.is_empty());
         server.join().unwrap()
     });
+    if let Some(unused) = refused_socket {
+        assert!(matches!(unused.advance(), Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+    }
     let decode = |payload: &[u8], slot: usize| {
         let trigger = GrantTrigger::decode(payload).unwrap().unwrap();
         assert_eq!((trigger.seq, trigger.slot), (8, slot));
@@ -579,7 +589,6 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         trigger.apply(&mut exercise).unwrap();
         exercise
     };
-    let incoming = prewarmed(&socket);
     let second = peer_column
         .filter(|_| !refuse_peer)
         .map(|_| prewarmed(&socket));
@@ -685,11 +694,14 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         receipt.seq += 1;
         receipt.through += 1;
         receipt.ready = cancels.iter().map(|r| r.client_order_id.clone()).collect();
-        let replacement = handle.recorded(2, "recorded:9", [9; 32]).unwrap();
+        committed = intake::execution::IssuanceReceipt {
+            seq: 9, policy: Some(receipt.binding.policy), digest: [9; 32],
+        };
+        let replacement = handle.recorded(2, &committed).unwrap();
         assert!(!authorized(&orders[0], publication.seq, &handle.current));
-        assert!(handle.arm(publication, &orders, Some(&plan), ack.clone(), &Submitter::new(&tape)).is_err());
+        assert!(handle.arm(publication, &orders, Some(&plan), ack.clone(), vec![], &Submitter::new(&tape)).is_err());
         let mut prepared = handle
-            .arm(replacement, &cancels, None, receipt, &Submitter::new(&tape))
+            .arm(replacement, &cancels, None, receipt, vec![], &Submitter::new(&tape))
             .unwrap();
         let packets: Vec<_> = cancels
             .iter()
@@ -718,7 +730,10 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
             .iter()
             .all(|row| row["reply"]["Ok"] == "cancel recorded"));
     }
-    handle.recorded(4, "recorded:10", [10; 32]).unwrap();
+    committed.seq = 10;
+    committed.digest = [10; 32];
+    committed.policy = Some(intake::execution::PolicyBinding::successor(&owner, committed.policy, committed.digest).unwrap().policy);
+    handle.recorded(4, &committed).unwrap();
     drop(handle);
     assert!(socket.try_begin().unwrap().is_none());
     drop(socket);
