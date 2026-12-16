@@ -74,7 +74,7 @@ pub use regions::{ConditionalLaw, FixingRegion, Fixings, Forecast, CELL_PLACES};
 /// A published series: its publisher, by its key in the registry of publishers, and the
 /// publisher's own identifier of it. A fixing names its series this way, and so does a tick
 /// relayed under its publisher's name.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Series {
     pub publisher: Key,
     pub id: Vec<u8>,

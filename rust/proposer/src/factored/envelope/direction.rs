@@ -606,6 +606,90 @@ pub(super) fn independent<A: Send, B: Send, C: Send, D>(
     })
 }
 
+/// A single world can rule out an entire family of refinements at these
+/// fixed prices. For positive wealth X and H, log(X/H) <= (X-H)/H.
+/// Thus X-H + H y.(b-A) <= 0 precludes a positive certified dual for
+/// *any* mesh. This says nothing about other prices, sizes or portfolios.
+///
+/// Seek a witness at each endpoint marginal. Ignoring cross-scope atoms
+/// here can only miss a witness. Re-evaluate both portfolios and every
+/// joint row at the proposed point before pruning.
+fn blocks_refinement(
+    domain: &FactoredDomain,
+    units: &[Q],
+    held: &[Q],
+    prices: &[Q],
+    endpoint: &Q,
+    high: bool,
+) -> Result<bool> {
+    let slope = q_div(&Q::one(), endpoint)?;
+    let delta: Vec<_> = units.iter().zip(held).map(|(u, h)| u.sub(h)).collect();
+    let mut point = FactoredPoint {
+        worlds: Vec::with_capacity(domain.scopes.len()),
+        fills: Vec::with_capacity(domain.scopes.len()),
+    };
+    for scope in &domain.scopes {
+        check_deadline()?;
+        // The proposal must not enumerate joint fill assignments. Leave
+        // product terms to point_value on the original domain below.
+        let mut unary;
+        let pricing = if scope.terms.iter().any(|t| t.legs.len() > 1) {
+            unary = scope.clone();
+            unary.terms.retain(|t| t.legs.len() <= 1);
+            &unary
+        } else {
+            scope
+        };
+        let mut best = None;
+        for w in 0..scope.worlds {
+            check_deadline()?;
+            let local = exact::factored::at_world(pricing, w, &slope, &delta, prices);
+            let cost = local.value.sub(&scope.base[w].mul(&slope)).sub(&scope.continuation[w]);
+            let tie = if high { scope.base[w].neg() } else { scope.base[w].clone() };
+            if best.as_ref().is_none_or(|(old, prior, _, _)| {
+                q_lt(&cost, old) || (cost == *old && q_lt(&tie, prior))
+            }) {
+                best = Some((cost, tie, w, local.fills));
+            }
+        }
+        let (_, _, world, fills) = best.ok_or_else(|| invalid("empty direction scope"))?;
+        point.worlds.push(world);
+        point.fills.push(fills);
+    }
+    let (x, _, activity) = evaluate(domain, units, &point)?;
+    let (h, _, _) = evaluate(domain, held, &point)?;
+    let credit = q_dot(prices, &domain.bounds)?.sub(&q_dot(prices, &activity)?);
+    Ok(!x.sub(&h).add(&h.mul(&credit)).is_positive())
+}
+
+/// For each *same* outcome with X,H in [L,U], the derivative of log
+/// between X and H lies in [1/U,1/L]. Hence log(X/H) is bounded below
+/// by min((X-H)/L, (X-H)/U). Minimize both affine forms over the full
+/// joint domain at identical nonnegative prices before adding y.b once.
+/// This avoids assuming that gains and losses share the same marginal.
+pub(super) fn endpoint_floor(domain: &FactoredDomain, units: &[Q], held: &[Q], prices: &[Q]) -> Result<Q> {
+    verdict_to_result(check_domain(domain, units))?;
+    verdict_to_result(check_domain(domain, held))?;
+    if prices.len() != domain.bounds.len() || prices.iter().any(Q::is_negative) {
+        return Err(invalid("invalid endpoint prices"));
+    }
+    let (x_low, x_high) = wealth_range(domain, units);
+    let (h_low, h_high) = wealth_range(domain, held);
+    let low = x_low.min(&h_low);
+    let high = x_high.max(&h_high);
+    if !low.is_positive() {
+        return Err(invalid("nonpositive endpoint wealth"));
+    }
+    let delta: Vec<_> = units.iter().zip(held).map(|(u, h)| u.sub(h)).collect();
+    let difference = difference_domain(domain, &delta, prices)?;
+    let floor = |endpoint: &Q| -> Result<Q> {
+        check_deadline()?;
+        let slope = q_div(&Q::one(), endpoint)?;
+        Ok(exact::factored::secant_minimum(&difference, &Q::zero(), &slope, &delta, prices))
+    };
+    Ok(floor(&low)?.min(&floor(&high)?).add(&q_dot(prices, &domain.bounds)?))
+}
+
 fn certify(
     p: &FactoredProblem,
     hold: &[Q],
@@ -733,6 +817,7 @@ fn certify(
             // that line fails, in the same descending scale order.
             let repriced = (rounded && common.rows != dual.rows).then(|| (units.clone(), dual));
             let full = (!rounded).then(|| (units.clone(), common));
+            let screened = subset.is_some();
             let candidates = subset.into_iter().chain(full).chain(repriced);
             let checkpoint = |index, candidate, knots| {
                 let mut saved = proofs.checkpoint.lock().expect("trial state");
@@ -744,6 +829,7 @@ fn certify(
                 }
             };
             for (i, (units, mut dual)) in candidates.enumerate().skip(std::mem::take(&mut next_candidate)) {
+                let mut check_witness = next_knots.is_none();
                 if let Some(knots) = next_knots.take() {
                     dual.breakpoints = knots;
                 }
@@ -752,7 +838,12 @@ fn certify(
                     if profile {
                         eprintln!("certifying pieces={} scopes={} log_terms={terms} seconds={}", dual.breakpoints.len() - 1, domain.scopes.len(), start.elapsed().as_secs_f64());
                     }
-                    let gain = verdict_to_result(same_law_lower(domain, &units, held, &dual))?;
+                    let mut gain = verdict_to_result(same_law_lower(domain, &units, held, &dual))?;
+                    let endpoints = !gain.is_positive() && screened && i == 0 && check_witness;
+                    if endpoints {
+                        gain = endpoint_floor(domain, &units, held, &dual.rows)?;
+                        if profile { eprintln!("direction_endpoints positive={}", gain.is_positive()); }
+                    }
                     trial_index += 1;
                     if profile {
                         eprintln!("certified trial={trial_index} positive={} seconds={}", gain.is_positive(), start.elapsed().as_secs_f64());
@@ -772,7 +863,11 @@ fn certify(
                         };
                         let check_gain = || -> Result<()> {
                             if trial.is_some() {
-                                let checked = verdict_to_result(same_law_lower(d, proposed, hold, &dual))?;
+                                let checked = if endpoints {
+                                    endpoint_floor(d, proposed, hold, &dual.rows)?
+                                } else {
+                                    verdict_to_result(same_law_lower(d, proposed, hold, &dual))?
+                                };
                                 if gain != checked {
                                     return Err(invalid("direction support changed the joint comparison"));
                                 }
@@ -835,6 +930,13 @@ fn certify(
                     }
                     refined.push(hi.clone());
                     if refined.len() == dual.breakpoints.len() {
+                        break;
+                    }
+                    if std::mem::take(&mut check_witness)
+                        && (blocks_refinement(domain, &units, held, &dual.rows, &held_low, false)?
+                            || blocks_refinement(domain, &units, held, &dual.rows, &held_high, true)?)
+                    {
+                        if profile { eprintln!("direction_blocked trial={trial_index}"); }
                         break;
                     }
                     dual.breakpoints = refined;
@@ -975,6 +1077,64 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_certificate_matches_every_joint_world_and_fill() {
+        use exact::factored::joint::{JointAtom, WorldTest};
+        let mut d = FactoredDomain {
+            columns: 2,
+            free_wealth: Q::from_u64(10),
+            bounds: vec![Q::one(); 3],
+            scopes: (0..2).map(|column| FactoredScope {
+                worlds: 2,
+                base: vec![Q::zero(), Q::one()],
+                continuation: vec![Q::one(), Q::zero()],
+                legs: vec![FactoredLeg {
+                    column, cash: vec![Q::one().neg(), Q::from_u64(3)],
+                }],
+                terms: (0..2).map(|world| FactoredTerm {
+                    row: column, world, legs: vec![0], coefficient: Q::one(),
+                }).collect(),
+            }).collect(),
+            atoms: vec![JointAtom {
+                row: 2, coefficient: Q::one(),
+                tests: (0..2).map(|scope| WorldTest { scope, worlds: vec![1] }).collect(),
+            }],
+        };
+        let x = [Q::one(), Q::zero()];
+        let h = [Q::zero(), Q::one()];
+        let prices = vec![crate::qmath::q_ratio_u64(1, 5).unwrap(); 3];
+        let certified = endpoint_floor(&d, &x, &h, &prices).unwrap();
+        let mut least: Option<Q> = None;
+        for a in 0..2 {
+            for b in 0..2 {
+                for fa in [false, true] {
+                    for fb in [false, true] {
+                        let p = FactoredPoint { worlds: vec![a, b], fills: vec![vec![fa], vec![fb]] };
+                        let (wealth, _, rows) = evaluate(&d, &x, &p).unwrap();
+                        let held = evaluate(&d, &h, &p).unwrap().0;
+                        let delta = wealth.sub(&held);
+                        let credit = q_dot(&prices, &d.bounds).unwrap().sub(&q_dot(&prices, &rows).unwrap());
+                        let value = q_div(&delta, &Q::from_u64(9)).unwrap()
+                            .min(&q_div(&delta, &Q::from_u64(15)).unwrap()).add(&credit);
+                        let Opt::Some { value: log } = log_interval(&q_div(&wealth, &held).unwrap(), 16)
+                            else { panic!("positive joint wealth") };
+                        assert!(!q_lt(&log.upper.add(&credit), &value));
+                        least = Some(match least {
+                            Some(v) => v.min(&value),
+                            None => value,
+                        });
+                    }
+                }
+            }
+        }
+        assert!(least == Some(certified));
+        assert!(endpoint_floor(&d, &x, &h, &[]).is_err());
+        assert!(endpoint_floor(&d, &x, &h, &[Q::one().neg(), Q::zero(), Q::zero()]).is_err());
+        d.free_wealth = Q::one();
+        assert!(endpoint_floor(&d, &x, &[Q::zero(), Q::zero()], &prices).is_err());
+        assert!(endpoint_floor(&d, &[Q::zero(), Q::zero()], &h, &prices).is_err());
+    }
+
+    #[test]
     fn publication_screen_retains_joint_rows_and_rejects_an_unprofitable_component() {
         let scope = |column, payoff| FactoredScope {
             worlds: 1,
@@ -1002,9 +1162,54 @@ mod tests {
             d, &held, &units, &dual, &Q::from_u64(9), &Q::from_u64(11),
         ).unwrap();
         let (subset, prices) = propose(&domain).unwrap();
+        // The loss can fill by itself. Its supporting world defeats the
+        // full proposal at these prices but leaves the subset certifiable.
+        for high in [false, true] {
+            assert!(blocks_refinement(
+                &domain, &units, &held, &dual.rows, &domain.free_wealth, high,
+            ).unwrap());
+            assert!(!blocks_refinement(
+                &domain, &subset, &held, &prices.rows, &domain.free_wealth, high,
+            ).unwrap());
+        }
+        let mut refined = dual.clone();
+        for _ in 0..4 {
+            let cold = verdict_to_result(same_law_lower(&domain, &units, &held, &refined)).unwrap();
+            assert!(!cold.is_positive());
+            let mut next = Vec::new();
+            for pair in refined.breakpoints.windows(2) {
+                next.push(pair[0].clone());
+                next.push(q_div(&pair[0].add(&pair[1]), &Q::from_u64(2)).unwrap());
+            }
+            next.push(refined.breakpoints.last().unwrap().clone());
+            refined.breakpoints = next;
+        }
         assert!(subset == [Q::one(), Q::zero()] && prices.rows[1].is_zero());
         let gain = verdict_to_result(same_law_lower(&domain, &subset, &held, &prices)).unwrap();
         assert!(gain.is_positive());
+        assert!(endpoint_floor(&domain, &subset, &held, &prices.rows).unwrap().is_positive());
+        assert!(!endpoint_floor(&domain, &units, &held, &dual.rows).unwrap().is_positive());
+        // With two independent held risks the coarse common mesh fails,
+        // even though the same joint proposal has an exact endpoint proof.
+        let risk = FactoredScope {
+            worlds: 2, base: vec![Q::zero(), Q::from_u64(10)],
+            continuation: vec![Q::zero(); 2], legs: vec![], terms: vec![],
+        };
+        let mut scopes = domain.scopes.clone();
+        scopes.extend([risk.clone(), risk]);
+        let p = super::super::tests::problem(scopes, domain.bounds.clone(), 3);
+        let law = support::feasible(&p.domain).unwrap();
+        let hold = vec![Q::zero(); 3];
+        let upper = vec![Q::one(), Q::one(), Q::zero()];
+        let change = Direction {
+            units: upper.clone(), multipliers: vec![Q::one(); 2], marginal: Q::one(),
+        };
+        let (_, best) = certify(&p, &hold, &upper, 8, &law, change).unwrap().unwrap();
+        assert!(best.units == [Q::one(), Q::zero(), Q::zero()]);
+        let cold = verdict_to_result(same_law_lower(&p.domain, &best.units, &hold, &best.worst.dual)).unwrap();
+        assert!(!cold.is_positive());
+        assert!(best.gain.is_positive() && !q_lt(&best.upper, &best.gain));
+        assert!(best.gain == endpoint_floor(&p.domain, &best.units, &hold, &best.worst.dual.rows).unwrap());
         domain.scopes[1].terms.push(FactoredTerm {
             row: 0, world: 0, legs: vec![0], coefficient: Q::one(),
         });

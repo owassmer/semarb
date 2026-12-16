@@ -2,7 +2,7 @@
 //! current cut without replacing a forecast that is awaiting its label.
 use super::{allocate, f, identity, lead_id, Commitment, EProcess, Midpoint, Path, Public, Series};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use view::{Key, Stamp};
 
@@ -12,7 +12,7 @@ use view::{Key, Stamp};
 const SECOND: i64 = 1000;
 const NEXT: i64 = 1;
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Source {
     Publication,
     Stream(Series),
@@ -43,7 +43,7 @@ impl Anchor {
 pub(super) struct Responses {
     // Resolve the full identity once per movement across all horizons.
     // Slots are private to this response history and never persisted.
-    slots: BTreeMap<Arc<Source>, usize>,
+    slots: HashMap<Arc<Source>, usize>,
     next_slot: usize,
     horizons: BTreeMap<i64, Horizon>,
     anchor: Option<Anchor>,
@@ -52,7 +52,7 @@ pub(super) struct Responses {
 
 #[derive(Clone, Default)]
 struct Horizon {
-    fits: BTreeMap<usize, Fit>,
+    fits: HashMap<usize, Fit>,
     pending: BTreeMap<i64, BTreeMap<usize, Trial>>,
     live: BTreeMap<Source, Prediction>,
     own: Option<f64>,
@@ -181,8 +181,8 @@ impl Horizon {
         allocate: &mut impl FnMut() -> Result<f64, String>,
     ) -> Result<(), String> {
         let fit = match self.fits.entry(slot) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => e.insert(Fit {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(Fit {
                 alpha: allocate()?,
                 due: None,
                 xx: 0.0,
@@ -278,13 +278,15 @@ impl Responses {
         previous
     }
 
+    /// A usable return carries its prior price and whether the source
+    /// already had a registered response slot for this publisher.
     pub fn observe(
         &mut self,
         source: &Source,
         input: Option<Midpoint>,
         previous: Option<(Midpoint, Anchor)>,
         allocate: impl FnMut() -> Result<f64, String>,
-    ) -> Result<Option<f64>, String> {
+    ) -> Result<Option<(f64, bool)>, String> {
         let (Some(point), Some((old, before)), Some(anchor)) = (input, previous, self.anchor)
         else {
             return Ok(None);
@@ -310,8 +312,8 @@ impl Responses {
         if point.value == old.value {
             return Ok(None);
         }
-        self.issue(source, point, point.value.ln() - old.value.ln(), allocate)?;
-        Ok(Some(old.value))
+        let registered = self.issue(source, point, point.value.ln() - old.value.ln(), allocate)?;
+        Ok(Some((old.value, registered)))
     }
 
     fn issue(
@@ -320,17 +322,18 @@ impl Responses {
         input: Midpoint,
         change: f64,
         mut allocate: impl FnMut() -> Result<f64, String>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let Some(anchor) = self.anchor else {
-            return Ok(());
+            return Ok(false);
         };
         if change == 0.0 || i128::from(anchor.at_ms) * 1_000_000 > i128::from(anchor.stamp.wall_ns)
         {
-            return Ok(());
+            return Ok(false);
         }
         let history = anchor
             .at_ms
             .abs_diff(self.first_ms.expect("anchored response history"));
+        let next = self.next_slot;
         let mut slot = None;
         let mut horizon = NEXT;
         while let Some((first, last)) = block(anchor.at_ms, horizon) {
@@ -353,7 +356,7 @@ impl Responses {
             }
             horizon = next;
         }
-        Ok(())
+        Ok(slot.is_some_and(|id| id < next))
     }
 
     pub fn pricing_snapshot(&self) -> Option<Self> {
@@ -700,11 +703,13 @@ impl Store for Source {
 // discovery order. Attachment reconstructs both derived indexes.
 impl Store for Responses {
     fn save(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        let mut slots: Vec<_> = self.slots.iter().collect();
+        slots.sort_unstable_by_key(|(source, _)| *source);
         self.horizons.len().save(out)?;
         for (h, state) in &self.horizons {
             h.save(out)?;
             state.fits.len().save(out)?;
-            for (source, slot) in &self.slots {
+            for &(source, slot) in &slots {
                 let Some(fit) = state.fits.get(slot) else {
                     continue;
                 };
@@ -887,7 +892,8 @@ mod tests {
                         .unwrap();
                     let delayed = now(i - 2).point();
                     for source in &sources {
-                        state
+                        let registered = state.slots.contains_key(source);
+                        let issued = state
                             .observe(
                                 source,
                                 Some(before.point()),
@@ -895,6 +901,9 @@ mod tests {
                                 || allocate(0.01, &mut nominations),
                             )
                             .unwrap();
+                        if let Some((_, reused)) = issued {
+                            assert_eq!(reused, registered);
+                        }
                     }
                 }
                 state.commit(&series, &mut commitment);

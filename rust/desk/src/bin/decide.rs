@@ -2849,12 +2849,29 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         // Let the independent catalog reader decode during market repair.
         let paired = tally.cut != 0 && tally.semantics_ready(follower.covered())?;
-        let changed_market = market.drain(&mut follower, &mut tally)?;
-        wake.pending |= changed_market;
         if let Some(reader) = &mut zstar_tailer {
             wake.pending |= reader.refresh(tally.cut)?;
         }
         wake.pending |= economic.funding.take_improvement();
+        // Prepare from the previously delivered books while the market
+        // lane keeps advancing. The one overlay below consumes the new
+        // evidence and supplies the actual valuation clock. A first wake
+        // discovered in that overlay goes straight to exact preparation.
+        if paired && submitter_idle && portfolio.searching.is_none() && standby.is_none()
+            && wake.due(tape::clock::now())
+        {
+            let (provisional, changed) = economic.freeze_books(
+                follower.market_mut(), tally.cut, std::mem::take(&mut tally.reset_market),
+            );
+            snapshot.refresh(&follower.folded().market, &mut market.source, &provisional.clocks, &changed)?;
+            let clock = tape::clock::now();
+            economic.warm(follower.folded(), &mut compiler, view::Stamp {
+                wall_ns: clock.wall_ns, monotonic_ns: clock.monotonic_ns,
+            }, &provisional)?;
+        }
+        let changed_market = market.drain(&mut follower, &mut tally)?;
+        let observed = tape::clock::now();
+        wake.pending |= changed_market;
         // Index actual new receipts while solving or awaiting custody.
         // The old snapshot still owns its priced inputs and issuance chain.
         // Draining here neither consumes a wake nor advances the WAL read.
@@ -2914,21 +2931,11 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             );
             return Ok(());
         }
-        if paired && submitter_idle && wake.due(tape::clock::now()) {
+        if paired && submitter_idle && wake.due(observed) {
             let started = Instant::now();
             let cut = follower.view().cut_u64();
             let zstar_reads = zstar_tailer.as_ref().map(zstar::Live::current);
-            {
-                let (provisional, changed) = economic.freeze_books(
-                    follower.market_mut(), cut, std::mem::take(&mut tally.reset_market),
-                );
-                snapshot.refresh(&follower.folded().market, &mut market.source, &provisional.clocks, &changed)?;
-                let clock = tape::clock::now();
-                economic.warm(follower.folded(), &mut compiler, view::Stamp {
-                    wall_ns: clock.wall_ns, monotonic_ns: clock.monotonic_ns,
-                }, &provisional)?;
-            }
-            let read = market.read(&mut follower, &mut tally)?;
+            let read = market.read_drained(&tally, observed)?;
             let refreshing = Instant::now();
             let (frozen_books, changed) = economic.freeze_books(
                 follower.market_mut(),
@@ -4010,7 +4017,8 @@ mod tests {
             let mut feed = market::Feed::open(&ring)?;
             // Discard an unrecorded valuation. Its drain must still be
             // cited by the next decision that reaches custody.
-            let skipped = feed.read(&mut follower, &mut tally)?;
+            assert!(feed.drain(&mut follower, &mut tally)?);
+            let skipped = feed.read_drained(&tally, clock::now())?;
             assert_eq!(skipped.schedule.len(), 1);
             let original_market = tally.prediction.market_cursor();
             let (answer, answers) = std::sync::mpsc::sync_channel(1);
@@ -4032,6 +4040,13 @@ mod tests {
             wake.pending |= feed.drain(&mut follower, &mut tally)?;
             assert!(!wake.due(now));
             sockets.take(&delayed)?;
+            // This write belongs to the next overlay even though it is in
+            // the ring by the time the previous read is sealed.
+            let prior = feed.read_drained(&tally, now)?;
+            assert_eq!(prior.schedule, skipped.schedule);
+            assert_eq!(json!(&prior)["monotonic_ns"], now.monotonic_ns);
+            assert!(feed.read_drained(&tally, clock::Stamp { monotonic_ns: 0, ..now }).is_err());
+            assert_eq!(tally.prediction.market_cursor(), original_market);
             wake.pending |= feed.drain(&mut follower, &mut tally)?;
             assert!(wake.due(now));
             assert_eq!(follower.covered(), custody_cut);
@@ -4050,7 +4065,7 @@ mod tests {
             // Delivery still needs a valuation even after a quiet poll.
             wake.pending |= feed.drain(&mut follower, &mut tally)?;
             assert!(wake.due(now));
-            let read = feed.read(&mut follower, &mut tally)?;
+            let read = feed.read_drained(&tally, clock::now())?;
             assert!(resumed_feed.drain(&mut after, &mut continued)?);
             resumed_feed.verify(&continued, &read, &mut market::ReplaySlots::default())?;
             assert_eq!(continued.evidence_digest(), tally.evidence_digest());
@@ -4087,7 +4102,8 @@ mod tests {
             wake = ValuationWake::priced(&[(None, None), (None, None), (None, Some(lifecycle))]);
             assert!(wake.due(clock::Stamp { wall_ns: lifecycle, ..now }));
             assert!(!wake.due(clock::Stamp { wall_ns: lifecycle - 1, ..now }));
-            let later = feed.read(&mut follower, &mut tally)?;
+            assert!(!feed.drain(&mut follower, &mut tally)?);
+            let later = feed.read_drained(&tally, clock::now())?;
             assert!(later.schedule.is_empty());
             next_read = Some(later);
             let mut bad = read.clone();

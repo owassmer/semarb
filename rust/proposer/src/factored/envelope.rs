@@ -80,47 +80,10 @@ fn common_unit<'a>(values: impl Iterator<Item = &'a Q>) -> Q {
     PosQ::whole(unit).to_q()
 }
 
-/// Floor E_P[W(x) - W(h)] for the *same* P and world. Held wealth
-/// and continuation cancel pointwise. Prices from the log problem
-/// propose a nonnegative dual in wealth units. The exact minimum on the
-/// resulting cash flows checks it even if the proposal is suboptimal.
-pub fn cash_difference_floor(
-    d: &FactoredDomain,
-    units: &[Q],
-    hold: &[Q],
-    checked: &WorstCase,
-) -> Result<Q> {
-    use exact::factored::{secant_minimum, FactoredScope};
-    verdict_to_result(check_domain(d, units))?;
-    if hold.len() != d.columns || checked.dual.rows.len() != d.bounds.len() {
-        return Err(invalid("cash comparison dimensions"));
-    }
-    let delta: Vec<_> = units.iter().zip(hold).map(|(x, h)| x.sub(h)).collect();
-    // Scale by a single positive integer throughout. Clear the factors
-    // separately so even the first price × wealth products are integral.
-    let price_unit = common_unit(checked.dual.rows.iter());
-    let wealth_unit = common_unit([&checked.lower.wealth_min, &checked.lower.wealth_max].into_iter());
-    let low = checked.lower.wealth_min.mul(&wealth_unit);
-    let high = checked.lower.wealth_max.mul(&wealth_unit);
-    let mut y = Vec::with_capacity(d.bounds.len());
-    #[cfg(test)]
-    let mut original = Vec::new();
-    for (price, bound) in checked.dual.rows.iter().zip(&d.bounds) {
-        if price.is_negative() {
-            return Err(invalid("negative evidence price"));
-        }
-        let scale = if bound.is_negative() { &low } else { &high };
-        if scale.is_negative() {
-            return Err(invalid("negative wealth scale"));
-        }
-        #[cfg(test)]
-        original.push(price.mul(if bound.is_negative() {
-            &checked.lower.wealth_min
-        } else {
-            &checked.lower.wealth_max
-        }));
-        y.push(price.mul(&price_unit).mul(scale));
-    }
+/// Held wealth and continuation cancel pointwise. Retain every cash
+/// change and every predicate with a nonzero dual price.
+fn difference_domain(d: &FactoredDomain, delta: &[Q], y: &[Q]) -> Result<FactoredDomain> {
+    use exact::factored::FactoredScope;
     let mut scopes = Vec::new();
     let mut joint_scope = vec![false; d.scopes.len()];
     let mut indices = vec![None; d.scopes.len()];
@@ -165,13 +128,57 @@ pub fn cash_difference_floor(
                 indices[test.scope].ok_or_else(|| invalid("missing joint cash predicate"))?;
         }
     }
-    let change = FactoredDomain {
+    Ok(FactoredDomain {
         free_wealth: Q::zero(),
         columns: d.columns,
         bounds: d.bounds.clone(),
         scopes,
         atoms,
-    };
+    })
+}
+
+/// Floor E_P[W(x) - W(h)] for the *same* P and world. Held wealth
+/// and continuation cancel pointwise. Prices from the log problem
+/// propose a nonnegative dual in wealth units. The exact minimum on the
+/// resulting cash flows checks it even if the proposal is suboptimal.
+pub fn cash_difference_floor(
+    d: &FactoredDomain,
+    units: &[Q],
+    hold: &[Q],
+    checked: &WorstCase,
+) -> Result<Q> {
+    use exact::factored::secant_minimum;
+    verdict_to_result(check_domain(d, units))?;
+    if hold.len() != d.columns || checked.dual.rows.len() != d.bounds.len() {
+        return Err(invalid("cash comparison dimensions"));
+    }
+    let delta: Vec<_> = units.iter().zip(hold).map(|(x, h)| x.sub(h)).collect();
+    // Scale by a single positive integer throughout. Clear the factors
+    // separately so even the first price × wealth products are integral.
+    let price_unit = common_unit(checked.dual.rows.iter());
+    let wealth_unit = common_unit([&checked.lower.wealth_min, &checked.lower.wealth_max].into_iter());
+    let low = checked.lower.wealth_min.mul(&wealth_unit);
+    let high = checked.lower.wealth_max.mul(&wealth_unit);
+    let mut y = Vec::with_capacity(d.bounds.len());
+    #[cfg(test)]
+    let mut original = Vec::new();
+    for (price, bound) in checked.dual.rows.iter().zip(&d.bounds) {
+        if price.is_negative() {
+            return Err(invalid("negative evidence price"));
+        }
+        let scale = if bound.is_negative() { &low } else { &high };
+        if scale.is_negative() {
+            return Err(invalid("negative wealth scale"));
+        }
+        #[cfg(test)]
+        original.push(price.mul(if bound.is_negative() {
+            &checked.lower.wealth_min
+        } else {
+            &checked.lower.wealth_max
+        }));
+        y.push(price.mul(&price_unit).mul(scale));
+    }
+    let change = difference_domain(d, &delta, &y)?;
     // Clear every active coefficient, including joint predicates and
     // credits, plus the separate quantity factor on the cash legs.
     let cash = change.scopes.iter().flat_map(|scope| &scope.legs)

@@ -162,14 +162,25 @@ struct LadderHashes {
     entries: Vec<Option<Box<Block>>>,
 }
 
+// Hash one short prefix or one complete leaf. Keep the v4 little-endian
+// words explicit, independent of native byte order and tuple layout.
+fn level_bytes(hash: &mut tape::sha256::Sha256, levels: &[Level]) {
+    if levels.is_empty() {
+        return;
+    }
+    let mut buffer = [[[0; size_of::<i64>()]; 2]; LEVELS];
+    let used = &mut buffer[..levels.len()];
+    for (pair, &(price, quantity)) in used.iter_mut().zip(levels) {
+        *pair = [price.to_le_bytes(), quantity.to_le_bytes()];
+    }
+    hash.update(used.as_flattened().as_flattened());
+}
+
 impl LadderHashes {
     fn append(&mut self, root: &mut tape::sha256::Sha256, side: &[Level]) {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let (head, blocks) = side.as_rchunks::<LEVELS>();
-        for &(price, quantity) in head {
-            root.update(&price.to_le_bytes());
-            root.update(&quantity.to_le_bytes());
-        }
+        level_bytes(root, head);
         for block in blocks {
             // classified(measured_machine): 32 MiB of full levels; eviction changes cost only.
             const ENTRIES: usize = 16_384;
@@ -187,10 +198,7 @@ impl LadderHashes {
             }
             let mut leaf = tape::sha256::Sha256::new();
             leaf.update(b"semarb:cell:levels:v4");
-            for &(price, quantity) in block {
-                leaf.update(&price.to_le_bytes());
-                leaf.update(&quantity.to_le_bytes());
-            }
+            level_bytes(&mut leaf, block);
             let digest = leaf.finalize();
             root.update(&digest);
             let fresh = Block { levels: *block, digest };
@@ -582,6 +590,12 @@ impl Markets {
             Some(images) => {
                 let mut applied = 0;
                 let mut changed = std::mem::take(&mut self.changed);
+                // apply_changed also visits the initial named prefix. A
+                // cited cell can be initialized before its first publication.
+                // Remove each slot once below, including these earlier reads.
+                if prefix != 0 {
+                    changed.extend(images.iter().map(|(slot, _)| *slot).filter(|slot| *slot < prefix));
+                }
                 for (slot, image) in images {
                     if !changed.remove(&slot) || image.seq == 0 || image.seq & 1 != 0 {
                         return Err(io::Error::other(format!("unexpected replay book {slot} at {}", image.receipt)));
@@ -909,6 +923,36 @@ mod tests {
     use tape::shm::cells::{CellBook, Cells};
     use tape::shm::changes::{Change, Made, Top, Value};
 
+    // The original v4 word stream without any memo or native tuple bytes.
+    fn per_word_digest(book: &CellRead) -> [u8; 32] {
+        use tape::sha256::Sha256;
+        let mut root = Sha256::new();
+        root.update(b"semarb:cell:book:v4");
+        for word in [book.book_sequence, book.receipt, book.epoch, book.wall_ns,
+            book.monotonic_ns, book.stream_id, u64::try_from(book.bids.len()).unwrap(),
+            u64::try_from(book.asks.len()).unwrap()] {
+            root.update(&word.to_le_bytes());
+        }
+        root.update(&[book.bid_scales.0, book.bid_scales.1, book.ask_scales.0, book.ask_scales.1, book.flags]);
+        for side in [&book.bids, &book.asks] {
+            let (head, tail) = side.split_at(side.len() % 128);
+            for &(price, quantity) in head {
+                root.update(&price.to_le_bytes());
+                root.update(&quantity.to_le_bytes());
+            }
+            for block in tail.as_chunks::<128>().0 {
+                let mut leaf = Sha256::new();
+                leaf.update(b"semarb:cell:levels:v4");
+                for &(price, quantity) in block {
+                    leaf.update(&price.to_le_bytes());
+                    leaf.update(&quantity.to_le_bytes());
+                }
+                root.update(&leaf.finalize());
+            }
+        }
+        root.finalize()
+    }
+
     #[test]
     fn recorded_ladder_hash_reuses_only_whole_equal_blocks() {
         let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
@@ -931,12 +975,33 @@ mod tests {
         let mut book = reader.read.clone();
         assert!(book.bids.len() > LEVELS);
         assert_eq!(original, book_digest(&book, &mut reader.ladders));
+        assert_eq!(original, per_word_digest(&book));
+        assert!(!book.asks.is_empty());
+        let lengths = [0, 127, 128, 129, 256, 385];
+        let mut varied = book.clone();
+        varied.bid_scales = (1, 2);
+        varied.ask_scales = (3, 4);
+        for bids in lengths {
+            varied.bids = book.bids.iter().copied().cycle().take(bids).collect();
+            for asks in lengths {
+                varied.asks = book.asks.iter().copied().cycle().take(asks).collect();
+                let expected = per_word_digest(&varied);
+                assert_eq!(expected, book_digest(&varied, &mut reader.ladders));
+                assert_eq!(expected, book_digest(&varied, &mut reader.ladders));
+            }
+        }
         // Force identical cache addresses and changed internal bytes.
+        assert_eq!(original, book_digest(&book, &mut reader.ladders));
         let middle = book.bids.len() - LEVELS / 2;
         book.bids[middle].1 += 1;
         let changed = book_digest(&book, &mut reader.ladders);
         assert_ne!(original, changed);
         assert_eq!(changed, book_digest(&book, &mut LadderHashes::default()));
+        assert_eq!(changed, per_word_digest(&book));
+        assert_eq!(changed, book_digest(&book, &mut reader.ladders));
+        book.bids[middle].1 -= 1;
+        assert_eq!(original, book_digest(&book, &mut reader.ladders));
+        assert_eq!(original, per_word_digest(&book));
         book.bids.remove(0);
         assert_eq!(book_digest(&book, &mut reader.ladders), book_digest(&book, &mut LadderHashes::default()));
         std::fs::remove_dir_all(dir).unwrap();
