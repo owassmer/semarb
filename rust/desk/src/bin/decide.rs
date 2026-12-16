@@ -1875,7 +1875,7 @@ impl Tally {
         // The ring validated its predecessor chain (or recovery relinked
         // the stored steps). Only that proof can cover a market-only tail.
         self.prediction.cover(self.cut, applied.outcome.cut)?;
-        self.step(&applied.receipt, view, &applied.outcome)?;
+        self.step_ledger(&applied.receipt, view, &applied.outcome)?;
         if let Meaning::Catalog(subscription) = &mut self.meaning {
             if view.cut_u64() != self.cut {
                 return Err(format!("ledger at {}, evidence at {}", view.cut_u64(), self.cut));
@@ -1916,7 +1916,10 @@ impl Tally {
         Ok(())
     }
 
-    fn step(
+    // Catalog and custody share a ledger cursor. Only catalog publications
+    // enter System One. Custody can name additional listings from private
+    // positions, which must not create public interpretations in replay.
+    fn step_ledger(
         &mut self,
         receipt: &intake::bus::Receipt,
         view: &Folded,
@@ -1927,6 +1930,16 @@ impl Tally {
         if crossed || step.events.iter().any(|event| semantic_event(view, step.cut, event)) {
             self.semantic_next = self.cut;
         }
+        Ok(())
+    }
+
+    fn step(
+        &mut self,
+        receipt: &intake::bus::Receipt,
+        view: &Folded,
+        step: &intake::FoldOutcome,
+    ) -> Result<(), String> {
+        self.step_ledger(receipt, view, step)?;
         if let Meaning::Reconstruct { reader, .. } = &mut self.meaning {
             // Independent cold authority, including empty-event clock crossings.
             reader.apply_transition(view, &step.events)?;

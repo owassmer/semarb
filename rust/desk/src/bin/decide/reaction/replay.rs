@@ -331,6 +331,13 @@ impl Split {
                 return Err(format!("missing exact publication at {}", env.seq.0));
             };
             tally.step_published(&applied, self.folded(), self.follower.heads())?;
+            // Match catalog::follow_slice, even for an empty transition
+            // that advances the catalog clock past a term boundary.
+            if let (crate::Meaning::Reconstruct { reader, .. }, Some(row)) =
+                (&mut tally.meaning, step.catalog.as_ref())
+            {
+                reader.apply_transition(self.publisher.catalog.view(), row.step.transition.events())?;
+            }
         }
         Ok(self.publisher.chain())
     }
