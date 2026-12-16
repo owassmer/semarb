@@ -771,6 +771,45 @@ pub(super) mod decision {
     }
 
     #[test]
+    fn rebound_native_orders_keep_only_an_equivalent_funded_comparison() {
+        use super::super::joint::{FundingState, LawBook, PricingCut};
+        use crate::outcome::sleeve::SleeveLedger;
+        let (first, funds, leg) = one_take(10);
+        let evidence = edge(&leg);
+        let laws = LawBook::new(&evidence.laws, &[]);
+        let solve = |menu: &Scoped, state: &FundingState| {
+            PricingCut::for_family(menu, &funds, &laws, &[])
+                .maintain(state)
+                .price_until(
+                    &laws, &BTreeMap::new(), proposer::factored::envelope::Goal::Publish,
+                    &SleeveLedger::new(), None, Default::default(),
+                ).unwrap()
+        };
+        let state = FundingState::default();
+        let original = solve(&first, &state);
+        let (mut next, _, _) = one_take(10);
+        next.refusals.insert("current cut".to_owned(), 1);
+        let warm = solve(&next, &state);
+        let cold = solve(&next, &FundingState::default());
+        assert!(!warm.joint.shares_exposure(&original.joint));
+        assert!(Arc::ptr_eq(&original.decision.units, &warm.decision.units));
+        assert!(Arc::ptr_eq(&original.decision.prices, &warm.decision.prices));
+        assert_eq!(warm.decision.refusals, next.refusals);
+        assert!(warm.decision.units == cold.decision.units);
+        assert!(warm.decision.prices == cold.decision.prices);
+        assert!(warm.decision.same_law_lower == cold.decision.same_law_lower);
+        assert!(warm.decision.portfolio_upper == cold.decision.portfolio_upper);
+        let (smaller, _, _) = one_take(5);
+        let resized = solve(&smaller, &state);
+        let cold = solve(&smaller, &FundingState::default());
+        assert!(resized.joint.problem.portfolio_b != warm.joint.problem.portfolio_b);
+        assert!(!Arc::ptr_eq(&resized.decision.units, &warm.decision.units));
+        assert!(resized.decision.units == cold.decision.units);
+        assert!(resized.decision.same_law_lower == cold.decision.same_law_lower);
+        assert!(resized.decision.portfolio_upper == cold.decision.portfolio_upper);
+    }
+
+    #[test]
     fn retained_matrix_survives_repricing_but_rotates_on_capital_or_order_changes() {
         use super::super::joint::{FundingState, LawBook, PricingCut};
         let (mut scoped, mut bankroll, leg) = one_take(10);

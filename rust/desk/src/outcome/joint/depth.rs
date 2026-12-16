@@ -107,6 +107,20 @@ impl Depth {
         self.representatives.iter().all(|&id| self.inventory.shares_route(&menu.inventory, id))
     }
 
+    /// Compare the nonlinear executable-depth constraints after native
+    /// rebinding. Equal touch rows alone say nothing about deeper levels.
+    /// Segment identity covers every capacity and shared resource on it.
+    pub(super) fn same_constraints(&self, other: &Self) -> bool {
+        self.reserved == other.reserved
+            && self.ladder.len() == other.ladder.len()
+            && self.ladder.iter().zip(&other.ladder).all(|(a, b)| {
+                a.column == b.column && a.per_unit == b.per_unit
+                    && (Arc::ptr_eq(&a.routes.0, &b.routes.0) || a.routes.0 == b.routes.0)
+            })
+            && (Arc::ptr_eq(&self.inventory, &other.inventory)
+                || self.representatives.iter().all(|&id| self.inventory.shares_route(&other.inventory, id)))
+    }
+
     /// min(per_unit*x, touch) is concave. Its endpoint chord is a
     /// necessary condition on a feasible order. Deeper slices start at
     /// zero and must not charge a partial ticket before the touch is gone.
@@ -334,6 +348,16 @@ mod tests {
             ladder: vec![at_touch(0), at_touch(1)],
             representatives: Box::new([route_id]),
         };
+        let mut rebound = Depth {
+            inventory: depth.inventory.clone(),
+            reserved: depth.reserved.clone(),
+            ladder: vec![at_touch(0), at_touch(1)],
+            representatives: depth.representatives.clone(),
+        };
+        assert!(depth.same_constraints(&rebound));
+        rebound.ladder[1].routes = RouteLadder::single(route_id, half.clone());
+        assert!(!depth.same_constraints(&rebound));
+        rebound.ladder[1] = at_touch(1);
         assert!(depth.conflict(&[Q::one(), Q::one()]).unwrap().is_empty());
         let split = depth.conflict(&[Q::one(), Q::from_u64(2)]).unwrap();
         assert!(split[&0] == Q::zero() && split[&1] == Q::one());
@@ -359,6 +383,7 @@ mod tests {
             route_id,
             quantity: half,
         }]);
+        assert!(!depth.same_constraints(&rebound));
         // A reservation elsewhere in the portfolio must not disable
         // screening or disappear when the final candidate is projected.
         use crate::outcome::{joint::{LawBook, PricingCut}, tests::decision::one_take};

@@ -1527,23 +1527,44 @@ pub struct PricingCut<'a> {
     classifier: Option<&'a (dyn Fn(&Column) -> Sleeve + Sync)>,
 }
 
-/// A completed matrix may outlive its evidence cut. No predictive law,
-/// rate, authorization or decision is inherited with it.
+/// Matrix coordinates and completed economic certificates have separate
+/// lifetimes. Neither supplies current evidence or dispatch authority.
 #[derive(Default)]
 pub struct FundingState {
     screening: std::sync::Mutex<Option<Arc<adverse::Basis>>>,
     geometry: std::sync::Mutex<Option<Arc<Geometry>>>,
     incidence: incidence::Cache,
+    comparison: std::sync::Mutex<Option<Arc<Comparison>>>,
 }
 
-/// The geometry owns this answer, so any native funding, depth or
-/// column edit invalidates it before a new problem can consult it.
+/// A new native batch can compile to the same optimization problem. Save
+/// mathematical coordinates only. Orders, release clocks and attribution
+/// always come from this cut's joint, even when the certificate survives.
 struct Comparison {
-    domain: Arc<FactoredDomain>,
+    version: Arc<()>,
+    problem: FactoredProblem,
+    hold: Arc<Vec<Q>>,
+    depth: Arc<depth::Depth>,
     precision: Q,
     eligible: Vec<bool>,
     goal: Goal,
     decision: Decision,
+}
+
+impl Comparison {
+    fn covers(&self, joint: &Joint, eligible: &[bool], goal: Goal) -> bool {
+        if self.goal != goal || self.precision != joint.precision || self.eligible != eligible {
+            return false;
+        }
+        // The first native rows are exactly the per-column quantity caps.
+        // Linear rows alone do not certify executable prefixes or aliases.
+        let funding = Arc::ptr_eq(&self.version, &joint.version)
+            || (self.hold == joint.hold
+                && self.problem.portfolio_b == joint.problem.portfolio_b
+                && self.problem.portfolio_a == joint.problem.portfolio_a
+                && self.depth.same_constraints(&joint.depth));
+        funding && self.problem.domain == joint.problem.domain
+    }
 }
 
 struct NativeSpan {
@@ -1557,7 +1578,6 @@ struct NativeSpan {
 struct Geometry {
     structure: Arc<FundingStructure>,
     version: Arc<()>,
-    comparison: std::sync::Mutex<Option<Arc<Comparison>>>,
     capital: BankrollState,
     bounds: proposer::factored::Bounds,
     free: Q,
@@ -1652,7 +1672,6 @@ impl Geometry {
         Ok(Arc::new(Self {
             structure: self.structure.clone(),
             version: Arc::default(),
-            comparison: Default::default(),
             capital: bankroll.clone(),
             bounds: self.bounds.revised(changes)?,
             free: cash.free(scale),
@@ -2278,7 +2297,6 @@ fn compile_geometry(
             tick,
         }),
         version: Arc::default(),
-        comparison: Default::default(),
         capital: bankroll.clone(),
         bounds: rows.bounds.into(),
         free,
@@ -3171,45 +3189,48 @@ impl PricingCut<'_> {
             }
             // Only the original active comparison is shared. Future laws,
             // shadow repricing and residual reservations have their own K or rows.
-            let reusable = searches == 0 && self.state.is_some() && !joint.columns.is_empty()
-                && self.family.as_ref().is_some_and(|family| std::ptr::eq(family.active, credal));
+            let reusable = self.state.filter(|_| searches == 0 && !joint.columns.is_empty()
+                && self.family.as_ref().is_some_and(|family| std::ptr::eq(family.active, credal)));
             let solve = || proposer::factored::with_interrupt(interrupt.clone(), || {
                 fast::decide_exact(&joint, sleeves, col_sleeves, deadline, goal, None)
             });
-            let decision = if reusable {
-                let funding = match self.funding(&budget) {
-                    Ok(value) => value,
-                    Err(BuildError::Interrupted) => break,
-                    Err(BuildError::Invalid(reason)) => return Err(reason),
-                };
+            let decision = if let Some(state) = reusable {
                 let eligible: Vec<_> = col_sleeves.iter().map(|&s| sleeves.is_active(s)).collect();
-                let slot = || funding.comparison.lock().map_err(|_| "comparison state poisoned");
+                let slot = || state.comparison.lock().map_err(|_| "comparison state poisoned");
                 // A competing or interrupted solve cannot withdraw a completed
                 // comparison. Replace it only after another solve finishes.
                 let prior = slot()?.clone();
-                let matched = prior.filter(|saved| {
-                    saved.goal == goal && saved.precision == joint.precision
-                        && saved.eligible == eligible && saved.domain == joint.problem.domain
-                });
+                let visited = usize::from(prior.is_some());
+                let matched = prior.filter(|saved| saved.covers(&joint, &eligible, goal));
                 if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
                     eprintln!("comparison {}", serde_json::json!({
                         "cut": scoped.cut, "columns": joint.columns.len(), "reused": matched.is_some(),
+                        "rebound": matched.as_ref().is_some_and(|v| !Arc::ptr_eq(&v.version, &joint.version)),
+                        "visited": visited, "invalidated": visited - usize::from(matched.is_some()),
+                        "recomputed": usize::from(matched.is_none()), "unchanged": usize::from(matched.is_some()),
                     }));
                 }
                 if let Some(saved) = matched {
+                    if budget.check().is_err() {
+                        break;
+                    }
                     let mut decision = saved.decision.clone();
                     decision.refusals.clone_from(&joint.refusals);
                     decision
                 } else {
                     let decision = solve()?;
                     if !decision.timed_out {
-                        *slot()? = Some(Arc::new(Comparison {
-                            domain: joint.problem.domain.clone(),
+                        let certificate = Arc::new(Comparison {
+                            version: joint.version.clone(),
+                            problem: joint.problem.clone(),
+                            hold: joint.hold.clone(),
+                            depth: joint.depth.clone(),
                             precision: joint.precision.clone(),
                             eligible,
                             goal,
                             decision: decision.clone(),
-                        }));
+                        });
+                        let _retired = slot()?.replace(certificate);
                     }
                     decision
                 }
