@@ -1996,12 +1996,18 @@ impl SystemOne {
         view: &View,
         events: impl IntoIterator<Item = &'a Event>,
     ) -> Result<(), String> {
+        self.batch(|one| one.fold_receipt(view, events))
+    }
+
+    /// Publish once after the receipt's declarations and determinations are
+    /// complete. Cold attachment uses this boundary for each recorded cut too.
+    fn batch(&mut self, fold: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
         if self.deferred.is_some() {
             return Err("a transition folded inside another".into());
         }
         self.deferred = Some(BTreeSet::new());
         self.rebuilds = Some(BTreeSet::new());
-        let outcome = self.fold_receipt(view, events);
+        let outcome = fold(self);
         let mut touched = self.deferred.take().ok_or("a transition's clauses")?;
         let rebuilds = self.rebuilds.take().ok_or("a transition's constructions")?;
         outcome?;
@@ -2019,6 +2025,9 @@ impl SystemOne {
         events: impl IntoIterator<Item = &'a Event>,
     ) -> Result<(), String> {
         let mut affected = BTreeSet::new();
+        // A child may be named by multiple changed ancestors and by its own
+        // declaration. All resolve against the same final receipt view.
+        let mut resolved = BTreeSet::new();
         let mut scopes = match view.last_stamp() {
             Some(stamp) => self.term_clock.advance(stamp.wall_ns),
             None => Vec::new(),
@@ -2036,7 +2045,7 @@ impl SystemOne {
                     self.refresh_readers(view, &scopes, &mut affected)?;
                     scopes.clear();
                 }
-                self.apply_event(view, event)?;
+                self.apply_event(view, event, &mut resolved)?;
             }
         }
         self.refresh_readers(view, &scopes, &mut affected)
@@ -2096,7 +2105,12 @@ impl SystemOne {
         self.apply_transition(view, [event])
     }
 
-    fn apply_event(&mut self, view: &View, event: &Event) -> Result<(), String> {
+    fn apply_event(
+        &mut self,
+        view: &View,
+        event: &Event,
+        resolved: &mut BTreeSet<ClaimKey>,
+    ) -> Result<(), String> {
         if let Event::StreamTick { .. } = event {
             self.observed.tick(event);
             return Ok(());
@@ -2120,14 +2134,20 @@ impl SystemOne {
                 affected.extend(children.iter().cloned());
             }
             if matches!(event, Event::ListingDeclared { .. }) || view.holds_listing(target) {
-                self.declared(view, target, false)?;
+                let (registry, code) = scoped(target.id())
+                    .map_err(|why| format!("a listing whose name is not UTF-8: {why:?}"))?;
+                if resolved.insert(ClaimKey { registry, code }) {
+                    self.declared(view, target, false)?;
+                }
             }
             for claim in affected {
                 if claim.registry.as_bytes() == key.0 && claim.code.as_bytes() == key.1 {
                     continue;
                 }
                 if let Some(agreement) = self.agreement_of(view, &claim) {
-                    self.declared(view, &agreement, false)?;
+                    if resolved.insert(claim) {
+                        self.declared(view, &agreement, false)?;
+                    }
                 }
             }
             return Ok(());
@@ -2353,12 +2373,17 @@ impl SystemOne {
                 .then_with(|| a.2.id().registry().cmp(b.2.id().registry()))
                 .then_with(|| a.2.id().code().cmp(b.2.id().code()))
         });
-        for (_, kind, agreement) in order {
-            if kind == 0 {
-                self.declared(view, &agreement, false)?;
-            } else {
-                self.determined(view, &agreement)?;
-            }
+        for receipt in order.chunk_by(|a, b| a.0 == b.0) {
+            self.batch(|one| {
+                for (_, kind, agreement) in receipt {
+                    if *kind == 0 {
+                        one.declared(view, agreement, false)?;
+                    } else {
+                        one.determined(view, agreement)?;
+                    }
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -2686,7 +2711,6 @@ impl SystemOne {
                     for other in self.under.get(p).into_iter().flatten() {
                         if let Some(sibling) = self.listings.get(other) {
                             if sibling.read.pool == previous.read.pool {
-                                self.anchors.entry(anchor.clone()).or_insert_with(|| other.clone());
                                 touched.insert(sibling.read.clause()?);
                             }
                         }
@@ -2767,9 +2791,6 @@ impl SystemOne {
                     .entry((read.pool.clone(), p.0.clone()))
                     .or_default()
                     .insert(claim.clone());
-                self.anchors
-                    .entry((read.pool.clone(), p.clone()))
-                    .or_insert_with(|| claim.clone());
             }
             self.changing(&construction);
             self.constructions
@@ -3811,8 +3832,9 @@ impl SystemOne {
                 }
             }
         }
-        // By its issuer's settled history: the first listing read under each agreement of a kind
-        // no settled pair has refuted.
+        // Choose the anchor from the whole receipt, before counting any
+        // unifications. Within one cut, declaration order carries no evidence.
+        // Keep that witness until withdrawn so later pages need no rewrites.
         let listed = self.listings.get(claim).ok_or("a listing just read")?;
         for p in &listed.read.parents {
             let Some(&(pairs, disagreements)) = self.counts.get(&(listed.read.pool.clone(), p.0.clone())) else {
@@ -3821,13 +3843,19 @@ impl SystemOne {
             if pairs == 0 || disagreements > 0 {
                 continue;
             }
-            let Some(anchor) = self.anchors.get(&(listed.read.pool.clone(), p.clone())) else {
-                continue;
+            let anchor = match self.anchors.entry((listed.read.pool.clone(), p.clone())) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let first = self.under.get(p).into_iter().flatten().find(|member| {
+                        self.listings.get(*member).is_some_and(|l| l.read.pool == listed.read.pool)
+                    }).ok_or("a parent agreement without its indexed member")?;
+                    entry.insert(first.clone())
+                }
             };
-            if anchor == claim {
+            if *anchor == *claim {
                 continue;
             }
-            let Some(a) = self.listings.get(anchor) else {
+            let Some(a) = self.listings.get(&*anchor) else {
                 continue;
             };
             let left = a.read.coords(&a.written)?.first().ok_or("an anchor with no observation")?.clone();

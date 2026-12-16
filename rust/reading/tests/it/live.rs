@@ -321,6 +321,52 @@ fn the_fold_reads_every_settled_market_and_shares_an_observation_only_where_text
     assert_eq!(shape(&whole.lowered().expect("lowered")), shape(&lowered));
 }
 
+/// Rebuild from the recorded declarations at each cut, independently of the
+/// running graph. A repeated page must leave both graph and publication alone.
+#[test]
+fn repeated_and_extended_market_pages_match_cold_reconstruction() -> Result<(), String> {
+    // Publication stores rows in insertion order. Compare every encoded
+    // field, preserving multiplicities and the ordering inside each row.
+    fn canonical(mut relation: LoweredJointRelation) -> Vec<u8> {
+        use view::encoding::Encoded;
+        fn bytes(row: &impl Encoded) -> Vec<u8> {
+            let mut out = Vec::new();
+            row.encode(&mut out);
+            out
+        }
+        relation.claims.sort_by_cached_key(bytes);
+        relation.factors.sort_by_cached_key(bytes);
+        relation.credal_factors.sort_by_cached_key(bytes);
+        relation.walls.sort_by_cached_key(bytes);
+        relation.credal_walls.sort_by_cached_key(bytes);
+        relation.normative_programs.sort_by_cached_key(bytes);
+        relation.unlowered.sort_by_cached_key(bytes);
+        reading::semantic::wire::relation_bytes(&relation)
+    }
+    let reply: Value = serde_json::from_str(REPLY).map_err(|e| e.to_string())?;
+    let markets = reply["markets"].as_array().expect("the recorded markets");
+    let (mut view, mut one) = folded_on(&[]);
+    let mut kept = reading::semantic::publication::Publication::start(&mut one)?;
+    for chunk in markets.chunks(30) {
+        let body = serde_json::to_vec(&json!({ "markets": chunk, "cursor": "" })).unwrap();
+        frame(&mut view, &mut one, "kalshi", "rest/markets", &body);
+        assert!(!kept.update(&mut one)?.is_empty());
+        let mut cold = SystemOne::new("system-one test")?;
+        cold.read_view(&view)?;
+        let digest = one.graph().canonical_digest()?;
+        let rebuilt = cold.lowered()?;
+        same_relation(kept.snapshot(), &rebuilt)?;
+        assert!(canonical(kept.snapshot().as_ref().clone()) == canonical(rebuilt));
+        assert_eq!(digest, cold.graph().canonical_digest()?);
+        let held = kept.snapshot().clone();
+        frame(&mut view, &mut one, "kalshi", "rest/markets", &body);
+        assert!(kept.update(&mut one)?.is_empty());
+        assert!(std::sync::Arc::ptr_eq(&held, kept.snapshot()));
+        assert_eq!(one.graph().canonical_digest()?, digest);
+    }
+    Ok(())
+}
+
 /// A sibling whose strike is absent from its texts cannot take the other siblings' slots
 /// away. A subtitle that varies at fixed strikes must survive alongside the numbers.
 #[test]
