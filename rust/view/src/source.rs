@@ -1289,7 +1289,7 @@ impl crate::View {
         account: &str,
         inputs: &OrderFeeInputs,
     ) -> Result<FeeDeclaration, exact::certificate::RejectReason> {
-        use crate::terms::{build_term_context, is_term_active_at};
+        use crate::terms::{build_term_context, is_term_active_at, scope_specificity};
         use crate::{FeeFormulaSpec, OrderFeeFoldSpec, RateSource, VenueTermRule};
         use exact::certificate::RejectReason;
         let at = inputs
@@ -1327,8 +1327,38 @@ impl crate::View {
         .ok_or(RejectReason::PostingTermMissing)?;
         let fold = select(None, |rule| matches!(rule, VenueTermRule::OrderFeeFold(_)))
             .ok_or(RejectReason::PostingTermMissing)?;
-        let contract = select(None, |rule| matches!(rule, VenueTermRule::ContractSpec(_)))
-            .ok_or(RejectReason::PostingTermMissing)?;
+        // The contract a fill is of is its listing's own, chosen as every reader of the listing
+        // chooses it (`scope_specificity`, as the state's contract selection does): a condition
+        // holds only where the listing, as of the fill, or the order states it. The tolerance
+        // above, where a condition the fee context does not state still applies and is carried as
+        // unresolved scope, is for what an order's fee depends on. For a contract it made a
+        // declaration scoped to one equity index's windows the contract of every listing whose
+        // fee context names no asset class, and four such declarations left none.
+        let listing = self.listing_at(&inputs.listing, at);
+        let listing_context = build_term_context(&code, listing.as_ref(), &tags);
+        let contract = {
+            let mut candidates = Vec::new();
+            for declaration in self.structural_venue_terms_for(origin) {
+                if !is_term_active_at(declaration, at)
+                    || !matches!(declaration.rule, VenueTermRule::ContractSpec(_))
+                {
+                    continue;
+                }
+                if let Some(score) = scope_specificity(&declaration.scope, None, &listing_context) {
+                    candidates.push((score, declaration));
+                }
+            }
+            let max = candidates
+                .iter()
+                .map(|(score, _)| *score)
+                .max()
+                .ok_or(RejectReason::PostingTermMissing)?;
+            candidates.retain(|(score, _)| *score == max);
+            match candidates.as_slice() {
+                [(_, only)] => *only,
+                _ => return Err(RejectReason::PostingTermMissing),
+            }
+        };
         let VenueTermRule::FeeFormula(FeeFormulaSpec::Quadratic {
             rate: RateSource::Const(rate),
             trade_rounding: None,
@@ -1357,10 +1387,11 @@ impl crate::View {
         }
         let mut unresolved = Vec::new();
         let mut identity = vec!["cumulative-fee-term".to_owned(), origin.to_owned()];
-        for declaration in [formula, fold, contract] {
+        // The contract's conditions all hold of the listing's own context, so none is unresolved.
+        for (declaration, stated) in [(formula, &context), (fold, &context), (contract, &listing_context)] {
             identity.push(declaration.id.clone());
             for condition in &declaration.scope.when {
-                if !context.contains_key(&condition.term) && !unresolved.contains(condition) {
+                if !stated.contains_key(&condition.term) && !unresolved.contains(condition) {
                     unresolved.push(condition.clone());
                 }
             }
