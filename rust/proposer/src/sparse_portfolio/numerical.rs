@@ -575,10 +575,12 @@ impl Columns {
         static DISPATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
         // classified(measured_machine): minimum dirty columns per thread.
         let blocks = dirty.len() / 256;
+        // classified(measured_machine): parallel dispatch needs distinct caller and worker blocks.
         if blocks < 2 {
             return verify_slice(dirty);
         }
         let workers = blocks.min(crate::factored::worker_threads());
+        // classified(measured_machine): keep a single available CPU on the calling thread.
         if workers < 2 {
             return verify_slice(dirty);
         }
