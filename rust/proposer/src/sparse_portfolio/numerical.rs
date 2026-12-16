@@ -61,6 +61,7 @@ pub(crate) struct Dictionary {
     // Stale offsets are harmless: check the column before every lookup.
     positions: Vec<usize>,
     winners: Vec<usize>,
+    checked: Option<std::sync::Arc<Columns>>,
 }
 
 // A feasibility basis determines the size of the joint probability
@@ -308,7 +309,10 @@ impl Dictionary {
         if !self.select(matrix, b, c, native, PivotRule::Bland)? {
             return Ok(None);
         }
-        self.recover(matrix, b, c, native)
+        let mut checked = self.checked.take();
+        let result = self.recover_using(matrix, b, c, native, Some(&mut checked));
+        self.checked = checked;
+        result
     }
 
     /// Reprice an unchanged feasible block at new resource prices.
@@ -408,6 +412,17 @@ impl Dictionary {
         c: &[Q],
         native: usize,
     ) -> Result<Option<SparseSolution>> {
+        self.recover_using(matrix, b, c, native, None)
+    }
+
+    fn recover_using(
+        &self,
+        matrix: &SparseMatrix,
+        b: &[Q],
+        c: &[Q],
+        native: usize,
+        checked: Option<&mut Option<std::sync::Arc<Columns>>>,
+    ) -> Result<Option<SparseSolution>> {
         let mut basic = vec![false; matrix.columns];
         for &j in &self.basic {
             basic[j] = true;
@@ -451,18 +466,135 @@ impl Dictionary {
                 *slack = slack.sub(&use_);
             }
         }
-        let Verdict::Established { checked } = check_sparse_lp(matrix, b, c, &primal, &dual) else {
-            return Ok(None);
+        let objective = if let Some(slot) = checked {
+            let Some(value) = Columns::check(slot, matrix, b, c, &primal, &dual)? else {
+                return Ok(None);
+            };
+            value
+        } else {
+            let Verdict::Established { checked } = check_sparse_lp(matrix, b, c, &primal, &dual) else {
+                return Ok(None);
+            };
+            if !checked.gap.is_zero() {
+                return Ok(None);
+            }
+            checked.primal_objective
         };
-        if !checked.gap.is_zero() {
-            return Ok(None);
-        }
         Ok(Some(SparseSolution {
             primal,
             dual,
-            objective: checked.primal_objective,
+            objective,
             pivots: self.pivots,
         }))
+    }
+}
+
+// A column proof depends on its cost and every nonzero term of A^T y.
+// The primal always validates the entire original matrix and every row.
+// Retain exact identities, including price, instead of a hash or LP epoch.
+struct Columns {
+    costs: Vec<Q>,
+    prices: Vec<Q>,
+    terms: Vec<Vec<(usize, Q)>>,
+}
+
+impl Columns {
+    fn check(
+        slot: &mut Option<std::sync::Arc<Self>>,
+        matrix: &SparseMatrix,
+        b: &[Q],
+        c: &[Q],
+        primal: &[Q],
+        dual: &[Q],
+    ) -> Result<Option<Q>> {
+        use exact::certificate::dot_q;
+        use exact::opt::Opt;
+        use exact::sparse::check_sparse_primal;
+        if matrix.rows != dual.len() || matrix.columns != c.len() ||
+            !matches!(check_sparse_primal(matrix, b, primal), Verdict::Established { .. })
+        {
+            return Ok(None);
+        }
+        let Opt::Some { value: objective } = dot_q(primal, c) else { return Ok(None) };
+        if !matches!(dot_q(dual, b), Opt::Some { value } if value == objective) {
+            return Ok(None);
+        }
+        check_deadline()?;
+        let started = std::time::Instant::now();
+        let mut terms = vec![Vec::new(); matrix.columns];
+        for e in &matrix.coefficients {
+            if !dual[e.row].is_zero() {
+                terms[e.column].push((e.row, e.value.clone()));
+            }
+        }
+        let mut dirty = Vec::new();
+        for (j, col) in terms.iter().enumerate() {
+            if slot.as_ref().is_some_and(|old| old.costs.get(j) == Some(&c[j])
+                && old.terms[j] == *col && col.iter().all(|(r, _)| old.prices[*r] == dual[*r]))
+            {
+                continue;
+            }
+            dirty.push(j);
+        }
+        let next = Self { costs: c.to_vec(), prices: dual.to_vec(), terms };
+        if !next.verify(&dirty) {
+            return Ok(None);
+        }
+        if let Some(old) = slot.as_ref().filter(|_| std::env::var_os("SEMARB_JOINT_PROFILE").is_some()) {
+            let reused = c.len() - dirty.len();
+            let invalidated = old.costs.len() - reused;
+            eprintln!("dual_work visited={} invalidated={invalidated} recomputed={} reused={reused} seconds={}",
+                c.len(), dirty.len(), started.elapsed().as_secs_f64());
+        }
+        *slot = Some(std::sync::Arc::new(next));
+        Ok(Some(objective))
+    }
+
+    fn verify(&self, dirty: &[usize]) -> bool {
+        // Each slice retains the original row coordinates. Only the column
+        // number is local. Every omitted product has an exactly zero price.
+        use exact::sparse::{check_sparse_dual, SparseCoefficient};
+        let verify_slice = |columns: &[usize]| {
+            let mut coefficients = Vec::new();
+            let mut costs = Vec::with_capacity(columns.len());
+            for (column, &j) in columns.iter().enumerate() {
+                costs.push(self.costs[j].clone());
+                for (row, value) in &self.terms[j] {
+                    coefficients.push(SparseCoefficient { row: *row, column, value: value.clone() });
+                }
+            }
+            coefficients.sort_unstable_by_key(|e| (e.row, e.column));
+            let matrix = SparseMatrix { rows: self.prices.len(), columns: columns.len(), coefficients };
+            matches!(check_sparse_dual(&matrix, &costs, &self.prices), Verdict::Established { .. })
+        };
+        if dirty.is_empty() {
+            return true;
+        }
+        // Admit one parallel master at a time. Component workers use
+        // recover() directly and never recursively dispatch a dual check.
+        static DISPATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // classified(measured_machine): minimum dirty columns per thread.
+        let blocks = dirty.len() / 256;
+        if blocks < 2 {
+            return verify_slice(dirty);
+        }
+        let workers = blocks.min(crate::factored::worker_threads());
+        if workers < 2 {
+            return verify_slice(dirty);
+        }
+        let Ok(_permit) = DISPATCH.try_lock() else {
+            return verify_slice(dirty);
+        };
+        std::thread::scope(|scope| {
+            let mut blocks = dirty.chunks(dirty.len().div_ceil(workers));
+            let first = blocks.next().expect("nonempty changed columns");
+            let checks: Vec<_> = blocks.map(|block| scope.spawn(move || verify_slice(block))).collect();
+            let mut valid = verify_slice(first);
+            for check in checks {
+                valid &= check.join().expect("dual verification worker");
+            }
+            valid
+        })
     }
 }
 
@@ -591,4 +723,51 @@ fn solve_face(mut equations: Equations, out: &mut [Q]) -> Result<bool> {
         out[j] = value;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod column_tests {
+    use super::*;
+    use exact::sparse::SparseCoefficient;
+
+    #[test]
+    fn exact_column_reuse_matches_cold_at_a_price_switch_and_the_last_column() {
+        let mut saved = None;
+        let mut check = |a: &SparseMatrix, b: &[Q], c: &[Q], x: &[Q], y: &[Q]| {
+            let checked = Columns::check(&mut saved, a, b, c, x, y).unwrap();
+            let cold = match check_sparse_lp(a, b, c, x, y) {
+                Verdict::Established { checked } if checked.gap.is_zero() => Some(checked.primal_objective),
+                Verdict::Established { .. } | Verdict::Refuted { .. } | Verdict::Rejected { .. } => None,
+            };
+            assert!(checked == cold);
+            checked.is_some()
+        };
+        let n = 1025;
+        let mut matrix = SparseMatrix {
+            columns: n, rows: 2,
+            coefficients: (0..2).flat_map(|row| (0..n).map(move |column| SparseCoefficient {
+                column, row, value: Q::one(),
+            })).collect(),
+        };
+        let b = [Q::one(), Q::one()];
+        let mut x = vec![Q::zero(); n];
+        x[0] = Q::one();
+        let mut c = vec![Q::one().neg(); n];
+        let first = [Q::one().neg(), Q::zero()];
+        let second = [Q::zero(), Q::one().neg()];
+        assert!(check(&matrix, &b, &c, &x, &first));
+        assert!(check(&matrix, &b, &c, &x, &first));
+        matrix.coefficients.pop();
+        assert!(check(&matrix, &b, &c, &x, &first));
+        assert!(!check(&matrix, &b, &c, &x, &second));
+        c[n - 1] = Q::zero();
+        assert!(check(&matrix, &b, &c, &x, &second));
+        c[n - 2] = Q::from_u64(2).neg();
+        assert!(!check(&matrix, &b, &c, &x, &second));
+        c[n - 2] = Q::one().neg();
+        matrix.coefficients.last_mut().unwrap().column = n - 1;
+        assert!(!check(&matrix, &b, &c, &x, &second));
+        matrix.coefficients.last_mut().unwrap().column = n - 3;
+        assert!(!check(&matrix, &b, &c, &x, &second));
+    }
 }
