@@ -2049,6 +2049,9 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
     let stale = one.lowered().expect("lowered");
     step(&mut view, &mut one, &mut kept, COMBINATIONS.as_bytes().to_vec());
     assert!(same_relation(&stale, &one.lowered().expect("lowered")).is_err());
+    let keys = &kept.profile()["producer"]["text_keys"];
+    assert!(keys["reused"].as_u64().unwrap() > 0);
+    assert!(keys["recomputed"].as_u64().unwrap() > 0);
     let kept = kept.snapshot();
     eprintln!(
         "{frames} frames, {restated} claims restated in all, {} claims and {} + {} factors at the end",

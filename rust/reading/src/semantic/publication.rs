@@ -264,6 +264,8 @@ struct Production {
     receipts: usize,
     declarations: Work,
     constructions: Work,
+    text_keys: Work,
+    mentions: Work,
     clauses: Work,
     factors: Work,
 }
@@ -274,6 +276,8 @@ impl Production {
             receipts: one.receipts,
             declarations: one.declarations,
             constructions: one.construction_search,
+            text_keys: one.text_keys,
+            mentions: one.observed.mention_work,
             clauses: one.graph().clause_work,
             factors: one.graph().factor_work.get(),
         }
@@ -290,6 +294,8 @@ impl Publication {
             "receipts": p.receipts,
             "declarations": p.declarations.report(),
             "construction_rebuilds": p.constructions.report(),
+            "text_keys": p.text_keys.report(),
+            "token_mentions": p.mentions.report(),
             "clauses": p.clauses.report(),
             "factor_rows": p.factors.report(),
         }));

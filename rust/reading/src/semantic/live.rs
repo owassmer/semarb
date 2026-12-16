@@ -85,6 +85,12 @@ type TextFamily = ([u8; 32], String, usize);
 /// observation (none where its text is held unaligned).
 type Signature = BTreeMap<TextFamily, Option<Vec<Range<usize>>>>;
 
+struct Verbatim {
+    key: String,
+    signature: Signature,
+    reused: bool,
+}
+
 /// The spans of a listing's fills in one text family at the slots that do not name the
 /// observation: what its verbatim key keeps out of that text. None where the text is held
 /// unaligned, or the family states no slot that names it.
@@ -1370,6 +1376,7 @@ pub struct SystemOne {
     pub(super) receipts: usize,
     pub(super) declarations: super::egraph::Work,
     pub(super) construction_search: super::egraph::Work,
+    pub(super) text_keys: super::egraph::Work,
     version: String,
     graph: CredalEGraph,
     term_clock: TermClock,
@@ -1482,7 +1489,7 @@ pub struct SystemOne {
     rebuilds: Option<BTreeSet<String>>,
     /// The published series the tape carries, and the fixing each listing's recorded values
     /// reproduce.
-    observed: Observed,
+    pub(super) observed: Observed,
 }
 
 /// Declared field, text parameter and numeral position within that text.
@@ -1631,6 +1638,7 @@ impl SystemOne {
             receipts: 0,
             declarations: Default::default(),
             construction_search: Default::default(),
+            text_keys: Default::default(),
             term_clock: TermClock::default(),
             scope_index: BTreeMap::new(),
             graph: CredalEGraph::default(),
@@ -3509,43 +3517,36 @@ impl SystemOne {
         self.rekeyed(key, &members)
     }
 
-    /// What [`Self::verbatim_key`] reads of a listing beyond its own fixed texts and form: per
-    /// text family, the spans of the fills at the slots that do not name the observation, or none
-    /// where the text is held unaligned. Equal signatures give one key, so a realignment that
-    /// leaves a listing's signature as it was needs neither its key nor its restatement.
-    fn verbatim_signature(&self, claim: &ClaimKey, listed: &Listed) -> Signature {
-        let mut out = Signature::new();
-        for (family, _) in families_of(listed.form, &listed.read) {
+    /// A listing replacement drops its old key and signature before any
+    /// new edges are stated. While that identity stands, its texts and form
+    /// are fixed. Only the exact ordered spans excluded from each text can
+    /// affect the hash. None (unaligned) differs from an empty exclusion.
+    fn verbatim(&self, claim: &ClaimKey, listed: &Listed) -> Verbatim {
+        let texts = families_of(listed.form, &listed.read);
+        let mut signature = Signature::new();
+        for (family, _) in &texts {
             let kept = kept_spans(
-                self.aligned.family(&family).and_then(|f| f.fills(claim)),
-                self.observing.get(&family),
+                self.aligned.family(family).and_then(|f| f.fills(claim)),
+                self.observing.get(family),
             );
-            out.insert(family, kept);
+            signature.insert(family.clone(), kept);
         }
-        out
-    }
-
-    /// A listing's observation, from its texts alone: its form, and each of its texts less what it
-    /// writes at the slots that restate a strike. That is what it writes at every slot that names
-    /// the observation, between what all its siblings write, and it stays the same however those
-    /// slots are drawn: a sibling that widens one moves no listing's observation. A text held
-    /// unaligned names its listing alone.
-    fn verbatim_key(&self, claim: &ClaimKey, listed: &Listed) -> String {
+        if let Some(key) = self.verbatim_of.get(claim) {
+            if self.verbatim_signed.get(claim) == Some(&signature) {
+                return Verbatim { key: key.clone(), signature, reused: true };
+            }
+        }
         let mut key = Sha256::new();
         key.update(listed.form);
-        for (family, text) in families_of(listed.form, &listed.read) {
+        for (family, text) in texts {
             key.update(family.1.len().to_le_bytes());
             key.update(family.1.as_bytes());
             key.update(family.2.to_le_bytes());
-            let fills = self.aligned.family(&family).and_then(|f| f.fills(claim));
-            match (fills, self.observing.get(&family)) {
-                (Some(fills), Some(observing)) => {
+            match &signature[&family] {
+                Some(fills) => {
                     let bytes = text.as_bytes();
                     let mut at = 0;
-                    for (fill, names) in fills.iter().zip(observing) {
-                        if *names {
-                            continue;
-                        }
+                    for fill in fills {
                         let kept = &bytes[at..fill.start];
                         key.update(kept.len().to_le_bytes());
                         key.update(kept);
@@ -3555,7 +3556,7 @@ impl SystemOne {
                     key.update(rest.len().to_le_bytes());
                     key.update(rest);
                 }
-                (None, Some(_) | None) | (Some(_), None) => {
+                None => {
                     key.update(claim.registry.len().to_le_bytes());
                     key.update(claim.registry.as_bytes());
                     key.update(claim.code.len().to_le_bytes());
@@ -3564,7 +3565,7 @@ impl SystemOne {
             }
         }
         let d: [u8; 32] = key.finalize().into();
-        hex(&d)
+        Verbatim { key: hex(&d), signature, reused: false }
     }
 
     /// An anchor leaving its class invalidates every edge to the old span.
@@ -3606,11 +3607,18 @@ impl SystemOne {
         // Re-index changed keys before emitting any edges. Otherwise the
         // first sibling can still see yesterday's anchor during a revision.
         let mut moved = Vec::new();
+        // Keep the exact result across anchor removal. Detaching anchors
+        // does not change the alignment, text, or construction of a claim.
+        let mut checked = BTreeMap::new();
         for clause in &settled {
             for claim in self.by_clause.get(clause).into_iter().flatten() {
                 let Some(listed) = self.listings.get(claim) else { continue };
-                let changed = self.verbatim_of.get(claim)
-                    .is_some_and(|old| *old != self.verbatim_key(claim, listed));
+                let changed = self.verbatim_of.get(claim).is_some_and(|old| {
+                    let now = self.verbatim(claim, listed);
+                    let changed = *old != now.key;
+                    checked.insert(claim.clone(), now);
+                    changed
+                });
                 let fixing = self.observed.own_fixing(claim).map(|(key, _)| key);
                 if changed || self.fixing_of.get(claim) != fixing.as_ref() {
                     moved.push((claim.clone(), clause.clone()));
@@ -3638,7 +3646,7 @@ impl SystemOne {
                 .collect();
             let mut edges: Vec<HyperEdge> = Vec::new();
             for claim in members {
-                self.edges_of(&claim, &mut edges)?;
+                self.edges_of(&claim, &mut edges, checked.remove(&claim))?;
             }
             deltas.push((clause.clone(), edges));
         }
@@ -3664,7 +3672,12 @@ impl SystemOne {
         Ok(())
     }
 
-    fn edges_of(&mut self, claim: &ClaimKey, edges: &mut Vec<HyperEdge>) -> Result<(), String> {
+    fn edges_of(
+        &mut self,
+        claim: &ClaimKey,
+        edges: &mut Vec<HyperEdge>,
+        checked: Option<Verbatim>,
+    ) -> Result<(), String> {
         self.reading_kind.remove(claim);
         self.without_candidates.remove(claim);
         let Some(listed) = self.listings.get(claim) else {
@@ -3820,10 +3833,19 @@ impl SystemOne {
         }
         let observation = coords.first().ok_or("a listing with no observation")?.clone();
         // By its texts: the first listing read with the same verbatim observation.
-        let key = self.verbatim_key(claim, listed);
-        self.verbatim_of.insert(claim.clone(), key.clone());
-        let signature = self.verbatim_signature(claim, listed);
-        self.verbatim_signed.insert(claim.clone(), signature);
+        let Verbatim { key, signature, reused } = match checked {
+            Some(now) => now,
+            None => self.verbatim(claim, listed),
+        };
+        self.text_keys.visited += 1;
+        self.text_keys.recomputed += usize::from(!reused);
+        self.text_keys.reused += usize::from(reused);
+        self.text_keys.invalidated += usize::from(!reused && self.verbatim_signed.contains_key(claim));
+        self.text_keys.unchanged += usize::from(reused || self.verbatim_of.get(claim) == Some(&key));
+        if !reused || !self.verbatim_of.contains_key(claim) {
+            self.verbatim_of.insert(claim.clone(), key.clone());
+            self.verbatim_signed.insert(claim.clone(), signature);
+        }
         let anchor = self.verbatim.entry(key).or_insert_with(|| claim.clone()).clone();
         if anchor != *claim {
             if let Some(a) = self.listings.get(&anchor) {
