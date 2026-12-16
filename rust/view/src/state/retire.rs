@@ -75,8 +75,11 @@ pub(crate) struct Retirement {
     names_kept: u64,
     /// How many listings have retired since.
     retired_since_kept: u64,
+    /// Parent agreements whose retired child listings no longer keep them alive; dropped on
+    /// compaction once no live or pinned listing still references them.
+    retired_parents: BTreeSet<Key>,
 }
-crate::encoding::record!(Retirement { pinned, private, ended, ended_held, waiting, projected, covered, issued, retired, names_kept, retired_since_kept; derived swept, custody_receipt });
+crate::encoding::record!(Retirement { pinned, private, ended, ended_held, waiting, projected, covered, issued, retired, names_kept, retired_since_kept, retired_parents; derived swept, custody_receipt });
 
 impl Retirement {
     pub(super) fn projects_catalog(&self) -> bool {
@@ -352,6 +355,7 @@ impl View {
         if !(doubled || turned_over) {
             return;
         }
+        self.retire_orphaned_agreements();
         let mut live = vec![false; self.names.len()];
         {
             let mut mark = |number: &mut u32| {
@@ -383,6 +387,65 @@ impl View {
         self.listing_codes = self.listing_codes.iter().map(|&(code, registry)| (new(code), new(registry))).collect();
         self.retirement.names_kept = u64::try_from(self.names.len()).expect("a count fits u64");
         self.retirement.retired_since_kept = 0;
+    }
+
+    /// Drop agreements that lost a retired child listing and are no longer referenced by any live
+    /// or pinned listing (nor as an ancestor of one), so their strings leave the names table on
+    /// compaction. Unopened agreements that have never lost a child listing stay untouched.
+    fn retire_orphaned_agreements(&mut self) {
+        if self.retirement.retired_parents.is_empty() {
+            return;
+        }
+        let mut referenced: BTreeSet<Key> = BTreeSet::new();
+        let mut queue: Vec<Key> = Vec::new();
+        for (key, listing) in &self.listings {
+            if self.agreements.contains_key(key) && referenced.insert(key.clone()) {
+                queue.push(key.clone());
+            }
+            for param in &listing.params {
+                if let super::stored::Value::Agreement(parent) = &param.value {
+                    let parent_key = self.names.key(*parent);
+                    if referenced.insert(parent_key.clone()) {
+                        queue.push(parent_key);
+                    }
+                }
+            }
+        }
+        for key in &self.retirement.pinned {
+            if referenced.insert(key.clone()) {
+                queue.push(key.clone());
+            }
+        }
+        while let Some(key) = queue.pop() {
+            if let Some(agreement) = self.agreements.get(&key) {
+                for param in &agreement.params {
+                    if let super::stored::Value::Agreement(parent) = &param.value {
+                        let parent_key = self.names.key(*parent);
+                        if referenced.insert(parent_key.clone()) {
+                            queue.push(parent_key);
+                        }
+                    }
+                }
+            }
+        }
+        let mut candidates: Vec<Key> = std::mem::take(&mut self.retirement.retired_parents)
+            .into_iter()
+            .collect();
+        while let Some(key) = candidates.pop() {
+            if referenced.contains(&key) {
+                continue;
+            }
+            if let Some(removed) = self.agreements.remove(&key) {
+                for param in &removed.params {
+                    if let super::stored::Value::Agreement(parent) = &param.value {
+                        let parent_key = self.names.key(*parent);
+                        if !referenced.contains(&parent_key) {
+                            candidates.push(parent_key);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The origin whose listings are of `registry`, where it keeps our history: the word has it
@@ -467,6 +530,17 @@ impl View {
         }
         self.retirement.ended_held.remove(key);
         if let Some(stored) = self.listings.remove(key) {
+            if self.agreements.contains_key(key) {
+                self.retirement.retired_parents.insert(key.clone());
+            }
+            for param in &stored.params {
+                if let super::stored::Value::Agreement(parent) = &param.value {
+                    let parent_key = self.names.key(*parent);
+                    if self.agreements.contains_key(&parent_key) {
+                        self.retirement.retired_parents.insert(parent_key);
+                    }
+                }
+            }
             self.bindings.listing_changed(key);
             self.funding_index.listing_changed(&key.1);
             self.depth_events.listing(self.retirement.swept, key.clone());
@@ -951,5 +1025,54 @@ mod tests {
         apply(&mut state, 7, next);
         assert!(state.is_pinned(&later) && state.listing(&later).is_some());
         assert_eq!(census(&state, "ended_listings_waiting"), 0);
+    }
+
+    #[test]
+    fn retiring_all_children_retires_orphaned_parent_agreement_while_preserving_siblings_and_unopened() {
+        let mut state = Folded::default();
+        let parent = Agreement::of(Scoped::of(b"public event", b"EV-SHARED"));
+        let unopened = Agreement::of(Scoped::of(b"public event", b"EV-UNOPENED"));
+        let child_a = Agreement::of(Scoped::of(b"public market", b"MKT-A"));
+        let child_b = Agreement::of(Scoped::of(b"public market", b"MKT-B"));
+        let src = Source::of(Scoped::of(b"source", b"pub"));
+        let parent_param = Param {
+            quantity: exact::name::Quantity::of(Scoped::of(b"term", b"parent")),
+            value: exact::schema::ParamValue::Agreement { agreement: parent.clone() },
+        };
+        let declare_child = |listing: &Agreement| Event::ListingDeclared {
+            listing: listing.clone(),
+            constituting_source: src.clone(),
+            params: vec![parent_param.clone()],
+            legs: Vec::new(),
+        };
+        let declare_event = |agreement: &Agreement, label: &str| Event::AgreementTerms {
+            agreement: agreement.clone(),
+            params: vec![Param {
+                quantity: exact::name::Quantity::of(Scoped::of(b"term", b"title")),
+                value: exact::schema::ParamValue::Inline {
+                    source: src.clone(),
+                    text: Text::from_bytes(label.as_bytes()),
+                },
+            }],
+        };
+
+        state.apply(1, stamp(1), &declare_event(&parent, "shared-parent-title"));
+        state.apply(2, stamp(2), &declare_event(&unopened, "unopened-parent-title"));
+        state.apply(3, stamp(3), &declare_child(&child_a));
+        state.apply(4, stamp(4), &declare_child(&child_b));
+        assert_eq!(census(&state, "agreements"), 2);
+
+        // Retiring child_a leaves child_b alive: shared parent MUST stay.
+        state.apply(5, stamp(5), &determined(&child_a, false));
+        state.apply(6, stamp(6), &determined(&child_b, false));
+        assert_eq!(census(&state, "agreements"), 2, "child_b still live at cut 6");
+
+        // At cut 7 child_b retires; zero live children remain -> shared parent retires on compaction,
+        // while unopened (which never had a retired child) MUST remain intact.
+        state.apply(7, stamp(7), &lifecycle(&unopened, LifecycleKind::Activated));
+        assert_eq!(census(&state, "listings"), 0);
+        assert_eq!(census(&state, "agreements"), 1, "orphaned parent must retire, unopened must stay");
+        assert!(state.view.agreements_in(b"public event").any(|a| a == unopened));
+        assert!(!state.view.agreements_in(b"public event").any(|a| a == parent));
     }
 }

@@ -2068,6 +2068,7 @@
           {
             "channel": "rest/rfqs",
             "path": "/v1/rfqs?status=RFQ_STATUS_OPEN",
+            "enabled": false,
             "host_kind": "primary",
             "require_auth": true,
             "auth_only": true,
@@ -2100,6 +2101,7 @@
           },
           {
             "channel": "ws/private",
+            "enabled": false,
             "default_hosts": ["api.polymarket.us"],
             "server_override_key": null,
             "path": "/v1/ws/private",
@@ -2112,6 +2114,24 @@
                 {"$authed": {"subscribe": {"requestId": {"$join": "", "parts": ["init-", "$id"]}, "subscriptionType": "SUBSCRIPTION_TYPE_POSITION", "marketSlugs": []}}},
                 {"$authed": {"subscribe": {"requestId": {"$join": "", "parts": ["init-", "$id"]}, "subscriptionType": "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE"}}},
                 {"$authed": {"subscribe": {"requestId": {"$join": "", "parts": ["init-", "$id"]}, "subscriptionType": "SUBSCRIPTION_TYPE_RFQ"}}}
+              ]
+            },
+            "uses_discovered_symbols": false,
+            "wait_for_symbols": false
+          },
+          {
+            "channel": "ws/private",
+            "default_hosts": ["api.polymarket.us"],
+            "server_override_key": null,
+            "path": "/v1/ws/private",
+            "auth_mode": "required_header",
+            "shards": 1,
+            "chunk_size": 100,
+            "subscribe": {
+              "connect": [
+                {"$authed": {"subscribe": {"requestId": {"$join": "", "parts": ["init-", "$id"]}, "subscriptionType": "SUBSCRIPTION_TYPE_ORDER", "marketSlugs": []}}},
+                {"$authed": {"subscribe": {"requestId": {"$join": "", "parts": ["init-", "$id"]}, "subscriptionType": "SUBSCRIPTION_TYPE_POSITION", "marketSlugs": []}}},
+                {"$authed": {"subscribe": {"requestId": {"$join": "", "parts": ["init-", "$id"]}, "subscriptionType": "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE"}}}
               ]
             },
             "uses_discovered_symbols": false,

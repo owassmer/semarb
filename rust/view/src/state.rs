@@ -183,6 +183,8 @@ pub struct RfqRecord {
     pub details: RfqDetails,
     /// Membership in a complete walk is independent of when the terms changed.
     pub last_seen_cut: u64,
+    /// Wall clock (ns) when this solicitation was last stated, independent of `stamp`.
+    pub last_seen_wall_ns: u64,
     pub cut: u64,
     pub stamp: Stamp,
 }
@@ -1693,6 +1695,36 @@ impl ReserveCursor {
     }
 }
 
+// classified(estimated_band): venue RFQ invitations expire within tens of seconds; five minutes bounds unclosed solicitations without dropping live quote windows
+const RFQ_OPEN_HORIZON_NS: i128 = 300_000_000_000;
+
+#[derive(Default, Clone)]
+struct RfqDeadlines {
+    entries: BTreeSet<(i128, (String, String))>,
+    ready: bool,
+}
+
+fn instant_ns(when: &UtcInstant) -> i128 {
+    match when.ticks_ns() {
+        Int::Zero => 0,
+        Int::Of { sign: Sign::Neg, .. } => -1,
+        Int::Of { sign: Sign::Pos, mag } => match mag.as_mag() {
+            Mag::Small { value } => i128::from(*value),
+            Mag::Wide { .. } => i128::MAX,
+        },
+    }
+}
+
+fn rfq_expiry_ns(row: &RfqRecord) -> i128 {
+    if let Some(deadline) = &row.details.execution_deadline {
+        return instant_ns(deadline);
+    }
+    if let Some(deadline) = &row.details.confirmation_deadline {
+        return instant_ns(deadline);
+    }
+    i128::from(row.last_seen_wall_ns) + RFQ_OPEN_HORIZON_NS
+}
+
 /// One canonical world view folded from events.
 #[derive(Default, Clone)]
 pub struct View {
@@ -1727,6 +1759,7 @@ pub struct View {
     structural_venue_terms: BTreeMap<String, BTreeSet<(String, String)>>,
     venue_term_records: BTreeMap<(String, String), Vec<Mag>>,
     rfqs: BTreeMap<(String, String), RfqRecord>,
+    rfq_deadlines: RfqDeadlines,
     quotes: BTreeMap<(String, String, String), RfqRecord>,
     liquidity_reservations: BTreeMap<ReserveKey, crate::liquidity::RecordedLiquidityReservation>,
     reservation_index: std::sync::OnceLock<reservations::Index>,
@@ -2606,13 +2639,40 @@ impl View {
                 self.cut = next;
             }
         }
-        self.last_stamp = Some(match self.last_stamp {
+        let stamp = match self.last_stamp {
             Some(prev) => Stamp {
                 wall_ns: prev.wall_ns.max(stamp.wall_ns),
                 monotonic_ns: prev.monotonic_ns.max(stamp.monotonic_ns),
             },
             None => stamp,
-        });
+        };
+        self.last_stamp = Some(stamp);
+        self.evict_expired_rfqs(stamp.wall_ns);
+    }
+
+    pub(super) fn evict_expired_rfqs(&mut self, wall_ns: u64) {
+        if self.rfqs.is_empty() {
+            self.rfq_deadlines.entries.clear();
+            self.rfq_deadlines.ready = true;
+            return;
+        }
+        if !self.rfq_deadlines.ready {
+            self.rfq_deadlines.entries.clear();
+            for (key, row) in &self.rfqs {
+                self.rfq_deadlines.entries.insert((rfq_expiry_ns(row), key.clone()));
+            }
+            self.rfq_deadlines.ready = true;
+        }
+        let now = i128::from(wall_ns);
+        while self.rfq_deadlines.entries.first().is_some_and(|(exp, _)| *exp <= now) {
+            let Some((exp, key)) = self.rfq_deadlines.entries.pop_first() else {
+                break;
+            };
+            if self.rfqs.get(&key).is_some_and(|cur| rfq_expiry_ns(cur) == exp) {
+                self.rfqs.remove(&key);
+                self.bindings.tender(&key);
+            }
+        }
     }
 
     /// Advance the cut and timestamp for a record that carries no domain events.
@@ -3484,6 +3544,7 @@ impl View {
                 digest,
                 body,
                 body_len,
+                body_stored,
                 ..
             } => {
                 let key = scoped_key(source.id());
@@ -3506,14 +3567,15 @@ impl View {
                         }) {
                             return None;
                         }
-                        let document = crate::source::RetainedSourceDocument::from_bytes(
-                            source.clone(),
-                            bytes.clone(),
-                        );
+                        let document = if *body_stored {
+                            crate::source::RetainedSourceDocument::stored_from(source.clone(), bytes)
+                        } else {
+                            crate::source::RetainedSourceDocument::from_bytes(source.clone(), bytes.clone())
+                        };
                         (document.version().digest == *digest).then_some(document)
                     }),
                     body_len: *body_len,
-                    body_stored: false,
+                    body_stored: *body_stored,
                 };
                 match self.account_evidence_lineages.get_mut(&key) {
                     Some(lineage) => lineage.record_revision(rev),
@@ -7019,6 +7081,7 @@ impl View {
                 None => RfqDetails::default(),
             },
             last_seen_cut: cut,
+            last_seen_wall_ns: stamp.wall_ns,
             cut,
             stamp,
         };
@@ -7029,10 +7092,25 @@ impl View {
                         row.inherit_terms(old);
                         if row.same_terms(old) {
                             old.last_seen_cut = cut;
+                            old.last_seen_wall_ns = old.last_seen_wall_ns.max(stamp.wall_ns);
+                            if self.rfq_deadlines.ready {
+                                self.rfq_deadlines.entries.insert((rfq_expiry_ns(old), key));
+                            }
                             return;
                         }
                     }
+                    let exp = rfq_expiry_ns(&row);
+                    let now = match self.last_stamp {
+                        Some(last) => i128::from(last.wall_ns),
+                        None => i128::from(stamp.wall_ns),
+                    };
+                    if exp <= now {
+                        return;
+                    }
                     self.bindings.tender(&key);
+                    if self.rfq_deadlines.ready {
+                        self.rfq_deadlines.entries.insert((exp, key.clone()));
+                    }
                     self.rfqs.insert(key, row);
                 }
                 return;
@@ -7429,6 +7507,8 @@ impl View {
         self.bindings = Default::default();
         self.funding_index.clear();
         self.rfqs.clear();
+        self.rfq_deadlines.entries.clear();
+        self.rfq_deadlines.ready = true;
         // The previous ledger step can precede a run of market-only receipts.
         self.session_start = cut;
         self.decision_receipt = None;
@@ -10412,6 +10492,83 @@ mod tests {
     }
 
     #[test]
+    fn stored_account_evidence_verifies_digest_without_retaining_raw_bytes_and_rfqs_evict_at_expiry() {
+        let mut view = crate::Folded::default();
+        let src = Source::of(Scoped::of(b"history-response", b"coinbase/acct/rest/accounts/001"));
+        let payload = vec![b'x'; 4096];
+        let doc = crate::source::RetainedSourceDocument::from_bytes(src.clone(), payload.clone());
+        let ver = doc.version().clone();
+        view.apply(1, stamp(10), &doc.into_stored_account_event("coinbase", "acct"));
+        let retained = view.retained_account_evidence(&ver).expect("verified stored account evidence");
+        assert!(retained.is_stored());
+        assert!(view.has_retained_source(&ver));
+        let encoded_bytes = view
+            .view
+            .encoded_sizes()
+            .into_iter()
+            .find(|(name, _)| *name == "account_evidence_lineages")
+            .expect("size")
+            .1;
+        assert!(encoded_bytes < 512, "stored account evidence must not keep raw 4KiB body: {encoded_bytes}");
+
+        // Adversarial control: mismatched digest on stored AccountSourceServed must not become retained evidence.
+        let forged_src = Source::of(Scoped::of(b"history-response", b"coinbase/acct/rest/accounts/forged"));
+        let forged_digest = crate::source::sha256_digest(b"different");
+        let forged_ver = SourceVersion { source: forged_src.clone(), digest: forged_digest.clone() };
+        view.apply(
+            2,
+            stamp(20),
+            &Event::AccountSourceServed {
+                origin: "coinbase".to_owned(),
+                account: "acct".to_owned(),
+                source: forged_src,
+                digest: forged_digest,
+                body: Some(payload),
+                body_len: Some(4096),
+                body_stored: true,
+            },
+        );
+        assert!(!view.has_retained_source(&forged_ver));
+
+        // Open RFQs evict deterministically at explicit deadline and after the open horizon,
+        // refresh their horizon on same-terms restatement without moving `stamp`, and rebuild
+        // their expiry index cleanly across checkpoint round-trip.
+        let explicit_deadline = crate::terms::utc_from_wall_ns(1_000_000_000);
+        let mk_rfq = |id: &str, deadline: Option<exact::instant::UtcInstant>| Event::RfqSignal {
+            origin: "kalshi".to_owned(),
+            listing: Agreement::of(Scoped::of(b"kalshi market", b"KX-TEST")),
+            rfq_id: id.to_owned(),
+            action: RfqAction::Created,
+            side: None,
+            qty: Some(Q::from_u64(5)),
+            price: None,
+            details: deadline.map(|d| Box::new(RfqDetails { execution_deadline: Some(d), ..RfqDetails::default() })),
+        };
+        let t0: u64 = 100_000_000;
+        view.apply(3, stamp(t0), &mk_rfq("with-deadline", Some(explicit_deadline)));
+        view.apply(4, stamp(t0), &mk_rfq("horizon-only", None));
+        assert_eq!(view.open_rfqs().len(), 2);
+
+        // Restate horizon-only at t0 + 200s: keeps original `stamp` while extending expiry to t0 + 500s.
+        let t_restate = t0 + 200_000_000_000;
+        view.apply(5, stamp(t_restate), &mk_rfq("horizon-only", None));
+        // Explicit deadline (1s) has passed by t_restate; horizon-only survives with original stamp.
+        assert!(!view.open_rfqs().contains_key(&("kalshi".to_owned(), "with-deadline".to_owned())));
+        let kept = view.open_rfqs().get(&("kalshi".to_owned(), "horizon-only".to_owned())).expect("restated");
+        assert_eq!(kept.stamp, stamp(t0));
+        assert_eq!(kept.last_seen_wall_ns, t_restate);
+
+        // Round-trip through checkpoint encoding and confirm lazy expiry index still evicts at t_restate + 300s.
+        let mut encoded = Vec::new();
+        crate::encoding::Encoded::encode(&view.view, &mut encoded);
+        let mut restored: crate::View = crate::encoding::decode_all(&encoded).expect("decode view");
+        restored.advance(6, stamp(t_restate + 299_000_000_000));
+        assert_eq!(restored.open_rfqs().len(), 1);
+        restored.advance(7, stamp(t_restate + 300_000_000_000));
+        assert!(restored.open_rfqs().is_empty());
+    }
+
+    #[test]
     fn scheduled_trading_close_distinguishes_declared_conflicting_absent_and_window_end() {
         let mut view = crate::Folded::default();
         let t_close_1 = crate::terms::utc_from_wall_ns(1_798_779_600_000_000_000);
@@ -11598,7 +11755,7 @@ mod tests {
 // made of. Each statement is checked against its type: a field or variant added and not
 // stated here stops the build at the statement that lacks it.
 crate::encoding::record!(PositionRecord { origin, account, asset, listing, qty, basis, realized_pnl, unrealized_pnl, cut, stamp });
-crate::encoding::record!(RfqRecord { origin, listing, rfq_id, action, side, qty, price, details, last_seen_cut, cut, stamp });
+crate::encoding::record!(RfqRecord { origin, listing, rfq_id, action, side, qty, price, details, last_seen_cut, last_seen_wall_ns, cut, stamp });
 crate::encoding::record!(AgreementEntry { params, records });
 crate::encoding::record!(PayoutFix { listing, value, unit, basis, label, preliminary, disputed, stated_underlying, record, stamp });
 crate::encoding::record!(StreamTickState { party, quantity, stream_label, value, unit, valid_at, stamp, cut });
@@ -11626,5 +11783,5 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived cash_readers, term_changes, funding_index, depth_events, deliveries, bindings, adoption, reservation_index, reserve_notices });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived cash_readers, term_changes, funding_index, depth_events, deliveries, bindings, adoption, reservation_index, reserve_notices, rfq_deadlines });
 crate::encoding::record!(OpenSet { members, completed, closed });

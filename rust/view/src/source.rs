@@ -87,6 +87,26 @@ impl RetainedSourceDocument {
         origin: impl Into<String>,
         account: impl Into<String>,
     ) -> crate::event::Event {
+        let (body, body_len, body_stored) = self.held.into_body();
+        crate::event::Event::AccountSourceServed {
+            origin: origin.into(),
+            account: account.into(),
+            source: self.version.source,
+            digest: self.version.digest,
+            body,
+            body_len: Some(body_len),
+            body_stored,
+        }
+    }
+
+    /// Represent this retained raw account/history frame through `AccountSourceServed` with
+    /// `body_stored: true`, so `View` verifies SHA-256 and exact byte length from `body` at fold
+    /// time and retains only the verified digest and length (`Held::Stored`) in RAM/checkpoints.
+    pub fn into_stored_account_event(
+        self,
+        origin: impl Into<String>,
+        account: impl Into<String>,
+    ) -> crate::event::Event {
         let (body, body_len, _) = self.held.into_body();
         crate::event::Event::AccountSourceServed {
             origin: origin.into(),
@@ -95,6 +115,7 @@ impl RetainedSourceDocument {
             digest: self.version.digest,
             body,
             body_len: Some(body_len),
+            body_stored: true,
         }
     }
 

@@ -2671,6 +2671,18 @@ fn parse_feed_manifest(
             } else {
                 None
             };
+            let enabled = match ep.get("enabled") {
+                None => true,
+                Some(Value::Bool(flag)) => *flag,
+                Some(_) => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "rest_endpoint enabled must be a boolean",
+                    ));
+                }
+            };
+            let every_n_cycles = if enabled { every_n_cycles } else { 0 };
             rest_endpoints.push(RestEndpointSpec {
                 channel,
                 path,
@@ -2827,6 +2839,18 @@ fn parse_feed_manifest(
                     Some((channels, extract))
                 }
             };
+            let enabled = match ws.get("enabled") {
+                None => true,
+                Some(Value::Bool(flag)) => *flag,
+                Some(_) => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "ws_stream enabled must be a boolean",
+                    ));
+                }
+            };
+            let shards = if enabled { shards } else { 0 };
             ws_streams.push(WsStreamSpec {
                 symbol_source,
                 channel,

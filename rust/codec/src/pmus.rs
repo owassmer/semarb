@@ -1280,7 +1280,11 @@ fn decode_ws_private(
                 return Ok(vec![rfq_signal(channel, obj, action)?]);
             }
         }
-        return Ok(Vec::new());
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            format!("unhandled PMUS rfqEvent: {rfq_ev}"),
+        ));
     }
     if val.get("heartbeat").is_some()
         || val.get("subscription").is_some()
@@ -1783,5 +1787,14 @@ mod tests {
             leg_ag.id().code(),
             b"astatc-nba-lac-min-2026-12-06-pts-ayodos-gte10"
         );
+    }
+
+    #[test]
+    fn unhandled_pmus_rfq_event_variant_is_refused_never_silently_dropped() {
+        let unknown = br#"{"rfqEvent":{"rfqUnknownState":{"rfq":{"id":"r1","symbol":"s1"}}}}"#;
+        let Err(err) = decode("ws/private", "acct", 1, unknown) else {
+            panic!("must refuse unknown rfqEvent");
+        };
+        assert_eq!(err.detail.split_once(':').map(|(head, _)| head), Some("unhandled PMUS rfqEvent"));
     }
 }

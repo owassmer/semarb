@@ -163,7 +163,7 @@ pub fn retain_native_sources(
         }
     }
     if statement || !evidence.is_empty() {
-        events.push(document.into_account_event(origin, account));
+        events.push(document.into_stored_account_event(origin, account));
         events.append(&mut evidence);
     }
 }

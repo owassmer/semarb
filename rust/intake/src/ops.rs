@@ -1733,25 +1733,29 @@ pub fn open_through(
     dir: &Path,
     blobs: Option<BlobStore>,
     frontier: u64,
-    visit: impl FnMut(&Replica, &Applied) -> Result<(), String>,
+    mut visit: impl FnMut(&Replica, &Applied) -> Result<(), String>,
 ) -> Result<Option<Opened>, RestoreError> {
     let Some(at) = frontier.checked_sub(1) else {
         return Ok(None);
     };
-    let Some((checkpoint, _)) = checkpoints(dir)?.into_iter().rev().find(|(cut, _)| *cut <= at) else {
+    let Some(Resumed { publisher, cut: checkpoint, mut steps }) = resume_at(dir, blobs.clone(), at)? else {
         return Ok(None);
     };
-    // The last step before the frontier: open_at carries the replica to exactly that step.
-    let mut last = checkpoint;
-    let mut records = Records::open_from(dir, "ledger", checkpoint)?;
-    while let Some((bytes, _)) = records.next_record()? {
-        let cut = ledger_cut(&bytes).map_err(|err| invalid(format!("a ledger record: {err}")))?;
-        if cut >= frontier {
-            break;
-        }
-        last = last.max(cut);
+    let mut links = vec![(checkpoint + 1, steps.chain())];
+    let mut replica = Replica::at(publisher.into_folded(), blobs, checkpoint + 1, steps.chain());
+    loop {
+        let applied = match steps.next_applied_before(&mut replica, frontier) {
+            Ok(Some(applied)) => applied,
+            Ok(None) => break,
+            Err(StepsError::Io(err)) => return Err(RestoreError::Io(err)),
+            Err(other) => return Err(RestoreError::Diverged(format!("{}: {other}", dir.display()))),
+        };
+        let cut = applied.outcome.cut;
+        links.push((cut + 1, applied.chain));
+        visit(&replica, &applied)
+            .map_err(|why| RestoreError::Diverged(format!("{} at receipt {cut}: {why}", dir.display())))?;
     }
-    open_visiting(dir, blobs, last, None, visit)
+    Ok(Some(Opened { replica, checkpoint, steps, links }))
 }
 
 /// The receipt of the last whole record of the store `dir`'s ledger stream: one less than the
@@ -1812,6 +1816,8 @@ pub struct Found {
 pub struct Steps {
     dir: PathBuf,
     ledger: LedgerReader,
+    /// One ledger record read ahead while checking a frontier bound (`next_applied_before`).
+    peeked_ledger: Option<(Entry, [u8; 32])>,
     market: MarketReader,
     /// The next market record, read ahead of the ledger record it belongs to, with the market
     /// stream's chain through it.
@@ -1840,6 +1846,7 @@ impl Steps {
         Ok(Steps {
             dir: dir.to_path_buf(),
             ledger: LedgerReader::open(dir)?,
+            peeked_ledger: None,
             market: MarketReader::open(dir)?,
             pending: None,
             market_done: false,
@@ -1921,6 +1928,7 @@ impl Steps {
         Ok(Steps {
             dir: dir.to_path_buf(),
             ledger,
+            peeked_ledger: None,
             market,
             pending,
             market_done,
@@ -1981,6 +1989,7 @@ impl Steps {
         Ok(Steps {
             dir: dir.to_path_buf(),
             ledger,
+            peeked_ledger: None,
             market,
             pending,
             market_done,
@@ -2074,7 +2083,11 @@ impl Steps {
         if self.ended.is_some() {
             return Ok(None);
         }
-        let Some((entry, ledger_chain)) = self.ledger.next_entry()? else {
+        let read = match self.peeked_ledger.take() {
+            Some(peeked) => Some(peeked),
+            None => self.ledger.next_entry()?,
+        };
+        let Some((entry, ledger_chain)) = read else {
             if let Some(why) = self.ledger.ended() {
                 let why = format!("the ledger stream: {why}");
                 return self.stop(why);
@@ -2161,6 +2174,32 @@ impl Steps {
             replica.linked(chain);
         }
         Ok(Some(Applied { receipt: step.receipt, outcome, chain }))
+    }
+
+    fn next_applied_before(
+        &mut self,
+        replica: &mut Replica,
+        frontier: u64,
+    ) -> Result<Option<Applied>, StepsError> {
+        if self.ended.is_some() {
+            return Ok(None);
+        }
+        if self.peeked_ledger.is_none() {
+            match self.ledger.next_entry()? {
+                Some(read) => self.peeked_ledger = Some(read),
+                None => {
+                    if let Some(why) = self.ledger.ended() {
+                        let why = format!("the ledger stream: {why}");
+                        let _ = self.stop(why)?;
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+        if self.peeked_ledger.as_ref().is_some_and(|(entry, _)| entry.step.transition.cut >= frontier) {
+            return Ok(None);
+        }
+        self.next_applied(replica)
     }
 }
 

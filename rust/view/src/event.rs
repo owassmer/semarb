@@ -658,6 +658,7 @@ pub enum Event {
         digest: Digest,
         body: Option<Vec<u8>>,
         body_len: Option<u64>,
+        body_stored: bool,
     },
     /// Genuine external-world unavailability explicitly returned by an issuer archive (e.g. HTTP
     /// 404/410), kept strictly distinct from unfetched pipeline obligations.

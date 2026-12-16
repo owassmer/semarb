@@ -209,8 +209,12 @@ impl View {
             depth_events: Default::default(),
             cash_readers: Default::default(),
             term_changes: Default::default(),
+            rfq_deadlines: Default::default(),
             custody_only: false,
         };
+        if let Some(stamp) = joined.last_stamp {
+            joined.evict_expired_rfqs(stamp.wall_ns);
+        }
         // A recorded charge can resolve by native code to terms that had not
         // reached custody yet. Reconstruct its exact readers in the joined view,
         // including settlements, before permitting the next incremental step.

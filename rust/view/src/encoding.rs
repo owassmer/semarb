@@ -1494,7 +1494,7 @@ choice!(Event {
     21 => Fill { origin, account, asset, listing, order_id, trade_id, side, intent, price, qty, fee },
     22 => OrderState { origin, account, asset, listing, order_id, client_order_id, side, intent, limit, qty, filled, terminal, status },
     23 => SourceServed { source, digest, version_tag, published_at, effective_at, supersedes, content_type, body, body_len, body_stored },
-    24 => AccountSourceServed { origin, account, source, digest, body, body_len },
+    24 => AccountSourceServed { origin, account, source, digest, body, body_len, body_stored },
     25 => SourceUnavailable { source, status_code, detail, observed_utc },
     26 => Maintenance { origin, active },
     27 => WordStated { acting },

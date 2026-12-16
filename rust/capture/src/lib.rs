@@ -1231,7 +1231,8 @@ fn run_with(
             continue;
         }
         let has_creds = config.credentials.get(&origin).is_some();
-        manifest.rest_endpoints.retain(|ep| has_creds || !ep.auth_only);
+        manifest.rest_endpoints.retain(|ep| ep.every_n_cycles > 0 && (has_creds || !ep.auth_only));
+        manifest.ws_streams.retain(|ws| ws.shards > 0);
         let symbol_bus = Arc::new(feeds::SymbolBus::for_manifest(&manifest));
         symbol_bus.wake_on_stop(&stop);
         if manifest.ws_streams.iter().any(|ws| ws.uses_discovered_symbols && ws.symbol_source.is_none()) {

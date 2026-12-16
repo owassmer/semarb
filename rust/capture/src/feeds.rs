@@ -918,13 +918,16 @@ fn runs_this_pass(
     force_initial_symbols: bool,
     cycle: u64,
 ) -> bool {
+    if ep.every_n_cycles == 0 {
+        return false;
+    }
     if linked_lane {
         return true;
     }
     if !timed {
         return ep.key_query.as_ref().is_some_and(|q| q.lifecycle.is_some());
     }
-    let n = u64::from(ep.every_n_cycles.max(1));
+    let n = u64::from(ep.every_n_cycles);
     force_initial_symbols || cycle % n == u64::from(ep.phase_offset) % n
 }
 
@@ -4586,8 +4589,9 @@ mod tests {
         assert!(!early.is_empty() && early.iter().all(|ep| lookup(ep)));
         assert!(early.iter().any(|ep| ep.channel == "rest/markets"));
         for ep in &manifest.rest_endpoints {
-            let n = u64::from(ep.every_n_cycles.max(1));
-            assert_eq!(super::runs_this_pass(ep, false, true, false, 7), 7 % n == u64::from(ep.phase_offset) % n);
+            let expected = ep.every_n_cycles > 0
+                && 7 % u64::from(ep.every_n_cycles) == u64::from(ep.phase_offset) % u64::from(ep.every_n_cycles);
+            assert_eq!(super::runs_this_pass(ep, false, true, false, 7), expected);
         }
         assert!(manifest.rest_endpoints.iter().any(|ep| !lookup(ep) && super::runs_this_pass(ep, false, true, false, 7)));
     }
