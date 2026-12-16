@@ -267,11 +267,15 @@ impl Auditor {
                     let cursor = self.cursor.as_ref().ok_or("decision_before_run")?;
                     let change = PublicationChange::read(&env.record, cursor, digest)?;
                     let retain = matches!(change, PublicationChange::Retain { .. });
+                    let seq = match self.scan.custody_original_seq(env.seq).map_err(|e| e.to_string())? {
+                        Some(original) => original,
+                        None => env.seq,
+                    };
                     match change {
                         PublicationChange::Retry(_) => return Err("duplicate durable issuance".into()),
                         PublicationChange::Replace(mut grants) => {
-                            grants.bind(&cursor.owner, &self.grants, digest)?;
-                            self.grants = grants;
+                            grants.bind(cursor, digest)?;
+                            drop(self.grants.stage(grants, seq));
                         }
                         PublicationChange::Retain { cut, chain } => {
                             if cut > env.seq.0 || hex(&self.chain_at(cut)?) != chain {
@@ -279,10 +283,6 @@ impl Auditor {
                             }
                         }
                     }
-                    let seq = match self.scan.custody_original_seq(env.seq).map_err(|e| e.to_string())? {
-                        Some(original) => original,
-                        None => env.seq,
-                    };
                     self.cursor.as_mut().ok_or("decision_before_run")?.commit(seq.0, digest, retain)?;
                 }
                 Record::OrderOutcome {
@@ -315,6 +315,21 @@ impl Auditor {
                 }
                 Record::Began { binary_sha256, .. } => {
                     self.build = Some(*binary_sha256);
+                }
+                Record::Frame { origin, channel, kind: intake::execution::ACTIVATION_KIND, .. }
+                    if origin == intake::execution::VERIFIER_ORIGIN && channel == intake::execution::VERIFIER_CHANNEL => {
+                    let cursor = self.cursor.as_ref().ok_or("activation_before_run")?;
+                    let seq = match self.scan.custody_original_seq(env.seq).map_err(|e| e.to_string())? {
+                        Some(original) => original,
+                        None => env.seq,
+                    };
+                    let receipt = intake::execution::GrantReady::decode_activation(
+                        &env.record, seq.0, Some((cursor.owner.epoch, cursor.owner.run)),
+                    )?;
+                    if self.grants.last_intent.is_some_and(|intent| intent.0 >= receipt.through) {
+                        return Err("reservation_after_proof".into());
+                    }
+                    self.grants.activate(std::sync::Arc::new(receipt))?;
                 }
                 Record::Frame { .. }
                 | Record::Forecast { .. }
@@ -672,6 +687,14 @@ impl Auditor {
                 refused.seq.0, refused.channel, refused.reason
             )),
             (Ok(admitted), _) => {
+                // Guard and direct cancels consume no authorization or
+                // funding. Mirror the live reservation fence exactly.
+                if !admitted.cancel || meta.get("decision").is_some_and(|v| !v.is_null()) {
+                    self.grants.last_intent = Some(match self.scan.custody_original_seq(env.seq).map_err(|e| e.to_string())? {
+                        Some(original) => original,
+                        None => env.seq,
+                    });
+                }
                 let recorded = meta.get("liquidity").filter(|value| !value.is_null());
                 let reserved = admitted
                     .liquidity

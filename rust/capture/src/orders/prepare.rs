@@ -479,7 +479,7 @@ pub(crate) fn reconcile(folded: &view::Folded, grants: &Shared, changes: &Change
         if active.unspent(i)
             && active.prepared[i].as_ref().is_some_and(|slot| Arc::ptr_eq(slot, &old))
         {
-            if active.last_direct_intent.is_some_and(|seq| seq.0 >= folded.view.cut_u64()) {
+            if active.last_intent.is_some_and(|seq| seq.0 >= folded.view.cut_u64()) {
                 (old.notify)();
                 continue;
             }
@@ -967,8 +967,11 @@ impl Context {
             templates.push(exercise);
         }
         // Hash the canonical templates off the publication/WAL lock.
-        let bindings = grants.lock().map_err(|_| "decision_publication_lost")?.unprepared(seq)?;
+        let (bindings, receipt) = grants.lock().map_err(|_| "decision_publication_lost")?.preparation(seq)?;
         let expires = bindings.verify(&templates)?;
+        if let Some(receipt) = receipt {
+            return Ok((*receipt).clone());
+        }
         self.warmup.request(&templates, &expires)?;
         let templates = Arc::new(templates);
         let scan = templates.clone();
@@ -1089,19 +1092,25 @@ impl Context {
         let (prepared, result, rights) = self.ledger.now(move |folded| {
             Rights::bind(folded, prepared, result, &changes)
         }).map_err(|_| "custody_ledger_ended")?;
+        if result.ready.is_empty() {
+            return Err("no_executable_grant".into());
+        }
+        let activation = result.activation()?;
+        let receipt = Arc::new(result.clone());
         let mut current = grants.lock().map_err(|_| "decision_publication_lost")?;
-        if !Arc::ptr_eq(&current.unprepared(seq)?, &bindings) {
-            return Err("decision_superseded_or_consumed".into());
-        }
-        if current.last_direct_intent.is_some_and(|intent| intent.0 >= result.through) {
-            return Err("direct_reservation_after_proof".into());
-        }
+        current.verify_switch(&bindings, &result, clock::now().monotonic_ns)?;
         for slot in prepared.iter().flatten() {
             slot.check()?;
         }
+        writer.append_durable_with_deps(activation, &[Seq(seq)]).map_err(|err| {
+            self.stop.trigger("activation_wal_failed");
+            err.to_string()
+        })?;
+        let prior = current.activate(receipt)?;
         current.prepared = prepared;
         current.rights = Some(rights);
-
+        drop(current);
+        drop(prior);
         Ok(result)
     }
 }

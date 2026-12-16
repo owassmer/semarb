@@ -4367,7 +4367,21 @@ mod plane1_custody_drills {
         }
         assert!(handshake_rx.try_recv().is_err());
         requests.swap(1, 2);
-        let ready = preparation.prepare(&writer, &publication.grants, prepare(requests)).unwrap();
+        let ready = preparation.prepare(&writer, &publication.grants, prepare(requests.clone())).unwrap();
+        let through = writer.next_seq();
+        let retried = preparation.prepare(&writer, &publication.grants, prepare(requests.clone())).unwrap();
+        assert_eq!(ready, retried);
+        assert_eq!(writer.next_seq(), through);
+        let decode = |ack: &intake::execution::GrantReady, at, run| {
+            intake::execution::GrantReady::decode_activation(&ack.activation().unwrap(), at, Some((began.seq.0, run)))
+        };
+        assert_eq!(decode(&ready, through.0 - 1, run_id).unwrap(), ready);
+        assert!(decode(&ready, through.0, run_id ^ 1).is_err());
+        assert!(decode(&ready, ready.through - 1, run_id).is_err());
+        let mut overlap = ready.clone();
+        overlap.ready[0] = overlap.ready[1].clone();
+        assert!(decode(&overlap, through.0, run_id).is_err());
+        assert!(publication.grants.lock().unwrap().activate(Arc::new(ready.clone())).is_err());
         assert_eq!(ready.orders, 4);
         let digest = tape::blob::sha256_bytes(&serde_json::to_vec(&grant).unwrap());
         ready.binding.verify(digest).unwrap();
@@ -4428,6 +4442,31 @@ mod plane1_custody_drills {
             interrupted[field] = original;
         }
         publication.record(&writer, interruption(&interrupted), &[seq]).unwrap();
+        // A durable replacement that is not yet fully prepared cannot
+        // revoke the standing pair. Exercise it through both attempts.
+        let mut pending = grant.clone();
+        pending["issuance"]["cursor"] = json!(publication.cursor);
+        let replacement = publication.record(&writer, Record::EconomicDecision {
+            cut: tape::record::Seq(cut), schema: tape::record::ECONOMIC_INLINE_SCHEMA,
+            payload: serde_json::to_vec(&pending).unwrap(),
+        }, &[snap_env.seq]).unwrap();
+        {
+            let active = publication.grants.lock().unwrap();
+            let (candidate, previous) = active.preparation(replacement.0).unwrap();
+            assert!(previous.is_none());
+            let mut partial = ready.clone();
+            partial.seq = replacement.0;
+            partial.through = replacement.0 + 1;
+            partial.binding = candidate.policy().unwrap().clone();
+            assert_eq!(active.verify_switch(&candidate, &partial, tape::clock::now().monotonic_ns),
+                Err("incomplete_successor"));
+            assert!(active.preparation(seq.0).unwrap().1.as_deref() == Some(&ready));
+        }
+        let mut invalid = requests;
+        invalid.swap(1, 2);
+        assert!(matches!(preparation.prepare(&writer, &publication.grants,
+            super::super::prepare::Request::Prepare { seq: replacement.0, requests: invalid }),
+            Err(reason) if reason == "grant_membership_mismatch"));
         assert_eq!(publication.grants.lock().unwrap().seq, Some(seq.0));
         let key = view::scoped_key(kxka.id());
         assert!(ledger.view_as_folded(move |v| v.held_pin(&key).is_some()).unwrap());

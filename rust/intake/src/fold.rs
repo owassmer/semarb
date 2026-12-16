@@ -1821,6 +1821,8 @@ impl Fold {
                                     receive_ns: receipt.response_monotonic_ns,
                                 });
                             })
+                        } else if *kind == crate::execution::ACTIVATION_KIND {
+                            crate::execution::GrantReady::decode_activation(&env.record, cut, self.run).map(|_| ())
                         } else {
                             crate::execution::Verifier::decode(env).map(|_| ())
                         };

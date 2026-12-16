@@ -202,6 +202,9 @@ impl CustodyBinding {
                 valid.invalidate();
                 break;
             };
+            if watchers.len() == watchers.capacity() {
+                watchers.retain(|weak| weak.strong_count() != 0);
+            }
             watchers.push(Arc::downgrade(&valid));
         }
         CustodyValidity(valid)

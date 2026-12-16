@@ -3691,7 +3691,11 @@ fn handle_order(
             if !is_cancel {
                 publication = Some(current.validity());
             }
-            writer.append_durable_with_deps(intent, &evidence_seqs)
+            let append = writer.append_durable_with_deps(intent, &evidence_seqs);
+            if let Ok(env) = &append {
+                current.last_intent = Some(env.seq);
+            }
+            append
         }
         HandledSubmission::Prepared(_) if is_cancel => writer.append_durable_with_deps(intent, &evidence_seqs),
         HandledSubmission::Prepared(prep) => {
@@ -3723,7 +3727,7 @@ fn handle_order(
             }
             let append = writer.append_durable_with_deps(intent, &evidence_seqs);
             if let Ok(env) = &append {
-                current.last_direct_intent = Some(env.seq);
+                current.last_intent = Some(env.seq);
             }
             append
         }
