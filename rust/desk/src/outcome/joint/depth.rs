@@ -359,6 +359,18 @@ mod tests {
             route_id,
             quantity: half,
         }]);
+        // A reservation elsewhere in the portfolio must not disable
+        // screening or disappear when the final candidate is projected.
+        use crate::outcome::{joint::{LawBook, PricingCut}, tests::decision::one_take};
+        let (mut scoped, funds, _) = one_take(10);
+        scoped.menus[0].inventory = depth.inventory.clone();
+        scoped.menus[0].reserved_uses = depth.reserved.clone();
+        let laws = LawBook::new(&[], &[]);
+        let cut = PricingCut::for_family(&scoped, &funds, &laws, &[]);
+        let joint = cut.assemble_bounded(&laws, &BTreeMap::new(), None).unwrap().unwrap();
+        assert_eq!(joint.projected_columns(), 1);
+        assert!(Arc::ptr_eq(&joint.depth.reserved, &depth.reserved));
+        assert_eq!(joint.depth.representatives.as_ref(), &[route_id]);
         assert!(conflicts(&depth, &both));
         assert!(!conflicts(&depth, &BTreeMap::from([(0, Q::one())])));
         assert!(!depth.conflict(&[Q::one(), Q::one()]).unwrap().is_empty());

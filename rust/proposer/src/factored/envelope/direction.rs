@@ -420,42 +420,21 @@ impl Trial {
         }
         let priced: Vec<_> = change.multipliers.iter().map(|y| !y.is_zero()).collect();
         let rows = eliminate::Index::keep(&priced);
-        let mut scopes = Vec::with_capacity(d.scopes.len());
         for scope in &d.scopes {
             check_deadline()?;
-            let mut used: Vec<_> = scope.legs.iter().map(|leg| {
-                !hold[leg.column].is_zero() || !change.units[leg.column].is_zero()
-            }).collect();
-            let mut terms = Vec::new();
             for term in &scope.terms {
                 if priced[term.row] {
                     for &leg in &term.legs {
-                        used[leg] = true;
                         columns[scope.legs[leg].column] = true;
                     }
-                    terms.push(term.clone());
                 }
             }
-            let legs = eliminate::Index::keep(&used);
-            for term in &mut terms {
-                term.row = rows.new[term.row];
-                for leg in &mut term.legs {
-                    *leg = legs.new[*leg];
-                }
-            }
-            scopes.push(exact::factored::FactoredScope {
-                worlds: scope.worlds,
-                base: scope.base.clone(),
-                continuation: scope.continuation.clone(),
-                legs: legs.select(&scope.legs),
-                terms,
-            });
         }
         let columns = eliminate::Index::keep(&columns);
-        for scope in &mut scopes {
-            for leg in &mut scope.legs {
-                leg.column = columns.new[leg.column];
-            }
+        let mut scopes = Vec::with_capacity(d.scopes.len());
+        for scope in &d.scopes {
+            check_deadline()?;
+            scopes.push(eliminate::restrict(scope, &columns, &rows).0);
         }
         let mut atoms: Vec<_> = d.atoms.iter().filter(|a| priced[a.row]).cloned().collect();
         for atom in &mut atoms {

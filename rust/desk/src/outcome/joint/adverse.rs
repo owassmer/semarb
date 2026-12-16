@@ -1,5 +1,5 @@
-//! Extend any law of the retained problem with one deterministic settlement
-//! and fill pattern per independent, inventory-free claim. Every forced fill
+//! Extend a retained settlement law with zero fills, or choose a deterministic
+//! settlement for an unconstrained, inventory-free claim. Every forced fill
 //! must lose or tie at that SAME settlement. An unconstrained order can
 //! remain unfilled, but a possible nonpositive singleton fill must also
 //! refute strict structural surplus. No draw, route or reward may finance
@@ -16,6 +16,7 @@ use std::sync::{Arc, Weak};
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Requirements {
     pub(super) coupled: bool,
+    preserve_settlement: bool,
     buy: bool,
     sell: bool,
 }
@@ -23,54 +24,59 @@ pub(super) struct Requirements {
 impl Requirements {
     pub(super) fn include(&mut self, other: Self) {
         self.coupled |= other.coupled;
+        self.preserve_settlement |= other.preserve_settlement;
         self.buy |= other.buy;
         self.sell |= other.sell;
     }
 }
 
-fn restrictions<'a>(law: &'a Law, mut visit: impl FnMut(&'a Key, Option<bool>)) {
-    let valid = |lower: &Q| !lower.is_negative() && !lower.sub(&Q::one()).is_positive();
-    let force = |order: &'a OrderRef| (&order.listing, Some(order.buy));
+pub(super) fn record<'a>(law: &'a Law, rows: &mut BTreeMap<&'a Key, Requirements>) {
+    let valid = |value: &Q| !value.is_negative() && !value.sub(&Q::one()).is_positive();
+    let force = |row: &mut Requirements, order: &OrderRef, lower: &Q| {
+        if !valid(lower) {
+            row.coupled = true;
+        } else if lower.is_positive() {
+            if order.buy {
+                row.buy = true;
+            } else {
+                row.sell = true;
+            }
+        }
+    };
     match law {
         Law::World { at, .. } => {
             for (_, key, _) in at {
-                visit(key, None);
+                rows.entry(key).or_default().preserve_settlement = true;
             }
         }
         Law::Rows { claims, .. } => {
             for key in claims {
-                visit(key, None);
+                rows.entry(key).or_default().preserve_settlement = true;
             }
         }
         Law::Combination { output, legs, .. } => {
-            visit(output, None);
+            rows.entry(output).or_default().preserve_settlement = true;
             for (key, _) in legs {
-                visit(key, None);
+                rows.entry(key).or_default().preserve_settlement = true;
             }
         }
-        Law::Accrual(credit) => visit(&credit.order.listing, None),
-        Law::Contact { order, .. } => visit(&order.listing, None),
-        Law::ConditionalFill { order, lower, .. } if valid(lower) => {
-            let (key, side) = force(order);
-            visit(key, side);
+        Law::Accrual(credit) => rows.entry(&credit.order.listing).or_default().coupled = true,
+        Law::Contact { order, upper } => {
+            let row = rows.entry(&order.listing).or_default();
+            row.coupled |= !valid(upper);
+            // Zero contact respects every valid ceiling. A positive fill
+            // floor on this claim requires the joint check instead.
+            row.preserve_settlement = true;
         }
-        Law::ConditionalFill { order, .. } => visit(&order.listing, None),
-        Law::Event {
-            parts,
-            lower,
-            upper,
-        } => {
+        Law::ConditionalFill { order, lower, .. } => force(rows.entry(&order.listing).or_default(), order, lower),
+        Law::Event { parts, lower, upper } => {
             for part in parts {
-                if parts.len() == 1
-                    && part.filled == Some(true)
-                    && part.paid.is_none()
-                    && valid(lower)
-                    && *upper == Q::one()
+                if parts.len() == 1 && part.filled == Some(true)
+                    && part.paid.is_none() && *upper == Q::one()
                 {
-                    let (key, side) = force(&part.order);
-                    visit(key, side);
+                    force(rows.entry(&part.order.listing).or_default(), &part.order, lower);
                 } else {
-                    visit(&part.order.listing, None);
+                    rows.entry(&part.order.listing).or_default().coupled = true;
                 }
             }
         }
@@ -107,7 +113,8 @@ impl Family<'_> {
 
 #[derive(Clone)]
 pub(super) struct Witness {
-    pub world: usize,
+    /// None means zero fills extend every retained settlement law.
+    pub world: Option<usize>,
     pub columns: usize,
 }
 
@@ -123,7 +130,9 @@ impl Witnesses {
     pub fn push(&mut self, scope: usize, proof: Witness) {
         debug_assert!(self.worlds.last().is_none_or(|&(last, _)| last < scope));
         self.columns += proof.columns;
-        self.worlds.push((scope, proof.world));
+        if let Some(world) = proof.world {
+            self.worlds.push((scope, world));
+        }
     }
 
     pub fn append(&mut self, mut other: Self) {
@@ -150,7 +159,7 @@ impl Projection {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.proofs.worlds.is_empty()
+        self.proofs.columns == 0
     }
 
     pub fn world(&self, key: &Key) -> Option<usize> {
@@ -164,17 +173,6 @@ impl Projection {
             Err(_) => None,
         }
     }
-}
-
-pub(super) fn record<'a>(law: &'a Law, rows: &mut BTreeMap<&'a Key, Requirements>) {
-    restrictions(law, |key, side| {
-        let row = rows.entry(key).or_default();
-        match side {
-            Some(true) => row.buy = true,
-            Some(false) => row.sell = true,
-            None => row.coupled = true,
-        }
-    });
 }
 
 /// The same native orders and structural grid give the same fee-inclusive
@@ -238,14 +236,20 @@ pub(super) fn requirements(menu: &Menu, rules: &Rules<'_>) -> Option<Requirement
     let [claim] = menu.domain.claims.as_slice() else {
         return None;
     };
-    if !menu.holdings.is_empty() || !menu.working.is_empty() || !menu.reserved_uses.is_empty() {
+    // The reservation ledger is shared by all scopes. Dropping a new
+    // draw can only free depth. Depth::bind_until still binds every
+    // standing route and build_funding charges every shared alias.
+    if !menu.holdings.is_empty() || !menu.working.is_empty() {
         return None;
     }
     if rules.coupled.contains(&claim.listing) || rules.conditional.contains(&claim.listing) {
         return None;
     }
     let row = rules.active.requirements(&claim.listing);
-    (!row.coupled).then_some(row)
+    if row.coupled || (row.preserve_settlement && (row.buy || row.sell)) {
+        return None;
+    }
+    Some(row)
 }
 
 pub(super) fn reuse(
@@ -360,7 +364,7 @@ pub(super) fn witness(
         }
     }
     Ok(possible.iter().position(|&yes| yes).map(|world| Witness {
-        world,
+        world: (!fills.preserve_settlement).then_some(world),
         columns: columns.len(),
     }))
 }
@@ -373,6 +377,46 @@ mod tests {
         menu::Alternative,
         tests::decision::one_take,
     };
+
+    #[test]
+    fn optional_fills_preserve_the_settlement_law_until_a_floor_binds() {
+        use crate::outcome::Resolution;
+        let (scoped, funds, leg) = one_take(10);
+        let price = |rows: &[Law]| {
+            let laws = LawBook::new(rows, &[]);
+            PricingCut::for_family(&scoped, &funds, &laws, &[])
+                .assemble_bounded(&laws, &BTreeMap::new(), None).unwrap().unwrap()
+        };
+        let settlement = |p: Q| Law::World {
+            at: vec![(leg.origin.clone(), leg.listing.clone(), Resolution::Determined(Q::one()))],
+            lower: p.clone(),
+            upper: p,
+        };
+        let fill = |lower| Law::ConditionalFill {
+            order: Box::new(OrderRef::of(&leg)),
+            positive: true,
+            lower,
+        };
+        let mut rows = vec![settlement(Q::one()), fill(Q::zero())];
+        let optional = price(&rows);
+        assert_eq!(optional.projected_columns(), 1);
+        assert_eq!(optional.adverse_world(&leg.listing), None);
+        assert_eq!(optional.problem.domain.scopes.len(), 1);
+        let hold = super::super::decide(&optional).unwrap();
+        assert!(hold.same_law_lower == Some(Q::zero()));
+        assert!(hold.portfolio_upper == Some(Q::zero()));
+        rows.push(settlement(Q::zero()));
+        assert!(super::super::decide(&price(&rows)).is_err());
+        rows.pop();
+        rows[1] = fill(Q::one());
+        let forced = price(&rows);
+        assert_eq!(forced.projected_columns(), 0);
+        assert!(super::super::decide(&forced).unwrap().units[0].is_positive());
+        rows.push(Law::Contact { order: Box::new(OrderRef::of(&leg)), upper: Q::zero() });
+        assert!(super::super::decide(&price(&rows)).is_err());
+        rows[1] = fill(Q::zero());
+        assert_eq!(price(&rows).projected_columns(), 1);
+    }
 
     #[test]
     fn displaced_native_batch_reuses_debits_at_current_coordinates() {
@@ -495,7 +539,7 @@ mod tests {
         let Some(ResultKind::Project(proof, tick)) = reuse(menu, required, &Arc::new(Basis::new(&funds))) else {
             panic!("missing adverse projection");
         };
-        assert_eq!(Some(proof.world), joint.adverse_world(&leg.listing));
+        assert_eq!(proof.world, joint.adverse_world(&leg.listing));
         assert!(tick.map(|v| v.over(exact::num::Sign::Pos, scale)) == Some(joint.precision.clone()));
         let coupled = Rules { conditional: BTreeSet::from([&leg.listing]), ..rules };
         assert!(requirements(menu, &coupled).is_none());

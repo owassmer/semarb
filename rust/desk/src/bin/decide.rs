@@ -754,7 +754,8 @@ fn prepare_at(
     let mut listings = conditional::Listings::new();
     let mut checked = std::collections::HashMap::<_, Result<usize, String>>::new();
     let mut next_slot = 0;
-    scoped.require_inputs(
+    state.menus.require_inputs(
+        &mut scoped,
         |leg| {
             let mut check = || {
                 times.require_current(&view.market, leg, &fixings, &dependencies, issued, &replacements)?;
