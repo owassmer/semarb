@@ -4225,10 +4225,11 @@ mod tests {
         let mut evidence = tally.evidence()?;
         // Real PMUS fixture has 8 periods across 4 markets: 7 resolve immediately (2 explicit-end,
         // 3 daily_event recurring Eastern-day pools, 1 early, 1 day_of); 1 live waits on market close.
+        // The three programs of the recorded Kalshi incentive list resolve beside them.
         assert_eq!(
             evidence.rewards.programs(),
-            7,
-            "7 of 8 real PMUS fixture programs must resolve (refusals: {:?})",
+            10,
+            "7 of 8 real PMUS fixture programs and the 3 Kalshi ones must resolve (refusals: {:?})",
             evidence.rewards.refusal_counts()
         );
         if tamper_digest {
