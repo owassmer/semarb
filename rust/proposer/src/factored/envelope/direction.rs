@@ -401,6 +401,77 @@ fn stationary(
     Ok(Some((held, allocation)))
 }
 
+/// Support of one proposed direction, not a reduction of the feasible set.
+/// Halving a direction cannot introduce new positions or dual prices. A
+/// zero-priced row vanishes from the Lagrangian, but every fill bit of a
+/// priced product stays, even on columns with zero proposed quantity.
+struct Trial {
+    domain: FactoredDomain,
+    columns: eliminate::Index,
+    rows: eliminate::Index,
+}
+
+impl Trial {
+    fn project(d: &FactoredDomain, hold: &[Q], change: &Direction) -> Result<Option<Self>> {
+        let mut columns: Vec<_> = hold.iter().zip(&change.units)
+            .map(|(h, x)| !h.is_zero() || !x.is_zero()).collect();
+        if columns.iter().all(|&used| used) {
+            return Ok(None);
+        }
+        let priced: Vec<_> = change.multipliers.iter().map(|y| !y.is_zero()).collect();
+        let rows = eliminate::Index::keep(&priced);
+        let mut scopes = Vec::with_capacity(d.scopes.len());
+        for scope in &d.scopes {
+            check_deadline()?;
+            let mut used: Vec<_> = scope.legs.iter().map(|leg| {
+                !hold[leg.column].is_zero() || !change.units[leg.column].is_zero()
+            }).collect();
+            let mut terms = Vec::new();
+            for term in &scope.terms {
+                if priced[term.row] {
+                    for &leg in &term.legs {
+                        used[leg] = true;
+                        columns[scope.legs[leg].column] = true;
+                    }
+                    terms.push(term.clone());
+                }
+            }
+            let legs = eliminate::Index::keep(&used);
+            for term in &mut terms {
+                term.row = rows.new[term.row];
+                for leg in &mut term.legs {
+                    *leg = legs.new[*leg];
+                }
+            }
+            scopes.push(exact::factored::FactoredScope {
+                worlds: scope.worlds,
+                base: scope.base.clone(),
+                continuation: scope.continuation.clone(),
+                legs: legs.select(&scope.legs),
+                terms,
+            });
+        }
+        let columns = eliminate::Index::keep(&columns);
+        for scope in &mut scopes {
+            for leg in &mut scope.legs {
+                leg.column = columns.new[leg.column];
+            }
+        }
+        let mut atoms: Vec<_> = d.atoms.iter().filter(|a| priced[a.row]).cloned().collect();
+        for atom in &mut atoms {
+            atom.row = rows.new[atom.row];
+        }
+        let domain = FactoredDomain {
+            columns: columns.old.len(),
+            scopes,
+            atoms,
+            bounds: rows.select(&d.bounds),
+            free_wealth: d.free_wealth.clone(),
+        };
+        Ok(Some(Self { domain, columns, rows }))
+    }
+}
+
 fn certify(
     p: &FactoredProblem,
     hold: &[Q],
@@ -410,17 +481,27 @@ fn certify(
     change: Direction,
 ) -> Result<Option<(WorstCase, Allocation)>> {
     let d = &p.domain;
-    let Direction {
-        mut units,
-        multipliers,
-        marginal,
-    } = change;
-    let (held_low, held_high) = wealth_range(d, hold);
+    let trial = Trial::project(d, hold, &change)?;
+    let local_hold;
+    let (domain, held, mut units, multipliers) = match &trial {
+        Some(t) => {
+            local_hold = t.columns.select(hold);
+            (
+                &t.domain,
+                local_hold.as_slice(),
+                t.columns.select(&change.units),
+                t.rows.select(&change.multipliers),
+            )
+        }
+        None => (d.as_ref(), hold, change.units, change.multipliers),
+    };
+    let marginal = change.marginal;
+    let (held_low, held_high) = wealth_range(domain, held);
     let mut scale = Q::one();
     let two = Q::from_u64(2);
-    while units != hold {
+    while units != held {
         check_deadline()?;
-        let (lo, hi) = wealth_range(d, &units);
+        let (lo, hi) = wealth_range(domain, &units);
         if lo.is_positive() {
             // The secant from the incumbent to a win discounts that win;
             // a loss is charged at the steeper left derivative. A dual
@@ -441,7 +522,7 @@ fn certify(
                 normalization: Q::zero(),
                 rows: multipliers
                     .iter()
-                    .zip(&d.bounds)
+                    .zip(&domain.bounds)
                     .map(|(v, b)| {
                         if b.is_negative() {
                             q_div(&v.mul(&scale), &lo)
@@ -455,11 +536,24 @@ fn certify(
             };
             loop {
                 check_deadline()?;
-                let gain = verdict_to_result(same_law_lower(d, &units, hold, &dual))?;
+                let gain = verdict_to_result(same_law_lower(domain, &units, held, &dual))?;
                 if gain.is_positive() {
+                    let restored;
+                    let proposed = if let Some(t) = &trial {
+                        check_deadline()?;
+                        restored = t.columns.restore(&units);
+                        dual.rows = t.rows.restore(&dual.rows);
+                        let checked = verdict_to_result(same_law_lower(d, &restored, hold, &dual))?;
+                        if gain != checked {
+                            return Err(invalid("direction support changed the joint comparison"));
+                        }
+                        &restored
+                    } else {
+                        &units
+                    };
                     // Rounding coupled quantities can break a funding row.
                     // Shrink the joint candidate before trying another face.
-                    let Ok(primal) = hold_point(p, &units) else {
+                    let Ok(primal) = hold_point(p, proposed) else {
                         break;
                     };
                     verdict_to_result(check_sparse_primal(
@@ -472,11 +566,11 @@ fn certify(
                     if q_lt(&bound, &gain) {
                         return Err(invalid("portfolio tangent below checked gain"));
                     }
-                    let worst = absolute(d, &units, dual, law.points.clone(), law.masses.clone())?;
+                    let worst = absolute(d, proposed, dual, law.points.clone(), law.masses.clone())?;
                     return Ok(Some((
                         held,
                         Allocation {
-                            units,
+                            units: proposed.clone(),
                             worst,
                             gain,
                             upper: bound,
@@ -506,7 +600,7 @@ fn certify(
         }
         // Scale the entire joint proposal, including its evidence prices.
         scale = q_div(&scale, &two)?;
-        for (v, h) in units.iter_mut().zip(hold) {
+        for (v, h) in units.iter_mut().zip(held) {
             let half = q_div(&v.sub(h).abs(), &two)?.floored().floor.to_q();
             *v = if q_lt(v, h) {
                 h.sub(&half)
@@ -516,4 +610,57 @@ fn certify(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::factored::{FactoredLeg, FactoredScope, FactoredTerm};
+
+    #[test]
+    fn trial_preserves_held_risk_and_untraded_bits_of_priced_products() {
+        let hold = vec![Q::one(), Q::zero(), Q::zero(), Q::zero()];
+        let change = Direction {
+            units: vec![Q::zero(), Q::zero(), Q::one(), Q::zero()],
+            multipliers: vec![Q::zero(), Q::one()],
+            marginal: Q::one(),
+        };
+        let domain = FactoredDomain {
+            columns: hold.len(),
+            bounds: vec![Q::zero(), Q::one()],
+            free_wealth: Q::from_u64(10),
+            atoms: vec![],
+            scopes: vec![FactoredScope {
+                worlds: 2,
+                base: vec![Q::zero(), Q::one()],
+                continuation: vec![Q::zero(); 2],
+                legs: (0..hold.len()).map(|column| FactoredLeg {
+                    column,
+                    cash: vec![Q::one(), Q::one().neg()],
+                }).collect(),
+                terms: vec![
+                    FactoredTerm { row: 0, world: 0, legs: vec![1], coefficient: Q::one() },
+                    FactoredTerm { row: 1, world: 0, legs: vec![2, 3], coefficient: Q::one() },
+                ],
+            }],
+        };
+        let trial = Trial::project(&domain, &hold, &change).unwrap().unwrap();
+        assert_eq!(trial.columns.old, [0, 2, 3]);
+        assert_eq!(trial.domain.scopes[0].terms[0].legs, [1, 2]);
+        let mut dual = FactoredDual {
+            normalization: Q::zero(),
+            rows: change.multipliers.clone(),
+            breakpoints: vec![Q::from_u64(9), Q::from_u64(10), Q::from_u64(12)],
+            log_terms: 8,
+        };
+        let full = verdict_to_result(same_law_lower(&domain, &change.units, &hold, &dual)).unwrap();
+        dual.rows = trial.rows.select(&dual.rows);
+        let sparse = verdict_to_result(same_law_lower(
+            &trial.domain,
+            &trial.columns.select(&change.units),
+            &trial.columns.select(&hold),
+            &dual,
+        )).unwrap();
+        assert!(sparse == full);
+    }
 }
