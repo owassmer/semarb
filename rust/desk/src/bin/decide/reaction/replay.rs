@@ -76,7 +76,7 @@ impl Split {
                 }
                 // A stable read can precede the publication of its change.
                 // Defer that socket even if its run arrives after the last decision.
-                scheduled.extend(drain.reads.iter().map(|read| (read.receipt, read.stream_id)));
+                scheduled.extend(drain.reads.iter().map(|&market::Coordinate(_, receipt, stream)| (receipt, stream)));
                 let begin = cursor;
                 for market::Run(receipt, stream, count) in &drain.runs {
                     scheduled.insert((*receipt, *stream));
@@ -294,8 +294,8 @@ impl Split {
             for run in drain.runs {
                 self.deliver(run)?;
             }
-            for witness in drain.reads {
-                self.release(witness.receipt)?;
+            for market::Coordinate(_, receipt, _) in drain.reads {
+                self.release(receipt)?;
             }
             self.feed.drain(&mut self.follower, tally)?;
             if self.feed.source.position() != drain.end {
