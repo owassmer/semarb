@@ -2058,29 +2058,36 @@ struct SubmitJob {
     timeout: Duration,
 }
 
-/// One valuation can be outstanding. Its answer belongs to the priced cut,
-/// while its checkpoint must name the paired evidence and chain at handoff.
+/// One valuation can be outstanding. Bind its checkpoint to the same
+/// evidence and market end as the decision, even through a later drain.
+struct Search {
+    cut: u64,
+    started: Instant,
+    change: Arc<conditional::Change>,
+    seed: FrozenSeed,
+}
+
 struct Portfolio {
     answers: std::sync::mpsc::Receiver<Result<Made, String>>,
-    searching: Option<(u64, Instant, Arc<conditional::Change>)>,
+    searching: Option<Search>,
     last_decided_cut: u64,
 }
 
 impl Portfolio {
     fn ready(
         &mut self,
-        tally: &mut Tally,
-        chain: [u8; 32],
+        tally: &Tally,
         terminal: bool,
         prepare: impl FnOnce(&mut Made) -> Result<(), String>,
     ) -> Result<Option<SubmitJob>, String> {
-        let Some((cut, started, ref change)) = self.searching else {
+        let Some(search) = &self.searching else {
             return Ok(None);
         };
+        let cut = search.cut;
         // Notify at the first newer receipt, including inside gap recovery.
         // Waiting for the entire frozen ring prefix delays a certified bid.
         if tally.cut > cut {
-            change.notify();
+            search.change.notify();
         }
         let answer = if terminal {
             self.answers.recv().map_err(|_| "portfolio worker stopped")?
@@ -2093,7 +2100,7 @@ impl Portfolio {
                 }
             }
         };
-        self.searching = None;
+        let Search { started, seed, .. } = self.searching.take().ok_or("missing search evidence")?;
         let made = answer.and_then(|mut decision| {
             prepare(&mut decision)?;
             self.last_decided_cut = cut;
@@ -2102,7 +2109,7 @@ impl Portfolio {
         Ok(Some(SubmitJob {
             cut,
             made,
-            seed: Some(FrozenSeed::capture(tally, chain)),
+            seed: Some(seed),
             timeout: started.elapsed().max(Duration::from_secs(1)),
         }))
     }
@@ -2688,9 +2695,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         // A gap can span millions of receipts. Deliver on the same paired
         // prefix inside recovery as on the ring, even during decoder warmup.
         let (lock, cvar) = &*slot;
-        let mut deliver = |state: &mut Tally, link| -> Result<(), String> {
+        let mut deliver = |state: &mut Tally, _| -> Result<(), String> {
             let terminal = until == Some(state.cut);
-            let job = portfolio.ready(state, link, terminal, |decision| {
+            let job = portfolio.ready(state, terminal, |decision| {
                 let market = market.as_mut().ok_or("valuation missing market feed")?;
                 conditional::prepare(decision, &mut market.source, &mut snapshot)
             })?;
@@ -2783,7 +2790,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             wake.pending = true;
             continue;
         }
-        if let Some((_, _, change)) = &portfolio.searching {
+        if let Some(Search { change, .. }) = &portfolio.searching {
             if wake.due(tape::clock::now()) {
                 change.notify();
             }
@@ -2863,7 +2870,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     schedule
                         .send(work)
                         .map_err(|_| "portfolio worker stopped")?;
-                    portfolio.searching = Some((cut, started, change));
+                    portfolio.searching = Some(Search {
+                        cut, started, change, seed: FrozenSeed::capture(&tally, chain),
+                    });
                 }
                 Ok(None) => wake = ValuationWake::priced(&[economic.bankroll.next_deadline()]),
                 Err(reason) => {
@@ -4079,16 +4088,28 @@ mod tests {
             let (tx, answers) = std::sync::mpsc::sync_channel(1);
             let mut portfolio = Portfolio {
                 answers,
-                searching: Some((cut, Instant::now(), Arc::default())),
+                searching: Some(Search {
+                    cut,
+                    started: Instant::now(),
+                    change: Arc::default(),
+                    seed: FrozenSeed::capture(&tally, chain),
+                }),
                 last_decided_cut: 0,
+            };
+            // Also deliver an answer after the next actual custody fold.
+            let delayed = Search {
+                cut,
+                started: Instant::now(),
+                change: Arc::default(),
+                seed: FrozenSeed::capture(&tally, chain),
             };
             let mut answer = Some(made);
             let mut delivered = None;
             let mut prefix = chain;
             advance_replica_forward(
                 dir, follower.take_replica(), cut + 1, &mut tally, &mut prefix,
-                |state, link| {
-                    if let Some(job) = portfolio.ready(state, link, false, |_| Ok(()))? {
+                |state, _| {
+                    if let Some(job) = portfolio.ready(state, false, |_| Ok(()))? {
                         assert_eq!(job.cut, cut);
                         let record = job.made?.record;
                         assert_eq!(record["cut"], cut);
@@ -4114,6 +4135,15 @@ mod tests {
             assert!(delivered.is_some());
             assert_eq!(portfolio.last_decided_cut, cut);
             assert!(portfolio.searching.is_none());
+            assert!(tally.cut > cut);
+            assert_ne!(chain, prefix);
+            portfolio.searching = Some(delayed);
+            tx.send(Err("interrupted".into())).map_err(|_| "answer receiver lost")?;
+            let delayed = portfolio.ready(&tally, false, |_| Ok(()))?.ok_or("missing delayed answer")?;
+            let seed = delayed.seed.ok_or("missing delayed seed")?.finish();
+            assert_eq!(seed.source.cut, cut);
+            assert_eq!(seed.source.chain, chain);
+            assert_eq!(Some(seed.digest), delivered);
         }
         let _ = std::fs::remove_file(ring.with_extension("cells"));
         let _ = std::fs::remove_file(&ring);
