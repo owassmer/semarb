@@ -552,6 +552,7 @@ impl Blocks {
 /// A block is read at most once during a sequential repair. Both the
 /// writer identity and the absolute entry interval are part of its digest.
 pub struct Journal {
+    offline: bool,
     path: PathBuf,
     run: u64,
     page: Vec<u8>,
@@ -579,6 +580,7 @@ impl Journal {
     pub fn at(tape: &Path, run: u64) -> Self {
         Self {
             path: directory(tape, run),
+            offline: false,
             run,
             page: Vec::new(),
             first: 0,
@@ -595,13 +597,20 @@ impl Journal {
         {
             return Err(invalid("market history belongs to another writer"));
         }
-        if self.first <= at && at < self.end && self.cursor <= at {
-            return Ok(());
-        }
         let needed = at
             .checked_add(1)
             .ok_or_else(|| invalid("market position overflow"))?;
         let logged = wait_recorded(&reader.map, self.run, needed)?;
+        self.block(at, Some(logged), reader.map.len)
+    }
+
+    fn block(&mut self, at: u64, frontier: Option<u64>, bytes: usize) -> io::Result<()> {
+        let offline = frontier.is_none();
+        if self.offline == offline && self.first <= at && at < self.end && self.cursor <= at
+            && frontier.is_none_or(|logged| self.end <= logged)
+        {
+            return Ok(());
+        }
         let index = File::open(self.path.join("index"))?;
         let mut low = 0;
         let mut high = index.metadata()?.len() / to_u64(INDEX);
@@ -622,17 +631,21 @@ impl Journal {
             let packed = word(&row, 24)?;
             let raw = word(&row, 32)?;
             // One block can exceed its target by one complete receipt.
-            let limit = to_u64(reader.map.len)
+            let limit = to_u64(bytes)
                 .checked_add(to_u64(BLOCK_BYTES))
                 .ok_or_else(|| invalid("history size"))?;
             if start >= end
-                || end > logged
+                || frontier.is_some_and(|logged| end > logged)
                 || raw > limit
                 || packed > limit.checked_mul(2).ok_or_else(|| invalid("packed size"))?
             {
                 return Err(invalid("invalid market block bounds"));
             }
             let data = File::open(self.path.join("data"))?;
+            let length = data.metadata()?.len();
+            if base.checked_add(packed).is_none_or(|last| last > length) {
+                return Err(invalid("missing market block data"));
+            }
             let mut compressed =
                 vec![0u8; usize::try_from(packed).map_err(|_| invalid("history block size"))?];
             data.read_exact_at(&mut compressed, base)?;
@@ -646,6 +659,7 @@ impl Journal {
             if to_u64(bytes.len()) != raw {
                 return Err(invalid("short market block"));
             }
+            self.offline = offline;
             self.page = bytes;
             self.first = start;
             self.end = end;
@@ -724,17 +738,32 @@ impl Journal {
 
     fn recover(&mut self, reader: &ChangesReader, at: u64, batch: &mut Ordered) -> io::Result<()> {
         self.load(reader, at)?;
+        self.publication(at, batch)?;
+        if reader.map.atomic_u64(H_MAGIC).load(Ordering::Acquire) != MAGIC
+            || reader.map.atomic_u64(H_RUN).load(Ordering::Acquire) != self.run
+        {
+            return Err(invalid("market run changed during archive repair"));
+        }
+        Ok(())
+    }
+
+    /// Read the exact run starting at a cited change position. This is
+    /// archival evidence only, never authority for a live reader cursor.
+    pub fn recorded(&mut self, at: u64, batch: &mut Ordered) -> io::Result<()> {
+        let bytes = super::images::length(crate::shm::cells::CHANGES)
+            .ok_or_else(|| invalid("market history capacity"))?;
+        self.block(at, None, bytes)?;
+        self.publication(at, batch)
+    }
+
+    fn publication(&mut self, at: u64, batch: &mut Ordered) -> io::Result<()> {
         while self.cursor < at {
             self.read(batch)?;
         }
         if self.cursor != at {
             return Err(invalid("retained market position divides a receipt"));
         }
-        self.read(batch)?;
-        if reader.map.atomic_u64(H_MAGIC).load(Ordering::Acquire) != MAGIC {
-            return Err(invalid("market run changed during archive repair"));
-        }
-        Ok(())
+        self.read(batch)
     }
 
     /// Authenticate the actual successor of a saved consumer. A point in

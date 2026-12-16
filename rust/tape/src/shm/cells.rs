@@ -104,7 +104,7 @@ const FIRST_DEPTH: usize = 8;
 // classified(measured_machine): segment files a kind may have: 16 TiB of levels and 2^32 slots (the slot number's width), past any machine's memory, so the machine is the bound
 const SEGMENTS: usize = 1 << 16;
 // classified(estimated_band): entries the change feed holds: about 20 s of the 50,000 changes a second a live tape's opening walk makes, 128 MiB of shared memory
-const CHANGES: usize = 1 << 20;
+pub(super) const CHANGES: usize = 1 << 20;
 
 // classified(wire_fact): flag bit, the book is retired, halted or ended
 /// There is no book: the socket no longer holds it, its listing ended, or its venue halted it.
