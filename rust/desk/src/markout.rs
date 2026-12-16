@@ -897,6 +897,51 @@ impl Grid {
     }
 }
 
+/// Where a term boundary's interval begins. A clock reading passes a boundary
+/// once it is no longer strictly before it, which depends on that start alone,
+/// so the boundaries passed at any reading are a prefix in this order.
+#[derive(Clone, PartialEq, Eq)]
+struct BoundaryStart(exact::num::Int);
+
+impl Ord for BoundaryStart {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match self.0.compare(&other.0) {
+            Cmp::Less => std::cmp::Ordering::Less,
+            Cmp::Equal => std::cmp::Ordering::Equal,
+            Cmp::Greater => std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for BoundaryStart {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+type Boundaries = BTreeMap<BoundaryStart, exact::instant::UtcInstant>;
+
+/// Note a future term boundary once, by where it starts.
+fn note_boundary(boundaries: &mut Boundaries, ts: &exact::instant::UtcInstant) {
+    boundaries
+        .entry(BoundaryStart(ts.ticks_ns().clone()))
+        .or_insert_with(|| ts.clone());
+}
+
+/// Drop every boundary `now` has passed, visiting only those, and say
+/// whether there was any.
+fn pass_boundaries(boundaries: &mut Boundaries, now: &exact::instant::UtcInstant) -> bool {
+    let mut passed = false;
+    while let Some(first) = boundaries.first_entry() {
+        if now.strictly_before(first.get()) {
+            break;
+        }
+        first.remove();
+        passed = true;
+    }
+    passed
+}
+
 pub struct Fold {
     horizons: Vec<u64>,
     routes: Routes,
@@ -943,7 +988,8 @@ pub struct Fold {
     global_terms_epoch: u64,
     origin_terms_epoch: BTreeMap<String, u64>,
     agreement_epoch: BTreeMap<Key, u64>,
-    term_boundaries: Vec<exact::instant::UtcInstant>,
+    /// Future instants at which some effective terms change, once each, by start.
+    term_boundaries: Boundaries,
     cited_term_sources: BTreeSet<Key>,
     last_account_terms: BTreeMap<(String, String, Key), Vec<exact::schema::Param>>,
     last_maintenance: BTreeMap<String, bool>,
@@ -992,7 +1038,7 @@ impl Fold {
             global_terms_epoch: 0,
             origin_terms_epoch: BTreeMap::new(),
             agreement_epoch: BTreeMap::new(),
-            term_boundaries: Vec::new(),
+            term_boundaries: BTreeMap::new(),
             cited_term_sources: BTreeSet::new(),
             last_account_terms: BTreeMap::new(),
             last_maintenance: BTreeMap::new(),
@@ -1534,7 +1580,7 @@ impl Fold {
         let now_utc = view.current_utc();
         let mut note_boundary = |ts: &exact::instant::UtcInstant| {
             if now_utc.as_ref().is_none_or(|now| now.strictly_before(ts)) {
-                self.term_boundaries.push(ts.clone());
+                note_boundary(&mut self.term_boundaries, ts);
             }
         };
         match op {
@@ -2348,12 +2394,11 @@ impl Fold {
             self.account_count = accounts;
             self.global_terms_epoch += 1;
         }
+        // Only the boundaries this reading has passed are visited: none on
+        // almost every receipt, however many listings state future terms.
         if !self.term_boundaries.is_empty() {
             if let Some(now_utc) = view.current_utc() {
-                let before = self.term_boundaries.len();
-                self.term_boundaries
-                    .retain(|ts| now_utc.strictly_before(ts));
-                if self.term_boundaries.len() != before {
+                if pass_boundaries(&mut self.term_boundaries, &now_utc) {
                     self.global_terms_epoch += 1;
                 }
             }

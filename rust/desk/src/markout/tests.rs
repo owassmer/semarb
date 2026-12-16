@@ -1616,3 +1616,54 @@ fn terms_cache_hits_on_book_updates_and_invalidates_immediately_on_account_tier_
         "AccountTerms fee-tier change must immediately invalidate cached window terms"
     );
 }
+
+/// Term boundaries are passed exactly as a rescan of every noted boundary on
+/// every receipt passed them: the same receipts change the terms epoch, and a
+/// receipt that passes none visits none. Repeated statements of one close,
+/// and readings coarser than a nanosecond, are included.
+#[test]
+fn term_boundaries_pass_exactly_as_a_full_rescan_would() {
+    use exact::instant::{Precision, UtcInstant};
+    use exact::name::{Clock, Scoped};
+    use exact::num::{Int, PosMag, Sign};
+    let at = |ns: u64, step: u64| {
+        UtcInstant::on(
+            Clock::of(Scoped::of(b"clock", b"host_utc")),
+            Int::Of { sign: Sign::Pos, mag: PosMag::from_u64(ns).expect("positive") },
+            Precision::of(PosMag::from_u64(step).expect("positive step")),
+        )
+    };
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |bound: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % bound
+    };
+    let mut boundaries = super::Boundaries::new();
+    let mut rescanned: Vec<UtcInstant> = Vec::new();
+    let mut now_ns = 1_000;
+    for _ in 0..2_000 {
+        // Each receipt can state future boundaries, often one already noted.
+        for _ in 0..next(4) {
+            let ts = at(now_ns + 1 + next(500), 1 + next(3));
+            let now = at(now_ns, 1 + next(5));
+            if now.strictly_before(&ts) {
+                super::note_boundary(&mut boundaries, &ts);
+                rescanned.push(ts);
+            }
+        }
+        now_ns += next(40);
+        let now = at(now_ns, 1 + next(5));
+        let before = rescanned.len();
+        rescanned.retain(|ts| now.strictly_before(ts));
+        let passed = super::pass_boundaries(&mut boundaries, &now);
+        assert_eq!(passed, rescanned.len() != before, "at {now_ns}");
+        assert!(boundaries.values().all(|ts| now.strictly_before(ts)));
+        let mut starts: Vec<_> = rescanned.iter().map(|ts| super::BoundaryStart(ts.ticks_ns().clone())).collect();
+        starts.sort();
+        starts.dedup();
+        assert!(starts.into_iter().eq(boundaries.keys().cloned()), "at {now_ns}");
+    }
+    assert!(!rescanned.is_empty() || boundaries.is_empty());
+}
