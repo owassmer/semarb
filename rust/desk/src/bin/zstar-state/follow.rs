@@ -461,12 +461,15 @@ impl FollowState {
             Receipt::Frame {
                 origin, stream_id, ..
             } => (Some(origin.as_str()), Some(*stream_id)),
+            Receipt::GrantActivation { .. } => (Some(intake::execution::VERIFIER_ORIGIN), Some(0)),
             Receipt::Began { .. }
             | Receipt::OrderIntent
             | Receipt::OrderOutcome
             | Receipt::Forecast
             | Receipt::EconomicDecision
-            | Receipt::AttributedDecision { .. }
+            | Receipt::StagedDecision { .. }
+            | Receipt::RejectedDecision { .. }
+            | Receipt::RetainedDecision
             | Receipt::Word
             | Receipt::Stopped { .. } => (None, None),
         };

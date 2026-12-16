@@ -799,6 +799,11 @@ fn an_interrupted_master_retains_the_current_branch_and_matches_cold() {
             });
             assert!(matches!(expired, Err(ProposerError::BudgetExceeded)));
             assert!(frontier.visiting);
+            let stopped = with_deadline(Some(std::time::Instant::now()), || {
+                search.master(&frontier.branches.node, &mut frontier.basis)
+            });
+            assert!(matches!(stopped, Err(ProposerError::BudgetExceeded)));
+            assert!(frontier.basis.shift.is_some());
             assert!(!std::ptr::eq(Goal::Publish.state(), Goal::CloseGap.state()));
             let published = solve_master(&p, &hold, &[Q::one()], &tolerance, 8, Goal::Publish)
                 .unwrap().1;
@@ -810,4 +815,52 @@ fn an_interrupted_master_retains_the_current_branch_and_matches_cold() {
     let cold = solve(false);
     assert!(warm.gain.is_positive() && warm.units == cold.units && warm.gain == cold.gain);
     assert!(warm.upper == cold.upper && warm.prices == cold.prices && warm.rounds == cold.rounds);
+    assert!(warm.generated == cold.generated && warm.worst.dual == cold.worst.dual);
+    assert!(warm.worst.support == cold.worst.support && warm.worst.law == cold.worst.law);
+    assert!(warm.worst.upper == cold.worst.upper && warm.worst.lower == cold.worst.lower);
+}
+
+#[test]
+fn interrupted_second_cut_keeps_the_uninterrupted_tied_vertex() {
+    // Maximize t <= x+y on the unit square. The next cut t <= 1
+    // ties both axes. Dropping the first dictionary changes the corner.
+    let p = problem(vec![], vec![], 2);
+    let held = vec![Q::zero(); 2];
+    let cap = vec![Q::one(); 2];
+    let node = Node { lower: held.clone(), upper: cap.clone() };
+    let run = |interrupt: bool, skip_first: bool| {
+        let tolerance = Q::one();
+        let cut = |height, flow| Cut {
+            world: FactoredPoint { worlds: vec![], fills: vec![] },
+            activity: vec![], height, flow,
+        };
+        let mut search = Search {
+            problem: &p, hold: &held, cuts: vec![cut(Q::zero(), cap.clone())],
+            solvency: vec![], terms: 8, tolerance: &tolerance, rounds: 0,
+        };
+        let mut basis = Basis::default();
+        if !skip_first {
+            let (first, bound) = search.master(&node, &mut basis).unwrap().unwrap();
+            assert!(first.primal[..2] == cap && bound == Q::from_u64(2));
+        }
+        search.cuts.push(cut(Q::one(), held.clone()));
+        if interrupt {
+            for _ in 0..2 {
+                let expired = with_deadline(Some(std::time::Instant::now()), || {
+                    search.master(&node, &mut basis)
+                });
+                assert!(matches!(expired, Err(ProposerError::BudgetExceeded)));
+            }
+        }
+        let (answer, bound) = search.master(&node, &mut basis).unwrap().unwrap();
+        assert!(bound == Q::one());
+        answer
+    };
+    let resumed = run(true, false);
+    let replay = run(false, false);
+    let restarted = run(false, true);
+    assert!(resumed == replay);
+    assert!(resumed.primal != restarted.primal && resumed.objective == restarted.objective);
+    eprintln!("tied master: interruptions=2 resumed_pivots={} cold_pivots={} restarted_pivots={}",
+        resumed.pivots, replay.pivots, restarted.pivots);
 }

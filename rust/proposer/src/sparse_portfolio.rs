@@ -171,11 +171,25 @@ pub fn solve_with_slack_basis(
 pub(crate) struct GrowingMaster {
     face: numerical::Dictionary,
     repair: Option<Tableau>,
+    initializing: bool,
 }
 
 impl GrowingMaster {
     pub(crate) fn solve(&mut self, matrix:&SparseMatrix, b:&[Q], c:&[Q], native:usize) -> Result<SparseSolution,ProposerError> {
-        if let Some(tableau) = &mut self.repair {
+        if self.repair.is_none() {
+            if let Some(solution) = self.face.solve(matrix, b, c, native)? {
+                return Ok(solution);
+            }
+            self.repair = Some(Tableau::new(matrix, b, c, native)?);
+            self.initializing = true;
+        }
+        let tableau = self.repair.as_mut().expect("exact master");
+        // Both simplex loops check their deadline between complete pivots.
+        // An interrupted initial repair still needs primal optimization.
+        if self.initializing {
+            tableau.primal()?;
+            self.initializing = false;
+        } else {
             let first = tableau.rows.len();
             if matrix.rows < first || matrix.columns != native + matrix.rows || b.len()!=matrix.rows {
                 return Err(invalid("incompatible master dimensions"));
@@ -188,16 +202,8 @@ impl GrowingMaster {
                 cursor+=1;
             }
             tableau.dual()?;
-            return tableau.solution(matrix,b,c);
         }
-        if let Some(solution) = self.face.solve(matrix, b, c, native)? {
-            return Ok(solution);
-        }
-        let mut tableau = Tableau::new(matrix,b,c,native)?;
-        tableau.primal()?;
-        let solution = tableau.solution(matrix,b,c)?;
-        self.repair = Some(tableau);
-        Ok(solution)
+        tableau.solution(matrix, b, c)
     }
 }
 
@@ -1364,6 +1370,44 @@ mod joint_tests {
             numerator,
             PosMag::from_u64(denominator).expect("positive denominator"),
         )
+    }
+
+    #[test]
+    fn exact_repair_resumes_primal_and_dual_at_the_same_vertices() {
+        let run = |interrupt| {
+            let mut master = GrowingMaster::default();
+            let mut solutions = Vec::new();
+            for count in 1..=2 {
+                let a = SparseMatrix {
+                    rows: count, columns: 1 + count,
+                    coefficients: (0..count).flat_map(|row| [0, row + 1].map(|column| {
+                        SparseCoefficient { row, column, value: Q::one() }
+                    })).collect(),
+                };
+                let b = &[Q::from_u64(2), Q::one()][..count];
+                let mut c = vec![Q::zero(); a.columns];
+                // A real improving price below the binary64 pivot tolerance
+                // forces exact repair from a feasible slack dictionary.
+                c[0] = ratio(1, 1 << 54).neg();
+                if interrupt {
+                    if count == 1 {
+                        master.repair = Some(Tableau::new(&a, b, &c, 1).unwrap());
+                        master.initializing = true;
+                    }
+                    let paused = crate::factored::with_deadline(Some(std::time::Instant::now()), || {
+                        master.solve(&a, b, &c, 1)
+                    });
+                    assert!(matches!(paused, Err(ProposerError::BudgetExceeded)));
+                    assert_eq!(master.initializing, count == 1);
+                }
+                let answer = master.solve(&a, b, &c, 1).unwrap();
+                assert!(answer.primal[0] == b[count - 1]);
+                assert!(master.repair.is_some() && !master.initializing);
+                solutions.push(answer);
+            }
+            solutions
+        };
+        assert!(run(true) == run(false));
     }
 
     // Algebra control shared with the existing dense portfolio tests: the two joint

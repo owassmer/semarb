@@ -750,6 +750,18 @@ pub fn try_reuse_basis(
     lp: &StandardFormLp,
     basis: &CertifiedBasis,
 ) -> Result<Option<LpSolution>, ProposerError> {
+    reuse_basis(lp, basis, None)
+}
+
+// A changed bracket RHS must reproduce the deterministic cold witness.
+// With full row rank and strictly positive basic variables, complementary
+// slackness fixes the dual. Strict nonbasic reduced costs fix the primal,
+// except for the bracket's two opposite columns representing one free scalar.
+pub(crate) fn reuse_basis(
+    lp: &StandardFormLp,
+    basis: &CertifiedBasis,
+    free_pair: Option<(usize, usize)>,
+) -> Result<Option<LpSolution>, ProposerError> {
     if lp.b.len() != basis.dual.len() {
         return Ok(None);
     }
@@ -776,6 +788,14 @@ pub fn try_reuse_basis(
         i += 1;
     }
 
+    if let Some((pos, neg)) = free_pair {
+        if m2 != lp.num_rows || basis.basis_cols.iter().any(|&j| primal[j].is_zero())
+            || (primal[pos].is_zero() && primal[neg].is_zero())
+        {
+            return Ok(None);
+        }
+    }
+
     // Verify dual feasibility `A^T y <= c` in case `c` also changed (0-pivot check).
     let mut col: usize = 0;
     while col < lp.num_cols {
@@ -787,6 +807,11 @@ pub fn try_reuse_basis(
         }
         if q_gt(&aty, &lp.c[col]) {
             return Ok(None);
+        }
+        if let Some((pos, neg)) = free_pair {
+            if col != pos && col != neg && primal[col].is_zero() && aty == lp.c[col] {
+                return Ok(None);
+            }
         }
         col += 1;
     }

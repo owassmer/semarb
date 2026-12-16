@@ -14,6 +14,9 @@ use intake::bus::join::{Chains, Publishers};
 use tape::store::{TapeReader, TapeWriter};
 use view::{encoding::Encoded, Exercise, MarketRead};
 
+mod retention;
+use retention::{Attribution, Retention};
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Authorization {
@@ -31,6 +34,7 @@ struct Authorization {
 #[derive(Deserialize)]
 struct Act {
     column: u64,
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -41,6 +45,8 @@ struct Decision {
     orders: Vec<String>,
     acts: Vec<Act>,
     authorizations: Vec<Authorization>,
+    #[serde(default)]
+    order_attribution: Vec<retention::Leg>,
 }
 
 /// One serving decision and its tentative successor. Spent IDs remain until
@@ -64,14 +70,29 @@ pub(crate) struct Grants {
 pub(crate) struct Bindings {
     binding: Option<PolicyBinding>,
     entries: BTreeMap<String, (usize, Authorization)>,
+    attribution: Attribution,
 }
 
-pub(crate) type Shared = Arc<Mutex<Grants>>;
+/// Serialize competing writers of the policy sequence. A stage and its
+/// activation must occur in the same order on tape and in memory. Spending
+/// and custody notifications never acquire this writer mutex.
+#[derive(Default)]
+pub(crate) struct PublicationBook {
+    pub(crate) switch: Mutex<()>,
+    grants: Mutex<Grants>,
+}
+
+impl std::ops::Deref for PublicationBook {
+    type Target = Mutex<Grants>;
+    fn deref(&self) -> &Self::Target { &self.grants }
+}
+
+pub(crate) type Shared = Arc<PublicationBook>;
 
 pub(crate) enum PublicationChange {
     Retry(Seq),
     Replace(Grants),
-    Retain { cut: u64, chain: String },
+    Retain { cut: u64, chain: String, witness: Option<Retention> },
 }
 
 impl PublicationChange {
@@ -89,19 +110,24 @@ impl PublicationChange {
             }
         }
         let retain = value.get("retain_grant") == Some(&serde_json::Value::Bool(true));
-        if retain {
-            let empty = serde_json::json!([]);
+        let witness = if retain {
             let null = serde_json::Value::Null;
             if value.get("search_interrupted") != Some(&serde_json::Value::Bool(true))
                 || value.pointer("/evidence/search_budget_hit") != Some(&serde_json::Value::Bool(true))
-                || value.pointer("/sleeves/halted") != Some(&empty)
                 || ["chosen", "holding", "tier"].iter().any(|key| value.get(key) != Some(&null))
             {
                 return Err("invalid_grant_retention".into());
             }
-        } else if value.get("authorizations").is_none() {
-            return Ok(Self::Replace(Grants::default()));
-        }
+            Retention::parse(&value["sleeves"])?
+        } else {
+            if value.get("authorizations").is_none() {
+                if ["issuance", "orders", "acts", "order_attribution"].iter().any(|k| value.get(k).is_some()) {
+                    return Err("missing_decision_authorizations".into());
+                }
+                return Ok(Self::Replace(Grants::default()));
+            }
+            None
+        };
         let decision: Decision = serde_json::from_value(value).map_err(|e| e.to_string())?;
         let mut orders: BTreeMap<_, _> = decision.orders.iter().enumerate().map(|(i, id)| (id, i)).collect();
         let columns: BTreeSet<_> = decision.acts.iter().map(|a| a.column).collect();
@@ -111,10 +137,10 @@ impl PublicationChange {
             return Err("inconsistent_decision_membership".into());
         }
         if retain {
-            if !orders.is_empty() || !columns.is_empty() {
+            if !orders.is_empty() || !columns.is_empty() || !decision.order_attribution.is_empty() {
                 return Err("nonempty_grant_retention".into());
             }
-            return Ok(Self::Retain { cut: decision.cut, chain: decision.chain });
+            return Ok(Self::Retain { cut: decision.cut, chain: decision.chain, witness });
         }
         let mut grants = BTreeMap::new();
 
@@ -132,10 +158,11 @@ impl PublicationChange {
             let i = orders.remove(&grant.client_order_id).ok_or("unbound_order_authorization")?;
             grants.insert(grant.client_order_id.clone(), (i, grant));
         }
+        let attribution = Attribution::bind(&grants, decision.acts, decision.order_attribution)?;
         Ok(Self::Replace(Grants {
             live_until: grants.values().map(|(index, g)| (g.expires_monotonic_ns, *index)).collect(),
             spent: vec![false; grants.len()],
-            bindings: Arc::new(Bindings { entries: grants, binding: None }),
+            bindings: Arc::new(Bindings { entries: grants, binding: None, attribution }),
             ..Grants::default()
         }))
     }
@@ -309,6 +336,7 @@ impl Grants {
     /// The only mutable field is a deadline, which can only tighten expiry.
     pub(crate) fn consume(&mut self, exercise: &Exercise, now: u64) -> Result<(), &'static str> {
         let index = self.grant(exercise, now, true)?;
+        self.bindings.attribution.verify(&exercise.request)?;
         self.spent[index] = true;
         let deadline = self.bindings.entries[&exercise.request.client_order_id].1.expires_monotonic_ns;
         self.live_until.remove(&(deadline, index));
@@ -337,6 +365,7 @@ impl Bindings {
                 return Err("grant_membership_mismatch");
             }
             grant.check(exercise)?;
+            self.attribution.verify(&exercise.request)?;
             Ok(grant.expires_monotonic_ns)
         }).collect()
     }
@@ -465,9 +494,15 @@ impl Publication {
         let mut grants = match PublicationChange::read(&record, &self.cursor, payload_hash)? {
             PublicationChange::Retry(seq) => return Ok(seq),
             PublicationChange::Replace(grants) => grants,
-            PublicationChange::Retain { cut, chain } => {
+            PublicationChange::Retain { cut, chain, witness } => {
                 if digest_hex(&self.chain(writer, cut)?) != chain {
                     return Err("decision_chain_mismatch".into());
+                }
+                let _switch = self.grants.switch.lock().map_err(|_| "decision_publication_lost")?;
+                if let Some(witness) = witness {
+                    // Spend can only shrink the required set after this snapshot.
+                    let snapshot = self.grants.lock().map_err(|_| "decision_publication_lost")?.retention()?;
+                    witness.verify(snapshot)?;
                 }
                 // No change to slot ownership. A concurrent exercise can
                 // reserve and spend its slot while the interruption is logged.
@@ -483,6 +518,7 @@ impl Publication {
             }
         }
         grants.bind(&self.cursor, payload_hash)?;
+        let _switch = self.grants.switch.lock().map_err(|_| "decision_publication_lost")?;
         // A tentative issuance cannot stall exercise during its durable write.
         // An explicit withdrawal must serialize with the old reservation.
         let lock = || self.grants.lock().map_err(|_| "decision_publication_lost");

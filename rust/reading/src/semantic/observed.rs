@@ -138,15 +138,57 @@ fn names(text:&str) -> impl Iterator<Item=&str> {
 }
 
 impl Candidates {
-    pub(super) fn add(&mut self, operand:&str) {
-        self.tokens.extend(names(operand).map(str::to_owned));
-        for t in crate::align::tokens(operand).into_iter().filter(|t| t.numeric) {
-            let Some(q)=operand.get(t.span.clone()).and_then(crate::quantity::quantity) else {continue};
-            let Some(n)=whole(&q) else {continue};
+    /// Tokenize the original layer before selecting operands. A positive span
+    /// can end inside a grouped number or a publisher identifier. Its raw
+    /// address is still evidence, but the fragment cannot seed a new binding.
+    pub(super) fn add_layer(
+        &mut self,
+        layer: &str,
+        spans: impl Iterator<Item = std::ops::Range<usize>>,
+    ) {
+        let mut ranges: Vec<_> = spans.collect();
+        if ranges.is_empty() {
+            return;
+        }
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut furthest = 0;
+        for range in &mut ranges {
+            furthest = furthest.max(range.end);
+            range.end = furthest;
+        }
+        // At least one individual span must contain the entire token.
+        let covered = |start, end| {
+            let n = ranges.partition_point(|r| r.start <= start);
+            n > 0 && ranges[n - 1].end >= end
+        };
+        let numbers: Vec<_> = crate::align::tokens(layer).into_iter()
+            .filter(|t| t.numeric).map(|t| t.span).collect();
+        for number in &numbers {
+            if !covered(number.start, number.end) {
+                continue;
+            }
+            let Some(q) = crate::quantity::quantity(&layer[number.clone()]) else { continue };
+            let Some(n) = whole(&q) else { continue };
             self.wholes.insert(n);
-            if operand[t.span.end..].trim_start().as_bytes().first() == Some(&b'%') {
+            if layer[number.end..].trim_start().as_bytes().first() == Some(&b'%') {
                 self.percentages.insert(n);
             }
+        }
+        let mut offset = 0;
+        for (end, separator) in layer.char_indices().chain(std::iter::once((layer.len(), ' '))) {
+            if separator.is_ascii_alphanumeric() || separator == '_' {
+                continue;
+            }
+            let token = &layer[offset..end];
+            if !token.is_empty() && covered(offset, end) {
+                let first = numbers.partition_point(|r| r.end <= offset);
+                if numbers[first..].iter().take_while(|r| r.start < end)
+                    .all(|r| covered(r.start, r.end))
+                {
+                    self.tokens.insert(token.to_owned());
+                }
+            }
+            offset = end + separator.len_utf8();
         }
     }
 }
@@ -1403,6 +1445,21 @@ impl Observed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipped_forecastx_operands_cannot_invent_a_window_or_publisher() {
+        let layer = include_str!("../../tests/fixtures/forecastx_new_home_price.json");
+        assert_eq!(&layer[427..431], "405,");
+        assert_eq!(&layer[427..434], "405,000");
+        let mut partial = Candidates::default();
+        partial.add_layer(layer, [427..431, 431..434, 391..394].into_iter());
+        assert!(partial.wholes.is_empty());
+        assert!(partial.tokens.is_empty());
+        let mut complete = Candidates::default();
+        complete.add_layer(layer, [427..434, 391..418, 427..431].into_iter());
+        assert_eq!(complete.wholes, BTreeSet::from([405000]));
+        assert!(complete.tokens.contains("median"));
+    }
 
     #[test]
     fn amended_and_withdrawn_recorded_mentions_equal_a_fresh_reverse_index() {

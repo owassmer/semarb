@@ -30,7 +30,7 @@ impl Documents {
         Ok(match self.digest() {
             None => genesis,
             Some(pin) => Sha256::new()
-                .chain_update(b"semarb/system-one/documents/v1")
+                .chain_update(b"semarb/system-one/documents/v2")
                 .chain_update(genesis)
                 .chain_update(pin)
                 .finalize().into(),

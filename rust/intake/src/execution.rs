@@ -70,6 +70,11 @@ pub struct Issuance {
     pub content: [u8; 32],
 }
 
+view::encoded_record!(PolicyId { owner_epoch, generation, scope, digest });
+view::encoded_record!(PolicyOwner { tape, epoch, run });
+view::encoded_record!(IssuanceReceipt { seq, digest, policy });
+view::encoded_record!(PolicyCursor { owner, next_ordinal, prior });
+
 impl PolicyCursor {
     pub fn new(owner: PolicyOwner) -> Self {
         Self { owner, next_ordinal: 1, prior: None }
@@ -204,11 +209,19 @@ impl GrantReady {
             stream_id: 0, origin, channel, account, direction: tape::record::Direction::In,
             kind: ACTIVATION_KIND, payload,
         } = record else { return Err("invalid_activation_frame".into()) };
+        if origin != VERIFIER_ORIGIN || channel != VERIFIER_CHANNEL || !account.is_empty() {
+            return Err("invalid_activation_frame".into());
+        }
+        Self::decode_activation_body(payload, seq, run)
+    }
+
+    /// The ring has verified the frame coordinates before tagging this body.
+    /// Tape and ring both verify the exclusive proof prefix and declared run.
+    pub fn decode_activation_body(payload: &[u8], seq: u64, run: Option<(u64, u64)>) -> Result<Self, String> {
         let ack: Self = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
         let owner = &ack.binding.owner;
         let ids: std::collections::BTreeSet<_> = ack.ready.iter().chain(ack.failed.keys()).collect();
-        if origin != VERIFIER_ORIGIN || channel != VERIFIER_CHANNEL || !account.is_empty()
-            || run != Some((owner.epoch, owner.run)) || ack.binding.policy.owner_epoch != owner.epoch
+        if run != Some((owner.epoch, owner.run)) || ack.binding.policy.owner_epoch != owner.epoch
             || ack.seq <= owner.epoch || ack.seq >= ack.through || ack.through > seq
             || ack.ready.is_empty() || ids.len() != ack.ready.len() + ack.failed.len()
             || ids.iter().any(|id| id.is_empty()) || u64::try_from(ids.len()) != Ok(ack.orders)

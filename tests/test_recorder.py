@@ -344,3 +344,16 @@ def test_restart_drains_only_unfinished_predecessors_even_when_live_lock_is_free
     assert not (tmp_path / 'tape-c/archive').exists()
     monkeypatch.setattr(recorder, 'digests', lambda f: pytest.fail('rehashing a completed tape'))
     recorder.drain(tmp_path / 'tape-c', prefix, blobs)
+
+
+def test_recorded_reader_edition_survives_tape_archive(tmp_path):
+    import shutil
+    root = tape(tmp_path, {'LOCK': b''})
+    edition = Path(__file__).resolve().parents[1] / 'deploy' / 'system-one'
+    shutil.copytree(edition, root / 'system-one')
+    store = Store()
+    recorder.finish(root, bucket(store), bucket(store))
+    whole = json.loads(store.objects['ashburn%2Ftapes%2Ft1%2Farchive%2Fwhole.json'])
+    archived = {f['name']: f['sha256'] for f in whole['files']}
+    assert archived == {f'system-one/{p.name}': hashlib.sha256(p.read_bytes()).hexdigest()
+                        for p in edition.iterdir()}

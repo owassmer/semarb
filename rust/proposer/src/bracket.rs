@@ -519,7 +519,13 @@ fn bracket(
                 edits += 1;
             }
         }
-        let warm = crate::simplex::try_reuse_basis(&old.lp, &old.basis)?;
+        // An unchanged RHS, or a change to its sole positive level,
+        // preserves every cold ratio tie by positive scaling. Otherwise
+        // require a unique economic solution before retaining the face.
+        let changed_direction = edits != 0 && (n_ask + n_bid != 1 || budget.is_some());
+        let warm = crate::simplex::reuse_basis(
+            &old.lp, &old.basis, changed_direction.then_some((t_pos_col, t_neg_col)),
+        )?;
         (old.lp, warm)
     } else {
         let mut a: Vec<Vec<Q>> = Vec::with_capacity(total_rows);
@@ -1330,6 +1336,26 @@ pub fn model_free_put_strip_es_bound(
 #[cfg(test)]
 mod basket_tests {
     use super::*;
+
+    #[test]
+    fn equal_capacity_rebind_recovers_the_cold_dual() {
+        // KXETH15M-26DEC112230-30 in desk/src/outcome/eth_leg.json.
+        // Use the recorded .37 ask and the two displayed sizes on a
+        // controlled complementary pair to put its caps exactly on a tie.
+        let ask = |qty| InstrumentBook::new(vec![BookLevel::new(
+            crate::qmath::q_ratio_u64(37, 100).unwrap(), Q::from_u64(qty), Q::zero(),
+        ).unwrap()], vec![]);
+        let worlds = vec![vec![Q::one(), Q::zero()], vec![Q::zero(), Q::one()]];
+        let cache = BracketBasis::default();
+        cache.solve(&[ask(1099), ask(299)], &worlds, &[], None).unwrap();
+        let tied = [ask(299), ask(299)];
+        let cold = solve_tier1_bracket(&tied, &worlds, &[], None).unwrap();
+        let rebound = cache.solve(&tied, &worlds, &[], None).unwrap();
+        assert!(cold.is_certified_surplus() && rebound == cold);
+        let same = cache.solve(&tied, &worlds, &[], None).unwrap();
+        assert!(same.primal == cold.primal && same.dual == cold.dual);
+        assert_eq!(same.simplex_pivots, 0);
+    }
 
     #[test]
     fn quantity_reuses_the_certified_face_until_the_other_side_binds() {

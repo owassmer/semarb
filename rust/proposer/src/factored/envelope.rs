@@ -715,10 +715,10 @@ impl Search<'_> {
                 let (lp, bound) = if let Some(saved) = pending.take() {
                     saved
                 } else {
-                    // Never reuse a dictionary interrupted during a pivot.
-                    let mut update = std::mem::take(basis);
-                    let priced = self.master(node, &mut update)?;
-                    *basis = update;
+                    // A deadline inside the master is a pivot boundary.
+                    // The frontier keeps this node and identical cut prefix.
+                    // Restarting from slacks can choose a different tied vertex.
+                    let priced = self.master(node, basis)?;
                     self.rounds += 1;
                     let Some(answer) = priced else { break };
                     answer

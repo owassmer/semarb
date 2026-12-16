@@ -62,6 +62,15 @@ pub(crate) struct Dictionary {
     positions: Vec<usize>,
     winners: Vec<usize>,
     checked: Option<std::sync::Arc<Columns>>,
+    interrupted: Option<Box<Cycle>>,
+    recovering: bool,
+}
+
+#[derive(Clone)]
+struct Cycle {
+    checkpoint: Vec<usize>,
+    period: usize,
+    power: usize,
 }
 
 // A feasibility basis determines the size of the joint probability
@@ -229,22 +238,29 @@ impl Dictionary {
         // this face exactly, never an economic stopping condition.
         // Brent's cycle detector keeps one basis rather than the entire
         // sequence. An apparent repetition only requests exact repair.
-        let leaves = self.reduced.len().next_power_of_two();
-        self.winners.clear();
-        self.winners.resize(2 * leaves, usize::MAX);
-        for (column, &cost) in self.reduced.iter().enumerate() {
-            if cost < -NOISE {
-                self.winners[leaves + column] = column;
+        let (mut checkpoint, mut period, mut power) = if let Some(saved) = self.interrupted.take() {
+            (saved.checkpoint, saved.period, saved.power)
+        } else {
+            let leaves = self.reduced.len().next_power_of_two();
+            self.winners.clear();
+            self.winners.resize(2 * leaves, usize::MAX);
+            for (column, &cost) in self.reduced.iter().enumerate() {
+                if cost < -NOISE {
+                    self.winners[leaves + column] = column;
+                }
             }
-        }
-        for node in (1..leaves).rev() {
-            self.winners[node] = self.winner(node, rule);
-        }
-        let mut checkpoint = self.basic.clone();
-        let mut period = 0usize;
-        let mut power = 1usize;
+            for node in (1..leaves).rev() {
+                self.winners[node] = self.winner(node, rule);
+            }
+            (self.basic.clone(), 0usize, 1usize)
+        };
         loop {
-            check_deadline()?;
+            if let Err(reason) = check_deadline() {
+                // Preserve the exact pivot history including the detector
+                // that chooses whether this face needs exact repair.
+                self.interrupted = Some(Box::new(Cycle { checkpoint, period, power }));
+                return Err(reason);
+            }
             let next = if let Some(&(_, i)) = self.infeasible.first() {
                 self.rows[i]
                     .iter()
@@ -306,12 +322,13 @@ impl Dictionary {
         c: &[Q],
         native: usize,
     ) -> Result<Option<SparseSolution>> {
-        if !self.select(matrix, b, c, native, PivotRule::Bland)? {
+        if !self.recovering && !self.select(matrix, b, c, native, PivotRule::Bland)? {
             return Ok(None);
         }
         let mut checked = self.checked.take();
         let result = self.recover_using(matrix, b, c, native, Some(&mut checked));
         self.checked = checked;
+        self.recovering = matches!(result, Err(ProposerError::BudgetExceeded));
         result
     }
 

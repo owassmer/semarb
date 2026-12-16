@@ -4331,6 +4331,11 @@ mod plane1_custody_drills {
         view::Exercise { request: rest_req.clone(), reads: Vec::new() }.encode(&mut rest_template);
         siblings.push(rest_template);
         rest_req.deadline_monotonic_ns = order.deadline_monotonic_ns;
+        grant["order_attribution"] = json!([order, &rest_req].map(|request| json!({
+            "client_order_id": request.client_order_id, "origin": request.origin,
+            "account": "drill-key", "listing": request.pin_target().unwrap().1,
+            "sleeve": "LipQuoting", "is_short_leg": false, "is_buy": true,
+        })));
         grant["issuance"] = json!(intake::execution::Issuance {
             cursor: publication.cursor.clone(), content: tape::blob::sha256_bytes(&serde_json::to_vec(&grant).unwrap()),
         });
@@ -4439,6 +4444,19 @@ mod plane1_custody_drills {
             assert!(publication.record(&writer, interruption(&interrupted), &[seq]).is_err());
             interrupted[field] = original;
         }
+        let both = json!([rest_req.client_order_id, order.client_order_id]);
+        for (halted, owner, clients) in [
+            ("LipQuoting", seq.0, both.clone()),
+            ("SpreadMm", seq.0 + 1, both.clone()),
+            ("SpreadMm", seq.0, json!([order.client_order_id])),
+            ("SpreadMm", seq.0, json!([rest_req.client_order_id, "p1-sibling", order.client_order_id])),
+        ] {
+            interrupted["sleeves"] = json!({"halted": [halted],
+                "retained_policy": {"seq": owner, "clients": clients}});
+            assert!(publication.record(&writer, interruption(&interrupted), &[seq]).is_err());
+        }
+        interrupted["sleeves"] = json!({"halted": ["SpreadMm"],
+            "retained_policy": {"seq": seq.0, "clients": both}});
         publication.record(&writer, interruption(&interrupted), &[seq]).unwrap();
         // A durable replacement that is not yet fully prepared cannot
         // revoke the standing pair. Exercise it through both attempts.
