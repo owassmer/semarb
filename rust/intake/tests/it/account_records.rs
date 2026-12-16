@@ -921,6 +921,8 @@ fn a_paid_terminal_exit_releases_its_debit_while_the_claim_is_still_open() {
     let key = key.clone();
     let asset = held.asset.clone();
     let loss = held.worst_loss.clone();
+    let pool = (key.0.clone(), key.1.clone(), view::scoped_key(asset.id()));
+    assert!(fold.view().reserved_debit(&pool) == held.worst_debit);
     assert!(held.worst_debit == q(303, 10000) && loss.is_positive());
     assert!(!matches!(fold.view().check_funded(&key.0, &key.1, &asset, &Q::zero()),
         Funded::Admits { .. }));
@@ -933,6 +935,7 @@ fn a_paid_terminal_exit_releases_its_debit_while_the_claim_is_still_open() {
     assert!(!matches!(view.check_close_inventory(&key.0, &key.1, listing, exact::schema::Side::Buy,
         &q(1, 100), std::iter::empty()), Funded::Admits { .. }));
     assert!(retained.worst_debit.is_zero() && retained.worst_loss == loss);
+    assert!(view.reserved_debit(&pool).is_zero());
     assert!(view.capital_release(&key).is_none());
     assert!(view.check_laws().is_ok());
     let Funded::Admits { left } = view.check_funded(&key.0, &key.1, &asset, &Q::zero()) else {

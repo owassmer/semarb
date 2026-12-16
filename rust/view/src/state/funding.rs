@@ -3,7 +3,32 @@
 use super::*;
 use exact::conservation::{liability_closed, LiabilityEdge};
 
+impl AccountLedger {
+    /// Same native order-id order as the keeper map, restricted to working orders.
+    pub fn working_orders(&self) -> impl Iterator<Item = &OrderRecord> {
+        self.live_orders.iter().map(|id| &self.orders[id])
+    }
+}
+
 impl View {
+    /// Positive principal still encumbered, including pending terminal reconciliation.
+    pub fn reserved_debit(&self, key: &AccountKey) -> Q {
+        self.exposure().0.get(&(key.0.clone(), key.1.clone()))
+            .and_then(|assets| assets.get(&key.2))
+            .and_then(|amounts| amounts.get(&false))
+            .cloned().unwrap_or_else(Q::zero)
+    }
+
+    fn exposure(&self) -> &Exposure {
+        self.funding_index.exposure.get_or_init(|| {
+            let mut totals = Exposure::default();
+            for reserve in self.open_reserves.values() {
+                totals.update(reserve, true);
+            }
+            totals
+        })
+    }
+
     /// Accounts that may consume a common resource, including two
     /// dependents of a single backer. No transfer rights follow from
     /// membership. An unmarked intermediate account still joins a group.
@@ -582,13 +607,7 @@ impl View {
             accounts: graph.owners.clone(),
             reserves: Vec::new(),
         };
-        let exposure = self.funding_index.exposure.get_or_init(|| {
-            let mut totals = Exposure::default();
-            for reserve in self.open_reserves.values() {
-                totals.update(reserve, true);
-            }
-            totals
-        });
+        let exposure = self.exposure();
         for owner in basis.accounts.iter() {
             let Some(wallets) = exposure.0.get(owner) else { continue };
             for (unit, amounts) in wallets {

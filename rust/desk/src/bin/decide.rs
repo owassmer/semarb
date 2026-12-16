@@ -226,17 +226,9 @@ fn ledger_report(view: &View, bankroll: &BankrollState) -> Result<Vec<Value>, St
 
 fn account_equity(view: &View, bankroll: &BankrollState) -> AccountEquity {
     let mut eq: BTreeMap<(String, String), Q> = BTreeMap::new();
-    let mut reserved: BTreeMap<view::state::AccountKey, Q> = BTreeMap::new();
-    for ((origin, account, _), reserve) in view.open_reserves() {
-        if reserve.worst_debit.is_positive() {
-            let key = (origin.clone(), account.clone(), scoped_key(reserve.asset.id()));
-            let held = reserved.entry(key).or_insert_with(Q::zero);
-            *held = held.add(&reserve.worst_debit);
-        }
-    }
     for pool in &bankroll.pools {
-        let restored = reserved.entry(pool.key()).or_insert_with(Q::zero);
-        let cash = bankroll.owned_cash(pool, restored).mul(&pool.numeraire_rate);
+        let restored = view.reserved_debit(&pool.key());
+        let cash = bankroll.owned_cash(pool, &restored).mul(&pool.numeraire_rate);
         let entry = eq
             .entry((pool.origin.clone(), pool.account.clone()))
             .or_insert_with(Q::zero);
@@ -662,6 +654,7 @@ type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
 
 #[derive(Default)]
 struct EconomicState {
+    bankroll: desk::outcome::world::BankrollIndex,
     system_laws: desk::outcome::credal::SystemLaws,
     funding: Arc<desk::outcome::joint::FundingState>,
     admissions: Arc<conditional::Selections>,
@@ -696,7 +689,7 @@ fn prepare_at(
     };
     let now = view::terms::utc_from_wall_ns(issued.wall_ns);
     let at_ns = now.ticks_ns().to_q();
-    let bankroll = BankrollState::from_view(view, compiler, numeraire(), &now)?;
+    let bankroll = state.bankroll.freeze(view, compiler, numeraire(), &now)?;
     let ledgers = ledger_report(&view.view, &bankroll)?;
     if bankroll.pools.is_empty() {
         if !ledgers.is_empty() {
@@ -2634,6 +2627,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 books = desk::outcome::menu::BookChanges::default();
                 economic = EconomicState::default();
             }
+            economic.bankroll.observe(&changed);
             let clocks = clock_index.freeze(follower.market_mut(), cut, &changed);
             let frozen_books = books.freeze(&follower.folded().market, &mut economic.menus, &changed, clocks);
             snapshot.refresh(&follower.folded().market, &mut market.source, &frozen_books.clocks, &changed)?;
