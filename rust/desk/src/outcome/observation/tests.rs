@@ -2611,6 +2611,28 @@ fn check_output_deltas(branches: &[ConditionalLaw], fixings: &Fixings) {
         assert_eq!(forecast.delta.law_count(), rows.len());
         let ordered = forecast.delta.segments().values().flat_map(|segment| segment.iter());
         assert!(ordered.zip(rows).all(|(left,right)| delta::same_world(left,right)));
+        use crate::outcome::{fills::FillLaws, joint::LawBook};
+        let fills = FillLaws::default();
+        let prefix = &rows[..rows.len().min(1)];
+        let active = &rows[rows.len() - prefix.len()..];
+        let indexed = LawBook::with_forecast(prefix, &forecast.delta, &fills, active);
+        let dense = LawBook::new(prefix.iter().chain(rows), active);
+        let compare = |left: &LawBook<'_>, right: &LawBook<'_>| {
+            assert_eq!(left.settlement().count(), right.settlement().count());
+            assert!(left.settlement().zip(right.settlement())
+                .all(|(a, b)| delta::same_world(a, b)));
+        };
+        compare(&indexed, &dense);
+        assert_eq!(indexed.settlement().count(), prefix.len() + rows.len() + active.len());
+        for branch in branches {
+            let replacement = indexed.replace(branch).unwrap();
+            compare(&replacement, &dense.replace(branch).unwrap());
+            let retained = prefix.iter().chain(rows).filter(|law| {
+                let CredalLaw::World { at, .. } = law else { panic!() };
+                !at.iter().any(|(o, k, _)| branch.claims.contains(&(o.clone(), k.clone())))
+            }).count();
+            assert_eq!(replacement.settlement().count(), retained + branch.credal.laws.len());
+        }
         forecast.delta
     };
     let mut laws = branches[0].credal.laws.clone();

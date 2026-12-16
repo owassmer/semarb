@@ -16,7 +16,7 @@ use std::sync::{Arc, Weak};
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Requirements {
     pub(super) coupled: bool,
-    preserve_settlement: bool,
+    pub(super) preserve_settlement: bool,
     buy: bool,
     sell: bool,
 }
@@ -245,7 +245,7 @@ pub(super) fn requirements(menu: &Menu, rules: &Rules<'_>) -> Option<Requirement
     if rules.coupled.contains(&claim.listing) || rules.conditional.contains(&claim.listing) {
         return None;
     }
-    let row = rules.active.requirements(&claim.listing);
+    let row = rules.active.requirements(&claim.origin, &claim.listing);
     if row.coupled || (row.preserve_settlement && (row.buy || row.sell)) {
         return None;
     }

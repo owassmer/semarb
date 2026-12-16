@@ -5,7 +5,7 @@ use super::{adverse, BuildError, Key, Law};
 use crate::outcome::{
     credal::{OrderKey, OrderRef},
     fills::FillLaws,
-    observation::ConditionalLaw,
+    observation::{ConditionalLaw, ForecastDelta},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
@@ -76,6 +76,8 @@ struct Index<'a> {
     fills: Option<(usize, &'a FillLaws)>,
     orders: BTreeMap<OrderKey<'a>, Vec<(usize, &'a Law)>>,
     settlement: Vec<(usize, &'a Law)>,
+    forecast: Option<&'a ForecastDelta>,
+    before_forecast: usize,
     requirements: BTreeMap<&'a Key, adverse::Requirements>,
     prefix: usize,
 }
@@ -96,10 +98,35 @@ impl<'a> LawBook<'a> {
         fills: Option<&'a FillLaws>,
         active_only: &'a [Law],
     ) -> Self {
+        Self::indexed(base, None, fills, active_only)
+    }
+
+    /// Forecast publications already carry exact incidence and ordered
+    /// settlement segments. Borrow both without reindexing each event.
+    pub fn with_forecast(
+        base: &'a [Law],
+        forecast: &'a ForecastDelta,
+        fills: &'a FillLaws,
+        active_only: &'a [Law],
+    ) -> Self {
+        Self::indexed(base, Some(forecast), Some(fills), active_only)
+    }
+
+    fn indexed(
+        base: impl IntoIterator<Item = &'a Law>,
+        forecast: Option<&'a ForecastDelta>,
+        fills: Option<&'a FillLaws>,
+        active_only: &'a [Law],
+    ) -> Self {
         let mut index = Index::default();
         for law in base {
             index.insert(index.prefix, law);
             index.prefix += 1;
+        }
+        index.before_forecast = index.settlement.len();
+        if let Some(delta) = forecast {
+            index.forecast = Some(delta);
+            index.prefix += delta.law_count();
         }
         if let Some(fills) = fills {
             index.fills = Some((index.prefix, fills));
@@ -144,41 +171,37 @@ impl<'a> LawBook<'a> {
         })
     }
 
-    pub fn base_settlement(&self) -> impl Iterator<Item = &'a Law> + '_ {
-        self.index
-            .settlement
-            .iter()
-            .take_while(|(i, _)| *i < self.index.prefix)
-            .map(|(_, law)| *law)
+    // Observation segments contain only world events. Combination
+    // dependencies are wholly in the structured base.
+    pub fn base_combinations(&self) -> impl Iterator<Item = &'a Law> + '_ {
+        self.index.settlement.iter()
+            .take_while(|(id, _)| *id < self.index.prefix)
+            .filter_map(|&(_, law)| matches!(law, Law::Combination { .. }).then_some(law))
     }
 
     pub fn settlement(&self) -> impl Iterator<Item = &'a Law> + '_ {
-        let retained = self.index.settlement.iter().filter_map(|&(id, law)| {
-            if let Some(branch) = self.replacement {
-                if id >= self.index.prefix {
-                    return None;
+        let (before, after) = self.index.settlement.split_at(self.index.before_forecast);
+        let forecast = self.index.forecast.into_iter()
+            .flat_map(|delta| delta.segments().values())
+            .flat_map(|segment| segment.iter());
+        let tail = after.iter()
+            .take_while(|(id, _)| self.replacement.is_none() || *id < self.index.prefix)
+            .map(|&(_, law)| law);
+        let retained = before.iter().map(|&(_, law)| law)
+            .chain(forecast)
+            .chain(tail)
+            .filter(|law| {
+                if let (Some(branch), Law::World { at, .. }) = (self.replacement, law) {
+                    return !at.iter().any(|(o, k, _)| {
+                        branch.claims.iter().any(|(origin, key)| o == origin && k == key)
+                    });
                 }
-                if let Law::World { at, .. } = law {
-                    if at.iter().any(|(o, k, _)| {
-                        branch
-                            .claims
-                            .iter()
-                            .any(|(origin, key)| o == origin && k == key)
-                    }) {
-                        return None;
-                    }
-                }
-            }
-            Some(law)
-        });
-        retained.chain(
-            self.replacement
-                .into_iter()
-                .flat_map(|branch| &branch.credal.laws),
-        )
+                true
+            });
+        retained.chain(self.replacement.into_iter().flat_map(|branch| &branch.credal.laws))
     }
 
-    pub(super) fn requirements(&self, key: &Key) -> adverse::Requirements {
+    pub(super) fn requirements(&self, origin: &str, key: &Key) -> adverse::Requirements {
         let mut row = match self.index.requirements.get(key) {
             Some(row) => *row,
             None => adverse::Requirements::default(),
@@ -186,6 +209,13 @@ impl<'a> LawBook<'a> {
         if let Some((_, fills)) = self.index.fills {
             for (_, block) in fills.native(key) {
                 row.include(block.native.expect("indexed native block"));
+            }
+        }
+        if let Some(delta) = self.index.forecast {
+            if !row.coupled && !row.preserve_settlement && delta.law_count() != 0 {
+                row.preserve_settlement = delta.incidence()
+                    .get(&(origin.to_owned(), key.clone()))
+                    .is_some_and(|entry| !entry.laws.is_empty());
             }
         }
         row

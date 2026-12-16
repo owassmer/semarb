@@ -886,10 +886,10 @@ fn prepare_at(
                 ActKind::UnwindPosition | ActKind::Hold | ActKind::CancelOrder => Sleeve::SpreadMm,
             }
         };
-        let laws = desk::outcome::joint::LawBook::with_fills(
-            credal.laws.iter()
-                .chain(forecast_delta.segments().values().flat_map(|rows| rows.iter())),
-            Some(&fill_laws),
+        let laws = desk::outcome::joint::LawBook::with_forecast(
+            &credal.laws,
+            &forecast_delta,
+            &fill_laws,
             &active_only.laws,
         );
         conditional::publish(conditional::Pricing {

@@ -1007,9 +1007,9 @@ impl Credal {
 
 /// Bind `Law::World`, `Law::Rows` (single- or multi-scope), and certified `Law::Combination`
 /// Fréchet constraints once across scopes without materializing Cartesian world tables.
-fn world_events<'a>(
+fn world_events<'a, 'law>(
     scoped: &Scoped,
-    laws: Vec<&Law>,
+    laws: impl Iterator<Item = &'law Law>,
     funding: &'a Funding,
     rows: &mut Credal,
     budget: &Budget<'_>,
@@ -1017,7 +1017,8 @@ fn world_events<'a>(
     let by_listing = &funding.claims.positions;
     let mut needed = incidence::Scopes::new(&funding.native, &funding.held);
     let mut atoms = Vec::new();
-    for &law in &laws {
+    let mut relations = Vec::new();
+    for law in laws {
         budget.check()?;
         match law {
             Law::World { at, lower, upper } => {
@@ -1188,8 +1189,10 @@ fn world_events<'a>(
                     }
                 }
             }
-            Law::Combination { .. }
-            | Law::Event { .. }
+            Law::Combination { output, legs, allowed_misses } => {
+                relations.push((output, legs, allowed_misses));
+            }
+            Law::Event { .. }
             | Law::Accrual(_)
             | Law::ConditionalFill { .. }
             | Law::Contact { .. } => {}
@@ -1200,16 +1203,8 @@ fn world_events<'a>(
     let mut combinations = Vec::new();
     let mut readers = BTreeMap::<usize, Vec<usize>>::new();
     let mut uses = BTreeMap::<usize, usize>::new();
-    for law in laws {
+    for (output, legs, allowed_misses) in relations {
         budget.check()?;
-        let Law::Combination {
-            output,
-            legs,
-            allowed_misses,
-        } = law
-        else {
-            continue;
-        };
         let n = u64::try_from(legs.len()).map_err(|_| "combination leg count")?;
         if n == 0 || *allowed_misses >= n {
             continue;
@@ -2237,7 +2232,7 @@ fn assemble_until(
     if let Some(family) = &cut.family {
         credal.validate(family.active, &funding.projected)?;
     }
-    let settlement = credal.settlement().collect();
+    let settlement = credal.settlement();
     let threads = match std::thread::available_parallelism() {
         Ok(n) => n.get(),
         Err(_) => 1,
