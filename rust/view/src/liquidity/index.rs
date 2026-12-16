@@ -281,6 +281,7 @@ pub struct DepthIndex {
 }
 
 struct Segment {
+    constraints: Arc<()>,
     depth: LiquidityInventory,
     base: u64,
 }
@@ -290,6 +291,67 @@ pub struct PortfolioInventory {
     segments: Pages<u64, Arc<Segment>>,
     native: Pages<BookKey, Arc<Segment>>,
     canonical: Pages<BookKey, Arc<Segment>>,
+}
+
+impl LiquidityInventory {
+    // One native ladder has unique prices in side order, so there is no
+    // alias resolution, resource join or conflict sort. Number sell levels
+    // by ascending price, then buy levels, as in the dense inventory.
+    fn native(view: &View, market: &Market, at: &UtcInstant, origin: &str,
+              listing: &Agreement, reach: Option<&OrderReach>) -> Self {
+        let mut out = Self::default();
+        if view.is_in_maintenance(origin) { return out }
+        let Some(book) = market.book(origin, listing) else { return out };
+        let Some(row) = view.listing(listing) else { return out };
+        if retired(view, origin, &row, at) { return out }
+        let origin = origin.to_owned();
+        let observation = BookObservation::of(&origin, listing, book);
+        let records: Arc<[Mag]> = Arc::from(row.records);
+        out.eligible_books.insert((origin.clone(), scoped_key(listing.id())), listing.clone());
+        for (side, levels, mut left) in [
+            (Side::Sell, &book.bids, reach.map(|r| r.sell.clone())),
+            (Side::Buy, &book.asks, reach.map(|r| r.buy.clone())),
+        ] {
+            let mut prefix = Vec::new();
+            for level in levels.iter() {
+                if let Some(q) = &mut left {
+                    if !q.is_positive() { break }
+                    *q = q.sub(&level.qty);
+                }
+                prefix.push(level);
+            }
+            if side == Side::Sell { prefix.reverse(); }
+            for level in prefix {
+                let id = u64::try_from(out.routes.len()).expect("inventory fits u64") + 1;
+                let key = NativeRouteKey { origin: origin.clone(), listing: listing.clone(), side, price: level.price };
+                let resource_key = resource_key(&key);
+                out.resources.push(ResourceCapacity { id, source: 1, observation: 1, capacity: level.qty.clone() });
+                out.routes.push(RouteCapacity { id, resource_id: id, source: 1, observation: 1,
+                    units: Q::one(), capacity: level.qty });
+                out.resource_bindings.push(ResourceBinding { id, key: resource_key.clone(),
+                    observation: observation.clone(), records: records.clone() });
+                out.route_bindings.push(RouteBinding { id, key, resource_key, authoritative: observation.clone(),
+                    native_observation: Some(observation.clone()), mirror: None, records: records.clone() });
+            }
+        }
+        out
+    }
+
+    // A new observation must be published even when the executable
+    // constraints have not moved. Compare every route and its authority,
+    // preserving provenance, independent native evidence and alias topology.
+    fn same_constraints(&self, other: &Self) -> bool {
+        self.routes == other.routes && self.resources == other.resources
+            && self.obligations == other.obligations && self.eligible_books == other.eligible_books
+            && self.resource_bindings.len() == other.resource_bindings.len()
+            && self.resource_bindings.iter().zip(&other.resource_bindings).all(|(a, b)|
+                a.id == b.id && a.key == b.key && a.records == b.records)
+            && self.route_bindings.len() == other.route_bindings.len()
+            && self.route_bindings.iter().zip(&other.route_bindings).all(|(a, b)|
+                a.id == b.id && a.key == b.key && a.resource_key == b.resource_key
+                    && a.records == b.records && a.mirror == b.mirror
+                    && a.native_observation.is_some() == b.native_observation.is_some())
+    }
 }
 
 impl DepthIndex {
@@ -355,6 +417,13 @@ impl DepthIndex {
     fn advance(&mut self, view: &View, at: &UtcInstant, dirty: &mut BTreeSet<BookKey>) {
         if let Some(first) = self.previous_cut.replace(view.cut_u64()) {
             if let Some(changes) = view.menu_changes_since(first) {
+                for origin in &changes.origins {
+                    for scope in [&self.roster, &self.extra] {
+                        if let Some(books) = scope.get(origin) {
+                            dirty.extend(books.keys().map(|key| (origin.clone(), key.clone())));
+                        }
+                    }
+                }
                 for target in changes
                     .listings
                     .iter()
@@ -412,10 +481,9 @@ impl DepthIndex {
         let mut dirty = BTreeSet::new();
         for (origin, listing, reaches) in roster_delta {
             let key = scoped_key(listing.id());
-            dirty.insert((origin.clone(), key.clone()));
-            let books = self.roster.entry(origin).or_default();
+            let books = self.roster.entry(origin.clone()).or_default();
             if reaches.is_empty() {
-                books.remove(&key);
+                if books.remove(&key).is_some() { dirty.insert((origin, key)); }
             } else {
                 let mut reach = Some(OrderReach {
                     buy: Q::zero(),
@@ -424,7 +492,11 @@ impl DepthIndex {
                 for amount in reaches {
                     accumulate(&mut reach, &amount);
                 }
-                books.insert(key, (listing, reach));
+                let row = (listing, reach);
+                if books.get(&key) != Some(&row) {
+                    books.insert(key.clone(), row);
+                    dirty.insert((origin, key));
+                }
             }
         }
         for slot in changed_slots {
@@ -479,6 +551,7 @@ impl DepthIndex {
     }
 
     fn rebuild(&mut self, view: &View, market: &Market, at: &UtcInstant, dirty: BTreeSet<BookKey>) {
+        let visited = dirty.len();
         self.changed.clear();
         let mut touched = BTreeSet::new();
         for key in dirty {
@@ -529,8 +602,12 @@ impl DepthIndex {
             }
         }
         let mirrors = self.rules.keys().map(String::as_str).collect();
+        let mut prior = BTreeMap::new();
+        let mut recomputed = 0;
+        let mut unchanged = 0;
         for group in &touched {
             if let Some(old) = self.current.canonical.get(group) {
+                prior.insert(group.clone(), old.clone());
                 let base = old.base;
                 let out = Arc::make_mut(&mut self.current);
                 out.segments.remove(&base);
@@ -547,29 +624,49 @@ impl DepthIndex {
                 self.groups.remove(&group);
                 continue;
             }
-            let selected = keys
-                .iter()
-                .map(|key| {
-                    (
-                        key.1.clone(),
-                        self.selected(key).expect("active route").clone(),
-                    )
-                })
-                .collect();
-            let scope = Scope::from([(group.0.clone(), selected)]);
-            let depth = LiquidityInventory::compile(view, market, at, Some(&scope), &mirrors);
-            let base = self.next_base;
-            let width = depth.routes.len().max(depth.resources.len()).max(1);
-            self.next_base = base
-                .checked_add(u64::try_from(width).expect("inventory fits u64"))
-                .expect("depth id space exhausted");
-            let segment = Arc::new(Segment { depth, base });
+            recomputed += 1;
+            let depth = if keys.len() == 1 && keys.contains(&group) && !self.rules.contains_key(&group.0) {
+                let (listing, reach) = self.selected(&group).expect("native roster");
+                LiquidityInventory::native(view, market, at, &group.0, listing, reach.as_ref())
+            } else {
+                let selected = keys.iter().map(|key|
+                    (key.1.clone(), self.selected(key).expect("active route").clone())
+                ).collect();
+                let scope = Scope::from([(group.0.clone(), selected)]);
+                LiquidityInventory::compile(view, market, at, Some(&scope), &mirrors)
+            };
+            let segment = if let Some(old) = prior.remove(&group).filter(|s| s.depth.same_constraints(&depth)) {
+                unchanged += 1;
+                for key in keys {
+                    self.changed.remove(key);
+                }
+                if old.depth.route_bindings == depth.route_bindings
+                    && old.depth.resource_bindings == depth.resource_bindings {
+                    old
+                } else {
+                    // A changed observation is new evidence for the same
+                    // feasible set. Do not alter an older snapshot's reads.
+                    Arc::new(Segment { constraints: old.constraints.clone(), depth, base: old.base })
+                }
+            } else {
+                let base = self.next_base;
+                let width = depth.routes.len().max(depth.resources.len()).max(1);
+                self.next_base = base
+                    .checked_add(u64::try_from(width).expect("inventory fits u64"))
+                    .expect("depth id space exhausted");
+                Arc::new(Segment { constraints: Arc::new(()), depth, base })
+            };
+            let base = segment.base;
             let out = Arc::make_mut(&mut self.current);
             out.segments.insert(base, segment.clone());
             out.canonical.insert(group, segment.clone());
             for key in keys {
                 out.native.insert(key.clone(), segment.clone());
             }
+        }
+        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            eprintln!("depth_work cut={} books_visited={visited} books_invalidated={} groups_recomputed={recomputed} groups_unchanged={unchanged}",
+                view.cut_u64(), self.changed.len());
         }
     }
 }
@@ -606,14 +703,14 @@ impl PortfolioInventory {
     }
 
     /// Groups routes only within this snapshot. Across snapshots the
-    /// immutable segment itself must survive, as checked by shares_route.
+    /// immutable constraint set must survive, as checked by shares_route.
     pub fn route_segment(&self, id: u64) -> Option<u64> {
         self.segment_for_route(id).map(|segment| segment.base)
     }
 
     pub fn shares_route(&self, other: &Self, id: u64) -> bool {
         self.segment_for_route(id).is_some_and(|segment| {
-            other.segments.floor(&(id - 1)).is_some_and(|next| Arc::ptr_eq(segment, next))
+            other.segments.floor(&(id - 1)).is_some_and(|next| Arc::ptr_eq(&segment.constraints, &next.constraints))
         })
     }
 
@@ -664,7 +761,7 @@ impl InventoryRead for PortfolioInventory {
 impl From<LiquidityInventory> for PortfolioInventory {
     fn from(depth: LiquidityInventory) -> Self {
         let mut out = Self::default();
-        let segment = Arc::new(Segment { depth, base: 0 });
+        let segment = Arc::new(Segment { constraints: Arc::new(()), depth, base: 0 });
         for binding in &segment.depth.route_bindings {
             let key = &binding.key;
             out.native.insert(

@@ -1871,6 +1871,42 @@ mod tests {
     }
 
     #[test]
+    fn restated_book_renews_observation_but_reuses_only_equal_capacity() {
+        for mirror in [false, true] {
+            let mut f = setup(mirror);
+            let at = crate::terms::utc_from_wall_ns(stamp(100).wall_ns);
+            let mut index = DepthIndex::default();
+            let mut freeze = |f: &mut crate::Folded| {
+                let orders = ["X_YES", "X_NO"].map(|n| ("venue".to_owned(), agreement(n), None));
+                let slots = f.market.take_changed_slots();
+                let current = index.snapshot(&f.view, &f.market, &at, &slots,
+                    orders.clone().map(|(o, l, r)| (o, l, vec![r])));
+                let cold = LiquidityInventory::for_order_prefixes(&f.view, &f.market, &at, orders);
+                for row in &cold.route_bindings {
+                    let (id, live) = current.lookup(&row.key).unwrap();
+                    assert!(live.authoritative == row.authoritative && live.native_observation == row.native_observation);
+                    assert!(live.resource_key == row.resource_key && live.records == row.records);
+                    assert!(current.route_capacity(id).unwrap().capacity == cold.route_capacity(row.id).unwrap().capacity);
+                }
+                current
+            };
+            let bid = key("X_YES", Side::Sell, "0.6");
+            let before = freeze(&mut f);
+            let id = before.route_id(&bid).unwrap();
+            assert!(Arc::ptr_eq(&before, &freeze(&mut f)));
+            book(&mut f, "X_YES", 33, ("0.6", "3"), ("0.7", "8"));
+            let renewed = freeze(&mut f);
+            assert!(before.shares_route(&renewed, id));
+            assert_eq!(before.lookup(&bid).unwrap().1.authoritative.cut, 10);
+            assert_eq!(renewed.lookup(&bid).unwrap().1.authoritative.cut, 33);
+            book(&mut f, "X_YES", 34, ("0.6", "1"), ("0.7", "8"));
+            let changed = freeze(&mut f);
+            assert!(!renewed.shares_route(&changed, id));
+            assert!(changed.route_capacity(id).is_none());
+        }
+    }
+
+    #[test]
     fn compiled_depth_shares_unchanged_books_and_rebinds_reserved_aliases() {
         let mut f = setup(true);
         let before = inventory(&f);
