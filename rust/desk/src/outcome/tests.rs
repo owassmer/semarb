@@ -2299,3 +2299,56 @@ fn recorded_maker_survives_a_missing_taker_rule_without_zero_pricing() {
         Err(reason) if reason == "missing taker schedule"
     ));
 }
+
+/// A reader that crossed a recording's declarations reads from the state they built the listings
+/// it indexes for observation and the incentive programs it holds: the same programs, refused
+/// alike, as a reader that took each declaration built, and every listing the state declares.
+/// A head that has read no state indexes none of them.
+#[test]
+fn indexes_read_from_a_state_are_the_ones_its_declarations_build() {
+    use tape::record::{Direction, Envelope, Record, Seq};
+    let mut fold = intake::Fold::declared().expect("declarations");
+    let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    let bundle = intake::provenance::load_source_bundle(&sources).expect("source bundle");
+    let mut frames: Vec<(String, String, Vec<u8>)> =
+        bundle.frames.into_iter().map(|frame| (frame.origin, frame.channel, frame.payload)).collect();
+    for (channel, fixture) in [
+        ("rest/markets", include_str!("../../../../rows/evidence/fixtures/kalshi/rest_market_catalog.json")),
+        ("rest/incentives", include_str!("../../../../rows/evidence/fixtures/kalshi/incentive_programs.json")),
+    ] {
+        let fixture: serde_json::Value = serde_json::from_str(fixture).expect("fixture");
+        frames.push(("kalshi".into(), channel.into(), serde_json::to_vec(&fixture["payload"]).expect("payload")));
+    }
+    // 2026-12-14T16:05:00Z, when the incentive list was captured.
+    let wall_ns = 1_797_264_300_000_000_000;
+    let mut followed = reward::Rewards::default();
+    for (seq, (origin, channel, payload)) in (0_u64..).zip(frames) {
+        let env = Envelope {
+            seq: Seq(seq),
+            stamp: tape::clock::Stamp { wall_ns: wall_ns + seq, monotonic_ns: seq + 1 },
+            record: Record::Frame {
+                stream_id: 0, origin, channel, account: String::new(), direction: Direction::In, kind: 200, payload,
+            },
+        };
+        let step = fold.take(&env);
+        followed.observe_declarations(fold.view(), &step);
+    }
+    let view = fold.view();
+    assert!(!followed.held_programs().is_empty(), "the recording declares no incentive program");
+    let mut read = reward::Rewards::default();
+    read.reindex(view);
+    assert!(
+        read.held_programs() == followed.held_programs() && read.refusal_counts() == followed.refusal_counts(),
+        "the programs read from the state differ from the ones its declarations built"
+    );
+    let listings: Vec<_> = view.resolved_listings().collect();
+    assert!(!listings.is_empty(), "the recording declares no listing");
+    let fresh = observation::Head::new(&credal::source_risk(1));
+    let mut head = observation::Head::new(&credal::source_risk(1));
+    head.reindex(fold.folded());
+    for listing in &listings {
+        let key = view::scoped_key(listing.agreement.id());
+        assert!(head.indexes_listing(&key), "a declared listing is unindexed");
+        assert!(!fresh.indexes_listing(&key), "a head indexed a listing before reading any state");
+    }
+}

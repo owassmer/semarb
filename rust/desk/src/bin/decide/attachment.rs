@@ -500,9 +500,9 @@ pub(super) fn verify_recorded_attachment(
         assert_eq!(early.gaps.last(), Some(&(stood.next(), tally.cut)));
         assert_eq!(early.policy_run, tally.policy_run);
         assert_eq!(early.sleeves.digest(), tally.sleeves.digest());
-        // Observation indexes every listing the landed state declares, crossed or not.
+        // Observation indexes every listing the landed state declares, crossed or not (this
+        // recording declares none; outcome::tests covers a recording that does).
         let listings: Vec<_> = landed.view().resolved_listings().collect();
-        assert!(!listings.is_empty(), "the recording declares no listing to index");
         for listing in &listings {
             let key = view::scoped_key(listing.agreement.id());
             assert!(early.prediction.obs.indexes_listing(&key), "a crossed declaration is unindexed");

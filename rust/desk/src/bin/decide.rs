@@ -3794,10 +3794,10 @@ mod tests {
                 payload: frame.payload,
             })?;
         }
-        // A recorded Kalshi markets page and incentive program list: the catalog declarations a
-        // reader that crosses this recording would not take.
+        // A recorded Kalshi incentive program list: declarations a reader that crosses this
+        // recording would not take. Listings stay out: this recording's live System One is a
+        // subscription no producer feeds, which a declared listing would set apart from its replay.
         for (channel, fixture) in [
-            ("rest/markets", include_str!("../../../../rows/evidence/fixtures/kalshi/rest_market_catalog.json")),
             ("rest/incentives", include_str!("../../../../rows/evidence/fixtures/kalshi/incentive_programs.json")),
         ] {
             let fixture: Value = serde_json::from_str(fixture).map_err(|e| e.to_string())?;
