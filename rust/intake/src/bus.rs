@@ -21,6 +21,8 @@
 //! reads them ([`Forms::reads`]): a follower of another build is refused at the ring, naming the
 //! type whose form differs, before it reads a step's bytes as something they are not.
 
+pub mod join;
+
 use std::io;
 use std::path::Path;
 use std::sync::mpsc;
@@ -1324,7 +1326,8 @@ impl Replica {
     pub fn new_for(plane: Option<codec::Plane>, blobs: Option<BlobStore>) -> Replica {
         let folded = match plane {
             Some(codec::Plane::Custody) => Folded::custody(),
-            Some(codec::Plane::Catalog | codec::Plane::Market) | None => Folded::default(),
+            Some(codec::Plane::Catalog) => Folded { view: View::catalog(), market: view::Market::apart() },
+            Some(codec::Plane::Market) | None => Folded::default(),
         };
         Replica { folded, blobs, next: 0, chain: Some([0; 32]) }
     }
@@ -1453,6 +1456,7 @@ impl Replica {
                 | Op::RetireKeeperStream { .. }
                 | Op::KeeperDelivery(_)
                 | Op::HistoryRevision { .. }
+                | Op::CatalogRetention { .. }
                 | Op::PinListing { .. }
                 | Op::OpenSet { .. } => {}
             }
@@ -1850,6 +1854,9 @@ impl Follower {
                         cut: seq,
                         malformed,
                     })?;
+                    if step.cut() != seq {
+                        return Err(Stopped::Chain { cut: seq });
+                    }
                     let applied = apply(&mut self.replica, step, chain).map_err(Stopped::Diverged)?;
                     if held.is_some() {
                         self.replica.linked(chain);

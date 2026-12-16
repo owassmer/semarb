@@ -107,7 +107,7 @@ pub(crate) struct Demand {
 }
 
 /// Where custody's fold sends what RFQs ask of the sockets, with what acquisition has recorded:
-/// an RFQ on a listing no endpoint has declared in this run asks for its declaration.
+/// an RFQ asks for its listing if neither restoration nor a new page supplied it.
 pub(crate) struct DemandFeed {
     pub(crate) tx: mpsc::Sender<Demand>,
     pub(crate) recorded: Arc<Mutex<crate::Recorded>>,

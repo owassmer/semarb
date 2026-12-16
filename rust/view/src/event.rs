@@ -746,14 +746,21 @@ impl Event {
             | Event::PositionEvidence { .. }
             | Event::ForecastIssued { .. } => return None,
         };
-        let mut entity = vec![kind];
-        id.encode(&mut entity);
+        let entity = declaration_key(kind, id);
         let mut said = Vec::new();
         self.encode(&mut said);
         Some((entity, sha2::Sha256::digest(&said).into()))
     }
 }
 
+
+/// The entity named by the last declaration of this kind, including after retirement.
+pub(crate) fn declaration_key(kind: u8, id: &Scoped) -> Vec<u8> {
+    use crate::encoding::Encoded;
+    let mut entity = vec![kind];
+    id.encode(&mut entity);
+    entity
+}
 
 /// Ordered byte key for indexing `exact::name::Scoped` identifiers in `BTreeMap`s.
 impl Event {

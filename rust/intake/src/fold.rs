@@ -529,7 +529,7 @@ impl Session {
     /// Whether this session reads `env`: the one rule of which receipts a fold takes. A session
     /// of every plane reads every receipt; a session of one plane ([`Fold::for_plane`]) reads
     /// every receipt but a frame the declarations place on other planes only, inbound by
-    /// [`Codecs::plane`] and sent by [`Codecs::sent_plane`]. Records that are not frames, the
+    /// [`Codecs::plane`] and sent by [`Codecs::sent_plane`]. Run controls, the
     /// declarations, a frame of a channel with no binding and a frame the declarations cannot
     /// place are read on every plane, so the fold states why it refuses what it cannot read. A
     /// receipt the session does not read changes nothing it holds, so a publisher has no step
@@ -540,7 +540,12 @@ impl Session {
             return true;
         }
         let Record::Frame { origin, channel, direction, payload, .. } = &env.record else {
-            return true;
+            // A private intent, reply or decision is an account fact. Replaying it in the
+            // public catalog would both disclose it and evaluate it without its account.
+            return !(self.plane == SessionPlane::Catalog && matches!(
+                &env.record,
+                Record::OrderIntent { .. } | Record::OrderOutcome { .. } | Record::EconomicDecision { .. }
+            ));
         };
         let codecs = self.decoder.codecs();
         if channel == codec::DECLARATIONS || codecs.binding(origin, channel).is_err() {
@@ -1278,6 +1283,9 @@ impl Fold {
     /// sequence numbers.
     pub fn for_plane(mut self, plane: codec::Plane) -> Self {
         self.session.plane = SessionPlane::of(plane);
+        if plane == codec::Plane::Catalog {
+            self.folded.view.follow_catalog();
+        }
         self.restore_market_mode();
         self
     }
@@ -1405,6 +1413,14 @@ impl Fold {
 
     pub fn market(&self) -> &view::Market {
         &self.folded.market
+    }
+
+    /// Latest complete custody-history prefix. An interrupted acquisition cannot
+    /// extend it, even if its newest pages arrived after all the successful ones.
+    pub fn history_prefix(&self, origin: &str) -> Option<u64> {
+        self.folded.view.history_prefix(origin, |account, stream| {
+            self.history.through(origin, account, stream)
+        })
     }
 
     pub fn view(&self) -> &View {

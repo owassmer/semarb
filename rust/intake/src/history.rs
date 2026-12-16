@@ -107,6 +107,8 @@ pub(crate) struct HistoryCompiler {
     pending: BTreeMap<RequestKey, Request>,
     walks: BTreeMap<RequestKey, Walk>,
     complete: BTreeMap<StreamKey, Completion>,
+    /// Coverage ends at a walk's first request, even when pages arrive much later.
+    covered: BTreeMap<StreamKey, u64>,
     /// For each walk of an endpoint that states a whole set, keyed (stream, origin, account,
     /// channel): the receipt cut of its first request (page 1, no cursor), where a completed walk's
     /// set begins.
@@ -262,6 +264,7 @@ impl HistoryCompiler {
         self.pending.clear();
         self.walks.clear();
         self.complete.clear();
+        self.covered.clear();
         self.whole_set_starts.clear();
     }
 
@@ -294,8 +297,13 @@ impl HistoryCompiler {
             .map(|(_, path)| path.as_str())
     }
 
+    pub(crate) fn through(&self, origin: &str, account: &str, channel: &str) -> Option<u64> {
+        self.covered.get(&(origin.to_owned(), account.to_owned(), channel.to_owned())).copied()
+    }
+
     fn withdraw(&mut self, key: &StreamKey) {
         self.complete.remove(key);
+        self.covered.remove(key);
     }
 
     /// Requests name their actual unfiltered path and cursor. The source declaration and the
@@ -653,6 +661,7 @@ impl HistoryCompiler {
                 if view.history_revision(&stream, &id).is_none()
                     && !revisions.iter().any(|r| r.stream == stream && r.id == id)
                 {
+                    self.covered.insert(stream.clone(), env.seq.0);
                     revisions.push(Revision { stream, id, sources: Vec::new() });
                 }
             }
@@ -834,6 +843,7 @@ impl HistoryCompiler {
                         fact: PositionFact::Inventory { attestations },
                     });
                 }
+                self.covered.insert(stream.clone(), walk.first_request_cut);
                 self.complete.insert(
                     stream,
                     Completion {
@@ -870,4 +880,4 @@ view::encoded_record!(Request { key, walk_id, page, cursor, pagination, roster, 
 view::encoded_record!(Children { roster, at, remaining });
 view::encoded_record!(Walk { wallets, children, id, next_page, next_cursor, seen_cursors, sources, positions, first_request_cut });
 view::encoded_record!(Completion { wallets, id, sources, source_cut });
-view::encoded_record!(HistoryCompiler { pending, walks, complete, whole_set_starts });
+view::encoded_record!(HistoryCompiler { pending, walks, complete, covered, whole_set_starts });

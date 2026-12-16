@@ -234,6 +234,8 @@ pub enum Op {
     RetireKeeperStream { origin: String, stream: u64 },
     /// `View::record_keeper_delivery`.
     KeeperDelivery(Delivery),
+    /// Apply a custody certificate before retiring catalog listings it covers.
+    CatalogRetention { proof: Box<crate::custody::CatalogRetention> },
     /// `View::record_history_revision`: a completed walk or whole statement of an account's
     /// history, by its stream (origin, account, channel) and identity, with the sources it was
     /// taken from.
@@ -282,6 +284,7 @@ impl Op {
             | Op::RetireKeeperStream { .. }
             | Op::KeeperDelivery(_)
             | Op::HistoryRevision { .. }
+            | Op::CatalogRetention { .. }
             | Op::PinListing { .. }
             | Op::OpenSet { .. } => None,
         }
@@ -311,6 +314,7 @@ impl Op {
             | Op::RetireKeeperStream { .. }
             | Op::KeeperDelivery(_)
             | Op::HistoryRevision { .. }
+            | Op::CatalogRetention { .. }
             | Op::PinListing { .. }
             | Op::OpenSet { .. } => false,
         }
@@ -390,6 +394,10 @@ impl View {
             Op::KeeperDelivery(delivery) => self.record_keeper_delivery(delivery.clone()),
             Op::HistoryRevision { stream, id, sources } => {
                 self.record_history_revision(stream.clone(), id.clone(), sources.clone())
+            }
+            Op::CatalogRetention { proof } => {
+                self.advance(cut, stamp);
+                self.apply_retention(cut, proof);
             }
             Op::PinListing { agreement, held } => {
                 self.advance(cut, stamp);

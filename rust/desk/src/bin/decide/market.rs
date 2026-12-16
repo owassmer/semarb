@@ -2,7 +2,7 @@
 //! one prefix. Each market input keeps its own publication and both clocks.
 use super::{hex, Tally};
 use intake::{
-    bus::Follower,
+    bus::join::Follower,
     markets::{MarketCursor, Markets, Observed},
 };
 use serde::{Deserialize, Serialize};

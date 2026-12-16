@@ -27,6 +27,19 @@ use crate::state::{Key, LifecycleRecord, PayoutFix};
 /// Tape channel name (`origin = "capture"`) for durable [`PinListing`] records.
 pub const PIN_LISTING_CHANNEL: &str = "custody/pin-listing";
 
+/// Custody's public retention projection. One completed history for every required
+/// account stream covers the receipts strictly before `through`. The custody head
+/// authenticates when this projection was issued. Only scoped keys leave custody.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CatalogRetention {
+    pub origin: String,
+    pub through: u64,
+    pub custody_cut: u64,
+    pub custody_chain: [u8; 32],
+    pub pins: Vec<Key>,
+}
+record!(CatalogRetention { origin, through, custody_cut, custody_chain, pins });
+
 /// One governing source document carried inside a [`PinListing`], verified by SHA-256 digest.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PinnedSource {
@@ -232,7 +245,7 @@ impl PinListing {
     }
 
     /// What custody holds once it takes this pin: all the pin states of its listing but the
-    /// documents it cites and the catalog's chain.
+    /// bodies of the documents it cites. The source identities and the catalog chain stay.
     pub fn held(&self) -> Pinned {
         Pinned {
             origin: self.origin.clone(),
@@ -245,6 +258,10 @@ impl PinListing {
             payout_fix: self.payout_fix.clone(),
             settlement_finalized: self.settlement_finalized,
             catalog_cut: self.catalog_cut,
+            catalog_chain: self.catalog_chain,
+            terms_count: u64::try_from(self.sources.len() + 1 + self.agreements.len())
+                .expect("a pin fits a tape receipt"),
+            terms_digest: Pinned::digest_terms(&self.clone().into_terms()),
         }
     }
 
@@ -323,10 +340,24 @@ pub struct Pinned {
     pub lifecycle: Option<LifecycleRecord>,
     pub payout_fix: Option<PayoutFix>,
     pub settlement_finalized: bool,
+    /// Exclusive prefix, including any receipts skipped by the catalog.
     pub catalog_cut: u64,
+    /// Catalog publisher's authenticated head at that prefix.
+    pub catalog_chain: [u8; 32],
+    /// What the custody expansion must state, including the exact source documents.
+    pub terms_count: u64,
+    pub terms_digest: Digest,
 }
 
 impl Pinned {
+    pub fn digest_terms<'a>(events: impl IntoIterator<Item = &'a Event>) -> Digest {
+        let mut bytes = b"semarb/pinned/terms/1".to_vec();
+        for event in events {
+            event.encode(&mut bytes);
+        }
+        sha256_digest(&bytes)
+    }
+
     /// What it states of the listing's life, as [`PinListing::life`] states a pin's.
     pub fn life(&self) -> Vec<Event> {
         life_of(
@@ -462,7 +493,10 @@ record!(Pinned {
     lifecycle,
     payout_fix,
     settlement_finalized,
-    catalog_cut
+    catalog_cut,
+    catalog_chain,
+    terms_count,
+    terms_digest
 });
 record!(PinListing {
     origin,

@@ -180,12 +180,13 @@ fn blob_store(tape: &Path, blob_dir: Option<&PathBuf>) -> Result<BlobStore, Stri
 
 fn serve(options: &Serve) -> Result<(), String> {
     let tape = &options.tape;
-    let dir = ops::store_dir(tape, &ops::identity());
+    let dir = ops::plane_dir(tape, &ops::identity(), intake::Plane::Catalog);
+    let ring = ops::plane_ring(&options.ring, intake::Plane::Catalog);
     let blobs = blob_store(tape, options.blob_dir.as_ref())?;
     let bodies = desk::tape_bodies(blobs.clone());
-    let mut identity = ring_identity(&options.ring)?;
+    let mut identity = ring_identity(&ring)?;
     let mut checked = identity;
-    let mut follower = attach(&options.ring, &blobs)?;
+    let mut follower = attach(&ring, &blobs)?;
     let epoch = desk::source_epoch(tape)?;
     let mut semantics = factors::Book::new(bodies.clone(), epoch)?;
     let mut history = History { dir, tape: tape.clone(), blobs, anchor: None, repair: None };
@@ -195,7 +196,7 @@ fn serve(options: &Serve) -> Result<(), String> {
         .name("catalog-listen".to_owned())
         .spawn(move || listen(&listener, &asks))
         .map_err(|e| format!("the listening thread: {e}"))?;
-    println!("catalog: serving {} from exact ring {}", tape.join(SOCKET).display(), options.ring.display());
+    println!("catalog: serving {} from catalog ring {}", tape.join(SOCKET).display(), ring.display());
     let (send, sending) = mpsc::channel::<(Key, Vec<u8>)>();
     let (refuse, refused) = mpsc::channel::<Key>();
     let pins_to = Submitter::pins(tape);
@@ -212,7 +213,7 @@ fn serve(options: &Serve) -> Result<(), String> {
     let mut held = Held::default();
     let mut reported = Instant::now();
     loop {
-        let current = ring_identity(&options.ring)?;
+        let current = ring_identity(&ring)?;
         if current != checked {
             if desk::source_epoch(tape)? != epoch {
                 return Err("catalog source epoch changed".into());
@@ -222,12 +223,12 @@ fn serve(options: &Serve) -> Result<(), String> {
         // Finish the one parked join across a ring rotation. A short new
         // run in the same epoch may still consume the verified suffix.
         if current != identity && history.repair.is_none() {
-            follower = reattach(&options.ring, follower.take_replica())?;
+            follower = reattach(&ring, follower.take_replica())?;
             identity = current;
             println!("catalog: attached to new capture run {}", follower.writer());
         }
         let caught_up = follow_slice(&mut follower, &mut history, &mut semantics, &mut repins, &mut reported)?;
-        if ring_identity(&options.ring)? != checked || (checked != identity && history.repair.is_none()) {
+        if ring_identity(&ring)? != checked || (checked != identity && history.repair.is_none()) {
             continue;
         }
         // Answer what was asked meanwhile, from the view as it stands, and what was held for a
@@ -441,15 +442,14 @@ fn ring_identity(path: &Path) -> Result<(u64, u64), String> {
 }
 
 fn attach(ring: &Path, blobs: &BlobStore) -> Result<Follower, String> {
-    let folded = view::Folded { view: View::default(), market: view::Market::apart() };
-    let replica = Replica::at(folded, Some(blobs.clone()), 0, [0; 32]);
+    let replica = Replica::new_for(Some(intake::Plane::Catalog), Some(blobs.clone()));
     reattach(ring, replica)
 }
 
 fn reattach(ring: &Path, replica: Replica) -> Result<Follower, String> {
     let follower = Follower::attach(ring, replica).map_err(|e| format!("attach {}: {e}", ring.display()))?;
-    if follower.full_observations() {
-        return Err(format!("{} is a whole-market ring", ring.display()));
+    if follower.full_observations() || follower.plane() != Some(intake::Plane::Catalog) {
+        return Err(format!("{} is not a catalog publication", ring.display()));
     }
     Ok(follower)
 }
@@ -541,8 +541,11 @@ impl History {
         };
         let publisher = match checkpoint {
             Some(resumed) => resumed.publisher,
-            None => Publisher::new(Fold::exact_with_blob_store(self.blobs.clone())),
+            None => Publisher::new(Fold::exact_with_blob_store(self.blobs.clone()).for_plane(intake::Plane::Catalog)),
         };
+        if publisher.fold().plane() != Some(intake::Plane::Catalog) {
+            return Err("checkpoint holds a different plane".into());
+        }
         if publisher.taken() == next && publisher.chain() != chain {
             return Err(format!("tape and exact history disagree at {next}"));
         }
@@ -1039,10 +1042,10 @@ mod tests {
 
     impl Capture {
         fn start(tape: &Path, blobs: tape::blob::BlobStore) -> Result<Self, Box<dyn std::error::Error>> {
-            let dir = ops::store_dir(tape, &[0xca; 32]);
+            let dir = ops::plane_dir(tape, &[0xca; 32], intake::Plane::Catalog);
             let store = ops::Store::open_dir(&dir, 0)?;
             let ring = tape.join("test.ring");
-            let mut publisher = Publisher::new(Fold::exact_with_blob_store(blobs.clone()));
+            let mut publisher = Publisher::new(Fold::exact_with_blob_store(blobs.clone()).for_plane(intake::Plane::Catalog));
             publisher.ring(&ring, 64 << 20, 1, 0)?;
             let follower = attach(&ring, &blobs)?;
             let history = History { tape: tape.to_owned(), dir, blobs, anchor: None, repair: None };
@@ -1075,7 +1078,7 @@ mod tests {
                 records.push((record.step.cut(), bytes));
             }
             let mut preamble = Vec::new();
-            (forms(), false).encode(&mut preamble);
+            (forms(), false, Some(ops::plane_name(intake::Plane::Catalog).to_owned())).encode(&mut preamble);
             let mut writer = tape::shm::RingWriter::create(&self.ring, capacity, 3, 0, &preamble)?;
             let mut lapped = attach(&self.ring, &self.history.blobs)?;
             for (cut, bytes) in &records {
@@ -1352,7 +1355,7 @@ mod tests {
         }
         let (at, listing) = determined.ok_or("the recording determines a listing it declared earlier")?;
         let key = scoped_key(listing.id());
-        let mut ahead = Publisher::new(Fold::exact_with_blob_store(blobs_for_repin.clone()));
+        let mut ahead = Publisher::new(Fold::exact_with_blob_store(blobs_for_repin.clone()).for_plane(intake::Plane::Catalog));
         for env in records.iter().take(at) {
             ahead.take(env)?;
         }

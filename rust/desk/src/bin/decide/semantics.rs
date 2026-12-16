@@ -266,7 +266,8 @@ pub(super) fn verify_recorded_catalog(
 
     let socket = UnixListener::bind(tape.join("catalog")).map_err(|e| e.to_string())?;
     let blobs = tape::store::TapeReader::open(tape).map_err(|e| e.to_string())?.blob_store();
-    let mut prefix = Follower::attach(ring, Replica::new(Some(blobs.clone()))).map_err(|e| e.to_string())?;
+    let catalog = intake::ops::plane_ring(ring, intake::Plane::Catalog);
+    let mut prefix = Follower::attach(&catalog, Replica::new_for(Some(intake::Plane::Catalog), Some(blobs.clone()))).map_err(|e| e.to_string())?;
     let mut book = Book::new(desk::tape_bodies(blobs), desk::source_epoch(tape)?)?;
     let final_cut = tally.cut;
     assert!(tally.semantic_next > 1);
@@ -292,11 +293,12 @@ pub(super) fn verify_recorded_catalog(
         let request = frame::<CatalogRequest>(&mut stream)?;
         assert_eq!(request.at_least(), through);
         assert_eq!(matches!(request, CatalogRequest::FactorsSince { .. }), through == final_cut);
-        while prefix.view().cut_u64() < through {
-            let Followed::Step(applied) = prefix.poll().map_err(|e| format!("{e:?}"))? else {
-                return Err("missing catalog fixture receipt".into());
-            };
-            book.one.apply_transition(prefix.view(), &applied.outcome.events)?;
+        while prefix.covered() < through {
+            match prefix.poll().map_err(|e| format!("{e:?}"))? {
+                Followed::Step(applied) => book.one.apply_transition(prefix.view(), &applied.outcome.events)?,
+                Followed::Level if prefix.covered() >= through => break,
+                Followed::Level | Followed::Gap { .. } => return Err("missing catalog fixture receipt".into()),
+            }
         }
         let reply = book.prepare(&request, through, prefix.chain().ok_or("catalog chain")?)?();
         bytes.clear();

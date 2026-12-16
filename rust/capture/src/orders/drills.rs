@@ -2208,13 +2208,11 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
     // through them as a follower of capture's bus sees it.
     let (decided_at, chain) = {
         let mut reader = TapeReader::open(&dir).expect("reader");
-        let mut publisher = intake::bus::Publisher::new(intake::Fold::exact_with_blob_store(
-            tape::blob::BlobStore::for_tape_dir(&dir),
-        ));
+        let mut publisher = intake::bus::join::Publishers::new(reader.blob_store());
         while let Some(env) = reader.read_next().expect("read") {
             publisher.take(&env).expect("publish");
         }
-        (publisher.folded().view.cut_u64(), publisher.chain())
+        (publisher.heads().next(), publisher.chain())
     };
     let stop_file = dir.join("stop");
     let server_stop = Arc::new(AtomicBool::new(false));

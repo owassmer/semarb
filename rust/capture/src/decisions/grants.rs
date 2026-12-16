@@ -10,7 +10,7 @@ use intake::execution::{ExerciseId, PolicyBinding, PolicyOwner, PolicyCursor, Is
 use serde::Deserialize;
 use tape::blob::{digest_hex, sha256_bytes};
 use tape::record::{Record, Seq, ECONOMIC_INLINE_SCHEMA};
-use tape::shm::{Next, RingReader};
+use intake::bus::join::{Chains, Publishers};
 use tape::store::{TapeReader, TapeWriter};
 use view::{encoding::Encoded, Exercise, MarketRead};
 
@@ -294,12 +294,12 @@ impl Authorization {
     }
 }
 
-/// Independent full publisher for the exclusive cuts in decision order.
+/// Independent catalog and custody publishers for the exclusive cuts in decision order.
 /// Never advance custody to read a decision digest. A rewind gets a separate
 /// reader, preserving the high-water cursor for subsequent orders.
 #[derive(Default)]
 pub(crate) struct TapeChain {
-    cursor: Option<(TapeReader, Box<intake::bus::Publisher>)>,
+    cursor: Option<(TapeReader, Box<Publishers>)>,
 }
 
 impl TapeChain {
@@ -321,8 +321,7 @@ impl TapeChain {
                     Some(path) => TapeReader::open_with_archive(dir, path),
                     None => TapeReader::open(dir),
                 }.map_err(|e| format!("open publisher for cut {cut}: {e}"))?;
-                let fold = intake::Fold::exact_with_blob_store(blobs.clone());
-                (reader, Box::new(intake::bus::Publisher::new(fold)))
+                (reader, Box::new(Publishers::new(blobs.clone())))
             }
         };
         while reader.next_seq().0 < cut {
@@ -339,13 +338,13 @@ impl TapeChain {
     }
 }
 
-/// The exact publisher, not the projected custody chain, authenticates the
-/// decision's exclusive evidence cut. Only the decision recorder reads this.
+/// Both publisher heads authenticate the exclusive evidence cut. Only the decision
+/// recorder reads their ring tails. The event and order threads consume local rights.
 pub(crate) struct Publication {
     pub(crate) cursor: PolicyCursor,
     pub(crate) grants: Shared,
     ring: Option<(PathBuf, u64)>,
-    reader: Option<RingReader>,
+    reader: Option<Chains>,
     standalone: TapeChain,
     last: Option<(u64, [u8; 32])>,
 }
@@ -363,40 +362,24 @@ impl Publication {
             }
         }
         if let Some((path, run)) = &self.ring {
-            let attach = || -> Result<RingReader, String> {
-                let reader = RingReader::open_retained(path).map_err(|e| e.to_string())?;
-                if reader.writer() != *run {
-                    return Err("foreign_decision_ring".into());
-                }
-                Ok(reader)
-            };
             if self.reader.is_none() {
-                self.reader = Some(attach()?);
+                self.reader = Some(Chains::attach(path, *run)?);
             }
-            let reader = self.reader.as_mut().ok_or("missing_decision_ring")?;
-            let mut chain = [0; 32];
-            let mut reattached = false;
-            while reader.cut() < cut {
-                match reader.next_tail(&mut chain).map_err(|e| e.to_string())? {
-                    Next::Record { seq } if seq + 1 == cut => {
-                        self.last = Some((cut, chain));
-                        return Ok(chain);
-                    }
-                    Next::Record { .. } => {}
-                    Next::Idle => return Err("decision_not_yet_published".into()),
-                    // An idle recorder can be lapped while the cited record
-                    // itself is still present. Resume from the retained tail.
-                    Next::Overrun { .. } if !reattached => {
-                        *reader = attach()?;
-                        reattached = true;
-                    }
-                    Next::Overrun { .. } => {
-                        self.reader = None;
-                        return Err("decision_evidence_overrun".into());
-                    }
+            let read = |reader: &mut Option<Chains>| {
+                reader.as_mut().ok_or("missing_decision_ring")?.at(cut)
+            };
+            let heads = match read(&mut self.reader) {
+                Ok(heads) => heads,
+                Err(reason) if reason == "decision_evidence_overrun" || reason == "decision_outside_published_history" => {
+                    // An idle recorder can be lapped even though the cited cuts still remain.
+                    self.reader = Some(Chains::attach(path, *run)?);
+                    read(&mut self.reader)?
                 }
-            }
-            return Err("decision_outside_published_history".into());
+                Err(reason) => return Err(reason),
+            };
+            let chain = heads.chain();
+            self.last = Some((cut, chain));
+            return Ok(chain);
         }
         // Standalone capture without a bus: the tape is the publisher.
         self.standalone.at(&writer.dir(), None, &writer.blob_store(), cut)
@@ -444,7 +427,6 @@ impl Publication {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use intake::{bus::Publisher, Fold};
     use tape::store::TapeConfig;
 
     #[test]
@@ -453,7 +435,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("grant-chain-{run}"));
         let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
         let path = dir.join("publisher.ring");
-        let mut publisher = Publisher::new(Fold::exact_with_blob_store(writer.blob_store()));
+        let mut publisher = Publishers::new(writer.blob_store());
         publisher.ring(&path, 65536, run, 0).expect("ring");
         let began = writer.append_durable(Record::Began {
             run_id: run,
@@ -464,13 +446,14 @@ mod tests {
         let mut publication = Publication::new(Some(path.clone()), owner.clone());
         let through = began.seq.0 + 1;
         assert!(publication.chain(&writer, through).is_err());
-        let published = publisher.take(&began).expect("published").expect("run boundary");
-        assert_eq!(publication.chain(&writer, through), Ok(published.chain));
-        assert_eq!(publication.chain(&writer, through), Ok(published.chain));
+        publisher.take(&began).expect("published").expect("run boundary");
+        let published = publisher.heads();
+        assert_eq!(publication.chain(&writer, through), Ok(published.chain()));
+        assert_eq!(publication.chain(&writer, through), Ok(published.chain()));
         let mut tape = TapeChain::default();
         let blobs = writer.blob_store();
         let first = tape.at(&dir, None, &blobs, through).expect("first cut");
-        assert_eq!(first, published.chain);
+        assert_eq!(first, published.chain());
         let cursor = tape.cursor.as_ref().map(|(_, p)| std::ptr::from_ref(p.as_ref()));
         assert_eq!(tape.at(&dir, None, &blobs, through), Ok(first));
         let next = writer.append_durable(Record::Began {
@@ -478,7 +461,8 @@ mod tests {
             monotonic_clock: tape::clock::MONOTONIC_CLOCK.into(),
             binary_sha256: [0; 32],
         }).expect("second record");
-        let last = publisher.take(&next).expect("published next").expect("next exact step").chain;
+        publisher.take(&next).expect("published next").expect("next joint step");
+        let last = publisher.chain();
         assert_ne!(last, first);
         assert_eq!(tape.at(&dir, None, &blobs, next.seq.0 + 1), Ok(last));
         assert_eq!(tape.at(&dir, None, &blobs, through), Ok(first));
@@ -494,7 +478,7 @@ mod tests {
             cut: next.seq,
             schema: ECONOMIC_INLINE_SCHEMA,
             payload: serde_json::to_vec(&serde_json::json!({
-                "cut": next.seq.0, "chain": digest_hex(&published.chain),
+                "cut": next.seq.0, "chain": digest_hex(&published.chain()),
                 "menu": digest_hex(&[0; 32]), "acts": [],
                 "orders": orders, "authorizations": [], "issuance": Issuance { cursor: cursor.clone(), content: [0;32] },
             })).expect("decision"),
@@ -512,7 +496,7 @@ mod tests {
             cut: next.seq,
             schema: ECONOMIC_INLINE_SCHEMA,
             payload: serde_json::to_vec(&serde_json::json!({
-                "cut": next.seq.0, "chain": digest_hex(&published.chain),
+                "cut": next.seq.0, "chain": digest_hex(&published.chain()),
                 "menu": digest_hex(&[0; 32]), "acts": [], "orders": [], "authorizations": [],
                 "issuance": Issuance { cursor: publication.cursor.clone(), content: [1;32] },
                 "retain_grant": true, "search_interrupted": true,

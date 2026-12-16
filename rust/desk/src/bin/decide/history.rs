@@ -1,253 +1,266 @@
-//! A replica and its economic history must cross a transport gap together.
-//! The publisher checkpoint alone omits pending trials and the catalog cursor.
+//! Repair a lapped decision reader without folding any account or listing twice.
+//! Each side first follows its own linked step store. A recording supplies missing steps,
+//! including the proof that a sparse suffix really is empty, from that plane's decoder state.
 use super::{Intake, Replica, Tally, TapeReader};
 use intake::{
-    bus::{Applied, Published, Publisher},
+    bus::{
+        join::{Head, Rows},
+        Published, Publisher,
+    },
     ops::{self, LedgerReader, Steps},
+    Plane,
 };
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tape::record::Seq;
 
-/// The full fold writes its own store. A decision-only build may also read a
-/// different snapshot format if the step streams still have the same roots.
-fn stores(tape: &Path) -> io::Result<Vec<PathBuf>> {
-    let own = ops::store_dir(tape, &ops::identity());
-    let streams = ops::stream_forms();
-    let mut compatible = Vec::new();
-    for (dir, forms) in ops::stores(tape)? {
-        if forms.is_some_and(|f| streams.reads_roots(&f).is_ok()) {
-            compatible.push(dir);
-        }
-    }
-    compatible.sort_by_key(|dir| dir != &own);
-    Ok(compatible)
-}
-
-/// Acquire the new anchors before the caller drops the preceding set.
-/// An advancing ring can require several consecutive repairs before it
-/// delivers a single joined step.
-pub(super) fn hold(tape: &Path, next: u64) -> io::Result<Vec<ops::ReadAnchor>> {
+/// Lock both stores before releasing the previous set of anchors. In a sparse store the
+/// last linked record can precede the latest decision, so retain that actual predecessor.
+pub(super) fn hold(
+    tape: &Path,
+    replica: &intake::bus::join::Heads,
+) -> io::Result<Vec<ops::ReadAnchor>> {
     let mut anchors = Vec::new();
-    for dir in stores(tape)? {
-        if let Some(anchor) = ops::ReadAnchor::hold(&dir, next)? {
-            anchors.push(anchor);
+    for (plane, head) in [
+        (Plane::Catalog, replica.catalog),
+        (Plane::Custody, replica.custody),
+    ] {
+        let dir = ops::plane_dir(tape, &ops::identity(), plane);
+        if dir.is_dir() {
+            if let Some(anchor) = ops::ReadAnchor::hold(&dir, head.next)? {
+                anchors.push(anchor);
+            }
         }
     }
     Ok(anchors)
 }
 
-type Deliver<'a> = dyn FnMut(&mut Tally, [u8; 32]) -> Result<(), String> + 'a;
+type Tick<'a> = dyn FnMut() -> Result<(), String> + 'a;
 
-struct History<'a> {
-    tape: &'a Path,
-    replica: Replica,
-    tally: &'a mut Tally,
-    chain: &'a mut [u8; 32],
-    deliver: &'a mut Deliver<'a>,
+enum Source {
+    Store {
+        steps: Box<Steps>,
+        through: u64,
+    },
+    Tape {
+        reader: Box<TapeReader>,
+        publisher: Box<Publisher>,
+        through: u64,
+    },
 }
 
-impl History<'_> {
-    fn apply(&mut self, row: &Published) -> Result<(), String> {
-        let applied = Applied {
-            receipt: row.step.receipt.clone(),
-            outcome: self
-                .replica
-                .apply(&row.step)
-                .map_err(|e| format!("replica diverged: {e:?}"))?,
-            chain: row.chain,
-        };
-        self.tally.step_published(&applied, self.replica.folded())?;
-        *self.chain = row.chain;
-        Ok(())
+struct Stream<'a> {
+    tape: &'a Path,
+    dir: PathBuf,
+    plane: Plane,
+    head: Head,
+    source: Option<Source>,
+    pending: Option<Published>,
+    done: bool,
+}
+
+impl<'a> Stream<'a> {
+    fn new(tape: &'a Path, plane: Plane, head: Head) -> Self {
+        Self {
+            tape,
+            plane,
+            head,
+            dir: ops::plane_dir(tape, &ops::identity(), plane),
+            source: None,
+            pending: None,
+            done: false,
+        }
     }
 
-    // Reconstruct decoder state from a real session boundary. Never apply
-    // those receipts to the learner again. At the join, compare the full
-    // prefix digest, including any steps with no visible economic effect.
-    fn bridge_tape(&mut self, until: u64) -> Result<(), String> {
-        let next = self.replica.next();
+    fn open(&mut self, target: u64, tick: &mut Tick<'_>) -> Result<Source, String> {
+        if !self.dir.is_dir() {
+            return self.bridge(target, tick);
+        }
+        let next = self.head.next;
+        let gaps = ops::gaps(&self.dir).map_err(|e| format!("history gaps: {e}"))?;
+        if let Some(gap) = gaps.iter().find(|g| g.after < next && next <= g.resumes) {
+            return self.bridge((gap.resumes + 1).min(target), tick);
+        }
+        let through = gaps
+            .iter()
+            .filter(|g| g.after >= next)
+            .map(|g| g.after + 1)
+            .fold(target, u64::min);
+        let prior = match next { 0 => 0, _ => next - 1 };
+        let mut ledger = match LedgerReader::open_from(&self.dir, prior) {
+            Ok(reader) => reader,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return self.bridge(target, tick),
+            Err(e) => return Err(format!("open {:?} history: {e}", self.plane)),
+        };
+        // A recorded predecessor with a different chain is a conflict, not a retention gap.
+        loop {
+            let Some((entry, _)) = ledger.next_entry().map_err(|e| e.to_string())? else {
+                if ledger.at_visible_end() {
+                    return self.bridge(target, tick);
+                }
+                return Err(format!(
+                    "broken {:?} ledger at {prior}: {:?}",
+                    self.plane,
+                    ledger.ended()
+                ));
+            };
+            let cut = entry.step.cut();
+            if cut < prior {
+                tick()?;
+                continue;
+            }
+            if cut > prior {
+                return self.bridge((cut + 1).min(target), tick);
+            }
+            if next != 0 && entry.chain != self.head.chain {
+                return Err(format!("foreign {:?} predecessor at {prior}", self.plane));
+            }
+            break;
+        }
+        let steps = Steps::open_from(&self.dir, next, self.head.chain)
+            .map_err(|e| format!("link {:?} history at {next}: {e}", self.plane))?;
+        Ok(Source::Store {
+            steps: Box::new(steps),
+            through,
+        })
+    }
+
+    fn bridge(&self, through: u64, tick: &mut Tick<'_>) -> Result<Source, String> {
         let mut reader = TapeReader::open(self.tape).map_err(|e| format!("open tape: {e}"))?;
-        let dir = ops::store_dir(self.tape, &ops::identity());
-        let checkpoint = if next > 0 && dir.is_dir() {
-            ops::resume_at(&dir, Some(reader.blob_store()), next - 1)
-                .map_err(|e| format!("publisher checkpoint: {e:?}"))?
+        let next = self.head.next;
+        let checkpoint = if next > 0 && self.dir.is_dir() {
+            ops::resume_at(&self.dir, Some(reader.blob_store()), next - 1)
+                .map_err(|e| format!("history checkpoint: {e:?}"))?
         } else {
             None
         };
-        let mut publisher = if let Some(restored) = checkpoint {
-            reader = TapeReader::open_at(self.tape, Seq(restored.cut + 1))
-                .map_err(|e| format!("seek after checkpoint: {e}"))?;
-            restored.publisher
-        } else {
-            Publisher::new(Intake::exact_with_blob_store(reader.blob_store()))
-        };
-        for cut in reader.next_seq().0..until {
-            (self.deliver)(self.tally, *self.chain)?;
-            if cut == next && publisher.chain() != *self.chain {
-                return Err(format!("unlinked publisher before receipt {cut}"));
+        let mut publisher = match checkpoint {
+            Some(restored) => {
+                reader = TapeReader::open_at(self.tape, Seq(restored.publisher.taken()))
+                    .map_err(|e| format!("seek to decoder checkpoint: {e}"))?;
+                restored.publisher
             }
-            let env = reader
-                .read_next()
-                .map_err(|e| format!("read receipt {cut}: {e}"))?
-                .ok_or_else(|| format!("tape ends before receipt {cut}, need {until}"))?;
-            if env.seq.0 != cut {
-                return Err(format!(
-                    "missing receipt {cut}, tape resumes at {}",
-                    env.seq.0
-                ));
-            }
-            let row = publisher
-                .take(&env)
-                .map_err(|e| format!("publish {cut}: {e}"))?;
-            if let Some(row) = row {
-                if cut >= next {
-                    self.apply(&row)?;
-                }
-            }
-        }
-        if publisher.chain() != *self.chain || publisher.taken() != until {
-            return Err(format!("publisher and evidence differ at {until}"));
-        }
-        Ok(())
-    }
-
-    // Read up to a *linked* successor. A sparse publisher can omit receipts
-    // on this plane. Leave a step at or beyond the ring boundary to the ring.
-    fn drain(&mut self, steps: &mut Steps, target: u64) -> io::Result<bool> {
-        while self.replica.next() < target {
-            (self.deliver)(self.tally, *self.chain).map_err(io::Error::other)?;
-            let Some(row) = steps.next_step()? else {
-                if steps.at_visible_end() {
-                    return Ok(false);
-                }
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    match steps.ended() {
-                        Some(why) => why.to_owned(),
-                        None => "step reader stopped without an end".into(),
-                    },
-                ));
-            };
-            if row.step.cut() >= target {
-                return Ok(true);
-            }
-            self.apply(&row).map_err(io::Error::other)?;
-        }
-        Ok(true)
-    }
-
-    fn advance(&mut self, target: u64) -> Result<(), String> {
-        let mut reopened = None;
-        while self.replica.next() < target {
-            let next = self.replica.next();
-            let mut bridge = target;
-            let mut exhausted = false;
-            for dir in stores(self.tape).map_err(|e| format!("step stores: {e}"))? {
-                let through = match next {
-                    0 => 0,
-                    _ => next - 1,
+            None => {
+                let fold = match self.plane {
+                    Plane::Custody => Intake::custody_with_blob_store(reader.blob_store()),
+                    Plane::Catalog => Intake::exact_with_blob_store(reader.blob_store()),
+                    Plane::Market => return Err("market data has its own cursor".into()),
                 };
-                let mut ledger = LedgerReader::open_from(&dir, through)
-                    .map_err(|e| format!("ledger {}: {e}", dir.display()))?;
-                let first = match ledger.next_entry() {
-                    Ok(Some((entry, _))) => entry.step.cut(),
-                    Ok(None) if ledger.at_visible_end() => {
-                        exhausted = true;
+                Publisher::new(fold.for_plane(self.plane))
+            }
+        };
+        if publisher.fold().plane() != Some(self.plane) || publisher.taken() > next {
+            return Err("wrong plane or successor checkpoint".into());
+        }
+        while publisher.taken() < next {
+            tick()?;
+            Self::read(&mut reader, &mut publisher)?;
+        }
+        if publisher.chain() != self.head.chain {
+            return Err(format!("unlinked {:?} archive at {next}", self.plane));
+        }
+        Ok(Source::Tape {
+            reader: Box::new(reader),
+            publisher: Box::new(publisher),
+            through,
+        })
+    }
+
+    fn read(
+        reader: &mut TapeReader,
+        publisher: &mut Publisher,
+    ) -> Result<Option<Published>, String> {
+        let next = publisher.taken();
+        let env = reader
+            .read_next()
+            .map_err(|e| format!("read receipt {next}: {e}"))?
+            .ok_or_else(|| format!("missing receipt {next}"))?;
+        if env.seq.0 != next {
+            return Err(format!(
+                "history gap at {next}, tape resumes at {}",
+                env.seq.0
+            ));
+        }
+        Ok(publisher
+            .take(&env)
+            .map_err(|e| e.to_string())?
+            .map(Arc::unwrap_or_clone))
+    }
+
+    fn peek(&mut self, target: u64, tick: &mut Tick<'_>) -> Result<Option<u64>, String> {
+        while self.pending.is_none() && !self.done {
+            if self.head.next >= target {
+                self.done = true;
+                break;
+            }
+            tick()?;
+            if self.source.is_none() {
+                self.source = Some(self.open(target, tick)?);
+            }
+            let row = match self.source.as_mut().ok_or("history source missing")? {
+                Source::Store { steps, through } => {
+                    if self.head.next >= *through {
+                        self.source = None;
                         continue;
                     }
-                    Ok(None) => return Err(format!("ledger at {next}: {:?}", ledger.ended())),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(format!("read ledger at {next}: {e}")),
-                };
-                // A pruned store may still be the best suffix. Replay up to
-                // and including its first retained link, then verify that link.
-                if first > through {
-                    bridge = bridge.min(first.checked_add(1).ok_or("receipt overflow")?);
-                    continue;
-                }
-                let gaps = ops::gaps(&dir).map_err(|e| format!("store gaps: {e}"))?;
-                if let Some(gap) = gaps.iter().find(|g| g.after < next && next <= g.resumes) {
-                    bridge = bridge.min(gap.resumes.checked_add(1).ok_or("receipt overflow")?);
-                    continue;
-                }
-                let end = gaps
-                    .iter()
-                    .filter(|g| g.after >= next && g.after < target)
-                    .map(|g| g.after + 1)
-                    .fold(target, u64::min);
-                let result = match Steps::open_from(&dir, next, *self.chain) {
-                    Ok(mut steps) => self.drain(&mut steps, end),
-                    Err(e) => {
-                        // The ring may have run past even the last visible
-                        // ledger record. Distinguish that from a wrong anchor.
-                        let mut cursor = first;
-                        while cursor < through {
-                            let Some((entry, _)) =
-                                ledger.next_entry().map_err(|err| err.to_string())?
-                            else {
-                                break;
-                            };
-                            cursor = entry.step.cut();
-                        }
-                        if cursor < through && ledger.at_visible_end() {
-                            exhausted = true;
+                    match steps.next_step().map_err(|e| e.to_string())? {
+                        Some(row) => row,
+                        None if steps.at_visible_end() => {
+                            self.source = Some(self.bridge(target, tick)?);
                             continue;
                         }
-                        Err(e)
+                        None => {
+                            return Err(format!(
+                                "broken {:?} steps: {:?}",
+                                self.plane,
+                                steps.ended()
+                            ))
+                        }
                     }
+                }
+                Source::Tape {
+                    reader,
+                    publisher,
+                    through,
+                } => {
+                    if publisher.taken() >= *through {
+                        if *through == target {
+                            self.done = true;
+                        } else if self.head.next != *through {
+                            return Err(format!(
+                                "no {:?} step at recorded history anchor {through}",
+                                self.plane
+                            ));
+                        }
+                        self.source = None;
+                        continue;
+                    }
+                    let Some(row) = Self::read(reader, publisher)? else {
+                        continue;
+                    };
+                    row
+                }
+            };
+            if row.step.cut() >= target {
+                self.done = true;
+            } else {
+                self.head = Head {
+                    next: row.step.cut() + 1,
+                    chain: row.chain,
                 };
-                match result {
-                    Ok(true) if end == target => return Ok(()),
-                    Ok(true) => break,
-                    Ok(false) => exhausted = true,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => exhausted = true,
-                    Err(e)
-                        if e.kind() == io::ErrorKind::InvalidData
-                            && reopened != Some(self.replica.next()) =>
-                    {
-                        // Ledger and market streams rotate independently. Read
-                        // a fresh pair before diagnosing a persistent bad link.
-                        exhausted = true;
-                    }
-                    Err(e) => {
-                        return Err(format!(
-                            "store {} at {}: {e}",
-                            dir.display(),
-                            self.replica.next()
-                        ))
-                    }
-                }
-                if self.replica.next() != next {
-                    break;
-                }
+                self.pending = Some(row);
             }
-            if self.replica.next() != next {
-                reopened = None;
-                continue;
-            }
-            if exhausted && reopened != Some(next) {
-                reopened = Some(next);
-                continue;
-            }
-            self.bridge_tape(bridge)?;
-            if bridge == target {
-                return Ok(());
-            }
-            if self.replica.next() == next {
-                return Err(format!("missing retained anchor after {next}"));
-            }
-            reopened = None;
         }
-        Ok(())
+        Ok(self.pending.as_ref().map(|row| row.step.cut()))
     }
 }
 
 pub(super) fn advance_replica_forward(
     tape: &Path,
-    replica: Replica,
+    mut replica: Replica,
     target: u64,
     tally: &mut Tally,
     chain: &mut [u8; 32],
@@ -260,24 +273,35 @@ pub(super) fn advance_replica_forward(
             tally.cut
         ));
     }
-    let mut history = History {
-        tape,
-        replica,
-        tally,
-        chain,
-        deliver: &mut deliver,
-    };
-    history.advance(target)?;
-    let next = history.replica.next();
-    if next != history.tally.cut || next > target {
+    let heads = replica.heads();
+    let mut catalog = Stream::new(tape, Plane::Catalog, heads.catalog);
+    let mut custody = Stream::new(tape, Plane::Custody, heads.custody);
+    loop {
+        let mut tick = || deliver(tally, *chain);
+        let a = catalog.peek(target, &mut tick)?;
+        let b = custody.peek(target, &mut tick)?;
+        let Some(at) = a.into_iter().chain(b).min() else {
+            break;
+        };
+        let rows = Rows {
+            catalog: catalog.pending.take_if(|row| row.step.cut() == at),
+            custody: custody.pending.take_if(|row| row.step.cut() == at),
+        };
+        if at < start {
+            return Err(format!(
+                "unseen step at {at} before decision prefix {start}"
+            ));
+        }
+        let applied = replica
+            .apply(&rows)
+            .map_err(|e| format!("join at {at}: {e}"))?;
+        tally.step_published(&applied, replica.folded(), replica.heads())?;
+        *chain = applied.chain;
+    }
+    let next = replica.next();
+    if next != tally.cut || next > target {
         return Err(format!("unpaired evidence after recovery at {next}"));
     }
-    history.tally.gaps.push((start, next));
-    let reader = TapeReader::open(tape).map_err(|e| format!("open governing bodies: {e}"))?;
-    Ok(Replica::at(
-        history.replica.into_folded(),
-        Some(reader.blob_store()),
-        next,
-        *history.chain,
-    ))
+    tally.gaps.push((start, next));
+    Ok(replica)
 }

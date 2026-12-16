@@ -40,28 +40,56 @@ use exact::name::Agreement;
 use super::{Key, View};
 use crate::event::{scoped_key, Event};
 use crate::terms::VenueTermRule;
+use crate::custody::CatalogRetention;
 
 /// What retirement holds: the pinned, the ended not yet retired, and the retired.
 #[derive(Clone, Default)]
 pub(crate) struct Retirement {
     /// Every listing a record of our accounts or orders has named.
     pinned: BTreeSet<Key>,
+    /// First exclusive account evidence prefix for each scoped key, to distinguish
+    /// an omitted pin from one that arrived after the proof was issued.
+    private: BTreeMap<Key, u64>,
     /// Ended listings not yet retired, by the receipt that ended them.
     ended: BTreeSet<(u64, Key)>,
     /// Ended listings of an origin in custody whose accounts have not yet stated their first
     /// inventory and histories, by origin.
-    waiting: BTreeMap<String, BTreeSet<Key>>,
-    /// The receipt retirement last went through.
+    waiting: BTreeMap<String, BTreeSet<(u64, Key)>>,
+    /// A catalog and its joined reader release private-origin endings only from the same proof.
+    projected: bool,
+    covered: BTreeMap<String, u64>,
+    /// Both cursors are local to the current receipt. Checkpoints always resume
+    /// at a later receipt and must never inherit either publisher's event cache.
     swept: u64,
+    custody_receipt: Option<u64>,
     retired: BTreeSet<Key>,
     /// How many names the table held when it was last compacted ([`View::compact_names`]).
     names_kept: u64,
     /// How many listings have retired since.
     retired_since_kept: u64,
 }
-crate::encoding::record!(Retirement { pinned, ended, waiting, swept, retired, names_kept, retired_since_kept });
+crate::encoding::record!(Retirement { pinned, private, ended, waiting, projected, covered, retired, names_kept, retired_since_kept; derived swept, custody_receipt });
 
 impl Retirement {
+    pub(super) fn projects_catalog(&self) -> bool {
+        self.projected
+    }
+
+    pub(super) fn pins(&self) -> impl Iterator<Item = &Key> {
+        self.pinned.iter()
+    }
+
+    /// Union only the private key projection. An ended contract must not have been
+    /// retired in the catalog before the private history naming it was applied.
+    pub(super) fn join_pins(&mut self, custody: Self) -> Result<(), &'static str> {
+        if !custody.pinned.is_disjoint(&self.retired) {
+            return Err("custody names a retired catalog listing");
+        }
+        self.pinned.extend(custody.pinned);
+        self.private = custody.private;
+        Ok(())
+    }
+
     /// How many listings are pinned, ended and waiting, and retired.
     pub(crate) fn held(&self) -> (usize, usize, usize) {
         let waiting = self.ended.len() + self.waiting.values().map(BTreeSet::len).sum::<usize>();
@@ -70,6 +98,80 @@ impl Retirement {
 }
 
 impl View {
+    /// The independent catalog and a decision reader of that catalog share this retirement rule.
+    pub fn catalog() -> Self {
+        let mut view = Self::new();
+        view.follow_catalog();
+        view
+    }
+
+    pub fn follow_catalog(&mut self) {
+        self.retirement.projected = true;
+    }
+
+    /// A custody-only receipt can refine the payout of an account's listing.
+    /// It cannot advance the independent catalog's retirement clock or enqueue
+    /// an ending the catalog never saw.
+    pub fn custody_receipt(&mut self, at: u64) {
+        self.retirement.custody_receipt = Some(at);
+    }
+
+    /// The last exclusive ends prefix this publisher has installed.
+    pub fn certified_through(&self, origin: &str) -> Option<u64> {
+        self.retirement.covered.get(origin).copied()
+    }
+
+    /// Just the scoped keys on this origin, in canonical key order. A certificate is
+    /// self-contained, including when a consumer has crossed a checkpoint boundary.
+    pub fn retention_pins(&self, origin: &str) -> Vec<Key> {
+        self.retirement.pinned.iter()
+            .filter(|key| super::stored::registry_belongs_to(&key.0, origin))
+            .cloned().collect()
+    }
+
+    pub fn check_retention(&self, cut: u64, proof: &CatalogRetention) -> Result<(), &'static str> {
+        if proof.origin.is_empty() || proof.through == 0 || proof.through > proof.custody_cut
+            || proof.custody_cut > cut || self.certified_through(&proof.origin).is_some_and(|seen| proof.through <= seen)
+        {
+            return Err("invalid custody retirement prefix");
+        }
+        if !proof.pins.is_sorted_by(|a, b| a < b)
+            || proof.pins.iter().any(|key| key.1.is_empty()
+                || !super::stored::registry_belongs_to(&key.0, &proof.origin)
+                || self.retirement.retired.contains(key))
+        {
+            return Err("invalid custody retention keys");
+        }
+        if self.retirement.private.iter().any(|(key, &at)| {
+            at <= proof.custody_cut && super::stored::registry_belongs_to(&key.0, &proof.origin)
+                && proof.pins.binary_search(key).is_err()
+        }) {
+            return Err("custody retention proof omits an account listing");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_retention(&mut self, cut: u64, proof: &CatalogRetention) {
+        self.retirement.pinned.extend(proof.pins.iter().cloned());
+        self.retirement.covered.insert(proof.origin.clone(), proof.through);
+        // Install all pins before looking at even the first queued ending. An ending
+        // exactly at the exclusive history prefix belongs to the next certificate.
+        self.retire_ended(cut);
+        self.retirement.swept = cut;
+        if let Some(mut waiting) = self.retirement.waiting.remove(&proof.origin) {
+            let later = waiting.split_off(&(proof.through, (Vec::new(), Vec::new())));
+            if !later.is_empty() {
+                self.retirement.waiting.insert(proof.origin.clone(), later);
+            }
+            for (_, key) in waiting {
+                if !self.retirement.pinned.contains(&key) {
+                    self.retire_listing(&key);
+                }
+            }
+        }
+        self.compact_names();
+    }
+
     /// Whether `listing` ended and retired from the state: its declaration and code are no longer
     /// held, and a restatement of it changes nothing. Its outcome, the determination and lifecycle
     /// records, is still held and still refined.
@@ -92,13 +194,19 @@ impl View {
     /// Pin every listing `event` names for our accounts or orders, and note the listing it ends,
     /// unless it has already retired (a later final refining its outcome).
     pub(super) fn note_retirement(&mut self, cut: u64, event: &Event) {
-        let pinned = &mut self.retirement.pinned;
         event.pins(&mut |listing| {
-            pinned.insert(scoped_key(listing.id()));
+            let key = scoped_key(listing.id());
+            self.retirement.private.entry(key.clone()).or_insert(self.cut);
+            self.retirement.pinned.insert(key);
         });
+        if self.retirement.custody_receipt == Some(cut) {
+            return;
+        }
         if let Some(listing) = event.ends() {
             let key = scoped_key(listing.id());
-            if !self.retirement.pinned.contains(&key) && !self.retirement.retired.contains(&key) {
+            if (self.retirement.projected || !self.retirement.pinned.contains(&key))
+                && !self.retirement.retired.contains(&key)
+            {
                 self.retirement.ended.insert((cut, key));
             }
         }
@@ -118,7 +226,7 @@ impl View {
     /// pinned, whose origin is not in custody or whose origin's accounts have stated their first
     /// inventory and histories; the others of an origin in custody wait for that.
     pub(super) fn retire_ended(&mut self, cut: u64) {
-        if cut <= self.retirement.swept {
+        if cut <= self.retirement.swept || self.retirement.custody_receipt == Some(cut) {
             return;
         }
         self.retirement.swept = cut;
@@ -127,21 +235,25 @@ impl View {
                 break;
             }
             self.retirement.ended.remove(&(at, key.clone()));
-            if self.retirement.pinned.contains(&key) {
+            let pinned = self.retirement.pinned.contains(&key);
+            if pinned && !self.retirement.projected {
                 continue;
             }
-            match self.history_origin_of(&key.0) {
-                None => self.retire_listing(&key),
-                Some(origin) => {
-                    if self.accounts_stated(&origin) {
-                        self.retire_listing(&key);
-                    } else {
-                        self.retirement.waiting.entry(origin).or_default().insert(key);
-                    }
+            if let Some(origin) = self.history_origin_of(&key.0) {
+                // An unpublished private pin must not make the decision reader
+                // skip a public ending the catalog still has queued.
+                let covered = self.certified_through(&origin).is_some_and(|through| at < through)
+                    || (!self.retirement.projected && self.accounts_stated(&origin));
+                if !covered {
+                    self.retirement.waiting.entry(origin).or_default().insert((at, key));
+                    continue;
                 }
             }
+            if !pinned {
+                self.retire_listing(&key);
+            }
         }
-        if !self.retirement.waiting.is_empty() {
+        if !self.retirement.projected && !self.retirement.waiting.is_empty() {
             let ready: Vec<String> = self
                 .retirement
                 .waiting
@@ -150,7 +262,7 @@ impl View {
                 .cloned()
                 .collect();
             for origin in ready {
-                for key in self.retirement.waiting.remove(&origin).into_iter().flatten() {
+                for (_, key) in self.retirement.waiting.remove(&origin).into_iter().flatten() {
                     if !self.retirement.pinned.contains(&key) {
                         self.retire_listing(&key);
                     }
@@ -223,10 +335,8 @@ impl View {
             .cloned()
     }
 
-    /// Whether every account of `origin` has stated its first position inventory, every history
-    /// stream its cash-history terms require, and, where a keeper holds the account, its
-    /// executions: then a listing our records name is pinned.
-    fn accounts_stated(&self, origin: &str) -> bool {
+    /// Every account named by position or cash history at this origin.
+    fn history_accounts(&self, origin: &str) -> BTreeSet<&str> {
         let mut accounts: BTreeSet<&str> = self
             .account_positions
             .keys()
@@ -234,6 +344,33 @@ impl View {
             .map(|(_, account)| account.as_str())
             .collect();
         accounts.extend(self.accounts.values().filter(|ledger| ledger.origin == origin).map(|ledger| ledger.account.as_str()));
+        accounts
+    }
+
+    /// A complete walk covers the beginning of its first request, irrespective of the
+    /// later page at which it completes. A gap on any required stream removes the proof.
+    pub fn history_prefix(&self, origin: &str, coverage: impl Fn(&str, &str) -> Option<u64>) -> Option<u64> {
+        if !self.custody_only || !self.accounts_stated(origin) {
+            return None;
+        }
+        let spec = self.cash_history_spec(origin, &self.current_utc()?)?;
+        let mut through = self.cut;
+        for account in self.history_accounts(origin) {
+            let inventory = self.account_positions(origin, account)?.inventory_cut?;
+            through = through.min(inventory);
+            for stream in spec.history_streams.iter().chain(spec.position_inventory_stream.iter()) {
+                through = through.min(coverage(account, stream)?);
+            }
+            if self.designated_account(origin, account).is_some() {
+                let delivery = self.execution_delivery(origin, account)?;
+                through = through.min(delivery.window.request.seq);
+            }
+        }
+        (through != 0 && self.certified_through(origin).is_none_or(|seen| through > seen)).then_some(through)
+    }
+
+    fn accounts_stated(&self, origin: &str) -> bool {
+        let accounts = self.history_accounts(origin);
         if accounts.is_empty() {
             return false;
         }
@@ -501,5 +638,123 @@ mod tests {
         assert!(state.market.is_retired(&ours), "the market waited on the ledger's history to retire a cell");
         // An origin not in custody has no history of ours.
         assert!(state.is_retired(&public) && state.listing(&public).is_none());
+    }
+
+    #[test]
+    fn a_private_settlement_cannot_advance_the_catalog_or_replace_an_earlier_final() {
+        use crate::custody::CatalogRetention;
+        use crate::encoding::{decode_all, Encoded};
+        use crate::{Op, View};
+        let (early, late) = (kalshi("KXH-1"), kalshi("KXD-1"));
+        let mut catalog = Folded { view: View::catalog(), ..Folded::default() };
+        let mut custody = Folded::custody();
+        let mut joined = catalog.clone();
+        let compare = |public: &Folded, private: &Folded, live: &Folded| {
+            let mut outcomes = Vec::new();
+            live.joint_outcomes().unwrap().encode(&mut outcomes);
+            let restored = View::from_planes(
+                public.view.clone(), private.view.clone(), decode_all(&outcomes).unwrap(),
+            ).unwrap();
+            let mut before = Vec::new();
+            let mut after = Vec::new();
+            live.view.encode(&mut before);
+            restored.encode(&mut after);
+            assert!(before == after, "different restart at prefix {}", live.cut_u64());
+        };
+        let position = |listing: &Agreement| Event::PositionAttested {
+            origin: "kalshi".to_owned(), account: "acct".to_owned(), asset: None,
+            listing: listing.clone(), qty: Q::zero(), basis: crate::PositionBasis::default(),
+            realized_pnl: None, unrealized_pnl: None,
+        };
+        let public = [
+            (0, Event::WordStated { acting: vec!["kalshi".to_owned()] }),
+            (1, declared(&early)), (2, declared(&late)),
+        ];
+        for (cut, event) in public {
+            for state in [&mut catalog, &mut joined, &mut custody] {
+                state.apply(cut, stamp(cut), &event);
+            }
+        }
+        // Custody names the first listing before the public close and the other
+        // later, in the interval between its end and the next public receipt.
+        for (cut, event, account) in [
+            (3, position(&early), true),
+            (4, settled_at(&early, false, Q::one(), None), true),
+            (5, determined(&late, false), false),
+            (6, position(&late), true),
+            (7, settled_at(&early, false, Q::zero(), None), false),
+            (8, declared(&kalshi("KXW-1")), false),
+        ] {
+            if account {
+                joined.custody_receipt(cut);
+                custody.apply(cut, stamp(cut), &event);
+            } else {
+                catalog.apply(cut, stamp(cut), &event);
+            }
+            joined.apply(cut, stamp(cut), &event);
+            compare(&catalog, &custody, &joined);
+        }
+        let fix = joined.payout_fix(&early).unwrap();
+        assert!(fix.disputed && fix.value == Q::one());
+        assert_eq!(census(&joined, "ended_listings_waiting"), 2);
+        let proof = CatalogRetention {
+            origin: "kalshi".into(), through: 8, custody_cut: 8,
+            custody_chain: [7; 32], pins: custody.retention_pins("kalshi"),
+        };
+        let mut omitted = proof.clone();
+        omitted.pins.pop().unwrap();
+        assert!(joined.check_retention(9, &omitted).is_err());
+        for state in [&mut catalog, &mut custody, &mut joined] {
+            state.check_retention(9, &proof).unwrap();
+            state.apply_op(9, stamp(9), &Op::CatalogRetention { proof: Box::new(proof.clone()) });
+        }
+        assert_eq!(census(&joined, "ended_listings_waiting"), 0);
+        compare(&catalog, &custody, &joined);
+    }
+
+    #[test]
+    fn a_complete_history_projects_pins_before_releasing_only_earlier_endings() {
+        use crate::custody::CatalogRetention;
+        use crate::encoding::{Encoded, decode_all};
+        use crate::{Op, View};
+        let (held, paid, later) = (kalshi("KXH-1"), kalshi("KXD-1"), kalshi("KXL-1"));
+        let mut state = Folded { view: View::catalog(), ..Folded::default() };
+        state.apply(0, stamp(0), &Event::WordStated { acting: vec!["kalshi".to_owned()] });
+        for (at, listing) in [(1, &held), (2, &paid), (3, &later)] {
+            state.apply(at, stamp(at), &declared(listing));
+            state.apply(at, stamp(at), &determined(listing, false));
+        }
+        state.apply(4, stamp(4), &declared(&kalshi("KXL-2")));
+        assert_eq!(census(&state, "ended_listings_waiting"), 3);
+        let issued = CatalogRetention {
+            origin: "kalshi".into(), through: 3, custody_cut: 5,
+            custody_chain: [1; 32], pins: vec![scoped_key(held.id())],
+        };
+        let mut wrong = issued.clone();
+        wrong.pins.push(scoped_key(held.id()));
+        assert!(state.check_retention(5, &wrong).is_err());
+        assert!(state.check_retention(4, &issued).is_err());
+        assert_eq!(state.check_retention(5, &issued), Ok(()));
+        let apply = |v: &mut Folded, at: u64, proof| {
+            v.apply_op(at, stamp(at), &Op::CatalogRetention { proof: Box::new(proof) });
+        };
+        apply(&mut state, 5, issued.clone());
+        assert!(state.is_retired(&paid) && state.listing(&paid).is_none());
+        assert!(state.is_pinned(&held) && state.listing(&held).is_some());
+        assert!(!state.is_retired(&later));
+        assert_eq!(census(&state, "ended_listings_waiting"), 1);
+        let mut bytes = Vec::new();
+        state.view.encode(&mut bytes);
+        state.view = decode_all(&bytes).unwrap();
+        assert!(state.check_retention(6, &issued).is_err());
+        assert_eq!(state.certified_through("kalshi"), Some(3));
+        // A late watch is applied before the successor proof. Nothing may retire
+        // through an unobserved suffix while a keeper's walk is interrupted.
+        state.apply_op(6, stamp(6), &Op::PinListing { agreement: later.clone(), held: None });
+        let next = CatalogRetention { through: 6, custody_cut: 6, ..issued };
+        assert_eq!(state.check_retention(7, &next), Ok(()));
+        apply(&mut state, 7, next);
+        assert!(state.is_pinned(&later) && state.listing(&later).is_some());
+        assert_eq!(census(&state, "ended_listings_waiting"), 0);
     }
 }

@@ -455,12 +455,21 @@ const LISTING: u8 = b'L';
 pub(crate) struct Recorded {
     endpoints: std::collections::HashMap<Endpoint, std::collections::HashMap<Vec<u8>, [u8; 32]>>,
     listings: std::collections::HashSet<Vec<u8>>,
+    // Only for invitation discovery. Never suppress the first walk of a new process.
+    restored: std::collections::HashSet<Vec<u8>>,
 }
 
 /// A catalog endpoint: origin, channel, account.
 type Endpoint = (String, String, String);
 
 impl Recorded {
+    /// Build membership off the acquisition lock. A live page can arrive before,
+    /// during or after restoration without losing its new declarations.
+    fn seed(recorded: &Mutex<Self>, view: &view::View) {
+        let restored = view.listed_entities().collect();
+        recorded.lock().expect("recorded declarations poisoned").restored = restored;
+    }
+
     /// Whether a page `endpoint` is about to record states anything it has not recorded: an entity
     /// it has not declared, or a declaration that differs from the last it recorded. If so, what
     /// the page states becomes what the endpoint last recorded.
@@ -470,7 +479,7 @@ impl Recorded {
             return false;
         }
         for (entity, digest) in declared {
-            if entity.first() == Some(&LISTING) {
+            if entity.first() == Some(&LISTING) && !self.restored.contains(&entity) {
                 self.listings.insert(entity.clone());
             }
             recorded.insert(entity, digest);
@@ -478,12 +487,12 @@ impl Recorded {
         true
     }
 
-    /// Whether some endpoint has recorded a declaration of `listing` in this run.
+    /// Whether the restored catalog or a page captured since then declares this listing.
     pub(crate) fn holds_listing(&self, listing: &exact::name::Agreement) -> bool {
         use view::encoding::Encoded as _;
         let mut entity = vec![LISTING];
         listing.id().encode(&mut entity);
-        self.listings.contains(&entity)
+        self.listings.contains(&entity) || self.restored.contains(&entity)
     }
 }
 type MarketWriters = std::collections::HashMap<
@@ -836,6 +845,16 @@ fn run_with(
         codecs,
         stop.clone(),
     )?;
+    if began.seq.0 != 0 && config.enable_feeds {
+        // Register before any feed can start. No live socket waits on restoration.
+        // The ledger calls the read even after we drop its reply receiver.
+        let recorded = tape_sink.recorded();
+        if catalog_ledger.ask_view(began.seq, move |view| Recorded::seed(&recorded, view)).is_err() {
+            return Err(cleanup_on_startup_error(
+                handles, &stop, tape_sink, sink_handle, &writer, "catalog stopped before restart seeding".into(),
+            ));
+        }
+    }
     let stream_alloc = Arc::new(AtomicU64::new(writer.stream_id_base()));
     let rate_governor = Arc::new(governor::RateGovernor::new());
     let mut manifests: BTreeMap<String, FeedManifestSpec> = BTreeMap::new();
@@ -2033,6 +2052,37 @@ mod page_news_tests {
         let title = changed["markets"][0]["title"].as_str().unwrap().to_owned();
         changed["markets"][0]["title"] = serde_json::Value::String(format!("{title} (amended)"));
         (serde_json::to_vec(&page).unwrap(), serde_json::to_vec(&changed).unwrap())
+    }
+
+    #[test]
+    fn restored_listing_knowledge_does_not_suppress_a_new_walk_or_race_new_pages() {
+        let codecs = codec::declared().unwrap();
+        let (page, _) = pages();
+        let events = codecs.decode("kalshi", "rest/markets", "", 1, &page).unwrap();
+        let mut catalog = view::Folded::default();
+        let mut listings = Vec::new();
+        for event in &events {
+            let view::Event::ListingDeclared { listing, .. } = event else { continue };
+            listings.push(listing.clone());
+            if listings.len() == 1 {
+                catalog.apply(0, view::Stamp { wall_ns: 0, monotonic_ns: 0 }, event);
+            }
+        }
+        let first = listings.first().expect("recorded listing");
+        let mut pending = Recorded::default();
+        let endpoint: Endpoint = ("kalshi".into(), "rest/markets".into(), String::new());
+        let declarations = feeds::page_declarations(&codecs, "kalshi", "rest/markets", "", 1, &page).unwrap();
+        let others: Vec<_> = declarations.iter().filter(|(key, _)| catalog.last_declared(key).is_none())
+            .cloned().collect();
+        assert!(listings.len() > 1, "the later page adds a second native contract");
+        assert!(pending.note(endpoint.clone(), others));
+        assert!(!pending.holds_listing(first));
+        let recorded = Mutex::new(pending);
+        Recorded::seed(&recorded, &catalog);
+        let mut acquired = recorded.lock().unwrap();
+        assert!(listings.iter().all(|listing| acquired.holds_listing(listing)));
+        assert!(acquired.note(endpoint.clone(), declarations.clone()));
+        assert!(!acquired.note(endpoint, declarations));
     }
 
     /// What a catalog endpoint records depends only on what this run has recorded from it: no

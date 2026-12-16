@@ -5,7 +5,7 @@ use super::{
     format_ratio, market, parse_ratio, prediction, Follower, Ledger, Meaning, SeedEvidence,
     SeedSource, SleeveLedger, Tally, TapeReader, TermClock,
 };
-use intake::ops;
+use intake::{bus::join::{Head, Heads, Replica}, ops, Plane};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -22,7 +22,7 @@ use view::encoding::{decode_all, Encoded};
 mod pages;
 use pages::{Digest, Reader, Writer};
 
-const FORM: &str = "semarb/decision-attachment/1";
+const FORM: &str = "semarb/decision-attachment/2";
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct Identity {
@@ -37,6 +37,7 @@ struct Identity {
 
 #[derive(Serialize, Deserialize)]
 struct Root {
+    heads: Heads,
     identity: Identity,
     source: SeedSource,
     empirical: Option<String>,
@@ -80,11 +81,13 @@ impl Control {
 }
 
 struct Frozen {
+    heads: Heads,
     source: SeedSource,
     semantic_next: u64,
     parent_through_ns: Option<u64>,
     control: Control,
     market: view::Market,
+    outcomes: view::state::JointOutcomes,
     prediction: prediction::Frozen,
 }
 
@@ -103,7 +106,12 @@ impl Frozen {
         {
             return Err("unpaired receipt, market or prediction at decision checkpoint".into());
         }
+        let heads = follower.heads();
+        if tally.heads != Some(heads) || heads.next() != cut {
+            return Err("decision checkpoint has different publication heads".into());
+        }
         Ok(Self {
+            heads,
             source: SeedSource {
                 first_ns: tally.first_ns,
                 through_ns: tally.through_ns,
@@ -121,6 +129,7 @@ impl Frozen {
                 first_ns: ledger.first_ns.as_ref().map(format_ratio),
             },
             market: follower.folded().market.clone(),
+            outcomes: follower.view().joint_outcomes()?,
             prediction: tally.prediction.freeze(),
         })
     }
@@ -189,14 +198,14 @@ impl Storage {
         let mut market = Writer::new(&self.store);
         {
             let mut bytes = Vec::new();
-            frozen.market.encode(&mut bytes);
-            drop(frozen.market);
+            (frozen.market, frozen.outcomes).encode(&mut bytes);
             market.write_all(&bytes).map_err(invalid)?;
         }
         let market = market.finish().map_err(invalid)?;
         let mut prediction = Writer::new(&self.store);
         frozen.prediction.write_checkpoint(&mut prediction)?;
         let root = Root {
+            heads: frozen.heads,
             identity: self.identity(full_observations),
             source: frozen.source,
             empirical,
@@ -248,14 +257,28 @@ impl Storage {
         {
             return Err(invalid("wrong recording, release, forms, clock or empirical parent"));
         }
-        let dir = ops::store_dir(&self.tape, &root.identity.ledger);
-        let _anchor = ops::ReadAnchor::hold(&dir, source.cut).map_err(invalid)?;
-        let blobs = TapeReader::open(&self.tape).map_err(invalid)?.blob_store();
-        let opened = ops::open_at(&dir, Some(blobs), source.cut - 1, Some(&source.chain))
-            .map_err(invalid)?.ok_or_else(|| invalid("paired publisher checkpoint unavailable"))?;
-        if opened.replica.next() != source.cut || opened.replica.view().cut_u64() != source.cut {
-            return Err(invalid("publisher checkpoint does not reach the exact cut"));
+        if root.heads.next() != source.cut || root.heads.chain() != source.chain {
+            return Err(invalid("unlinked catalog and custody checkpoint"));
         }
+        let _anchors = super::history::hold(&self.tape, &root.heads).map_err(invalid)?;
+        let blobs = TapeReader::open(&self.tape).map_err(invalid)?.blob_store();
+        let open = |plane: Plane, head: Head| {
+            let dir = ops::plane_dir(&self.tape, &root.identity.ledger, plane);
+            let through = head.next.checked_sub(1).ok_or_else(|| invalid("missing publisher head"))?;
+            if !dir.is_dir() {
+                return Ok(None);
+            }
+            let Some(opened) = ops::open_at(&dir, Some(blobs.clone()), through, Some(&head.chain))
+                .map_err(invalid)? else { return Ok(None) };
+            if opened.replica.next() != head.next || opened.replica.view().cut_u64() != head.next {
+                return Err(invalid("publisher checkpoint does not reach its recorded head"));
+            }
+            Ok::<_, String>(Some(opened.replica.into_folded().view))
+        };
+        // With a more recent retention boundary the reader can still restore from the
+        // original tape and verify its empirical seed. Never mix just one side into the state.
+        let Some(catalog) = open(Plane::Catalog, root.heads.catalog)? else { return Ok(None) };
+        let Some(custody) = open(Plane::Custody, root.heads.custody)? else { return Ok(None) };
         let control: Control = serde_json::from_reader(BufReader::new(
             Reader::new(&self.store, &root.control),
         )).map_err(invalid)?;
@@ -264,19 +287,22 @@ impl Storage {
         if prediction.next() != source.cut || prediction.market_cursor() != Some(control.feed.position()) {
             return Err(invalid("prediction does not pair with market and ledger"));
         }
-        let market = {
+        let (market, outcomes) = {
             let mut bytes = Vec::new();
             Reader::new(&self.store, &root.market).read_to_end(&mut bytes).map_err(invalid)?;
-            decode_all::<view::Market>(&bytes).map_err(|e| invalid(format!("{e:?}")))?
+            decode_all::<(view::Market, view::state::JointOutcomes)>(&bytes)
+                .map_err(|e| invalid(format!("{e:?}")))?
         };
+        let view = view::View::from_planes(catalog, custody, outcomes).map_err(invalid)?;
         let feed = control.feed.attach(ring, source.cut)?;
-        let term_clock = TermClock::at(opened.replica.view());
+        let term_clock = TermClock::at(&view);
         // No partially decoded state reaches a consumer. The follower will
         // check the first unseen step's predecessor against this chain.
-        follower.resume(opened.replica);
-        *follower.market_mut() = market;
+        let joined = Replica::at(&self.tape, view::Folded { view, market }, blobs, root.heads);
+        follower.resume(joined, source.cut).map_err(|e| invalid(format!("ring join: {e:?}")))?;
+        tally.heads = Some(root.heads);
         if let Meaning::Catalog(subscription) = &mut tally.meaning {
-            subscription.observe(source.cut, source.chain);
+            subscription.observe(source.cut, root.heads.catalog.chain);
         }
         tally.reset_market = true;
         tally.semantic_next = root.semantic_next;
@@ -355,21 +381,34 @@ pub(super) fn verify_recorded_attachment(
     tally: &Tally,
     feed: &market::Feed,
 ) -> Result<(Follower, Tally, market::Feed), String> {
-    use intake::bus::{Publisher, Replica};
+    use intake::bus::join::Publishers;
     let mut raw = TapeReader::open(tape).map_err(invalid)?;
     let blobs = raw.blob_store();
-    let mut source = Publisher::new(super::Intake::exact_with_blob_store(blobs.clone()));
-    let mut publisher = ops::Store::open(tape, &ops::identity()).map_err(invalid)?;
+    let mut source = Publishers::new(blobs.clone());
+    let store = |plane| ops::Store::open_dir(&ops::plane_dir(tape, &ops::identity(), plane), 0).map_err(invalid);
+    let mut catalog = store(Plane::Catalog)?;
+    let mut custody = store(Plane::Custody)?;
+    let heads = follower.heads();
     while raw.next_seq().0 < tally.cut {
         let env = raw.read_next().map_err(invalid)?.ok_or("missing recorded receipt")?;
-        if let Some(row) = source.take(&env).map_err(invalid)? {
-            let count = ops::Counted::of(source.fold().count(), &row.step.receipt);
-            publisher.append(&row, count).map_err(invalid)?;
+        if let Some(rows) = source.take(&env).map_err(invalid)? {
+            for (row, store, publisher, head) in [
+                (rows.catalog, &mut catalog, &source.catalog, heads.catalog),
+                (rows.custody, &mut custody, &source.custody, heads.custody),
+            ] {
+                if let Some(row) = row {
+                    let count = ops::Counted::of(publisher.fold().count(), &row.step.receipt);
+                    store.append(&row, count).map_err(invalid)?;
+                    if publisher.taken() == head.next {
+                        let snapshot = publisher.snapshot().map_err(|_| invalid("missing test publisher session"))?;
+                        store.checkpoint(&publisher.chain(), &snapshot).map_err(invalid)?;
+                    }
+                }
+            }
         }
     }
+    assert_eq!(source.heads(), heads);
     assert_eq!(Some(source.chain()), follower.chain());
-    let snapshot = source.snapshot().map_err(|_| invalid("missing test publisher session"))?;
-    publisher.checkpoint(&source.chain(), &snapshot).map_err(invalid)?;
     let mut compiler = super::Compiler::default().with_bodies(Some(desk::tape_bodies(blobs.clone())));
     let now = follower.view().current_utc().ok_or("missing test clock")?;
     let bankroll = super::BankrollState::from_view(follower.folded(), &mut compiler, super::numeraire(), &now)?;
@@ -380,13 +419,19 @@ pub(super) fn verify_recorded_attachment(
     let save = |state| storage.write(state, follower.full_observations(), Some(seed.digest.clone()));
     let pin = || Frozen::pin(follower, tally, feed, &ledger);
     let restore = |from: &Storage| {
-        let mut next = Follower::attach(ring, Replica::new(Some(blobs.clone()))).map_err(invalid)?;
+        let mut next = Follower::attach(ring, Replica::new(tape, blobs.clone())).map_err(invalid)?;
         let mut state = Tally::new(Meaning::subscribe(tape)?)?;
         let (attached, opening) = from.restore(ring, &mut next, &mut state, Some(&seed))?
             .ok_or_else(|| invalid("no test attachment"))?;
         assert!(opening.opening == ledger.opening && opening.first_ns == ledger.first_ns);
         assert_eq!(state.cut, tally.cut);
         assert_eq!(next.chain(), follower.chain());
+        assert_eq!(next.heads(), follower.heads());
+        let mut joined = Vec::new();
+        let mut restored = Vec::new();
+        follower.view().encode(&mut joined);
+        next.view().encode(&mut restored);
+        assert!(joined == restored, "checkpoint and live joined views differ");
         assert_eq!(state.evidence_digest(), tally.evidence_digest());
         let mut before = Vec::new();
         let mut after = Vec::new();

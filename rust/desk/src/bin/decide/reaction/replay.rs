@@ -1,8 +1,8 @@
 //! The exact publisher and the market sockets have independent cursors.
 //! Rebuild the publication chain through the ledger cut and replay the
 //! socket records through the separately cited market frontier.
-use crate::{market, Followed, Follower, Intake, Replica, Tally, TapeReader};
-use intake::{book_cells::Replay, bus::Publisher};
+use crate::{market, Followed, Follower, Replica, Tally, TapeReader};
+use intake::{book_cells::Replay, bus::{join::Publishers, Publisher}};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -82,7 +82,7 @@ pub(crate) struct Split {
     scratch: Vec<Taken>,
     pending: BTreeMap<(u64, u64), VecDeque<Publication>>,
     remaining: BTreeMap<(u64, u64), usize>,
-    publisher: Publisher,
+    publisher: Publishers,
     lane: Arc<intake::lane::MarketLane>,
     follower: Follower,
     reader: TapeReader,
@@ -155,10 +155,9 @@ impl Split {
         let scratch = Scratch(path);
         let ring = scratch.0.join("publisher.ring");
         let reader = TapeReader::open(tape).map_err(|e| e.to_string())?;
-        let fold = Intake::exact_with_blob_store(reader.blob_store());
-        let mut publisher = Publisher::new(fold);
-        let lane = publisher.hand_market_to_lane();
-        let overlay = Overlay::open(&publisher, &lane, run, entries)?;
+        let mut publisher = Publishers::new(reader.blob_store());
+        let lane = publisher.catalog.hand_market_to_lane();
+        let overlay = Overlay::open(&publisher.catalog, &lane, run, entries)?;
         // The follower drains after every publication. Size for one complete step.
         let capacity = u64::try_from(tape::record::MAX_ENVELOPE_BYTES)
             .map_err(|_| "envelope size overflow")?
@@ -166,7 +165,7 @@ impl Split {
         publisher
             .ring(&ring, capacity, run, 0)
             .map_err(|e| e.to_string())?;
-        let follower = Follower::attach(&ring, Replica::new(Some(reader.blob_store())))
+        let follower = Follower::attach(&ring, Replica::new(tape, reader.blob_store()))
             .map_err(|e| e.to_string())?;
         Ok(Self {
             schedule,
@@ -201,9 +200,9 @@ impl Split {
                 // publications and their decoder belong to the old writer.
                 let previous = tally.prediction.market_cursor();
                 tally.prediction.replace_market(previous, *run_id)?;
-                self.publisher.take_market_back();
-                self.lane = self.publisher.hand_market_to_lane();
-                self.overlay = Overlay::open(&self.publisher, &self.lane, *run_id, self.entries)?;
+                self.publisher.catalog.take_market_back();
+                self.lane = self.publisher.catalog.hand_market_to_lane();
+                self.overlay = Overlay::open(&self.publisher.catalog, &self.lane, *run_id, self.entries)?;
                 let _ = self.follower.market_mut().retire_all();
                 tally.reset_market = true;
                 self.pending.clear();
@@ -220,13 +219,13 @@ impl Split {
             self.began = Some(*run_id);
         }
         if let Some(step) = self.publisher.take(env).map_err(|e| e.to_string())? {
-            self.lane.apply(&step.step.transition);
+            self.lane.apply(&step.step().map_err(|e| e.to_string())?.transition);
             self.stage()?;
             let Followed::Step(applied) = self.follower.poll().map_err(|e| format!("{e:?}"))?
             else {
                 return Err(format!("missing exact publication at {}", env.seq.0));
             };
-            tally.step_published(&applied, self.folded())?;
+            tally.step_published(&applied, self.folded(), self.follower.heads())?;
         }
         Ok(self.publisher.chain())
     }

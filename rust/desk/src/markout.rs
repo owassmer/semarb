@@ -1545,6 +1545,7 @@ impl Fold {
             | Op::BindEntry { .. }
             | Op::RetireKeeperStream { .. }
             | Op::HistoryRevision { .. }
+            | Op::CatalogRetention { .. }
             | Op::PinListing { .. }
             | Op::OpenSet { .. } => {}
             Op::KeeperDelivery(_) => {

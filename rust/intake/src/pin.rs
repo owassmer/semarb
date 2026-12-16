@@ -23,6 +23,15 @@ pub const FRAME_KIND_PIN_LISTING: u16 = 1;
 // classified(wire_fact): begin retaining events before the first catalog snapshot.
 pub const FRAME_KIND_WATCH: u16 = 2;
 
+// classified(wire_fact): a complete custody-history prefix and its scoped keys
+pub const FRAME_KIND_RETENTION: u16 = 3;
+
+pub fn retention(proof: &view::custody::CatalogRetention) -> Record {
+    let mut bytes = Vec::new();
+    proof.encode(&mut bytes);
+    frame(FRAME_KIND_RETENTION, bytes)
+}
+
 /// Start retaining this agreement on every replica. This confers no
 /// trading authority and contains no assertion about lifecycle or terms.
 pub fn watch(listing: &Agreement) -> Record {
@@ -155,6 +164,15 @@ pub(crate) fn accept(
         monotonic_ns: env.stamp.monotonic_ns,
     };
     match *kind {
+        FRAME_KIND_RETENTION => {
+            let proof = decode_all::<view::custody::CatalogRetention>(payload)
+                .map_err(|err| format!("malformed retention proof: {err}"))?;
+            folded.view.check_retention(env.seq.0, &proof).map_err(str::to_owned)?;
+            let op = Op::CatalogRetention { proof: Box::new(proof) };
+            folded.apply_op(env.seq.0, stamp, &op);
+            ops.push(op);
+            Ok(Vec::new())
+        }
         FRAME_KIND_WATCH => {
             let agreement: Agreement = decode_all(payload)
                 .map_err(|err| format!("malformed custody watch: {err}"))?;

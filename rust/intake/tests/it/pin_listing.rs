@@ -831,3 +831,188 @@ fn custody_takes_nothing_older_than_it_holds_from_a_pin_through_the_fold_or_the_
     assert_eq!(held_cut(&base), Some(30), "an older pin changes nothing");
     assert!(halted(&base));
 }
+
+/// Re-sequence the recorded venue extract with the same declarations as capture. Only the
+/// live lag, the appended promotion and the subsequent adversarial mutations are controlled.
+#[test]
+fn sparse_publications_join_at_the_same_receipts_and_reject_unlinked_pins() {
+    use intake::bus::join::{Chains, Follower, Head, Heads, Publishers, Replica, Rows};
+    use intake::bus::Followed;
+    use view::encoding::Encoded;
+
+    let dir = std::env::temp_dir().join(format!(
+        "sa-joined-pins-{}-{}", std::process::id(), tape::clock::now().monotonic_ns
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let ring = dir.join("desk.ring");
+    let blobs = tape::blob::BlobStore::for_tape_dir(&dir);
+    let mut source = Publishers::new(blobs.clone());
+    let mut reference = Publishers::new(blobs.clone());
+    let mut cold = Replica::new(&dir, blobs.clone());
+    let records = load_records(KALSHI_FIRST_FILL);
+    let mut events = Vec::new();
+    let mut stamp = records.first().expect("recorded extract").stamp;
+    for record in records {
+        stamp = record.stamp;
+        let opening = matches!(record.record, Record::Began { .. });
+        events.push((stamp, record.record));
+        if opening {
+            for origin in ["capture", "kalshi", "coinbase"] {
+                events.push((stamp, intake::declarations::readers(origin)));
+            }
+        }
+    }
+    // The catalog reader has already checked receipt zero when the custody
+    // reader discovers that its retained history starts after the declarations.
+    // Repairing to the later head must also match that earlier observed link.
+    {
+        use intake::{ops::plane_ring, Plane};
+        let gap_ring = dir.join("lagged.ring");
+        let mut publisher = Publishers::new(blobs.clone());
+        publisher.catalog.ring(&plane_ring(&gap_ring, Plane::Catalog), 16 << 20, 7, 0).unwrap();
+        publisher.custody.ring(&plane_ring(&gap_ring, Plane::Custody), 16 << 20, 7, 4).unwrap();
+        let mut lagged = Follower::attach(&gap_ring, Replica::new(&dir, blobs.clone())).unwrap();
+        let mut repaired = Replica::new(&dir, blobs.clone());
+        let mut foreign = Replica::new(&dir, blobs.clone());
+        for (seq, (when, record)) in (0..4).zip(&events) {
+            let env = Envelope { seq: Seq(seq), stamp: *when, record: record.clone() };
+            let mut row = publisher.take(&env).unwrap().unwrap();
+            repaired.apply(&row).unwrap();
+            if seq == 0 {
+                row.catalog.as_mut().unwrap().chain[0] ^= 1;
+            }
+            foreign.apply(&row).unwrap();
+        }
+        assert_eq!(repaired.heads(), foreign.heads());
+        assert!(matches!(lagged.poll(), Ok(Followed::Gap { from: 0, to: 4 })));
+        assert_eq!(lagged.resumes_at(), 4);
+        assert_eq!(lagged.take_replica().next(), 0);
+        assert!(matches!(lagged.resume(foreign, 4), Err(intake::bus::Stopped::Joined { cut: 1 })));
+        lagged.resume(repaired, 4).unwrap();
+        assert!(matches!(lagged.poll(), Ok(Followed::Level)));
+        let next = Envelope { seq: Seq(4), stamp, record: intake::declarations::readers("capture") };
+        publisher.take(&next).unwrap().unwrap();
+        assert!(matches!(lagged.poll(), Ok(Followed::Step(_))));
+        assert_eq!(lagged.heads(), publisher.heads());
+        publisher.catalog.pass(7);
+        assert!(matches!(lagged.poll(), Ok(Followed::Level)));
+        assert_eq!(lagged.covered(), 5);
+        publisher.custody.pass(7);
+        assert!(matches!(lagged.poll(), Ok(Followed::Level)));
+        assert_eq!(lagged.covered(), 7);
+        assert_eq!(lagged.heads(), publisher.heads());
+    }
+    source.ring(&ring, 64 << 20, 71, 0).unwrap();
+    let mut live = Follower::attach(&ring, Replica::new(&dir, blobs.clone())).unwrap();
+    let mut receipts = Chains::attach(&ring, 71).unwrap();
+    assert!(Chains::attach(&ring, 72).is_err());
+    let mut heads = Heads::default();
+    let mut shared = 0;
+    let mut public = 0;
+    let mut private = 0;
+    let mut skipped = 0;
+    let mut next = 0;
+    for (when, record) in events {
+        let env = Envelope { seq: Seq(next), stamp: when, record };
+        let earlier = heads;
+        let a = source.catalog.take(&env).unwrap();
+        assert!(matches!(live.poll(), Ok(Followed::Level)), "custody has not reached {next}");
+        assert_eq!(live.heads(), earlier);
+        let b = source.custody.take(&env).unwrap();
+        next += 1;
+        if let Some(row) = &a {
+            heads.catalog = Head { next, chain: row.chain };
+        }
+        if let Some(row) = &b {
+            heads.custody = Head { next, chain: row.chain };
+        }
+        let expected = reference.take(&env).unwrap();
+        assert_eq!(reference.heads(), heads);
+        match (a.is_some(), b.is_some()) {
+            (true, true) => shared += 1,
+            (true, false) => public += 1,
+            (false, true) => private += 1,
+            (false, false) => skipped += 1,
+        }
+        if let Some(rows) = expected {
+            let applied = match cold.apply(&rows) {
+                Ok(applied) => applied,
+                Err(e) => panic!("recorded join at {next}: {e}"),
+            };
+            let Followed::Step(followed) = live.poll().unwrap() else { panic!("missing decision prefix {next}") };
+            assert_eq!(followed.chain, applied.chain);
+            assert_eq!(live.heads(), heads);
+            assert_eq!(receipts.at(next).unwrap(), heads);
+        } else {
+            assert!(matches!(live.poll(), Ok(Followed::Level)));
+            assert_eq!(live.heads(), earlier);
+        }
+        assert_eq!(live.covered(), next);
+    }
+    eprintln!("recorded join through {next}: catalog {public}, custody {private}, both {shared}, market {skipped}");
+    assert!(shared > 0 && public > 0 && private > 0);
+    assert!(source.catalog.view().accounts().is_empty());
+    assert!(source.catalog.view().all_account_positions().is_empty());
+    assert!(!source.custody.view().accounts().is_empty());
+    let mut bytes = Vec::new();
+    let mut replay = Vec::new();
+    cold.view().encode(&mut bytes);
+    live.view().encode(&mut replay);
+    assert!(bytes == replay);
+
+    let mut selected = None;
+    for (origin, listing) in source.custody.view().unpinned_account_listings() {
+        if let Some(pin) = source.catalog.view().extract_pin_listing(&origin, &listing, heads.catalog.chain, None).unwrap() {
+            selected = Some(pin);
+            break;
+        }
+    }
+    let mut pin = selected.expect("private fill with recorded public terms");
+    pin.catalog_cut = next;
+    let env = Envelope { seq: Seq(next), stamp, record: encode_record(&pin) };
+    let rows = reference.take(&env).unwrap().unwrap();
+    let duplicate = || Rows { catalog: rows.catalog.clone(), custody: rows.custody.clone() };
+    let mut conflict = duplicate();
+    let marks = &mut conflict.custody.as_mut().unwrap().step.transition.ops;
+    let held = marks.iter_mut().find_map(|op| {
+        let Op::PinListing { held: Some(held), .. } = op else { return None };
+        Some(held)
+    }).expect("custody retained the promotion");
+    held.catalog_chain[0] ^= 1;
+    assert!(cold.apply(&conflict).is_err());
+    let mut unlinked = duplicate();
+    for row in [&mut unlinked.catalog, &mut unlinked.custody] {
+        for op in &mut row.as_mut().unwrap().step.transition.ops {
+            if let Op::PinListing { held: Some(held), .. } = op {
+                held.catalog_chain[0] ^= 1;
+            }
+        }
+    }
+    assert!(cold.apply(&unlinked).is_err());
+    let mut changed_terms = duplicate();
+    let ops = &mut changed_terms.custody.as_mut().unwrap().step.transition.ops;
+    let terms = ops.iter_mut().find(|op| matches!(op, Op::Apply { .. })).unwrap();
+    *terms = Op::Advance;
+    assert!(cold.apply(&changed_terms).is_err());
+    assert_eq!(cold.heads(), heads, "invalid projections cannot move either head");
+    cold.apply(&rows).unwrap();
+    source.custody.take(&env).unwrap();
+    assert!(matches!(live.poll(), Ok(Followed::Level)));
+    source.catalog.take(&env).unwrap();
+    assert!(matches!(live.poll(), Ok(Followed::Step(_))));
+    assert_eq!(live.heads(), cold.heads());
+    assert_eq!(receipts.at(next + 1).unwrap(), cold.heads());
+    let mut actual = Vec::new();
+    let mut restarted = Vec::new();
+    live.view().encode(&mut actual);
+    let resumed = view::View::from_planes(
+        source.catalog.into_folded().view,
+        source.custody.into_folded().view,
+        live.view().joint_outcomes().unwrap(),
+    ).unwrap();
+    resumed.check_laws().unwrap();
+    live.view().check_laws().unwrap();
+    resumed.encode(&mut restarted);
+    assert!(actual == restarted, "joined publisher checkpoints differ from live");
+    fs::remove_dir_all(dir).unwrap();
+}

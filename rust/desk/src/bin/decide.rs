@@ -32,7 +32,7 @@ use exact::{
     schema::Side,
 };
 use intake::{
-    bus::{Followed, Follower, Replica},
+    bus::{join::{Follower, Heads, Replica}, Followed},
     forecast::number as parse_ratio,
     order_wire::format_ratio,
     Fold as Intake,
@@ -559,6 +559,7 @@ use intake::execution::{Issuance, PolicyCursor};
 /// Borrowed view of `Evidence` so `live()` and `shadow()` decide with zero deep-clones of
 /// `LoweredJointRelation` (40k+ factors), `Fills`, and `Rewards`.
 struct EvidenceRef<'a> {
+    heads: Option<Heads>,
     cursor: Option<PolicyCursor>,
     selection_limit: Option<usize>,
     interrupted_branches: Vec<usize>,
@@ -591,6 +592,7 @@ impl Evidence {
             market: None,
             cut: self.cut,
             gaps: &self.gaps,
+            heads: self.heads,
             semantic_next: self.semantic_next,
             seed_digest: self.seed_digest,
             lowered: &self.lowered,
@@ -845,6 +847,13 @@ fn prepare_at(
         "semantic_next": evidence.semantic_next,
         "seed": evidence.seed_digest.map(|d| hex(&d)),
     });
+    if let Some(heads) = evidence.heads {
+        if heads.next() != cut || heads.chain() != chain {
+            return Err("decision does not name its joined ledger prefix".into());
+        }
+        ev_obj["catalog"] = json!({"next": heads.catalog.next, "chain": hex(&heads.catalog.chain)});
+        ev_obj["custody"] = json!({"next": heads.custody.next, "chain": hex(&heads.custody.chain)});
+    }
     if let Some(read) = evidence.market {
         ev_obj["market"] = serde_json::to_value(read).map_err(|e| e.to_string())?;
     }
@@ -1661,6 +1670,7 @@ fn lowered_summary(census: &Value, totals: &Totals, lowered: &LoweredJointRelati
 /// stretches of the tape they do not cover. A decision is a pure function of the view at its
 /// own cut and of this; this is a pure function of the tape through `cut` and the gaps.
 struct Evidence {
+    heads: Option<Heads>,
     cut: u64,
     /// Ring ranges recovered from durable history, without dropping their evidence.
     gaps: Vec<(u64, u64)>,
@@ -1700,6 +1710,7 @@ struct Checkpoint {
 /// The meaning fence, path-dependent observations and custody attribution
 /// paired with the local ledger. A market-only read reuses the same fence.
 struct Tally {
+    heads: Option<Heads>,
     reset_market: bool,
     meaning: Meaning,
     semantic_next: u64,
@@ -1723,6 +1734,7 @@ impl Tally {
 
     fn new(meaning: Meaning) -> Result<Self, String> {
         Ok(Self {
+            heads: None,
             reset_market: true,
             meaning,
             semantic_next: 0,
@@ -1741,7 +1753,11 @@ impl Tally {
 
     /// A previous recording seeds the new one. On restart verify the original
     /// parent, recording span and publisher chain before accepting measurements.
-    fn step_published(&mut self, applied: &intake::bus::Applied, view: &Folded) -> Result<(), String> {
+    fn step_published(&mut self, applied: &intake::bus::Applied, view: &Folded, heads: Heads) -> Result<(), String> {
+        if heads.next() != applied.outcome.cut + 1 {
+            return Err("joined receipt differs from the published cut".into());
+        }
+        self.heads = Some(heads);
         if self.cut == 0 {
             if let Some(checkpoint) = self.checkpoint.take() {
                 let Checkpoint { path, seed, .. } = &checkpoint;
@@ -1775,7 +1791,7 @@ impl Tally {
             if view.cut_u64() != self.cut {
                 return Err(format!("ledger at {}, evidence at {}", view.cut_u64(), self.cut));
             }
-            subscription.observe(self.cut, applied.chain);
+            subscription.observe(self.cut, heads.catalog.chain);
         }
         if self.checkpoint.as_ref().is_some_and(|c| c.seed.source.cut <= self.cut) {
             let Checkpoint { seed, full_observations, .. } =
@@ -1903,6 +1919,7 @@ impl Tally {
             market: None,
             cut: self.cut,
             gaps: &self.gaps,
+            heads: self.heads,
             semantic_next: self.semantic_next,
             seed_digest: self.seed_digest,
             lowered,
@@ -1929,6 +1946,7 @@ impl Tally {
         Ok(Evidence {
             cut: self.cut,
             gaps: self.gaps.clone(),
+            heads: self.heads,
             semantic_next: self.semantic_next,
             seed_digest: self.seed_digest,
             lowered,
@@ -2183,7 +2201,7 @@ fn recover_live_gap(
     chain: &mut [u8; 32],
     deliver: impl FnMut(&mut Tally, [u8; 32]) -> Result<(), String>,
 ) -> Result<(), String> {
-    *anchors = history::hold(tape, tally.cut).map_err(|e| format!("hold replay segments: {e}"))?;
+    *anchors = history::hold(tape, &follower.heads()).map_err(|e| format!("hold replay segments: {e}"))?;
     let target = follower.resumes_at();
     let replica = follower.take_replica();
     let repaired = advance_replica_forward(tape, replica, target, tally, chain, deliver)?;
@@ -2191,7 +2209,7 @@ fn recover_live_gap(
         return Err("recovery did not join the publisher at the target".into());
     }
     tally.reset_market = true;
-    follower.resume(repaired);
+    follower.resume(repaired, target).map_err(|s| format!("rejoin at {target}: {s:?}"))?;
     Ok(())
 }
 
@@ -2477,7 +2495,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let reactor = reaction::Handle::start(&tape, &ring)?;
     let mut snapshot = reactor.snapshot(&ring)?;
     let mut economic = EconomicState::default();
-    let mut follower = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
+    let mut follower = Follower::attach(&ring, Replica::new(&tape, blobs.clone()))
         .map_err(|e| format!("ring: {e}"))?;
     let mut tally = Tally::new(Meaning::subscribe(&tape)?)?;
     if state_path.exists() {
@@ -2590,15 +2608,12 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         };
         loop {
             deliver(&mut tally, chain)?;
-            if tally.cut >= published {
-                break;
-            }
             match follower
-                .poll()
+                .poll_through(published)
                 .map_err(|s| format!("ring stopped: {s:?}"))?
             {
                 Followed::Step(applied) => {
-                    tally.step_published(&applied, follower.folded())?;
+                    tally.step_published(&applied, follower.folded(), follower.heads())?;
                     anchors.clear();
                     chain = applied.chain;
                     wake.pending = true;
@@ -2967,12 +2982,14 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut recorded: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
     let mut cursor = None;
     let mut source = None;
+    let mut first_run = None;
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
     while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
         if source.is_none() {
             source = Some(tape::blob::sha256_bytes(&tape::record::encode_envelope(&env).map_err(|e| e.to_string())?));
         }
         if let Record::Began { run_id, .. } = &env.record {
+            first_run.get_or_insert(*run_id);
             cursor = Some(PolicyCursor::new(intake::execution::PolicyOwner {
                 tape: source.ok_or("missing source epoch")?, epoch: env.seq.0, run: *run_id,
             }));
@@ -3010,6 +3027,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut cited: BTreeMap<(u64, u64), Cited> = BTreeMap::new();
     let mut gaps: Vec<(u64, u64)> = Vec::new();
     let mut cited_seed: Option<Option<String>> = None;
+    let mut paired = None;
     for (&key, bytes) in &recorded {
         let cut = &key.0;
         let record: Value =
@@ -3020,6 +3038,16 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         let evidence = record
             .get("evidence")
             .ok_or_else(|| format!("the decision at {cut} cites no evidence"))?;
+        let joined = match (evidence.get("catalog"), evidence.get("custody")) {
+            (Some(_), Some(_)) => true,
+            (None, None) if evidence.get("market").is_none() => false,
+            (None, None) | (Some(_), None) | (None, Some(_)) => {
+                return Err(format!("decision at {cut} needs both publication heads"));
+            }
+        };
+        if paired.replace(joined).is_some_and(|prior| prior != joined) {
+            return Err("decision stream changed its evidence protocol".into());
+        }
         let at = evidence
             .get("cut")
             .and_then(Value::as_u64)
@@ -3107,6 +3135,10 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     }
     if split.is_some() && cited.values().any(|c| c.market.is_none()) {
         return Err("decision stream changed its publisher".into());
+    }
+    if split.is_none() && paired == Some(true) {
+        let run = first_run.ok_or("decision without a recorded run")?;
+        split = Some(reaction::replay::Split::open(&tape, run, std::iter::empty())?);
     }
     let mut read: BTreeMap<u64, Evidence> = BTreeMap::new();
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
@@ -3290,7 +3322,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use intake::bus::Publisher;
+    use intake::bus::{join::Publishers, Publisher};
     use tape::{
         clock,
         record::{Direction, Record},
@@ -3318,7 +3350,7 @@ mod tests {
         let writer = TapeWriter::open(dir, TapeConfig::unbounded())
             .map_err(|e| format!("open tape writer: {e}"))?;
         let blobs = writer.blob_store();
-        let mut publisher = Publisher::new(Intake::exact_with_blob_store(blobs.clone()));
+        let mut publisher = Publishers::new(blobs.clone());
         publisher
             .ring(&ring, 128 << 20, 1, 0)
             .map_err(|e| format!("ring: {e}"))?;
@@ -3467,7 +3499,7 @@ mod tests {
             gap_mode.map(|include_inc| if include_inc { inc_seq + 1 } else { inc_seq });
 
         // Build live view + tally (either straight from 0, or resuming past a gap skipping declarations).
-        let mut follower = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
+        let mut follower = Follower::attach(&ring, Replica::new(dir, blobs.clone()))
             .map_err(|e| format!("attach: {e}"))?;
         let mut chain = [0u8; 32];
         while let Followed::Step(applied) = follower.poll().map_err(|s| format!("poll: {s:?}"))? {
@@ -3490,7 +3522,7 @@ mod tests {
                 let mut replay_chain = [0; 32];
                 advance_replica_forward(
                     dir,
-                    Replica::new(Some(blobs.clone())),
+                    Replica::new(dir, blobs.clone()),
                     inc_seq + 1,
                     &mut restored,
                     &mut replay_chain,
@@ -3540,10 +3572,11 @@ mod tests {
             // Exercise a cold restart across a pruned prefix, a gap and
             // a writer still one receipt behind the ring. The empirical
             // checkpoint is independent of the ops retention window.
-            let mut store = intake::ops::Store::open(dir, &intake::ops::identity())
+            let catalog_dir = intake::ops::plane_dir(dir, &intake::ops::identity(), intake::Plane::Catalog);
+            let mut store = intake::ops::Store::open_dir(&catalog_dir, 0)
                 .map_err(|e| e.to_string())?;
             let mut raw = TapeReader::open(dir).map_err(|e| e.to_string())?;
-            let mut source = Publisher::new(Intake::exact_with_blob_store(blobs.clone()));
+            let mut source = Publisher::new(Intake::exact_with_blob_store(blobs.clone()).for_plane(intake::Plane::Catalog));
             let mut append = |record: bool, store: &mut intake::ops::Store| -> Result<(), String> {
                 let env = raw.read_next().map_err(|e| e.to_string())?.ok_or("missing test row")?;
                 let Some(row) = source.take(&env).map_err(|e| e.to_string())? else { return Ok(()) };
@@ -3567,11 +3600,13 @@ mod tests {
             let mut partial = Tally::reconstruct(desk::tape_bodies(blobs.clone()))?;
             let mut held = [0; 32];
             let prefix = advance_replica_forward(
-                dir, Replica::new(Some(blobs.clone())), inc_seq, &mut partial, &mut held,
+                dir, Replica::new(dir, blobs.clone()), inc_seq, &mut partial, &mut held,
                 |_, _| Ok(()),
             )?;
             held[0] ^= 1;
-            let forged = Replica::at(prefix.into_folded(), Some(blobs.clone()), inc_seq, held);
+            let mut foreign = prefix.heads();
+            foreign.catalog.chain[0] ^= 1;
+            let forged = Replica::at(dir, prefix.into_folded(), blobs.clone(), foreign);
             assert!(advance_replica_forward(dir, forged, inc_seq + 1, &mut partial, &mut held, |_, _| Ok(())).is_err());
             let mut wrong = first;
             wrong.source.chain[0] ^= 1;
@@ -3586,7 +3621,7 @@ mod tests {
             let mut repaired_chain = [0; 32];
             let replica = advance_replica_forward(
                 dir,
-                Replica::new(Some(blobs.clone())),
+                Replica::new(dir, blobs.clone()),
                 target,
                 &mut tally,
                 &mut repaired_chain,
@@ -3597,7 +3632,7 @@ mod tests {
             }
             replica
         } else {
-            Replica::new(Some(blobs.clone()))
+            Replica::new(dir, blobs.clone())
         };
         let mut f = Follower::attach(&ring, replica).map_err(|e| format!("attach: {e}"))?;
         if gap_before.is_none() {
@@ -3622,7 +3657,7 @@ mod tests {
                 restored.apply(&applied.receipt, f.folded(), &applied.outcome)?;
                 assert!(restored.apply(&applied.receipt, f.folded(), &applied.outcome).is_err());
             }
-            tally.step_published(&applied, f.folded())?;
+            tally.step_published(&applied, f.folded(), f.heads())?;
         }
         if let Some(restored) = resumed {
             let mut uninterrupted = Vec::new();
@@ -3644,7 +3679,7 @@ mod tests {
                 .map_err(|e| e.to_string())?;
             let mut sockets = intake::book_cells::Replay::new(
                 std::sync::Arc::new(cells),
-                std::sync::Arc::clone(publisher.fold().codecs()),
+                std::sync::Arc::clone(publisher.catalog.fold().codecs()),
             );
             let fixture: Value = serde_json::from_slice(include_bytes!(
                 "../../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"

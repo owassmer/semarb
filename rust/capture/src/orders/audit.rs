@@ -195,14 +195,9 @@ impl Auditor {
         Ok(())
     }
 
-    /// Reuse the ordinary exact replay until it has passed the cited cut.
-    /// A custody projection has a different digest, so it always reads
-    /// citations through its independent, forward-only exact publisher.
+    /// A decision cites both sparse publishers, independently of the auditor's
+    /// own custody or full replay. Reconstruct their exact heads from the tape.
     fn chain_at(&mut self, cut: u64) -> Result<[u8; 32], String> {
-        if !self.custody_only && self.replay.next_seq().0 <= cut {
-            self.replay_to(cut)?;
-            return Ok(self.fold.chain());
-        }
         self.decisions.at(&self.dir, self.archive.as_deref(), &self.blobs, cut)
     }
 

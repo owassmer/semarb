@@ -24,6 +24,8 @@ pub use position_law::{PositionFigure, PositionLaw};
 pub use pool::{PoolCause, Unexplained};
 mod recovery;
 mod retire;
+mod planes;
+pub use planes::JointOutcomes;
 mod stored;
 pub use recovery::{QuoteContact, QuoteExercise, held_order_client_key, CapitalRelease, ClaimCash, Resting};
 use recovery::Held;
@@ -1401,7 +1403,7 @@ pub enum SourceResolution {
 /// The operator's standing mandate: the origins the desk acts on, and where the mandate began.
 /// It states no amount. What an order may commit is what its pool holds, by
 /// [`View::check_funded`]. The latest word states the acting origins.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WordState {
     pub acting: Vec<String>,
     pub started_cut: u64,
@@ -2376,6 +2378,14 @@ impl View {
     /// a declaration would say anything this state has not already been told.
     pub fn last_declared(&self, entity: &[u8]) -> Option<&[u8; 32]> {
         self.declared.get(entity)
+    }
+
+    /// The canonical declaration keys of current listings only. A restored recorder
+    /// needs neither a resolved copy of every contract nor tombstones of retired ones.
+    pub fn listed_entities(&self) -> impl ExactSizeIterator<Item = Vec<u8>> + '_ {
+        self.listings.keys().map(|(registry, code)| {
+            crate::event::declaration_key(b'L', &Scoped::of(registry, code))
+        })
     }
 
     /// Test local declaration evidence at the paired receipt before expanding
