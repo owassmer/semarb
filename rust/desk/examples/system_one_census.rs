@@ -336,7 +336,7 @@ fn main() -> Result<(), String> {
         };
         // What one contract's award is at the stated value, by the declared program, against what
         // the venue determined it is.
-        let program = measured.normal.amount(&stated);
+        let program = measured.amount(&stated);
         let venue = fix.unit.quantity(&fix.value);
         if program == venue {
             *declared.entry("reproduced".into()).or_default() += 1;

@@ -1,0 +1,436 @@
+{
+  "xrp_ticks_ms": [
+    [
+      1797382740000,
+      "0.73655"
+    ],
+    [
+      1797382741000,
+      "0.73678"
+    ],
+    [
+      1797382742000,
+      "0.73674"
+    ],
+    [
+      1797382743000,
+      "0.73675"
+    ],
+    [
+      1797382744000,
+      "0.73678"
+    ],
+    [
+      1797382745000,
+      "0.73688"
+    ],
+    [
+      1797382746000,
+      "0.73684"
+    ],
+    [
+      1797382747000,
+      "0.73699"
+    ],
+    [
+      1797382748000,
+      "0.73719"
+    ],
+    [
+      1797382749000,
+      "0.73715"
+    ],
+    [
+      1797382750000,
+      "0.73720"
+    ],
+    [
+      1797382751000,
+      "0.73725"
+    ],
+    [
+      1797382752000,
+      "0.73727"
+    ],
+    [
+      1797382753000,
+      "0.73728"
+    ],
+    [
+      1797382754000,
+      "0.73727"
+    ],
+    [
+      1797382755000,
+      "0.73728"
+    ],
+    [
+      1797382756000,
+      "0.73734"
+    ],
+    [
+      1797382757000,
+      "0.73728"
+    ],
+    [
+      1797382758000,
+      "0.73731"
+    ],
+    [
+      1797382759000,
+      "0.73731"
+    ],
+    [
+      1797382760000,
+      "0.73724"
+    ],
+    [
+      1797382761000,
+      "0.73728"
+    ],
+    [
+      1797382762000,
+      "0.73733"
+    ],
+    [
+      1797382763000,
+      "0.73737"
+    ],
+    [
+      1797382764000,
+      "0.73736"
+    ],
+    [
+      1797382765000,
+      "0.73728"
+    ],
+    [
+      1797382766000,
+      "0.73729"
+    ],
+    [
+      1797382767000,
+      "0.73731"
+    ],
+    [
+      1797382768000,
+      "0.73731"
+    ],
+    [
+      1797382769000,
+      "0.73735"
+    ],
+    [
+      1797382770000,
+      "0.73740"
+    ],
+    [
+      1797382771000,
+      "0.73736"
+    ],
+    [
+      1797382772000,
+      "0.73746"
+    ],
+    [
+      1797382773000,
+      "0.73756"
+    ],
+    [
+      1797382774000,
+      "0.73753"
+    ],
+    [
+      1797382775000,
+      "0.73752"
+    ],
+    [
+      1797382776000,
+      "0.73753"
+    ],
+    [
+      1797382777000,
+      "0.73759"
+    ],
+    [
+      1797382778000,
+      "0.73766"
+    ],
+    [
+      1797382779000,
+      "0.73757"
+    ],
+    [
+      1797382780000,
+      "0.73755"
+    ],
+    [
+      1797382781000,
+      "0.73755"
+    ],
+    [
+      1797382782000,
+      "0.73751"
+    ],
+    [
+      1797382783000,
+      "0.73748"
+    ],
+    [
+      1797382784000,
+      "0.73744"
+    ],
+    [
+      1797382785000,
+      "0.73749"
+    ],
+    [
+      1797382786000,
+      "0.73750"
+    ],
+    [
+      1797382787000,
+      "0.73749"
+    ],
+    [
+      1797382788000,
+      "0.73763"
+    ],
+    [
+      1797382789000,
+      "0.73759"
+    ],
+    [
+      1797382790000,
+      "0.73757"
+    ],
+    [
+      1797382791000,
+      "0.73761"
+    ],
+    [
+      1797382792000,
+      "0.73759"
+    ],
+    [
+      1797382793000,
+      "0.73757"
+    ],
+    [
+      1797382794000,
+      "0.73760"
+    ],
+    [
+      1797382795000,
+      "0.73761"
+    ],
+    [
+      1797382796000,
+      "0.73757"
+    ],
+    [
+      1797382797000,
+      "0.73761"
+    ],
+    [
+      1797382798000,
+      "0.73763"
+    ],
+    [
+      1797382799000,
+      "0.73763"
+    ],
+    [
+      1797382800000,
+      "0.73771"
+    ]
+  ],
+  "kalshi_events": {
+    "events": [
+      {
+        "category": "Crypto",
+        "collateral_return_type": "DIRECNET",
+        "event_ticker": "KXXRPD-26DEC1520",
+        "exchange_index": 2,
+        "last_updated_ts": "2026-12-14T10:02:18.717017Z",
+        "markets": [
+          {
+            "can_close_early": true,
+            "close_time": "2026-12-16T01:00:00Z",
+            "created_time": "2026-12-14T10:01:55.775912Z",
+            "custom_strike": {
+              "round_digits": "4"
+            },
+            "event_ticker": "KXXRPD-26DEC1520",
+            "exchange_index": 2,
+            "expected_expiration_time": "2026-12-16T01:05:00Z",
+            "expiration_value": "0.7373",
+            "floor_strike": 0.0199,
+            "last_price_dollars": "0.0000",
+            "latest_expiration_time": "2026-12-23T01:00:00Z",
+            "market_type": "binary",
+            "no_ask_dollars": "1.0000",
+            "no_bid_dollars": "0.0000",
+            "no_sub_title": "$0.01991 or above",
+            "notional_value_dollars": "1.0000",
+            "occurrence_datetime": "2026-12-16T01:05:00Z",
+            "open_interest_fp": "0.00",
+            "open_time": "2026-12-16T00:00:00Z",
+            "previous_price_dollars": "0.0000",
+            "previous_yes_ask_dollars": "1.0000",
+            "previous_yes_bid_dollars": "0.9900",
+            "price_level_structure": "linear_cent",
+            "price_ranges": [
+              {
+                "end": "1.0000",
+                "start": "0.0000",
+                "step": "0.0100"
+              }
+            ],
+            "result": "yes",
+            "rules_primary": "If the simple average of the sixty seconds of CF Benchmarks' Ripple-Dollar Real Time Index (XRPUSD_RTI) before 8 PM EST is above 0.0199 at 8 PM EST on Dec 15, 2026, then the market resolves to Yes.",
+            "rules_secondary": "The market resolves based on a simple average of the CF Benchmarks index for the 60 seconds prior to the specified time. The price must meet the criterion at exactly the specified time on the target date. If no data is available or incomplete at the expiration time, affected strikes resolve to No. For cryptocurrencies with multiple versions, the Exchange will specify which version or ticker is being tracked. The CF Benchmarks Real-Time Index provides continuous pricing data for major cryptocurrencies.",
+            "settlement_bounds_type": "default",
+            "settlement_timer_seconds": 1800,
+            "settlement_ts": "2026-12-16T01:31:45.436423Z",
+            "settlement_value_dollars": "1.0000",
+            "status": "finalized",
+            "strike_type": "greater",
+            "ticker": "KXXRPD-26DEC1520-T0.0199",
+            "title": "Ripple price at Dec 15, 2026 at 8pm EST?",
+            "updated_time": "2026-12-16T01:31:45.820523Z",
+            "volume_24h_fp": "0.00",
+            "volume_fp": "0.00",
+            "yes_ask_dollars": "1.0000",
+            "yes_ask_size_fp": "0.00",
+            "yes_bid_dollars": "0.0000",
+            "yes_bid_size_fp": "0.00",
+            "yes_sub_title": "$0.01991 or above"
+          },
+          {
+            "can_close_early": true,
+            "close_time": "2026-12-16T01:00:00Z",
+            "created_time": "2026-12-14T10:01:55.775912Z",
+            "custom_strike": {
+              "round_digits": "4"
+            },
+            "event_ticker": "KXXRPD-26DEC1520",
+            "exchange_index": 2,
+            "expected_expiration_time": "2026-12-16T01:05:00Z",
+            "expiration_value": "0.7373",
+            "floor_strike": 0.0399,
+            "last_price_dollars": "0.0000",
+            "latest_expiration_time": "2026-12-23T01:00:00Z",
+            "market_type": "binary",
+            "no_ask_dollars": "1.0000",
+            "no_bid_dollars": "0.0000",
+            "no_sub_title": "$0.03991 or above",
+            "notional_value_dollars": "1.0000",
+            "occurrence_datetime": "2026-12-16T01:05:00Z",
+            "open_interest_fp": "0.00",
+            "open_time": "2026-12-16T00:00:00Z",
+            "previous_price_dollars": "0.0000",
+            "previous_yes_ask_dollars": "1.0000",
+            "previous_yes_bid_dollars": "0.9900",
+            "price_level_structure": "linear_cent",
+            "price_ranges": [
+              {
+                "end": "1.0000",
+                "start": "0.0000",
+                "step": "0.0100"
+              }
+            ],
+            "result": "yes",
+            "rules_primary": "If the simple average of the sixty seconds of CF Benchmarks' Ripple-Dollar Real Time Index (XRPUSD_RTI) before 8 PM EST is above 0.0399 at 8 PM EST on Dec 15, 2026, then the market resolves to Yes.",
+            "rules_secondary": "The market resolves based on a simple average of the CF Benchmarks index for the 60 seconds prior to the specified time. The price must meet the criterion at exactly the specified time on the target date. If no data is available or incomplete at the expiration time, affected strikes resolve to No. For cryptocurrencies with multiple versions, the Exchange will specify which version or ticker is being tracked. The CF Benchmarks Real-Time Index provides continuous pricing data for major cryptocurrencies.",
+            "settlement_bounds_type": "default",
+            "settlement_timer_seconds": 1800,
+            "settlement_ts": "2026-12-16T01:31:45.436423Z",
+            "settlement_value_dollars": "1.0000",
+            "status": "finalized",
+            "strike_type": "greater",
+            "ticker": "KXXRPD-26DEC1520-T0.0399",
+            "title": "Ripple price at Dec 15, 2026 at 8pm EST?",
+            "updated_time": "2026-12-16T01:31:45.820523Z",
+            "volume_24h_fp": "0.00",
+            "volume_fp": "0.00",
+            "yes_ask_dollars": "1.0000",
+            "yes_ask_size_fp": "0.00",
+            "yes_bid_dollars": "0.0000",
+            "yes_bid_size_fp": "0.00",
+            "yes_sub_title": "$0.03991 or above"
+          },
+          {
+            "can_close_early": true,
+            "close_time": "2026-12-16T01:00:00Z",
+            "created_time": "2026-12-14T10:01:55.775912Z",
+            "custom_strike": {
+              "round_digits": "4"
+            },
+            "event_ticker": "KXXRPD-26DEC1520",
+            "exchange_index": 2,
+            "expected_expiration_time": "2026-12-16T01:05:00Z",
+            "expiration_value": "0.7373",
+            "floor_strike": 0.0599,
+            "last_price_dollars": "0.0000",
+            "latest_expiration_time": "2026-12-23T01:00:00Z",
+            "market_type": "binary",
+            "no_ask_dollars": "1.0000",
+            "no_bid_dollars": "0.0000",
+            "no_sub_title": "$0.05991 or above",
+            "notional_value_dollars": "1.0000",
+            "occurrence_datetime": "2026-12-16T01:05:00Z",
+            "open_interest_fp": "0.00",
+            "open_time": "2026-12-16T00:00:00Z",
+            "previous_price_dollars": "0.0000",
+            "previous_yes_ask_dollars": "1.0000",
+            "previous_yes_bid_dollars": "0.9900",
+            "price_level_structure": "linear_cent",
+            "price_ranges": [
+              {
+                "end": "1.0000",
+                "start": "0.0000",
+                "step": "0.0100"
+              }
+            ],
+            "result": "yes",
+            "rules_primary": "If the simple average of the sixty seconds of CF Benchmarks' Ripple-Dollar Real Time Index (XRPUSD_RTI) before 8 PM EST is above 0.0599 at 8 PM EST on Dec 15, 2026, then the market resolves to Yes.",
+            "rules_secondary": "The market resolves based on a simple average of the CF Benchmarks index for the 60 seconds prior to the specified time. The price must meet the criterion at exactly the specified time on the target date. If no data is available or incomplete at the expiration time, affected strikes resolve to No. For cryptocurrencies with multiple versions, the Exchange will specify which version or ticker is being tracked. The CF Benchmarks Real-Time Index provides continuous pricing data for major cryptocurrencies.",
+            "settlement_bounds_type": "default",
+            "settlement_timer_seconds": 1800,
+            "settlement_ts": "2026-12-16T01:31:45.436423Z",
+            "settlement_value_dollars": "1.0000",
+            "status": "finalized",
+            "strike_type": "greater",
+            "ticker": "KXXRPD-26DEC1520-T0.0599",
+            "title": "Ripple price at Dec 15, 2026 at 8pm EST?",
+            "updated_time": "2026-12-16T01:31:45.820523Z",
+            "volume_24h_fp": "0.00",
+            "volume_fp": "0.00",
+            "yes_ask_dollars": "1.0000",
+            "yes_ask_size_fp": "0.00",
+            "yes_bid_dollars": "0.0000",
+            "yes_bid_size_fp": "0.00",
+            "yes_sub_title": "$0.05991 or above"
+          }
+        ],
+        "mutually_exclusive": false,
+        "product_metadata": {
+          "cadence": "hourly",
+          "competition": "XRP",
+          "competition_scope": "Hourly"
+        },
+        "series_ticker": "KXXRPD",
+        "settlement_sources": [
+          {
+            "name": "CF Benchmarks",
+            "url": "https://www.cfbenchmarks.com/data/indices/XRPUSD_RTI"
+          }
+        ],
+        "strike_date": "2026-12-16T01:00:00Z",
+        "sub_title": "On Dec 15, 2026 at 8pm EST",
+        "title": " XRP price at Dec 15, 2026 at 8pm EST?\n"
+      }
+    ]
+  }
+}

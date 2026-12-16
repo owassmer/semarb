@@ -681,7 +681,6 @@ impl WorldDomain {
                 Law::Premium { multiplier, .. } => multiplier.clone(),
                 Law::Exchange(_) => continue,
             };
-            let scaled = m.normal.scale(&qty.mul(&mult));
             let group = match self.observed_with[i] {
                 Some(f) => (Some(f), 0),
                 None => (None, i),
@@ -690,7 +689,8 @@ impl WorldDomain {
             if *dom != m.domain {
                 *dom = UnderlyingDomain::FullLine;
             }
-            legs.push(scaled);
+            // An award of several legs pays their sum: each enters the joint basis.
+            legs.extend(m.legs().map(|leg| leg.scale(&qty.mul(&mult))));
         }
         for (domain, legs) in groups.into_values() {
             let basis = joint_basis(domain, &legs);

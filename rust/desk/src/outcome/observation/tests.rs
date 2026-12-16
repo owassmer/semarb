@@ -201,7 +201,7 @@ fn every_recorded_window_mean_equals_kalshis_average() {
     let program = Program::of(&fixing(rows[100].ms)).expect("PMUS's BRTI fixing");
     assert_eq!(program.seconds, 60);
     assert_eq!(program.closure, Closure::StartClosedEndOpen);
-    assert_eq!(program.places, Some(2));
+    assert_eq!(program.rounding.map(|r| r.places), Some(2));
     let window = program.window();
     assert_eq!(window.len(), 60);
     assert_eq!(window[0], rows[100].ms - 60_000);
@@ -1664,7 +1664,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
     let other = (key.0.clone(), b"threshold".to_vec());
     // The sibling observes the same raw sample without the range's rounding.
     let mut sibling = calibrated.clone();
-    sibling.law.program.places = None;
+    sibling.law.program.rounding = None;
     joint.add(
         brti(),
         sibling,
@@ -1707,7 +1707,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
             .any(|r| r.guard == branch.guards[0] && !r.contains(&r.reference)));
     }
     let mut unrounded = calibrated.law.clone();
-    unrounded.program.places = None;
+    unrounded.program.rounding = None;
     let raw = regions::compile(
         path,
         &brti(),
@@ -3149,4 +3149,209 @@ fn index_pricing_tracks_the_issued_pdf_even_with_an_unchanged_quote() -> Result<
         }
     }
     Ok(())
+}
+
+#[test]
+fn rounding_modes_and_one_touch_inside_windows_bind_exact_ties_and_exclude_pre_window_ticks() {
+    use crate::outcome::credal::source_risk;
+    use exact::amount::NearestRule;
+    use view::terms::{FixingRounding, Operator, PublishedSeries};
+
+    let q = |s: &str| intake::forecast::number(s).unwrap();
+    let p = |code: &[u8]| (b"parameter".to_vec(), code.to_vec());
+    let name = |code: &[u8]| ParamValue::Quantity {
+        quantity: exact::name::Quantity::of(exact::name::Scoped::of(b"observation value", code)),
+    };
+    let whole_number = |n: u64| ParamValue::Scalar { value: Q::from_u64(n) };
+    let cent = Q::from_u64(1).over(Sign::Pos, &PosQ::whole(PosMag::from_u64(100).unwrap()));
+    let pub_brti = || PublishedSeries {
+        publisher: brti().publisher,
+        id: String::from_utf8(brti().id).unwrap(),
+    };
+
+    // 1. Exact half-step tie behavior across Nearest, HalfUp, and HalfEven.
+    let end = 1_797_436_800_000i64;
+    let exact_tie_val = q("42799.995");
+    let mut head = Head::new(&source_risk(1));
+    for i in 0..60i64 {
+        let ms = end - 60_000 + i * 1_000;
+        let ev = spot(ms, &exact_tie_val);
+        head.observe(&ev).unwrap();
+    }
+    let fixing_mode = |mode: &[u8], places: u64| Fixing {
+        series: pub_brti(),
+        operators: vec![
+            Operator {
+                op: (b"operator".to_vec(), b"trailing_mean".to_vec()),
+                params: [
+                    (p(b"end"), ParamValue::Instant { value: instant(end) }),
+                    (p(b"seconds"), whole_number(60)),
+                    (p(b"interval"), name(b"start_closed_end_open")),
+                ]
+                .into(),
+            },
+            Operator {
+                op: (b"operator".to_vec(), b"round".to_vec()),
+                params: [(p(b"places"), whole_number(places)), (p(b"mode"), name(mode))].into(),
+            },
+        ],
+    };
+    let k_42800 = q("42800");
+    // At exact 42799.995:
+    // - HalfUp rounds UP to 42800.00 => P(< 42800) == (0, 0).
+    let mut half_up = head.law(&fixing_mode(b"half_up", 2), &instant(end)).unwrap();
+    assert_eq!(half_up.law.program.rounding, Some(FixingRounding { places: 2, mode: NearestRule::HalfUp }));
+    assert!(half_up.recorded_below(&k_42800, true).unwrap() == (Q::zero(), Q::zero()));
+    // - HalfEven rounds 42799.995 to EVEN 42800.00 => P(< 42800) == (0, 0).
+    let half_even = head.law(&fixing_mode(b"half_even", 2), &instant(end)).unwrap();
+    assert!(half_even.recorded_below(&k_42800, true).unwrap() == (Q::zero(), Q::zero()));
+    // - Nearest leaves 42799.995 ambiguous => P(< 42800) == (0, 1).
+    let mut nearest = head.law(&fixing_mode(b"nearest", 2), &instant(end)).unwrap();
+    assert!(nearest.recorded_below(&k_42800, true).unwrap() == (Q::zero(), Q::one()));
+
+    // 2. Cross-venue Joint K on mixed rounding (Nearest 2dp vs HalfUp 2dp):
+    // both share one raw draw via Program::measurement().
+    half_up.agreement.trials = 500;
+    nearest.agreement.trials = 500;
+    let digital = |knot: Q, at: u64| ClaimRegions {
+        knots: vec![knot],
+        cells: [0, at, 1].iter().map(|&v| vec![Some(Resolution::Determined(Q::from_u64(v)))]).collect(),
+    };
+    let k_key = (b"kalshi market".to_vec(), b"KXBTCD-TIE".to_vec());
+    let p_key = (b"polymarket-us market".to_vec(), b"cpc-btc-tie".to_vec());
+    // (a) At exact tie 42799.995, Nearest + HalfUp keeps Kalshi's tie open while STILL preserving
+    // PMUS's known `1` outcome: P(PMUS = 1) > 0 (tight to 1 - error) and P(Kalshi=0, PMUS=0) <= error,
+    // while neither (0, 1) nor (1, 1) has positive forced lower bound.
+    let mut tie_mixed = Joint::default();
+    tie_mixed.add(brti(), nearest, &["kalshi".into()], k_key.clone(), digital(k_42800.sub(&cent), 0), 0.0).unwrap();
+    tie_mixed.add(brti(), half_up.clone(), &["polymarket-us".into()], p_key.clone(), digital(k_42800.clone(), 1), 0.0).unwrap();
+    let mut mixed_laws = Vec::new();
+    tie_mixed.extend(&mut mixed_laws, |reason| panic!("{reason}"));
+    let zero = Resolution::Determined(Q::zero());
+    let one = Resolution::Determined(Q::one());
+    assert!(
+        mixed_laws.iter().any(|law| matches!(
+            law,
+            CredalLaw::World { at, lower, .. }
+                if at.len() == 1 && at[0].1 == p_key && at[0].2 == one && lower.is_positive()
+        )),
+        "exact tie still asserts PMUS = 1 with positive forced mass"
+    );
+    assert!(
+        mixed_laws.iter().any(|law| matches!(
+            law,
+            CredalLaw::World { at, lower, upper }
+                if at.len() == 2 && at[0].2 == zero && at[1].2 == zero && lower.is_zero() && *upper != Q::one()
+        )),
+        "exact tie rules out (Kalshi=0, PMUS=0)"
+    );
+    assert!(
+        !mixed_laws.iter().any(|law| matches!(
+            law,
+            CredalLaw::World { at, lower, .. } if at.len() == 2 && lower.is_positive()
+        )),
+        "Kalshi's open tie must not force positive lower mass on either 2-claim outcome"
+    );
+    // (b) At the same exact tie 42799.995, two HalfUp readings resolve deterministically to (1, 1)!
+    let mut tie_half_up = Joint::default();
+    tie_half_up.add(brti(), half_up.clone(), &["kalshi".into()], k_key.clone(), digital(k_42800.sub(&cent), 0), 0.0).unwrap();
+    tie_half_up.add(brti(), half_up, &["polymarket-us".into()], p_key.clone(), digital(k_42800.clone(), 1), 0.0).unwrap();
+    let mut hu_laws = Vec::new();
+    tie_half_up.extend(&mut hu_laws, |reason| panic!("{reason}"));
+    assert!(hu_laws.iter().any(|law| matches!(
+        law,
+        CredalLaw::World { at, lower, .. }
+            if at.len() == 2 && at[0].2 == one && at[1].2 == one && lower.is_positive()
+    )), "two HalfUp readings resolve exact 42799.995 deterministically to (1, 1)");
+    // (c) Strictly above 42799.995 (at 42799.996), Nearest + HalfUp share one raw draw and force (1, 1).
+    let mut above_head = Head::new(&source_risk(1));
+    let above_val = q("42799.996");
+    for i in 0..60i64 {
+        let ms = end - 60_000 + i * 1_000;
+        above_head.observe(&spot(ms, &above_val)).unwrap();
+    }
+    let mut above_nearest = above_head.law(&fixing_mode(b"nearest", 2), &instant(end)).unwrap();
+    let mut above_hu = above_head.law(&fixing_mode(b"half_up", 2), &instant(end)).unwrap();
+    above_nearest.agreement.trials = 500;
+    above_hu.agreement.trials = 500;
+    let mut above_joint = Joint::default();
+    above_joint.add(brti(), above_nearest, &["kalshi".into()], k_key, digital(k_42800.sub(&cent), 0), 0.0).unwrap();
+    above_joint.add(brti(), above_hu, &["polymarket-us".into()], p_key, digital(k_42800, 1), 0.0).unwrap();
+    let mut above_laws = Vec::new();
+    above_joint.extend(&mut above_laws, |reason| panic!("{reason}"));
+    assert!(above_laws.iter().any(|law| matches!(
+        law,
+        CredalLaw::World { at, lower, .. }
+            if at.len() == 2 && at[0].2 == one && at[1].2 == one && lower.is_positive()
+    )), "Nearest + HalfUp above tie share one draw and force (1, 1)");
+
+    // 3. One-Touch `windows: inside`: a pre-window spike before `window_start` must NEVER
+    // trigger a touch during the first 59 seconds; only a complete 60-second trimmed window
+    // strictly inside `[window_start, window_end]` triggers `crossed`.
+    let start_ms = 1_797_400_000_000i64;
+    let end_ms = start_ms + 180_000;
+    let target = q("50000");
+    let low_px = q("49000");
+    let spike_px = q("52000");
+    let one_touch = |inside: bool| -> Fixing {
+        let mut run_params: BTreeMap<Key, ParamValue> = [
+            (p(b"start"), ParamValue::Instant { value: instant(start_ms) }),
+            (p(b"end"), ParamValue::Instant { value: instant(end_ms) }),
+            (p(b"interval"), name(b"start_closed_end_open")),
+        ]
+        .into();
+        if inside {
+            run_params.insert(p(b"windows"), name(b"inside"));
+        }
+        Fixing {
+            series: pub_brti(),
+            operators: vec![
+                Operator {
+                    op: (b"operator".to_vec(), b"trailing_mean".to_vec()),
+                    params: [
+                        (p(b"end"), ParamValue::Instant { value: instant(end_ms) }),
+                        (p(b"seconds"), whole_number(60)),
+                        (p(b"interval"), name(b"start_open_end_closed")),
+                        (p(b"trim_lower"), ParamValue::Scalar { value: q("0.2") }),
+                        (p(b"trim_upper"), ParamValue::Scalar { value: q("0.2") }),
+                    ]
+                    .into(),
+                },
+                Operator {
+                    op: (b"operator".to_vec(), b"round".to_vec()),
+                    params: [(p(b"places"), whole_number(2)), (p(b"mode"), name(b"half_up"))].into(),
+                },
+                Operator {
+                    op: (b"operator".to_vec(), b"running_max".to_vec()),
+                    params: run_params,
+                },
+            ],
+        }
+    };
+    let mut ot_head = Head::new(&source_risk(1));
+    // Feed 60 seconds BEFORE window_start at spike_px (52000), then 60 seconds INSIDE [start, start+60s) at low_px (49000).
+    for i in 0..60i64 {
+        let ms = start_ms - 60_000 + i * 1_000;
+        ot_head.observe(&spot(ms, &spike_px)).unwrap();
+    }
+    for i in 0..60i64 {
+        let ms = start_ms + i * 1_000;
+        ot_head.observe(&spot(ms, &low_px)).unwrap();
+    }
+    // At start_ms + 59s, without `windows: inside`, the pre-window spike already crossed target!
+    let at_mid = instant(start_ms + 59_000);
+    let without_inside = ot_head.law(&one_touch(false), &at_mid).unwrap();
+    assert!(without_inside.recorded_below(&target, true).unwrap() == (Q::zero(), Q::zero()), "without inside, pre-window spike crosses");
+    // With `windows: inside`, the first eligible 60s window ends at start_ms + 59s and holds ONLY
+    // the 60 low_px ticks inside [start_ms, start_ms + 59s], so target is NOT crossed!
+    let with_inside = ot_head.law(&one_touch(true), &at_mid).unwrap();
+    let (lo, hi) = with_inside.recorded_below(&target, true).unwrap();
+    assert!(hi.is_positive(), "with windows=inside, pre-window spike must not trigger a touch (got lo={}, hi={})", q_f64(&lo), q_f64(&hi));
+    // Now feed 60 seconds strictly INSIDE the window at spike_px: touch MUST cross!
+    for i in 60..120i64 {
+        let ms = start_ms + i * 1_000;
+        ot_head.observe(&spot(ms, &spike_px)).unwrap();
+    }
+    let crossed_inside = ot_head.law(&one_touch(true), &instant(start_ms + 119_000)).unwrap();
+    assert!(crossed_inside.recorded_below(&target, true).unwrap() == (Q::zero(), Q::zero()), "in-window 60s spike crosses target");
 }

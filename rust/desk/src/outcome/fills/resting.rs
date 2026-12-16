@@ -27,6 +27,8 @@ pub(super) struct Flow {
     // One key for each *resting* side. An aggressive buy consumes an ask.
     prices: BTreeMap<(String, Key, bool), BTreeMap<Price, Volume>>,
     evidence: sha2_checkpoint::Sha256,
+    /// Per-listing print counter for incremental snapshot reuse (derived, not persisted).
+    versions: BTreeMap<(String, Key), u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +79,8 @@ impl Flow {
         price.encode(&mut bytes);
         quantity.encode(&mut bytes);
         self.evidence.update(&bytes);
+        let counter = self.versions.entry((origin.to_owned(), key.clone())).or_default();
+        *counter += 1;
         let volume = self
             .prices
             .entry((origin.to_owned(), key, taker == Side::Sell))
@@ -92,13 +96,96 @@ impl Flow {
     }
 
     pub fn contact(&self, snapshot: &crate::outcome::menu::PricingSnapshot, leg: &Leg, now: view::Stamp) -> Option<Contact> {
-        let buy = leg.side == Side::Buy;
-        let prices = self
-            .prices
-            .get(&(leg.origin.clone(), leg.listing.clone(), buy))?;
         let name = (leg.origin.clone(), leg.listing.clone());
-        let cell = snapshot.index.cell(&name)?;
-        let book = cell.book.as_ref()?;
+        let (bids, asks) = book_of(snapshot, &name)?;
+        contact_of(&self.prints_of(&name), &bids, &asks, &close_of(snapshot, &name), self.clock(), leg, now)
+    }
+
+    /// The flow's clock: the current segment's first observation and the banked time.
+    pub(super) fn clock(&self) -> FlowClock {
+        FlowClock { start: self.start, banked_ns: self.banked_ns }
+    }
+
+    /// Per-listing print revision for incremental evidence snapshots.
+    pub(super) fn version(&self, name: &(String, Key)) -> Option<u64> {
+        self.versions.get(name).copied()
+    }
+
+    /// The prints counted on one listing, by resting side.
+    pub(super) fn prints_of(&self, name: &(String, Key)) -> ListingPrints {
+        let side = |buy: bool| self.prices.get(&(name.0.clone(), name.1.clone(), buy)).cloned();
+        ListingPrints { buy: side(true), sell: side(false) }
+    }
+}
+
+/// The flow's clock, as a snapshot holds it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct FlowClock {
+    start: Option<u64>,
+    banked_ns: u64,
+}
+
+/// The prints counted on one listing, by resting side.
+#[derive(Clone, Default)]
+pub(super) struct ListingPrints {
+    buy: Option<BTreeMap<Price, Volume>>,
+    sell: Option<BTreeMap<Price, Volume>>,
+}
+
+impl ListingPrints {
+    pub(super) fn any(&self) -> bool {
+        self.buy.is_some() || self.sell.is_some()
+    }
+}
+
+/// A listing's scheduled trading close, as the print flow reads it.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Close {
+    Declared(exact::instant::UtcInstant),
+    Absent,
+    Conflicting,
+}
+
+/// The listing's book levels, bids then asks, from a pricing snapshot.
+pub(super) fn book_of(
+    snapshot: &crate::outcome::menu::PricingSnapshot,
+    name: &(String, Key),
+) -> Option<(Vec<exact::schema::BookLevel>, Vec<exact::schema::BookLevel>)> {
+    let cell = snapshot.index.cell(name)?;
+    let book = cell.book.as_ref()?;
+    Some((book.bids.iter().collect(), book.asks.iter().collect()))
+}
+
+/// The listing's scheduled trading close from a pricing snapshot.
+pub(super) fn close_of(
+    snapshot: &crate::outcome::menu::PricingSnapshot,
+    name: &(String, Key),
+) -> Close {
+    let close = match snapshot.listing(name) {
+        Some(listing) => listing.scheduled_trading_close(),
+        None => view::state::ScheduledTradingClose::Absent,
+    };
+    match close {
+        view::state::ScheduledTradingClose::Declared(t) => Close::Declared(t),
+        view::state::ScheduledTradingClose::Absent => Close::Absent,
+        view::state::ScheduledTradingClose::Conflicting(_) => Close::Conflicting,
+    }
+}
+
+/// The contact rate of a resting leg at `now`, from the listing's prints, its book and close,
+/// and the flow's clock: the live flow and a cut's evidence both price through this.
+pub(super) fn contact_of(
+    prints: &ListingPrints,
+    bids: &[exact::schema::BookLevel],
+    asks: &[exact::schema::BookLevel],
+    close: &Close,
+    clock: FlowClock,
+    leg: &Leg,
+    now: view::Stamp,
+) -> Option<Contact> {
+    {
+        let buy = leg.side == Side::Buy;
+        let prices = if buy { prints.buy.as_ref() } else { prints.sell.as_ref() }?;
         let mut volume = Volume::default();
         let crosses = |price: &Q| match price.compare(&leg.limit) {
             Cmp::Less => buy,
@@ -114,7 +201,7 @@ impl Flow {
         if volume.count == 0 {
             return None;
         }
-        let ahead = if buy { &book.bids } else { &book.asks };
+        let ahead = if buy { bids } else { asks };
         let queue: f64 = ahead
             .iter()
             .take_while(|l| {
@@ -126,23 +213,17 @@ impl Flow {
             })
             .map(|l| q_f64(&l.qty))
             .sum();
-        let current = now.monotonic_ns.checked_sub(self.start?)?;
-        let elapsed = u64_to_f64(self.banked_ns.checked_add(current)?);
+        let current = now.monotonic_ns.checked_sub(clock.start?)?;
+        let elapsed = u64_to_f64(clock.banked_ns.checked_add(current)?);
         if elapsed <= 0.0 {
             return None;
         }
         // A full-fill floor uses no more future time than the flow
         // observed. Do not extrapolate today's rate to an annual expiry.
-        let close = match snapshot.listing(&name) {
-            Some(listing) => listing.scheduled_trading_close(),
-            None => view::state::ScheduledTradingClose::Absent,
-        };
         let ns = match close {
-            view::state::ScheduledTradingClose::Declared(t) => {
-                q_f64(&t.ticks_ns().to_q().sub(&Q::from_u64(now.wall_ns))).min(elapsed)
-            }
-            view::state::ScheduledTradingClose::Absent => elapsed,
-            view::state::ScheduledTradingClose::Conflicting(_) => return None,
+            Close::Declared(t) => q_f64(&t.ticks_ns().to_q().sub(&Q::from_u64(now.wall_ns))).min(elapsed),
+            Close::Absent => elapsed,
+            Close::Conflicting => return None,
         };
         if ns <= 0.0 {
             return None;
@@ -164,7 +245,7 @@ pub(super) fn floor(trials: Trials, center: f64) -> Q {
 }
 
 use crate::outcome::observation::checkpoint::record;
-record!(Flow { start, last, banked_ns, prices, evidence });
+record!(Flow { start, last, banked_ns, prices, evidence; derive versions });
 record!(Volume { count, units });
 
 #[cfg(test)]

@@ -169,6 +169,11 @@ impl BookIndex {
         self.books.get(key).map(|entry| &entry.cell)
     }
 
+    /// Every projected book key in canonical order.
+    pub(in crate::outcome) fn names(&self) -> impl Iterator<Item = &Name> + '_ {
+        self.books.keys()
+    }
+
     /// The cell of the book at `slot`.
     pub fn cell_at(&self, slot: usize) -> Option<&Arc<Cell>> {
         self.slot_names.get(&slot).and_then(|name| self.cell(name))

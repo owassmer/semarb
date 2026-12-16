@@ -111,9 +111,9 @@ pub struct Program {
     /// Its length in whole seconds.
     pub seconds: i64,
     pub closure: Closure,
-    /// Decimal places the mean is rounded to, to the nearest; none where the text states no
-    /// rounding.
-    pub places: Option<u32>,
+    /// Decimal rounding applied to the mean (`places` and tie-breaking mode); none where the
+    /// text states no rounding.
+    pub rounding: Option<view::terms::FixingRounding>,
     trim: [u64; 2],
     running: Option<(bool, i64)>,
 }
@@ -226,12 +226,8 @@ impl Program {
             return Err("trimming removes the whole fixing");
         }
         let mut ops = ops.peekable();
-        let places = if let Some(round) = ops.next_if(|op| op.op == key(b"operator", b"round")) {
-            if round.params.len() != 2 || named(param(round, b"mode")?)? != b"nearest" {
-                return Err("unsupported rounding parameters");
-            }
-            let places = whole(param(round, b"places")?)?;
-            Some(u32::try_from(places).map_err(|_| "rounding places out of range")?)
+        let rounding = if let Some(round) = ops.next_if(|op| op.op == key(b"operator", b"round")) {
+            view::terms::FixingRounding::parse(round)?
         } else {
             None
         };
@@ -246,7 +242,14 @@ impl Program {
             } else {
                 return Err("unsupported observation operator");
             };
-            if extreme.params.len() != 3 || param(extreme, b"end")? != param(mean, b"end")? {
+            // `windows: inside`: only an evaluation instant whose whole trailing window lies in the
+            // running window counts, as where only values inside a market's window count.
+            let inside = match extreme.params.get(&key(b"parameter", b"windows")) {
+                None => false,
+                Some(value) if named(value)? == b"inside" => true,
+                Some(_) => return Err("unsupported running windows"),
+            };
+            if extreme.params.len() != 3 + usize::from(inside) || param(extreme, b"end")? != param(mean, b"end")? {
                 return Err("inconsistent running window");
             }
             let ParamValue::Instant { value } = param(extreme, b"start")? else {
@@ -261,8 +264,14 @@ impl Program {
             };
             // Evaluation instants are whole UTC seconds. The extrema cache
             // indexes by the first observation of each evaluation window.
-            let first_tick =
-                first.div_euclid(1_000_000_000) + i128::from(first.rem_euclid(1_000_000_000) != 0);
+            let shift = match (inside, closure) {
+                (false, _) => 0,
+                (true, Closure::StartOpenEndClosed) => i128::from(seconds.unsigned_abs()) - 1,
+                (true, Closure::StartClosedEndOpen) => i128::from(seconds.unsigned_abs()),
+            };
+            let first_tick = first.div_euclid(1_000_000_000)
+                + i128::from(first.rem_euclid(1_000_000_000) != 0)
+                + shift;
             let last_tick = last.div_euclid(1_000_000_000);
             if first_tick > last_tick {
                 return Err("empty running window");
@@ -284,7 +293,7 @@ impl Program {
             end_ms,
             seconds,
             closure,
-            places,
+            rounding,
             trim,
             running,
         })
@@ -932,24 +941,20 @@ impl Law {
         )
     }
 
+    /// The raw mean's threshold at which `fixing < k` (`strict`) or `fixing <= k` turns, and
+    /// whether an exact tie at that threshold is excluded from the lower side (`Some(true)`
+    /// upward, `Some(false)` downward, `None` ambiguous under tie-unspecified `Nearest`).
+    pub fn boundary_tie(&self, k: &Q, strict: bool) -> Result<(Q, Option<bool>), Refusal> {
+        match self.program.rounding {
+            None => Ok((k.clone(), Some(strict))),
+            Some(round) => Ok(round.boundary(k, strict)),
+        }
+    }
+
     /// The raw mean's threshold at which `fixing < k` (`strict`) or `fixing <= k` turns: the
     /// rounding boundary below the knot's grid value, or the knot where no rounding is declared.
     pub fn boundary(&self, k: &Q, strict: bool) -> Result<Q, Refusal> {
-        let Some(places) = self.program.places else {
-            return Ok(k.clone());
-        };
-        let unit = ten_pow(places)?;
-        // The grid values of the rounded fixing are multiples of 10^-places.
-        let scaled = k.mul(&unit.to_q());
-        let floored = scaled.floored();
-        let on_grid = floored.part == exact::num::Part::Whole;
-        let below = if on_grid && strict {
-            floored.floor.to_q().sub(&Q::one())
-        } else {
-            floored.floor.to_q()
-        };
-        let half = Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(2).ok_or("two")?);
-        Ok(below.add(&half).over(Sign::Pos, &unit))
+        Ok(self.boundary_tie(k, strict)?.0)
     }
 }
 
@@ -1445,7 +1450,10 @@ impl Head {
                 end_ms: at_ms,
                 seconds: stat.seconds,
                 closure: stat.closure,
-                places: stat.places,
+                rounding: stat.places.map(|places| view::terms::FixingRounding {
+                    places,
+                    mode: exact::amount::NearestRule::TieOpen,
+                }),
                 trim: [0, 0],
                 running: None,
             };
@@ -1504,14 +1512,14 @@ impl Head {
                 ..Agreement::default()
             });
             // A statement whose rounding is not stated cannot be held to the mean exactly.
-            let Some(places) = program.places else {
+            let Some(rounding) = program.rounding else {
                 agreement.unstated += 1;
                 self.commitment.agreement(&key, agreement);
                 continue;
             };
             let (first, last) = program.window_bounds();
             let trial = agreement.last_sample_ms.is_none_or(|through| first > through);
-            let miss = u64::from(!agrees(&mean, &stated, places));
+            let miss = u64::from(!rounding.agrees(&mean, &stated));
             agreement.compared += 1;
             agreement.disagreed += miss;
             if trial {
@@ -1890,18 +1898,13 @@ fn evaluate_claim_regions(claim: &LoweredClaim) -> Result<Option<ClaimRegions>, 
 
 /// Whether a venue's statement of a mean, rounded to the nearest at `places`, is the exact mean
 /// so rounded: at a tie, either neighbour.
+#[cfg(test)]
 fn agrees(mean: &Q, stated: &Q, places: u32) -> bool {
-    let Ok(unit) = ten_pow(places) else {
-        return false;
-    };
-    let floored = mean.mul(&unit.to_q()).floored();
-    let low = floored.floor.to_q().over(Sign::Pos, &unit);
-    let high = floored.floor.to_q().add(&Q::one()).over(Sign::Pos, &unit);
-    match floored.part {
-        exact::num::Part::Whole | exact::num::Part::UnderHalf => *stated == low,
-        exact::num::Part::OverHalf => *stated == high,
-        exact::num::Part::Half => *stated == low || *stated == high,
+    view::terms::FixingRounding {
+        places,
+        mode: exact::amount::NearestRule::TieOpen,
     }
+    .agrees(mean, stated)
 }
 
 /// A law with its calibration and measurement, ready to state bounds.
@@ -1976,8 +1979,7 @@ impl Calibrated {
     /// Push the recorded variable through a whole event before applying the chance
     /// the publisher and settlement disagree. Every endpoint shares that event.
     pub(super) fn recorded_below(&self, k: &Q, strict: bool) -> Result<(Q, Q), Refusal> {
-        let c = self.law.boundary(k, strict)?;
-        let exclude_tie = self.law.program.places.is_none().then_some(strict);
+        let (c, exclude_tie) = self.law.boundary_tie(k, strict)?;
         if let Some(below) = self.statistic.crossed(&c, exclude_tie) {
             let probability = if below { Q::one() } else { Q::zero() };
             return Ok((probability.clone(), probability));
@@ -1987,15 +1989,12 @@ impl Calibrated {
             match mean.compare(&c) {
                 exact::num::Cmp::Less => (1.0, 1.0),
                 exact::num::Cmp::Greater => (0.0, 0.0),
-                exact::num::Cmp::Equal if self.law.program.places.is_none() => {
-                    if strict {
-                        (0.0, 0.0)
-                    } else {
-                        (1.0, 1.0)
-                    }
-                }
-                // Only a rounding boundary leaves either neighbour admissible.
-                exact::num::Cmp::Equal => (0.0, 1.0),
+                exact::num::Cmp::Equal => match exclude_tie {
+                    Some(true) => (0.0, 0.0),
+                    Some(false) => (1.0, 1.0),
+                    // Only a tie-unspecified rounding boundary leaves either neighbour admissible.
+                    None => (0.0, 1.0),
+                },
             }
         } else {
             let boundary = q_f64(&c);

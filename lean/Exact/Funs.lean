@@ -22,14 +22,14 @@ set_option maxRecDepth 2048
 namespace exact
 
 /-- [exact::amount::{impl core::clone::Clone for exact::amount::Rounding}::clone]:
-    Source: 'exact/src/amount.rs', lines 42:9-42:14
+    Source: 'exact/src/amount.rs', lines 43:9-43:14
     Visibility: public -/
 def amount.Rounding.Insts.CoreCloneClone.clone
   (self : amount.Rounding) : Result amount.Rounding := do
   ok self
 
 /-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::Rounding}]
-    Source: 'exact/src/amount.rs', lines 42:9-42:14 -/
+    Source: 'exact/src/amount.rs', lines 43:9-43:14 -/
 @[reducible]
 def amount.Rounding.Insts.CoreCloneClone : core.clone.Clone amount.Rounding
   := {
@@ -37,7 +37,7 @@ def amount.Rounding.Insts.CoreCloneClone : core.clone.Clone amount.Rounding
 }
 
 /-- Trait implementation: [exact::amount::{impl core::marker::Copy for exact::amount::Rounding}]
-    Source: 'exact/src/amount.rs', lines 42:16-42:20 -/
+    Source: 'exact/src/amount.rs', lines 43:16-43:20 -/
 @[reducible]
 def amount.Rounding.Insts.CoreMarkerCopy : core.marker.Copy amount.Rounding
   := {
@@ -45,7 +45,7 @@ def amount.Rounding.Insts.CoreMarkerCopy : core.marker.Copy amount.Rounding
 }
 
 /-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::Rounding> for exact::amount::Rounding}::eq]:
-    Source: 'exact/src/amount.rs', lines 42:22-42:31
+    Source: 'exact/src/amount.rs', lines 43:22-43:31
     Visibility: public -/
 def amount.Rounding.Insts.CoreCmpPartialEqRounding.eq
   (self : amount.Rounding) (other : amount.Rounding) : Result Bool := do
@@ -54,7 +54,7 @@ def amount.Rounding.Insts.CoreCmpPartialEqRounding.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::Rounding> for exact::amount::Rounding}]
-    Source: 'exact/src/amount.rs', lines 42:22-42:31 -/
+    Source: 'exact/src/amount.rs', lines 43:22-43:31 -/
 @[reducible]
 def amount.Rounding.Insts.CoreCmpPartialEqRounding : core.cmp.PartialEq
   amount.Rounding amount.Rounding := {
@@ -62,14 +62,14 @@ def amount.Rounding.Insts.CoreCmpPartialEqRounding : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::Rounding}]
-    Source: 'exact/src/amount.rs', lines 42:22-42:31 -/
+    Source: 'exact/src/amount.rs', lines 43:22-43:31 -/
 @[reducible]
 def amount.Rounding.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq amount.Rounding := {
 }
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::Rounding}]
-    Source: 'exact/src/amount.rs', lines 42:33-42:35 -/
+    Source: 'exact/src/amount.rs', lines 43:33-43:35 -/
 @[reducible]
 impl_def amount.Rounding.Insts.CoreCmpEq : core.cmp.Eq amount.Rounding := {
   partialEqInst := amount.Rounding.Insts.CoreCmpPartialEqRounding
@@ -78,7 +78,7 @@ impl_def amount.Rounding.Insts.CoreCmpEq : core.cmp.Eq amount.Rounding := {
 }
 
 /-- [exact::amount::{exact::amount::Rounding}::goes_up]:
-    Source: 'exact/src/amount.rs', lines 57:4-74:5 -/
+    Source: 'exact/src/amount.rs', lines 58:4-75:5 -/
 def amount.Rounding.goes_up
   (self : amount.Rounding) (part : num.Part) (floor_is_even : Bool) :
   Result Bool
@@ -1544,7 +1544,7 @@ def num.Int.is_even (self : num.Int) : Result Bool := do
                         num.Mag.is_even m
 
 /-- [exact::amount::{exact::amount::Rounding}::apply]:
-    Source: 'exact/src/amount.rs', lines 77:4-85:5
+    Source: 'exact/src/amount.rs', lines 78:4-86:5
     Visibility: public -/
 def amount.Rounding.apply
   (self : amount.Rounding) (quantum : num.PosQ) (x : num.Q) :
@@ -1560,78 +1560,75 @@ def amount.Rounding.apply
   let q1 ← num.Int.to_q steps
   num.Q.scaled q1 num.Sign.Pos quantum
 
-/-- [exact::amount::{impl core::clone::Clone for exact::amount::LegCombine}::clone]:
-    Source: 'exact/src/amount.rs', lines 89:9-89:14
+/-- [exact::amount::{impl core::clone::Clone for exact::amount::NearestRule}::clone]:
+    Source: 'exact/src/amount.rs', lines 92:9-92:14
     Visibility: public -/
-def amount.LegCombine.Insts.CoreCloneClone.clone
-  (self : amount.LegCombine) : Result amount.LegCombine := do
+def amount.NearestRule.Insts.CoreCloneClone.clone
+  (self : amount.NearestRule) : Result amount.NearestRule := do
   ok self
 
-/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::LegCombine}]
-    Source: 'exact/src/amount.rs', lines 89:9-89:14 -/
+/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::NearestRule}]
+    Source: 'exact/src/amount.rs', lines 92:9-92:14 -/
 @[reducible]
-def amount.LegCombine.Insts.CoreCloneClone : core.clone.Clone amount.LegCombine
-  := {
-  clone := amount.LegCombine.Insts.CoreCloneClone.clone
+def amount.NearestRule.Insts.CoreCloneClone : core.clone.Clone
+  amount.NearestRule := {
+  clone := amount.NearestRule.Insts.CoreCloneClone.clone
 }
 
-/-- Trait implementation: [exact::amount::{impl core::marker::Copy for exact::amount::LegCombine}]
-    Source: 'exact/src/amount.rs', lines 89:16-89:20 -/
+/-- Trait implementation: [exact::amount::{impl core::marker::Copy for exact::amount::NearestRule}]
+    Source: 'exact/src/amount.rs', lines 92:16-92:20 -/
 @[reducible]
-def amount.LegCombine.Insts.CoreMarkerCopy : core.marker.Copy amount.LegCombine
-  := {
-  cloneInst := amount.LegCombine.Insts.CoreCloneClone
+def amount.NearestRule.Insts.CoreMarkerCopy : core.marker.Copy
+  amount.NearestRule := {
+  cloneInst := amount.NearestRule.Insts.CoreCloneClone
 }
 
-/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::LegCombine> for exact::amount::LegCombine}::eq]:
-    Source: 'exact/src/amount.rs', lines 89:22-89:31
+/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::NearestRule> for exact::amount::NearestRule}::eq]:
+    Source: 'exact/src/amount.rs', lines 92:22-92:31
     Visibility: public -/
-def amount.LegCombine.Insts.CoreCmpPartialEqLegCombine.eq
-  (self : amount.LegCombine) (other : amount.LegCombine) : Result Bool := do
+def amount.NearestRule.Insts.CoreCmpPartialEqNearestRule.eq
+  (self : amount.NearestRule) (other : amount.NearestRule) : Result Bool := do
   let self1 := read_discriminant self
   let other1 := read_discriminant other
   ok (self1 = other1)
 
-/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::LegCombine> for exact::amount::LegCombine}]
-    Source: 'exact/src/amount.rs', lines 89:22-89:31 -/
+/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::NearestRule> for exact::amount::NearestRule}]
+    Source: 'exact/src/amount.rs', lines 92:22-92:31 -/
 @[reducible]
-def amount.LegCombine.Insts.CoreCmpPartialEqLegCombine : core.cmp.PartialEq
-  amount.LegCombine amount.LegCombine := {
-  eq := amount.LegCombine.Insts.CoreCmpPartialEqLegCombine.eq
+def amount.NearestRule.Insts.CoreCmpPartialEqNearestRule : core.cmp.PartialEq
+  amount.NearestRule amount.NearestRule := {
+  eq := amount.NearestRule.Insts.CoreCmpPartialEqNearestRule.eq
 }
 
-/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::LegCombine}]
-    Source: 'exact/src/amount.rs', lines 89:22-89:31 -/
+/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::NearestRule}]
+    Source: 'exact/src/amount.rs', lines 92:22-92:31 -/
 @[reducible]
-def amount.LegCombine.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq amount.LegCombine := {
+def amount.NearestRule.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq amount.NearestRule := {
 }
 
-/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::LegCombine}]
-    Source: 'exact/src/amount.rs', lines 89:33-89:35 -/
+/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::NearestRule}]
+    Source: 'exact/src/amount.rs', lines 92:33-92:35 -/
 @[reducible]
-impl_def amount.LegCombine.Insts.CoreCmpEq : core.cmp.Eq amount.LegCombine := {
-  partialEqInst := amount.LegCombine.Insts.CoreCmpPartialEqLegCombine
+impl_def amount.NearestRule.Insts.CoreCmpEq : core.cmp.Eq amount.NearestRule
+  := {
+  partialEqInst := amount.NearestRule.Insts.CoreCmpPartialEqNearestRule
   assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
-    amount.LegCombine.Insts.CoreCmpEq
+    amount.NearestRule.Insts.CoreCmpEq
 }
 
-/-- [exact::num::{exact::num::Q}::mul]:
-    Source: 'exact/src/num.rs', lines 1067:4-1072:5
+/-- [exact::opt::{impl core::clone::Clone for exact::opt::Opt<T>}::clone]:
+    Source: 'exact/src/opt.rs', lines 13:9-13:14
     Visibility: public -/
-def num.Q.mul (self : num.Q) (other : num.Q) : Result num.Q := do
-  match other with
-  | num.Q.Zero => ok num.Q.Zero
-  | num.Q.Of sign size => num.Q.scaled self sign size
-
-/-- [exact::num::int_over]:
-    Source: 'exact/src/num.rs', lines 896:0-904:1 -/
-def num.int_over (numer : num.Int) (denom : num.PosMag) : Result num.Q := do
-  match numer with
-  | num.Int.Zero => ok num.Q.Zero
-  | num.Int.Of sign mag =>
-    let pq ← num.PosQ.of mag denom
-    ok (num.Q.Of sign pq)
+def opt.Opt.Insts.CoreCloneClone.clone
+  {T : Type _} (corecloneCloneInst : core.clone.Clone T) (self : opt.Opt T) :
+  Result (opt.Opt T)
+  := do
+  match self with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some __self_0 =>
+    let t ← corecloneCloneInst.clone __self_0
+    ok (opt.Opt.Some t)
 
 /-- [exact::num::{impl core::clone::Clone for exact::num::PosQ}::clone]:
     Source: 'exact/src/num.rs', lines 701:9-701:14
@@ -1660,243 +1657,45 @@ def num.Q.Insts.CoreCloneClone.clone (self : num.Q) : Result num.Q := do
     let pq ← num.PosQ.Insts.CoreCloneClone.clone __self_1
     ok (num.Q.Of s pq)
 
-/-- [exact::num::{exact::num::Q}::add]:
-    Source: 'exact/src/num.rs', lines 1019:4-1050:5
+/-- [exact::amount::{impl core::clone::Clone for exact::amount::RoundingBoundary}::clone]:
+    Source: 'exact/src/amount.rs', lines 105:9-105:14
     Visibility: public -/
-def num.Q.add (self : num.Q) (other : num.Q) : Result num.Q := do
-  match self with
-  | num.Q.Zero => num.Q.Insts.CoreCloneClone.clone other
-  | num.Q.Of sign size =>
-    match other with
-    | num.Q.Zero => num.Q.Insts.CoreCloneClone.clone self
-    | num.Q.Of other_sign other_size =>
-      let left ← num.PosMag.mul size.numer other_size.denom
-      let right ← num.PosMag.mul other_size.numer size.denom
-      let common ← num.PosMag.mul size.denom other_size.denom
-      match sign with
-      | num.Sign.Pos =>
-        match other_sign with
-        | num.Sign.Pos =>
-          let m ← num.PosMag.as_mag right
-          let pm ← num.PosMag.plus left m
-          let pq ← num.PosQ.of pm common
-          ok (num.Q.Of num.Sign.Pos pq)
-        | num.Sign.Neg =>
-          let m ← num.PosMag.as_mag left
-          let m1 ← num.PosMag.as_mag right
-          let i ← num.Mag.difference m m1
-          num.int_over i common
-      | num.Sign.Neg =>
-        match other_sign with
-        | num.Sign.Pos =>
-          let m ← num.PosMag.as_mag right
-          let m1 ← num.PosMag.as_mag left
-          let i ← num.Mag.difference m m1
-          num.int_over i common
-        | num.Sign.Neg =>
-          let m ← num.PosMag.as_mag right
-          let pm ← num.PosMag.plus left m
-          let pq ← num.PosQ.of pm common
-          ok (num.Q.Of num.Sign.Neg pq)
+def amount.RoundingBoundary.Insts.CoreCloneClone.clone
+  (self : amount.RoundingBoundary) : Result amount.RoundingBoundary := do
+  let q ← num.Q.Insts.CoreCloneClone.clone self.cut
+  let o ←
+    opt.Opt.Insts.CoreCloneClone.clone core.clone.CloneBool self.tie_goes_up
+  ok { cut := q, tie_goes_up := o }
 
-/-- [exact::num::{exact::num::PosMag}::compare]:
-    Source: 'exact/src/num.rs', lines 602:4-604:5
-    Visibility: public -/
-def num.PosMag.compare
-  (self : num.PosMag) (other : num.PosMag) : Result num.Cmp := do
-  num.Mag.compare self.mag other.mag
-
-/-- [exact::num::{exact::num::PosQ}::compare]:
-    Source: 'exact/src/num.rs', lines 854:4-858:5
-    Visibility: public -/
-def num.PosQ.compare
-  (self : num.PosQ) (other : num.PosQ) : Result num.Cmp := do
-  let left ← num.PosMag.mul self.numer other.denom
-  let right ← num.PosMag.mul other.numer self.denom
-  num.PosMag.compare left right
-
-/-- [exact::num::{exact::num::Q}::compare]:
-    Source: 'exact/src/num.rs', lines 978:4-1003:5
-    Visibility: public -/
-def num.Q.compare (self : num.Q) (other : num.Q) : Result num.Cmp := do
-  match self with
-  | num.Q.Zero =>
-    match other with
-    | num.Q.Zero => ok num.Cmp.Equal
-    | num.Q.Of sign _ =>
-      match sign with
-      | num.Sign.Pos => ok num.Cmp.Less
-      | num.Sign.Neg => ok num.Cmp.Greater
-  | num.Q.Of sign size =>
-    match other with
-    | num.Q.Zero =>
-      match sign with
-      | num.Sign.Pos => ok num.Cmp.Greater
-      | num.Sign.Neg => ok num.Cmp.Less
-    | num.Q.Of other_sign other_size =>
-      match sign with
-      | num.Sign.Pos =>
-        match other_sign with
-        | num.Sign.Pos => num.PosQ.compare size other_size
-        | num.Sign.Neg => ok num.Cmp.Greater
-      | num.Sign.Neg =>
-        match other_sign with
-        | num.Sign.Pos => ok num.Cmp.Less
-        | num.Sign.Neg => num.PosQ.compare other_size size
-
-/-- [exact::num::{exact::num::Q}::max]:
-    Source: 'exact/src/num.rs', lines 1012:4-1017:5
-    Visibility: public -/
-def num.Q.max (self : num.Q) (other : num.Q) : Result num.Q := do
-  let c ← num.Q.compare self other
-  match c with
-  | num.Cmp.Less => num.Q.Insts.CoreCloneClone.clone other
-  | num.Cmp.Equal => num.Q.Insts.CoreCloneClone.clone self
-  | num.Cmp.Greater => num.Q.Insts.CoreCloneClone.clone self
-
-/-- [exact::num::{exact::num::Q}::min]:
-    Source: 'exact/src/num.rs', lines 1005:4-1010:5
-    Visibility: public -/
-def num.Q.min (self : num.Q) (other : num.Q) : Result num.Q := do
-  let c ← num.Q.compare self other
-  match c with
-  | num.Cmp.Less => num.Q.Insts.CoreCloneClone.clone self
-  | num.Cmp.Equal => num.Q.Insts.CoreCloneClone.clone self
-  | num.Cmp.Greater => num.Q.Insts.CoreCloneClone.clone other
-
-/-- [exact::amount::{exact::amount::LegCombine}::step]:
-    Source: 'exact/src/amount.rs', lines 98:4-105:5
-    Visibility: public -/
-def amount.LegCombine.step
-  (self : amount.LegCombine) (acc : num.Q) (x : num.Q) : Result num.Q := do
-  match self with
-  | amount.LegCombine.Sum => num.Q.add acc x
-  | amount.LegCombine.Product => num.Q.mul acc x
-  | amount.LegCombine.Least => num.Q.min acc x
-  | amount.LegCombine.Greatest => num.Q.max acc x
-
-/-- [exact::amount::{exact::amount::LegCombine}::fold]: loop body 0:
-    Source: 'exact/src/amount.rs', lines 114:8-117:9
-    Visibility: public -/
-@[rust_loop_body]
-def amount.LegCombine.fold_loop.body
-  (self : amount.LegCombine) (items : Slice num.Q) (acc : num.Q)
-  (i : Std.Usize) :
-  Result (ControlFlow (num.Q × Std.Usize) num.Q)
-  := do
-  let i1 := Slice.len items
-  if i < i1
-  then
-    let q ← Slice.index_usize items i
-    let acc1 ← amount.LegCombine.step self acc q
-    let i2 ← i + 1#usize
-    ok (cont (acc1, i2))
-  else ok (done acc)
-
-/-- [exact::amount::{exact::amount::LegCombine}::fold]: loop 0:
-    Source: 'exact/src/amount.rs', lines 114:8-117:9
-    Visibility: public -/
-@[rust_loop]
-def amount.LegCombine.fold_loop
-  (self : amount.LegCombine) (items : Slice num.Q) (acc : num.Q)
-  (i : Std.Usize) :
-  Result num.Q
-  := do
-  loop
-    (fun (acc1, i1) => amount.LegCombine.fold_loop.body self items acc1 i1)
-    (acc, i)
-
-/-- [exact::amount::{exact::amount::LegCombine}::fold]:
-    Source: 'exact/src/amount.rs', lines 108:4-119:5
-    Visibility: public -/
-def amount.LegCombine.fold
-  (self : amount.LegCombine) (empty_value : num.Q) (items : Slice num.Q) :
-  Result num.Q
-  := do
-  let b ← core.slice.Slice.is_empty items
-  if b
-  then num.Q.Insts.CoreCloneClone.clone empty_value
-  else
-    let q ← Slice.index_usize items 0#usize
-    let acc ← num.Q.Insts.CoreCloneClone.clone q
-    amount.LegCombine.fold_loop self items acc 1#usize
-
-/-- [exact::amount::{impl core::clone::Clone for exact::amount::ScalarExpr<I>}::clone]:
-    Source: 'exact/src/amount.rs', lines 133:9-133:14
-    Visibility: public -/
-def amount.ScalarExpr.Insts.CoreCloneClone.clone
-  {I : Type _} (corecloneCloneInst : core.clone.Clone I)
-  (self : amount.ScalarExpr I) :
-  Result (amount.ScalarExpr I)
-  := do
-  match self with
-  | amount.ScalarExpr.Const __self_0 =>
-    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
-    ok (amount.ScalarExpr.Const q)
-  | amount.ScalarExpr.Input __self_0 =>
-    let t ← corecloneCloneInst.clone __self_0
-    ok (amount.ScalarExpr.Input t)
-  | amount.ScalarExpr.Add __self_0 __self_1 =>
-    let se ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
-    let se1 ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
-    ok (amount.ScalarExpr.Add se se1)
-  | amount.ScalarExpr.Mul __self_0 __self_1 =>
-    let se ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
-    let se1 ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
-    ok (amount.ScalarExpr.Mul se se1)
-  | amount.ScalarExpr.Neg __self_0 =>
-    let se ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
-    ok (amount.ScalarExpr.Neg se)
-  | amount.ScalarExpr.DivOr __self_0 __self_1 __self_2 =>
-    let se ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
-    let se1 ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
-    let se2 ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_2
-    ok (amount.ScalarExpr.DivOr se se1 se2)
-  | amount.ScalarExpr.Least __self_0 __self_1 =>
-    let se ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
-    let se1 ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
-    ok (amount.ScalarExpr.Least se se1)
-  | amount.ScalarExpr.Greatest __self_0 __self_1 =>
-    let se ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
-    let se1 ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
-    ok (amount.ScalarExpr.Greatest se se1)
-  | amount.ScalarExpr.IfLe __self_0 __self_1 __self_2 __self_3 =>
-    let se ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
-    let se1 ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
-    let se2 ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_2
-    let se3 ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_3
-    ok (amount.ScalarExpr.IfLe se se1 se2 se3)
-  | amount.ScalarExpr.Round __self_0 __self_1 __self_2 =>
-    let r ← amount.Rounding.Insts.CoreCloneClone.clone __self_0
-    let pq ← num.PosQ.Insts.CoreCloneClone.clone __self_1
-    let se ←
-      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_2
-    ok (amount.ScalarExpr.Round r pq se)
-partial_fixpoint
-
-/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::ScalarExpr<I>}]
-    Source: 'exact/src/amount.rs', lines 133:9-133:14 -/
+/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::RoundingBoundary}]
+    Source: 'exact/src/amount.rs', lines 105:9-105:14 -/
 @[reducible]
-def amount.ScalarExpr.Insts.CoreCloneClone {I : Type _} (corecloneCloneInst :
-  core.clone.Clone I) : core.clone.Clone (amount.ScalarExpr I) := {
-  clone := amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst
+def amount.RoundingBoundary.Insts.CoreCloneClone : core.clone.Clone
+  amount.RoundingBoundary := {
+  clone := amount.RoundingBoundary.Insts.CoreCloneClone.clone
 }
+
+/-- [exact::opt::{impl core::cmp::PartialEq<exact::opt::Opt<T>> for exact::opt::Opt<T>}::eq]:
+    Source: 'exact/src/opt.rs', lines 13:16-13:25
+    Visibility: public -/
+def opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+  {T : Type _} (corecmpPartialEqInst : core.cmp.PartialEq T T)
+  (self : opt.Opt T) (other : opt.Opt T) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | opt.Opt.None => ok true
+    | opt.Opt.Some __self_0 =>
+      match other with
+      | opt.Opt.None => ok true
+      | opt.Opt.Some __arg1_0 =>
+        core.cmp.impls.PartialEqShared.eq corecmpPartialEqInst __self_0
+          __arg1_0
+  else ok false
 
 /-- [exact::num::{impl core::cmp::PartialEq<exact::num::Limbs> for exact::num::Limbs}::eq]:
     Source: 'exact/src/num.rs', lines 114:16-114:25
@@ -1999,6 +1798,78 @@ def num.Q.Insts.CoreCmpPartialEqQ.eq
         else ok false
   else ok false
 
+/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::RoundingBoundary> for exact::amount::RoundingBoundary}::eq]:
+    Source: 'exact/src/amount.rs', lines 105:16-105:25
+    Visibility: public -/
+def amount.RoundingBoundary.Insts.CoreCmpPartialEqRoundingBoundary.eq
+  (self : amount.RoundingBoundary) (other : amount.RoundingBoundary) :
+  Result Bool
+  := do
+  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.cut other.cut
+  if b
+  then
+    opt.Opt.Insts.CoreCmpPartialEqOpt.eq core.cmp.PartialEqBool
+      self.tie_goes_up other.tie_goes_up
+  else ok false
+
+/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::RoundingBoundary> for exact::amount::RoundingBoundary}]
+    Source: 'exact/src/amount.rs', lines 105:16-105:25 -/
+@[reducible]
+def amount.RoundingBoundary.Insts.CoreCmpPartialEqRoundingBoundary :
+  core.cmp.PartialEq amount.RoundingBoundary amount.RoundingBoundary := {
+  eq := amount.RoundingBoundary.Insts.CoreCmpPartialEqRoundingBoundary.eq
+}
+
+/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::RoundingBoundary}]
+    Source: 'exact/src/amount.rs', lines 105:16-105:25 -/
+@[reducible]
+def amount.RoundingBoundary.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq amount.RoundingBoundary := {
+}
+
+/-- [exact::amount::{impl core::cmp::Eq for exact::amount::RoundingBoundary}::assert_fields_are_eq]:
+    Source: 'exact/src/amount.rs', lines 105:27-105:29
+    Visibility: public -/
+def amount.RoundingBoundary.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : amount.RoundingBoundary) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::RoundingBoundary}]
+    Source: 'exact/src/amount.rs', lines 105:27-105:29 -/
+@[reducible]
+def amount.RoundingBoundary.Insts.CoreCmpEq : core.cmp.Eq
+  amount.RoundingBoundary := {
+  partialEqInst :=
+    amount.RoundingBoundary.Insts.CoreCmpPartialEqRoundingBoundary
+  assert_fields_are_eq :=
+    amount.RoundingBoundary.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Q}]
+    Source: 'exact/src/num.rs', lines 869:9-869:14 -/
+@[reducible]
+def num.Q.Insts.CoreCloneClone : core.clone.Clone num.Q := {
+  clone := num.Q.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::amount::{impl core::clone::Clone for exact::amount::PullbackKnots}::clone]:
+    Source: 'exact/src/amount.rs', lines 112:9-112:14
+    Visibility: public -/
+def amount.PullbackKnots.Insts.CoreCloneClone.clone
+  (self : amount.PullbackKnots) : Result amount.PullbackKnots := do
+  let q ← num.Q.Insts.CoreCloneClone.clone self.first
+  let o ←
+    opt.Opt.Insts.CoreCloneClone.clone num.Q.Insts.CoreCloneClone self.second
+  ok { first := q, second := o }
+
+/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::PullbackKnots}]
+    Source: 'exact/src/amount.rs', lines 112:9-112:14 -/
+@[reducible]
+def amount.PullbackKnots.Insts.CoreCloneClone : core.clone.Clone
+  amount.PullbackKnots := {
+  clone := amount.PullbackKnots.Insts.CoreCloneClone.clone
+}
+
 /-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Q> for exact::num::Q}]
     Source: 'exact/src/num.rs', lines 869:16-869:25 -/
 @[reducible]
@@ -2006,8 +1877,674 @@ def num.Q.Insts.CoreCmpPartialEqQ : core.cmp.PartialEq num.Q num.Q := {
   eq := num.Q.Insts.CoreCmpPartialEqQ.eq
 }
 
+/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::PullbackKnots> for exact::amount::PullbackKnots}::eq]:
+    Source: 'exact/src/amount.rs', lines 112:16-112:25
+    Visibility: public -/
+def amount.PullbackKnots.Insts.CoreCmpPartialEqPullbackKnots.eq
+  (self : amount.PullbackKnots) (other : amount.PullbackKnots) :
+  Result Bool
+  := do
+  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.first other.first
+  if b
+  then
+    opt.Opt.Insts.CoreCmpPartialEqOpt.eq num.Q.Insts.CoreCmpPartialEqQ
+      self.second other.second
+  else ok false
+
+/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::PullbackKnots> for exact::amount::PullbackKnots}]
+    Source: 'exact/src/amount.rs', lines 112:16-112:25 -/
+@[reducible]
+def amount.PullbackKnots.Insts.CoreCmpPartialEqPullbackKnots :
+  core.cmp.PartialEq amount.PullbackKnots amount.PullbackKnots := {
+  eq := amount.PullbackKnots.Insts.CoreCmpPartialEqPullbackKnots.eq
+}
+
+/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::PullbackKnots}]
+    Source: 'exact/src/amount.rs', lines 112:16-112:25 -/
+@[reducible]
+def amount.PullbackKnots.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq amount.PullbackKnots := {
+}
+
+/-- [exact::amount::{impl core::cmp::Eq for exact::amount::PullbackKnots}::assert_fields_are_eq]:
+    Source: 'exact/src/amount.rs', lines 112:27-112:29
+    Visibility: public -/
+def amount.PullbackKnots.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : amount.PullbackKnots) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::PullbackKnots}]
+    Source: 'exact/src/amount.rs', lines 112:27-112:29 -/
+@[reducible]
+def amount.PullbackKnots.Insts.CoreCmpEq : core.cmp.Eq amount.PullbackKnots
+  := {
+  partialEqInst := amount.PullbackKnots.Insts.CoreCmpPartialEqPullbackKnots
+  assert_fields_are_eq :=
+    amount.PullbackKnots.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::amount::{impl core::clone::Clone for exact::amount::RoundedValues}::clone]:
+    Source: 'exact/src/amount.rs', lines 119:9-119:14
+    Visibility: public -/
+def amount.RoundedValues.Insts.CoreCloneClone.clone
+  (self : amount.RoundedValues) : Result amount.RoundedValues := do
+  let q ← num.Q.Insts.CoreCloneClone.clone self.first
+  let o ←
+    opt.Opt.Insts.CoreCloneClone.clone num.Q.Insts.CoreCloneClone self.second
+  ok { first := q, second := o }
+
+/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::RoundedValues}]
+    Source: 'exact/src/amount.rs', lines 119:9-119:14 -/
+@[reducible]
+def amount.RoundedValues.Insts.CoreCloneClone : core.clone.Clone
+  amount.RoundedValues := {
+  clone := amount.RoundedValues.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::RoundedValues> for exact::amount::RoundedValues}::eq]:
+    Source: 'exact/src/amount.rs', lines 119:16-119:25
+    Visibility: public -/
+def amount.RoundedValues.Insts.CoreCmpPartialEqRoundedValues.eq
+  (self : amount.RoundedValues) (other : amount.RoundedValues) :
+  Result Bool
+  := do
+  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.first other.first
+  if b
+  then
+    opt.Opt.Insts.CoreCmpPartialEqOpt.eq num.Q.Insts.CoreCmpPartialEqQ
+      self.second other.second
+  else ok false
+
+/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::RoundedValues> for exact::amount::RoundedValues}]
+    Source: 'exact/src/amount.rs', lines 119:16-119:25 -/
+@[reducible]
+def amount.RoundedValues.Insts.CoreCmpPartialEqRoundedValues :
+  core.cmp.PartialEq amount.RoundedValues amount.RoundedValues := {
+  eq := amount.RoundedValues.Insts.CoreCmpPartialEqRoundedValues.eq
+}
+
+/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::RoundedValues}]
+    Source: 'exact/src/amount.rs', lines 119:16-119:25 -/
+@[reducible]
+def amount.RoundedValues.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq amount.RoundedValues := {
+}
+
+/-- [exact::amount::{impl core::cmp::Eq for exact::amount::RoundedValues}::assert_fields_are_eq]:
+    Source: 'exact/src/amount.rs', lines 119:27-119:29
+    Visibility: public -/
+def amount.RoundedValues.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : amount.RoundedValues) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::RoundedValues}]
+    Source: 'exact/src/amount.rs', lines 119:27-119:29 -/
+@[reducible]
+def amount.RoundedValues.Insts.CoreCmpEq : core.cmp.Eq amount.RoundedValues
+  := {
+  partialEqInst := amount.RoundedValues.Insts.CoreCmpPartialEqRoundedValues
+  assert_fields_are_eq :=
+    amount.RoundedValues.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::num::{exact::num::PosQ}::unit_fraction]:
+    Source: 'exact/src/num.rs', lines 827:4-832:5
+    Visibility: public -/
+def num.PosQ.unit_fraction (denom : num.PosMag) : Result num.PosQ := do
+  let pm ← num.PosMag.one
+  ok { numer := pm, denom }
+
+/-- [exact::num::{exact::num::PosMag}::after]:
+    Source: 'exact/src/num.rs', lines 564:4-568:5
+    Visibility: public -/
+def num.PosMag.after (n : num.Mag) : Result num.PosMag := do
+  let m ← num.Mag.one
+  let m1 ← num.Mag.add n m
+  ok { mag := m1 }
+
+/-- [exact::amount::decimal_quantum]: loop body 0:
+    Source: 'exact/src/amount.rs', lines 131:4-134:5
+    Visibility: public -/
+@[rust_loop_body]
+def amount.decimal_quantum_loop.body
+  (places : Std.U32) (ten : num.PosMag) (denom : num.PosMag) (i : Std.U32) :
+  Result (ControlFlow (num.PosMag × Std.U32) num.PosMag)
+  := do
+  if i < places
+  then
+    let denom1 ← num.PosMag.mul denom ten
+    let i1 ← i + 1#u32
+    ok (cont (denom1, i1))
+  else ok (done denom)
+
+/-- [exact::amount::decimal_quantum]: loop 0:
+    Source: 'exact/src/amount.rs', lines 131:4-134:5
+    Visibility: public -/
+@[rust_loop]
+def amount.decimal_quantum_loop
+  (places : Std.U32) (denom : num.PosMag) (ten : num.PosMag) (i : Std.U32) :
+  Result num.PosMag
+  := do
+  loop
+    (fun (denom1, i1) => amount.decimal_quantum_loop.body places ten denom1 i1)
+    (denom, i)
+
+/-- [exact::amount::decimal_quantum]:
+    Source: 'exact/src/amount.rs', lines 126:0-136:1
+    Visibility: public -/
+def amount.decimal_quantum (places : Std.U32) : Result num.PosQ := do
+  let denom ← num.PosMag.one
+  let m ← num.Mag.from_u64 9#u64
+  let ten ← num.PosMag.after m
+  let denom1 ← amount.decimal_quantum_loop places denom ten 0#u32
+  num.PosQ.unit_fraction denom1
+
+/-- [exact::amount::half_unit]:
+    Source: 'exact/src/amount.rs', lines 138:0-143:1 -/
+def amount.half_unit : Result num.Q := do
+  let m ← num.Mag.one
+  let pm ← num.PosMag.after m
+  let pq ← num.PosQ.unit_fraction pm
+  ok (num.Q.Of num.Sign.Pos pq)
+
+/-- [exact::amount::{exact::amount::NearestRule}::rounding]:
+    Source: 'exact/src/amount.rs', lines 147:4-153:5
+    Visibility: public -/
+def amount.NearestRule.rounding
+  (self : amount.NearestRule) : Result (Option amount.Rounding) := do
+  match self with
+  | amount.NearestRule.HalfUp => ok (some amount.Rounding.HalfUp)
+  | amount.NearestRule.HalfEven => ok (some amount.Rounding.HalfEven)
+  | amount.NearestRule.TieOpen => ok none
+
+/-- [exact::amount::{exact::amount::NearestRule}::tie_excludes_below]:
+    Source: 'exact/src/amount.rs', lines 157:4-162:5
+    Visibility: public -/
+def amount.NearestRule.tie_excludes_below
+  (self : amount.NearestRule) (below_floor : num.Int) :
+  Result (Option Bool)
+  := do
+  let o ← amount.NearestRule.rounding self
+  match o with
+  | none => ok none
+  | some rounding =>
+    let b ← num.Int.is_even below_floor
+    let b1 ← amount.Rounding.goes_up rounding num.Part.Half b
+    ok (some b1)
+
+/-- [exact::num::int_over]:
+    Source: 'exact/src/num.rs', lines 896:0-904:1 -/
+def num.int_over (numer : num.Int) (denom : num.PosMag) : Result num.Q := do
+  match numer with
+  | num.Int.Zero => ok num.Q.Zero
+  | num.Int.Of sign mag =>
+    let pq ← num.PosQ.of mag denom
+    ok (num.Q.Of sign pq)
+
+/-- [exact::num::{exact::num::Q}::add]:
+    Source: 'exact/src/num.rs', lines 1019:4-1050:5
+    Visibility: public -/
+def num.Q.add (self : num.Q) (other : num.Q) : Result num.Q := do
+  match self with
+  | num.Q.Zero => num.Q.Insts.CoreCloneClone.clone other
+  | num.Q.Of sign size =>
+    match other with
+    | num.Q.Zero => num.Q.Insts.CoreCloneClone.clone self
+    | num.Q.Of other_sign other_size =>
+      let left ← num.PosMag.mul size.numer other_size.denom
+      let right ← num.PosMag.mul other_size.numer size.denom
+      let common ← num.PosMag.mul size.denom other_size.denom
+      match sign with
+      | num.Sign.Pos =>
+        match other_sign with
+        | num.Sign.Pos =>
+          let m ← num.PosMag.as_mag right
+          let pm ← num.PosMag.plus left m
+          let pq ← num.PosQ.of pm common
+          ok (num.Q.Of num.Sign.Pos pq)
+        | num.Sign.Neg =>
+          let m ← num.PosMag.as_mag left
+          let m1 ← num.PosMag.as_mag right
+          let i ← num.Mag.difference m m1
+          num.int_over i common
+      | num.Sign.Neg =>
+        match other_sign with
+        | num.Sign.Pos =>
+          let m ← num.PosMag.as_mag right
+          let m1 ← num.PosMag.as_mag left
+          let i ← num.Mag.difference m m1
+          num.int_over i common
+        | num.Sign.Neg =>
+          let m ← num.PosMag.as_mag right
+          let pm ← num.PosMag.plus left m
+          let pq ← num.PosQ.of pm common
+          ok (num.Q.Of num.Sign.Neg pq)
+
+/-- [exact::num::{exact::num::Sign}::flip]:
+    Source: 'exact/src/num.rs', lines 52:4-57:5
+    Visibility: public -/
+def num.Sign.flip (self : num.Sign) : Result num.Sign := do
+  match self with
+  | num.Sign.Pos => ok num.Sign.Neg
+  | num.Sign.Neg => ok num.Sign.Pos
+
+/-- [exact::num::{exact::num::Q}::neg]:
+    Source: 'exact/src/num.rs', lines 958:4-966:5
+    Visibility: public -/
+def num.Q.neg (self : num.Q) : Result num.Q := do
+  match self with
+  | num.Q.Zero => ok num.Q.Zero
+  | num.Q.Of sign size =>
+    let s ← num.Sign.flip sign
+    let pq ← num.PosQ.Insts.CoreCloneClone.clone size
+    ok (num.Q.Of s pq)
+
+/-- [exact::num::{exact::num::Q}::sub]:
+    Source: 'exact/src/num.rs', lines 1052:4-1054:5
+    Visibility: public -/
+def num.Q.sub (self : num.Q) (other : num.Q) : Result num.Q := do
+  let q ← num.Q.neg other
+  num.Q.add self q
+
+/-- [exact::num::{exact::num::PosQ}::one]:
+    Source: 'exact/src/num.rs', lines 822:4-824:5
+    Visibility: public -/
+def num.PosQ.one : Result num.PosQ := do
+  let pm ← num.PosMag.one
+  num.PosQ.whole pm
+
+/-- [exact::num::{exact::num::Q}::one]:
+    Source: 'exact/src/num.rs', lines 911:4-916:5
+    Visibility: public -/
+def num.Q.one : Result num.Q := do
+  let pq ← num.PosQ.one
+  ok (num.Q.Of num.Sign.Pos pq)
+
+/-- [exact::amount::{exact::amount::NearestRule}::boundary]:
+    Source: 'exact/src/amount.rs', lines 166:4-183:5
+    Visibility: public -/
+def amount.NearestRule.boundary
+  (self : amount.NearestRule) (quantum : num.PosQ) (k : num.Q) (strict : Bool)
+  :
+  Result amount.RoundingBoundary
+  := do
+  let q ← num.Q.over k num.Sign.Pos quantum
+  let floored ← num.Q.floored q
+  let on_grid ←
+    match floored.part with
+    | num.Part.Whole => ok true
+    | num.Part.UnderHalf => ok false
+    | num.Part.Half => ok false
+    | num.Part.OverHalf => ok false
+  let below_floor ←
+    if on_grid
+    then
+      if strict
+      then
+        do
+        let q1 ← num.Int.to_q floored.floor
+        let q2 ← num.Q.one
+        let q3 ← num.Q.sub q1 q2
+        let f ← num.Q.floored q3
+        ok f.floor
+      else ok floored.floor
+    else ok floored.floor
+  let q1 ← num.Int.to_q below_floor
+  let q2 ← amount.half_unit
+  let q3 ← num.Q.add q1 q2
+  let cut ← num.Q.scaled q3 num.Sign.Pos quantum
+  let o ← amount.NearestRule.tie_excludes_below self below_floor
+  match o with
+  | none => ok { cut, tie_goes_up := opt.Opt.None }
+  | some value => ok { cut, tie_goes_up := (opt.Opt.Some value) }
+
+/-- [exact::amount::{exact::amount::NearestRule}::pullback_knots]:
+    Source: 'exact/src/amount.rs', lines 189:4-206:5
+    Visibility: public -/
+def amount.NearestRule.pullback_knots
+  (quantum : num.PosQ) (k : num.Q) : Result amount.PullbackKnots := do
+  let q ← num.Q.over k num.Sign.Pos quantum
+  let floored ← num.Q.floored q
+  let half ← amount.half_unit
+  let q1 ← num.Int.to_q floored.floor
+  let q2 ← num.Q.add q1 half
+  let hi ← num.Q.scaled q2 num.Sign.Pos quantum
+  match floored.part with
+  | num.Part.Whole =>
+    let q3 ← num.Q.sub q1 half
+    let lo ← num.Q.scaled q3 num.Sign.Pos quantum
+    ok { first := lo, second := (opt.Opt.Some hi) }
+  | num.Part.UnderHalf => ok { first := hi, second := opt.Opt.None }
+  | num.Part.Half => ok { first := hi, second := opt.Opt.None }
+  | num.Part.OverHalf => ok { first := hi, second := opt.Opt.None }
+
+/-- [exact::amount::{exact::amount::NearestRule}::apply]:
+    Source: 'exact/src/amount.rs', lines 211:4-238:5
+    Visibility: public -/
+def amount.NearestRule.apply
+  (self : amount.NearestRule) (quantum : num.PosQ) (x : num.Q) :
+  Result amount.RoundedValues
+  := do
+  let o ← amount.NearestRule.rounding self
+  match o with
+  | none =>
+    let q ← num.Q.over x num.Sign.Pos quantum
+    let floored ← num.Q.floored q
+    let q1 ← num.Int.to_q floored.floor
+    let low ← num.Q.scaled q1 num.Sign.Pos quantum
+    match floored.part with
+    | num.Part.Whole => ok { first := low, second := opt.Opt.None }
+    | num.Part.UnderHalf => ok { first := low, second := opt.Opt.None }
+    | num.Part.Half =>
+      let i ← num.Int.plus_one floored.floor
+      let q2 ← num.Int.to_q i
+      let q3 ← num.Q.scaled q2 num.Sign.Pos quantum
+      ok { first := low, second := (opt.Opt.Some q3) }
+    | num.Part.OverHalf =>
+      let i ← num.Int.plus_one floored.floor
+      let q2 ← num.Int.to_q i
+      let q3 ← num.Q.scaled q2 num.Sign.Pos quantum
+      ok { first := q3, second := opt.Opt.None }
+  | some rounding =>
+    let q ← amount.Rounding.apply rounding quantum x
+    ok { first := q, second := opt.Opt.None }
+
+/-- [exact::num::{exact::num::PosMag}::compare]:
+    Source: 'exact/src/num.rs', lines 602:4-604:5
+    Visibility: public -/
+def num.PosMag.compare
+  (self : num.PosMag) (other : num.PosMag) : Result num.Cmp := do
+  num.Mag.compare self.mag other.mag
+
+/-- [exact::num::{exact::num::PosQ}::compare]:
+    Source: 'exact/src/num.rs', lines 854:4-858:5
+    Visibility: public -/
+def num.PosQ.compare
+  (self : num.PosQ) (other : num.PosQ) : Result num.Cmp := do
+  let left ← num.PosMag.mul self.numer other.denom
+  let right ← num.PosMag.mul other.numer self.denom
+  num.PosMag.compare left right
+
+/-- [exact::num::{exact::num::Q}::compare]:
+    Source: 'exact/src/num.rs', lines 978:4-1003:5
+    Visibility: public -/
+def num.Q.compare (self : num.Q) (other : num.Q) : Result num.Cmp := do
+  match self with
+  | num.Q.Zero =>
+    match other with
+    | num.Q.Zero => ok num.Cmp.Equal
+    | num.Q.Of sign _ =>
+      match sign with
+      | num.Sign.Pos => ok num.Cmp.Less
+      | num.Sign.Neg => ok num.Cmp.Greater
+  | num.Q.Of sign size =>
+    match other with
+    | num.Q.Zero =>
+      match sign with
+      | num.Sign.Pos => ok num.Cmp.Greater
+      | num.Sign.Neg => ok num.Cmp.Less
+    | num.Q.Of other_sign other_size =>
+      match sign with
+      | num.Sign.Pos =>
+        match other_sign with
+        | num.Sign.Pos => num.PosQ.compare size other_size
+        | num.Sign.Neg => ok num.Cmp.Greater
+      | num.Sign.Neg =>
+        match other_sign with
+        | num.Sign.Pos => ok num.Cmp.Less
+        | num.Sign.Neg => num.PosQ.compare other_size size
+
+/-- [exact::amount::{exact::amount::NearestRule}::admits]:
+    Source: 'exact/src/amount.rs', lines 241:4-250:5
+    Visibility: public -/
+def amount.NearestRule.admits
+  (self : amount.NearestRule) (quantum : num.PosQ) (raw : num.Q)
+  (stated : num.Q) :
+  Result Bool
+  := do
+  let vals ← amount.NearestRule.apply self quantum raw
+  let c ← num.Q.compare vals.first stated
+  match c with
+  | num.Cmp.Less =>
+    match vals.second with
+    | opt.Opt.None => ok false
+    | opt.Opt.Some second =>
+      let c1 ← num.Q.compare second stated
+      match c1 with
+      | num.Cmp.Less => ok false
+      | num.Cmp.Equal => ok true
+      | num.Cmp.Greater => ok false
+  | num.Cmp.Equal => ok true
+  | num.Cmp.Greater =>
+    match vals.second with
+    | opt.Opt.None => ok false
+    | opt.Opt.Some second =>
+      let c1 ← num.Q.compare second stated
+      match c1 with
+      | num.Cmp.Less => ok false
+      | num.Cmp.Equal => ok true
+      | num.Cmp.Greater => ok false
+
+/-- [exact::amount::{impl core::clone::Clone for exact::amount::LegCombine}::clone]:
+    Source: 'exact/src/amount.rs', lines 254:9-254:14
+    Visibility: public -/
+def amount.LegCombine.Insts.CoreCloneClone.clone
+  (self : amount.LegCombine) : Result amount.LegCombine := do
+  ok self
+
+/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::LegCombine}]
+    Source: 'exact/src/amount.rs', lines 254:9-254:14 -/
+@[reducible]
+def amount.LegCombine.Insts.CoreCloneClone : core.clone.Clone amount.LegCombine
+  := {
+  clone := amount.LegCombine.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::amount::{impl core::marker::Copy for exact::amount::LegCombine}]
+    Source: 'exact/src/amount.rs', lines 254:16-254:20 -/
+@[reducible]
+def amount.LegCombine.Insts.CoreMarkerCopy : core.marker.Copy amount.LegCombine
+  := {
+  cloneInst := amount.LegCombine.Insts.CoreCloneClone
+}
+
+/-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::LegCombine> for exact::amount::LegCombine}::eq]:
+    Source: 'exact/src/amount.rs', lines 254:22-254:31
+    Visibility: public -/
+def amount.LegCombine.Insts.CoreCmpPartialEqLegCombine.eq
+  (self : amount.LegCombine) (other : amount.LegCombine) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::LegCombine> for exact::amount::LegCombine}]
+    Source: 'exact/src/amount.rs', lines 254:22-254:31 -/
+@[reducible]
+def amount.LegCombine.Insts.CoreCmpPartialEqLegCombine : core.cmp.PartialEq
+  amount.LegCombine amount.LegCombine := {
+  eq := amount.LegCombine.Insts.CoreCmpPartialEqLegCombine.eq
+}
+
+/-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::LegCombine}]
+    Source: 'exact/src/amount.rs', lines 254:22-254:31 -/
+@[reducible]
+def amount.LegCombine.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq amount.LegCombine := {
+}
+
+/-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::LegCombine}]
+    Source: 'exact/src/amount.rs', lines 254:33-254:35 -/
+@[reducible]
+impl_def amount.LegCombine.Insts.CoreCmpEq : core.cmp.Eq amount.LegCombine := {
+  partialEqInst := amount.LegCombine.Insts.CoreCmpPartialEqLegCombine
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    amount.LegCombine.Insts.CoreCmpEq
+}
+
+/-- [exact::num::{exact::num::Q}::mul]:
+    Source: 'exact/src/num.rs', lines 1067:4-1072:5
+    Visibility: public -/
+def num.Q.mul (self : num.Q) (other : num.Q) : Result num.Q := do
+  match other with
+  | num.Q.Zero => ok num.Q.Zero
+  | num.Q.Of sign size => num.Q.scaled self sign size
+
+/-- [exact::num::{exact::num::Q}::max]:
+    Source: 'exact/src/num.rs', lines 1012:4-1017:5
+    Visibility: public -/
+def num.Q.max (self : num.Q) (other : num.Q) : Result num.Q := do
+  let c ← num.Q.compare self other
+  match c with
+  | num.Cmp.Less => num.Q.Insts.CoreCloneClone.clone other
+  | num.Cmp.Equal => num.Q.Insts.CoreCloneClone.clone self
+  | num.Cmp.Greater => num.Q.Insts.CoreCloneClone.clone self
+
+/-- [exact::num::{exact::num::Q}::min]:
+    Source: 'exact/src/num.rs', lines 1005:4-1010:5
+    Visibility: public -/
+def num.Q.min (self : num.Q) (other : num.Q) : Result num.Q := do
+  let c ← num.Q.compare self other
+  match c with
+  | num.Cmp.Less => num.Q.Insts.CoreCloneClone.clone self
+  | num.Cmp.Equal => num.Q.Insts.CoreCloneClone.clone self
+  | num.Cmp.Greater => num.Q.Insts.CoreCloneClone.clone other
+
+/-- [exact::amount::{exact::amount::LegCombine}::step]:
+    Source: 'exact/src/amount.rs', lines 263:4-270:5
+    Visibility: public -/
+def amount.LegCombine.step
+  (self : amount.LegCombine) (acc : num.Q) (x : num.Q) : Result num.Q := do
+  match self with
+  | amount.LegCombine.Sum => num.Q.add acc x
+  | amount.LegCombine.Product => num.Q.mul acc x
+  | amount.LegCombine.Least => num.Q.min acc x
+  | amount.LegCombine.Greatest => num.Q.max acc x
+
+/-- [exact::amount::{exact::amount::LegCombine}::fold]: loop body 0:
+    Source: 'exact/src/amount.rs', lines 279:8-282:9
+    Visibility: public -/
+@[rust_loop_body]
+def amount.LegCombine.fold_loop.body
+  (self : amount.LegCombine) (items : Slice num.Q) (acc : num.Q)
+  (i : Std.Usize) :
+  Result (ControlFlow (num.Q × Std.Usize) num.Q)
+  := do
+  let i1 := Slice.len items
+  if i < i1
+  then
+    let q ← Slice.index_usize items i
+    let acc1 ← amount.LegCombine.step self acc q
+    let i2 ← i + 1#usize
+    ok (cont (acc1, i2))
+  else ok (done acc)
+
+/-- [exact::amount::{exact::amount::LegCombine}::fold]: loop 0:
+    Source: 'exact/src/amount.rs', lines 279:8-282:9
+    Visibility: public -/
+@[rust_loop]
+def amount.LegCombine.fold_loop
+  (self : amount.LegCombine) (items : Slice num.Q) (acc : num.Q)
+  (i : Std.Usize) :
+  Result num.Q
+  := do
+  loop
+    (fun (acc1, i1) => amount.LegCombine.fold_loop.body self items acc1 i1)
+    (acc, i)
+
+/-- [exact::amount::{exact::amount::LegCombine}::fold]:
+    Source: 'exact/src/amount.rs', lines 273:4-284:5
+    Visibility: public -/
+def amount.LegCombine.fold
+  (self : amount.LegCombine) (empty_value : num.Q) (items : Slice num.Q) :
+  Result num.Q
+  := do
+  let b ← core.slice.Slice.is_empty items
+  if b
+  then num.Q.Insts.CoreCloneClone.clone empty_value
+  else
+    let q ← Slice.index_usize items 0#usize
+    let acc ← num.Q.Insts.CoreCloneClone.clone q
+    amount.LegCombine.fold_loop self items acc 1#usize
+
+/-- [exact::amount::{impl core::clone::Clone for exact::amount::ScalarExpr<I>}::clone]:
+    Source: 'exact/src/amount.rs', lines 298:9-298:14
+    Visibility: public -/
+def amount.ScalarExpr.Insts.CoreCloneClone.clone
+  {I : Type _} (corecloneCloneInst : core.clone.Clone I)
+  (self : amount.ScalarExpr I) :
+  Result (amount.ScalarExpr I)
+  := do
+  match self with
+  | amount.ScalarExpr.Const __self_0 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    ok (amount.ScalarExpr.Const q)
+  | amount.ScalarExpr.Input __self_0 =>
+    let t ← corecloneCloneInst.clone __self_0
+    ok (amount.ScalarExpr.Input t)
+  | amount.ScalarExpr.Add __self_0 __self_1 =>
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
+    let se1 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
+    ok (amount.ScalarExpr.Add se se1)
+  | amount.ScalarExpr.Mul __self_0 __self_1 =>
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
+    let se1 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
+    ok (amount.ScalarExpr.Mul se se1)
+  | amount.ScalarExpr.Neg __self_0 =>
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
+    ok (amount.ScalarExpr.Neg se)
+  | amount.ScalarExpr.DivOr __self_0 __self_1 __self_2 =>
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
+    let se1 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
+    let se2 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_2
+    ok (amount.ScalarExpr.DivOr se se1 se2)
+  | amount.ScalarExpr.Least __self_0 __self_1 =>
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
+    let se1 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
+    ok (amount.ScalarExpr.Least se se1)
+  | amount.ScalarExpr.Greatest __self_0 __self_1 =>
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
+    let se1 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
+    ok (amount.ScalarExpr.Greatest se se1)
+  | amount.ScalarExpr.IfLe __self_0 __self_1 __self_2 __self_3 =>
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_0
+    let se1 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_1
+    let se2 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_2
+    let se3 ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_3
+    ok (amount.ScalarExpr.IfLe se se1 se2 se3)
+  | amount.ScalarExpr.Round __self_0 __self_1 __self_2 =>
+    let r ← amount.Rounding.Insts.CoreCloneClone.clone __self_0
+    let pq ← num.PosQ.Insts.CoreCloneClone.clone __self_1
+    let se ←
+      amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst __self_2
+    ok (amount.ScalarExpr.Round r pq se)
+partial_fixpoint
+
+/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::ScalarExpr<I>}]
+    Source: 'exact/src/amount.rs', lines 298:9-298:14 -/
+@[reducible]
+def amount.ScalarExpr.Insts.CoreCloneClone {I : Type _} (corecloneCloneInst :
+  core.clone.Clone I) : core.clone.Clone (amount.ScalarExpr I) := {
+  clone := amount.ScalarExpr.Insts.CoreCloneClone.clone corecloneCloneInst
+}
+
 /-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::ScalarExpr<I>> for exact::amount::ScalarExpr<I>}::eq]:
-    Source: 'exact/src/amount.rs', lines 133:16-133:25
+    Source: 'exact/src/amount.rs', lines 298:16-298:25
     Visibility: public -/
 def amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
   {I : Type _} (corecmpPartialEqInst : core.cmp.PartialEq I I)
@@ -2225,7 +2762,7 @@ def amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
 partial_fixpoint
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::ScalarExpr<I>> for exact::amount::ScalarExpr<I>}]
-    Source: 'exact/src/amount.rs', lines 133:16-133:25 -/
+    Source: 'exact/src/amount.rs', lines 298:16-298:25 -/
 @[reducible]
 def amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr {I : Type _}
   (corecmpPartialEqInst : core.cmp.PartialEq I I) : core.cmp.PartialEq
@@ -2235,7 +2772,7 @@ def amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr {I : Type _}
 }
 
 /-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::ScalarExpr<I>}]
-    Source: 'exact/src/amount.rs', lines 133:16-133:25 -/
+    Source: 'exact/src/amount.rs', lines 298:16-298:25 -/
 @[reducible]
 def amount.ScalarExpr.Insts.CoreMarkerStructuralPartialEq {I : Type _}
   (corecmpPartialEqInst : core.cmp.PartialEq I I) :
@@ -2243,7 +2780,7 @@ def amount.ScalarExpr.Insts.CoreMarkerStructuralPartialEq {I : Type _}
 }
 
 /-- [exact::amount::{impl core::cmp::Eq for exact::amount::ScalarExpr<I>}::assert_fields_are_eq]:
-    Source: 'exact/src/amount.rs', lines 133:27-133:29
+    Source: 'exact/src/amount.rs', lines 298:27-298:29
     Visibility: public -/
 def amount.ScalarExpr.Insts.CoreCmpEq.assert_fields_are_eq
   {I : Type _} (corecmpEqInst : core.cmp.Eq I) (self : amount.ScalarExpr I) :
@@ -2252,7 +2789,7 @@ def amount.ScalarExpr.Insts.CoreCmpEq.assert_fields_are_eq
   ok ()
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::ScalarExpr<I>}]
-    Source: 'exact/src/amount.rs', lines 133:27-133:29 -/
+    Source: 'exact/src/amount.rs', lines 298:27-298:29 -/
 @[reducible]
 def amount.ScalarExpr.Insts.CoreCmpEq {I : Type _} (corecmpEqInst : core.cmp.Eq
   I) : core.cmp.Eq (amount.ScalarExpr I) := {
@@ -2522,7 +3059,7 @@ def unit.Shape.same
   else ok false
 
 /-- [exact::amount::{exact::amount::Dim}::is]:
-    Source: 'exact/src/amount.rs', lines 189:4-194:5
+    Source: 'exact/src/amount.rs', lines 354:4-359:5
     Visibility: public -/
 def amount.Dim.is
   (self : amount.Dim) (expected : unit.Shape) : Result Bool := do
@@ -2541,7 +3078,7 @@ def unit.Shape.pure : Result unit.Shape := do
     }
 
 /-- [exact::amount::constant_dim]:
-    Source: 'exact/src/amount.rs', lines 198:0-205:1 -/
+    Source: 'exact/src/amount.rs', lines 363:0-370:1 -/
 def amount.constant_dim (value : num.Q) : Result amount.Dim := do
   match value with
   | num.Q.Zero => ok amount.Dim.Any
@@ -2549,7 +3086,7 @@ def amount.constant_dim (value : num.Q) : Result amount.Dim := do
                     ok (amount.Dim.Of s)
 
 /-- [exact::amount::input_dim]:
-    Source: 'exact/src/amount.rs', lines 207:0-212:1 -/
+    Source: 'exact/src/amount.rs', lines 372:0-377:1 -/
 def amount.input_dim
   (shape : Option unit.Shape) : Result (Option amount.Dim) := do
   match shape with
@@ -2557,7 +3094,7 @@ def amount.input_dim
   | some shape1 => ok (some (amount.Dim.Of shape1))
 
 /-- [exact::amount::pair]:
-    Source: 'exact/src/amount.rs', lines 220:0-228:1 -/
+    Source: 'exact/src/amount.rs', lines 385:0-393:1 -/
 def amount.pair
   (left : Option amount.Dim) (right : Option amount.Dim) :
   Result (Option amount.Pair)
@@ -2570,7 +3107,7 @@ def amount.pair
     | some right1 => ok (some { left := left1, right := right1 })
 
 /-- [exact::amount::one_dim]:
-    Source: 'exact/src/amount.rs', lines 231:0-251:1 -/
+    Source: 'exact/src/amount.rs', lines 396:0-416:1 -/
 def amount.one_dim
   (left : Option amount.Dim) (right : Option amount.Dim) :
   Result (Option amount.Dim)
@@ -2907,7 +3444,7 @@ def unit.Shape.times
   unit.Shape.by_factors s1 s2 false
 
 /-- [exact::amount::product_dim]:
-    Source: 'exact/src/amount.rs', lines 254:0-270:1 -/
+    Source: 'exact/src/amount.rs', lines 419:0-435:1 -/
 def amount.product_dim
   (left : Option amount.Dim) (right : Option amount.Dim) :
   Result (Option amount.Dim)
@@ -2936,7 +3473,7 @@ def unit.Shape.per
   unit.Shape.by_factors s1 s2 true
 
 /-- [exact::amount::quotient_dim]:
-    Source: 'exact/src/amount.rs', lines 274:0-290:1 -/
+    Source: 'exact/src/amount.rs', lines 439:0-455:1 -/
 def amount.quotient_dim
   (left : Option amount.Dim) (right : Option amount.Dim) :
   Result (Option amount.Dim)
@@ -2954,27 +3491,8 @@ def amount.quotient_dim
         let s ← unit.Shape.per of_left of_right
         ok (some (amount.Dim.Of s))
 
-/-- [exact::num::{exact::num::Sign}::flip]:
-    Source: 'exact/src/num.rs', lines 52:4-57:5
-    Visibility: public -/
-def num.Sign.flip (self : num.Sign) : Result num.Sign := do
-  match self with
-  | num.Sign.Pos => ok num.Sign.Neg
-  | num.Sign.Neg => ok num.Sign.Pos
-
-/-- [exact::num::{exact::num::Q}::neg]:
-    Source: 'exact/src/num.rs', lines 958:4-966:5
-    Visibility: public -/
-def num.Q.neg (self : num.Q) : Result num.Q := do
-  match self with
-  | num.Q.Zero => ok num.Q.Zero
-  | num.Q.Of sign size =>
-    let s ← num.Sign.flip sign
-    let pq ← num.PosQ.Insts.CoreCloneClone.clone size
-    ok (num.Q.Of s pq)
-
 /-- [exact::amount::{exact::amount::ScalarExpr<I>}::eval]:
-    Source: 'exact/src/amount.rs', lines 294:4-318:5
+    Source: 'exact/src/amount.rs', lines 459:4-483:5
     Visibility: public -/
 def amount.ScalarExpr.eval
   {I : Type _} {E : Type _} (InputsInst : amount.Inputs E I)
@@ -3024,7 +3542,7 @@ def amount.ScalarExpr.eval
 partial_fixpoint
 
 /-- [exact::amount::{exact::amount::ScalarExpr<I>}::shape]:
-    Source: 'exact/src/amount.rs', lines 321:4-349:5
+    Source: 'exact/src/amount.rs', lines 486:4-514:5
     Visibility: public -/
 def amount.ScalarExpr.shape
   {I : Type _} {S : Type _} (ShapesInst : amount.Shapes S I)
@@ -3076,7 +3594,7 @@ def amount.ScalarExpr.shape
 partial_fixpoint
 
 /-- [exact::amount::{impl core::clone::Clone for exact::amount::Scoped<I, K>}::clone]:
-    Source: 'exact/src/amount.rs', lines 354:9-354:14
+    Source: 'exact/src/amount.rs', lines 519:9-519:14
     Visibility: public -/
 def amount.Scoped.Insts.CoreCloneClone.clone
   {I : Type _} {K : Type _} (corecloneCloneInst : core.clone.Clone I)
@@ -3092,7 +3610,7 @@ def amount.Scoped.Insts.CoreCloneClone.clone
     ok (amount.Scoped.Leg t)
 
 /-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::Scoped<I, K>}]
-    Source: 'exact/src/amount.rs', lines 354:9-354:14 -/
+    Source: 'exact/src/amount.rs', lines 519:9-519:14 -/
 @[reducible]
 def amount.Scoped.Insts.CoreCloneClone {I : Type _} {K : Type _}
   (corecloneCloneInst : core.clone.Clone I) (corecloneCloneInst1 :
@@ -3102,7 +3620,7 @@ def amount.Scoped.Insts.CoreCloneClone {I : Type _} {K : Type _}
 }
 
 /-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::Scoped<I, K>> for exact::amount::Scoped<I, K>}::eq]:
-    Source: 'exact/src/amount.rs', lines 354:16-354:25
+    Source: 'exact/src/amount.rs', lines 519:16-519:25
     Visibility: public -/
 def amount.Scoped.Insts.CoreCmpPartialEqScoped.eq
   {I : Type _} {K : Type _} (corecmpPartialEqInst : core.cmp.PartialEq I I)
@@ -3130,7 +3648,7 @@ def amount.Scoped.Insts.CoreCmpPartialEqScoped.eq
   else ok false
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::Scoped<I, K>> for exact::amount::Scoped<I, K>}]
-    Source: 'exact/src/amount.rs', lines 354:16-354:25 -/
+    Source: 'exact/src/amount.rs', lines 519:16-519:25 -/
 @[reducible]
 def amount.Scoped.Insts.CoreCmpPartialEqScoped {I : Type _} {K : Type _}
   (corecmpPartialEqInst : core.cmp.PartialEq I I) (corecmpPartialEqInst1 :
@@ -3141,7 +3659,7 @@ def amount.Scoped.Insts.CoreCmpPartialEqScoped {I : Type _} {K : Type _}
 }
 
 /-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::Scoped<I, K>}]
-    Source: 'exact/src/amount.rs', lines 354:16-354:25 -/
+    Source: 'exact/src/amount.rs', lines 519:16-519:25 -/
 @[reducible]
 def amount.Scoped.Insts.CoreMarkerStructuralPartialEq {I : Type _} {K : Type _}
   (corecmpPartialEqInst : core.cmp.PartialEq I I) (corecmpPartialEqInst1 :
@@ -3150,7 +3668,7 @@ def amount.Scoped.Insts.CoreMarkerStructuralPartialEq {I : Type _} {K : Type _}
 }
 
 /-- [exact::amount::{impl core::cmp::Eq for exact::amount::Scoped<I, K>}::assert_fields_are_eq]:
-    Source: 'exact/src/amount.rs', lines 354:27-354:29
+    Source: 'exact/src/amount.rs', lines 519:27-519:29
     Visibility: public -/
 def amount.Scoped.Insts.CoreCmpEq.assert_fields_are_eq
   {I : Type _} {K : Type _} (corecmpEqInst : core.cmp.Eq I) (corecmpEqInst1 :
@@ -3160,7 +3678,7 @@ def amount.Scoped.Insts.CoreCmpEq.assert_fields_are_eq
   ok ()
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::Scoped<I, K>}]
-    Source: 'exact/src/amount.rs', lines 354:27-354:29 -/
+    Source: 'exact/src/amount.rs', lines 519:27-519:29 -/
 @[reducible]
 def amount.Scoped.Insts.CoreCmpEq {I : Type _} {K : Type _} (corecmpEqInst :
   core.cmp.Eq I) (corecmpEqInst1 : core.cmp.Eq K) : core.cmp.Eq (amount.Scoped
@@ -3172,7 +3690,7 @@ def amount.Scoped.Insts.CoreCmpEq {I : Type _} {K : Type _} (corecmpEqInst :
 }
 
 /-- [exact::amount::{impl exact::amount::Inputs<exact::amount::Scoped<I, K>> for exact::amount::InLeg<'_0, E, L>}::value]:
-    Source: 'exact/src/amount.rs', lines 367:4-372:5
+    Source: 'exact/src/amount.rs', lines 532:4-537:5
     Visibility: public -/
 def amount.InLeg.Insts.ExactAmountInputsScoped.value
   {I : Type _} {K : Type _} {E : Type _} {L : Type _} (InputsInst :
@@ -3185,7 +3703,7 @@ def amount.InLeg.Insts.ExactAmountInputsScoped.value
   | amount.Scoped.Leg input1 => InputsInst1.value self.leg input1
 
 /-- Trait implementation: [exact::amount::{impl exact::amount::Inputs<exact::amount::Scoped<I, K>> for exact::amount::InLeg<'_0, E, L>}]
-    Source: 'exact/src/amount.rs', lines 366:0-373:1 -/
+    Source: 'exact/src/amount.rs', lines 531:0-538:1 -/
 @[reducible]
 def amount.InLeg.Insts.ExactAmountInputsScoped {I : Type _} {K : Type _} {E :
   Type _} {L : Type _} (InputsInst : amount.Inputs E I) (InputsInst1 :
@@ -3196,7 +3714,7 @@ def amount.InLeg.Insts.ExactAmountInputsScoped {I : Type _} {K : Type _} {E :
 }
 
 /-- [exact::amount::{impl core::clone::Clone for exact::amount::Expr<I, K>}::clone]:
-    Source: 'exact/src/amount.rs', lines 376:9-376:14
+    Source: 'exact/src/amount.rs', lines 541:9-541:14
     Visibility: public -/
 def amount.Expr.Insts.CoreCloneClone.clone
   {I : Type _} {K : Type _} (corecloneCloneInst : core.clone.Clone I)
@@ -3290,7 +3808,7 @@ def amount.Expr.Insts.CoreCloneClone.clone
 partial_fixpoint
 
 /-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::Expr<I, K>}]
-    Source: 'exact/src/amount.rs', lines 376:9-376:14 -/
+    Source: 'exact/src/amount.rs', lines 541:9-541:14 -/
 @[reducible]
 def amount.Expr.Insts.CoreCloneClone {I : Type _} {K : Type _}
   (corecloneCloneInst : core.clone.Clone I) (corecloneCloneInst1 :
@@ -3300,7 +3818,7 @@ def amount.Expr.Insts.CoreCloneClone {I : Type _} {K : Type _}
 }
 
 /-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::Expr<I, K>> for exact::amount::Expr<I, K>}::eq]:
-    Source: 'exact/src/amount.rs', lines 376:16-376:25
+    Source: 'exact/src/amount.rs', lines 541:16-541:25
     Visibility: public -/
 def amount.Expr.Insts.CoreCmpPartialEqExpr.eq
   {I : Type _} {K : Type _} (corecmpPartialEqInst : core.cmp.PartialEq I I)
@@ -3555,7 +4073,7 @@ def amount.Expr.Insts.CoreCmpPartialEqExpr.eq
 partial_fixpoint
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::Expr<I, K>> for exact::amount::Expr<I, K>}]
-    Source: 'exact/src/amount.rs', lines 376:16-376:25 -/
+    Source: 'exact/src/amount.rs', lines 541:16-541:25 -/
 @[reducible]
 def amount.Expr.Insts.CoreCmpPartialEqExpr {I : Type _} {K : Type _}
   (corecmpPartialEqInst : core.cmp.PartialEq I I) (corecmpPartialEqInst1 :
@@ -3566,7 +4084,7 @@ def amount.Expr.Insts.CoreCmpPartialEqExpr {I : Type _} {K : Type _}
 }
 
 /-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::Expr<I, K>}]
-    Source: 'exact/src/amount.rs', lines 376:16-376:25 -/
+    Source: 'exact/src/amount.rs', lines 541:16-541:25 -/
 @[reducible]
 def amount.Expr.Insts.CoreMarkerStructuralPartialEq {I : Type _} {K : Type _}
   (corecmpPartialEqInst : core.cmp.PartialEq I I) (corecmpPartialEqInst1 :
@@ -3575,7 +4093,7 @@ def amount.Expr.Insts.CoreMarkerStructuralPartialEq {I : Type _} {K : Type _}
 }
 
 /-- [exact::amount::{impl core::cmp::Eq for exact::amount::Expr<I, K>}::assert_fields_are_eq]:
-    Source: 'exact/src/amount.rs', lines 376:27-376:29
+    Source: 'exact/src/amount.rs', lines 541:27-541:29
     Visibility: public -/
 def amount.Expr.Insts.CoreCmpEq.assert_fields_are_eq
   {I : Type _} {K : Type _} (corecmpEqInst : core.cmp.Eq I) (corecmpEqInst1 :
@@ -3585,7 +4103,7 @@ def amount.Expr.Insts.CoreCmpEq.assert_fields_are_eq
   ok ()
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::Expr<I, K>}]
-    Source: 'exact/src/amount.rs', lines 376:27-376:29 -/
+    Source: 'exact/src/amount.rs', lines 541:27-541:29 -/
 @[reducible]
 def amount.Expr.Insts.CoreCmpEq {I : Type _} {K : Type _} (corecmpEqInst :
   core.cmp.Eq I) (corecmpEqInst1 : core.cmp.Eq K) : core.cmp.Eq (amount.Expr I
@@ -3597,7 +4115,7 @@ def amount.Expr.Insts.CoreCmpEq {I : Type _} {K : Type _} (corecmpEqInst :
 }
 
 /-- [exact::amount::{exact::amount::Expr<I, K>}::eval]: loop body 0:
-    Source: 'exact/src/amount.rs', lines 461:16-468:17
+    Source: 'exact/src/amount.rs', lines 626:16-633:17
     Visibility: public -/
 @[rust_loop_body]
 def amount.Expr.eval_loop.body
@@ -3621,7 +4139,7 @@ def amount.Expr.eval_loop.body
   else ok (done values)
 
 /-- [exact::amount::{exact::amount::Expr<I, K>}::eval]: loop 0:
-    Source: 'exact/src/amount.rs', lines 461:16-468:17
+    Source: 'exact/src/amount.rs', lines 626:16-633:17
     Visibility: public -/
 @[rust_loop]
 def amount.Expr.eval_loop
@@ -3637,7 +4155,7 @@ def amount.Expr.eval_loop
     (values, i)
 
 /-- [exact::amount::{exact::amount::Expr<I, K>}::eval]:
-    Source: 'exact/src/amount.rs', lines 431:4-472:5
+    Source: 'exact/src/amount.rs', lines 596:4-637:5
     Visibility: public -/
 def amount.Expr.eval
   {I : Type _} {K : Type _} {E : Type _} {L : Type _} (InputsInst :
@@ -4405,13 +4923,6 @@ def certificate.CertBookLevel.effective_buy_cost
   (self : certificate.CertBookLevel) : Result num.Q := do
   num.Q.add self.price self.max_fee_per_ct
 
-/-- [exact::num::{exact::num::Q}::sub]:
-    Source: 'exact/src/num.rs', lines 1052:4-1054:5
-    Visibility: public -/
-def num.Q.sub (self : num.Q) (other : num.Q) : Result num.Q := do
-  let q ← num.Q.neg other
-  num.Q.add self q
-
 /-- [exact::certificate::{exact::certificate::CertBookLevel}::effective_sell_receipt]:
     Source: 'exact/src/certificate.rs', lines 312:4-314:5
     Visibility: public -/
@@ -4623,20 +5134,6 @@ def certificate.sum_bid_conjugate
   let acc ← num.Q.zero
   certificate.sum_bid_conjugate_loop bids p lambda cap acc 0#usize
 
-/-- [exact::num::{exact::num::PosQ}::one]:
-    Source: 'exact/src/num.rs', lines 822:4-824:5
-    Visibility: public -/
-def num.PosQ.one : Result num.PosQ := do
-  let pm ← num.PosMag.one
-  num.PosQ.whole pm
-
-/-- [exact::num::{exact::num::Q}::one]:
-    Source: 'exact/src/num.rs', lines 911:4-916:5
-    Visibility: public -/
-def num.Q.one : Result num.Q := do
-  let pq ← num.PosQ.one
-  ok (num.Q.Of num.Sign.Pos pq)
-
 /-- [exact::certificate::{exact::certificate::CertInstrumentBook}::conjugate_at_bounds]:
     Source: 'exact/src/certificate.rs', lines 370:4-377:5
     Visibility: public -/
@@ -4736,13 +5233,6 @@ def certificate.CertFill.Insts.CoreCmpEq : core.cmp.Eq certificate.CertFill
   partialEqInst := certificate.CertFill.Insts.CoreCmpPartialEqCertFill
   assert_fields_are_eq :=
     certificate.CertFill.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Q}]
-    Source: 'exact/src/num.rs', lines 869:9-869:14 -/
-@[reducible]
-def num.Q.Insts.CoreCloneClone : core.clone.Clone num.Q := {
-  clone := num.Q.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertBudget}::clone]:
@@ -8544,19 +9034,6 @@ def certificate.CertAffinePiece.Insts.CoreCmpEq : core.cmp.Eq
     certificate.CertAffinePiece.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::opt::{impl core::clone::Clone for exact::opt::Opt<T>}::clone]:
-    Source: 'exact/src/opt.rs', lines 13:9-13:14
-    Visibility: public -/
-def opt.Opt.Insts.CoreCloneClone.clone
-  {T : Type _} (corecloneCloneInst : core.clone.Clone T) (self : opt.Opt T) :
-  Result (opt.Opt T)
-  := do
-  match self with
-  | opt.Opt.None => ok opt.Opt.None
-  | opt.Opt.Some __self_0 =>
-    let t ← corecloneCloneInst.clone __self_0
-    ok (opt.Opt.Some t)
-
 /-- [exact::certificate::{impl core::clone::Clone for exact::certificate::CertPayoffBasis}::clone]:
     Source: 'exact/src/certificate.rs', lines 1888:9-1888:14
     Visibility: public -/
@@ -8591,28 +9068,6 @@ def certificate.CertPayoffBasis.Insts.CoreCloneClone : core.clone.Clone
   certificate.CertPayoffBasis := {
   clone := certificate.CertPayoffBasis.Insts.CoreCloneClone.clone
 }
-
-/-- [exact::opt::{impl core::cmp::PartialEq<exact::opt::Opt<T>> for exact::opt::Opt<T>}::eq]:
-    Source: 'exact/src/opt.rs', lines 13:16-13:25
-    Visibility: public -/
-def opt.Opt.Insts.CoreCmpPartialEqOpt.eq
-  {T : Type _} (corecmpPartialEqInst : core.cmp.PartialEq T T)
-  (self : opt.Opt T) (other : opt.Opt T) :
-  Result Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | opt.Opt.None => ok true
-    | opt.Opt.Some __self_0 =>
-      match other with
-      | opt.Opt.None => ok true
-      | opt.Opt.Some __arg1_0 =>
-        core.cmp.impls.PartialEqShared.eq corecmpPartialEqInst __self_0
-          __arg1_0
-  else ok false
 
 /-- Trait implementation: [exact::opt::{impl core::cmp::PartialEq<exact::opt::Opt<T>> for exact::opt::Opt<T>}]
     Source: 'exact/src/opt.rs', lines 13:16-13:25 -/
@@ -16324,14 +16779,6 @@ def decimal.digit (byte : Std.U8) : Result (Option decimal.Digit) := do
                     if byte = 57#u8
                     then ok (some { word := 9#u64, count := 9#usize })
                     else ok none
-
-/-- [exact::num::{exact::num::PosMag}::after]:
-    Source: 'exact/src/num.rs', lines 564:4-568:5
-    Visibility: public -/
-def num.PosMag.after (n : num.Mag) : Result num.PosMag := do
-  let m ← num.Mag.one
-  let m1 ← num.Mag.add n m
-  ok { mag := m1 }
 
 /-- [exact::decimal::ten_to]: loop body 0:
     Source: 'exact/src/decimal.rs', lines 84:4-87:5 -/
@@ -33122,13 +33569,6 @@ def num.PosQ.Insts.CoreCmpEq : core.cmp.Eq num.PosQ := {
   partialEqInst := num.PosQ.Insts.CoreCmpPartialEqPosQ
   assert_fields_are_eq := num.PosQ.Insts.CoreCmpEq.assert_fields_are_eq
 }
-
-/-- [exact::num::{exact::num::PosQ}::unit_fraction]:
-    Source: 'exact/src/num.rs', lines 827:4-832:5
-    Visibility: public -/
-def num.PosQ.unit_fraction (denom : num.PosMag) : Result num.PosQ := do
-  let pm ← num.PosMag.one
-  ok { numer := pm, denom }
 
 /-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::Q}]
     Source: 'exact/src/num.rs', lines 869:16-869:25 -/

@@ -129,12 +129,12 @@ impl Remaining<'_> {
             return Ok(None);
         };
         let enters = !i.is_multiple_of(2);
-        let boundary = self.law.boundary(k, enters)?;
+        let (boundary, exclude_tie) = self.law.boundary_tie(k, enters)?;
         let value = boundary
             .mul(&Q::from_u64(self.law.n_window))
             .sub(self.sum)
             .over(Sign::Pos, &self.count);
-        if self.law.program.places.is_none() && lower == enters {
+        if exclude_tie == Some(lower) {
             return Ok(Some(value));
         }
         // An open lower edge is floor(x*scale)+1; an open upper edge is

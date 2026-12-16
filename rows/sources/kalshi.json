@@ -1502,6 +1502,114 @@
       }
     },
     {
+      "id": "kalshi.strike_between",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "enum: [greater, greater_or_equal, less, less_or_equal, between, functional, custom, structured]",
+          "through": "Strike type defines how the market strike is defined and evaluated"
+        },
+        {
+          "doc_key": "kalshi_asyncapi",
+          "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39",
+          "file": "sources/0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml",
+          "from": "Determines how floor_strike / cap_strike are interpreted",
+          "through": "\"less\" uses cap_strike only)"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "Minimum expiration value that leads to a YES settlement",
+          "through": "Minimum expiration value that leads to a YES settlement"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "Maximum expiration value that leads to a YES settlement",
+          "through": "Maximum expiration value that leads to a YES settlement"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The value that was considered for the settlement",
+          "through": "The value that was considered for the settlement"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+          "from": "The total value of a single contract at settlement in dollars",
+          "through": "The total value of a single contract at settlement in dollars"
+        },
+        {
+          "doc_key": "kalshi_orderbook_responses",
+          "sha256": "3ef4166376ab50cbefc3ae0680fff07a2c53ee69297c7b1bb16c5ab223188342",
+          "file": "sources/3ef4166376ab50cbefc3ae0680fff07a2c53ee69297c7b1bb16c5ab223188342.md",
+          "from": "Since binary markets must sum to",
+          "through": "these relationships always hold:"
+        }
+      ],
+      "why": "A binary market whose strike_type is between pays one dollar when the value Kalshi considered for its settlement (expiration_value) is at least the floor strike and at most the cap strike: the floor_strike field is the minimum expiration value that leads to a YES settlement and the cap_strike field the maximum, and the lifecycle channel states that between uses both. It is a step up at the floor and a step down past the cap. The term names no published series: which markets settle on one value is the reader's finding.",
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "market type",
+            "in": [
+              "binary"
+            ]
+          },
+          {
+            "term": "strike type",
+            "in": [
+              "between"
+            ]
+          }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": "1",
+        "short_unbounded": false,
+        "admits_sell": true,
+        "settlement_currency": "USD",
+        "measured": {
+          "observation": "determination",
+          "threshold": {
+            "from_listing": "floor strike"
+          },
+          "domain": "rational",
+          "scale": "1",
+          "below_slope": "0",
+          "below": "0",
+          "at": "1",
+          "above": "1",
+          "above_slope": "0",
+          "further": [
+            {
+              "threshold": {
+                "from_listing": "cap strike"
+              },
+              "below_slope": "0",
+              "below": "0",
+              "at": "0",
+              "above": "-1",
+              "above_slope": "0"
+            }
+          ]
+        }
+      }
+    },
+    {
       "id": "kalshi.order_endpoints",
       "effective_from": null,
       "effective_until": null,

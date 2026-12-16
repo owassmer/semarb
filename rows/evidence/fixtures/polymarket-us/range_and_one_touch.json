@@ -1,0 +1,1033 @@
+{
+  "markets": [
+    {
+      "id": "268651",
+      "question": "Bitcoin price at the end of 2026?",
+      "slug": "cpc-btc-pricerange-yr-12-31-2026-42500",
+      "endDate": "2027-01-15T04:00:00Z",
+      "category": "crypto",
+      "startDate": "2026-07-21T15:30:44Z",
+      "description": "This market will settle to Yes if the price of Bitcoin is between 40,000 to 44,999.99 at 12:00 AM ET on January 1, 2027. Only one outcome in this market will resolve to Yes.\n\nOutcome sourced from CF Benchmarks' Bitcoin Real-Time Index.\n\nThe market settles based on the CF Bitcoin Real-Time Index (BRTI) using a trimmed mean calculation over the sixty second period ending at 12:00 AM ET on January 1, 2027, excluding the top 20% and bottom 20% of values.",
+      "active": true,
+      "marketType": "futures",
+      "closed": false,
+      "createdAt": "2026-07-21T15:30:44Z",
+      "updatedAt": "2026-12-16T22:55:40Z",
+      "archived": false,
+      "orderPriceMinTickSize": 0.01,
+      "gameStartTime": "2026-07-13T17:48:00Z",
+      "manualActivation": false,
+      "sportsMarketType": "futures",
+      "marketSides": [
+        {
+          "id": "536866",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpc-btc-pricerange-yr-12-31-2026-42500",
+          "createdAt": "2026-07-21T15:30:44Z",
+          "updatedAt": "2026-07-21T15:30:44Z",
+          "description": "Yes",
+          "price": "0.2800",
+          "marketId": 268651,
+          "long": true,
+          "quote": {
+            "value": "0.2900",
+            "currency": "USD"
+          },
+          "tradable": true
+        },
+        {
+          "id": "536867",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpc-btc-pricerange-yr-12-31-2026-42500",
+          "createdAt": "2026-07-21T15:30:44Z",
+          "updatedAt": "2026-07-21T15:30:44Z",
+          "description": "No",
+          "price": "0.2900",
+          "marketId": 268651,
+          "long": false,
+          "quote": {
+            "value": "0.72",
+            "currency": "USD"
+          },
+          "tradable": true
+        }
+      ],
+      "outcomes": "[\"Yes\",\"No\"]",
+      "outcomePrices": "[\"0.2800\",\"0.2900\"]",
+      "ep3Status": "OPEN",
+      "status": "MARKET_STATUS_OPEN",
+      "assetPriceTerms": {
+        "marketType": "ASSET_PRICE_MARKET_TYPE_RANGE",
+        "asset": {
+          "assetClass": "ASSET_CLASS_CRYPTO",
+          "symbol": "btc"
+        },
+        "indexSymbol": "BRTI",
+        "horizon": "yearly",
+        "windowStart": null,
+        "windowEnd": "2027-01-01T05:00:00Z",
+        "priceToBeat": null,
+        "strike": null,
+        "rangeLower": {
+          "value": "40000.00",
+          "currency": "USD"
+        },
+        "rangeUpper": {
+          "value": "44999.99",
+          "currency": "USD"
+        },
+        "rangeKind": "ASSET_PRICE_RANGE_KIND_INTERIOR",
+        "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+        "settlementPrice": null,
+        "chart": null,
+        "priceDecimals": 2,
+        "assetName": "",
+        "priceUnit": "",
+        "nextWindowStart": null,
+        "contractMonth": "",
+        "pendingPriceToBeat": null
+      },
+      "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_FUTURE",
+      "hidden": false,
+      "tags": [],
+      "title": "40,000 to 44,999.99",
+      "feeCoefficient": 0.11,
+      "sortOrder": 23,
+      "bestBidQuote": {
+        "value": "0.2800",
+        "currency": "USD"
+      },
+      "bestAskQuote": {
+        "value": "0.2900",
+        "currency": "USD"
+      },
+      "titleShort": "40,000 to 44,999.99",
+      "ep3SyncedAt": "2026-10-29T12:04:56Z",
+      "minimumTradeQty": 0.01,
+      "comboEnabled": false,
+      "politics": null,
+      "eventSubcategory": "COIN",
+      "singlesRfqConfig": {
+        "enabled": true,
+        "midpointDeviation": 0.2,
+        "minOrderValueUsd": 500,
+        "maxQuoteAgeSeconds": 30,
+        "quoteWindows": [
+          {
+            "windowMs": "400"
+          }
+        ],
+        "ruleName": "singles-rfq-half-markets",
+        "version": "singles-half-markets-v3"
+      },
+      "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPC.pdf",
+      "protectedMarketAvailable": false
+    },
+    {
+      "id": "3104197",
+      "question": "How high will BTC get in December?",
+      "slug": "cpc-btc-hit-h-m-2026-12-65000",
+      "endDate": "2027-01-01T05:30:00Z",
+      "category": "crypto",
+      "startDate": "2026-12-01T05:00:14Z",
+      "description": "This market will settle to Yes if the price of Bitcoin is at or above $65,000 at any point from the later of this market's listing and 12:00AM ET on Dec 1, 2026 until 12:00AM ET on Jan 1, 2027. Otherwise, this market will settle to No. Outcome sourced from CF Benchmarks' Bitcoin Real-Time Index (BRTI), available at https://www.cfbenchmarks.com/data/indices/BRTI. The market settles based on the CF Benchmarks Bitcoin Real-Time Index (BRTI) using a trimmed mean calculation over any sixty second period, excluding the top 20% and bottom 20% of values: the BRTI prices published during the sixty seconds are collected, the highest 20% and lowest 20% of those values are removed, and the remaining values are averaged, rounded to the nearest 2 decimal places. If this trimmed mean is at or above $65,000 at any point during the measurement window, the market settles to Yes, and may settle early at that time. Please note that this market is about the price according to CF Benchmarks' BRTI, not according to other sources or spot markets.",
+      "active": true,
+      "marketType": "",
+      "closed": false,
+      "createdAt": "2026-12-01T05:00:14Z",
+      "updatedAt": "2026-12-16T22:11:05Z",
+      "archived": false,
+      "orderPriceMinTickSize": 0.01,
+      "gameStartTime": "2026-12-01T05:00:00Z",
+      "manualActivation": false,
+      "sportsMarketType": "",
+      "marketSides": [
+        {
+          "id": "6207710",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpc-btc-hit-h-m-2026-12-65000",
+          "createdAt": "2026-12-01T05:00:14Z",
+          "updatedAt": "2026-12-01T05:00:14Z",
+          "description": "Yes",
+          "price": "0.0300",
+          "marketId": 3104197,
+          "long": true,
+          "quote": {
+            "value": "0.0400",
+            "currency": "USD"
+          },
+          "tradable": true
+        },
+        {
+          "id": "6207711",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpc-btc-hit-h-m-2026-12-65000",
+          "createdAt": "2026-12-01T05:00:14Z",
+          "updatedAt": "2026-12-01T05:00:14Z",
+          "description": "No",
+          "price": "0.0400",
+          "marketId": 3104197,
+          "long": false,
+          "quote": {
+            "value": "0.97",
+            "currency": "USD"
+          },
+          "tradable": true
+        }
+      ],
+      "outcomes": "[\"Yes\",\"No\"]",
+      "outcomePrices": "[\"0.0300\",\"0.0400\"]",
+      "ep3Status": "OPEN",
+      "status": "MARKET_STATUS_OPEN",
+      "assetPriceTerms": {
+        "marketType": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH",
+        "asset": {
+          "assetClass": "ASSET_CLASS_CRYPTO",
+          "symbol": "btc"
+        },
+        "indexSymbol": "BRTI",
+        "horizon": "monthly",
+        "windowStart": "2026-12-01T05:00:00Z",
+        "windowEnd": "2027-01-01T05:00:00Z",
+        "priceToBeat": null,
+        "strike": {
+          "value": "65000",
+          "currency": "USD"
+        },
+        "rangeLower": null,
+        "rangeUpper": null,
+        "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+        "direction": "ASSET_PRICE_DIRECTION_UP",
+        "settlementPrice": null,
+        "chart": {
+          "ranges": [
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+              "span": "60s",
+              "bucket": "ASSET_PRICE_BUCKET_1S"
+            },
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+              "span": "604800s",
+              "bucket": "ASSET_PRICE_BUCKET_15M"
+            },
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+              "span": "2592000s",
+              "bucket": "ASSET_PRICE_BUCKET_1H"
+            }
+          ],
+          "resolved": {
+            "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+            "span": "2592000s",
+            "bucket": "ASSET_PRICE_BUCKET_1H"
+          },
+          "color": {
+            "light": "#F7931A",
+            "dark": "#F7931A"
+          },
+          "axis": {
+            "headroom": 0.15,
+            "expandRate": 0.22,
+            "contractRate": 0.03,
+            "snap": 0.001,
+            "tickCount": 5,
+            "minSpan": null
+          }
+        },
+        "priceDecimals": 2,
+        "assetName": "",
+        "priceUnit": "",
+        "nextWindowStart": "2027-01-01T05:00:00Z",
+        "contractMonth": "",
+        "pendingPriceToBeat": null
+      },
+      "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+      "hidden": false,
+      "tags": [],
+      "title": "Reaches $65,000",
+      "feeCoefficient": 0.11,
+      "sortOrder": 1,
+      "bestBidQuote": {
+        "value": "0.0300",
+        "currency": "USD"
+      },
+      "bestAskQuote": {
+        "value": "0.0400",
+        "currency": "USD"
+      },
+      "titleShort": "Reaches $65,000",
+      "ep3SyncedAt": "2026-12-01T05:00:14Z",
+      "minimumTradeQty": 0.01,
+      "comboEnabled": false,
+      "politics": null,
+      "eventSubcategory": "BTC",
+      "singlesRfqConfig": {
+        "enabled": true,
+        "midpointDeviation": 0.2,
+        "minOrderValueUsd": 500,
+        "maxQuoteAgeSeconds": 30,
+        "quoteWindows": [
+          {
+            "windowMs": "400"
+          }
+        ],
+        "ruleName": "singles-rfq-half-markets",
+        "version": "singles-half-markets-v3"
+      },
+      "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPC.pdf",
+      "protectedMarketAvailable": false
+    },
+    {
+      "id": "3104205",
+      "question": "How low will BTC get in December?",
+      "slug": "cpc-btc-hit-l-m-2026-12-40000",
+      "endDate": "2027-01-01T05:30:00Z",
+      "category": "crypto",
+      "startDate": "2026-12-01T05:00:18Z",
+      "description": "This market will settle to Yes if the price of Bitcoin is at or below $40,000 at any point from the later of this market's listing and 12:00AM ET on Dec 1, 2026 until 12:00AM ET on Jan 1, 2027. Otherwise, this market will settle to No. Outcome sourced from CF Benchmarks' Bitcoin Real-Time Index (BRTI), available at https://www.cfbenchmarks.com/data/indices/BRTI. The market settles based on the CF Benchmarks Bitcoin Real-Time Index (BRTI) using a trimmed mean calculation over any sixty second period, excluding the top 20% and bottom 20% of values: the BRTI prices published during the sixty seconds are collected, the highest 20% and lowest 20% of those values are removed, and the remaining values are averaged, rounded to the nearest 2 decimal places. If this trimmed mean is at or below $40,000 at any point during the measurement window, the market settles to Yes, and may settle early at that time. Please note that this market is about the price according to CF Benchmarks' BRTI, not according to other sources or spot markets.",
+      "active": true,
+      "marketType": "",
+      "closed": false,
+      "createdAt": "2026-12-01T05:00:19Z",
+      "updatedAt": "2026-12-16T22:55:39Z",
+      "archived": false,
+      "orderPriceMinTickSize": 0.01,
+      "gameStartTime": "2026-12-01T05:00:00Z",
+      "manualActivation": false,
+      "sportsMarketType": "",
+      "marketSides": [
+        {
+          "id": "6207726",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpc-btc-hit-l-m-2026-12-40000",
+          "createdAt": "2026-12-01T05:00:19Z",
+          "updatedAt": "2026-12-01T05:00:19Z",
+          "description": "Yes",
+          "price": "0.4900",
+          "marketId": 3104205,
+          "long": true,
+          "quote": {
+            "value": "0.5200",
+            "currency": "USD"
+          },
+          "tradable": true
+        },
+        {
+          "id": "6207727",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpc-btc-hit-l-m-2026-12-40000",
+          "createdAt": "2026-12-01T05:00:19Z",
+          "updatedAt": "2026-12-01T05:00:19Z",
+          "description": "No",
+          "price": "0.5200",
+          "marketId": 3104205,
+          "long": false,
+          "quote": {
+            "value": "0.51",
+            "currency": "USD"
+          },
+          "tradable": true
+        }
+      ],
+      "outcomes": "[\"Yes\",\"No\"]",
+      "outcomePrices": "[\"0.4900\",\"0.5200\"]",
+      "ep3Status": "OPEN",
+      "status": "MARKET_STATUS_OPEN",
+      "assetPriceTerms": {
+        "marketType": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH",
+        "asset": {
+          "assetClass": "ASSET_CLASS_CRYPTO",
+          "symbol": "btc"
+        },
+        "indexSymbol": "BRTI",
+        "horizon": "monthly",
+        "windowStart": "2026-12-01T05:00:00Z",
+        "windowEnd": "2027-01-01T05:00:00Z",
+        "priceToBeat": null,
+        "strike": {
+          "value": "40000",
+          "currency": "USD"
+        },
+        "rangeLower": null,
+        "rangeUpper": null,
+        "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+        "direction": "ASSET_PRICE_DIRECTION_DOWN",
+        "settlementPrice": null,
+        "chart": {
+          "ranges": [
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+              "span": "60s",
+              "bucket": "ASSET_PRICE_BUCKET_1S"
+            },
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+              "span": "604800s",
+              "bucket": "ASSET_PRICE_BUCKET_15M"
+            },
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+              "span": "2592000s",
+              "bucket": "ASSET_PRICE_BUCKET_1H"
+            }
+          ],
+          "resolved": {
+            "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+            "span": "2592000s",
+            "bucket": "ASSET_PRICE_BUCKET_1H"
+          },
+          "color": {
+            "light": "#F7931A",
+            "dark": "#F7931A"
+          },
+          "axis": {
+            "headroom": 0.15,
+            "expandRate": 0.22,
+            "contractRate": 0.03,
+            "snap": 0.001,
+            "tickCount": 5,
+            "minSpan": null
+          }
+        },
+        "priceDecimals": 2,
+        "assetName": "",
+        "priceUnit": "",
+        "nextWindowStart": "2027-01-01T05:00:00Z",
+        "contractMonth": "",
+        "pendingPriceToBeat": null
+      },
+      "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+      "hidden": false,
+      "tags": [],
+      "title": "Dips to $40,000",
+      "feeCoefficient": 0.11,
+      "sortOrder": 1,
+      "bestBidQuote": {
+        "value": "0.4900",
+        "currency": "USD"
+      },
+      "bestAskQuote": {
+        "value": "0.5200",
+        "currency": "USD"
+      },
+      "titleShort": "Dips to $40,000",
+      "ep3SyncedAt": "2026-12-01T05:00:19Z",
+      "minimumTradeQty": 0.01,
+      "comboEnabled": false,
+      "politics": null,
+      "eventSubcategory": "BTC",
+      "singlesRfqConfig": {
+        "enabled": true,
+        "midpointDeviation": 0.2,
+        "minOrderValueUsd": 500,
+        "maxQuoteAgeSeconds": 30,
+        "quoteWindows": [
+          {
+            "windowMs": "400"
+          }
+        ],
+        "ruleName": "singles-rfq-half-markets",
+        "version": "singles-half-markets-v3"
+      },
+      "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPC.pdf",
+      "protectedMarketAvailable": false
+    },
+    {
+      "id": "3434232",
+      "question": "How high will BTC get by 5:00PM ET on Fri, Dec 18?",
+      "slug": "cpc-btc-hit-h-w-2026-12-18-57500",
+      "endDate": "2026-12-18T22:30:00Z",
+      "category": "crypto",
+      "startDate": "2026-12-11T23:00:11Z",
+      "description": "This market will settle to Yes if the price of Bitcoin is at or above $57,500 at any point from the later of this market's listing and 5:00PM ET on Dec 11, 2026 until 5:00PM ET on Dec 18, 2026. Otherwise, this market will settle to No. Outcome sourced from CF Benchmarks' Bitcoin Real-Time Index (BRTI), available at https://www.cfbenchmarks.com/data/indices/BRTI. The market settles based on the CF Benchmarks Bitcoin Real-Time Index (BRTI) using a trimmed mean calculation over any sixty second period, excluding the top 20% and bottom 20% of values: the BRTI prices published during the sixty seconds are collected, the highest 20% and lowest 20% of those values are removed, and the remaining values are averaged, rounded to the nearest 2 decimal places. If this trimmed mean is at or above $57,500 at any point during the measurement window, the market settles to Yes, and may settle early at that time. Please note that this market is about the price according to CF Benchmarks' BRTI, not according to other sources or spot markets.",
+      "active": true,
+      "marketType": "",
+      "closed": false,
+      "createdAt": "2026-12-11T23:00:12Z",
+      "updatedAt": "2026-12-16T22:11:05Z",
+      "archived": false,
+      "orderPriceMinTickSize": 0.01,
+      "gameStartTime": "2026-12-11T22:00:00Z",
+      "manualActivation": false,
+      "sportsMarketType": "",
+      "marketSides": [
+        {
+          "id": "6867730",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpc-btc-hit-h-w-2026-12-18-57500",
+          "createdAt": "2026-12-11T23:00:12Z",
+          "updatedAt": "2026-12-11T23:00:12Z",
+          "description": "Yes",
+          "price": "0.0100",
+          "marketId": 3434232,
+          "long": true,
+          "quote": {
+            "value": "0.0200",
+            "currency": "USD"
+          },
+          "tradable": true
+        },
+        {
+          "id": "6867731",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpc-btc-hit-h-w-2026-12-18-57500",
+          "createdAt": "2026-12-11T23:00:12Z",
+          "updatedAt": "2026-12-11T23:00:12Z",
+          "description": "No",
+          "price": "0.0200",
+          "marketId": 3434232,
+          "long": false,
+          "quote": {
+            "value": "0.99",
+            "currency": "USD"
+          },
+          "tradable": true
+        }
+      ],
+      "outcomes": "[\"Yes\",\"No\"]",
+      "outcomePrices": "[\"0.0100\",\"0.0200\"]",
+      "ep3Status": "OPEN",
+      "status": "MARKET_STATUS_OPEN",
+      "assetPriceTerms": {
+        "marketType": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH",
+        "asset": {
+          "assetClass": "ASSET_CLASS_CRYPTO",
+          "symbol": "btc"
+        },
+        "indexSymbol": "BRTI",
+        "horizon": "weekly",
+        "windowStart": "2026-12-11T22:00:00Z",
+        "windowEnd": "2026-12-18T22:00:00Z",
+        "priceToBeat": null,
+        "strike": {
+          "value": "57500",
+          "currency": "USD"
+        },
+        "rangeLower": null,
+        "rangeUpper": null,
+        "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+        "direction": "ASSET_PRICE_DIRECTION_UP",
+        "settlementPrice": null,
+        "chart": {
+          "ranges": [
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+              "span": "60s",
+              "bucket": "ASSET_PRICE_BUCKET_1S"
+            },
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+              "span": "86400s",
+              "bucket": "ASSET_PRICE_BUCKET_1M"
+            },
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+              "span": "604800s",
+              "bucket": "ASSET_PRICE_BUCKET_15M"
+            }
+          ],
+          "resolved": {
+            "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+            "span": "604800s",
+            "bucket": "ASSET_PRICE_BUCKET_15M"
+          },
+          "color": {
+            "light": "#F7931A",
+            "dark": "#F7931A"
+          },
+          "axis": {
+            "headroom": 0.15,
+            "expandRate": 0.22,
+            "contractRate": 0.03,
+            "snap": 0.001,
+            "tickCount": 5,
+            "minSpan": null
+          }
+        },
+        "priceDecimals": 2,
+        "assetName": "",
+        "priceUnit": "",
+        "nextWindowStart": "2026-12-18T22:00:00Z",
+        "contractMonth": "",
+        "pendingPriceToBeat": null
+      },
+      "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+      "hidden": false,
+      "tags": [],
+      "title": "Reaches $57,500",
+      "feeCoefficient": 0.11,
+      "sortOrder": 4,
+      "bestBidQuote": {
+        "value": "0.0100",
+        "currency": "USD"
+      },
+      "bestAskQuote": {
+        "value": "0.0200",
+        "currency": "USD"
+      },
+      "titleShort": "Reaches $57,500",
+      "ep3SyncedAt": "2026-12-11T23:00:12Z",
+      "minimumTradeQty": 0.01,
+      "comboEnabled": false,
+      "politics": null,
+      "eventSubcategory": "BTC",
+      "singlesRfqConfig": {
+        "enabled": true,
+        "midpointDeviation": 0.2,
+        "minOrderValueUsd": 500,
+        "maxQuoteAgeSeconds": 30,
+        "quoteWindows": [
+          {
+            "windowMs": "400"
+          }
+        ],
+        "ruleName": "singles-rfq-half-markets",
+        "version": "singles-half-markets-v3"
+      },
+      "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPC.pdf",
+      "protectedMarketAvailable": false
+    },
+    {
+      "id": "3584809",
+      "question": "SOL Price Range at 6:00PM ET on Wed, Dec 16",
+      "slug": "cpcsol-sol-range-hr-2026-12-16-2300z-53",
+      "endDate": "2026-12-16T23:30:00Z",
+      "category": "crypto",
+      "startDate": "2026-12-16T19:10:17Z",
+      "description": "This market will settle to Yes if the price of Solana is between $53 and $53.99, inclusive of both bounds at 6:00PM ET on Dec 16, 2026. Otherwise, this market will settle to No. Only one outcome in this event will settle to Yes. Outcome sourced from CF Benchmarks' Solana-Dollar Real-Time Index (SOLUSD_RTI), available at https://www.cfbenchmarks.com/data/indices/SOLUSD_RTI. The settlement value is determined as follows: in the last minute before 6:00PM ET on Dec 16, 2026, 60 SOLUSD_RTI prices are collected. The official and final value is the simple average of these prices, rounded to the nearest 2 decimal places. Please note that this market is about the price according to CF Benchmarks' SOLUSD_RTI, not according to other sources or spot markets.",
+      "active": true,
+      "marketType": "",
+      "closed": false,
+      "createdAt": "2026-12-16T19:38:04Z",
+      "updatedAt": "2026-12-16T22:11:28Z",
+      "archived": false,
+      "orderPriceMinTickSize": 0.01,
+      "gameStartTime": "2026-12-16T22:00:00Z",
+      "manualActivation": false,
+      "sportsMarketType": "",
+      "marketSides": [
+        {
+          "id": "7168640",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpcsol-sol-range-hr-2026-12-16-2300z-53",
+          "createdAt": "2026-12-16T19:38:04Z",
+          "updatedAt": "2026-12-16T19:38:04Z",
+          "description": "Yes",
+          "price": "0.6000",
+          "marketId": 3584809,
+          "long": true,
+          "quote": {
+            "value": "0.6000",
+            "currency": "USD"
+          },
+          "tradable": true
+        },
+        {
+          "id": "7168641",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpcsol-sol-range-hr-2026-12-16-2300z-53",
+          "createdAt": "2026-12-16T19:38:04Z",
+          "updatedAt": "2026-12-16T19:38:04Z",
+          "description": "No",
+          "marketId": 3584809,
+          "long": false,
+          "tradable": true
+        }
+      ],
+      "outcomes": "[\"Yes\",\"No\"]",
+      "outcomePrices": "[\"0.6000\"]",
+      "ep3Status": "OPEN",
+      "status": "MARKET_STATUS_OPEN",
+      "assetPriceTerms": {
+        "marketType": "ASSET_PRICE_MARKET_TYPE_RANGE",
+        "asset": {
+          "assetClass": "ASSET_CLASS_CRYPTO",
+          "symbol": "sol"
+        },
+        "indexSymbol": "SOLUSD_RTI",
+        "horizon": "hourly",
+        "windowStart": null,
+        "windowEnd": "2026-12-16T23:00:00Z",
+        "priceToBeat": null,
+        "strike": null,
+        "rangeLower": {
+          "value": "53.00",
+          "currency": "USD"
+        },
+        "rangeUpper": {
+          "value": "53.99",
+          "currency": "USD"
+        },
+        "rangeKind": "ASSET_PRICE_RANGE_KIND_INTERIOR",
+        "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+        "settlementPrice": null,
+        "chart": {
+          "ranges": [
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+              "span": "30s",
+              "bucket": "ASSET_PRICE_BUCKET_1S"
+            },
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+              "span": "3600s",
+              "bucket": "ASSET_PRICE_BUCKET_5S"
+            },
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+              "span": "86400s",
+              "bucket": "ASSET_PRICE_BUCKET_1M"
+            }
+          ],
+          "resolved": {
+            "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+            "span": "3600s",
+            "bucket": "ASSET_PRICE_BUCKET_5S"
+          },
+          "color": {
+            "light": "#9945FF",
+            "dark": "#9945FF"
+          },
+          "axis": {
+            "headroom": 0.15,
+            "expandRate": 0.22,
+            "contractRate": 0.03,
+            "snap": 0.001,
+            "tickCount": 5,
+            "minSpan": null
+          }
+        },
+        "priceDecimals": 2,
+        "assetName": "",
+        "priceUnit": "",
+        "nextWindowStart": null,
+        "contractMonth": "",
+        "pendingPriceToBeat": null
+      },
+      "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+      "hidden": false,
+      "tags": [],
+      "title": "$53 to $53.99",
+      "feeCoefficient": 0.11,
+      "sortOrder": 7,
+      "bestAskQuote": {
+        "value": "0.6000",
+        "currency": "USD"
+      },
+      "titleShort": "$53 to $53.99",
+      "ep3SyncedAt": "2026-12-16T22:00:01Z",
+      "minimumTradeQty": 0.01,
+      "comboEnabled": false,
+      "politics": null,
+      "eventSubcategory": "SOL",
+      "singlesRfqConfig": {
+        "enabled": true,
+        "midpointDeviation": 0.2,
+        "minOrderValueUsd": 500,
+        "maxQuoteAgeSeconds": 30,
+        "quoteWindows": [
+          {
+            "windowMs": "400"
+          }
+        ],
+        "ruleName": "singles-rfq-half-markets",
+        "version": "singles-half-markets-v3"
+      },
+      "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPCSOL.pdf",
+      "protectedMarketAvailable": false
+    },
+    {
+      "id": "3584729",
+      "question": "SOL Price Range at 6:00PM ET on Wed, Dec 16",
+      "slug": "cpcsol-sol-range-hr-2026-12-16-2300z-above-60",
+      "endDate": "2026-12-16T23:30:00Z",
+      "category": "crypto",
+      "startDate": "2026-12-16T19:10:24Z",
+      "description": "This market will settle to Yes if the price of Solana is at or above $60 at 6:00PM ET on Dec 16, 2026. Otherwise, this market will settle to No. Only one outcome in this event will settle to Yes. Outcome sourced from CF Benchmarks' Solana-Dollar Real-Time Index (SOLUSD_RTI), available at https://www.cfbenchmarks.com/data/indices/SOLUSD_RTI. The settlement value is determined as follows: in the last minute before 6:00PM ET on Dec 16, 2026, 60 SOLUSD_RTI prices are collected. The official and final value is the simple average of these prices, rounded to the nearest 2 decimal places. Please note that this market is about the price according to CF Benchmarks' SOLUSD_RTI, not according to other sources or spot markets.",
+      "active": true,
+      "marketType": "",
+      "closed": false,
+      "createdAt": "2026-12-16T19:38:02Z",
+      "updatedAt": "2026-12-16T22:11:28Z",
+      "archived": false,
+      "orderPriceMinTickSize": 0.01,
+      "gameStartTime": "2026-12-16T22:00:00Z",
+      "manualActivation": false,
+      "sportsMarketType": "",
+      "marketSides": [
+        {
+          "id": "7168478",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpcsol-sol-range-hr-2026-12-16-2300z-above-60",
+          "createdAt": "2026-12-16T19:38:02Z",
+          "updatedAt": "2026-12-16T19:38:02Z",
+          "description": "Yes",
+          "price": "0.5000",
+          "marketId": 3584729,
+          "long": true,
+          "quote": {
+            "value": "0.5000",
+            "currency": "USD"
+          },
+          "tradable": true
+        },
+        {
+          "id": "7168479",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpcsol-sol-range-hr-2026-12-16-2300z-above-60",
+          "createdAt": "2026-12-16T19:38:02Z",
+          "updatedAt": "2026-12-16T19:38:02Z",
+          "description": "No",
+          "marketId": 3584729,
+          "long": false,
+          "tradable": true
+        }
+      ],
+      "outcomes": "[\"Yes\",\"No\"]",
+      "outcomePrices": "[\"0.5000\"]",
+      "ep3Status": "OPEN",
+      "status": "MARKET_STATUS_OPEN",
+      "assetPriceTerms": {
+        "marketType": "ASSET_PRICE_MARKET_TYPE_RANGE",
+        "asset": {
+          "assetClass": "ASSET_CLASS_CRYPTO",
+          "symbol": "sol"
+        },
+        "indexSymbol": "SOLUSD_RTI",
+        "horizon": "hourly",
+        "windowStart": null,
+        "windowEnd": "2026-12-16T23:00:00Z",
+        "priceToBeat": null,
+        "strike": null,
+        "rangeLower": {
+          "value": "60.00",
+          "currency": "USD"
+        },
+        "rangeUpper": null,
+        "rangeKind": "ASSET_PRICE_RANGE_KIND_ABOVE",
+        "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+        "settlementPrice": null,
+        "chart": {
+          "ranges": [
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+              "span": "30s",
+              "bucket": "ASSET_PRICE_BUCKET_1S"
+            },
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+              "span": "3600s",
+              "bucket": "ASSET_PRICE_BUCKET_5S"
+            },
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+              "span": "86400s",
+              "bucket": "ASSET_PRICE_BUCKET_1M"
+            }
+          ],
+          "resolved": {
+            "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+            "span": "3600s",
+            "bucket": "ASSET_PRICE_BUCKET_5S"
+          },
+          "color": {
+            "light": "#9945FF",
+            "dark": "#9945FF"
+          },
+          "axis": {
+            "headroom": 0.15,
+            "expandRate": 0.22,
+            "contractRate": 0.03,
+            "snap": 0.001,
+            "tickCount": 5,
+            "minSpan": null
+          }
+        },
+        "priceDecimals": 2,
+        "assetName": "",
+        "priceUnit": "",
+        "nextWindowStart": null,
+        "contractMonth": "",
+        "pendingPriceToBeat": null
+      },
+      "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+      "hidden": false,
+      "tags": [],
+      "title": "$60 or above",
+      "feeCoefficient": 0.11,
+      "sortOrder": 14,
+      "bestAskQuote": {
+        "value": "0.5000",
+        "currency": "USD"
+      },
+      "titleShort": "$60 or above",
+      "ep3SyncedAt": "2026-12-16T22:00:02Z",
+      "minimumTradeQty": 0.01,
+      "comboEnabled": false,
+      "politics": null,
+      "eventSubcategory": "SOL",
+      "singlesRfqConfig": {
+        "enabled": true,
+        "midpointDeviation": 0.2,
+        "minOrderValueUsd": 500,
+        "maxQuoteAgeSeconds": 30,
+        "quoteWindows": [
+          {
+            "windowMs": "400"
+          }
+        ],
+        "ruleName": "singles-rfq-half-markets",
+        "version": "singles-half-markets-v3"
+      },
+      "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPCSOL.pdf",
+      "protectedMarketAvailable": false
+    },
+    {
+      "id": "3584828",
+      "question": "SOL Price Range at 6:00PM ET on Wed, Dec 16",
+      "slug": "cpcsol-sol-range-hr-2026-12-16-2300z-below-48",
+      "endDate": "2026-12-16T23:30:00Z",
+      "category": "crypto",
+      "startDate": "2026-12-16T19:10:11Z",
+      "description": "This market will settle to Yes if the price of Solana is at or below $47.99 at 6:00PM ET on Dec 16, 2026. Otherwise, this market will settle to No. Only one outcome in this event will settle to Yes. Outcome sourced from CF Benchmarks' Solana-Dollar Real-Time Index (SOLUSD_RTI), available at https://www.cfbenchmarks.com/data/indices/SOLUSD_RTI. The settlement value is determined as follows: in the last minute before 6:00PM ET on Dec 16, 2026, 60 SOLUSD_RTI prices are collected. The official and final value is the simple average of these prices, rounded to the nearest 2 decimal places. Please note that this market is about the price according to CF Benchmarks' SOLUSD_RTI, not according to other sources or spot markets.",
+      "active": true,
+      "marketType": "",
+      "closed": false,
+      "createdAt": "2026-12-16T19:38:04Z",
+      "updatedAt": "2026-12-16T22:11:28Z",
+      "archived": false,
+      "orderPriceMinTickSize": 0.01,
+      "gameStartTime": "2026-12-16T22:00:00Z",
+      "manualActivation": false,
+      "sportsMarketType": "",
+      "marketSides": [
+        {
+          "id": "7168676",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpcsol-sol-range-hr-2026-12-16-2300z-below-48",
+          "createdAt": "2026-12-16T19:38:04Z",
+          "updatedAt": "2026-12-16T19:38:04Z",
+          "description": "Yes",
+          "price": "0.4200",
+          "marketId": 3584828,
+          "long": true,
+          "quote": {
+            "value": "0.4200",
+            "currency": "USD"
+          },
+          "tradable": true
+        },
+        {
+          "id": "7168677",
+          "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+          "identifier": "cpcsol-sol-range-hr-2026-12-16-2300z-below-48",
+          "createdAt": "2026-12-16T19:38:04Z",
+          "updatedAt": "2026-12-16T19:38:04Z",
+          "description": "No",
+          "marketId": 3584828,
+          "long": false,
+          "tradable": true
+        }
+      ],
+      "outcomes": "[\"Yes\",\"No\"]",
+      "outcomePrices": "[\"0.4200\"]",
+      "ep3Status": "OPEN",
+      "status": "MARKET_STATUS_OPEN",
+      "assetPriceTerms": {
+        "marketType": "ASSET_PRICE_MARKET_TYPE_RANGE",
+        "asset": {
+          "assetClass": "ASSET_CLASS_CRYPTO",
+          "symbol": "sol"
+        },
+        "indexSymbol": "SOLUSD_RTI",
+        "horizon": "hourly",
+        "windowStart": null,
+        "windowEnd": "2026-12-16T23:00:00Z",
+        "priceToBeat": null,
+        "strike": null,
+        "rangeLower": null,
+        "rangeUpper": {
+          "value": "47.99",
+          "currency": "USD"
+        },
+        "rangeKind": "ASSET_PRICE_RANGE_KIND_BELOW",
+        "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+        "settlementPrice": null,
+        "chart": {
+          "ranges": [
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+              "span": "30s",
+              "bucket": "ASSET_PRICE_BUCKET_1S"
+            },
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+              "span": "3600s",
+              "bucket": "ASSET_PRICE_BUCKET_5S"
+            },
+            {
+              "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+              "span": "86400s",
+              "bucket": "ASSET_PRICE_BUCKET_1M"
+            }
+          ],
+          "resolved": {
+            "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+            "span": "3600s",
+            "bucket": "ASSET_PRICE_BUCKET_5S"
+          },
+          "color": {
+            "light": "#9945FF",
+            "dark": "#9945FF"
+          },
+          "axis": {
+            "headroom": 0.15,
+            "expandRate": 0.22,
+            "contractRate": 0.03,
+            "snap": 0.001,
+            "tickCount": 5,
+            "minSpan": null
+          }
+        },
+        "priceDecimals": 2,
+        "assetName": "",
+        "priceUnit": "",
+        "nextWindowStart": null,
+        "contractMonth": "",
+        "pendingPriceToBeat": null
+      },
+      "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+      "hidden": false,
+      "tags": [],
+      "title": "$47.99 or below",
+      "feeCoefficient": 0.11,
+      "sortOrder": 1,
+      "bestAskQuote": {
+        "value": "0.4200",
+        "currency": "USD"
+      },
+      "titleShort": "$47.99 or below",
+      "ep3SyncedAt": "2026-12-16T22:00:01Z",
+      "minimumTradeQty": 0.01,
+      "comboEnabled": false,
+      "politics": null,
+      "eventSubcategory": "SOL",
+      "singlesRfqConfig": {
+        "enabled": true,
+        "midpointDeviation": 0.2,
+        "minOrderValueUsd": 500,
+        "maxQuoteAgeSeconds": 30,
+        "quoteWindows": [
+          {
+            "windowMs": "400"
+          }
+        ],
+        "ruleName": "singles-rfq-half-markets",
+        "version": "singles-half-markets-v3"
+      },
+      "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/CPCSOL.pdf",
+      "protectedMarketAvailable": false
+    }
+  ]
+}

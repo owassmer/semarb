@@ -9,6 +9,8 @@ mod controls;
 mod depth;
 mod resting;
 mod segments;
+mod evidence;
+pub use evidence::FillEvidence;
 pub use segments::FillLaws;
 
 use super::{
@@ -463,238 +465,8 @@ impl Fills {
         routes: &RoundTrips,
         priced: impl Fn(&(String, Key)) -> bool,
     ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
-        let statistics = &self.statistics;
-        let mut bands = BTreeMap::new();
-        let mut bilateral = BTreeMap::<_, QuoteContacts>::new();
-        for ticket in snapshot.quotes.iter() {
-            let mut offered: Offered = ticket.exercises.iter().map(|s| {
-                (s.side == Side::Buy, format_ratio(&s.limit), format_ratio(&s.quantity))
-            }).collect();
-            offered.sort();
-            for side in &ticket.exercises {
-                let filled = ticket.fill.as_ref().filter(|(selected, _)| *selected == side.side).map(|(_, q)| q);
-                let cohort = bilateral.entry((ticket.origin.as_str(), offered.len(), side.side == Side::Buy)).or_default();
-                cohort.cohort.observe(&side.quantity, filled);
-                cohort.local.entry(offered.clone()).or_default().observe(&side.quantity, filled);
-            }
-        }
-        let mut output = FillLaws::start(index);
-        // Toggle the visit mark once per complete pass. Unchanged segments
-        // stay in place, and only departures require a retirement sweep.
-        index.seen = !index.seen;
-        let previous = index.segments.len();
-        let mut unvisited = previous;
-        let mut replaced = 0;
-        let mut visited = 0;
-        let mut unchanged = 0;
-        let mut totals = BTreeMap::new();
-        let mut seen = BTreeSet::new();
-        for menu in &scoped.menus {
-            if menu.alternatives.len() <= 1 {
-                continue;
-            }
-            visited += 1;
-            let inputs = segments::Inputs::of(menu, &self.flow, books, &priced, &index.segments);
-            let cold = |name: &(String, Key)| depth::Read::at(books, &self.activity, routes, name, menu.at.monotonic_ns);
-            if let Some(key) = &inputs {
-                if let Some(reused) = index.segments.get_mut(&key.name) {
-                    let prior = reused.seen != index.seen;
-                    if prior {
-                        reused.seen = index.seen;
-                        unvisited -= 1;
-                    }
-                    if reused.matches(menu, key, statistics, || cold(&key.name)) {
-                        unchanged += 1;
-                        output.push(&reused.segment, &mut totals);
-                        continue;
-                    }
-                    replaced += usize::from(prior);
-                }
-            }
-            let mut cold_read = None;
-            let mut depth_reads = Vec::new();
-            let mut peer_reads = BTreeMap::new();
-            let mut laws = Vec::new();
-            let mut refusals = BTreeMap::new();
-            // All settlement-bearing alternatives on a listing have one
-            // owning scope. Delivery and RFQ bundles retain joint deduplication.
-            let mut local_seen = BTreeSet::new();
-            let unique = if inputs.is_some() { &mut local_seen } else { &mut seen };
-            for (alt, leg) in menu.alternatives.iter().flat_map(|alt| alt.legs.iter().map(move |leg| (alt, leg))) {
-                if !unique.insert(super::credal::OrderKey::sized(leg)) {
-                    continue;
-                }
-                let order = OrderRef::of(leg);
-                if order.solicitation.is_some() {
-                    let mut offered: Offered = alt.legs.iter().map(|s| {
-                        (s.side == Side::Buy, format_ratio(&s.limit), format_ratio(&s.quantity))
-                    }).collect();
-                    offered.sort();
-                    bilateral.entry((&leg.origin, offered.len(), order.buy)).or_default()
-                        .laws(&offered, order, &mut laws);
-                    continue;
-                }
-                let name = (leg.origin.clone(), leg.listing.clone());
-                let touch = books.touch(&name);
-                let bid = touch.and_then(|t| t.0.as_ref());
-                let ask = touch.and_then(|t| t.1.as_ref());
-                let opposite = if order.buy { ask } else { bid };
-                let context = Context {
-                    origin: leg.origin.clone(),
-                    buy: order.buy,
-                    immediate: order.immediate,
-                    post_only: order.post_only,
-                    through: opposite.map(|p| OrderedQ(if order.buy { leg.limit.sub(p) } else { p.sub(&leg.limit) })),
-                    spread: bid.zip(ask).map(|(b, a)| OrderedQ(a.sub(b))),
-                };
-                let observed = statistics.contexts.get(&context);
-                let trials = match observed {
-                    Some(data) => data.at_size(&leg.quantity),
-                    None => [Trials::default(); 3],
-                };
-                if inputs.is_some() {
-                    depth_reads.push((context, observed.map(Arc::downgrade)));
-                }
-                let local = trials[0];
-                let conditions = priced(&name);
-                let mut missing_contact = false;
-                let mut estimated = |prior: f64| {
-                    let key = BandInputs {
-                        trials: trials.map(|sample| (sample.n.to_bits(), sample.hits.to_bits())),
-                        center: prior.to_bits(), conditions, immediate: order.immediate, buy: order.buy,
-                    };
-                    bands.entry(key).or_insert_with(|| {
-                        if let Some(values) = index.bands.remove(&key) {
-                            return values;
-                        }
-                        let [local, paid, unpaid] = trials;
-                        if order.immediate {
-                            let marginal = down(local.band(prior).0);
-                            let conditional = |trials: Trials, favorable: bool| {
-                                if !conditions && trials.n == 0.0 {
-                                    return Q::zero();
-                                }
-                                // classified(estimated_band): adverse selection reduces winning contact at launch
-                                let shift = if favorable { depth::ADVERSE_HAIR } else { depth::UNFAVORABLE_SHIFT };
-                                down(trials.band((prior * shift).min(1.0)).0)
-                            };
-                            (
-                                marginal,
-                                conditional(paid, order.buy),
-                                conditional(unpaid, !order.buy),
-                            )
-                        } else {
-                            let marginal = resting::floor(local, prior);
-                            let conditional = |sample: Trials, favorable: bool| {
-                                if !conditions && sample.n == 0.0 {
-                                    return Q::zero();
-                                }
-                                // classified(estimated_band): thin the winning-side launch intensity for adverse selection
-                                let center = if favorable { prior * depth::ADVERSE_HAIR } else { prior };
-                                resting::floor(sample, center)
-                            };
-                            (marginal, conditional(paid, order.buy), conditional(unpaid, !order.buy))
-                        }
-                    }).clone()
-                };
-                let (marginal, positive, nonpositive) = if order.immediate {
-                    let marketable = if order.buy {
-                        ask.is_some_and(|px| leg.limit.compare(px) != Cmp::Less)
-                    } else {
-                        bid.is_some_and(|px| leg.limit.compare(px) != Cmp::Greater)
-                    };
-                    if !marketable {
-                        *refusals
-                            .entry("fill law: IOC lacks opposing executable depth".into())
-                            .or_default() += 1;
-                        continue;
-                    }
-                    let group = (order.origin.clone(), order.buy);
-                    let cohort = statistics.peer(&group);
-                    if inputs.is_some() {
-                        peer_reads.insert(group, cohort);
-                    }
-                    if local.n == 0.0 && cohort.n == 0.0 {
-                        let mut direct;
-                        let read = if inputs.is_some() {
-                            cold_read.get_or_insert_with(|| depth::Pricing::new(cold(&name)))
-                        } else {
-                            direct = depth::Pricing::new(cold(&name));
-                            &mut direct
-                        };
-                        match read.bounds(order.buy, &leg.limit, &leg.quantity, conditions) {
-                            Ok(bounds) => bounds,
-                            Err(reason) => {
-                                *refusals.entry(reason.into()).or_default() += 1;
-                                continue;
-                            }
-                        }
-                    } else {
-                        estimated(cohort.siblings(local, IOC))
-                    }
-                } else {
-                    match self.contact(snapshot, leg, menu.at) {
-                        Some(flow) => estimated(flow.whole),
-                        None => {
-                            missing_contact = true;
-                            estimated(0.0)
-                        }
-                    }
-                };
-                if marginal.is_positive() {
-                    laws.push(Law::Event {
-                        parts: vec![Part {
-                            order: order.clone(),
-                            filled: Some(true),
-                            paid: None,
-                        }],
-                        lower: marginal,
-                        upper: Q::one(),
-                    });
-                } else {
-                    let reason = if missing_contact {
-                        "fill law: no contact evidence for resting order"
-                    } else {
-                        "fill law: measured whole-fill floor is zero"
-                    };
-                    *refusals.entry(reason.into()).or_default() += 1;
-                }
-                for (positive, lower) in [(true, positive), (false, nonpositive)] {
-                    if lower.is_positive() {
-                        laws.push(Law::ConditionalFill {
-                            order: Box::new(order.clone()),
-                            positive,
-                            lower,
-                        });
-                    }
-                }
-            }
-            let segment = std::sync::Arc::new(segments::Segment { laws: super::joint::FillBlock::new(laws), refusals });
-            output.push(&segment, &mut totals);
-            if let Some(inputs) = inputs {
-                depth_reads.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                depth_reads.dedup_by(|a, b| a.0 == b.0);
-                let support = Support {
-                    cold: cold_read.map(|pricing| pricing.read),
-                    depth: depth_reads.into_boxed_slice(),
-                    peers: peer_reads.into_iter().collect(),
-                };
-                index.segments.insert(inputs.name.clone(), inputs.bind(menu, segment, index.seen, support, statistics));
-            }
-        }
-        if unvisited != 0 {
-            index.segments.retain(|_, cached| cached.seen == index.seen);
-        }
-        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
-            eprintln!("fill_segments {}", serde_json::json!({
-                "cut": scoped.cut, "visited": visited, "withdrawn": unvisited,
-                "invalidated": replaced + unvisited,
-                "recomputed": visited - unchanged, "unchanged": unchanged,
-            }));
-        }
-        output.publish(index);
-        index.bands = bands;
-        Ok((output, totals))
+        let reads = evidence::LiveReads { fills: self, snapshot, books, routes };
+        price(&reads, &self.statistics, scoped, index, priced, None)
     }
 }
 
@@ -828,6 +600,256 @@ pub struct FillIndex {
     directory: Arc<segments::Directory>,
     segments: BTreeMap<(String, Key), segments::Cached>,
     bands: BTreeMap<BandInputs, (Q, Q, Q)>,
+}
+
+/// Every fill law of the scope's menus, from what `reads` states of the market at one cut. The
+/// live fold and a cut's owned [`FillEvidence`] read through the same function, so the worker
+/// prices exactly what the fold would. `now` replaces each menu's instant for a cold IOC's age,
+/// where the worker prices at an instant of its own.
+fn price(
+reads: &impl evidence::Reads,
+statistics: &Arc<Statistics>,
+scoped: &Scoped,
+index: &mut FillIndex,
+priced: impl Fn(&(String, Key)) -> bool,
+now: Option<u64>,
+) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
+    let mut bands = BTreeMap::new();
+    let mut bilateral = BTreeMap::<_, QuoteContacts>::new();
+    let quotes = reads.quotes();
+    for (origin, exercises, fill) in quotes.iter() {
+        let mut offered: Offered = exercises.iter().map(|s| {
+            (s.side == Side::Buy, format_ratio(&s.limit), format_ratio(&s.quantity))
+        }).collect();
+        offered.sort();
+        for side in exercises {
+            let filled = fill.as_ref().filter(|(selected, _)| *selected == side.side).map(|(_, q)| q);
+            let cohort = bilateral.entry((origin.as_str(), offered.len(), side.side == Side::Buy)).or_default();
+            cohort.cohort.observe(&side.quantity, filled);
+            cohort.local.entry(offered.clone()).or_default().observe(&side.quantity, filled);
+        }
+    }
+    let mut output = FillLaws::start(index);
+    // Toggle the visit mark once per complete pass. Unchanged segments
+    // stay in place, and only departures require a retirement sweep.
+    index.seen = !index.seen;
+    let previous = index.segments.len();
+    let mut unvisited = previous;
+    let mut replaced = 0;
+    let mut visited = 0;
+    let mut unchanged = 0;
+    let mut totals = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for menu in &scoped.menus {
+        if menu.alternatives.len() <= 1 {
+            continue;
+        }
+        visited += 1;
+        let inputs = segments::Inputs::of(menu, reads, &priced, &index.segments);
+        let at = match now {
+            Some(ns) => ns,
+            None => menu.at.monotonic_ns,
+        };
+        let cold = |name: &(String, Key)| reads.cold(name, at);
+        if let Some(key) = &inputs {
+            if let Some(reused) = index.segments.get_mut(&key.name) {
+                let prior = reused.seen != index.seen;
+                if prior {
+                    reused.seen = index.seen;
+                    unvisited -= 1;
+                }
+                if reused.matches(menu, key, statistics, || cold(&key.name)) {
+                    unchanged += 1;
+                    output.push(&reused.segment, &mut totals);
+                    continue;
+                }
+                replaced += usize::from(prior);
+            }
+        }
+        let mut cold_read = None;
+        let mut depth_reads = Vec::new();
+        let mut peer_reads = BTreeMap::new();
+        let mut laws = Vec::new();
+        let mut refusals = BTreeMap::new();
+        // All settlement-bearing alternatives on a listing have one
+        // owning scope. Delivery and RFQ bundles retain joint deduplication.
+        let mut local_seen = BTreeSet::new();
+        let unique = if inputs.is_some() { &mut local_seen } else { &mut seen };
+        for (alt, leg) in menu.alternatives.iter().flat_map(|alt| alt.legs.iter().map(move |leg| (alt, leg))) {
+            if !unique.insert(super::credal::OrderKey::sized(leg)) {
+                continue;
+            }
+            let order = OrderRef::of(leg);
+            if order.solicitation.is_some() {
+                let mut offered: Offered = alt.legs.iter().map(|s| {
+                    (s.side == Side::Buy, format_ratio(&s.limit), format_ratio(&s.quantity))
+                }).collect();
+                offered.sort();
+                bilateral.entry((&leg.origin, offered.len(), order.buy)).or_default()
+                    .laws(&offered, order, &mut laws);
+                continue;
+            }
+            let name = (leg.origin.clone(), leg.listing.clone());
+            let touch = reads.touch(&name);
+            let bid = touch.as_ref().and_then(|t| t.0.as_ref());
+            let ask = touch.as_ref().and_then(|t| t.1.as_ref());
+            let opposite = if order.buy { ask } else { bid };
+            let context = Context {
+                origin: leg.origin.clone(),
+                buy: order.buy,
+                immediate: order.immediate,
+                post_only: order.post_only,
+                through: opposite.map(|p| OrderedQ(if order.buy { leg.limit.sub(p) } else { p.sub(&leg.limit) })),
+                spread: bid.zip(ask).map(|(b, a)| OrderedQ(a.sub(b))),
+            };
+            let observed = statistics.contexts.get(&context);
+            let trials = match observed {
+                Some(data) => data.at_size(&leg.quantity),
+                None => [Trials::default(); 3],
+            };
+            if inputs.is_some() {
+                depth_reads.push((context, observed.map(Arc::downgrade)));
+            }
+            let local = trials[0];
+            let conditions = priced(&name);
+            let mut missing_contact = false;
+            let mut estimated = |prior: f64| {
+                let key = BandInputs {
+                    trials: trials.map(|sample| (sample.n.to_bits(), sample.hits.to_bits())),
+                    center: prior.to_bits(), conditions, immediate: order.immediate, buy: order.buy,
+                };
+                bands.entry(key).or_insert_with(|| {
+                    if let Some(values) = index.bands.remove(&key) {
+                        return values;
+                    }
+                    let [local, paid, unpaid] = trials;
+                    if order.immediate {
+                        let marginal = down(local.band(prior).0);
+                        let conditional = |trials: Trials, favorable: bool| {
+                            if !conditions && trials.n == 0.0 {
+                                return Q::zero();
+                            }
+                            // classified(estimated_band): adverse selection reduces winning contact at launch
+                            let shift = if favorable { depth::ADVERSE_HAIR } else { depth::UNFAVORABLE_SHIFT };
+                            down(trials.band((prior * shift).min(1.0)).0)
+                        };
+                        (
+                            marginal,
+                            conditional(paid, order.buy),
+                            conditional(unpaid, !order.buy),
+                        )
+                    } else {
+                        let marginal = resting::floor(local, prior);
+                        let conditional = |sample: Trials, favorable: bool| {
+                            if !conditions && sample.n == 0.0 {
+                                return Q::zero();
+                            }
+                            // classified(estimated_band): thin the winning-side launch intensity for adverse selection
+                            let center = if favorable { prior * depth::ADVERSE_HAIR } else { prior };
+                            resting::floor(sample, center)
+                        };
+                        (marginal, conditional(paid, order.buy), conditional(unpaid, !order.buy))
+                    }
+                }).clone()
+            };
+            let (marginal, positive, nonpositive) = if order.immediate {
+                let marketable = if order.buy {
+                    ask.is_some_and(|px| leg.limit.compare(px) != Cmp::Less)
+                } else {
+                    bid.is_some_and(|px| leg.limit.compare(px) != Cmp::Greater)
+                };
+                if !marketable {
+                    *refusals
+                        .entry("fill law: IOC lacks opposing executable depth".into())
+                        .or_default() += 1;
+                    continue;
+                }
+                let group = (order.origin.clone(), order.buy);
+                let cohort = statistics.peer(&group);
+                if inputs.is_some() {
+                    peer_reads.insert(group, cohort);
+                }
+                if local.n == 0.0 && cohort.n == 0.0 {
+                    let mut direct;
+                    let read = if inputs.is_some() {
+                        cold_read.get_or_insert_with(|| depth::Pricing::new(cold(&name)))
+                    } else {
+                        direct = depth::Pricing::new(cold(&name));
+                        &mut direct
+                    };
+                    match read.bounds(order.buy, &leg.limit, &leg.quantity, conditions) {
+                        Ok(bounds) => bounds,
+                        Err(reason) => {
+                            *refusals.entry(reason.into()).or_default() += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    estimated(cohort.siblings(local, IOC))
+                }
+            } else {
+                match reads.contact(leg, menu.at) {
+                    Some(flow) => estimated(flow.whole),
+                    None => {
+                        missing_contact = true;
+                        estimated(0.0)
+                    }
+                }
+            };
+            if marginal.is_positive() {
+                laws.push(Law::Event {
+                    parts: vec![Part {
+                        order: order.clone(),
+                        filled: Some(true),
+                        paid: None,
+                    }],
+                    lower: marginal,
+                    upper: Q::one(),
+                });
+            } else {
+                let reason = if missing_contact {
+                    "fill law: no contact evidence for resting order"
+                } else {
+                    "fill law: measured whole-fill floor is zero"
+                };
+                *refusals.entry(reason.into()).or_default() += 1;
+            }
+            for (positive, lower) in [(true, positive), (false, nonpositive)] {
+                if lower.is_positive() {
+                    laws.push(Law::ConditionalFill {
+                        order: Box::new(order.clone()),
+                        positive,
+                        lower,
+                    });
+                }
+            }
+        }
+        let segment = std::sync::Arc::new(segments::Segment { laws: super::joint::FillBlock::new(laws), refusals });
+        output.push(&segment, &mut totals);
+        if let Some(inputs) = inputs {
+            depth_reads.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            depth_reads.dedup_by(|a, b| a.0 == b.0);
+            let support = Support {
+                cold: cold_read.map(|pricing| pricing.read),
+                depth: depth_reads.into_boxed_slice(),
+                peers: peer_reads.into_iter().collect(),
+            };
+            index.segments.insert(inputs.name.clone(), inputs.bind(menu, segment, index.seen, support, statistics));
+        }
+    }
+    if unvisited != 0 {
+        index.segments.retain(|_, cached| cached.seen == index.seen);
+    }
+    if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+        eprintln!("fill_segments {}", serde_json::json!({
+            "cut": scoped.cut, "visited": visited, "withdrawn": unvisited,
+            "invalidated": replaced + unvisited,
+            "recomputed": visited - unchanged, "unchanged": unchanged,
+        }));
+    }
+    output.publish(index);
+    index.bands = bands;
+    Ok((output, totals))
 }
 
 #[cfg(test)]

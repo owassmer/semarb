@@ -243,6 +243,8 @@ pub fn project(
 ) -> Result<NativeDomain, String> {
     let mut columns = Vec::new();
     let mut legs = Vec::new();
+    // The column each leg belongs to, aligned with `legs`.
+    let mut owners: Vec<usize> = Vec::new();
     let mut units = Vec::new();
     let mut marks = Vec::new();
     let mut review = Vec::new();
@@ -269,7 +271,10 @@ pub fn project(
         }
         review.push(award.determination);
         units.push(unit);
+        // A column pays the sum of its award's legs; every leg cuts the shared partition.
+        owners.extend(std::iter::repeat_n(columns.len(), 1 + award.further.len()));
         legs.push(award.normal);
+        legs.extend(award.further);
         columns.push(column);
     }
     for order in orders {
@@ -290,13 +295,29 @@ pub fn project(
     for cell in cells {
         let row = columns
             .iter_mut()
-            .zip(&legs)
-            .map(|(column, leg)| {
-                let slope = match cell.point.compare(&leg.piece.start_knot) {
-                    Cmp::Less => &leg.left_slope,
-                    Cmp::Equal | Cmp::Greater => &leg.piece.slope,
-                };
-                column.push(cell.award(leg), Some(slope))
+            .enumerate()
+            .map(|(index, column)| {
+                let mut award: Option<(AwardCell, Q)> = None;
+                for (leg, _) in legs.iter().zip(&owners).filter(|(_, owner)| **owner == index) {
+                    let slope = match cell.point.compare(&leg.piece.start_knot) {
+                        Cmp::Less => leg.left_slope.clone(),
+                        Cmp::Equal | Cmp::Greater => leg.piece.slope.clone(),
+                    };
+                    let part = cell.award(leg);
+                    award = Some(match award {
+                        None => (part, slope),
+                        Some((sum, total)) => (
+                            AwardCell {
+                                sample: sum.sample.add(&part.sample),
+                                low: add_ends(sum.low, part.low),
+                                high: add_ends(sum.high, part.high),
+                            },
+                            total.add(&slope),
+                        ),
+                    });
+                }
+                let (cell_award, slope) = award.ok_or("a column without a leg")?;
+                column.push(cell_award, Some(&slope))
             })
             .collect::<Result<Vec<_>, _>>()?;
         if seen.insert(row.clone()) {
@@ -514,5 +535,13 @@ impl NativeDomain {
             return Err("payment outside or ambiguous in signed award domain".into());
         }
         Ok(Observed { rows, release })
+    }
+}
+
+/// The sum of two cell ends, unbounded where either is.
+fn add_ends(a: Opt<Q>, b: Opt<Q>) -> Opt<Q> {
+    match (a, b) {
+        (Opt::Some { value: a }, Opt::Some { value: b }) => Opt::Some { value: a.add(&b) },
+        (Opt::None, _) | (_, Opt::None) => Opt::None,
     }
 }

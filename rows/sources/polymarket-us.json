@@ -89,6 +89,7 @@
       "constituting_source": {"registry": "polymarket-us source", "code": "pmus_rulebook"},
       "provenance": [
         {"doc_key": "pmus_events_openapi", "sha256": "b7e3aa1277b9bd7454392a57e1399847000a2143100dc598cf15d81ea616588b", "file": "sources/b7e3aa1277b9bd7454392a57e1399847000a2143100dc598cf15d81ea616588b.json", "from": "\"gateway.market.v1.Market\": {", "through": "\"description\": \"Whether market side is the long or short side of the market\","},
+        {"doc_key": "pmus_markets_api_overview", "sha256": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c", "file": "sources/e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c.md", "from": "Automated crypto, commodity and equity index markets have an empty `marketType`", "through": "identify them from `assetPriceTerms.marketType`."},
         {"doc_key": "pmus_markets_api_overview", "sha256": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c", "file": "sources/e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c.md", "from": "Equity index prices are in **index points**", "through": "rounded half up to 2 decimals. Every Amount on these markets has an empty `currency`."}
       ],
       "fields": [
@@ -101,6 +102,7 @@
         {"at": "$.startDate", "states": "start_date", "as": "rfc3339"},
         {"at": "$.endDate", "states": "end_date", "as": "rfc3339"},
         {"at": "$.marketType", "states": "market_type", "as": {"quantity": "polymarket-us market type"}},
+        {"at": "$.marketType", "states": "automated_asset_market", "as": {"flag_when": ""}},
         {"at": "$.bestAskQuote.currency", "states": "quote_currency", "as": "asset", "reduce": "one"},
         {"at": "$.bestBidQuote.currency", "states": "quote_currency", "as": "asset", "reduce": "one"},
         {"at": "$.marketSides[*].quote.currency", "states": "quote_currency", "as": "asset", "reduce": "one"},
@@ -1107,6 +1109,12 @@
             "in": [
               "true"
             ]
+          },
+          {
+            "term": "automated_asset_market",
+            "in": [
+              "true"
+            ]
           }
         ]
       },
@@ -1197,7 +1205,7 @@
                     "from_listing": "price_decimals"
                   },
                   "mode": {
-                    "name": "nearest"
+                    "name": "half_up"
                   }
                 },
                 "provenance": [
@@ -1274,6 +1282,12 @@
             "in": [
               "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW"
             ]
+          },
+          {
+            "term": "automated_asset_market",
+            "in": [
+              "true"
+            ]
           }
         ]
       },
@@ -1364,7 +1378,7 @@
                     "from_listing": "price_decimals"
                   },
                   "mode": {
-                    "name": "nearest"
+                    "name": "half_up"
                   }
                 },
                 "provenance": [
@@ -1447,6 +1461,12 @@
             "in": [
               "ASSET_PRICE_RANGE_KIND_BELOW"
             ]
+          },
+          {
+            "term": "automated_asset_market",
+            "in": [
+              "true"
+            ]
           }
         ]
       },
@@ -1537,7 +1557,7 @@
                     "from_listing": "price_decimals"
                   },
                   "mode": {
-                    "name": "nearest"
+                    "name": "half_up"
                   }
                 },
                 "provenance": [
@@ -1620,6 +1640,12 @@
             "in": [
               "ASSET_PRICE_RANGE_KIND_ABOVE"
             ]
+          },
+          {
+            "term": "automated_asset_market",
+            "in": [
+              "true"
+            ]
           }
         ]
       },
@@ -1710,7 +1736,7 @@
                     "from_listing": "price_decimals"
                   },
                   "mode": {
-                    "name": "nearest"
+                    "name": "half_up"
                   }
                 },
                 "provenance": [
@@ -1741,6 +1767,647 @@
           "below": "0",
           "at": "1",
           "above": "1",
+          "above_slope": "0"
+        }
+      }
+    },
+    {
+      "id": "pmus.crypto.range_interior",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "* **Up/Down, Above/Below and Price Range** use a simple average",
+          "through": "An Up/Down market computes this value twice, once at the window open and once at the close."
+        },
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "The instrument's expiration is set 30 minutes after the settlement instant to leave time for resolution.",
+          "through": "Trading ends at the settlement instant regardless."
+        },
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "* Price Range buckets are inclusive on both bounds.",
+          "through": "so exactly one bucket settles Yes."
+        }
+      ],
+      "why": "An interior bucket of a price range ladder: a settlement value at or above its lower bound and at or below its upper bound pays the long side; a step up at the lower bound and a step down past the upper.",
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "asset_class",
+            "in": [
+              "ASSET_CLASS_CRYPTO"
+            ]
+          },
+          {
+            "term": "asset_price_market_type",
+            "in": [
+              "ASSET_PRICE_MARKET_TYPE_RANGE"
+            ]
+          },
+          {
+            "term": "range_kind",
+            "in": [
+              "ASSET_PRICE_RANGE_KIND_INTERIOR"
+            ]
+          },
+          {
+            "term": "automated_asset_market",
+            "in": [
+              "true"
+            ]
+          }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": "1",
+        "short_unbounded": false,
+        "admits_sell": true,
+        "settlement_currency": "USD",
+        "trading_close": [
+          {
+            "field": "end_date",
+            "when": [
+              {
+                "term": "schedule_basis",
+                "in": [
+                  "expiration"
+                ]
+              }
+            ]
+          },
+          {
+            "field": "window_end",
+            "when": [
+              {
+                "term": "schedule_basis",
+                "in": [
+                  "asset_window"
+                ]
+              }
+            ]
+          }
+        ],
+        "measured": {
+          "observation": {
+            "source": {
+              "publisher": "cf benchmarks",
+              "series": {
+                "from_listing": "index_symbol"
+              },
+              "provenance": [
+                {
+                  "doc_key": "pmus_events_openapi",
+                  "sha256": "b7e3aa1277b9bd7454392a57e1399847000a2143100dc598cf15d81ea616588b",
+                  "file": "sources/b7e3aa1277b9bd7454392a57e1399847000a2143100dc598cf15d81ea616588b.json",
+                  "from": "\"indexSymbol\": {",
+                  "through": "Reference index the market settles on, e.g. BRTI."
+                },
+                {
+                  "doc_key": "pmus_crypto_schema",
+                  "sha256": "5e968e66b55b4a394551c9cbbeff3370cc9664b644c071b60cf54f67378f7fe5",
+                  "file": "sources/5e968e66b55b4a394551c9cbbeff3370cc9664b644c071b60cf54f67378f7fe5.md",
+                  "from": "Every crypto price market settles against a published reference index, not a spot venue.",
+                  "through": "Every crypto price market settles against a published reference index, not a spot venue."
+                }
+              ]
+            },
+            "operators": [
+              {
+                "op": "trailing_mean",
+                "params": {
+                  "end": {
+                    "from_listing": "window_end"
+                  },
+                  "seconds": {
+                    "decimal": "60"
+                  },
+                  "interval": {
+                    "name": "start_closed_end_open"
+                  }
+                },
+                "provenance": [
+                  {
+                    "doc_key": "pmus_crypto_faqs",
+                    "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+                    "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+                    "from": "* **Up/Down, Above/Below and Price Range** use a simple average",
+                    "through": "An Up/Down market computes this value twice, once at the window open and once at the close."
+                  }
+                ]
+              },
+              {
+                "op": "round",
+                "params": {
+                  "places": {
+                    "from_listing": "price_decimals"
+                  },
+                  "mode": {
+                    "name": "half_up"
+                  }
+                },
+                "provenance": [
+                  {
+                    "doc_key": "pmus_crypto_faqs",
+                    "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+                    "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+                    "from": "* **Up/Down, Above/Below and Price Range** use a simple average",
+                    "through": "An Up/Down market computes this value twice, once at the window open and once at the close."
+                  },
+                  {
+                    "doc_key": "pmus_markets_api_overview",
+                    "sha256": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c",
+                    "file": "sources/e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c.md",
+                    "from": "| `assetPriceTerms.priceDecimals`",
+                    "through": "|"
+                  }
+                ]
+              }
+            ]
+          },
+          "threshold": {
+            "from_listing": "range_lower"
+          },
+          "domain": "rational",
+          "scale": "1",
+          "below_slope": "0",
+          "below": "0",
+          "at": "1",
+          "above": "1",
+          "above_slope": "0",
+          "further": [
+            {
+              "threshold": {
+                "from_listing": "range_upper"
+              },
+              "below_slope": "0",
+              "below": "0",
+              "at": "0",
+              "above": "-1",
+              "above_slope": "0"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "pmus.crypto.one_touch_reaches",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "* **Up/Down, Above/Below and Price Range** use a simple average",
+          "through": "An Up/Down market computes this value twice, once at the window open and once at the close."
+        },
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "The instrument's expiration is set 30 minutes after the settlement instant to leave time for resolution.",
+          "through": "Trading ends at the settlement instant regardless."
+        },
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "* **One-Touch** uses a rolling 60-second 20% trimmed mean",
+          "through": "The statistic is evaluated continuously through the window."
+        },
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "* A One-Touch market whose trimmed mean equals the target settles **Yes**.",
+          "through": "* A One-Touch market whose trimmed mean equals the target settles **Yes**."
+        },
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "Each month has two events:",
+          "through": "Only index values inside the market's own window count."
+        }
+      ],
+      "why": "A Reaches market pays the long side if the rolling 60-second 20% trimmed mean, over values inside the market's window, rounded to the listing's places, is at or above the target at any instant of the window.",
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "asset_class",
+            "in": [
+              "ASSET_CLASS_CRYPTO"
+            ]
+          },
+          {
+            "term": "asset_price_market_type",
+            "in": [
+              "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH"
+            ]
+          },
+          {
+            "term": "direction",
+            "in": [
+              "ASSET_PRICE_DIRECTION_UP"
+            ]
+          },
+          {
+            "term": "automated_asset_market",
+            "in": [
+              "true"
+            ]
+          }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": "1",
+        "short_unbounded": false,
+        "admits_sell": true,
+        "settlement_currency": "USD",
+        "trading_close": [
+          {
+            "field": "end_date",
+            "when": [
+              {
+                "term": "schedule_basis",
+                "in": [
+                  "expiration"
+                ]
+              }
+            ]
+          },
+          {
+            "field": "window_end",
+            "when": [
+              {
+                "term": "schedule_basis",
+                "in": [
+                  "asset_window"
+                ]
+              }
+            ]
+          }
+        ],
+        "measured": {
+          "observation": {
+            "source": {
+              "publisher": "cf benchmarks",
+              "series": {
+                "from_listing": "index_symbol"
+              },
+              "provenance": [
+                {
+                  "doc_key": "pmus_events_openapi",
+                  "sha256": "b7e3aa1277b9bd7454392a57e1399847000a2143100dc598cf15d81ea616588b",
+                  "file": "sources/b7e3aa1277b9bd7454392a57e1399847000a2143100dc598cf15d81ea616588b.json",
+                  "from": "\"indexSymbol\": {",
+                  "through": "Reference index the market settles on, e.g. BRTI."
+                },
+                {
+                  "doc_key": "pmus_crypto_schema",
+                  "sha256": "5e968e66b55b4a394551c9cbbeff3370cc9664b644c071b60cf54f67378f7fe5",
+                  "file": "sources/5e968e66b55b4a394551c9cbbeff3370cc9664b644c071b60cf54f67378f7fe5.md",
+                  "from": "Every crypto price market settles against a published reference index, not a spot venue.",
+                  "through": "Every crypto price market settles against a published reference index, not a spot venue."
+                }
+              ]
+            },
+            "operators": [
+              {
+                "op": "trailing_mean",
+                "params": {
+                  "end": {
+                    "from_listing": "window_end"
+                  },
+                  "seconds": {
+                    "decimal": "60"
+                  },
+                  "interval": {
+                    "name": "start_open_end_closed"
+                  },
+                  "trim_lower": {
+                    "decimal": "0.2"
+                  },
+                  "trim_upper": {
+                    "decimal": "0.2"
+                  }
+                },
+                "provenance": [
+                  {
+                    "doc_key": "pmus_crypto_faqs",
+                    "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+                    "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+                    "from": "* **One-Touch** uses a rolling 60-second 20% trimmed mean",
+                    "through": "The statistic is evaluated continuously through the window."
+                  }
+                ]
+              },
+              {
+                "op": "round",
+                "params": {
+                  "places": {
+                    "from_listing": "price_decimals"
+                  },
+                  "mode": {
+                    "name": "half_up"
+                  }
+                },
+                "provenance": [
+                  {
+                    "doc_key": "pmus_crypto_faqs",
+                    "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+                    "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+                    "from": "* **Up/Down, Above/Below and Price Range** use a simple average",
+                    "through": "An Up/Down market computes this value twice, once at the window open and once at the close."
+                  },
+                  {
+                    "doc_key": "pmus_markets_api_overview",
+                    "sha256": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c",
+                    "file": "sources/e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c.md",
+                    "from": "| `assetPriceTerms.priceDecimals`",
+                    "through": "|"
+                  }
+                ]
+              },
+              {
+                "op": "running_max",
+                "params": {
+                  "start": {
+                    "from_listing": "window_start"
+                  },
+                  "end": {
+                    "from_listing": "window_end"
+                  },
+                  "interval": {
+                    "name": "start_closed_end_open"
+                  },
+                  "windows": {
+                    "name": "inside"
+                  }
+                },
+                "provenance": [
+                  {
+                    "doc_key": "pmus_crypto_faqs",
+                    "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+                    "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+                    "from": "Each month has two events:",
+                    "through": "Only index values inside the market's own window count."
+                  }
+                ]
+              }
+            ]
+          },
+          "threshold": {
+            "from_listing": "strike"
+          },
+          "domain": "rational",
+          "scale": "1",
+          "below_slope": "0",
+          "below": "0",
+          "at": "1",
+          "above": "1",
+          "above_slope": "0"
+        }
+      }
+    },
+    {
+      "id": "pmus.crypto.one_touch_dips",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "* **Up/Down, Above/Below and Price Range** use a simple average",
+          "through": "An Up/Down market computes this value twice, once at the window open and once at the close."
+        },
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "The instrument's expiration is set 30 minutes after the settlement instant to leave time for resolution.",
+          "through": "Trading ends at the settlement instant regardless."
+        },
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "* **One-Touch** uses a rolling 60-second 20% trimmed mean",
+          "through": "The statistic is evaluated continuously through the window."
+        },
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "* A One-Touch market whose trimmed mean equals the target settles **Yes**.",
+          "through": "* A One-Touch market whose trimmed mean equals the target settles **Yes**."
+        },
+        {
+          "doc_key": "pmus_crypto_faqs",
+          "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+          "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+          "from": "Each month has two events:",
+          "through": "Only index values inside the market's own window count."
+        }
+      ],
+      "why": "A Dips market pays the long side if the rolling 60-second 20% trimmed mean, over values inside the market's window, rounded to the listing's places, is at or below the target at any instant of the window.",
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "asset_class",
+            "in": [
+              "ASSET_CLASS_CRYPTO"
+            ]
+          },
+          {
+            "term": "asset_price_market_type",
+            "in": [
+              "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH"
+            ]
+          },
+          {
+            "term": "direction",
+            "in": [
+              "ASSET_PRICE_DIRECTION_DOWN"
+            ]
+          },
+          {
+            "term": "automated_asset_market",
+            "in": [
+              "true"
+            ]
+          }
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": "1",
+        "short_unbounded": false,
+        "admits_sell": true,
+        "settlement_currency": "USD",
+        "trading_close": [
+          {
+            "field": "end_date",
+            "when": [
+              {
+                "term": "schedule_basis",
+                "in": [
+                  "expiration"
+                ]
+              }
+            ]
+          },
+          {
+            "field": "window_end",
+            "when": [
+              {
+                "term": "schedule_basis",
+                "in": [
+                  "asset_window"
+                ]
+              }
+            ]
+          }
+        ],
+        "measured": {
+          "observation": {
+            "source": {
+              "publisher": "cf benchmarks",
+              "series": {
+                "from_listing": "index_symbol"
+              },
+              "provenance": [
+                {
+                  "doc_key": "pmus_events_openapi",
+                  "sha256": "b7e3aa1277b9bd7454392a57e1399847000a2143100dc598cf15d81ea616588b",
+                  "file": "sources/b7e3aa1277b9bd7454392a57e1399847000a2143100dc598cf15d81ea616588b.json",
+                  "from": "\"indexSymbol\": {",
+                  "through": "Reference index the market settles on, e.g. BRTI."
+                },
+                {
+                  "doc_key": "pmus_crypto_schema",
+                  "sha256": "5e968e66b55b4a394551c9cbbeff3370cc9664b644c071b60cf54f67378f7fe5",
+                  "file": "sources/5e968e66b55b4a394551c9cbbeff3370cc9664b644c071b60cf54f67378f7fe5.md",
+                  "from": "Every crypto price market settles against a published reference index, not a spot venue.",
+                  "through": "Every crypto price market settles against a published reference index, not a spot venue."
+                }
+              ]
+            },
+            "operators": [
+              {
+                "op": "trailing_mean",
+                "params": {
+                  "end": {
+                    "from_listing": "window_end"
+                  },
+                  "seconds": {
+                    "decimal": "60"
+                  },
+                  "interval": {
+                    "name": "start_open_end_closed"
+                  },
+                  "trim_lower": {
+                    "decimal": "0.2"
+                  },
+                  "trim_upper": {
+                    "decimal": "0.2"
+                  }
+                },
+                "provenance": [
+                  {
+                    "doc_key": "pmus_crypto_faqs",
+                    "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+                    "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+                    "from": "* **One-Touch** uses a rolling 60-second 20% trimmed mean",
+                    "through": "The statistic is evaluated continuously through the window."
+                  }
+                ]
+              },
+              {
+                "op": "round",
+                "params": {
+                  "places": {
+                    "from_listing": "price_decimals"
+                  },
+                  "mode": {
+                    "name": "half_up"
+                  }
+                },
+                "provenance": [
+                  {
+                    "doc_key": "pmus_crypto_faqs",
+                    "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+                    "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+                    "from": "* **Up/Down, Above/Below and Price Range** use a simple average",
+                    "through": "An Up/Down market computes this value twice, once at the window open and once at the close."
+                  },
+                  {
+                    "doc_key": "pmus_markets_api_overview",
+                    "sha256": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c",
+                    "file": "sources/e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c.md",
+                    "from": "| `assetPriceTerms.priceDecimals`",
+                    "through": "|"
+                  }
+                ]
+              },
+              {
+                "op": "running_min",
+                "params": {
+                  "start": {
+                    "from_listing": "window_start"
+                  },
+                  "end": {
+                    "from_listing": "window_end"
+                  },
+                  "interval": {
+                    "name": "start_closed_end_open"
+                  },
+                  "windows": {
+                    "name": "inside"
+                  }
+                },
+                "provenance": [
+                  {
+                    "doc_key": "pmus_crypto_faqs",
+                    "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+                    "file": "sources/ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+                    "from": "Each month has two events:",
+                    "through": "Only index values inside the market's own window count."
+                  }
+                ]
+              }
+            ]
+          },
+          "threshold": {
+            "from_listing": "strike"
+          },
+          "domain": "rational",
+          "scale": "1",
+          "below_slope": "0",
+          "below": "1",
+          "at": "1",
+          "above": "0",
           "above_slope": "0"
         }
       }

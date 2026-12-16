@@ -35,7 +35,8 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::num::{Cmp, Part, PosQ, Sign, Q};
+use crate::num::{Cmp, Int, Mag, Part, PosMag, PosQ, Sign, Q};
+use crate::opt::Opt;
 use crate::unit::Shape;
 
 /// How an amount is rounded to a multiple of a quantum. `Amount.lean`'s `Rounding`.
@@ -82,6 +83,170 @@ impl Rounding {
             floored.floor
         };
         steps.to_q().scaled(Sign::Pos, quantum)
+    }
+}
+
+/// Nearest-multiple rounding rule for settlement fixings: a determinate tie rule
+/// delegated directly to [`Rounding`], or [`NearestRule::TieOpen`] where exact
+/// half-step ties admit either neighbouring grid multiple.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NearestRule {
+    /// Standard half-up rounding (`Rounding::HalfUp`).
+    HalfUp,
+    /// Round-half-to-even (`Rounding::HalfEven`).
+    HalfEven,
+    /// Ties unspecified: at an exact half-step, either neighbour is admissible.
+    TieOpen,
+}
+
+/// Raw half-grid boundary where a nearest-rounded quantity crosses a threshold `k`,
+/// together with how an exact half-step tie at that boundary resolves (`Opt::Some { value: true }`
+/// upward, `Opt::Some { value: false }` downward, `Opt::None` ambiguous).
+#[derive(Clone, PartialEq, Eq)]
+pub struct RoundingBoundary {
+    pub cut: Q,
+    pub tie_goes_up: Opt<bool>,
+}
+
+/// One or two raw half-grid transitions where a nearest-rounded quantity can cross `k`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PullbackKnots {
+    pub first: Q,
+    pub second: Opt<Q>,
+}
+
+/// Exact rounded value(s) of a raw quantity under [`NearestRule`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct RoundedValues {
+    pub first: Q,
+    pub second: Opt<Q>,
+}
+
+/// Exact decimal step `10^(-places)` as a positive rational quantum.
+pub fn decimal_quantum(places: u32) -> PosQ {
+    let mut denom = PosMag::one();
+    // classified(wire_fact): base-10 decimal place multiplier is 1 + 9.
+    let ten = PosMag::after(&Mag::from_u64(9));
+    let mut i: u32 = 0;
+    while i < places {
+        denom = denom.mul(&ten);
+        i += 1;
+    }
+    PosQ::unit_fraction(denom)
+}
+
+fn half_unit() -> Q {
+    Q::Of {
+        sign: Sign::Pos,
+        size: PosQ::unit_fraction(PosMag::after(&Mag::one())),
+    }
+}
+
+impl NearestRule {
+    /// The underlying determinate [`Rounding`] mode, or `None` when ties are left open.
+    pub fn rounding(self) -> Option<Rounding> {
+        match self {
+            NearestRule::HalfUp => Some(Rounding::HalfUp),
+            NearestRule::HalfEven => Some(Rounding::HalfEven),
+            NearestRule::TieOpen => None,
+        }
+    }
+
+    /// At an exact half-step tie above `below_floor`, whether the tie rounds upward
+    /// (`Some(true)`), downward (`Some(false)`), or admits both neighbours (`None`).
+    pub fn tie_excludes_below(self, below_floor: &Int) -> Option<bool> {
+        match self.rounding() {
+            Some(rounding) => Some(rounding.goes_up(Part::Half, below_floor.is_even())),
+            None => None,
+        }
+    }
+
+    /// Exact raw threshold where `r(x) < k` (`strict`) or `r(x) <= k` turns, and how an
+    /// exact tie at that threshold resolves.
+    pub fn boundary(self, quantum: &PosQ, k: &Q, strict: bool) -> RoundingBoundary {
+        let floored = k.over(Sign::Pos, quantum).floored();
+        let on_grid = match floored.part {
+            Part::Whole => true,
+            Part::UnderHalf | Part::Half | Part::OverHalf => false,
+        };
+        let below_floor = if on_grid && strict {
+            floored.floor.to_q().sub(&Q::one()).floored().floor
+        } else {
+            floored.floor
+        };
+        let cut = below_floor.to_q().add(&half_unit()).scaled(Sign::Pos, quantum);
+        let tie_goes_up = match self.tie_excludes_below(&below_floor) {
+            Some(value) => Opt::Some { value },
+            None => Opt::None,
+        };
+        RoundingBoundary { cut, tie_goes_up }
+    }
+
+    /// Raw half-grid thresholds where `r(x)` can cross a knot `k`: two transitions
+    /// `(n - 1/2) * quantum` and `(n + 1/2) * quantum` when `k = n * quantum` lies on
+    /// the grid, or the single transition `(n + 1/2) * quantum` when `k` lies strictly
+    /// between grid multiples.
+    pub fn pullback_knots(quantum: &PosQ, k: &Q) -> PullbackKnots {
+        let floored = k.over(Sign::Pos, quantum).floored();
+        let half = half_unit();
+        let hi = floored.floor.to_q().add(&half).scaled(Sign::Pos, quantum);
+        match floored.part {
+            Part::Whole => {
+                let lo = floored.floor.to_q().sub(&half).scaled(Sign::Pos, quantum);
+                PullbackKnots {
+                    first: lo,
+                    second: Opt::Some { value: hi },
+                }
+            }
+            Part::UnderHalf | Part::Half | Part::OverHalf => PullbackKnots {
+                first: hi,
+                second: Opt::None,
+            },
+        }
+    }
+
+    /// Exact rounded value(s) of `x` on multiples of `quantum`: delegates determinate rules
+    /// directly to [`Rounding::apply`], and emits both neighbours at an exact half-step when
+    /// ties are open.
+    pub fn apply(self, quantum: &PosQ, x: &Q) -> RoundedValues {
+        match self.rounding() {
+            Some(rounding) => RoundedValues {
+                first: rounding.apply(quantum, x),
+                second: Opt::None,
+            },
+            None => {
+                let floored = x.over(Sign::Pos, quantum).floored();
+                let low = floored.floor.to_q().scaled(Sign::Pos, quantum);
+                match floored.part {
+                    Part::Whole | Part::UnderHalf => RoundedValues {
+                        first: low,
+                        second: Opt::None,
+                    },
+                    Part::OverHalf => RoundedValues {
+                        first: floored.floor.plus_one().to_q().scaled(Sign::Pos, quantum),
+                        second: Opt::None,
+                    },
+                    Part::Half => RoundedValues {
+                        first: low,
+                        second: Opt::Some {
+                            value: floored.floor.plus_one().to_q().scaled(Sign::Pos, quantum),
+                        },
+                    },
+                }
+            }
+        }
+    }
+
+    /// Whether `stated` is an admissible rounded value of `raw` under this rule.
+    pub fn admits(self, quantum: &PosQ, raw: &Q, stated: &Q) -> bool {
+        let vals = self.apply(quantum, raw);
+        match vals.first.compare(stated) {
+            Cmp::Equal => true,
+            Cmp::Less | Cmp::Greater => match vals.second {
+                Opt::Some { value: second } => matches!(second.compare(stated), Cmp::Equal),
+                Opt::None => false,
+            },
+        }
     }
 }
 
@@ -706,5 +871,41 @@ mod tests {
             &Shape::pure()
         ));
         assert!(quotient(field(PRICE)).shape(&fields).is_none());
+    }
+
+    #[test]
+    fn nearest_rule_delegates_to_rounding_and_opens_exact_ties() {
+        use super::{decimal_quantum, NearestRule};
+        use crate::opt::Opt;
+        // classified(wire_fact): 2 decimal places (cents).
+        let cent = decimal_quantum(2);
+        // Even hundredth tie: 43813.785 -> HalfUp = 43813.79, HalfEven = 43813.78, TieOpen = {both}.
+        let even_tie = ratio(8_762_757, 200);
+        let lo = ratio(4_381_378, 100);
+        let hi = ratio(4_381_379, 100);
+        assert!(NearestRule::HalfUp.admits(&cent, &even_tie, &hi));
+        assert!(!NearestRule::HalfUp.admits(&cent, &even_tie, &lo));
+        assert!(NearestRule::HalfEven.admits(&cent, &even_tie, &lo));
+        assert!(!NearestRule::HalfEven.admits(&cent, &even_tie, &hi));
+        assert!(NearestRule::TieOpen.admits(&cent, &even_tie, &lo));
+        assert!(NearestRule::TieOpen.admits(&cent, &even_tie, &hi));
+
+        // Strict boundary pullback at k = 43813.79: threshold is 43813.785.
+        let b_up = NearestRule::HalfUp.boundary(&cent, &hi, true);
+        let b_even = NearestRule::HalfEven.boundary(&cent, &hi, true);
+        let b_open = NearestRule::TieOpen.boundary(&cent, &hi, true);
+        assert!(b_up.cut == even_tie && b_up.tie_goes_up == Opt::Some { value: true });
+        assert!(b_even.cut == even_tie && b_even.tie_goes_up == Opt::Some { value: false });
+        assert!(b_open.cut == even_tie && b_open.tie_goes_up == Opt::None);
+
+        // Odd hundredth tie: 42799.995 -> HalfUp and HalfEven both go up to 42800.00.
+        let odd_tie = ratio(8_559_999, 200);
+        let k_42800 = Q::from_u64(42_800);
+        assert!(NearestRule::HalfUp.boundary(&cent, &k_42800, true).tie_goes_up == Opt::Some { value: true });
+        assert!(NearestRule::HalfEven.boundary(&cent, &k_42800, true).tie_goes_up == Opt::Some { value: true });
+        assert!(NearestRule::TieOpen.boundary(&cent, &k_42800, true).tie_goes_up == Opt::None);
+        let knots = NearestRule::pullback_knots(&cent, &k_42800);
+        assert!(knots.first == odd_tie);
+        assert!(knots.second == Opt::Some { value: ratio(8_560_001, 200) });
     }
 }

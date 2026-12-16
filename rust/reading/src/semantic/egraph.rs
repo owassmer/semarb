@@ -1284,6 +1284,99 @@ pub type GroupRow = Vec<Vec<NormativeOutcome>>;
 type GroupBound<'a> = Vec<Vec<(Bound<'a>, cells::Cells)>>;
 
 pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowered>, String> {
+    joint_rows_on(groups, None)
+}
+
+/// Per-member rounding on a class sharing one certified pre-rounding underlying statistic:
+/// every member's fixing must carry a certified basis and share the exact same series and
+/// pre-rounding operators, and at least one member must declare a rounding operator.
+type MemberRounding = (String, Option<view::terms::FixingRounding>);
+type SharedRoundings = Vec<MemberRounding>;
+type RoundedChoice = (Q, Option<(usize, Q)>);
+
+fn shared_roundings(claims: &[LoweredClaim], members: &[usize]) -> Option<SharedRoundings> {
+    let mut base: Option<(&view::terms::PublishedSeries, Vec<view::terms::Operator>)> = None;
+    let mut out = Vec::with_capacity(members.len());
+    let mut any_rounded = false;
+    for &i in members {
+        let claim = claims.get(i)?;
+        let term = claim
+            .observation_term
+            .as_ref()
+            .filter(|t| t.basis.as_ref().is_some_and(WallAuthority::certified))?;
+        let Ok((raw_ops, rounding)) = view::terms::FixingRounding::split_fixing(&term.fixing) else {
+            return None;
+        };
+        match &base {
+            None => base = Some((&term.fixing.series, raw_ops)),
+            Some((series, ops)) => {
+                if *series != &term.fixing.series || *ops != raw_ops {
+                    return None;
+                }
+            }
+        }
+        if rounding.is_some() {
+            any_rounded = true;
+        }
+        out.push((claim.claim.registry.clone(), rounding));
+    }
+    any_rounded.then_some(out)
+}
+
+fn order_q(a: &Q, b: &Q) -> std::cmp::Ordering {
+    match a.compare(b) {
+        Cmp::Less => std::cmp::Ordering::Less,
+        Cmp::Equal => std::cmp::Ordering::Equal,
+        Cmp::Greater => std::cmp::Ordering::Greater,
+    }
+}
+
+fn raw_worlds_for(raw_knots: &[Q], all_flat: bool) -> Vec<Q> {
+    let mut out = Vec::new();
+    if raw_knots.is_empty() {
+        out.push(Q::zero());
+        if !all_flat {
+            out.push(Q::one());
+        }
+        return out;
+    }
+    // classified(wire_fact): two distinct points determine any affine segment on a tail.
+    let two = Q::from_u64(2);
+    // classified(wire_fact): exact midpoint and trisection divisors for interior probes.
+    let half = Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(2).expect("2 != 0"));
+    // classified(wire_fact): trisection divisor for non-constant interval probes.
+    let third = Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(3).expect("3 != 0"));
+    if !all_flat {
+        out.push(raw_knots[0].sub(&two));
+    }
+    out.push(raw_knots[0].sub(&Q::one()));
+    for (i, k) in raw_knots.iter().enumerate() {
+        out.push(k.clone());
+        match raw_knots.get(i + 1) {
+            Some(next) => {
+                if all_flat {
+                    out.push(k.add(next).mul(&half));
+                } else {
+                    let delta = next.sub(k).mul(&third);
+                    out.push(k.add(&delta));
+                    out.push(next.sub(&delta));
+                }
+            }
+            None => {
+                out.push(k.add(&Q::one()));
+                if !all_flat {
+                    out.push(k.add(&two));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn joint_rows_on(
+    groups: &[Group<'_>],
+    roundings: Option<&[Vec<MemberRounding>]>,
+) -> Result<Result<Vec<GroupRow>, Unlowered>, String> {
     let stated = port_name(Port::Stated);
     let mut statements = Vec::new();
     // Each group's programs, for each of its members: the program bound for the member, and the
@@ -1327,10 +1420,6 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
     if statements.is_empty() {
         return Ok(Err(Unlowered::NotPiecewise("no award".into())));
     }
-    let worlds = match cells::worlds(&statements, &stated, &Bindings::new()) {
-        Ok(w) => w,
-        Err(why) => return Ok(Err(Unlowered::NotPiecewise(why))),
-    };
     // Each distinct outcome once, and each row as its outcomes' places among them: rows are then
     // ordered, so one already found is known in the time of a lookup, not of a scan of them all.
     let mut outcomes: Vec<NormativeOutcome> = Vec::new();
@@ -1363,7 +1452,13 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
     let mut found = BTreeSet::new();
     let mut rows = Vec::new();
     let mut row = Vec::with_capacity(width);
-    'world: for (x, _) in worlds {
+
+    enum WorldValues<'w> {
+        Shared(&'w Q),
+        PerMember(&'w [Vec<RoundedChoice>], usize),
+    }
+
+    let mut eval_world = |values: WorldValues<'_>| -> Result<Option<Unlowered>, String> {
         row.clear();
         let mut choices = Vec::new();
         for (g, programs) in bound.iter().enumerate() {
@@ -1372,7 +1467,16 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
             let start = row.len();
             for (p, members) in programs.iter().enumerate() {
                 for (m, (b, pieces)) in members.iter().enumerate() {
-                    let inside = match pieces.place(&x) {
+                    let x = match values {
+                        WorldValues::Shared(x) => x,
+                        WorldValues::PerMember(applied, mask) => match &applied[g][m] {
+                            (low, None) => low,
+                            (low, Some((bit, high))) => {
+                                if (mask & (1usize << bit)) != 0 { high } else { low }
+                            }
+                        },
+                    };
+                    let inside = match pieces.place(x) {
                         cells::Place::Inside(i) if pieces.constant(i) => Some(i),
                         cells::Place::Inside(_) | cells::Place::Knot(_) => None,
                     };
@@ -1380,9 +1484,9 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
                     let at = match known {
                         Some(at) => at,
                         None => {
-                            let at = match pay(b, &x)? {
+                            let at = match pay(b, x)? {
                                 Ok(o) => place(&mut outcomes, o),
-                                Err(why) => return Ok(Err(why)),
+                                Err(why) => return Ok(Some(why)),
                             };
                             if let Some(i) = inside {
                                 if let Some(slot) = paid_inside[g][p][m].get_mut(i) {
@@ -1402,7 +1506,7 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
                 }
             }
             if programs.len() != 1 {
-                let Some(first) = options.first() else { continue 'world };
+                let Some(first) = options.first() else { return Ok(None) };
                 row.extend_from_slice(first);
                 if options.len() > 1 {
                     choices.push((start..row.len(), options, 0));
@@ -1435,6 +1539,93 @@ pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowere
                 }
             }
             break;
+        }
+        Ok(None)
+    };
+
+    match roundings {
+        None => {
+            let worlds = match cells::worlds(&statements, &stated, &Bindings::new()) {
+                Ok(w) => w,
+                Err(why) => return Ok(Err(Unlowered::NotPiecewise(why))),
+            };
+            for (x, _) in &worlds {
+                if let Some(why) = eval_world(WorldValues::Shared(x))? {
+                    return Ok(Err(why));
+                }
+            }
+        }
+        Some(per_group) => {
+            // Pull every member's knots back through its own rounding rule onto the shared raw
+            // underlying axis, then evaluate each raw knot and interval under every admissible
+            // tie assignment of any unspecified-tie (`Nearest`) venue.
+            let mut raw_knots = Vec::new();
+            let mut all_flat = true;
+            for (g, programs) in bound.iter().enumerate() {
+                for members in programs {
+                    for (m, (_, pieces)) in members.iter().enumerate() {
+                        if !pieces.all_constant() {
+                            all_flat = false;
+                        }
+                        let round = per_group[g][m].1;
+                        for k in pieces.knots() {
+                            match round {
+                                Some(r) => {
+                                    let (first, second) = r.pullback_knots(k);
+                                    raw_knots.push(first);
+                                    if let Some(s) = second {
+                                        raw_knots.push(s);
+                                    }
+                                }
+                                None => raw_knots.push(k.clone()),
+                            }
+                        }
+                    }
+                }
+            }
+            raw_knots.sort_by(order_q);
+            raw_knots.dedup();
+            let raw_worlds = raw_worlds_for(&raw_knots, all_flat);
+            for x in &raw_worlds {
+                let mut ties: Vec<(&str, u32)> = Vec::new();
+                let applied: Vec<Vec<RoundedChoice>> = per_group
+                    .iter()
+                    .map(|gm| {
+                        gm.iter()
+                            .map(|(origin, round)| match round {
+                                None => (x.clone(), None),
+                                Some(r) => {
+                                    let (low, high) = r.apply(x);
+                                    match high {
+                                        None => (low, None),
+                                        Some(hi) => {
+                                            let key = (origin.as_str(), r.places);
+                                            let bit = match ties.iter().position(|t| *t == key) {
+                                                Some(idx) => idx,
+                                                None => {
+                                                    ties.push(key);
+                                                    ties.len() - 1
+                                                }
+                                            };
+                                            (low, Some((bit, hi)))
+                                        }
+                                    }
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                // classified(measured_machine): bound simultaneous distinct Nearest tie keys.
+                if ties.len() > 16 {
+                    return Err("too many simultaneous rounding ties at one raw world".into());
+                }
+                let masks = 1usize << ties.len();
+                for mask in 0..masks {
+                    if let Some(why) = eval_world(WorldValues::PerMember(&applied, mask))? {
+                        return Ok(Err(why));
+                    }
+                }
+            }
         }
     }
     Ok(Ok(rows))
@@ -1509,6 +1700,8 @@ type FactorRows = BTreeMap<RowsKey, std::sync::Arc<CertifiedRows>>;
 
 struct CertifiedRows {
     inputs: Vec<RowInput>,
+    /// Each member's rounding rule on the shared certified pre-rounding statistic, if any.
+    roundings: Option<SharedRoundings>,
     result: Result<Allowed, Unlowered>,
 }
 
@@ -2381,7 +2574,26 @@ impl CredalEGraph {
     /// with no outer domain or binding: for a scope [`Self::take_changed`] gave, exactly the
     /// part of the whole lowering those clauses state.
     pub fn lower_changed(&self, scope: &BTreeSet<ClauseId>) -> Result<LoweredJointRelation, String> {
-        self.lower(&[], &Bindings::new(), Some(scope))
+        self.lower(&[], &Bindings::new(), Some(scope), &|_| None)
+    }
+
+    /// [`Self::lower_changed`], each claim stating the fixing `terms` reads for it before its
+    /// factors are formed: a class whose claims all pay on one certified rounded fixing admits
+    /// only the values that fixing takes.
+    pub fn lower_changed_with(
+        &self,
+        scope: &BTreeSet<ClauseId>,
+        terms: &dyn Fn(&ClaimKey) -> Option<crate::semantic::observed::ReadFixing>,
+    ) -> Result<LoweredJointRelation, String> {
+        self.lower(&[], &Bindings::new(), Some(scope), terms)
+    }
+
+    /// [`Self::lower_joint_relation`] with each claim's fixing, as [`Self::lower_changed_with`].
+    pub fn lower_joint_relation_with(
+        &self,
+        terms: &dyn Fn(&ClaimKey) -> Option<crate::semantic::observed::ReadFixing>,
+    ) -> Result<LoweredJointRelation, String> {
+        self.lower(&[], &Bindings::new(), None, terms)
     }
 
     /// Fork the hypergraph for a read-time query hypothesis strictly at `Stratum::QueryHypothesis`,
@@ -2468,7 +2680,7 @@ impl CredalEGraph {
         domain: &[ValueExpr],
         fixed: &Bindings,
     ) -> Result<LoweredJointRelation, String> {
-        self.lower(domain, fixed, None)
+        self.lower(domain, fixed, None, &|_| None)
     }
 
     fn lower(
@@ -2476,6 +2688,7 @@ impl CredalEGraph {
         domain: &[ValueExpr],
         fixed: &Bindings,
         scope: Option<&BTreeSet<ClauseId>>,
+        terms: &dyn Fn(&ClaimKey) -> Option<crate::semantic::observed::ReadFixing>,
     ) -> Result<LoweredJointRelation, String> {
         let classes = &self.venue;
         // The clauses lowered: all of them, or a scope's.
@@ -2640,6 +2853,9 @@ impl CredalEGraph {
         // `Γ`: the claims on each certified observation whose programs are settled: collapsed, or
         // read as their construction's version space, every claim of which pays by one program.
         // A tick-zero reading between programs of other constructions stays out.
+        for claim in &mut out.claims {
+            claim.observation_term = terms(&claim.claim);
+        }
         let stated = port_name(Port::Stated);
         let mut on: BTreeMap<CoordSpan, Vec<usize>> = BTreeMap::new();
         for (i, c) in out.claims.iter().enumerate() {
@@ -2694,8 +2910,9 @@ impl CredalEGraph {
             let cached = rows.get(&key).cloned().or_else(|| {
                 self.lowered_rows.borrow().get(owner).and_then(|bucket| bucket.get(&key)).cloned()
             });
+            let roundings = shared_roundings(claims, members);
             if let Some(found) = &cached {
-                if found.inputs.iter().zip(members).all(|(input, &i)| {
+                if found.roundings == roundings && found.inputs.iter().zip(members).all(|(input, &i)| {
                     let c = &claims[i];
                     input.matches(c, self.revisions[&c.clause])
                 }) {
@@ -2717,7 +2934,7 @@ impl CredalEGraph {
                     construction: c.construction.clone(), programs: row_programs(c).to_vec(),
                 }
             }).collect();
-            rows.insert(key, std::sync::Arc::new(CertifiedRows { inputs, result: result.clone() }));
+            rows.insert(key, std::sync::Arc::new(CertifiedRows { inputs, roundings, result: result.clone() }));
             Ok(result)
         };
         let mut certified_factors = Vec::new();
@@ -2735,7 +2952,17 @@ impl CredalEGraph {
                     evidence: vec![String::from(&root.layer)],
                 }],
             };
-            let authorities = bases(members, formed_by);
+            // The members whose own programs are certified: on a class certified unifications
+            // formed, they admit their rows in `Γ` whatever the others' programs rest on.
+            let certain: Vec<usize> = members.iter().copied()
+                .filter(|&i| out.claims[i].basis.as_ref().is_some_and(WallAuthority::certified))
+                .collect();
+            // classified(wire_fact): a joint factor couples at least two claims.
+            let has_pair = certain.len() >= 2;
+            let sub = formed_by.iter().all(WallAuthority::certified)
+                && has_pair
+                && certain.len() < members.len();
+            let authorities = bases(members, formed_by.clone());
             match rows_of(&out.claims, members)? {
                 Ok(allowed) => {
                     let factor = JointFactor {
@@ -2752,6 +2979,18 @@ impl CredalEGraph {
                     }
                 }
                 Err(why) => out.unlowered.push((root.clone(), why)),
+            }
+            if sub {
+                match rows_of(&out.claims, &certain)? {
+                    Ok(allowed) => certified_factors.push(JointFactor {
+                        declared_by: None,
+                        claims: certain.iter().map(|&i| out.claims[i].claim.clone()).collect(),
+                        observation: Some(root.clone()),
+                        allowed,
+                        authorities: bases(&certain, formed_by),
+                    }),
+                    Err(why) => out.unlowered.push((root.clone(), why)),
+                }
             }
         }
         out.factors.extend(certified_factors);
@@ -2860,7 +3099,17 @@ fn factor_over(
             }
         }
     }
-    Ok(joint_rows(&groups)?.map(|rows| {
+    let per_group = shared_roundings(claims, members).map(|flat| {
+        let mut grouped: Vec<Vec<(String, Option<view::terms::FixingRounding>)>> = groups
+            .iter()
+            .map(|g| vec![(String::new(), None); g.members.len()])
+            .collect();
+        for (&(g, m), entry) in positions.iter().zip(flat) {
+            grouped[g][m] = entry;
+        }
+        grouped
+    });
+    Ok(joint_rows_on(&groups, per_group.as_deref())?.map(|rows| {
         Allowed::Rows(
             rows.into_iter()
                 .map(|r| positions.iter().map(|&(g, m)| r[g][m].clone()).collect())

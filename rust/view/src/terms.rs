@@ -211,6 +211,9 @@ pub struct MeasurementRule {
     pub delayed: Option<(u32, Q)>,
     /// The exchange can substitute a value within these cash limits.
     pub determination: Option<(Q, Q)>,
+    /// Further legs the award adds to the first, each bound at its own listing parameter: an
+    /// award between two bounds is a step up at one and a step down past the other.
+    pub further: Vec<FurtherLeg>,
 }
 
 /// An instant an observation's operator names, as the observation names it: the moment on the
@@ -233,6 +236,14 @@ fn observation_value(value: ParamValue) -> ParamValue {
         | ParamValue::Source { .. }
         | ParamValue::Inline { .. }) => other,
     }
+}
+
+/// A leg of a measured award beyond its first: the listing parameter stating its knot, and its
+/// shape there.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FurtherLeg {
+    pub threshold: crate::Key,
+    pub shape: exact::payout::measured::Shape,
 }
 
 /// A publisher's series: the published source an observation is taken from.
@@ -306,6 +317,179 @@ pub struct Operator {
 pub struct Fixing {
     pub series: PublishedSeries,
     pub operators: Vec<Operator>,
+}
+
+/// A parsed `operator/round` or `operator/round_half_up` fixing operator: decimal places and
+/// tie-breaking rule delegated directly to pure `#![no_std]` [`exact::amount::NearestRule`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FixingRounding {
+    pub places: u32,
+    pub mode: exact::amount::NearestRule,
+}
+
+fn nearest_rule_rank(rule: exact::amount::NearestRule) -> u8 {
+    match rule {
+        exact::amount::NearestRule::TieOpen => 0,
+        exact::amount::NearestRule::HalfUp => 1,
+        // classified(wire_fact): canonical ordering rank for NearestRule::HalfEven.
+        exact::amount::NearestRule::HalfEven => 2,
+    }
+}
+
+impl std::fmt::Debug for FixingRounding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mode = match self.mode {
+            exact::amount::NearestRule::TieOpen => "TieOpen",
+            exact::amount::NearestRule::HalfUp => "HalfUp",
+            exact::amount::NearestRule::HalfEven => "HalfEven",
+        };
+        f.debug_struct("FixingRounding")
+            .field("places", &self.places)
+            .field("mode", &mode)
+            .finish()
+    }
+}
+
+impl Ord for FixingRounding {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.places
+            .cmp(&other.places)
+            .then_with(|| nearest_rule_rank(self.mode).cmp(&nearest_rule_rank(other.mode)))
+    }
+}
+
+impl PartialOrd for FixingRounding {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl FixingRounding {
+    /// Parse an `operator/round` or `operator/round_half_up` operator; returns `Ok(None)` for any
+    /// other operator.
+    pub fn parse(op: &Operator) -> Result<Option<Self>, &'static str> {
+        let round_op = (b"operator".to_vec(), b"round".to_vec());
+        let round_half_up_op = (b"operator".to_vec(), b"round_half_up".to_vec());
+        let is_half_up_shorthand = if op.op == round_op {
+            false
+        } else if op.op == round_half_up_op {
+            true
+        } else {
+            return Ok(None);
+        };
+        let Some(ParamValue::Scalar { value }) = op.params.get(&(b"parameter".to_vec(), b"places".to_vec())) else {
+            return Err("unsupported rounding parameters");
+        };
+        // classified(wire_fact): Decimal64's finest supported grid is 10^-18.
+        let Some(places) = (0..=18u32).find(|n| Q::from_u64(u64::from(*n)) == *value) else {
+            return Err("rounding places out of range");
+        };
+        if is_half_up_shorthand {
+            if op.params.len() != 1 {
+                return Err("unsupported rounding parameters");
+            }
+            return Ok(Some(Self {
+                places,
+                mode: exact::amount::NearestRule::HalfUp,
+            }));
+        }
+        // classified(wire_fact): round operator takes exactly two parameters (places, mode).
+        if op.params.len() != 2 {
+            return Err("unsupported rounding parameters");
+        }
+        let Some(ParamValue::Quantity { quantity }) = op.params.get(&(b"parameter".to_vec(), b"mode".to_vec())) else {
+            return Err("unsupported rounding parameters");
+        };
+        let mode = match quantity.id().code() {
+            b"nearest" => exact::amount::NearestRule::TieOpen,
+            b"half_up" => exact::amount::NearestRule::HalfUp,
+            b"half_even" => exact::amount::NearestRule::HalfEven,
+            _ => return Err("unsupported rounding parameters"),
+        };
+        Ok(Some(Self { places, mode }))
+    }
+
+    /// Split a fixing into its pre-rounding underlying operators and optional rounding operator.
+    /// Monotone rounding commutes with `running_max`/`running_min`, so a rounding operator either
+    /// last or directly before a terminal running extremum is separated from the raw statistic.
+    pub fn split_fixing(fixing: &Fixing) -> Result<(Vec<Operator>, Option<Self>), &'static str> {
+        let ops = &fixing.operators;
+        let is_round = |op: &Operator| {
+            op.op == (b"operator".to_vec(), b"round".to_vec())
+                || op.op == (b"operator".to_vec(), b"round_half_up".to_vec())
+        };
+        let round_at = match ops.as_slice() {
+            [.., last] if is_round(last) => Some(ops.len() - 1),
+            [.., prev, last]
+                if is_round(prev)
+                    && (last.op == (b"operator".to_vec(), b"running_max".to_vec())
+                        || last.op == (b"operator".to_vec(), b"running_min".to_vec())) =>
+            {
+                Some(ops.len() - 2)
+            }
+            _ => None,
+        };
+        let Some(at) = round_at else {
+            return Ok((ops.clone(), None));
+        };
+        let rounding = Self::parse(&ops[at])?;
+        let mut raw = Vec::with_capacity(ops.len() - 1);
+        raw.extend_from_slice(&ops[..at]);
+        raw.extend_from_slice(&ops[at + 1..]);
+        Ok((raw, rounding))
+    }
+
+    /// Exact grid quantum `10^(-places)` from `exact::amount`.
+    pub fn quantum(&self) -> PosQ {
+        exact::amount::decimal_quantum(self.places)
+    }
+
+    /// Exact grid scale `10^places`.
+    pub fn scale(&self) -> PosQ {
+        PosQ::whole(self.quantum().denom().clone())
+    }
+
+    /// At an exact half-step tie above `below_floor`, whether the tie rounds upward.
+    pub fn tie_excludes_below(&self, below_floor: &exact::num::Int) -> Option<bool> {
+        self.mode.tie_excludes_below(below_floor)
+    }
+
+    /// Exact raw threshold where `r(x) < k` (`strict`) or `r(x) <= k` turns, and how ties resolve.
+    pub fn boundary(&self, k: &Q, strict: bool) -> (Q, Option<bool>) {
+        let exact::amount::RoundingBoundary { cut, tie_goes_up } =
+            self.mode.boundary(&self.quantum(), k, strict);
+        let tie = match tie_goes_up {
+            Opt::Some { value } => Some(value),
+            Opt::None => None,
+        };
+        (cut, tie)
+    }
+
+    /// Raw half-grid thresholds where `r(x)` can cross a knot `k`.
+    pub fn pullback_knots(&self, k: &Q) -> (Q, Option<Q>) {
+        let exact::amount::PullbackKnots { first, second } =
+            exact::amount::NearestRule::pullback_knots(&self.quantum(), k);
+        let other = match second {
+            Opt::Some { value } => Some(value),
+            Opt::None => None,
+        };
+        (first, other)
+    }
+
+    /// Exact rounded value(s) of `x` via `exact::amount::NearestRule::apply`.
+    pub fn apply(&self, x: &Q) -> (Q, Option<Q>) {
+        let exact::amount::RoundedValues { first, second } = self.mode.apply(&self.quantum(), x);
+        let other = match second {
+            Opt::Some { value } => Some(value),
+            Opt::None => None,
+        };
+        (first, other)
+    }
+
+    /// Whether `stated` is an admissible rounded value of `raw`.
+    pub fn agrees(&self, raw: &Q, stated: &Q) -> bool {
+        self.mode.admits(&self.quantum(), raw, stated)
+    }
 }
 
 fn binding<'a>(listing: &'a Listing, parameter: &crate::Key) -> Result<&'a ParamValue, &'static str> {
@@ -417,13 +601,56 @@ pub struct MeasuredAward {
     pub payment_business_days: Option<u32>,
     pub delayed: Option<(u32, Q)>,
     pub determination: Option<(Q, Q)>,
+    /// The legs it adds to `normal`: the award at a value is the sum of every leg's.
+    pub further: Vec<exact::payout::measured::Measured>,
 }
 
 impl MeasuredAward {
+    /// Every leg of the award, the first leg first.
+    pub fn legs(&self) -> impl Iterator<Item = &exact::payout::measured::Measured> {
+        std::iter::once(&self.normal).chain(&self.further)
+    }
+
+    /// One contract's award at `value`: the sum of its legs'.
+    pub fn amount(&self, value: &Q) -> Q {
+        self.legs().fold(Q::zero(), |sum, leg| sum.add(&leg.amount(value)))
+    }
+
+    /// Each value the award can pay: at each knot, inside each interval between consecutive
+    /// knots, and beyond both ends. Only an award whose every leg is flat between knots has
+    /// further legs.
+    fn flat_amounts(&self) -> Vec<Q> {
+        let mut knots: Vec<Q> = self.legs().map(|l| l.piece.start_knot.clone()).collect();
+        knots.sort_by(|a, b| match a.compare(b) {
+            Cmp::Less => std::cmp::Ordering::Less,
+            Cmp::Equal => std::cmp::Ordering::Equal,
+            Cmp::Greater => std::cmp::Ordering::Greater,
+        });
+        knots.dedup();
+        let half = Q::from_u64_ratio(Sign::Pos, 1, PosMag::after(&Mag::one()));
+        let mut points = Vec::new();
+        for (i, k) in knots.iter().enumerate() {
+            if i == 0 {
+                points.push(k.sub(&Q::one()));
+            }
+            points.push(k.clone());
+            points.push(match knots.get(i + 1) {
+                Some(next) => k.add(next).mul(&half),
+                None => k.add(&Q::one()),
+            });
+        }
+        points.iter().map(|x| self.amount(x)).collect()
+    }
+
     pub fn contains(&self, amount: &Q) -> bool {
-        matches!(exact::payout::measured::preimage(
-            self.domain, std::slice::from_ref(&self.normal), std::slice::from_ref(amount)
-        ), exact::opt::Opt::Some { .. })
+        let paid = if self.further.is_empty() {
+            matches!(exact::payout::measured::preimage(
+                self.domain, std::slice::from_ref(&self.normal), std::slice::from_ref(amount)
+            ), exact::opt::Opt::Some { .. })
+        } else {
+            self.flat_amounts().iter().any(|q| q == amount)
+        };
+        paid
             || self.delayed.as_ref().is_some_and(|(_, q)| q == amount)
             || self.determination.as_ref().is_some_and(|(lo, hi)| {
                 amount.compare(lo) != Cmp::Less && amount.compare(hi) != Cmp::Greater
@@ -545,12 +772,35 @@ impl ContractSpecRule {
             value
         };
         let normal = rule.shape.bind(knot, &rule.scale, size);
-        let bound = |leg| check_multi_basis_payoff_infimum(&[joint_basis(rule.domain, std::slice::from_ref(leg))]);
-        if !matches!(bound(&normal),
+        let mut further = Vec::with_capacity(rule.further.len());
+        for leg in &rule.further {
+            let mut stated = listing.params.iter()
+                .filter(|p| crate::scoped_key(p.quantity.id()) == leg.threshold)
+                .map(|p| &p.value);
+            let first = stated.next().ok_or("missing_measurement_threshold")?;
+            if stated.any(|value| value != first) {
+                return Err("conflicting_measurement_threshold");
+            }
+            let ParamValue::Scalar { value } = first else {
+                return Err("nonnumeric_measurement_threshold");
+            };
+            let bound = leg.shape.bind(value, &rule.scale, size);
+            if !bound.left_slope.is_zero() || !bound.piece.slope.is_zero() {
+                return Err("sloped_further_measurement_leg");
+            }
+            further.push(bound);
+        }
+        if !further.is_empty() && (!normal.left_slope.is_zero() || !normal.piece.slope.is_zero()) {
+            return Err("sloped_further_measurement_leg");
+        }
+        let all: Vec<_> = std::iter::once(normal.clone()).chain(further.iter().cloned()).collect();
+        let bound = |legs: &[exact::payout::measured::Measured]| check_multi_basis_payoff_infimum(&[joint_basis(rule.domain, legs)]);
+        if !matches!(bound(&all),
             Verdict::Established { checked } if !checked.is_negative()) {
             return Err("negative_measurement_award");
         }
-        let full = match bound(&normal.scale(&Q::one().neg())) {
+        let negated: Vec<_> = all.iter().map(|leg| leg.scale(&Q::one().neg())).collect();
+        let full = match bound(&negated) {
             Verdict::Established { checked } => Some(checked.neg()),
             Verdict::Refuted { kind: WitnessKind::LeftTailRay | WitnessKind::RightTailRay, .. } => None,
             Verdict::Rejected { .. } | Verdict::Refuted { .. } => return Err("invalid_measurement_award"),
@@ -571,6 +821,7 @@ impl ContractSpecRule {
             domain: rule.domain,
             upper: full,
             normal,
+            further,
             payment_business_days: rule.payment_business_days,
             delayed: rule.delayed.clone(),
             determination: rule.determination.clone(),

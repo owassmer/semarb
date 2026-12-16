@@ -648,6 +648,20 @@ fn measurement(origin: &str, v: &Value) -> Result<Box<view::terms::MeasurementRu
         payment_business_days: Option<u32>,
         delayed: Option<(u32, Value)>,
         determination: Option<(Value, Value)>,
+        #[serde(default)]
+        further: Vec<FurtherDecl>,
+    }
+
+    /// A further leg: its knot's listing parameter and its shape there.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct FurtherDecl {
+        threshold: Value,
+        below_slope: Value,
+        below: Value,
+        at: Value,
+        above: Value,
+        above_slope: Value,
     }
 
     let invalid = || DecodeError::new(origin, "venue/terms", "invalid measured award");
@@ -707,6 +721,24 @@ fn measurement(origin: &str, v: &Value) -> Result<Box<view::terms::MeasurementRu
         payment_business_days: m.payment_business_days,
         delayed,
         determination,
+        further: m.further.iter().map(|leg| {
+            let threshold = match observation_bound(origin, &leg.threshold)? {
+                view::terms::Bound::FromListing(parameter) => parameter,
+                view::terms::Bound::Value(_)
+                | view::terms::Bound::Checked { .. }
+                | view::terms::Bound::Cited { .. } => return Err(invalid()),
+            };
+            Ok(view::terms::FurtherLeg {
+                threshold,
+                shape: Shape {
+                    below_slope: number(&leg.below_slope)?,
+                    below: number(&leg.below)?,
+                    at_knot: number(&leg.at)?,
+                    above: number(&leg.above)?,
+                    above_slope: number(&leg.above_slope)?,
+                },
+            })
+        }).collect::<Result<Vec<_>, DecodeError>>()?,
     }))
 }
 

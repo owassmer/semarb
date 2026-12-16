@@ -224,6 +224,16 @@ impl Cells {
     pub fn intervals(&self) -> usize {
         self.constant.len()
     }
+
+    /// The ordered knots where any expression's affine piece can change.
+    pub fn knots(&self) -> &[Q] {
+        &self.knots
+    }
+
+    /// Whether every expression is constant on every open interval between knots.
+    pub fn all_constant(&self) -> bool {
+        self.constant.iter().all(|&c| c)
+    }
 }
 
 /// The inputs a finite distinguishing set visits, without evaluating anything at them: each

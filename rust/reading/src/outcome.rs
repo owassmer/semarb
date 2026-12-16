@@ -644,7 +644,7 @@ impl Settlement {
         {
             return Err("foreign or inadmissible fixing".into());
         }
-        self.pay(side, quantity, &m.normal.amount(value))
+        self.pay(side, quantity, &m.amount(value))
     }
     /// A final or explicitly preliminary numerical determination. Absence
     /// of a stated basis does not establish the nominal branch. Disputes

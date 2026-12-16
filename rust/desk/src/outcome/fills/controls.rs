@@ -46,6 +46,17 @@ fn price(
     let warm = evaluate(index);
     let rebuilt = evaluate(&mut FillIndex::default());
     assert!(warm == rebuilt);
+    // The same laws from the cut's owned evidence, read afresh and carried forward unchanged,
+    // without retaining any Arc from PricingSnapshot.index (preserving Projector::ready()).
+    let before_count = Arc::strong_count(&snapshot.index);
+    let fresh = fills.evidence(&FillEvidence::default(), &snapshot, routes);
+    assert_eq!(Arc::strong_count(&snapshot.index), before_count);
+    let (laws, refusals) = fresh.price_all(scoped, &mut FillIndex::default()).unwrap();
+    assert!((rows(&laws), refusals) == warm, "evidence prices as the fold does");
+    let carried = fills.evidence(&fresh, &snapshot, routes);
+    assert_eq!(Arc::strong_count(&snapshot.index), before_count);
+    let (laws, refusals) = carried.price_all(scoped, &mut FillIndex::default()).unwrap();
+    assert!((rows(&laws), refusals) == warm, "unchanged entries carried forward price alike");
     warm
 }
 
@@ -632,5 +643,44 @@ mod coverage {
         // A different statement is a change: the window's history ends.
         full.transition_books(socket.fold.folded(), &state(socket.first.cut + 3, LifecycleKind::Halted, "halted", &listing));
         assert_eq!(full.activity.span(&socket.btc, &books), None);
+    }
+
+    #[test]
+    fn an_unsequenced_quiet_book_gains_no_coverage_from_its_socket_neighbour() {
+        let mut socket = Socket::new();
+        let id = socket.btc_listing.id();
+        let unseq_listing = exact::name::Agreement::of(exact::name::Scoped::of(id.registry(), b"UNSEQ-USD"));
+        let book = socket.fold.folded().market.book("coinbase", &socket.btc_listing).unwrap();
+        let (ask, bid) = (book.asks.first().unwrap(), book.bids.first().unwrap());
+        let unseq_open = Transition {
+            cut: socket.first.cut + 2,
+            stamp: socket.first.stamp,
+            ops: vec![Op::Apply {
+                event: Event::BookSnapshot {
+                    origin: "coinbase".into(),
+                    stream_id: socket.stream_id,
+                    listing: unseq_listing.clone(),
+                    extent: BookExtent::Full,
+                    bids: vec![bid],
+                    asks: vec![ask],
+                    sequence: None,
+                },
+                sequenced: false,
+                sending_wall_ns: None,
+            }],
+        };
+        socket.fold.folded_mut().apply_transition(&unseq_open);
+        let unseq_name = ("coinbase".to_owned(), scoped_key(unseq_listing.id()));
+        let mut fills = Fills::default();
+        fills.market_change(&socket.change(&socket.btc_listing, socket.first.cut, 0));
+        fills.market_change(&socket.change(&socket.quiet_listing, socket.first.cut + 1, 0));
+        fills.market_change(&socket.change(&unseq_listing, socket.first.cut + 2, 0));
+        // The active neighbour updates 3 s later on the same socket.
+        let books = socket.update(socket.first.cut + 3, 3, 25);
+        fills.market_change(&socket.change(&socket.btc_listing, socket.first.cut + 3, 3));
+        // The sequenced quiet book borrows its socket's continuous clock; the unsequenced one
+        // (matching PMUS marketData) never borrows neighbour updates and gains zero coverage.
+        assert_eq!(fills.activity.span(&socket.quiet, &books), Some((0, 3 * SECOND)));
+        assert_eq!(fills.activity.span(&unseq_name, &books), None);
     }
 }

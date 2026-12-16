@@ -279,7 +279,7 @@ record!(Program {
     end_ms,
     seconds,
     closure,
-    places,
+    rounding,
     trim,
     running
 });
@@ -313,6 +313,29 @@ record!(Stratum {
 });
 record!(Head {public,anchors,paths,pending,agreement,strata,units,incompatible,risk; derive pricing_only,commitment,outputs,plans,signals,evidence,encoding});
 
+impl Store for exact::amount::NearestRule {
+    fn save(&self, out: &mut impl Write) -> io::Result<()> {
+        let tag: u8 = match self {
+            Self::TieOpen => 0,
+            Self::HalfUp => 1,
+            // classified(wire_fact): checkpoint enum discriminant tag.
+            Self::HalfEven => 2,
+        };
+        tag.save(out)
+    }
+    fn load(input: &mut impl Read) -> io::Result<Self> {
+        match u8::load(input)? {
+            0 => Ok(Self::TieOpen),
+            1 => Ok(Self::HalfUp),
+            // classified(wire_fact): checkpoint enum discriminant tag.
+            2 => Ok(Self::HalfEven),
+            _ => Err(malformed()),
+        }
+    }
+}
+
+record!(view::terms::FixingRounding { places, mode });
+
 impl Store for Closure {
     fn save(&self, out: &mut impl Write) -> io::Result<()> {
         match self {
@@ -331,7 +354,7 @@ impl Store for Closure {
 
 // The serialized hash state is specific to the pinned digest implementation.
 impl Head {
-    pub const CHECKPOINT_SCHEMA: &'static str = "semarb/observation/1/sha2-0.11.3";
+    pub const CHECKPOINT_SCHEMA: &'static str = "semarb/observation/2/sha2-0.11.3";
 
     pub fn write_checkpoint(&self, writer: impl Write) -> Result<(), String> {
         if self.pricing_only {

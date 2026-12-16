@@ -304,6 +304,16 @@ impl PricingSnapshot {
         }
     }
 
+    /// Whether `name`'s book changed since the previous snapshot.
+    pub(crate) fn book_changed(&self, name: &Name) -> bool {
+        self.changed.contains_key(name)
+    }
+
+    /// Whether `key`'s listing declaration changed since the previous snapshot.
+    pub(crate) fn listing_changed(&self, key: &Key) -> bool {
+        self.listings.contains(key)
+    }
+
     /// The latest instant a held or worked claim's award can be determined at, as its
     /// declaration states it ([`super::release_of`]).
     pub(super) fn release(&self, origin: &str, key: &Key) -> Option<UtcInstant> {

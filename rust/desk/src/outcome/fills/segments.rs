@@ -1,6 +1,6 @@
 //! Immutable per-claim fill rows. Only orders with no mutable queue
 //! evidence can carry an arrival law through a clock change.
-use super::{resting, BookIndex, Key, Law, Q};
+use super::{Key, Law, Q};
 use crate::outcome::{
     joint::FillBlock,
     menu::{BatchId, Menu},
@@ -174,8 +174,7 @@ pub(super) struct Inputs {
 impl Inputs {
     pub fn of(
         menu: &Menu,
-        flow: &resting::Flow,
-        books: &BookIndex,
+        reads: &impl super::evidence::Reads,
         priced: &impl Fn(&Name) -> bool,
         prior: &BTreeMap<Name, Cached>,
     ) -> Option<Self> {
@@ -183,7 +182,7 @@ impl Inputs {
             return None;
         };
         let name = (claim.origin.clone(), claim.listing.clone());
-        let prints = flow.tracks(&name);
+        let prints = reads.tracks(&name);
         // A retained batch already established all legs have the same
         // native key. A newly tracked queue must still exclude passives.
         if prints
@@ -206,7 +205,7 @@ impl Inputs {
             }
         }
         Some(Self {
-            touch: books.touch(&name).cloned(),
+            touch: reads.touch(&name),
             priced: priced(&name),
             name,
         })

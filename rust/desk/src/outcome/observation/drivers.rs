@@ -1502,8 +1502,7 @@ impl Market<'_> {
         }
         for k in knots {
             for strict in [true, false] {
-                let cut = law.boundary(k, strict)?;
-                let tie = law.program.places.is_none().then_some(strict);
+                let (cut, tie) = law.boundary_tie(k, strict)?;
                 if calibrated.statistic.crossed(&cut, tie).is_some() {
                     continue;
                 }

@@ -48,21 +48,31 @@ impl Read {
         name: &(String, Key),
         now: u64,
     ) -> Self {
-        let exposure = activity
-            .span(name, books)
-            .and_then(|(events, duration_ns)| {
-                let age = now.checked_sub(books.observed(name)?)?;
-                let latency_ns = age.checked_add(routes.measured(&name.0)?)?;
-                Some(Exposure {
-                    events,
-                    duration_ns,
-                    latency_ns,
-                })
-            });
-        Self {
-            levels: books.displayed(name).cloned(),
-            exposure,
-        }
+        Self::of(
+            books.displayed(name).cloned(),
+            activity.span(name, books),
+            books.observed(name),
+            routes.measured(&name.0),
+            now,
+        )
+    }
+
+    /// The read from its parts: the displayed ladders, the window's events and observed time,
+    /// the instant the book was last confirmed and the route's measured delay. The age the depletion
+    /// law prices is `now` less that instant, plus the route.
+    pub(super) fn of(
+        levels: Option<(Ladder, Ladder)>,
+        span: Option<(u64, u64)>,
+        observed_ns: Option<u64>,
+        rtt_ns: Option<u64>,
+        now: u64,
+    ) -> Self {
+        let exposure = span.and_then(|(events, duration_ns)| {
+            let age = now.checked_sub(observed_ns?)?;
+            let latency_ns = age.checked_add(rtt_ns?)?;
+            Some(Exposure { events, duration_ns, latency_ns })
+        });
+        Self { levels, exposure }
     }
 }
 
@@ -232,6 +242,24 @@ mod tests {
         assert!(floor(&d, &q, f64::NAN, 1_000_000).is_zero());
         assert!(floor(&d, &q, f64::INFINITY, 1_000_000).is_zero());
         assert!(floor(&d, &q, -1.0, 1_000_000).is_zero());
+    }
+
+    /// Age widens the law: the same book confirmed 0.5 s before the decision and 30 s before it
+    /// states a strictly lower fill floor at 30 s, so K = [floor, 1] is strictly wider.
+    #[test]
+    fn an_older_confirmation_states_a_strictly_wider_law() {
+        let level = |price: u64, qty: u64| BookLevel { price: Q::from_u64(price), qty: Q::from_u64(qty) };
+        let ladder: Ladder = Arc::from(vec![level(1, 100)]);
+        let levels = Some((ladder.clone(), ladder));
+        let observed = 1_000_000_000_000;
+        let floor = |age_ns: u64| {
+            let read = Read::of(levels.clone(), Some((3, 60_000_000_000)), Some(observed), Some(13_000_000), observed + age_ns);
+            Pricing::new(read).bounds(true, &Q::from_u64(1), &Q::from_u64(10), false).expect("a law").0
+        };
+        let young = floor(500_000_000);
+        let old = floor(30_000_000_000);
+        assert!(young.is_positive());
+        assert!(old.compare(&young) == Cmp::Less, "30 s states a strictly lower floor than 0.5 s");
     }
 
     #[test]

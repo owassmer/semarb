@@ -685,7 +685,25 @@ fn a_kalshi_strike_type_declares_the_markets_program() {
         }
         assert!(award.upper == Some(exact::num::Q::one()));
     }
-    for strike_type in ["between", "custom", "structured"] {
+    // Between: one dollar from the floor through the cap, both included: a step up at the floor
+    // and a step down past the cap.
+    {
+        let mut between = market("between", "floor_strike");
+        between["markets"][0].as_object_mut().unwrap().insert("cap_strike".into(), 90.into());
+        let mut view = view::Folded::default();
+        publish(&mut view, "kalshi");
+        ingest(&mut view, "kalshi", "rest/markets", &serde_json::to_vec(&between).unwrap());
+        let listing = view.resolved_listings().next().unwrap();
+        let (term, spec) = view.public_spec(&listing).unwrap().unwrap();
+        assert!(term.id == "kalshi.strike_between", "between selected {}", term.id);
+        let award = spec.award(&listing).unwrap().unwrap();
+        for (value, paid) in [("84.99", "0"), ("85", "1"), ("87.5", "1"), ("90", "1"), ("90.01", "0")] {
+            assert!(award.amount(&q(value)) == q(paid), "between at {value}");
+            assert!(award.contains(&q(paid)));
+        }
+        assert!(award.upper == Some(exact::num::Q::one()));
+    }
+    for strike_type in ["custom", "structured"] {
         let mut view = view::Folded::default();
         publish(&mut view, "kalshi");
         ingest(&mut view, "kalshi", "rest/markets", &serde_json::to_vec(&market(strike_type, "floor_strike")).unwrap());
@@ -694,4 +712,104 @@ fn a_kalshi_strike_type_declares_the_markets_program() {
         assert!(term.id == "kalshi.binary_settlement", "{strike_type} selected {}", term.id);
         assert!(spec.award(&listing).unwrap().is_none());
     }
+}
+
+#[test]
+fn pmus_crypto_range_and_one_touch_terms_bind_automated_families_and_exclude_hand_listed_yearly() {
+    use exact::amount::NearestRule;
+    use view::terms::{FixingRounding, PaysOn};
+
+    let raw = include_bytes!("../../../../rows/evidence/fixtures/polymarket-us/range_and_one_touch.json");
+    let mut view = view::Folded::default();
+    publish(&mut view, "polymarket-us");
+    ingest(&mut view, "polymarket-us", "rest/markets", raw);
+    let spec_of = |v: &view::Folded, slug: &str| {
+        let listing = v.resolved_listing_by_code("polymarket-us", slug).unwrap();
+        let (term, spec) = v.public_spec(&listing).unwrap().unwrap();
+        (listing, term.id.clone(), spec.clone())
+    };
+    let q = |s: &str| {
+        let neg = s.as_bytes().first() == Some(&b'-');
+        let body = if neg { &s[1..] } else { s };
+        let (whole, frac) = match body.split_once('.') {
+            Some((w, f)) => (w, f),
+            None => (body, ""),
+        };
+        let mut scale = exact::num::PosMag::one();
+        for _ in 0..frac.len() {
+            scale = scale.mul(&exact::num::PosMag::from_u64(10).unwrap());
+        }
+        let digits: u64 = format!("{whole}{frac}").parse().unwrap();
+        let sign = if neg { exact::num::Sign::Neg } else { exact::num::Sign::Pos };
+        exact::num::Q::from_u64(digits).over(sign, &exact::num::PosQ::whole(scale))
+    };
+
+    // Hourly interior range bucket: closed [53.00, 53.99] via two-leg MeasuredAward, HalfUp.
+    let (listing, term_id, spec) = spec_of(&view, "cpcsol-sol-range-hr-2026-12-16-2300z-53");
+    assert_eq!(term_id, "pmus.crypto.range_interior");
+    let award = spec.award(&listing).unwrap().unwrap();
+    assert_eq!(award.further.len(), 1);
+    let PaysOn::Observation(fixing) = &award.pays_on else { panic!("observation fixing") };
+    assert_eq!(fixing.series.id, "SOLUSD_RTI");
+    let (_, round) = FixingRounding::split_fixing(fixing).unwrap();
+    assert_eq!(round, Some(FixingRounding { places: 2, mode: NearestRule::HalfUp }));
+    for (x, paid) in [("52.99", "0"), ("53", "1"), ("53.5", "1"), ("53.99", "1"), ("54", "0")] {
+        assert!(award.amount(&q(x)) == q(paid), "interior range at {x}");
+        assert!(award.contains(&q(paid)));
+    }
+    assert!(award.upper == Some(exact::num::Q::one()));
+
+    // Hourly range tails (below & above).
+    let (below_l, below_id, below_spec) = spec_of(&view, "cpcsol-sol-range-hr-2026-12-16-2300z-below-48");
+    assert_eq!(below_id, "pmus.crypto.range_below");
+    let below_award = below_spec.award(&below_l).unwrap().unwrap();
+    assert!(below_award.amount(&q("47.99")) == q("1") && below_award.amount(&q("48")) == q("0"));
+
+    let (above_l, above_id, above_spec) = spec_of(&view, "cpcsol-sol-range-hr-2026-12-16-2300z-above-60");
+    assert_eq!(above_id, "pmus.crypto.range_above");
+    let above_award = above_spec.award(&above_l).unwrap().unwrap();
+    assert!(above_award.amount(&q("59.99")) == q("0") && above_award.amount(&q("60")) == q("1"));
+
+    // Monthly & weekly One-Touch: rolling 60s 20% trimmed mean, windows=inside, HalfUp.
+    for (slug, expected_id, expected_op, at_paid) in [
+        ("cpc-btc-hit-h-m-2026-12-65000", "pmus.crypto.one_touch_reaches", b"running_max".as_slice(), ("64999.99", "0", "65000", "1")),
+        ("cpc-btc-hit-h-w-2026-12-18-57500", "pmus.crypto.one_touch_reaches", b"running_max".as_slice(), ("57499.99", "0", "57500", "1")),
+        ("cpc-btc-hit-l-m-2026-12-40000", "pmus.crypto.one_touch_dips", b"running_min".as_slice(), ("40000", "1", "40000.01", "0")),
+    ] {
+        let (l, id, s) = spec_of(&view, slug);
+        assert_eq!(id, expected_id, "{slug}");
+        let aw = s.award(&l).unwrap().unwrap();
+        let PaysOn::Observation(fix) = &aw.pays_on else { panic!("one-touch fixing") };
+        assert_eq!(fix.series.id, "BRTI");
+        let (raw_ops, round) = FixingRounding::split_fixing(fix).unwrap();
+        assert_eq!(round, Some(FixingRounding { places: 2, mode: NearestRule::HalfUp }));
+        assert_eq!(raw_ops.len(), 2);
+        assert_eq!(raw_ops[1].op.1.as_slice(), expected_op);
+        assert!(raw_ops[1].params.contains_key(&(b"parameter".to_vec(), b"windows".to_vec())));
+        assert!(aw.amount(&q(at_paid.0)) == q(at_paid.1) && aw.amount(&q(at_paid.2)) == q(at_paid.3));
+    }
+
+    // Open-universe horizon control: a newly introduced automated horizon (`quarterly`, empty
+    // `marketType`) binds `pmus.crypto.range_interior` automatically with zero closed horizon list.
+    let mut novel_horizon: serde_json::Value = serde_json::from_slice(raw).unwrap();
+    let sol = novel_horizon["markets"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|m| m["slug"] == "cpcsol-sol-range-hr-2026-12-16-2300z-53")
+        .unwrap();
+    sol["slug"] = serde_json::json!("cpcsol-sol-range-qtr-2026-12-31-53");
+    sol["assetPriceTerms"]["horizon"] = serde_json::json!("quarterly");
+    let novel_bytes = serde_json::to_vec(&novel_horizon).unwrap();
+    ingest(&mut view, "polymarket-us", "rest/markets", &novel_bytes);
+    let (qtr_l, qtr_id, qtr_spec) = spec_of(&view, "cpcsol-sol-range-qtr-2026-12-31-53");
+    assert_eq!(qtr_id, "pmus.crypto.range_interior");
+    assert!(qtr_spec.award(&qtr_l).unwrap().is_some());
+
+    // Hand-listed yearly markets carry `marketType: "futures"` and state their own 20% trimmed-mean
+    // statistic in their description; they must NOT bind automated simple-average `range_interior`
+    // and instead remain on `pmus.binary` for System One to compile from their own rules.
+    let (yr_l, yr_id, yr_spec) = spec_of(&view, "cpc-btc-pricerange-yr-12-31-2026-42500");
+    assert_ne!(yr_id, "pmus.crypto.range_interior");
+    assert!(yr_spec.award(&yr_l).unwrap().is_none());
 }

@@ -147,12 +147,23 @@ type GroupKey = (Series, Program);
 struct Partition {
     knots: Vec<Q>,
     atoms: Vec<Atom>,
+    /// True when at least one cell fixes a strict subset of readings while another reading is
+    /// ambiguous (e.g. a mixed `TieOpen` + `HalfUp` exact tie). When false, every atom fixes all
+    /// readings and atoms are pairwise disjoint.
+    has_partial: bool,
 }
+
+type DefiniteRow = (Vec<u8>, Vec<At>, Vec<(usize, Q)>);
 
 #[derive(Default)]
 struct Atom {
     at: Vec<At>,
     intervals: Vec<(usize, usize)>,
+    /// Runs of elementary cells that refute this atom (populated when `Partition::has_partial`).
+    refuted: Vec<(usize, usize)>,
+    /// For a strict partial atom (`assigned.len() < readings.len()`), the runs of strictly partial
+    /// cells where this atom is the exact definite assignment. Empty for full atoms.
+    partial_cells: Vec<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -161,21 +172,22 @@ pub(super) struct Joint(BTreeMap<GroupKey, Group>);
 impl Program {
     pub(super) fn measurement(&self) -> Self {
         let mut raw = self.clone();
-        raw.places = None;
+        raw.rounding = None;
         raw
     }
 }
 
 // On the raw axis each reported knot contributes two transitions, into
 // and out of equality. Coincident transitions skip unattainable prices.
-// At a half tick either neighboring award remains possible.
+// At a half tick, tie-breaking follows the fixing's declared rounding mode.
 fn raw_regions(
     law: &super::observation::Law,
     regions: ClaimRegions,
 ) -> Result<ClaimRegions, Refusal> {
-    if law.program.places.is_none() {
+    let Some(round) = law.program.rounding else {
         return Ok(regions);
-    }
+    };
+    let unit = round.scale();
     let mut edges = Vec::new();
     for k in &regions.knots {
         edges.push(law.boundary(k, true)?);
@@ -191,8 +203,16 @@ fn raw_regions(
             end += 1;
         }
         knots.push(boundary.clone());
-        let mut tie = regions.cells[start].clone();
-        tie.extend_from_slice(&regions.cells[end]);
+        let below_floor = boundary.mul(&unit.to_q()).floored().floor;
+        let tie = match round.tie_excludes_below(&below_floor) {
+            Some(false) => regions.cells[start].clone(),
+            Some(true) => regions.cells[end].clone(),
+            None => {
+                let mut both = regions.cells[start].clone();
+                both.extend_from_slice(&regions.cells[end]);
+                both
+            }
+        };
         cells.push(tie);
         cells.push(regions.cells[end].clone());
         start = end;
@@ -211,7 +231,7 @@ impl Joint {
         error: f64,
     ) -> Result<(), Refusal> {
         let regions = raw_regions(&calibrated.law, regions)?;
-        calibrated.law.program.places = None;
+        calibrated.law.program.rounding = None;
         let group = self
             .0
             .entry((series, calibrated.law.program.clone()))
@@ -325,14 +345,47 @@ impl Group {
                 })
             })
             .collect();
-        // Ambiguous cells place no forced mass. The upper bound leaves that mass free.
-        let total = masses.iter().fold(Q::zero(), |s, p| s.add(p));
-        if total.compare(&Q::one()) == Cmp::Greater {
-            return Err("inconsistent joint probability mass");
+        if !partition.has_partial {
+            // Disjoint full-assignment atoms: ambiguous cells place no forced mass.
+            let total = masses.iter().fold(Q::zero(), |s, p| s.add(p));
+            if total.compare(&Q::one()) == Cmp::Greater {
+                return Err("inconsistent joint probability mass");
+            }
+            for (atom, mass) in partition.atoms.iter().zip(masses) {
+                let lower = mass.sub(&error).max(&Q::zero());
+                let upper = Q::one().sub(&total.sub(&mass)).add(&error).min(&Q::one());
+                if lower.is_positive() || upper != Q::one() {
+                    laws.push(Law::World {
+                        at: atom.at.clone(),
+                        lower,
+                        upper,
+                    });
+                }
+            }
+            return Ok(());
         }
+        // Partial-tie partition: each atom (full or partial) takes its own forced lower bound
+        // across every cell that forces it, and its forced upper bound from cells that refute it.
+        // A strict partial atom is emitted only when its strictly partial tie cells carry positive
+        // forced mass; when continuous CDF mass on singleton tie points is zero, full atoms and
+        // per-claim marginals already capture every constraint without redundant rows.
         for (atom, mass) in partition.atoms.iter().zip(masses) {
+            if !atom.partial_cells.is_empty() {
+                let tie_mass = atom.partial_cells.iter().fold(Q::zero(), |sum, &(start, end)| {
+                    sum.add(&distribution.interval(start, end))
+                });
+                if !tie_mass.is_positive() {
+                    continue;
+                }
+            }
+            let refuted = atom.refuted.iter().fold(Q::zero(), |sum, &(start, end)| {
+                sum.add(&distribution.interval(start, end))
+            });
+            if mass.add(&refuted).compare(&Q::one()) == Cmp::Greater {
+                return Err("inconsistent joint probability mass");
+            }
             let lower = mass.sub(&error).max(&Q::zero());
-            let upper = Q::one().sub(&total.sub(&mass)).add(&error).min(&Q::one());
+            let upper = Q::one().sub(&refuted).add(&error).min(&Q::one());
             if lower.is_positive() || upper != Q::one() {
                 laws.push(Law::World {
                     at: atom.at.clone(),
@@ -352,65 +405,171 @@ impl Group {
             .collect();
         knots.sort_by(order);
         knots.dedup();
-        let mut atoms = BTreeMap::<Vec<u8>, Atom>::new();
-        // Merge adjacent identical cells before differencing their CDF
-        // bounds. Ambiguous cells break the run and force no mass.
-        let mut previous: Option<Vec<u8>> = None;
-        let mut start = 0;
         let cells = 2 * knots.len() + 1;
-        for boundary in 0..=cells {
-            let row = (boundary < cells)
-                .then(|| self.row(&knots, boundary))
-                .flatten();
-            if previous.as_ref() == row.as_ref().map(|(id, _)| id) {
-                continue;
+        let cell_states: Vec<Vec<CellValue>> = (0..cells)
+            .map(|i| self.cell_values(&knots, i))
+            .collect();
+        let has_partial = cell_states.iter().any(|row| {
+            let fixed = row.iter().filter(|v| matches!(v, CellValue::Fixed(_))).count();
+            fixed > 0 && fixed < row.len()
+        });
+        if !has_partial {
+            let mut atoms = BTreeMap::<Vec<u8>, Atom>::new();
+            // Merge adjacent identical cells before differencing their CDF
+            // bounds. Ambiguous cells break the run and force no mass.
+            let mut previous: Option<Vec<u8>> = None;
+            let mut start = 0;
+            for boundary in 0..=cells {
+                let row = cell_states
+                    .get(boundary)
+                    .and_then(|state| self.definite_row(state));
+                if previous.as_ref() == row.as_ref().map(|(id, _, _)| id) {
+                    continue;
+                }
+                if let Some(id) = previous.take() {
+                    atoms
+                        .entry(id)
+                        .or_default()
+                        .intervals
+                        .push((start, boundary));
+                }
+                start = boundary;
+                if let Some((id, at, _)) = row {
+                    atoms.entry(id.clone()).or_default().at = at;
+                    previous = Some(id);
+                }
             }
-            if let Some(id) = previous.take() {
-                atoms
-                    .entry(id)
-                    .or_default()
-                    .intervals
-                    .push((start, boundary));
-            }
-            start = boundary;
-            if let Some((id, at)) = row {
-                atoms.entry(id.clone()).or_default().at = at;
-                previous = Some(id);
+            return Arc::new(Partition {
+                knots,
+                atoms: atoms.into_values().collect(),
+                has_partial: false,
+            });
+        }
+        // Collect every distinct non-empty definite assignment (full or partial) across all cells.
+        let mut specs = BTreeMap::<Vec<u8>, (Vec<At>, Vec<(usize, Q)>)>::new();
+        for state in &cell_states {
+            if let Some((id, at, assigned)) = self.definite_row(state) {
+                specs.entry(id).or_insert((at, assigned));
             }
         }
+        let runs = |pred: &dyn Fn(usize) -> bool| -> Vec<(usize, usize)> {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < cells {
+                if !pred(i) {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                i += 1;
+                while i < cells && pred(i) {
+                    i += 1;
+                }
+                out.push((start, i));
+            }
+            out
+        };
+        let reading_count = self.readings.len();
+        let atoms = specs
+            .into_values()
+            .map(|(at, assigned)| {
+                let intervals = runs(&|i| {
+                    assigned.iter().all(|(r, val)| matches!(&cell_states[i][*r], CellValue::Fixed(v) if v == val))
+                });
+                let refuted = runs(&|i| {
+                    assigned.iter().any(|(r, val)| !cell_states[i][*r].admits(val))
+                });
+                let partial_cells = if assigned.len() < reading_count {
+                    runs(&|i| {
+                        let fixed = cell_states[i]
+                            .iter()
+                            .filter(|v| matches!(v, CellValue::Fixed(_)))
+                            .count();
+                        fixed == assigned.len()
+                            && assigned.iter().all(|(r, val)| {
+                                matches!(&cell_states[i][*r], CellValue::Fixed(v) if v == val)
+                            })
+                    })
+                } else {
+                    Vec::new()
+                };
+                Atom { at, intervals, refuted, partial_cells }
+            })
+            .collect();
         Arc::new(Partition {
             knots,
-            atoms: atoms.into_values().collect(),
+            atoms,
+            has_partial: true,
         })
     }
 
-    fn row(&self, knots: &[Q], i: usize) -> Option<(Vec<u8>, Vec<At>)> {
+    fn cell_values(&self, knots: &[Q], i: usize) -> Vec<CellValue> {
         // classified(wire_fact): knot partition alternates open intervals and singleton points
         let stride = 2;
+        self.readings
+            .iter()
+            .map(|reading| {
+                let partition = &reading.regions;
+                let local = match knots.get(i / stride) {
+                    None => stride * partition.knots.len(),
+                    Some(knot) => match partition.knots.binary_search_by(|k| order(k, knot)) {
+                        Ok(j) => stride * j + i % stride,
+                        Err(j) => stride * j,
+                    },
+                };
+                let cell = &partition.cells[local];
+                if cell.is_empty() {
+                    return CellValue::Open;
+                }
+                let mut possible = Vec::new();
+                for entry in cell {
+                    let Some(Resolution::Determined(amount)) = entry else {
+                        return CellValue::Open;
+                    };
+                    if !possible.contains(amount) {
+                        possible.push(amount.clone());
+                    }
+                }
+                match possible.as_slice() {
+                    [only] => CellValue::Fixed(only.clone()),
+                    _ => CellValue::Possible(possible),
+                }
+            })
+            .collect()
+    }
+
+    fn definite_row(&self, state: &[CellValue]) -> Option<DefiniteRow> {
         let mut id = Vec::new();
         let mut at = Vec::new();
-        for reading in &self.readings {
-            let partition = &reading.regions;
-            let local = match knots.get(i / stride) {
-                None => stride * partition.knots.len(),
-                Some(knot) => match partition.knots.binary_search_by(|k| order(k, knot)) {
-                    Ok(j) => stride * j + i % stride,
-                    Err(j) => stride * j,
-                },
+        let mut assigned = Vec::new();
+        for (idx, (reading, value)) in self.readings.iter().zip(state).enumerate() {
+            let CellValue::Fixed(amount) = value else {
+                continue;
             };
-            let cell = &partition.cells[local];
-            let result = cell.first()?.as_ref()?;
-            if !cell.iter().all(|r| r.as_ref() == Some(result)) {
-                return None;
-            }
-            let Resolution::Determined(amount) = result else {
-                return None;
-            };
+            u64::try_from(idx).expect("reading index fits u64").encode(&mut id);
             amount.encode(&mut id);
+            assigned.push((idx, amount.clone()));
+            let result = Resolution::Determined(amount.clone());
             for (origin, listing) in &reading.claims {
                 at.push((origin.clone(), listing.clone(), result.clone()));
             }
         }
-        Some((id, at))
+        (!assigned.is_empty()).then_some((id, at, assigned))
+    }
+}
+
+enum CellValue {
+    Fixed(Q),
+    Possible(Vec<Q>),
+    Open,
+}
+
+impl CellValue {
+    fn admits(&self, target: &Q) -> bool {
+        match self {
+            CellValue::Fixed(v) => v == target,
+            CellValue::Possible(vs) => vs.contains(target),
+            CellValue::Open => true,
+        }
     }
 }

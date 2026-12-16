@@ -2783,4 +2783,310 @@ mod tests {
         let domain = WorldDomain::compile(vec![], &[], &marks).unwrap();
         assert_eq!(domain.worlds.len(), 4);
     }
+
+    #[test]
+    fn cross_venue_kalshi_pmus_surplus_basket_certifies_safe_gamma_and_refuses_tie_and_precision_gaps() {
+        use exact::name::{Agreement, Scoped as NameScoped, Source};
+        use exact::schema::{BookExtent, BookLevel};
+        use reading::semantic::live::SystemOne;
+        use serde_json::Value;
+        use view::RetainedSourceDocument;
+        use view::Event;
+
+        let codecs = intake::declared_codecs().expect("codecs");
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/system-one/manifest.json");
+        let mut one = reading::semantic::native::open(
+            "desk cross-venue gamma control",
+            Arc::new(|_| Err("inline archive".into())),
+            Some(&manifest),
+        )
+        .expect("open SystemOne with edition witness");
+
+        let mut base = view::Folded::default();
+        let mut seq = 1u64;
+        // 2026-12-17T15:55:00Z (5 minutes before the 16:00Z settlement instant).
+        let base_wall_ns = 1_797_522_900_000_000_000u64;
+        let push_events = |seq: &mut u64, view: &mut view::Folded, one: &mut SystemOne, events: &[Event]| {
+            let cut = *seq;
+            *seq += 1;
+            let stamp = Stamp {
+                wall_ns: base_wall_ns + cut * 1_000_000,
+                monotonic_ns: cut * 1_000_000,
+            };
+            for ev in events {
+                view.apply(cut, stamp, ev);
+            }
+            one.apply_transition(view, events).expect("SystemOne transition");
+        };
+        let sources_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+        let bundle = intake::provenance::load_scoped_bundle(
+            &sources_dir,
+            |origin| origin == "kalshi" || origin == "polymarket-us",
+        )
+        .expect("provenance bundle");
+        for frame in &bundle.frames {
+            let evs = codecs
+                .decode(&frame.origin, &frame.channel, "", seq, &frame.payload)
+                .expect("decode bundle frame");
+            push_events(&mut seq, &mut base, &mut one, &evs);
+        }
+
+        // Retain real governing documents for Kalshi BTC/CRYPTO and PMUS BTC/XRP.
+        let docs: [(&str, &[u8]); 6] = [
+            (
+                "https://assets.kalshi.com/contract_terms/BTC.pdf",
+                include_bytes!("../../../reading/tests/fixtures/kalshi_contract_terms_BTC.pdf"),
+            ),
+            (
+                "https://assets.kalshi.com/regulatory/product-certifications/BTC.pdf",
+                include_bytes!("../../../reading/tests/fixtures/kalshi_product_certification_BTC.pdf"),
+            ),
+            (
+                "https://assets.kalshi.com/contract_terms/CRYPTO.pdf",
+                include_bytes!("../../../reading/tests/fixtures/kalshi_contract_terms_CRYPTO.pdf"),
+            ),
+            (
+                "https://assets.kalshi.com/regulatory/product-certifications/CRYPTO.pdf",
+                include_bytes!("../../../reading/tests/fixtures/kalshi_product_certification_CRYPTO.pdf"),
+            ),
+            (
+                "https://www.polymarketexchange.com/files/product-terms/CPC.pdf",
+                include_bytes!("../../../reading/tests/fixtures/pmus_product_terms_CPC.pdf"),
+            ),
+            (
+                "https://www.polymarketexchange.com/files/product-terms/CPCXRP.pdf",
+                include_bytes!("../../../reading/tests/fixtures/pmus_product_terms_CPCXRP.pdf"),
+            ),
+        ];
+        let mut doc_bytes: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+        for (url, bytes) in docs {
+            let source = Source::of(NameScoped::of(b"url", url.as_bytes()));
+            let retained = RetainedSourceDocument::from_bytes(source, bytes.to_vec());
+            let key: [u8; 32] = retained.version().digest.bytes().try_into().expect("sha256");
+            doc_bytes.insert(key, bytes.to_vec());
+            push_events(&mut seq, &mut base, &mut one, &[retained.into_event()]);
+        }
+        let bodies: reading::corpus::Bodies = Arc::new(move |digest: &[u8; 32]| {
+            doc_bytes.get(digest).cloned().ok_or_else(|| "missing doc body".into())
+        });
+
+        // Load real Kalshi series + real 16:00Z BTC/XRP ladders shifted to open on 17 Dec 16:00Z.
+        for series_bytes in [
+            include_bytes!("../../../../rows/evidence/fixtures/witness/series_KXBTCD.json").as_slice(),
+            include_bytes!("../../../../rows/evidence/fixtures/witness/series_KXXRPD.json").as_slice(),
+        ] {
+            let evs = codecs.decode("kalshi", "rest/series", "", seq, series_bytes).expect("series");
+            push_events(&mut seq, &mut base, &mut one, &evs);
+        }
+        // Feed real separating KXXRPD settlement (2026-12-16T01:00Z: [T-60,T)=0.7373 vs (T-60,T]=0.7374)
+        // so KXXRPD is uniquely identified (`WallAuthority::Compiled`) by its own recorded values.
+        let xrp_sep: Value = serde_json::from_str(include_str!(
+            "../../../reading/tests/fixtures/kalshi_kxxrpd_separating_trial.json"
+        ))
+        .expect("xrp sep json");
+        let xrp_ticks: Vec<Event> = xrp_sep["xrp_ticks_ms"]
+            .as_array()
+            .expect("xrp_ticks_ms")
+            .iter()
+            .map(|pair| {
+                let ms = pair[0].as_u64().expect("ms");
+                let val = pair[1].as_str().expect("val");
+                Event::StreamTick {
+                    party: exact::name::Party::of(NameScoped::of(b"publisher", b"cf benchmarks")),
+                    quantity: exact::name::Quantity::of(NameScoped::of(b"cf benchmarks", b"XRPUSD_RTI")),
+                    stream_label: "XRPUSD_RTI".into(),
+                    value: reading::quantity::quantity(val).expect("xrp decimal"),
+                    unit: exact::unit::UnitSpec::of(
+                        exact::unit::Dimension::Asset {
+                            asset: exact::name::Asset::of(NameScoped::of(b"asset", b"USD")),
+                        },
+                        exact::unit::Denominator::One,
+                        exact::num::PosQ::one(),
+                    ),
+                    valid_at: Some(view::terms::utc_from_wall_ns(ms * 1_000_000)),
+                }
+            })
+            .collect();
+        push_events(&mut seq, &mut base, &mut one, &xrp_ticks);
+        let xrp_sep_bytes = serde_json::to_vec(&xrp_sep["kalshi_events"]).expect("xrp sep event");
+        let xrp_sep_evs = codecs.decode("kalshi", "rest/events_settled", "", seq, &xrp_sep_bytes).expect("xrp sep evs");
+        push_events(&mut seq, &mut base, &mut one, &xrp_sep_evs);
+        let open_kalshi = |raw: &str| -> Vec<u8> {
+            let shifted = raw
+                .replace("26DEC1611", "26DEC1711")
+                .replace("2026-12-16T16:", "2026-12-17T16:")
+                .replace("2026-12-16T15:", "2026-12-17T15:")
+                .replace("Dec 16, 2026", "Dec 17, 2026");
+            let mut v: Value = serde_json::from_str(&shifted).expect("kalshi json");
+            for ev in v["events"].as_array_mut().expect("events") {
+                for m in ev["markets"].as_array_mut().expect("markets") {
+                    let obj = m.as_object_mut().expect("obj");
+                    obj.insert("status".into(), Value::String("active".into()));
+                    obj.remove("result");
+                    obj.remove("settlement_value");
+                    obj.remove("settlement_value_dollars");
+                    obj.remove("settlement_ts");
+                    obj.remove("expiration_value");
+                }
+            }
+            serde_json::to_vec(&v).expect("encode kalshi")
+        };
+        for raw in [
+            include_str!("../../../../rows/evidence/fixtures/witness/events_settled_KXBTCD-26DEC1611.json"),
+            include_str!("../../../../rows/evidence/fixtures/witness/events_settled_KXXRPD-26DEC1611.json"),
+        ] {
+            let evs = codecs.decode("kalshi", "rest/events", "", seq, &open_kalshi(raw)).expect("kalshi events");
+            push_events(&mut seq, &mut base, &mut one, &evs);
+        }
+
+        // Load real PMUS 16:00Z crypto markets shifted to open on 17 Dec 16:00Z.
+        let pmus_raw = include_str!("../../../../rows/evidence/fixtures/polymarket-us/settled_20261216T1600Z.json")
+            .replace("2026-12-16", "2026-12-17")
+            .replace("Dec 16, 2026", "Dec 17, 2026");
+        let mut pmus_val: Value = serde_json::from_str(&pmus_raw).expect("pmus json");
+        for m in pmus_val["markets"].as_array_mut().expect("pmus markets") {
+            let obj = m.as_object_mut().expect("pmus obj");
+            obj.insert("active".into(), Value::Bool(true));
+            obj.insert("closed".into(), Value::Bool(false));
+            obj.insert("status".into(), Value::String("MARKET_STATUS_OPEN".into()));
+            obj.insert("ep3Status".into(), Value::String("OPEN".into()));
+            obj.insert("bestBidQuote".into(), serde_json::json!({"value": "0.10", "currency": "USD"}));
+            if let Some(apt) = obj.get_mut("assetPriceTerms").and_then(Value::as_object_mut) {
+                apt.insert("settlementPrice".into(), Value::Null);
+            }
+        }
+        let pmus_bytes = serde_json::to_vec(&pmus_val).expect("encode pmus");
+        let pmus_evs = codecs.decode("polymarket-us", "rest/markets", "", seq, &pmus_bytes).expect("pmus events");
+        push_events(&mut seq, &mut base, &mut one, &pmus_evs);
+
+        let lowered = Arc::new(one.lowered().expect("lowered"));
+        let usd = (b"asset".to_vec(), b"USD".to_vec());
+        let bankroll = BankrollState::new(
+            usd.clone(),
+            vec![
+                PoolAccount {
+                    origin: "kalshi".into(),
+                    account: "kalshi-acct".into(),
+                    asset: usd.clone(),
+                    available_cash: Q::from_u64(100),
+                    numeraire_rate: Q::one(),
+                    maintenance_floor: Q::zero(),
+                },
+                PoolAccount {
+                    origin: "polymarket-us".into(),
+                    account: "pmus-acct".into(),
+                    asset: usd,
+                    available_cash: Q::from_u64(100),
+                    numeraire_rate: Q::one(),
+                    maintenance_floor: Q::zero(),
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("bankroll");
+
+        let cents = |n: u64| Q::from_u64_ratio(exact::num::Sign::Pos, n, PosMag::from_u64(100).unwrap());
+        let run_pair = |k_code: &str, k_bid: u64, k_ask: u64, p_code: &str, p_bid: u64, p_ask: u64| -> Scoped {
+            let mut view = base.clone();
+            let k_agr = Agreement::of(NameScoped::of(b"kalshi market", k_code.as_bytes()));
+            let p_agr = Agreement::of(NameScoped::of(b"polymarket-us market", p_code.as_bytes()));
+            let cut = seq + 1;
+            let stamp = Stamp {
+                wall_ns: base_wall_ns + cut * 1_000_000,
+                monotonic_ns: cut * 1_000_000,
+            };
+            let k_book = Event::BookSnapshot {
+                origin: "kalshi".into(),
+                stream_id: 1,
+                listing: k_agr,
+                extent: BookExtent::Full,
+                bids: vec![BookLevel { price: cents(k_bid), qty: Q::from_u64(10) }],
+                asks: vec![BookLevel { price: cents(k_ask), qty: Q::from_u64(10) }],
+                sequence: Some(1),
+            };
+            let p_book = Event::BookSnapshot {
+                origin: "polymarket-us".into(),
+                stream_id: 2,
+                listing: p_agr,
+                extent: BookExtent::Full,
+                bids: vec![BookLevel { price: cents(p_bid), qty: Q::from_u64(10) }],
+                asks: vec![BookLevel { price: cents(p_ask), qty: Q::from_u64(10) }],
+                sequence: None,
+            };
+            view.apply(cut, stamp, &k_book);
+            view.apply(cut, stamp, &p_book);
+            let slots: BTreeSet<usize> = (0..view.market.cells().len()).collect();
+            let mut projector = Projector::default();
+            let snapshot = step(&mut projector, &view, &slots, &bankroll, stamp);
+            Scoped::from_snapshot(
+                &snapshot,
+                &mut Compiler::default().with_bodies(Some(Arc::clone(&bodies))),
+                &lowered,
+                [0; 32],
+                &bankroll,
+                &Anchors::default(),
+                stamp,
+                &mut MenuState::default(),
+            )
+            .expect("scoped")
+        };
+
+        let has_cross_venue_basket = |scoped: &Scoped| -> bool {
+            scoped.menus.iter().any(|menu| {
+                menu.alternatives.iter().any(|alt| {
+                    alt.kind == ActKind::CoupledBasket
+                        && alt.legs.len() == 2
+                        && alt.legs.iter().any(|l| l.origin == "kalshi")
+                        && alt.legs.iter().any(|l| l.origin == "polymarket-us")
+                })
+            })
+        };
+
+        // 1. BTC same-strike SAFE direction (Kalshi > 42799.99 Nearest SELL @ 65c + PMUS >= 42800 HalfUp BUY @ 45c):
+        // Both venues unite into ONE scope and surplus_basket certifies a 2-leg cross-venue Γ take!
+        let btc_safe = run_pair(
+            "KXBTCD-26DEC1711-T42799.99", 65, 90,
+            "cpc-btc-above-hr-2026-12-17-1600z-42800", 10, 45,
+        );
+        assert_eq!(btc_safe.menus.len(), 1, "Kalshi + PMUS BTC must unite in one scope; refusals={:?}", btc_safe.refusals);
+        assert!(has_cross_venue_basket(&btc_safe), "safe direction must certify cross-venue Γ basket");
+
+        // 2. BTC same-strike UNSAFE direction (Kalshi BUY @ 45c + PMUS SELL @ 65c):
+        // Half-cent tie 42799.995 admits (Kalshi=0, PMUS=1), so NO fake Γ basket may certify!
+        let btc_unsafe = run_pair(
+            "KXBTCD-26DEC1711-T42799.99", 10, 45,
+            "cpc-btc-above-hr-2026-12-17-1600z-42800", 65, 90,
+        );
+        assert_eq!(btc_unsafe.menus.len(), 1);
+        assert!(!has_cross_venue_basket(&btc_unsafe), "half-cent tie must refuse unsafe direction");
+
+        // 3. BTC adjacent-strike dominance (Kalshi > 42799.99 BUY @ 45c + PMUS >= 42900 SELL @ 65c):
+        // PMUS 42900=1 => Kalshi 42799.99=1 everywhere, so Γ certifies!
+        let btc_dom = run_pair(
+            "KXBTCD-26DEC1711-T42799.99", 10, 45,
+            "cpc-btc-above-hr-2026-12-17-1600z-42900", 65, 90,
+        );
+        assert_eq!(btc_dom.menus.len(), 1);
+        assert!(has_cross_venue_basket(&btc_dom), "adjacent strike dominance must certify cross-venue Γ");
+
+        // 4. XRP cross-precision 4dp vs 5dp SAFE direction:
+        // PMUS >= 0.72248 (5dp HalfUp) => Kalshi > 0.7199 (4dp Nearest), so Kalshi BUY @ 45c + PMUS SELL @ 65c certifies Γ!
+        let xrp_safe = run_pair(
+            "KXXRPD-26DEC1711-T0.7199", 10, 45,
+            "cpcxrp-xrp-updown-15m-2026-12-17-1545z", 65, 90,
+        );
+        assert_eq!(xrp_safe.menus.len(), 1, "XRP 4dp + 5dp must unite in one scope; refusals={:?}", xrp_safe.refusals);
+        assert!(has_cross_venue_basket(&xrp_safe), "XRP cross-precision safe direction must certify Γ");
+
+        // 5. XRP cross-precision 4dp vs 5dp UNSAFE direction:
+        // Precision gap (0.71995, 0.722475) admits (Kalshi=1, PMUS=0), so Kalshi SELL @ 65c + PMUS BUY @ 45c refuses Γ!
+        let xrp_unsafe = run_pair(
+            "KXXRPD-26DEC1711-T0.7199", 65, 90,
+            "cpcxrp-xrp-updown-15m-2026-12-17-1545z", 10, 45,
+        );
+        assert_eq!(xrp_unsafe.menus.len(), 1);
+        assert!(!has_cross_venue_basket(&xrp_unsafe), "XRP precision gap must refuse unsafe direction");
+    }
 }

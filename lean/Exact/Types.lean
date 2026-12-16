@@ -21,7 +21,7 @@ set_option maxRecDepth 2048
 namespace exact
 
 /-- [exact::amount::Rounding]
-    Source: 'exact/src/amount.rs', lines 43:0-52:1
+    Source: 'exact/src/amount.rs', lines 44:0-53:1
     Visibility: public -/
 @[discriminant isize]
 inductive amount.Rounding where
@@ -138,8 +138,46 @@ inductive num.Descended where
 | Further : num.Descent → num.Descended
 | Lowest : num.PosQ → num.Descended
 
+/-- [exact::amount::NearestRule]
+    Source: 'exact/src/amount.rs', lines 93:0-100:1
+    Visibility: public -/
+@[discriminant isize]
+inductive amount.NearestRule where
+| HalfUp : amount.NearestRule
+| HalfEven : amount.NearestRule
+| TieOpen : amount.NearestRule
+
+/-- [exact::opt::Opt]
+    Source: 'exact/src/opt.rs', lines 14:0-17:1
+    Visibility: public -/
+@[discriminant isize]
+inductive opt.Opt (T : Type _) where
+| None : opt.Opt T
+| Some : T → opt.Opt T
+
+/-- [exact::amount::RoundingBoundary]
+    Source: 'exact/src/amount.rs', lines 106:0-109:1
+    Visibility: public -/
+structure amount.RoundingBoundary where
+  cut : num.Q
+  tie_goes_up : opt.Opt Bool
+
+/-- [exact::amount::PullbackKnots]
+    Source: 'exact/src/amount.rs', lines 113:0-116:1
+    Visibility: public -/
+structure amount.PullbackKnots where
+  first : num.Q
+  second : opt.Opt num.Q
+
+/-- [exact::amount::RoundedValues]
+    Source: 'exact/src/amount.rs', lines 120:0-123:1
+    Visibility: public -/
+structure amount.RoundedValues where
+  first : num.Q
+  second : opt.Opt num.Q
+
 /-- [exact::amount::LegCombine]
-    Source: 'exact/src/amount.rs', lines 90:0-95:1
+    Source: 'exact/src/amount.rs', lines 255:0-260:1
     Visibility: public -/
 @[discriminant isize]
 inductive amount.LegCombine where
@@ -149,7 +187,7 @@ inductive amount.LegCombine where
 | Greatest : amount.LegCombine
 
 /-- Trait declaration: [exact::amount::Inputs]
-    Source: 'exact/src/amount.rs', lines 123:0-125:1
+    Source: 'exact/src/amount.rs', lines 288:0-290:1
     Visibility: public -/
 structure amount.Inputs (Self : Type _) (I : Type _) where
   value : Self → I → Result num.Q
@@ -209,13 +247,13 @@ structure unit.Shape where
   under : alloc.vec.Vec unit.Factor
 
 /-- Trait declaration: [exact::amount::Shapes]
-    Source: 'exact/src/amount.rs', lines 128:0-130:1
+    Source: 'exact/src/amount.rs', lines 293:0-295:1
     Visibility: public -/
 structure amount.Shapes (Self : Type _) (I : Type _) where
   shape : Self → I → Result (Option unit.Shape)
 
 /-- [exact::amount::ScalarExpr]
-    Source: 'exact/src/amount.rs', lines 134:0-178:1
+    Source: 'exact/src/amount.rs', lines 299:0-343:1
     Visibility: public -/
 @[discriminant isize]
 inductive amount.ScalarExpr (I : Type _) where
@@ -247,7 +285,7 @@ inductive amount.ScalarExpr (I : Type _) where
   amount.ScalarExpr I
 
 /-- [exact::amount::Dim]
-    Source: 'exact/src/amount.rs', lines 182:0-185:1
+    Source: 'exact/src/amount.rs', lines 347:0-350:1
     Visibility: public -/
 @[discriminant isize]
 inductive amount.Dim where
@@ -255,13 +293,13 @@ inductive amount.Dim where
 | Of : unit.Shape → amount.Dim
 
 /-- [exact::amount::Pair]
-    Source: 'exact/src/amount.rs', lines 215:0-218:1 -/
+    Source: 'exact/src/amount.rs', lines 380:0-383:1 -/
 structure amount.Pair where
   left : amount.Dim
   right : amount.Dim
 
 /-- [exact::amount::Scoped]
-    Source: 'exact/src/amount.rs', lines 355:0-358:1
+    Source: 'exact/src/amount.rs', lines 520:0-523:1
     Visibility: public -/
 @[discriminant isize]
 inductive amount.Scoped (I : Type _) (K : Type _) where
@@ -269,13 +307,13 @@ inductive amount.Scoped (I : Type _) (K : Type _) where
 | Leg : K → amount.Scoped I K
 
 /-- [exact::amount::InLeg]
-    Source: 'exact/src/amount.rs', lines 361:0-364:1 -/
+    Source: 'exact/src/amount.rs', lines 526:0-529:1 -/
 structure amount.InLeg (E : Type _) (L : Type _) where
   outer : E
   leg : L
 
 /-- [exact::amount::Expr]
-    Source: 'exact/src/amount.rs', lines 377:0-426:1
+    Source: 'exact/src/amount.rs', lines 542:0-591:1
     Visibility: public -/
 @[discriminant isize]
 inductive amount.Expr (I : Type _) (K : Type _) where
@@ -464,14 +502,6 @@ inductive certificate.Verdict (T : Type _) where
 inductive certificate.Check (T : Type _) where
 | Ok : T → certificate.Check T
 | Err : certificate.RejectReason → certificate.Check T
-
-/-- [exact::opt::Opt]
-    Source: 'exact/src/opt.rs', lines 14:0-17:1
-    Visibility: public -/
-@[discriminant isize]
-inductive opt.Opt (T : Type _) where
-| None : opt.Opt T
-| Some : T → opt.Opt T
 
 /-- [exact::certificate::CertBookLevel]
     Source: 'exact/src/certificate.rs', lines 301:0-305:1

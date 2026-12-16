@@ -1646,12 +1646,12 @@ fn gate_endpoint_and_contract_term_mutations_break_and_recover() {
     assert_eq!(broken_k.gate_errors.len(), 578);
     assert_eq!(replay_kalshi_with_terms(&kalshi_raw).total_failures(), 0);
 
-    // 3. Mutate the contract term in force for Kalshi's binary markets, `kalshi.binary_settlement`
-    // (scoped by the market type the catalogue states; `is_binary: true -> false`) -> breaks
-    // Kalshi gate sells/bounds, then restore.
+    // 3. Mutate the contract terms in force for Kalshi's binary markets (generic
+    // `kalshi.binary_settlement` plus the specific `kalshi.strike_*` binary specs that outrank it;
+    // `is_binary: true -> false`) -> breaks Kalshi gate sells/bounds, then restore.
     let mut kalshi_nonbin: Value = serde_json::from_slice(&kalshi_raw).expect("json");
     for t in kalshi_nonbin["terms"].as_array_mut().expect("terms") {
-        if t["id"] == "kalshi.binary_settlement" {
+        if t["rule"]["kind"] == "contract_spec" && t["rule"]["is_binary"] == json!(true) {
             t["rule"]["is_binary"] = json!(false);
             t["rule"]["contract_size"] = json!("1");
         }
@@ -1659,7 +1659,7 @@ fn gate_endpoint_and_contract_term_mutations_break_and_recover() {
     let broken_k_bin = replay_kalshi_with_terms(&serde_json::to_vec(&kalshi_nonbin).expect("enc"));
     assert!(
         !broken_k_bin.gate_errors.is_empty(),
-        "mutating kalshi.binary_settlement.is_binary must break Kalshi gate bounds"
+        "mutating Kalshi binary contract_spec terms' is_binary must break Kalshi gate bounds"
     );
     assert_eq!(replay_kalshi_with_terms(&kalshi_raw).total_failures(), 0);
 

@@ -966,38 +966,44 @@ fn declared_program(settlement: &Settlement) -> Result<Result<(Graph, WallAuthor
         name: port_name(Port::Stated),
     };
     let c = |q: &Q| E::Const { value: q.clone() };
-    let n = &m.normal;
-    let knot = &n.piece.start_knot;
-    let from_knot = || E::Add {
-        a: Box::new(x()),
-        b: Box::new(c(&knot.neg())),
+    // One contract's award is the sum of its legs': each the declared shape at its own knot.
+    let leg_amount = |n: &exact::payout::measured::Measured| -> ValueExpr {
+        let knot = &n.piece.start_knot;
+        let from_knot = || E::Add {
+            a: Box::new(x()),
+            b: Box::new(c(&knot.neg())),
+        };
+        let left: ValueExpr = E::Add {
+            a: Box::new(c(&n.left_limit)),
+            b: Box::new(E::Mul {
+                a: Box::new(c(&n.left_slope)),
+                b: Box::new(from_knot()),
+            }),
+        };
+        let right: ValueExpr = E::Add {
+            a: Box::new(c(&n.piece.right_limit)),
+            b: Box::new(E::Mul {
+                a: Box::new(c(&n.piece.slope)),
+                b: Box::new(from_knot()),
+            }),
+        };
+        // At most the knot: at it, or to its left; above it, to its right.
+        E::IfLe {
+            a: Box::new(x()),
+            b: Box::new(c(knot)),
+            when_le: Box::new(E::IfLe {
+                a: Box::new(c(knot)),
+                b: Box::new(x()),
+                when_le: Box::new(c(&n.piece.at_knot)),
+                otherwise: Box::new(left),
+            }),
+            otherwise: Box::new(right),
+        }
     };
-    let left: ValueExpr = E::Add {
-        a: Box::new(c(&n.left_limit)),
-        b: Box::new(E::Mul {
-            a: Box::new(c(&n.left_slope)),
-            b: Box::new(from_knot()),
-        }),
-    };
-    let right: ValueExpr = E::Add {
-        a: Box::new(c(&n.piece.right_limit)),
-        b: Box::new(E::Mul {
-            a: Box::new(c(&n.piece.slope)),
-            b: Box::new(from_knot()),
-        }),
-    };
-    // At most the knot: at it, or to its left; above it, to its right.
-    let amount: ValueExpr = E::IfLe {
-        a: Box::new(x()),
-        b: Box::new(c(knot)),
-        when_le: Box::new(E::IfLe {
-            a: Box::new(c(knot)),
-            b: Box::new(x()),
-            when_le: Box::new(c(&n.piece.at_knot)),
-            otherwise: Box::new(left),
-        }),
-        otherwise: Box::new(right),
-    };
+    let amount: ValueExpr = m.further.iter().fold(leg_amount(&m.normal), |sum, leg| E::Add {
+        a: Box::new(sum),
+        b: Box::new(leg_amount(leg)),
+    });
     let program = Graph {
         requirements: vec![Requirement {
             obligation: key.obligation.clone(),
@@ -1709,6 +1715,11 @@ pub struct SystemOne {
     /// The first listing read on each fixing.
     fixed_on: BTreeMap<String, ClaimKey>,
     fixing_of: BTreeMap<ClaimKey, String>,
+    /// The authority each listing's fixing last carried when its edges were stated: a change
+    /// (such as a borrowed-window family gaining a separating settlement and promoting from
+    /// `Inferred` to `Compiled`) detaches the anchor so every peer listing on that fixing restates
+    /// its `CoordinateUnify` edge immediately.
+    fixing_basis: BTreeMap<ClaimKey, WallAuthority>,
     /// The verbatim observation each listing was last read with: a change to one of its families
     /// restates it only where it moves that.
     verbatim_of: BTreeMap<ClaimKey, String>,
@@ -2027,6 +2038,7 @@ impl SystemOne {
             verbatim: BTreeMap::new(),
             fixed_on: BTreeMap::new(),
             fixing_of: BTreeMap::new(),
+            fixing_basis: BTreeMap::new(),
             verbatim_of: BTreeMap::new(),
             verbatim_signed: BTreeMap::new(),
             anchors: BTreeMap::new(),
@@ -2193,7 +2205,7 @@ impl SystemOne {
 
     /// The hypergraph lowered into the exact-core seam.
     pub fn lowered(&self) -> Result<LoweredJointRelation, String> {
-        let mut lowered = self.graph.lower_joint_relation(&[], &Bindings::new())?;
+        let mut lowered = self.graph.lower_joint_relation_with(&|claim| self.observation_term(claim))?;
         self.state_current(&mut lowered);
         Ok(lowered)
     }
@@ -2379,7 +2391,7 @@ impl SystemOne {
         if scope.is_empty() {
             return Ok(LoweredJointRelation::default());
         }
-        let mut changed = self.graph.lower_changed(scope)?;
+        let mut changed = self.graph.lower_changed_with(scope, &|claim| self.observation_term(claim))?;
         self.state_current(&mut changed);
         Ok(changed)
     }
@@ -2403,7 +2415,7 @@ impl SystemOne {
                 })
         });
         let lowered = if open { scope } else { BTreeSet::new() };
-        let mut changed = self.graph.lower_changed(&lowered)?;
+        let mut changed = self.graph.lower_changed_with(&lowered, &|claim| self.observation_term(claim))?;
         self.state_current(&mut changed);
         Ok(changed)
     }
@@ -2439,6 +2451,26 @@ impl SystemOne {
         }
         self.observed = std::mem::take(&mut read.observed);
         Ok(())
+    }
+
+    /// The key of the pre-rounding underlying statistic a listing pays on, the same for every
+    /// listing on one series, window and instant whatever venue lists it or how it rounds, and
+    /// what establishes that fixing. None where the fold reads no fixing for it or nothing yet
+    /// establishes the one it reads.
+    fn fixing_anchor(&self, claim: &ClaimKey) -> Option<(String, WallAuthority)> {
+        use view::encoding::Encoded as _;
+        let read = self.observation_term(claim)?;
+        let basis = read.basis?;
+        let raw_ops = match view::terms::FixingRounding::split_fixing(&read.fixing) {
+            Ok((ops, _)) => ops,
+            Err(_) => read.fixing.operators.clone(),
+        };
+        let mut bytes = b"semarb/system-one/fixing/2".to_vec();
+        read.fixing.series.encode(&mut bytes);
+        let operators: Vec<_> = raw_ops.iter().map(|o| (o.op.clone(), o.params.clone())).collect();
+        operators.encode(&mut bytes);
+        let key: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        Some((key, basis))
     }
 
     /// The fixing a listing pays on, where the fold reads one, whether or not it is read as a
@@ -4181,6 +4213,7 @@ impl SystemOne {
                 removed = true;
             }
         }
+        self.fixing_basis.remove(claim);
         if let Some(key) = self.fixing_of.remove(claim) {
             if self.fixed_on.get(&key) == Some(claim) {
                 self.fixed_on.remove(&key);
@@ -4224,8 +4257,11 @@ impl SystemOne {
                         checked.insert(claim.clone(), now);
                         changed
                     });
-                let fixing = self.observed.own_fixing(claim).map(|(key, _)| key);
-                if changed || self.fixing_of.get(claim) != fixing.as_ref() {
+                let fixing = self.fixing_anchor(claim);
+                if changed
+                    || self.fixing_of.get(claim) != fixing.as_ref().map(|(key, _)| key)
+                    || self.fixing_basis.get(claim) != fixing.as_ref().map(|(_, basis)| basis)
+                {
                     moved.push((claim.clone(), clause.clone()));
                 }
             }
@@ -4506,34 +4542,45 @@ impl SystemOne {
                 }
             }
         }
-        // By its fixing: the first listing read on the fixing its group's recorded values
-        // reproduce. Two listings on one series, window, rounding and instant pay on one number,
-        // whatever their constructions; the fixing is induced, so the join is credal, counted
-        // on the trials this listing's term was held to.
-        if let Some((fixing, pairs)) = self.observed.own_fixing(claim) {
+        // By its fixing: the first listing, of any venue, paying on the same fixing. Two listings
+        // on one series, window, rounding and instant pay on one number, whatever their venues or
+        // constructions. Where both fixings are certified (a venue's terms, or terms compiled from
+        // the listing's own words), the join is certified; where either is induced from recorded
+        // values, it is credal, counted on the trials that term was held to.
+        if let Some((fixing, basis)) = self.fixing_anchor(claim) {
             self.fixing_of.insert(claim.clone(), fixing.clone());
-            let anchor = self.fixed_on.entry(fixing).or_insert_with(|| claim.clone()).clone();
-            if anchor != *claim && pairs > 0 {
-                if let Some(a) = self.listings.get(&anchor) {
+            self.fixing_basis.insert(claim.clone(), basis.clone());
+            let anchor = self.fixed_on.entry(fixing.clone()).or_insert_with(|| claim.clone()).clone();
+            if anchor != *claim {
+                let anchored = self.fixing_anchor(&anchor).map(|(_, b)| b);
+                if let (Some(a), Some(anchored)) = (self.listings.get(&anchor), anchored) {
                     let left = a.read.coords(&a.written)?.first().ok_or("an anchor with no observation")?.clone();
                     let listed = self.listings.get(claim).ok_or("a listing just read")?;
-                    if left != observation {
+                    let authority = if anchored.certified() && basis.certified() {
+                        Some((Stratum::DefinitionalEquality, WallAuthority::Compiled {
+                            compiler: format!("{} one fixing", self.version),
+                            evidence: vec![fixing.clone(), basis_source(&anchored), basis_source(&basis)],
+                        }))
+                    } else {
+                        let pairs = [&anchored, &basis].iter().filter_map(|b| match b {
+                            WallAuthority::Inferred { pairs, .. } => Some(*pairs),
+                            WallAuthority::VenueEnforced { .. } | WallAuthority::Compiled { .. } => None,
+                        }).min();
+                        pairs.filter(|n| *n > 0).map(|pairs| (Stratum::NormativeConsequence, WallAuthority::Inferred {
+                            reader_version: self.version.clone(),
+                            kind: format!(
+                                "listings of {} whose recorded values reproduce one fixing read one observation",
+                                listed.read.pool
+                            ),
+                            pairs,
+                            disagreements: 0,
+                        }))
+                    };
+                    if let (true, Some((stratum, authority))) = (left != observation, authority) {
                         edges.push(HyperEdge {
                             id: id("observation on one fixing"),
-                            stratum: Stratum::NormativeConsequence,
-                            kind: HyperEdgeKind::CoordinateUnify {
-                                left,
-                                right: observation.clone(),
-                                authority: WallAuthority::Inferred {
-                                    reader_version: self.version.clone(),
-                                    kind: format!(
-                                        "listings of {} whose recorded values reproduce one fixing read one observation",
-                                        listed.read.pool
-                                    ),
-                                    pairs,
-                                    disagreements: 0,
-                                },
-                            },
+                            stratum,
+                            kind: HyperEdgeKind::CoordinateUnify { left, right: observation.clone(), authority },
                         });
                     }
                 }
@@ -4827,6 +4874,16 @@ fn by_mag(a: &Mag, b: &Mag) -> Ordering {
         Cmp::Less => Ordering::Less,
         Cmp::Equal => Ordering::Equal,
         Cmp::Greater => Ordering::Greater,
+    }
+}
+
+
+/// What a certified basis names as its source, for a join's evidence.
+fn basis_source(basis: &WallAuthority) -> String {
+    match basis {
+        WallAuthority::VenueEnforced { source } => source.clone(),
+        WallAuthority::Compiled { compiler, evidence } => format!("{compiler}: {}", evidence.join("; ")),
+        WallAuthority::Inferred { kind, .. } => kind.clone(),
     }
 }
 
@@ -5155,3 +5212,4 @@ mod tests {
         Ok(())
     }
 }
+

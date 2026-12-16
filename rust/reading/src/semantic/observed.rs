@@ -30,11 +30,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::hash::{Hash, Hasher};
 
+use exact::amount::{decimal_quantum, NearestRule, Rounding};
 use exact::instant::UtcInstant;
 use exact::name::{Quantity, Scoped};
 use exact::num::{Int, Part, PosMag, PosQ, Q, Sign};
 use exact::schema::ParamValue;
-use view::terms::{Fixing, Operator, PublishedSeries};
+use view::terms::{Fixing, FixingRounding, Operator, PublishedSeries};
 use view::{Event, Listing};
 
 use crate::semantic::egraph::{ClaimKey, WallAuthority, Work};
@@ -86,8 +87,10 @@ pub struct Shape {
     pub running: Option<Running>,
 }
 
-/// A term: a window's shape and the places its mean is rounded to.
-type Term = (Shape, Option<u32>);
+/// A term: a window's shape and the rounding (places + tie rule) applied to its mean.
+type Term = (Shape, Option<FixingRounding>);
+/// A pool-level tick-zero term: window shape and decimal places (ties always left open at tick zero).
+type PoolTerm = (Shape, Option<u32>);
 
 /// A window at one listing's instant: `None` where the listing declares no such instant, and
 /// its mean where the fold holds every second of it.
@@ -132,6 +135,11 @@ pub(super) struct Candidates {
     tokens: BTreeSet<String>,
     wholes: BTreeSet<u64>,
     percentages: BTreeSet<u64>,
+}
+
+/// An identifier's spelling: its letters and digits, in capitals, whatever separates them.
+fn spelling(id: &str) -> String {
+    id.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect()
 }
 
 fn names(text:&str) -> impl Iterator<Item=&str> {
@@ -241,6 +249,8 @@ struct Stated {
     percentages: BTreeSet<u64>,
     /// Each distinct token shares the allocation in the reverse index.
     tokens: Box<[Arc<str>]>,
+    /// The retained documents whose proposals entered its candidates, by digest.
+    documents: Vec<String>,
     /// The group defined by the words alone survives a later rival publisher.
     word_group: GroupKey,
     attribution: Attribution,
@@ -278,12 +288,26 @@ impl Attribution {
                 let series = Series { publisher: publisher.to_vec(), id: id.to_owned() };
                 Self::Unique(Box::new((series, GroupKey(Arc::clone(construction), Arc::from(format!("\u{0}series {id}"))))))
             }
+            // The same series written twice names it once.
+            Self::Unique(named) if named.0.id == id && named.0.publisher == publisher => return,
             Self::Unique(_) | Self::Multiple => Self::Multiple,
         };
     }
 }
 
 impl Stated {
+    /// The term System One compiles for this listing: every operand proposed by its declarations
+    /// and its governing corpus (the series identifiers and whole numbers its texts and retained
+    /// documents write), the one term among them that reproduces every recorded value of its
+    /// group. Compiled from those, it names its compiler, construction, documents and the values it
+    /// was held to, so a recorded settlement that contradicts it retracts it and names the version.
+    fn compiled(&self, reader_version: &str, how: &str, trials: u64) -> WallAuthority {
+        let mut evidence = vec![self.construction.to_string()];
+        evidence.extend(self.documents.iter().cloned());
+        evidence.push(format!("{trials} recorded values reproduced"));
+        WallAuthority::Compiled { compiler: format!("{reader_version} {how}"), evidence }
+    }
+
     /// Only try exact integral ranks. A fractional boundary needs a separate
     /// rule specifying how to divide or round the observation at that rank.
     fn trims(&self, count: u64) -> impl Iterator<Item = u64> + '_ {
@@ -498,10 +522,13 @@ pub struct Observed {
     paths: BTreeMap<Series, BTreeMap<i64, Q>>,
     /// The publishers of each series identifier tracked.
     ids: BTreeMap<String, BTreeSet<Vec<u8>>>,
+    /// Each tracked identifier by its spelling: its letters and digits, in capitals. A text that
+    /// writes `ETHUSDRTI` writes CF Benchmarks' `ETHUSD_RTI`.
+    spelled: BTreeMap<String, BTreeSet<String>>,
     listings: BTreeMap<ClaimKey, Stated>,
     groups: BTreeMap<GroupKey, Group>,
     /// For each issuer, each term its groups read and how many of them read it.
-    pool_terms: BTreeMap<String, BTreeMap<Term, usize>>,
+    pool_terms: BTreeMap<String, BTreeMap<PoolTerm, usize>>,
     forecasts: BTreeMap<ClaimKey, Option<Forecast>>,
     tick_zero: BTreeMap<String, (u64, u64)>,
     /// The group each listing's determination is counted in.
@@ -584,31 +611,36 @@ fn whole(q: &Q) -> Option<u64> {
     Some(n)
 }
 
-fn ten_pow(places: u32) -> PosQ {
-    let mut m = PosMag::one();
-    for _ in 0..places {
-        // classified(wire_fact): decimal places are powers of ten
-        if let Some(ten) = PosMag::from_u64(10) {
-            m = m.mul(&ten);
-        }
-    }
-    PosQ::whole(m)
-}
-
-/// Whether `stated` is `mean` rounded to the nearest at `places`, at a tie either neighbour; with
-/// no places, whether it is the mean.
+/// Whether `stated` is an admissible value of `mean` rounded to `places` decimal places with ties
+/// left open, or equal to `mean` when `places` is `None`. Delegates directly to `exact::amount`.
 fn rounds_to(mean: &Q, stated: &Q, places: Option<u32>) -> bool {
     let Some(places) = places else {
         return mean == stated;
     };
-    let unit = ten_pow(places);
-    let floored = mean.mul(&unit.to_q()).floored();
-    let low = floored.floor.to_q().over(Sign::Pos, &unit);
-    let high = floored.floor.to_q().add(&Q::one()).over(Sign::Pos, &unit);
-    match floored.part {
-        Part::Whole | Part::UnderHalf => *stated == low,
-        Part::OverHalf => *stated == high,
-        Part::Half => *stated == low || *stated == high,
+    NearestRule::TieOpen.admits(&decimal_quantum(places), mean, stated)
+}
+
+/// Infer a determinate nearest-rounding tie rule (`HalfUp` or `HalfEven`) from exact half-step
+/// ties observed in `pairs`, or leave ties open (`TieOpen`) unless recorded ties uniquely refute
+/// every rival tie rule (`HalfUp`, `HalfEven`, `HalfDown`).
+fn tie_mode<'a>(places: u32, pairs: impl Iterator<Item = (&'a Q, &'a Q)>) -> NearestRule {
+    let quantum = decimal_quantum(places);
+    let mut up = true;
+    let mut even = true;
+    let mut down = true;
+    for (mean, stated) in pairs {
+        let floored = mean.over(Sign::Pos, &quantum).floored();
+        if floored.part != Part::Half {
+            continue;
+        }
+        up &= NearestRule::HalfUp.admits(&quantum, mean, stated);
+        even &= NearestRule::HalfEven.admits(&quantum, mean, stated);
+        down &= Rounding::Down.apply(&quantum, mean) == *stated;
+    }
+    match (up, even, down) {
+        (true, false, false) => NearestRule::HalfUp,
+        (false, true, false) => NearestRule::HalfEven,
+        _ => NearestRule::TieOpen,
     }
 }
 
@@ -646,7 +678,11 @@ impl Group {
                     let places = std::iter::once(None).chain(self.decimals.iter().copied().map(Some));
                     for p in places {
                         if held.windows.values().all(|(mean, stated)| rounds_to(mean, stated, p)) {
-                            out.push((windows.series[i].clone(), (shape.clone(), p)));
+                            let rounding = p.map(|places| FixingRounding {
+                                places,
+                                mode: tie_mode(places, held.windows.values().map(|(m, s)| (m, s))),
+                            });
+                            out.push((windows.series[i].clone(), (shape.clone(), rounding)));
                         }
                     }
                 }
@@ -738,9 +774,14 @@ impl Observed {
     }
 
     fn register_series(&mut self, id: &str, publisher: &[u8]) {
-        let mut affected: Vec<_> = self.mentions.get(id).into_iter().flatten().cloned().collect();
+        let spelled = spelling(id);
+        let mut affected: Vec<_> = self.mentions.get(id).into_iter().flatten()
+            .chain(self.mentions.get(spelled.as_str()).into_iter().flatten())
+            .cloned().collect();
         affected.sort_unstable();
+        affected.dedup();
         self.ids.entry(id.to_owned()).or_default().insert(publisher.to_vec());
+        self.spelled.entry(spelled).or_default().insert(id.to_owned());
         for mention in affected {
             let claim = &mention.claim;
             let stated = self.listings.get_mut(claim).expect("a mention names a listing");
@@ -811,21 +852,10 @@ impl Observed {
             }
         }
         instants.retain(|(name, _, _)| !conflicting.iter().any(|c| c == name));
-        let mut word_group = String::from("\u{0}words ");
-        let mut at = 0;
-        for (_, span) in numerals {
-            if span.start < at {
-                continue;
-            }
-            if let Some(between) = text.get(at..span.start) {
-                word_group.push_str(between);
-            }
-            word_group.push('\u{0}');
-            at = span.end;
-        }
-        if let Some(rest) = text.get(at..) {
-            word_group.push_str(rest);
-        }
+        // A listing that names no tracked series is read with the others of its construction:
+        // System One's reading of the family, its declared terms and the coordinates it writes,
+        // the same at every instant the family lists.
+        let word_group = String::from("\u{0}construction");
         let tokens: Box<[Arc<str>]> = names(text)
             .chain(documents.iter().flat_map(|d| d.candidates.tokens.iter().map(String::as_str)))
             .collect::<BTreeSet<_>>()
@@ -835,11 +865,22 @@ impl Observed {
                 None => Arc::from(word),
             })
             .collect();
-        let mut attribution = Attribution::NoMatch;
+        // Each series a token writes, as its identifier or as that identifier's spelling. One
+        // names the listing's series; several are its candidates, which its recorded values
+        // choose among.
+        let mut written: BTreeSet<(&str, &[u8])> = BTreeSet::new();
         for token in &tokens {
-            for publisher in self.ids.get(token.as_ref()).into_iter().flatten() {
-                attribution.add(construction, token, publisher);
+            let exact = self.ids.get_key_value(token.as_ref()).map(|(id, _)| id.as_str());
+            let by_spelling = self.spelled.get(&spelling(token)).into_iter().flatten().map(String::as_str);
+            for id in exact.into_iter().chain(by_spelling) {
+                for publisher in self.ids.get(id).into_iter().flatten() {
+                    written.insert((id, publisher.as_slice()));
+                }
             }
+        }
+        let mut attribution = Attribution::NoMatch;
+        for (id, publisher) in written {
+            attribution.add(construction, id, publisher);
         }
         let mut wholes: BTreeSet<_> = numerals.iter().filter_map(|(q, _)| whole(q)).collect();
         let declared = wholes.len();
@@ -856,6 +897,14 @@ impl Observed {
                 .chain(documents.iter().flat_map(|d| &d.candidates.percentages).copied())
                 .collect(),
             tokens,
+            documents: {
+                let mut cited: Vec<String> = documents.iter()
+                    .flat_map(|d| d.spans.iter().map(|s| s.document.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+                    .collect();
+                cited.sort();
+                cited.dedup();
+                cited
+            },
             word_group: GroupKey(Arc::clone(construction), Arc::from(word_group)),
             attribution,
         };
@@ -970,8 +1019,8 @@ impl Observed {
     }
 
     /// The one term of its issuer's groups that the listing's own declaration binds, with the
-    /// series it names.
-    fn among_its_issuers(&self, stated: &Stated) -> Option<(Series, Term)> {
+    /// series it names. Tick-zero terms never borrow a determinate tie rule from another family.
+    fn among_its_issuers(&self, stated: &Stated) -> Option<(Series, PoolTerm)> {
         let series = stated.series()?.clone();
         let mut bound = self
             .pool_terms
@@ -1055,9 +1104,9 @@ impl Observed {
         if !evaluated {
             return false;
         }
-        let before = self.groups.get(&key).and_then(|g| g.reads.clone());
+        let before = self.groups.get(&key).map(|g| (g.reads.clone(), g.identified));
         self.refresh(&key);
-        before != self.groups.get(&key).and_then(|g| g.reads.clone())
+        before != self.groups.get(&key).map(|g| (g.reads.clone(), g.identified))
     }
 
     /// The fixing a listing's own group reads, as a name equal exactly where two listings'
@@ -1144,9 +1193,9 @@ impl Observed {
     pub fn settle(&mut self) -> Vec<ClaimKey> {
         let mut out = Vec::new();
         while let Some(key) = self.stale.first().cloned() {
-            let before = self.groups.get(&key).and_then(|g| g.reads.clone());
+            let before = self.groups.get(&key).map(|g| (g.reads.clone(), g.identified));
             self.search_again(&key);
-            let after = self.groups.get(&key).and_then(|g| g.reads.clone());
+            let after = self.groups.get(&key).map(|g| (g.reads.clone(), g.identified));
             if before != after {
                 out.extend(self.members.get(&key).into_iter().flatten().cloned());
             }
@@ -1154,9 +1203,9 @@ impl Observed {
         // Groups left with several windows, read again by their issuer's identified windows:
         // once each per settling, and a change they make waits for the next.
         for key in std::mem::take(&mut self.revisit) {
-            let before = self.groups.get(&key).and_then(|g| g.reads.clone());
+            let before = self.groups.get(&key).map(|g| (g.reads.clone(), g.identified));
             self.refresh(&key);
-            let after = self.groups.get(&key).and_then(|g| g.reads.clone());
+            let after = self.groups.get(&key).map(|g| (g.reads.clone(), g.identified));
             if before != after {
                 out.extend(self.members.get(&key).into_iter().flatten().cloned());
             }
@@ -1364,13 +1413,13 @@ impl Observed {
         }
         self.changed_pools.insert(pool.clone());
         let terms = self.pool_terms.entry(pool.clone()).or_default();
-        if let Some((_, term)) = &group.reads {
-            if let Some(n) = terms.get_mut(term) {
+        if let Some((_, (shape, rounding))) = &group.reads {
+            if let Some(n) = terms.get_mut(&(shape.clone(), rounding.map(|r| r.places))) {
                 *n -= 1;
             }
         }
-        if let Some((_, term)) = &now {
-            *terms.entry(term.clone()).or_default() += 1;
+        if let Some((_, (shape, rounding))) = &now {
+            *terms.entry((shape.clone(), rounding.map(|r| r.places))).or_default() += 1;
         }
         let shapes = self.identified.entry(pool.clone()).or_default();
         let mut moved = false;
@@ -1402,23 +1451,36 @@ impl Observed {
     pub fn term(&self, claim: &ClaimKey, reader_version: &str) -> Option<ReadFixing> {
         let stated = self.listings.get(claim)?;
         let own = self.groups.get(stated.group_key()).and_then(|g| g.reads.clone().map(|r| (g, r)));
-        let (series, (shape, places), basis) = match own {
+        let (series, (shape, rounding), basis) = match own {
             Some((group, (series, term))) => {
-                let how = if group.identified {
-                    "observation term reproducing the values recorded"
+                // Only a group whose own trials uniquely identified its series, window, and
+                // rounding earns `WallAuthority::Compiled` (certified Γ). A group that borrowed
+                // its window from its issuer's other families stays credal (`WallAuthority::Inferred`).
+                let basis = if group.identified {
+                    stated.compiled(
+                        reader_version,
+                        "observation term reproducing the values recorded",
+                        group.trials(&series, &term.0),
+                    )
                 } else {
-                    "observation term its issuer's groups read, among those reproducing the values recorded"
-                };
-                let basis = WallAuthority::Inferred {
-                    reader_version: reader_version.to_owned(),
-                    kind: format!("{how} for {}", stated.construction),
-                    pairs: group.trials(&series, &term.0),
-                    disagreements: 0,
+                    WallAuthority::Inferred {
+                        reader_version: reader_version.to_owned(),
+                        kind: format!(
+                            "observation term its issuer's groups read, among those reproducing the values recorded for {}",
+                            stated.construction
+                        ),
+                        pairs: group.trials(&series, &term.0),
+                        disagreements: 0,
+                    }
                 };
                 (series, term, Some(basis))
             }
             None => {
-                let (series, term) = self.among_its_issuers(stated)?;
+                let (series, (shape, places)) = self.among_its_issuers(stated)?;
+                let rounding = places.map(|places| FixingRounding {
+                    places,
+                    mode: NearestRule::TieOpen,
+                });
                 let basis = match self.tick_zero.get(&stated.pool) {
                     Some(&(pairs, disagreements)) if pairs > 0 => Some(WallAuthority::Inferred {
                         reader_version: reader_version.to_owned(),
@@ -1428,7 +1490,7 @@ impl Observed {
                     }),
                     Some(_) | None => None,
                 };
-                (series, term, basis)
+                (series, (shape, rounding), basis)
             }
         };
         let (_, end, _) = stated.instants.iter().find(|(n, _, _)| *n == shape.end)?;
@@ -1457,17 +1519,22 @@ impl Observed {
                 operators[0].params.insert(parameter(name), ParamValue::Scalar { value: proportion.clone() });
             }
         }
-        if let Some(places) = places {
+        if let Some(rounding) = rounding {
+            let mode: &[u8] = match rounding.mode {
+                NearestRule::TieOpen => b"nearest",
+                NearestRule::HalfUp => b"half_up",
+                NearestRule::HalfEven => b"half_even",
+            };
             operators.push(Operator {
                 op: (b"operator".to_vec(), b"round".to_vec()),
                 params: BTreeMap::from([
                     (
                         parameter(b"places"),
                         ParamValue::Scalar {
-                            value: Q::from_u64(u64::from(places)),
+                            value: Q::from_u64(u64::from(rounding.places)),
                         },
                     ),
-                    (parameter(b"mode"), named(b"nearest")),
+                    (parameter(b"mode"), named(mode)),
                 ]),
             });
         }
@@ -1637,7 +1704,7 @@ mod tests {
                 u64::try_from(close).unwrap() * 1_000_000,
             ), close)],
             wholes: BTreeSet::from([60]), percentages: BTreeSet::new(),
-            tokens: Box::default(), attribution: Attribution::NoMatch,
+            tokens: Box::default(), documents: Vec::new(), attribution: Attribution::NoMatch,
         };
         observed.listings.insert(claim.clone(), stated);
         let mut path = observed.paths.remove(&brti).unwrap();
@@ -1664,7 +1731,11 @@ mod tests {
                     let mean = observed.statistic(series, (close, close), &shape).unwrap();
                     for places in [None, Some(2)] {
                         if rounds_to(&mean, reported, places) {
-                            expected.push((series.clone(), (shape.clone(), places)));
+                            let r = places.map(|p| FixingRounding {
+                                places: p,
+                                mode: tie_mode(p, std::iter::once((&mean, reported))),
+                            });
+                            expected.push((series.clone(), (shape.clone(), r)));
                         }
                     }
                 }
@@ -1712,5 +1783,157 @@ mod tests {
         assert!(observed.statistic(&series, span, &shape) == Some(ratio(170_753_167, 3600)));
         observed.paths.get_mut(&series).expect("prices").remove(&1_797_227_940_000);
         assert!(observed.statistic(&series, span, &shape).is_none());
+    }
+
+    #[test]
+    fn recorded_half_cent_ties_identify_half_up_and_retract_on_conflict() {
+        let q = |s: &str| crate::quantity::quantity(s).expect("decimal");
+        let series = Series { publisher: b"cf benchmarks".to_vec(), id: "BRTI".into() };
+        let mut observed = Observed::default();
+        let make_window = |observed: &mut Observed, close_ms: i64, base: &str, last_tick: &str| {
+            let base_q = q(base);
+            let last_q = q(last_tick);
+            for i in 0..60i64 {
+                let ms = close_ms - 60_000 + i * MS_PER_S;
+                observed.record(series.clone(), ms, if i == 59 { &last_q } else { &base_q });
+            }
+            // Add a distinct tick at close_ms so (T-60, T] differs from [T-60, T).
+            observed.record(series.clone(), close_ms, &q("50000.00"));
+        };
+        let list = |observed: &mut Observed, code: &str, close_ms: i64| {
+            let claim = ClaimKey { registry: "kalshi market".into(), code: code.into() };
+            let key = GroupKey(Arc::new("btc-15m".into()), Arc::from("\u{0}series BRTI"));
+            let stated = Stated {
+                pool: "kalshi".into(),
+                construction: key.0.clone(),
+                word_group: GroupKey(key.0.clone(), Arc::from("\u{0}construction")),
+                instants: vec![(
+                    "close".into(),
+                    view::terms::utc_from_wall_ns(u64::try_from(close_ms).unwrap() * 1_000_000),
+                    close_ms,
+                )],
+                wholes: BTreeSet::from([60]),
+                percentages: BTreeSet::new(),
+                tokens: Box::default(),
+                documents: Vec::new(),
+                attribution: Attribution::Unique(Box::new((series.clone(), key))),
+            };
+            observed.listings.insert(claim.clone(), stated);
+            claim
+        };
+
+        // 1. Non-tie settlement identifies [T-60, T) with TieOpen (`nearest`), certified.
+        // 59 ticks of 43800.00 + 1 tick of 43800.59 => mean = 43800.009833... (refutes unrounded None,
+        // rounds to 43800.01 at 2 dp).
+        let t1 = 1_797_400_000_000_i64;
+        make_window(&mut observed, t1, "43800.00", "43800.59");
+        let c1 = list(&mut observed, "KXBTC15M-1", t1);
+        observed.determined(&c1, &q("43800.01"), 2);
+        let r1 = observed.term(&c1, "test").expect("compiled");
+        assert!(r1.basis.as_ref().is_some_and(WallAuthority::certified));
+        assert_eq!(
+            FixingRounding::split_fixing(&r1.fixing).unwrap().1,
+            Some(FixingRounding { places: 2, mode: NearestRule::TieOpen })
+        );
+
+        // 2. Real even-digit half-cent tie (43813.7850 -> 43813.79, refuting HalfEven & HalfDown)
+        // upgrades the group's mode to HalfUp automatically.
+        let t2 = 1_797_414_300_000_i64;
+        // 59 ticks of 43813.78 + 1 tick of 43814.08 => exact mean = 43813.7850.
+        make_window(&mut observed, t2, "43813.78", "43814.08");
+        let c2 = list(&mut observed, "KXBTC15M-2", t2);
+        assert!(observed.determined(&c2, &q("43813.79"), 2));
+        let r2 = observed.term(&c2, "test").expect("half_up");
+        assert!(r2.basis.as_ref().is_some_and(WallAuthority::certified));
+        assert_eq!(
+            FixingRounding::split_fixing(&r2.fixing).unwrap().1,
+            Some(FixingRounding { places: 2, mode: NearestRule::HalfUp })
+        );
+
+        // 3. Adversarial: a conflicting even-digit tie going down immediately retracts back to TieOpen.
+        let t3 = 1_797_415_200_000_i64;
+        make_window(&mut observed, t3, "44495.14", "44495.44");
+        let c3 = list(&mut observed, "KXBTC15M-3", t3);
+        assert!(observed.determined(&c3, &q("44495.14"), 2));
+        let r3 = observed.term(&c3, "test").expect("retracted to tie_open");
+        assert_eq!(
+            FixingRounding::split_fixing(&r3.fixing).unwrap().1,
+            Some(FixingRounding { places: 2, mode: NearestRule::TieOpen })
+        );
+
+        // 4. Symmetry check for tie_mode: even-down alone stays TieOpen (cannot separate HalfEven
+        // from HalfDown); adding odd-up uniquely identifies HalfEven.
+        let even_down = (q("43813.785"), q("43813.78"));
+        let odd_up = (q("42799.995"), q("42800.00"));
+        assert!(tie_mode(2, std::iter::once((&even_down.0, &even_down.1))) == NearestRule::TieOpen);
+        assert!(
+            tie_mode(2, [(&even_down.0, &even_down.1), (&odd_up.0, &odd_up.1)].into_iter())
+                == NearestRule::HalfEven
+        );
+    }
+
+    #[test]
+    fn flat_minute_borrowed_window_stays_inferred_never_certified() {
+        let q = |s: &str| crate::quantity::quantity(s).expect("decimal");
+        let mut observed = Observed::default();
+        // Identified 60s family for issuer "kalshi".
+        // 1 tick of 43000.00 + 59 ticks of 43001.19 => mean = 43001.170166... (refutes None, rounds to 43001.17).
+        let brti = Series { publisher: b"cf benchmarks".to_vec(), id: "BRTI".into() };
+        let t = 1_797_437_700_000_i64;
+        for i in 0..60i64 {
+            let v = if i == 0 { q("43000.00") } else { q("43001.19") };
+            observed.record(brti.clone(), t - 60_000 + i * MS_PER_S, &v);
+        }
+        observed.record(brti.clone(), t, &q("43100.00"));
+        let c_brti = ClaimKey { registry: "kalshi market".into(), code: "KXBTC-1".into() };
+        let k_brti = GroupKey(Arc::new("btc".into()), Arc::from("\u{0}series BRTI"));
+        observed.listings.insert(
+            c_brti.clone(),
+            Stated {
+                pool: "kalshi".into(),
+                construction: k_brti.0.clone(),
+                word_group: GroupKey(k_brti.0.clone(), Arc::from("\u{0}construction")),
+                instants: vec![("close".into(), view::terms::utc_from_wall_ns(u64::try_from(t).unwrap() * 1_000_000), t)],
+                wholes: BTreeSet::from([1, 60]),
+                percentages: BTreeSet::new(),
+                tokens: Box::default(),
+                documents: Vec::new(),
+                attribution: Attribution::Unique(Box::new((brti, k_brti))),
+            },
+        );
+        observed.determined(&c_brti, &q("43001.17"), 2);
+        assert!(observed.term(&c_brti, "test").expect("btc").basis.as_ref().is_some_and(WallAuthority::certified));
+
+        // Flat-minute Treasury yield where 1s and 60s both reproduce 4.85954: borrows issuer's
+        // 60s window, so basis MUST stay WallAuthority::Inferred (never certified Γ).
+        let ust = Series { publisher: b"pyth".to_vec(), id: "InterestRate.US10Y".into() };
+        let flat = q("4.85954");
+        for i in 0..=60i64 {
+            observed.record(ust.clone(), t - 60_000 + i * MS_PER_S, &flat);
+        }
+        let c_ust = ClaimKey { registry: "kalshi market".into(), code: "KX10YRRATE15M-1".into() };
+        let k_ust = GroupKey(Arc::new("ust10y".into()), Arc::from("\u{0}series InterestRate.US10Y"));
+        observed.listings.insert(
+            c_ust.clone(),
+            Stated {
+                pool: "kalshi".into(),
+                construction: k_ust.0.clone(),
+                word_group: GroupKey(k_ust.0.clone(), Arc::from("\u{0}construction")),
+                instants: vec![("close".into(), view::terms::utc_from_wall_ns(u64::try_from(t).unwrap() * 1_000_000), t)],
+                wholes: BTreeSet::from([1, 60]),
+                percentages: BTreeSet::new(),
+                tokens: Box::default(),
+                documents: Vec::new(),
+                attribution: Attribution::Unique(Box::new((ust, k_ust))),
+            },
+        );
+        observed.determined(&c_ust, &flat, 5);
+        observed.settle();
+        let read = observed.term(&c_ust, "test").expect("borrowed");
+        assert!(
+            matches!(read.basis, Some(WallAuthority::Inferred { .. })),
+            "borrowed flat-minute window must be Inferred, never Compiled/certified"
+        );
+        assert!(!read.basis.as_ref().is_some_and(WallAuthority::certified));
     }
 }
