@@ -247,9 +247,9 @@ fn serve(options: &Serve) -> Result<(), String> {
                 held.asked.push(Asked { request, stream, reply_to });
                 continue;
             }
-            let reply: factors::Reply = match route(&follower, request, Some(&*bodies)) {
+            let reply: factors::Reply = match route(&follower, &request, Some(&*bodies)) {
                 Ok(reply) => Box::new(move || reply),
-                Err(request) => match semantics.prepare(&request, cut, chain) {
+                Err(request) => match semantics.prepare(request, cut, chain) {
                     Ok(encode) => encode,
                     Err(why) => Box::new(move || CatalogReply::Unknown { cut, why }),
                 },
@@ -713,7 +713,11 @@ fn complete_issuers(view: &View) -> Vec<String> {
 
 /// A request answered from the catalog's view at its cut; `chain` is the publisher's chain
 /// through that cut, which a pin names.
-fn route(publisher: &Follower, request: CatalogRequest, read: Option<BlobRead<'_>>) -> Result<CatalogReply, CatalogRequest> {
+fn route<'a>(
+    publisher: &Follower,
+    request: &'a CatalogRequest,
+    read: Option<BlobRead<'_>>,
+) -> Result<CatalogReply, &'a CatalogRequest> {
     let view = publisher.view();
     // The session has proved every receipt before this cut was folded or belonged
     // elsewhere. The latter advance the answer's coverage without changing the chain.
@@ -723,7 +727,7 @@ fn route(publisher: &Follower, request: CatalogRequest, read: Option<BlobRead<'_
     };
     Ok(match request {
         CatalogRequest::Pin { origin, listing, .. } => {
-            match view.extract_pin_listing(&origin, &listing, chain, read) {
+            match view.extract_pin_listing(origin, listing, chain, read) {
                 Err(why) => CatalogReply::Unknown {
                     why: format!("its pin cannot be read whole: {why}"),
                     cut,
@@ -895,7 +899,7 @@ mod tests {
     };
 
     fn answer(publisher: &Follower, request: CatalogRequest, read: Option<view::BlobRead<'_>>) -> CatalogReply {
-        match super::route(publisher, request, read) {
+        match super::route(publisher, &request, read) {
             Ok(reply) => reply,
             Err(_) => panic!("expected a metadata request"),
         }
