@@ -1481,23 +1481,29 @@ impl View {
 
         // A reserve is released only for an order the desk holds one for, and a release is
         // revoked only while it stands: with neither in the account, nothing here can change.
-        let outstanding = self
-            .open_reserves
-            .keys()
-            .chain(self.committed_filled_loss.keys())
-            .any(|key| key.0 == origin && key.1 == account);
-        for (pool, ledger) in self
-            .accounts
-            .iter()
-            .filter(|((o, a, _), _)| o == origin && a == account)
+        let start = (origin.to_owned(), account.to_owned(), String::new());
+        let local = |key: &ReserveKey| key.0 == origin && key.1 == account;
+        let open = || self.open_reserves.range(start.clone()..)
+            .take_while(|(key, _)| local(key));
+        let outstanding = || open().map(|(key, _)| key).chain(
+            self.committed_filled_loss.range(start.clone()..)
+                .take_while(|(key, _)| local(key)).map(|(key, _)| key)
+        );
+        let has_outstanding = outstanding().next().is_some();
+        // One disposition may discharge many orders. Recheck each live
+        // release once, in history order, even if every reserve has closed.
+        let mut active = BTreeMap::<&AccountKey, BTreeSet<usize>>::new();
+        for (_, &i) in self.recoveries.active.range(start.clone()..)
+            .take_while(|(key, _)| local(key))
         {
-            if !outstanding
-                && !self
-                    .recoveries
-                    .history
-                    .iter()
-                    .any(|r| &r.pool == pool && r.retracted_at.is_none())
-            {
+            active.entry(&self.recoveries.history[i].pool).or_default().insert(i);
+        }
+        let first = (origin.to_owned(), account.to_owned(), (Vec::new(), Vec::new()));
+        for (pool, ledger) in self.accounts.range(first..)
+            .take_while(|((o, a, _), _)| o == origin && a == account)
+        {
+            let releases = active.get(pool);
+            if !has_outstanding && releases.is_none() {
                 continue;
             }
             // The partition the fold keeps stepped; where a record it has not read has arrived,
@@ -1510,13 +1516,10 @@ impl View {
             } else {
                 None
             };
-            for (i, r) in self
-                .recoveries
-                .history
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| &r.pool == pool && r.retracted_at.is_none())
-            {
+            let mut by_listing = BTreeMap::<&Key, Vec<&ClaimCash>>::new();
+            for &i in releases.into_iter().flatten() {
+                let r = &self.recoveries.history[i];
+                by_listing.entry(&r.listing).or_default().push(&r.cash);
                 if !ledger.conflicts.is_empty()
                     || r.clients
                         .iter()
@@ -1561,8 +1564,8 @@ impl View {
             // An order closes a reserve only while the desk holds one for it (`closed_group`),
             // so the orders read are those of the account's outstanding reserves, not every
             // order the venue ever stated in it.
-            for (key, reserve) in &self.open_reserves {
-                if key.0 != origin || key.1 != account || !self.recoveries.deleted_tickets.contains_key(key) {
+            for (key, reserve) in open() {
+                if !self.recoveries.deleted_tickets.contains_key(key) {
                     continue;
                 }
                 let Some(listing) = &reserve.listing else { continue };
@@ -1573,11 +1576,7 @@ impl View {
                     new.push(r);
                 }
             }
-            let mut unfilled: Vec<&OrderRecord> = self
-                .open_reserves
-                .keys()
-                .chain(self.committed_filled_loss.keys())
-                .filter(|key| key.0 == origin && key.1 == account)
+            let mut unfilled: Vec<&OrderRecord> = outstanding()
                 .filter_map(|key| {
                     let order = ledger.orders.get(self.posting_order(key)?)?;
                     let at_baseline = match self.recoveries.held_filled.get(key) {
@@ -1605,11 +1604,7 @@ impl View {
                 // A claim closes only while the desk holds a reserve for each of its orders
                 // (`closed_group`), so the claims read are those of the listings the account's
                 // outstanding reserves are on, not every claim the account ever had.
-                let listings: BTreeSet<Key> = self
-                    .open_reserves
-                    .keys()
-                    .chain(self.committed_filled_loss.keys())
-                    .filter(|key| key.0 == origin && key.1 == account)
+                let listings: BTreeSet<Key> = outstanding()
                     .filter_map(|key| ledger.orders.get(self.posting_order(key)?))
                     .map(|order| scoped_key(order.listing.id()))
                     .collect();
@@ -1629,10 +1624,8 @@ impl View {
                         }
                     }
                     let mut remaining_cash = cash.clone();
-                    let mut previous = self.recoveries.history.iter().filter(|r| {
-                        &r.pool == pool && r.listing == listing && r.retracted_at.is_none()
-                    });
-                    if !previous.all(|r| remaining_cash.exclude(&r.cash)) || remaining_cash.orders.is_empty() {
+                    let mut previous = by_listing.get(&listing).into_iter().flatten();
+                    if !previous.all(|cash| remaining_cash.exclude(cash)) || remaining_cash.orders.is_empty() {
                         continue;
                     }
                     let ids = remaining_cash.orders.keys().cloned().collect();
@@ -1645,10 +1638,7 @@ impl View {
             }
         }
         let mut repriced = Vec::new();
-        let start = (origin.to_owned(), account.to_owned(), String::new());
-        for (key, reserve) in self.open_reserves.range(start..)
-            .take_while(|(key, _)| key.0 == origin && key.1 == account)
-        {
+        for (key, reserve) in open() {
             if self.order_posting_closures.contains_key(key) {
                 continue;
             }
