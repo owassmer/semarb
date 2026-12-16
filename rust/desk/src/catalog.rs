@@ -77,6 +77,11 @@ impl Book {
         })
     }
 
+    /// Coverage already served, including any verified sparse tail.
+    pub fn published(&self) -> u64 {
+        self.published
+    }
+
     // Fixed-width prefix witness. Keep no per-request history. Every client
     // can resume independently until a publisher restart forces attachment.
     fn cursor(&self, next: u64, chain: [u8; 32], revision: u64) -> SemanticCursor {
