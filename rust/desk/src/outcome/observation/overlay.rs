@@ -119,8 +119,8 @@ impl Head {
         // scope, including on a failed intake or publication.
         // classified(measured_machine): amortize the worker handoff over a compact batch.
         const CHUNK: usize = 256;
-        // classified(measured_machine): on the 083936 burst this keeps
-        // both siblings busy with at most 8,192 queued observations.
+        // On the 083936 burst this kept both siblings busy.
+        // classified(measured_machine): at most 8,192 queued observations, 32 chunks of 256.
         const QUEUED: usize = 32;
         let (overlaid, batch) = std::thread::scope(|scope| {
             let mut inline = Some(&mut *self);
