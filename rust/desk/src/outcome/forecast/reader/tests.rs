@@ -1,5 +1,5 @@
 use super::*;
-use desk::outcome::forecast::{append, Basis, Issue, Model, Subject, CELLS};
+use crate::outcome::forecast::{append, Basis, Issue, Model, Subject, CELLS};
 use intake::{forecast::number, order_wire::format_ratio};
 use serde_json::{json, Value};
 use std::{fs, io::Write};
@@ -24,7 +24,7 @@ impl Fixture {
         ));
         let w = TapeWriter::open(&path, TapeConfig::unbounded()).unwrap();
         let data: Vec<Value> =
-            serde_json::from_str(include_str!("../../zstar-state/btc_pair.json")).unwrap();
+            serde_json::from_str(include_str!("../../../bin/zstar-state/btc_pair.json")).unwrap();
         let raw = data[0]["body"].as_str().unwrap();
         let body: Value = serde_json::from_str(raw).unwrap();
         let market = &body["markets"][0];
@@ -43,7 +43,7 @@ impl Fixture {
         w.close("read fixture").unwrap();
         drop(w);
         let model = Model {
-            tape: desk::source_epoch(&path).unwrap(),
+            tape: crate::source_epoch(&path).unwrap(),
             trained_through: 0,
             weights_sha256: tape::blob::sha256_bytes(raw.as_bytes()),
             prior_sha256: None,
@@ -76,11 +76,7 @@ impl Fixture {
     }
 
     fn open(&self) -> Reader {
-        let mut args = BTreeMap::from([(
-            "--zstar-reads".into(),
-            self.path.join("forecast").to_str().unwrap().to_owned(),
-        )]);
-        Reader::open(&self.path, &mut args).unwrap().unwrap()
+        Reader::open(&self.path, self.path.join("forecast"), None).unwrap()
     }
     fn writer(&self) -> File {
         File::options()
@@ -276,16 +272,7 @@ fn withdrawal_invalidates_just_the_dependent_calibration() -> Result<(), String>
     };
     let plan = f.path.join("design");
     fs::write(&plan, serde_json::to_vec(&design).map_err(reason)?).map_err(reason)?;
-    let open = || {
-        let mut args = BTreeMap::from([
-            (
-                "--zstar-reads".into(),
-                f.path.join("forecast").to_str().unwrap().into(),
-            ),
-            ("--zstar-design".into(), plan.to_str().unwrap().into()),
-        ]);
-        Reader::open(&f.path, &mut args).unwrap().unwrap()
-    };
+    let open = || Reader::open(&f.path, f.path.join("forecast"), Some(&plan)).unwrap();
     let mut reader = open();
     let mut w = f.writer();
     let issue = |n, listing: &[u8], limit: &str| {

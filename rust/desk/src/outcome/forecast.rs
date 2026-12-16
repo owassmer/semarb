@@ -14,6 +14,7 @@ use std::{io::Write, sync::Arc};
 use view::Key;
 
 pub mod calibration;
+pub mod reader;
 
 pub type Digest = [u8; 32];
 pub const CELLS: [(bool, bool); 4] = [(true, true), (true, false), (false, true), (false, false)];

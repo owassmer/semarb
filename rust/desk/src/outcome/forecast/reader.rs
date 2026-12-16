@@ -1,7 +1,7 @@
 //! Optional native forecasts. The receipt frontier is exclusive. Rows at
 //! a future frontier wait for it even when another writer's earlier row
 //! arrives later. Each decision cites the exact prefix it actually used.
-use desk::outcome::{
+use crate::outcome::{
     credal::{CredalSet, OrderRef},
     forecast::{
         calibration::{Calibration, Design, Stratum},
@@ -41,7 +41,7 @@ struct Batch {
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Citation {
+pub struct Citation {
     head: Digest,
     through: u64,
     end: u64,
@@ -51,7 +51,7 @@ pub(super) struct Citation {
     withdrawals: u64,
 }
 
-pub(super) struct Bound {
+pub struct Bound {
     pub order: OrderRef,
     pub constraints: CredalSet,
     pub until: u64,
@@ -63,7 +63,7 @@ pub(super) struct Bound {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Snapshot {
+pub struct Snapshot {
     pub citation: Option<Citation>,
     active: Vec<Arc<Bound>>,
 }
@@ -120,7 +120,7 @@ struct Ledger {
 impl Ledger {
     fn new(tape: &Path) -> Result<Self, String> {
         Ok(Self {
-            tape: desk::source_epoch(tape)?,
+            tape: crate::source_epoch(tape)?,
             store: BlobStore::new(tape.join("joint-order-evidence")),
             design: None,
             calibration: Calibration::default(),
@@ -351,7 +351,7 @@ impl Ledger {
     }
 }
 
-pub(super) struct Reader {
+pub struct Reader {
     input: BufReader<File>,
     path: PathBuf,
     offset: u64,
@@ -362,21 +362,15 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    pub fn open(
-        tape: &Path,
-        fields: &mut BTreeMap<String, String>,
-    ) -> Result<Option<Self>, String> {
-        let Some(path) = fields.remove("--zstar-reads").map(PathBuf::from) else {
-            return Ok(None);
-        };
+    pub fn open(tape: &Path, path: PathBuf, plan: Option<&Path>) -> Result<Self, String> {
         let input = BufReader::new(File::open(&path).map_err(reason)?);
         let mut ledger = Ledger::new(tape)?;
-        if let Some(plan) = fields.remove("--zstar-design") {
+        if let Some(plan) = plan {
             let bytes = std::fs::read(plan).map_err(reason)?;
             let id = ledger.store.put(&bytes).map_err(reason)?;
             ledger.authorize(tape, id, &bytes)?;
         }
-        Ok(Some(Self {
+        Ok(Self {
             input,
             path,
             offset: 0,
@@ -384,7 +378,7 @@ impl Reader {
             future: BTreeMap::new(),
             ledger,
             current: Snapshot::default(),
-        }))
+        })
     }
 
     // A crash can leave a complete future question in the spool. Re-read
@@ -580,7 +574,7 @@ impl Reader {
     }
 }
 
-pub(super) struct Replay {
+pub struct Replay {
     tape: PathBuf,
     ledger: Ledger,
     current: Snapshot,
@@ -637,7 +631,7 @@ impl Replay {
 
 /// Parsing, validation, calibration and fsync run on the spool reader.
 /// The ledger loop only exchanges immutable publications with it.
-pub(super) struct Live {
+pub struct Live {
     request: mpsc::SyncSender<u64>,
     answer: mpsc::Receiver<Result<Snapshot, String>>,
     current: Snapshot,
@@ -736,5 +730,4 @@ impl Live {
 }
 
 #[cfg(test)]
-#[path = "zstar/tests.rs"]
 mod tests;

@@ -1,7 +1,10 @@
 //! Recorded declarations, price ladder and settlements. The depth path is
 //! a counterfactual intervention on each declared ticker, never an own fill.
 use super::*;
-use desk::outcome::forecast::{Basis, Publication};
+use desk::outcome::forecast::{
+    reader::{Reader, Replay},
+    Basis, Publication,
+};
 use std::io::Read;
 
 type Test<T> = Result<T, Box<dyn std::error::Error>>;
@@ -35,9 +38,13 @@ fn with_orders(root: &Path) -> Test<(u64, u64)> {
                 return Err("expected a declaration".into());
             };
             let declaration: Value = serde_json::from_slice(&payload)?;
-            // Hold the displayed ladder past the horizon. A new snapshot
-            // would start a new epoch and rightfully censor the first trial.
-            for (frame, sequence, delay) in [(&book, 1, 1), (&change, 2, 1_000_000_002)] {
+            // First span a complete horizon, then reset the epoch while
+            // the next trials are still open. Only the first set can score.
+            for (frame, sequence, delay) in [
+                (&book, 1, 1),
+                (&change, 2, 1_000_000_002),
+                (&book, 3, 1_000_000_003),
+            ] {
                 let mut message = frame["payload"].clone();
                 message["msg"]["market_ticker"] = declaration["markets"][0]["ticker"].clone();
                 message["msg"]
@@ -94,6 +101,51 @@ fn publications(bytes: &[u8]) -> Test<Vec<Publication>> {
     Ok(result)
 }
 
+/// Consume the actual mixed scalar and joint spool through the reader
+/// used by decide. The comparison is against each exclusive decision
+/// frontier, including those with an outcome and no new question.
+fn consume(tape: &Path, spool: PathBuf, rows: &[Publication]) -> Test<()> {
+    let mut reader = Reader::open(tape, spool, None)?;
+    let mut replay = Replay::open(tape)?;
+    let first = rows.first().ok_or("no issues")?.evidence();
+    assert!(reader.poll(first)?.citation.is_none());
+    let mut counts = [0u64; 4];
+    for (i, row) in rows.iter().enumerate() {
+        let k = match row {
+            Publication::Issue(_) => 0,
+            Publication::Outcome { .. } => 1,
+            Publication::Censored { .. } => 2,
+            Publication::Retract { .. } => 3,
+        };
+        counts[k] += 1;
+        if rows
+            .get(i + 1)
+            .is_some_and(|next| next.evidence() == row.evidence())
+        {
+            continue;
+        }
+        let cut = row.evidence() + 1;
+        let cited = reader.poll(cut)?.citation.ok_or("no decision citation")?;
+        let history = serde_json::to_value(cited)?;
+        for (field, n) in ["questions", "outcomes", "censored", "withdrawals"]
+            .into_iter()
+            .zip(counts)
+        {
+            assert_eq!(history[field], n, "{field} count at {cut}");
+        }
+        let record = serde_json::json!({"zstar":{"history":history}});
+        assert!(replay.restore(&record, cut - 1).is_err());
+        assert!(
+            replay
+                .restore(&record, cut)?
+                .ok_or("missing restored history")?
+                .citation
+                == Some(cited)
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn joined_order_forecasts_equal_offline_through_repair() -> Test<()> {
     let root =
@@ -121,6 +173,13 @@ fn joined_order_forecasts_equal_offline_through_repair() -> Test<()> {
             .any(|r| matches!(r, Publication::Outcome { .. })),
         "no paired execution and payment evidence"
     );
+    assert!(
+        baseline
+            .iter()
+            .any(|r| matches!(r, Publication::Censored { .. })),
+        "book reset must censor pending observations"
+    );
+    consume(&tape, root.join("serve.reads"), &baseline)?;
     let capacity = ring_holding(&tape)?;
     fs::remove_dir_all(tape.join(intake::ops::DIR))?;
     split_stores(&tape, end, end)?;
@@ -157,6 +216,9 @@ fn joined_order_forecasts_equal_offline_through_repair() -> Test<()> {
         "repair changed a forecast"
     );
     let live = publications(&arrived)?;
+    for name in ["timely.reads", "repaired.reads"] {
+        consume(&tape, root.join(name), &live)?;
+    }
     assert_eq!(baseline.len(), live.len());
     for (mut a, b) in baseline.into_iter().zip(live) {
         if let (Publication::Issue(full), Publication::Issue(split)) = (&mut a, &b) {

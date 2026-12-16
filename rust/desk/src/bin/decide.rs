@@ -65,8 +65,7 @@ use view::{
     QuoteGuard, View,
 };
 
-#[path = "decide/zstar.rs"]
-mod zstar;
+use desk::outcome::forecast::reader as zstar;
 #[path = "decide/amounts.rs"]
 mod amounts;
 #[path = "decide/attachment.rs"]
@@ -2025,6 +2024,14 @@ fn options(args: &[String]) -> Result<BTreeMap<String, String>, String> {
     Ok(fields)
 }
 
+fn forecasts(tape: &Path, fields: &mut BTreeMap<String, String>) -> Result<Option<zstar::Reader>, String> {
+    let Some(path) = fields.remove("--zstar-reads") else {
+        return Ok(None);
+    };
+    let plan = fields.remove("--zstar-design").map(PathBuf::from);
+    zstar::Reader::open(tape, path.into(), plan.as_deref()).map(Some)
+}
+
 fn path(fields: &mut BTreeMap<String, String>, name: &str) -> Result<PathBuf, String> {
     fields
         .remove(name)
@@ -2570,7 +2577,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         Some(p) => PathBuf::from(p),
         None => report.with_extension("state.json"),
     };
-    let forecasts = zstar::Reader::open(&tape, &mut fields)?;
+    let forecasts = forecasts(&tape, &mut fields)?;
     if !fields.is_empty() {
         return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
     }
@@ -2988,7 +2995,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         Ok(values)
     }).transpose()?;
     let state_path = fields.remove("--state").map(PathBuf::from);
-    let mut zstar_tailer = zstar::Reader::open(&tape, &mut fields)?;
+    let mut zstar_tailer = forecasts(&tape, &mut fields)?;
     if !fields.is_empty() {
         return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
     }
