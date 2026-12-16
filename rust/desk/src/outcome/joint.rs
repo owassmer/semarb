@@ -33,6 +33,7 @@ mod laws;
 pub use laws::LawBook;
 pub(super) use laws::FillBlock;
 mod depth;
+pub(super) mod tranche;
 mod exposure;
 use exposure::ExposureIndex;
 pub use exposure::ExposureKey;

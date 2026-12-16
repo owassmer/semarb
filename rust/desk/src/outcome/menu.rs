@@ -275,6 +275,7 @@ struct BatchMemo {
 struct BatchContent {
     digest: [u8; 32],
     passive: Vec<usize>,
+    baskets: Vec<usize>,
 }
 
 pub(super) type BatchId = std::sync::Weak<Vec<Alternative>>;
@@ -360,16 +361,26 @@ impl Alternatives {
             h.update(b"semarb:ordered-alternatives:v1");
             h.update(self.len().to_le_bytes());
             let mut passive = Vec::new();
+            let mut baskets = Vec::new();
             for (i, alternative) in self.iter().enumerate() {
                 h.update(alternative.id());
+                if alternative.legs.len() > 1 && alternative.legs.iter().all(|leg|
+                    leg.mode.immediate() && leg.quote.is_none() && !leg.closing
+                ) {
+                    baskets.push(i);
+                }
                 if alternative.kind == ActKind::PassiveQuote
                     && matches!(alternative.legs.as_slice(), [leg] if !leg.mode.immediate())
                 {
                     passive.push(i);
                 }
             }
-            BatchContent { digest: h.finalize(), passive }
+            BatchContent { digest: h.finalize(), passive, baskets }
         })
+    }
+
+    pub(super) fn baskets(&self) -> &[usize] {
+        &self.content().baskets
     }
 
     pub(super) fn passive_quotes(&self) -> &[usize] {
@@ -377,7 +388,7 @@ impl Alternatives {
     }
 }
 
-fn compute_menu_id(
+pub(super) fn compute_menu_id(
     cut: u64,
     chain: &[u8; 32],
     numeraire: &Key,
@@ -1495,6 +1506,9 @@ impl Scoped {
             merge(build(&layout.jobs));
         }
         drop(markets);
+        // Structural scope reuse cannot retain a prior cut's buying power
+        // or outstanding reservations. Price any smaller tranche as its own act.
+        super::joint::tranche::offer(&mut menus, bankroll, &mut refusals)?;
         state.publish(&menus, at)?;
         state.worlds.retain_live()?;
         lap("scopes", &mut timing);

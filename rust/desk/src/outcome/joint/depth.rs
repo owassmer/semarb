@@ -33,6 +33,30 @@ fn invalid(reason: &str) -> ProposerError {
     ProposerError::InvalidInput(reason.to_owned())
 }
 
+pub(super) fn capacities(
+    inventory: &PortfolioInventory, reserved: &[RouteUse], proposed: &[RouteUse],
+) -> Result<(Vec<exact::liquidity::ResourceCapacity>, Vec<exact::liquidity::RouteCapacity>), ProposerError> {
+    // Segment IDs are local to the history of the depth index. Use
+    // first economic occurrence for a reproducible conflict witness.
+    let mut ids = BTreeSet::new();
+    let mut shared = BTreeSet::new();
+    let mut routes = Vec::new();
+    let mut resources = Vec::new();
+    for usage in proposed.iter().chain(reserved) {
+        if !ids.insert(usage.route_id) {
+            continue;
+        }
+        let route = inventory.route_capacity(usage.route_id)
+            .ok_or_else(|| invalid("missing execution route"))?;
+        if shared.insert(route.resource_id) {
+            resources.push(inventory.resource_capacity(route.resource_id)
+                .ok_or_else(|| invalid("missing depth resource"))?);
+        }
+        routes.push(route);
+    }
+    Ok((resources, routes))
+}
+
 impl Depth {
     pub(super) fn bind_until(
         scoped: &Scoped,
@@ -232,24 +256,7 @@ impl Depth {
         if proposed.is_empty() {
             return Ok(BTreeMap::new());
         }
-        // Segment IDs are local to the history of the depth index. Use
-        // first economic occurrence for a reproducible conflict witness.
-        let mut ids = BTreeSet::new();
-        let mut shared = BTreeSet::new();
-        let mut routes = Vec::new();
-        let mut resources = Vec::new();
-        for usage in proposed.iter().chain(reserved) {
-            if !ids.insert(usage.route_id) {
-                continue;
-            }
-            let route = self.inventory.route_capacity(usage.route_id)
-                .ok_or_else(|| invalid("missing execution route"))?;
-            if shared.insert(route.resource_id) {
-                resources.push(self.inventory.resource_capacity(route.resource_id)
-                    .ok_or_else(|| invalid("missing depth resource"))?);
-            }
-            routes.push(route);
-        }
+        let (resources, routes) = capacities(&self.inventory, reserved, &proposed)?;
         let (kind, index, excess) =
             match check_shared_liquidity(&resources, &routes, reserved, &proposed) {
                 Verdict::Established { .. } => return Ok(BTreeMap::new()),
