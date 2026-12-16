@@ -65,7 +65,15 @@ pub struct CachedUrlEntry {
     pub last_modified: Option<String>,
     pub content_type: Option<String>,
     pub last_checked_unix_ns: u64,
-    pub referrers: BTreeSet<(String, String)>,
+    // Only a successful receipt on this writer can authorize local reuse.
+    recorded_final_url: Option<String>,
+}
+
+// The fetcher needs only the edition metadata. Keep the reverse edges here
+// so adding one citation never copies all previous references to a document.
+struct CachedSource {
+    edition: CachedUrlEntry,
+    referrers: BTreeSet<(String, String)>,
 }
 
 /// Thread-safe, `BlobStore`-verified URL cache persisted alongside `<blob_dir>` so restarts resume
@@ -73,7 +81,7 @@ pub struct CachedUrlEntry {
 /// still re-validate via HTTP Conditional GET (`If-None-Match` / `If-Modified-Since`).
 pub struct GoverningUrlCache {
     path: PathBuf,
-    entries: Mutex<BTreeMap<String, CachedUrlEntry>>,
+    entries: Mutex<BTreeMap<String, CachedSource>>,
 }
 
 fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
@@ -101,7 +109,7 @@ impl GoverningUrlCache {
     /// entries whose blob file currently exists in `blobs` with exact `body_len`.
     pub fn load(blobs: &BlobStore) -> Self {
         let path = blobs.root().join(URL_CACHE_FILENAME);
-        let mut map: BTreeMap<String, CachedUrlEntry> = BTreeMap::new();
+        let mut map: BTreeMap<String, CachedSource> = BTreeMap::new();
         if let Ok(raw) = fs::read_to_string(&path) {
             for line in raw.lines() {
                 if line.is_empty() {
@@ -141,35 +149,28 @@ impl GoverningUrlCache {
                     .get("content_type")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                let mut referrers = match map.get(url) {
-                    Some(prev) if prev.sha256 == sha256 => prev.referrers.clone(),
-                    Some(_) | None => BTreeSet::new(),
-                };
-                if let (Some(ru), Some(rs)) = (
-                    v.get("referred_by_url").and_then(Value::as_str),
-                    v.get("referred_by_sha256_hex").and_then(Value::as_str),
-                ) {
-                    referrers.insert((ru.to_owned(), rs.to_owned()));
-                }
                 map.insert(
                     url.to_owned(),
-                    CachedUrlEntry {
-                        sha256,
-                        sha256_hex: sha_hex.to_owned(),
-                        body_len,
-                        content_hash_hex: content_hash_hex.to_owned(),
-                        etag,
-                        last_modified,
-                        content_type,
-                        last_checked_unix_ns,
-                        referrers,
+                    CachedSource {
+                        edition: CachedUrlEntry {
+                            sha256,
+                            sha256_hex: sha_hex.to_owned(),
+                            body_len,
+                            content_hash_hex: content_hash_hex.to_owned(),
+                            etag,
+                            last_modified,
+                            content_type,
+                            last_checked_unix_ns,
+                            recorded_final_url: None,
+                        },
+                        referrers: BTreeSet::new(),
                     },
                 );
             }
         }
         // Select the latest edition before checking storage. A missing current body
         // must never resurrect a superseded edition on restart.
-        map.retain(|_, entry| blobs.has_blob(&entry.sha256, Some(entry.body_len)));
+        map.retain(|_, entry| blobs.has_blob(&entry.edition.sha256, Some(entry.edition.body_len)));
         Self {
             path,
             entries: Mutex::new(map),
@@ -178,7 +179,7 @@ impl GoverningUrlCache {
 
     /// Verify outside the cache lock so unrelated issuers can progress during disk I/O.
     pub fn get_verified(&self, url: &str, blobs: &BlobStore) -> Option<CachedUrlEntry> {
-        let entry = self.entries.lock().expect("url cache mutex").get(url)?.clone();
+        let entry = self.entries.lock().expect("url cache mutex").get(url)?.edition.clone();
         match blobs.verify_blob(&entry.sha256, Some(entry.body_len)) {
             Ok(_) => Some(entry),
             Err(error) => {
@@ -193,6 +194,7 @@ impl GoverningUrlCache {
     pub fn record(
         &self,
         url: &str,
+        final_url: &str,
         sha256: [u8; 32],
         body_len: u64,
         content_hash_hex: String,
@@ -204,8 +206,8 @@ impl GoverningUrlCache {
     ) {
         let sha_hex = digest_hex(&sha256);
         let mut guard = self.entries.lock().expect("url cache mutex");
-        let mut referrers = match guard.get(url) {
-            Some(prev) if prev.sha256 == sha256 => prev.referrers.clone(),
+        let mut referrers = match guard.remove(url) {
+            Some(prev) if prev.edition.sha256 == sha256 => prev.referrers,
             Some(_) | None => BTreeSet::new(),
         };
         if let Some((ru, rs)) = referred_by {
@@ -213,15 +215,18 @@ impl GoverningUrlCache {
         }
         guard.insert(
             url.to_owned(),
-            CachedUrlEntry {
-                sha256,
-                sha256_hex: sha_hex.clone(),
-                body_len,
-                content_hash_hex: content_hash_hex.clone(),
-                etag: etag.clone(),
-                last_modified: last_modified.clone(),
-                content_type: content_type.clone(),
-                last_checked_unix_ns,
+            CachedSource {
+                edition: CachedUrlEntry {
+                    sha256,
+                    sha256_hex: sha_hex.clone(),
+                    body_len,
+                    content_hash_hex: content_hash_hex.clone(),
+                    etag: etag.clone(),
+                    last_modified: last_modified.clone(),
+                    content_type: content_type.clone(),
+                    last_checked_unix_ns,
+                    recorded_final_url: Some(final_url.to_owned()),
+                },
                 referrers,
             },
         );
@@ -269,13 +274,7 @@ impl GoverningUrlCache {
         Ok(())
     }
 
-    /// Update only `last_checked_unix_ns` in memory after a `304 Not Modified` validation.
-    pub fn touch_checked(&self, url: &str, now_ns: u64) {
-        let mut guard = self.entries.lock().expect("url cache mutex");
-        if let Some(entry) = guard.get_mut(url) {
-            entry.last_checked_unix_ns = now_ns;
-        }
-    }
+
 }
 
 /// Thread-safe deduplicated FIFO queue of governing URLs awaiting immediate acquisition.
@@ -867,7 +866,8 @@ fn append_governing_header_for_digest(
     etag: Option<&str>,
     content_type: Option<&str>,
     published_unix_ns: Option<u64>,
-    supersedes_sha256_hex: Option<&str>,
+    validation_status: Option<u16>,
+    previous_fetch_sha256_hex: Option<&str>,
     referred_by_url: Option<&str>,
     referred_by_sha256_hex: Option<&str>,
     writer: &TapeWriter,
@@ -889,8 +889,12 @@ fn append_governing_header_for_digest(
     if let Some(pub_ns) = published_unix_ns {
         obj.insert("published_unix_ns".to_owned(), json!(pub_ns));
     }
-    if let Some(sup) = supersedes_sha256_hex {
-        obj.insert("supersedes_sha256_hex".to_owned(), json!(sup));
+    if let Some(status) = validation_status {
+        obj.insert("validation_status".to_owned(), json!(status));
+    }
+    // Local retrieval order cannot prove issuer supersession.
+    if let Some(previous) = previous_fetch_sha256_hex {
+        obj.insert("previous_fetch_sha256_hex".to_owned(), json!(previous));
     }
     if let Some(ru) = referred_by_url {
         obj.insert("referred_by_url".to_owned(), json!(ru));
@@ -924,7 +928,7 @@ fn persist_blob_and_governing_header(
     final_url: &str,
     resp: &Response,
     body: &[u8],
-    supersedes_sha256_hex: Option<&str>,
+    previous_fetch_sha256_hex: Option<&str>,
     referred_by_url: Option<&str>,
     referred_by_sha256_hex: Option<&str>,
     writer: &TapeWriter,
@@ -952,12 +956,100 @@ fn persist_blob_and_governing_header(
         etag,
         content_type,
         published_unix_ns,
-        supersedes_sha256_hex,
+        None,
+        previous_fetch_sha256_hex,
         referred_by_url,
         referred_by_sha256_hex,
         writer,
     )?;
     Ok((digest, body_len))
+}
+
+impl GoverningUrlCache {
+    /// A conditional response can reuse the verified bytes, but the first
+    /// reference on a new tape still needs a permanent source receipt.
+    fn attach_verified(
+        &self,
+        stream_id: u64,
+        url: &str,
+        digest: &[u8; 32],
+        validated_url: Option<&str>,
+        referred_by: Option<(&str, &str)>,
+        writer: &TapeWriter,
+    ) -> Result<(), String> {
+        let mut entries = self.entries.lock().expect("url cache mutex");
+        let source = entries.get_mut(url).filter(|source| &source.edition.sha256 == digest)
+            .ok_or_else(|| format!("governing edition changed during validation of {url}"))?;
+        let entry = &mut source.edition;
+        let edge = referred_by.map(|(page, sha)| (page.to_owned(), sha.to_owned()));
+        if entry.recorded_final_url.is_none()
+            || edge.as_ref().is_some_and(|pair| !source.referrers.contains(pair))
+        {
+            let final_url = validated_url.or(entry.recorded_final_url.as_deref())
+                .ok_or_else(|| format!("unvalidated governing cache entry for {url}"))?;
+            append_governing_header_for_digest(
+                stream_id,
+                url,
+                final_url,
+                digest,
+                entry.body_len,
+                entry.etag.as_deref(),
+                entry.content_type.as_deref(),
+                entry.last_modified.as_deref().and_then(parse_http_date_unix_ns),
+                validated_url.map(|_| 304),
+                None,
+                referred_by.map(|(page, _)| page),
+                referred_by.map(|(_, sha)| sha),
+                writer,
+            )?;
+            entry.recorded_final_url = Some(final_url.to_owned());
+            source.referrers.extend(edge);
+        }
+        if validated_url.is_some() {
+            entry.last_checked_unix_ns = clock::now().wall_ns;
+        }
+        Ok(())
+    }
+}
+
+fn record_unavailable(
+    stream_id: u64,
+    url: &str,
+    final_url: &str,
+    status: u16,
+    referred_by: Option<(&str, &str)>,
+    cache: Option<&GoverningUrlCache>,
+    writer: &TapeWriter,
+) -> Result<(), String> {
+    if let Some(cache) = cache {
+        cache.unavailable(url)?;
+    }
+    let mut header = json!({
+        "source_url": url,
+        "final_url": final_url,
+        "status": status,
+        "detail": format!("HTTP {status}"),
+        "observed_unix_ns": clock::now().wall_ns,
+    });
+    if let Some((page, sha)) = referred_by {
+        header["referred_by_url"] = json!(page);
+        header["referred_by_sha256_hex"] = json!(sha);
+    }
+    writer
+        .append_with_class(
+            Record::Frame {
+                stream_id,
+                origin: "issuer".to_owned(),
+                channel: "http/governing".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: status,
+                payload: header.to_string().into_bytes(),
+            },
+            StorageClass::Permanent,
+        )
+        .map_err(|e| format!("tape write error: {e}"))?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -972,54 +1064,12 @@ fn fetch_and_record_governing_job_pooled(
     stop: &StopSignal,
 ) -> Result<(), String> {
     let cached = cache.and_then(|c| c.get_verified(&job.url, &writer.blob_store()));
-    if !job.force_recheck {
-        if let Some(ref entry) = cached {
-            match (
-                job.referred_by_url.as_deref(),
-                job.referred_by_sha256_hex.as_deref(),
-            ) {
-                (Some(ru), Some(rs)) => {
-                    if !entry.referrers.contains(&(ru.to_owned(), rs.to_owned())) {
-                        // Record the new referring-page edge against the already-verified blob
-                        // with zero redundant network transfer.
-                        append_governing_header_for_digest(
-                            stream_id,
-                            &job.url,
-                            &job.url,
-                            &entry.sha256,
-                            entry.body_len,
-                            entry.etag.as_deref(),
-                            entry.content_type.as_deref(),
-                            entry
-                                .last_modified
-                                .as_deref()
-                                .and_then(parse_http_date_unix_ns),
-                            None,
-                            Some(ru),
-                            Some(rs),
-                            writer,
-                        )?;
-                        if let Some(c) = cache {
-                            c.record(
-                                &job.url,
-                                entry.sha256,
-                                entry.body_len,
-                                entry.content_hash_hex.clone(),
-                                entry.etag.clone(),
-                                entry.last_modified.clone(),
-                                entry.content_type.clone(),
-                                entry.last_checked_unix_ns,
-                                Some((ru, rs)),
-                            );
-                        }
-                    }
-                    return Ok(());
-                }
-                _ => return Ok(()),
-            }
+    let ref_pair = job.referred_by_url.as_deref().zip(job.referred_by_sha256_hex.as_deref());
+    if let (Some(cache), Some(entry)) = (cache, &cached) {
+        if !job.force_recheck && entry.recorded_final_url.is_some() {
+            return cache.attach_verified(stream_id, &job.url, &entry.sha256, None, ref_pair, writer);
         }
     }
-
     let extra_headers = conditional_headers_from_cache(cached.as_ref());
     let gov_origin = match job.governor_origin.as_deref() {
         Some(o) if !o.is_empty() => o,
@@ -1037,49 +1087,21 @@ fn fetch_and_record_governing_job_pooled(
     )?;
 
     if resp.status == 304 {
-        if cached.is_none() || extra_headers.is_empty() {
+        let (Some(cache), Some(entry)) = (cache, cached.filter(|_| !extra_headers.is_empty())) else {
             return Err(format!("304 without a verified conditional request for {}", job.url));
-        }
-        if let Some(c) = cache {
-            c.touch_checked(&job.url, clock::now().wall_ns);
-        }
-        return Ok(());
+        };
+        return cache.attach_verified(
+            stream_id, &job.url, &entry.sha256, Some(&current_url), ref_pair, writer,
+        );
+    }
+
+    if resp.status == 404 || resp.status == 410 {
+        return record_unavailable(
+            stream_id, &job.url, &current_url, resp.status, ref_pair, cache, writer,
+        );
     }
 
     let observed_unix_ns = clock::now().wall_ns;
-    if resp.status == 404 || resp.status == 410 {
-        if let Some(cache) = cache {
-            cache.unavailable(&job.url)?;
-        }
-        let mut obj = serde_json::Map::new();
-        obj.insert("source_url".to_owned(), json!(job.url));
-        obj.insert("final_url".to_owned(), json!(current_url));
-        obj.insert("status".to_owned(), json!(resp.status));
-        obj.insert("detail".to_owned(), json!(format!("HTTP {}", resp.status)));
-        obj.insert("observed_unix_ns".to_owned(), json!(observed_unix_ns));
-        if let Some(ref ru) = job.referred_by_url {
-            obj.insert("referred_by_url".to_owned(), json!(ru));
-        }
-        if let Some(ref rs) = job.referred_by_sha256_hex {
-            obj.insert("referred_by_sha256_hex".to_owned(), json!(rs));
-        }
-        writer
-            .append_with_class(
-                Record::Frame {
-                    stream_id,
-                    origin: "issuer".to_owned(),
-                    channel: "http/governing".to_owned(),
-                    account: String::new(),
-                    direction: Direction::In,
-                    kind: resp.status,
-                    payload: Value::Object(obj).to_string().into_bytes(),
-                },
-                StorageClass::Permanent,
-            )
-            .map_err(|e| format!("tape write error: {e}"))?;
-        return Ok(());
-    }
-
     if resp.status != 200 {
         return Err(format!("HTTP {} for {current_url}", resp.status));
     }
@@ -1087,7 +1109,7 @@ fn fetch_and_record_governing_job_pooled(
     let body = gunzip_strict_body(&resp)?;
     let raw_sha = sha256_bytes(&body);
     let raw_sha_hex = digest_hex(&raw_sha);
-    let supersedes = match cached.as_ref() {
+    let previous_fetch = match cached.as_ref() {
         Some(prev) if prev.sha256_hex != raw_sha_hex => Some(prev.sha256_hex.as_str()),
         _ => None,
     };
@@ -1097,21 +1119,15 @@ fn fetch_and_record_governing_job_pooled(
         &current_url,
         &resp,
         &body,
-        supersedes,
+        previous_fetch,
         job.referred_by_url.as_deref(),
         job.referred_by_sha256_hex.as_deref(),
         writer,
     )?;
     if let Some(c) = cache {
-        let ref_pair = match (
-            job.referred_by_url.as_deref(),
-            job.referred_by_sha256_hex.as_deref(),
-        ) {
-            (Some(ru), Some(rs)) => Some((ru, rs)),
-            _ => None,
-        };
         c.record(
             &job.url,
+            &current_url,
             digest,
             body_len,
             raw_sha_hex,
@@ -1444,13 +1460,13 @@ fn run_governing_root_cycle(
                 // Freshness suppresses a transfer. The verified links must still be
                 // walked after restart, including work interrupted on the prior pass.
                 let fresh = cached.as_ref().filter(|entry| {
-                    depth > 0 && now_ns.checked_sub(entry.last_checked_unix_ns)
+                    entry.recorded_final_url.is_some() && depth > 0 && now_ns.checked_sub(entry.last_checked_unix_ns)
                         .is_some_and(|age| age < detail_refresh_ns)
                 });
                 let (final_url, body, page_sha_hex) = if let Some(entry) = fresh {
                     let bytes = writer.blob_store().get_verified(&entry.sha256)
                         .map_err(|e| format!("governing page {page_url}: {e:?}"))?;
-                    (page_url.clone(), bytes, entry.sha256_hex.clone())
+                    (entry.recorded_final_url.clone().expect("fresh page"), bytes, entry.sha256_hex.clone())
                 } else {
                     if pages > 0 && spec.min_interval_ms > 0 {
                         sleep_interruptible(u128::from(spec.min_interval_ms), stop);
@@ -1495,14 +1511,19 @@ fn run_governing_root_cycle(
                         return Ok(true);
                     }
                     if resp.status == 404 || resp.status == 410 {
+                        record_unavailable(
+                            gov_stream_id, &page_url, &final_url, resp.status, None, cache, writer,
+                        )?;
                         continue;
                     }
 
                     let (body, page_sha_hex): (Vec<u8>, String) = if resp.status == 304 {
-                        if let Some(c) = cache {
-                            c.touch_checked(&page_url, clock::now().wall_ns);
-                        }
-                        let entry = cached.as_ref().ok_or_else(|| format!("304 without governing evidence for {page_url}"))?;
+                        let (Some(cache), Some(entry)) = (cache, cached.as_ref().filter(|_| !cond_headers.is_empty())) else {
+                            return Err(format!("304 without verified conditional request for {page_url}"));
+                        };
+                        cache.attach_verified(
+                            gov_stream_id, &page_url, &entry.sha256, Some(&final_url), None, writer,
+                        )?;
                         let bytes = writer.blob_store().get_verified(&entry.sha256)
                             .map_err(|e| format!("governing page {page_url}: {e:?}"))?;
                         (bytes, entry.sha256_hex.clone())
@@ -1511,7 +1532,7 @@ fn run_governing_root_cycle(
                         let stripped = codec::sources::strip_html_scripts(&body);
                         let content_hash_hex = digest_hex(&sha256_bytes(&stripped));
                         let unchanged_content = match cached.as_ref() {
-                            Some(prev) => prev.content_hash_hex == content_hash_hex,
+                            Some(prev) => prev.recorded_final_url.is_some() && prev.content_hash_hex == content_hash_hex,
                             None => false,
                         };
                         let sha_hex = if unchanged_content {
@@ -1519,6 +1540,7 @@ fn run_governing_root_cycle(
                             if let Some(c) = cache {
                                 c.record(
                                     &page_url,
+                                    &final_url,
                                     prev.sha256,
                                     prev.body_len,
                                     content_hash_hex,
@@ -1537,14 +1559,16 @@ fn run_governing_root_cycle(
                             }
                             prev.sha256_hex.clone()
                         } else {
-                            let supersedes = cached.as_ref().map(|prev| prev.sha256_hex.as_str());
+                            let previous_fetch = cached.as_ref()
+                                .filter(|prev| prev.sha256 != sha256_bytes(&body))
+                                .map(|prev| prev.sha256_hex.as_str());
                             let (digest, body_len) = persist_blob_and_governing_header(
                                 gov_stream_id,
                                 &page_url,
                                 &final_url,
                                 &resp,
                                 &body,
-                                supersedes,
+                                previous_fetch,
                                 None,
                                 None,
                                 writer,
@@ -1553,6 +1577,7 @@ fn run_governing_root_cycle(
                             if let Some(c) = cache {
                                 c.record(
                                     &page_url,
+                                    &final_url,
                                     digest,
                                     body_len,
                                     content_hash_hex,
@@ -1744,7 +1769,7 @@ pub fn run_governing_fetcher(
             } else {
                 let now = clock::now().wall_ns;
                 let checked = match cache.entries.lock().expect("url cache mutex").get(&job.url) {
-                    Some(entry) => entry.last_checked_unix_ns.min(now),
+                    Some(entry) => entry.edition.last_checked_unix_ns.min(now),
                     None => now,
                 };
                 queue.schedule(&job, checked);
@@ -2899,7 +2924,7 @@ mod tests {
         assert_eq!(writer.next_seq().0, 13, "script-only ray change must not emit spurious revisions");
 
         // Pass 4: Mutable status flips Certified -> Stayed + new stay_order.pdf ->
-        // emits new detail revision (with supersedes_sha256_hex) + fetches stay_order.pdf + two retained links + one summary.
+        // emits new detail revision (with previous_fetch_sha256_hex) + fetches stay_order.pdf + two retained links + one summary.
         phase.store(4, Ordering::SeqCst);
         assert!(
             !run_governing_root_cycle(
@@ -2934,7 +2959,7 @@ mod tests {
         );
         let stay_url = format!("https://localhost:{port}/filings/orgrules/stay_order.pdf");
         let mut ref_by_url: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
-        let mut d100_supersedes: Option<String> = None;
+        let mut d100_previous_fetch: Option<String> = None;
 
         while let Some(env) = reader.read_next().expect("read") {
             let out = fold.take(&env);
@@ -2956,8 +2981,9 @@ mod tests {
                         ref_by_url.entry(su.to_owned()).or_default().insert((ru.to_owned(), rs.to_owned()));
                     }
                     if v.get("source_url").and_then(Value::as_str) == Some(d100_url.as_str()) {
-                        if let Some(sup) = v.get("supersedes_sha256_hex").and_then(Value::as_str) {
-                            d100_supersedes = Some(sup.to_owned());
+                        assert!(v.get("supersedes_sha256_hex").is_none());
+                        if let Some(sup) = v.get("previous_fetch_sha256_hex").and_then(Value::as_str) {
+                            d100_previous_fetch = Some(sup.to_owned());
                         }
                     }
                 }
@@ -2982,7 +3008,7 @@ mod tests {
             a.copy_from_slice(d100_lin.revisions[1].version.digest.bytes());
             a
         });
-        assert_eq!(d100_supersedes.as_deref(), Some(v1_hex.as_str()));
+        assert_eq!(d100_previous_fetch.as_deref(), Some(v1_hex.as_str()));
         let both = BTreeSet::from([
             (d100_url.clone(), v1_hex),
             (d100_url.clone(), v2_hex.clone()),
@@ -3006,7 +3032,8 @@ mod tests {
             blobs.get_verified(&xlsx_entry.sha256).expect("xlsx bytes"),
             b"PK-XLSX-EXHIBIT-BYTES"
         );
-        assert_eq!(xlsx_entry.referrers, both);
+        assert_eq!(cache.entries.lock().expect("cache")[&xlsx_url].referrers, both);
+        assert!(reloaded.entries.lock().expect("cache")[&xlsx_url].referrers.is_empty());
         let path = blobs.path_for(&xlsx_entry.sha256);
         std::fs::write(&path, b"XX-XLSX-EXHIBIT-BYTES").expect("same-length corruption");
         assert!(reloaded.get_verified(&xlsx_url, &blobs).is_none());
@@ -3020,6 +3047,95 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restarted_writer_revalidates_the_body_once_and_fetch_order_cannot_resolve_a_rival() {
+        let dir = std::env::temp_dir().join(format!(
+            "semarb-governing-restart-{}-{}", std::process::id(), clock::now().monotonic_ns
+        ));
+        let original = include_bytes!("../../../rows/evidence/sources/e64e28d630bcfa0a87b766ed275ade18b6542f16f77b48814690d590340f64d6.pdf");
+        let rival = include_bytes!("../../../rows/evidence/sources/710608ce3ce35b339267bb4a666066744c7635f99322f12cb74dff82984f2236.pdf");
+        let cert = generate_simple_self_signed(vec!["localhost".to_owned()]).expect("rcgen");
+        let cert_der = cert.cert.der().to_vec();
+        let key_der = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+        let server_cfg = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.cert.der().clone()], key_der)
+                .expect("server tls"),
+        );
+        let trust = Arc::new(TrustStore::from_der_roots(&[cert_der]).expect("trust"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (tcp, _) = listener.accept().expect("accept");
+                let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("srv conn");
+                let mut tls = StreamOwned::new(conn, tcp);
+                let mut buf = [0u8; 4096];
+                let n = tls.read(&mut buf).expect("request");
+                assert!(String::from_utf8_lossy(&buf[..n]).lines().any(|line| {
+                    line.eq_ignore_ascii_case("If-None-Match: \"original\"")
+                }));
+                if attempt == 0 {
+                    tls.write_all(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n")
+                        .expect("revalidate");
+                } else {
+                    write!(tls, "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", rival.len()).expect("headers");
+                    tls.write_all(rival).expect("rival");
+                }
+                tls.flush().expect("flush");
+            }
+        });
+        let url = format!("https://localhost:{port}/terms.pdf");
+        let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("writer");
+        let blobs = writer.blob_store();
+        let sha = blobs.put(original).expect("original");
+        GoverningUrlCache::load(&blobs).record(
+            &url, &url, sha, u64::try_from(original.len()).expect("length"), digest_hex(&sha),
+            Some("\"original\"".into()), None, Some("application/pdf".into()), 1, None,
+        );
+        let cache = GoverningUrlCache::load(&blobs);
+        let gov = RateGovernor::new();
+        let stop = StopSignal::new();
+        let mut pool = BTreeMap::new();
+        for force_recheck in [false, false, true] {
+            let job = GoverningFetchJob {
+                url: url.clone(), referred_by_url: None, referred_by_sha256_hex: None,
+                governor_origin: None, force_recheck,
+            };
+            fetch_and_record_governing_job_pooled(
+                77, &job, &writer, &gov, &trust, &mut pool, Some(&cache), &stop,
+            ).expect("governing acquisition");
+        }
+        srv.join().expect("server");
+        writer.close("done").expect("close");
+        let mut reader = TapeReader::open(&dir).expect("reader");
+        let mut fold = Fold::with_blob_store(blobs).with_codecs(codec::declared().expect("codecs"));
+        let source = Source::of(Scoped::of(b"url", url.as_bytes()));
+        let mut receipts = 0;
+        while let Some(env) = reader.read_next().expect("read") {
+            assert!(fold.take(&env).decode_error.is_none());
+            if let Record::Frame { payload, .. } = &env.record {
+                let header: Value = serde_json::from_slice(payload).expect("header");
+                let lineage = fold.view().source_lineage(&source).expect("lineage");
+                receipts += 1;
+                assert!(header.get("supersedes_sha256_hex").is_none());
+                if receipts == 1 {
+                    assert_eq!(header["validation_status"], 304);
+                    let active = lineage.active().expect("verified");
+                    assert!(active.body_stored);
+                    assert_eq!(active.version.digest.bytes(), &sha);
+                } else {
+                    assert_eq!(header["previous_fetch_sha256_hex"], digest_hex(&sha));
+                    assert_eq!(lineage.revisions.len(), 2);
+                    assert!(lineage.active().is_none());
+                }
+            }
+        }
+        assert_eq!(receipts, 2);
+        fs::remove_dir_all(dir).expect("cleanup");
     }
 
     #[test]
@@ -3040,6 +3156,7 @@ mod tests {
                 for j in 0..25usize {
                     let url = format!("https://example.test/doc/{t}/{j}.pdf");
                     c.record(
+                        &url,
                         &url,
                         sha,
                         16,
