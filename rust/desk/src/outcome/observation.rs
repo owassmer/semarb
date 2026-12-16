@@ -51,11 +51,12 @@ use reading::{
         egraph::{LoweredClaim, LoweredJointRelation, WallAuthority},
     },
 };
-use sha2::Digest;
+use sha2_checkpoint::Digest;
 use std::collections::BTreeMap;
 use view::encoding::Encoded;
 use view::{scoped_key, terms::Fixing, Event, Key};
 
+mod checkpoint;
 mod commitment;
 mod delta;
 mod drivers;
@@ -1317,9 +1318,23 @@ fn statistic(label: &str) -> Option<Statistic> {
     })
 }
 
+/// A frozen decision read. The tally retains exclusive ownership of training.
+pub struct PricingSnapshot(Head);
+
+impl std::ops::Deref for PricingSnapshot {
+    type Target = Head;
+
+    fn deref(&self) -> &Head {
+        &self.0
+    }
+}
+
 /// The observation head.
 #[derive(Clone)]
 pub struct Head {
+    // Immutable decision projections deliberately omit open training trials.
+    // Even a clone of such a read cannot become a recovery authority.
+    pricing_only: bool,
     commitment: commitment::Commitment,
     outputs: maintenance::Engine,
     signals: maintenance::Signals,
@@ -1332,7 +1347,7 @@ pub struct Head {
     pending: Vec<(Series, Program, Q)>,
     pub agreement: BTreeMap<(Series, i64, Closure), Agreement>,
     pub strata: BTreeMap<(Series, i64, Closure, u32, i64), Stratum>,
-    evidence: sha2::Sha256,
+    evidence: sha2_checkpoint::Sha256,
     encoding: Vec<u8>,
     units: BTreeMap<Series, exact::unit::UnitSpec>,
     incompatible: std::collections::BTreeSet<Series>,
@@ -1345,6 +1360,7 @@ impl Head {
     /// half for publication forecasts and half for adaptive relationship discovery.
     pub fn new(risk: &Q) -> Self {
         Self {
+            pricing_only: false,
             commitment: Default::default(),
             outputs: maintenance::Engine::default(),
             signals: maintenance::Signals::default(),
@@ -1355,7 +1371,7 @@ impl Head {
             pending: Vec::new(),
             agreement: BTreeMap::new(),
             strata: BTreeMap::new(),
-            evidence: sha2::Sha256::new(),
+            evidence: sha2_checkpoint::Sha256::new(),
             encoding: Vec::new(),
             units: BTreeMap::new(),
             incompatible: std::collections::BTreeSet::new(),
@@ -1565,25 +1581,30 @@ impl Head {
         })
     }
 
-    /// Snapshot of recorded paths and calibration state for passing off the tally thread.
+    /// Complete fork for an independent continuation of the evidence path.
     pub fn snapshot(&self) -> Self {
-        Self {
+        self.clone()
+    }
+
+    pub fn pricing_snapshot(&self) -> PricingSnapshot {
+        PricingSnapshot(Self {
+            pricing_only: true,
             commitment: self.commitment.clone(),
             outputs: self.outputs.clone(),
             signals: self.signals.clone(),
             plans: self.plans.clone(),
-            public: self.public.clone(),
-            anchors: self.anchors.clone(),
+            public: self.public.pricing_snapshot(),
             paths: self.paths.clone(),
-            pending: self.pending.clone(),
             agreement: self.agreement.clone(),
-            strata: self.strata.clone(),
             evidence: self.evidence.clone(),
-            encoding: Vec::new(),
             units: self.units.clone(),
             incompatible: self.incompatible.clone(),
             risk: self.risk,
-        }
+            anchors: Default::default(),
+            pending: Vec::new(),
+            strata: BTreeMap::new(),
+            encoding: Vec::new(),
+        })
     }
 
     /// A digest of the head's recorded paths and measurement counts for deterministic replay.

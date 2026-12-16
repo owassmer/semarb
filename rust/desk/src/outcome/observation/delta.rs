@@ -22,6 +22,7 @@ pub struct ForecastOutput {
 }
 
 pub struct ForecastDelta {
+    deadlines: (Option<u64>, Option<u64>),
     pub replacements: BTreeMap<SegmentId, Arc<[CredalLaw]>>,
     pub removed: BTreeSet<SegmentId>,
     segments: Arc<Segments>,
@@ -34,6 +35,12 @@ pub struct ForecastDelta {
 }
 
 impl ForecastDelta {
+    /// Earliest monotonic guard withdrawal and UTC price change, both
+    /// in nanoseconds. The owning cut must be reissued at either boundary.
+    pub fn next_deadline(&self) -> (Option<u64>, Option<u64>) {
+        self.deadlines
+    }
+
     pub fn law_count(&self) -> usize {
         self.law_count
     }
@@ -209,6 +216,7 @@ impl Publisher {
         updates: BTreeMap<SegmentId, Option<Block>>,
         reset: bool,
         mut refusals: Counts,
+        deadlines: (Option<u64>, Option<u64>),
     ) -> Result<Forecast, Refusal> {
         let parent = (!reset).then_some(self.revision);
         self.revision = self
@@ -390,6 +398,7 @@ impl Publisher {
         }
         count(&mut refusals, &self.refusals, true);
         let delta = ForecastDelta {
+            deadlines,
             parent,
             revision: self.revision,
             changed,
