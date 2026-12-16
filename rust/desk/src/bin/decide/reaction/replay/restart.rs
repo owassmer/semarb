@@ -181,3 +181,76 @@ fn only_finality_survives_a_relisted_socket_after_restart() {
         }
     }
 }
+
+// On the 075603 tape the reader saw 19911/62 before consuming the
+// 17070/65 publication on the same instrument. Retain that interleaving
+// with the public snapshot, without copying account data into fixtures.
+#[test]
+fn overlapping_sockets_keep_the_intervening_run_and_the_read_ahead_book() {
+    use market::{Coordinate, Drain, Run};
+    let path = Scratch(std::env::temp_dir().join(format!(
+        "decide-interleave-{}-{}", std::process::id(), tape::clock::now().monotonic_ns,
+    )));
+    let writer = TapeWriter::open(&path.0, TapeConfig::unbounded()).unwrap();
+    let mut rows = vec![writer.append(Record::Began {
+        run_id: 1, monotonic_clock: "test".into(), binary_sha256: [0; 32],
+    }).unwrap()];
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    for frame in intake::provenance::load_source_bundle(&sources).unwrap().frames {
+        rows.push(writer.append(Record::Frame {
+            origin: frame.origin, channel: frame.channel, stream_id: 0,
+            account: String::new(), direction: Direction::In, kind: 200, payload: frame.payload,
+        }).unwrap());
+    }
+    let fixture = include_bytes!("../../../../../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json");
+    let mut payload: Value = serde_json::from_slice(fixture).unwrap();
+    let mut append = |stream_id, seq: u64| {
+        payload["sequence_num"] = seq.into();
+        let env = writer.append(Record::Frame {
+            origin: "coinbase".into(), channel: "ws/advanced".into(),
+            stream_id, account: String::new(), direction: Direction::In, kind: 1,
+            payload: serde_json::to_vec(&payload).unwrap(),
+        }).unwrap();
+        let receipt = env.seq.0;
+        rows.push(env);
+        receipt
+    };
+    let first = append(62, 0);
+    let intervening = append(65, 0);
+    let ahead = append(62, 1);
+    writer.flush().unwrap();
+    let start = Drain {
+        cut: first, end: 1, runs: vec![Run(first, 62, 1)],
+        reads: vec![Coordinate(7, ahead, 62)], read_digest: String::new(),
+        change_digest: Some(String::new()), depth_pages: 1,
+    };
+    let finish = Drain {
+        end: 3, runs: vec![Run(intervening, 65, 1), Run(ahead, 62, 1)],
+        depth_pages: 2, ..start.clone()
+    };
+    let cited = serde_json::json!({
+        "run":1, "begin":0, "end":3, "wall_ns":1, "monotonic_ns":1,
+        "schedule":[start,finish], "observations":"", "gaps":[]
+    });
+    let mut tally = Tally::reconstruct(desk::tape_bodies(writer.blob_store())).unwrap();
+    let mut split = Split::open(&path.0, 1, std::iter::once((first, &cited))).unwrap();
+    for row in rows.iter().take_while(|row| row.seq.0 < first) {
+        split.take(row, &mut tally).unwrap();
+    }
+    split.replay_drain(&start).unwrap();
+    let source = &mut split.overlay.feed.source;
+    assert!(source.replay_books(Vec::new()).is_err());
+    let first_read = source.overlay(split.follower.market_mut(), |_| {}).unwrap();
+    assert_eq!(first_read.runs, start.runs);
+    assert_eq!(first_read.reads.len(), 1);
+    assert_eq!(first_read.reads[0].receipt, ahead);
+    split.replay_drain(&finish).unwrap();
+    let source = &mut split.overlay.feed.source;
+    let second_read = source.overlay(split.follower.market_mut(), |_| {}).unwrap();
+    assert_eq!(second_read.runs, finish.runs);
+    assert_eq!(second_read.reads, first_read.reads);
+    source.replay_books(vec![(7, CellRead::default())]).unwrap();
+    assert!(source.overlay(split.follower.market_mut(), |_| {}).is_err());
+    source.replay_books(Vec::new()).unwrap();
+    assert!(source.overlay(split.follower.market_mut(), |_| {}).is_ok());
+}

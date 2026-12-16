@@ -18,6 +18,8 @@ use tape::{
     },
 };
 
+#[path = "replay/witness.rs"]
+mod witness;
 #[path = "replay/marks.rs"]
 mod marks;
 #[path = "replay/recover.rs"]
@@ -162,6 +164,7 @@ pub(crate) struct Split {
     schedule: VecDeque<VecDeque<market::Drain>>,
     // A lower tape sequence on another socket can be delivered later.
     // Never let that frame mutate a depth cell before its recorded drain.
+    witness: witness::Witnesses,
     scheduled: BTreeSet<(u64, u64)>,
     deferred: BTreeMap<u64, Envelope>,
     // A later frame with no changes can still advance a socket decoder.
@@ -186,6 +189,7 @@ impl Split {
         run: u64,
         reads: impl Iterator<Item = (u64, &'a Value)>,
     ) -> Result<Self, String> {
+        let mut witness = witness::Witnesses::default();
         let mut schedule = VecDeque::new();
         let mut scheduled = BTreeSet::new();
         let mut remaining = BTreeMap::new();
@@ -205,6 +209,7 @@ impl Split {
                 return Err(format!("market cursor mismatch at {cursor}"));
             }
             for drain in &read.schedule {
+                witness.plan(drain);
                 if drain.cut < previous || drain.cut > cut {
                     return Err(format!("market drain outside custody interval at {cut}"));
                 }
@@ -263,6 +268,7 @@ impl Split {
             .map_err(|e| e.to_string())?;
         Ok(Self {
             schedule,
+            witness,
             scheduled,
             deferred: BTreeMap::new(),
             blocked: BTreeMap::new(),
@@ -303,6 +309,7 @@ impl Split {
                 self.overlay = Overlay::open(&self.publisher, *run_id, self.entries)?;
                 let _ = self.follower.market_mut().retire_all();
                 tally.reset_market = true;
+                self.witness.reset()?;
                 self.pending.clear();
                 self.blocked.clear();
                 self.deferred.clear();
@@ -346,11 +353,7 @@ impl Split {
             // publication can be drained by the independent strategic read.
             // An uncited frame may still establish a later read's depth.
             let key = (made.receipt, made.stream_id);
-            let Some(left) = self.remaining.get_mut(&key) else { continue };
-            *left -= 1;
-            if *left == 0 {
-                self.remaining.remove(&key);
-            }
+            let cited = self.remaining.contains_key(&key);
             // A later socket write can precede the strategic drain. Keep the
             // decoder's own ladder for each occurrence through reordering.
             let mut images = Images::default();
@@ -359,11 +362,20 @@ impl Split {
             for (i, entry) in self.scratch.iter().enumerate() {
                 if let Change::Book { slot, cell_seq, .. } = entry.change {
                     self.overlay.decoded.book_image(entry, &mut depth).map_err(|e| e.to_string())?;
+                    self.witness.pin(slot, &depth);
                     images.push(i, slot, cell_seq, &depth.as_book());
                 } else if entry.change.has_value() {
                     self.overlay.decoded.value_image(entry, &mut exact).map_err(|e| e.to_string())?;
                     images.push_value(i, &entry.change, &exact);
                 }
+            }
+            if !cited {
+                continue;
+            }
+            let left = self.remaining.get_mut(&key).ok_or("missing planned publication")?;
+            *left -= 1;
+            if *left == 0 {
+                self.remaining.remove(&key);
             }
             let changes = self.scratch.iter().map(|entry| entry.change).collect();
             self.pending
@@ -446,7 +458,7 @@ impl Split {
         Ok(())
     }
 
-    fn deliver(&mut self, run: market::Run) -> Result<(), String> {
+    fn regenerate(&mut self, run: market::Run) -> Result<Publication, String> {
         let market::Run(receipt, stream, count) = run;
         let key = (receipt, stream);
         self.release(receipt, stream)?;
@@ -462,7 +474,7 @@ impl Split {
             })?;
         }
         let runs = self.pending.get_mut(&key).ok_or("missing market run")?;
-        let (made, changes, mut images) = runs.pop_front().ok_or("consumed market run")?;
+        let (made, changes, images) = runs.pop_front().ok_or("consumed market run")?;
         if runs.is_empty() {
             self.pending.remove(&key);
         }
@@ -471,6 +483,12 @@ impl Split {
                 "market width differs at receipt {receipt} stream {stream}"
             ));
         }
+        Ok((made, changes, images))
+    }
+
+    #[cfg(test)]
+    fn deliver(&mut self, run: market::Run) -> Result<(), String> {
+        let (made, changes, mut images) = self.regenerate(run)?;
         self.overlay.ordered
             .publish_images(made, &changes, &mut images)
             .map_err(|e| e.to_string())
@@ -485,13 +503,9 @@ impl Split {
             if drain.cut != cut {
                 return Err(format!("missed market drain at {}", drain.cut));
             }
-            for run in drain.runs {
-                self.deliver(run)?;
-            }
-            for market::Coordinate(_, receipt, stream) in drain.reads {
-                self.release(receipt, stream)?;
-            }
+            self.replay_drain(&drain).map_err(|why| format!("market drain {}: {why}", drain.end))?;
             self.overlay.feed.drain(&mut self.follower, tally)?;
+            self.overlay.feed.verify_overlay(&drain)?;
             if self.overlay.feed.source.position() != drain.end {
                 return Err(format!("market drain diverged at {cut}"));
             }
