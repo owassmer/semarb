@@ -294,6 +294,21 @@ impl Witnesses {
         self.chains.push(head.chain);
     }
 
+    /// The links a reader opened this plane's history through ([`crate::ops::Opened::links`]),
+    /// ascending and ending at its head: the references to them resolve as they would have for a
+    /// reader that followed the plane through each.
+    fn opened(plane: Plane, links: &[(u64, [u8; 32])], last: Head) -> io::Result<Self> {
+        let ascending = links.windows(2).all(|pair| pair[0].0 < pair[1].0);
+        if !ascending || links.last() != Some(&(last.next, last.chain)) {
+            return Err(invalid(format!("{plane:?}'s opened links do not end at its head")));
+        }
+        Ok(Self {
+            plane,
+            nexts: links.iter().map(|link| link.0).collect(),
+            chains: links.iter().map(|link| link.1).collect(),
+        })
+    }
+
     /// The chain through this plane's last step before `at`.
     fn chain_at(&self, at: u64) -> io::Result<[u8; 32]> {
         let after = self.nexts.partition_point(|next| *next <= at);
@@ -342,6 +357,23 @@ impl Replica {
             observed: None,
             joined_stamp: None,
         }
+    }
+
+    /// [`Self::at`] for two plane histories opened from their stores, each with the links it was
+    /// opened through ([`crate::ops::Opened::links`]): the other plane's references to any of
+    /// them resolve, and a reference before the earlier is refused by name.
+    pub fn opened(
+        folded: Folded,
+        blobs: BlobStore,
+        heads: Heads,
+        catalog: &[(u64, [u8; 32])],
+        custody: &[(u64, [u8; 32])],
+    ) -> io::Result<Self> {
+        Ok(Self {
+            catalog: Witnesses::opened(Plane::Catalog, catalog, heads.catalog)?,
+            custody: Witnesses::opened(Plane::Custody, custody, heads.custody)?,
+            ..Self::at(folded, blobs, heads)
+        })
     }
 
     pub fn heads(&self) -> Heads {

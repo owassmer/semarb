@@ -95,6 +95,18 @@ impl State {
         self.rewards.interrupt();
     }
 
+    /// decide crossed the receipts from where this stands to `to` without taking them
+    /// ([`super::jump`]): every observation that spanned them stops, as at a restart, and the
+    /// cursor stands at `to`.
+    pub(super) fn jump(&mut self, to: u64) -> Result<(), String> {
+        if to < self.next {
+            return Err(format!("prediction at {} cannot jump back to {to}", self.next));
+        }
+        self.next = to;
+        self.interrupt();
+        Ok(())
+    }
+
     pub(super) fn market(&mut self, run: u64, end: u64) -> Result<(), String> {
         if self
             .market

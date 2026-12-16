@@ -1604,6 +1604,11 @@ pub struct Opened {
     pub checkpoint: u64,
     /// The store's steps after the receipt named, each linked to the replica's chain as it is read.
     pub steps: Steps,
+    /// Every link of the history opened, from the checkpoint through the receipt named: the
+    /// exclusive receipt after each step and the publisher's chain through it, ascending. A
+    /// reader that resolves the other plane's references to this one ([`crate::bus::join`]) reads
+    /// them here.
+    pub links: Vec<(u64, [u8; 32])>,
 }
 
 /// The publisher's history through receipt `at`, from the store `dir`: its newest checkpoint at or
@@ -1616,9 +1621,23 @@ pub struct Opened {
 /// end, where a store stopped behind leaves one, is refused, so the caller opens at an earlier
 /// receipt or elsewhere.
 pub fn open_at(dir: &Path, blobs: Option<BlobStore>, at: u64, paired: Option<&[u8; 32]>) -> Result<Option<Opened>, RestoreError> {
+    open_visiting(dir, blobs, at, paired, |_, _| Ok(()))
+}
+
+/// [`open_at`], handing each step carried after the checkpoint, with the replica it reached, to
+/// `visit`. A reader that keeps a state of its own from the steps (custody attribution) keeps it
+/// across the same steps the replica takes; its refusal stops the opening by name.
+fn open_visiting(
+    dir: &Path,
+    blobs: Option<BlobStore>,
+    at: u64,
+    paired: Option<&[u8; 32]>,
+    mut visit: impl FnMut(&Replica, &Applied) -> Result<(), String>,
+) -> Result<Option<Opened>, RestoreError> {
     let Some(Resumed { publisher, cut: checkpoint, mut steps }) = resume_at(dir, blobs.clone(), at)? else {
         return Ok(None);
     };
+    let mut links = vec![(checkpoint + 1, steps.chain())];
     let mut replica = Replica::at(publisher.into_folded(), blobs, checkpoint + 1, steps.chain());
     while replica.next() <= at {
         let wanted = replica.next();
@@ -1645,6 +1664,9 @@ pub fn open_at(dir: &Path, blobs: Option<BlobStore>, at: u64, paired: Option<&[u
                 wanted - 1
             )));
         }
+        links.push((cut + 1, applied.chain));
+        visit(&replica, &applied)
+            .map_err(|why| RestoreError::Diverged(format!("{} at receipt {cut}: {why}", dir.display())))?;
     }
     if let Some(paired) = paired {
         if replica.chain() != Some(*paired) {
@@ -1654,7 +1676,7 @@ pub fn open_at(dir: &Path, blobs: Option<BlobStore>, at: u64, paired: Option<&[u
             )));
         }
     }
-    Ok(Some(Opened { replica, checkpoint, steps }))
+    Ok(Some(Opened { replica, checkpoint, steps, links }))
 }
 
 /// The exclusive receipt frontier the store `dir` proves complete: its newest carried
@@ -1673,8 +1695,14 @@ pub fn covered(dir: &Path) -> Result<Option<u64>, RestoreError> {
 /// newest checkpoint before the frontier, carried through each stored step before it. Unlike
 /// [`open_at`], no step need sit just before the frontier, so two sparse planes open at one
 /// frontier each proves complete ([`covered`]), and the slower store cannot leave a step unread.
-/// `None` where the store holds no checkpoint before the frontier.
-pub fn open_through(dir: &Path, blobs: Option<BlobStore>, frontier: u64) -> Result<Option<Opened>, RestoreError> {
+/// `None` where the store holds no checkpoint before the frontier. Each step carried after the
+/// checkpoint goes to `visit` with the replica it reached ([`open_visiting`]).
+pub fn open_through(
+    dir: &Path,
+    blobs: Option<BlobStore>,
+    frontier: u64,
+    visit: impl FnMut(&Replica, &Applied) -> Result<(), String>,
+) -> Result<Option<Opened>, RestoreError> {
     let Some(at) = frontier.checked_sub(1) else {
         return Ok(None);
     };
@@ -1691,7 +1719,7 @@ pub fn open_through(dir: &Path, blobs: Option<BlobStore>, frontier: u64) -> Resu
         }
         last = last.max(cut);
     }
-    open_at(dir, blobs, last, None)
+    open_visiting(dir, blobs, last, None, visit)
 }
 
 /// The receipt of the last whole record of the store `dir`'s ledger stream: one less than the

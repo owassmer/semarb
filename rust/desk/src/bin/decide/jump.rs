@@ -1,0 +1,205 @@
+//! decide stands at the newest receipt frontier the two plane stores prove complete. A restart
+//! and a reader the rings lapped come here alike: each plane opens from its store's newest
+//! checkpoint, the two join there, and decide's own state crosses the receipts it did not take,
+//! stating them. Nothing recorded is replayed, and no crossing is refused for what it held:
+//! custody's own steps since its checkpoint reach the order attribution as they are opened.
+use super::{Follower, Heads, Meaning, Replica, Tally, TermClock};
+use intake::{
+    bus::{join::Head, Receipt},
+    execution::PolicyOwner,
+    ops, Plane,
+};
+use std::{
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+use tape::blob::BlobStore;
+use view::{state::JointOutcomes, Folded, View};
+
+// How long a lapped reader waits for the stores to prove a frontier past it.
+// classified(measured_machine): checkpoint units run every 30 s; four of them is a stalled store
+const STORES_STALLED: Duration = Duration::from_secs(120);
+// How long a store may take to write the last step a restarted reader had taken.
+// classified(measured_machine): capture appends each step to its store as it publishes it
+const STORE_WRITING: Duration = Duration::from_secs(5);
+// How often a waiting reader asks the stores again.
+// classified(measured_machine): a store records its carried frontier at most every few seconds
+const ASK_AGAIN: Duration = Duration::from_millis(20);
+
+/// What decide holds of its own beside the two planes.
+pub(super) struct Carried {
+    /// Where its ledger state stands: each plane's head.
+    pub heads: Heads,
+    /// The receipt from which custody's steps reach its order attribution.
+    pub attributed: u64,
+    pub market: view::Market,
+    pub outcomes: JointOutcomes,
+}
+
+impl Carried {
+    /// Nothing taken yet. The order attribution stands at `attributed`, where a seed of this
+    /// recording left it.
+    pub(super) fn genesis(attributed: u64) -> Self {
+        Self {
+            heads: Heads::default(),
+            attributed,
+            market: view::Market::default(),
+            outcomes: JointOutcomes::default(),
+        }
+    }
+
+    /// The state a lapped follower holds, taken out of it.
+    pub(super) fn taken(follower: &mut Follower) -> Result<Self, String> {
+        let heads = follower.heads();
+        let Folded { view, market } = follower.take_replica().into_folded();
+        let outcomes = view.joint_outcomes()?;
+        Ok(Self { heads, attributed: heads.next(), market, outcomes })
+    }
+}
+
+/// Stand at the newest frontier the stores prove, from `carried`: the follower there, and the
+/// receipts crossed without taking them, none where the stores' frontier was decide's own. A
+/// reader the rings lapped (`lapped`) waits for the stores to prove a frontier past it rather
+/// than land where it was.
+pub(super) fn land(
+    tape: &Path,
+    ring: &Path,
+    blobs: &BlobStore,
+    tally: &mut Tally,
+    carried: Carried,
+    owner: &PolicyOwner,
+    lapped: bool,
+) -> Result<(Follower, Option<(u64, u64)>), String> {
+    let identity = ops::identity();
+    let catalog_dir = ops::plane_dir(tape, &identity, Plane::Catalog);
+    let custody_dir = ops::plane_dir(tape, &identity, Plane::Custody);
+    let from = carried.heads.next();
+    let asked = Instant::now();
+    let frontier = loop {
+        // Before both stores carry a checkpoint, neither proves a frontier past decide's own.
+        let past = match (covered(&catalog_dir)?, covered(&custody_dir)?) {
+            (Some(catalog), Some(custody)) => Some(catalog.min(custody)).filter(|covered| *covered > from),
+            (None, _) | (_, None) => None,
+        };
+        match past {
+            Some(covered) => break covered,
+            None if !lapped => break from,
+            None if asked.elapsed() > STORES_STALLED => {
+                return Err(format!(
+                    "the rings lapped decide at {from} and the stores prove nothing past it after {STORES_STALLED:?}"
+                ));
+            }
+            None => thread::sleep(ASK_AGAIN),
+        }
+    };
+    if frontier == 0 {
+        // Nothing is published yet: the follower takes every step from the first.
+        let follower = Follower::attach(ring, Replica::new(blobs.clone())).map_err(|e| format!("ring: {e}"))?;
+        return Ok((follower, None));
+    }
+    let catalog = open(&catalog_dir, blobs, carried.heads.catalog, from, frontier, |_, _| Ok(()))?;
+    let mut policy_run = tally.policy_run;
+    let sleeves = &mut tally.sleeves;
+    let custody = open(&custody_dir, blobs, carried.heads.custody, from, frontier, |replica, applied| {
+        let cut = applied.outcome.cut;
+        if cut < carried.attributed {
+            return Ok(());
+        }
+        if let Receipt::Began { run_id, .. } = &applied.receipt {
+            policy_run = Some((cut, *run_id));
+        } else if matches!(applied.receipt, Receipt::Stopped { .. }) {
+            policy_run = None;
+        }
+        sleeves.observe_receipt(&applied.receipt, cut, policy_run)?;
+        sleeves.observe_step(replica.view(), &applied.outcome);
+        Ok(())
+    })?;
+    let heads = Heads { catalog: head(&catalog)?, custody: head(&custody)? };
+    let to = heads.next();
+    let crossed = (heads != carried.heads).then_some((from, to));
+    // A Began in the span custody's checkpoint covers was not seen; the WAL's owner is it.
+    if crossed.is_some() && (from..to).contains(&owner.epoch) {
+        policy_run = Some((owner.epoch, owner.run));
+    }
+    let ops::Opened { replica: catalog, links: catalog_links, .. } = catalog;
+    let ops::Opened { replica: custody, links: custody_links, .. } = custody;
+    let (catalog, custody) = (catalog.into_folded().view, custody.into_folded().view);
+    let (outcomes, unordered) = JointOutcomes::across(&catalog, &custody, &carried.outcomes, from)?;
+    let view = View::from_planes(catalog, custody, outcomes)?;
+    tally.term_clock = TermClock::at(&view);
+    if let Some(stamp) = view.last_stamp() {
+        tally.through_ns = tally.through_ns.max(stamp.wall_ns);
+    }
+    let joined = Replica::opened(
+        Folded { view, market: carried.market },
+        blobs.clone(),
+        heads,
+        &catalog_links,
+        &custody_links,
+    )
+    .map_err(|e| format!("join the opened planes: {e}"))?;
+    let follower = Follower::attach(ring, joined).map_err(|e| format!("ring: {e}"))?;
+    tally.policy_run = policy_run;
+    tally.heads = Some(heads);
+    if let Some((from, to)) = crossed {
+        tally.prediction.jump(to)?;
+        tally.gaps.push((from, to));
+        tally.reset_market = true;
+        tally.semantic_next = tally.semantic_next.max(to);
+        eprintln!(
+            "decide live: crossed receipts {from}..{to} to the stores' frontier {frontier} \
+             ({unordered} held outcomes whose last statement the planes did not order)"
+        );
+    }
+    tally.cut = to;
+    if let Meaning::Catalog(subscription) = &mut tally.meaning {
+        subscription.observe(to, heads.catalog.chain);
+    }
+    Ok((follower, crossed))
+}
+
+/// The frontier the store `dir` proves complete, from its newest carried checkpoint.
+fn covered(dir: &Path) -> Result<Option<u64>, String> {
+    ops::covered(dir).map_err(|e| format!("{}: {e:?}", dir.display()))
+}
+
+/// One plane's history through `frontier`. Where that is the carried state's own frontier
+/// (`from`), the store's chain through the carried head must be the carried one: the store holds
+/// what decide followed, and it may take a moment to write the last of it. Past it, every
+/// stored step before the frontier is read, and a carried head the opening passes through must
+/// be the one the store links.
+fn open(
+    dir: &Path,
+    blobs: &BlobStore,
+    carried: Head,
+    from: u64,
+    frontier: u64,
+    visit: impl FnMut(&intake::bus::Replica, &intake::bus::Applied) -> Result<(), String>,
+) -> Result<ops::Opened, String> {
+    let opened = if frontier == from {
+        let at = carried.next.checked_sub(1).ok_or_else(|| format!("{} has no carried head", dir.display()))?;
+        let asked = Instant::now();
+        loop {
+            match ops::open_at(dir, Some(blobs.clone()), at, Some(&carried.chain)) {
+                Ok(opened) => break opened,
+                Err(why) if asked.elapsed() > STORE_WRITING => {
+                    return Err(format!("{} through the carried head at {at}: {why:?}", dir.display()))
+                }
+                Err(_) => thread::sleep(ASK_AGAIN),
+            }
+        }
+    } else {
+        ops::open_through(dir, Some(blobs.clone()), frontier, visit).map_err(|why| format!("{why:?}"))?
+    };
+    let opened = opened.ok_or_else(|| format!("{} holds no checkpoint before {frontier}", dir.display()))?;
+    if opened.links.iter().any(|&(next, chain)| next == carried.next && chain != carried.chain) {
+        return Err(format!("{} and decide's state are two histories at {}", dir.display(), carried.next));
+    }
+    Ok(opened)
+}
+
+fn head(opened: &ops::Opened) -> Result<Head, String> {
+    let chain = opened.replica.chain().ok_or("an opened plane without its chain")?;
+    Ok(Head { next: opened.replica.next(), chain })
+}

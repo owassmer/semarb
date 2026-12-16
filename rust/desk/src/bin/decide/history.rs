@@ -1,7 +1,6 @@
 //! Repair the decision reader through the shared split history.
 use super::{Replica, Tally};
 use std::path::Path;
-pub(super) use desk::history::hold;
 
 pub(super) fn advance_replica_forward(
     tape: &Path,

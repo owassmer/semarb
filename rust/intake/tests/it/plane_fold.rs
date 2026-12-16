@@ -343,21 +343,21 @@ fn a_sparse_plane_opens_through_the_frontier_its_store_proves() {
             }
         }
         // Proved through 20, last step 11: opened through 11, linked to its chain.
-        let opened = ops::open_through(&dir, None, 20).unwrap().expect("a checkpoint before 20");
+        let opened = ops::open_through(&dir, None, 20, |_, _| Ok(())).unwrap().expect("a checkpoint before 20");
         assert_eq!(opened.replica.next(), 12);
         assert_eq!(opened.replica.chain(), Some(chains[&11]));
         // A frontier just past a step opens through that step and no further.
-        let opened = ops::open_through(&dir, None, 12).unwrap().expect("a checkpoint before 12");
+        let opened = ops::open_through(&dir, None, 12, |_, _| Ok(())).unwrap().expect("a checkpoint before 12");
         assert_eq!((opened.replica.next(), opened.replica.chain()), (12, Some(chains[&11])));
         // Between the two steps: only a store that kept the older checkpoint can open there.
         match keep {
             ops::Keep::Every => {
-                let opened = ops::open_through(&dir, None, 11).unwrap().expect("the checkpoint at 2");
+                let opened = ops::open_through(&dir, None, 11, |_, _| Ok(())).unwrap().expect("the checkpoint at 2");
                 assert_eq!((opened.replica.next(), opened.replica.chain()), (3, Some(chains[&2])));
             }
-            ops::Keep::Newest => assert!(ops::open_through(&dir, None, 11).unwrap().is_none()),
+            ops::Keep::Newest => assert!(ops::open_through(&dir, None, 11, |_, _| Ok(())).unwrap().is_none()),
         }
-        assert!(ops::open_through(&dir, None, 0).unwrap().is_none());
+        assert!(ops::open_through(&dir, None, 0, |_, _| Ok(())).unwrap().is_none());
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

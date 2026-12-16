@@ -831,6 +831,82 @@ mod tests {
         compare(&catalog, &custody, &joined);
     }
 
+    /// A reader that jumps from the joined outcomes it held at an earlier receipt to two planes
+    /// opened at a later one reaches the joined fold's outcomes there, from every earlier receipt:
+    /// it carries what neither plane determined again and rejoins the rest, the first of two
+    /// differing finals disputed. Two planes stating different last declarations of a held listing
+    /// are not ordered by either, and the outcome is disputed and counted.
+    #[test]
+    fn a_jump_carries_held_outcomes_neither_plane_changed_and_rejoins_the_rest() {
+        use crate::encoding::Encoded;
+        use crate::event::declaration_key;
+        use crate::state::JointOutcomes;
+        use crate::View;
+        use std::collections::BTreeMap;
+        let (early, late) = (kalshi("KXH-1"), kalshi("KXD-1"));
+        let mut catalog = Folded { view: View::catalog(), ..Folded::default() };
+        let mut custody = Folded::custody();
+        let mut joined = catalog.clone();
+        let encoded = |outcomes: &JointOutcomes| {
+            let mut bytes = Vec::new();
+            outcomes.encode(&mut bytes);
+            bytes
+        };
+        let position = |listing: &Agreement| Event::PositionAttested {
+            origin: "kalshi".to_owned(), account: "acct".to_owned(), asset: None,
+            listing: listing.clone(), qty: Q::zero(), basis: crate::PositionBasis::default(),
+            realized_pnl: None, unrealized_pnl: None,
+        };
+        let public = [
+            (0, Event::WordStated { acting: vec!["kalshi".to_owned()] }),
+            (1, declared(&early)), (2, declared(&late)),
+        ];
+        // The joined outcomes a reader holds before each receipt.
+        let mut carried = BTreeMap::new();
+        for (cut, event) in public {
+            carried.insert(cut, joined.joint_outcomes().unwrap());
+            for state in [&mut catalog, &mut joined, &mut custody] {
+                state.apply(cut, stamp(cut), &event);
+            }
+        }
+        for (cut, event, account) in [
+            (3, position(&early), true),
+            (4, settled_at(&early, false, Q::one(), None), true),
+            (5, determined(&late, false), false),
+            (6, position(&late), true),
+            (7, settled_at(&early, false, Q::zero(), None), false),
+            (8, declared(&kalshi("KXW-1")), false),
+        ] {
+            carried.insert(cut, joined.joint_outcomes().unwrap());
+            if account {
+                joined.custody_receipt(cut);
+                custody.apply(cut, stamp(cut), &event);
+            } else {
+                catalog.apply(cut, stamp(cut), &event);
+            }
+            joined.apply(cut, stamp(cut), &event);
+            let live = encoded(&joined.joint_outcomes().unwrap());
+            for (since, held) in &carried {
+                let (jumped, _) = JointOutcomes::across(&catalog.view, &custody.view, held, *since).unwrap();
+                assert!(encoded(&jumped) == live, "a jump from {since} to {} differs", cut + 1);
+            }
+        }
+        let (jumped, unordered) = JointOutcomes::across(&catalog.view, &custody.view, &carried[&0], 0).unwrap();
+        let view = View::from_planes(catalog.view.clone(), custody.view.clone(), jumped).unwrap();
+        assert!(view.payout_fix(&early).unwrap().disputed, "the second of two finals was not a dispute");
+        // Both planes stated the first listing's determination: the catalog's, at 7, came last.
+        assert_eq!(unordered, 1);
+        // Adversarial: a plane whose statement never changed the determination cannot give it.
+        let mut restated = custody.view.clone();
+        restated.declared.insert(declaration_key(b'D', late.id()), [9; 32]);
+        let (jumped, unordered) = JointOutcomes::across(&catalog.view, &restated, &carried[&0], 0).unwrap();
+        assert_eq!(unordered, 2);
+        assert!(encoded(&jumped) == encoded(&joined.joint_outcomes().unwrap()), "the restating plane gave the outcome");
+        // A listing neither plane determined since the carried receipt keeps the carried outcome.
+        let (_, unordered) = JointOutcomes::across(&catalog.view, &restated, &carried[&8], 8).unwrap();
+        assert_eq!(unordered, 0);
+    }
+
     #[test]
     fn a_complete_history_projects_pins_before_releasing_only_earlier_endings() {
         use crate::custody::CatalogRetention;

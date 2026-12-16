@@ -76,6 +76,8 @@ mod conditional;
 mod handoff;
 #[path = "decide/inputs.rs"]
 mod inputs;
+#[path = "decide/jump.rs"]
+mod jump;
 #[path = "decide/market.rs"]
 mod market;
 #[path = "decide/prediction.rs"]
@@ -529,6 +531,45 @@ fn install_measurements(tally: &mut Tally, seed: &SeedEvidence) -> Result<[u8; 3
     tally.prediction.rewards.replace_counts(Arc::new(rewards))?;
     tally.sleeves = seed.sleeves.clone();
     Ok(computed)
+}
+
+/// The seed prior where no decision root carries decide's state. A seed of an earlier recording
+/// becomes this one's parent. A seed of this recording installs its counts and attribution as
+/// they stood at its cut, over its own parent. Nothing is replayed to its cut to check it there:
+/// the digest it states over its contents is checked. Returns the receipt from which custody's
+/// steps reach the installed attribution.
+fn seed_prior(tape: &Path, tally: &mut Tally) -> Result<u64, String> {
+    let mut reader = TapeReader::open(tape).map_err(|e| format!("open tape: {e}"))?;
+    let first = reader
+        .read_next()
+        .map_err(|e| format!("the recording's first receipt: {e}"))?
+        .ok_or("the recording holds no receipt yet")?;
+    if first.seq.0 != 0 {
+        return Err(format!("the recording's first receipt is gone: it begins at {}", first.seq.0));
+    }
+    tally.first_ns = first.stamp.wall_ns;
+    let Some(Checkpoint { path, seed, .. }) = tally.checkpoint.take() else {
+        return Ok(0);
+    };
+    if seed.source.first_ns == tally.first_ns {
+        if let Some(parent) = seed.source.parent {
+            apply_seed_evidence(tally, &load_cited_seed(&path, &hex(&parent))?)?;
+        }
+        install_measurements(tally, &seed)?;
+        return Ok(seed.source.cut);
+    }
+    if seed.source.through_ns >= tally.first_ns {
+        return Err("checkpoint overlaps a different recording".into());
+    }
+    apply_seed_evidence(tally, &seed)?;
+    let archive = seed_archive(&path, &seed.digest);
+    if archive.exists() {
+        load_cited_seed(&path, &seed.digest)?;
+    } else {
+        std::fs::hard_link(&path, &archive)
+            .map_err(|e| format!("retain empirical seed {}: {e}", archive.display()))?;
+    }
+    Ok(0)
 }
 
 // Keep the exact parent named by the WAL even as the live checkpoint
@@ -1925,6 +1966,7 @@ impl Tally {
         Ok(())
     }
 
+    #[cfg(test)]
     fn evidence_digest(&self) -> [u8; 32] {
         self.digest_with_routes(&self.prediction.round_trips())
     }
@@ -2080,8 +2122,10 @@ fn path(fields: &mut BTreeMap<String, String>, name: &str) -> Result<PathBuf, St
         .ok_or_else(|| format!("missing {name}\n{USAGE}"))
 }
 
+#[cfg(test)]
 #[path = "decide/history.rs"]
 mod history;
+#[cfg(test)]
 use history::advance_replica_forward;
 
 /// Lightweight decision/order submission payload handed off to the async submitter thread so
@@ -2331,27 +2375,6 @@ fn submitter_loop(
 /// writers for replacement, sparse progress and terminal status.
 fn needs_ledger_poll(through: u64, published: u64, covered: u64) -> bool {
     through >= published || covered < through
-}
-
-/// Advance from the exact paired evidence and replica cursor, not the catalog's genesis.
-fn recover_live_gap(
-    tape: &Path,
-    anchors: &mut Vec<intake::ops::ReadAnchor>,
-    follower: &mut Follower,
-    tally: &mut Tally,
-    chain: &mut [u8; 32],
-    deliver: impl FnMut(&mut Tally, [u8; 32]) -> Result<(), String>,
-) -> Result<(), String> {
-    *anchors = history::hold(tape, &follower.heads()).map_err(|e| format!("hold replay segments: {e}"))?;
-    let target = follower.resumes_at();
-    let replica = follower.take_replica();
-    let repaired = advance_replica_forward(tape, replica, target, tally, chain, deliver)?;
-    if repaired.chain() != Some(*chain) || repaired.next() > target {
-        return Err("recovery did not join the publisher at the target".into());
-    }
-    tally.reset_market = true;
-    follower.resume(repaired, target).map_err(|s| format!("rejoin at {target}: {s:?}"))?;
-    Ok(())
 }
 
 struct MakerTouch {
@@ -2707,25 +2730,21 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let initial = policy_cursor(&Submitter::decisions(&tape))?;
     let owner = initial.owner.clone();
     let mut zstar_tailer = forecasts.map(|reader| reader.attach(&tape, &initial)).transpose()?;
-    let restored = match attachment.restore(&ring, &mut follower, &mut tally, initial.prior.as_ref())? {
-        Some(pair) => Some(pair),
-        None => reaction::replay::recover(&tape, &ring, &state_path, &initial, &mut follower, &mut tally)?,
-    };
-    let (mut market, mut ledger) = match restored {
-        Some((feed, ledger)) => {
-            eprintln!("decide live: attached at {} market {}/{}",
-                tally.cut, feed.source.run(), feed.source.position());
-            (Some(feed), ledger)
-        }
-        None => (None, Ledger::default()),
-    };
-    let mut chain = follower.chain().ok_or("attachment missing ledger chain")?;
-    let mut anchors = Vec::new();
-    let mut anchored: Option<Instant> = None;
-    if follower.resumes_at() > tally.cut {
-        pulse.stage(pulse::Stage::Repairing);
-        recover_live_gap(&tape, &mut anchors, &mut follower, &mut tally, &mut chain, |_, _| Ok(()))?;
-    }
+    // decide's own state comes from its last decision's root, or from nothing and the seed prior.
+    // The planes come from their stores at the newest frontier either way: nothing recorded is
+    // replayed to reach the present.
+    pulse.stage(pulse::Stage::Repairing);
+    let (carried, mut market, mut ledger) =
+        match attachment.restore(&ring, &follower, &mut tally, initial.prior.as_ref())? {
+            Some((feed, ledger, carried)) => (carried, Some(feed), ledger),
+            None => (jump::Carried::genesis(seed_prior(&tape, &mut tally)?), None, Ledger::default()),
+        };
+    (follower, _) = jump::land(&tape, &ring, &blobs, &mut tally, carried, &owner, false)?;
+    eprintln!("decide live: attached at {}{}", tally.cut, match &market {
+        Some(feed) => format!(" market {}/{}", feed.source.run(), feed.source.position()),
+        None => String::new(),
+    });
+    let mut chain = follower.chain().ok_or("a landed follower without its chain")?;
     let slot = Arc::new((
         Mutex::new(SubmitterSlot {
             cursor: initial,
@@ -2825,21 +2844,18 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     wake.pending = true;
                 }
                 Followed::Gap { .. } => {
+                    // The rings overwrote steps decide had not taken. Stand at the stores'
+                    // newest frontier instead of reading the history between.
                     pulse.stage(pulse::Stage::Repairing);
-                    recover_live_gap(&tape, &mut anchors, &mut follower, &mut tally, &mut chain, &mut deliver)?;
+                    let carried = jump::Carried::taken(&mut follower)?;
+                    (follower, _) = jump::land(&tape, &ring, &blobs, &mut tally, carried, &owner, true)?;
+                    chain = follower.chain().ok_or("a landed follower without its chain")?;
+                    through = through.max(tally.cut);
                     pulse.stage(pulse::Stage::Following);
                     wake.pending = true;
                 }
                 Followed::Level => break,
             }
-        }
-        // A market drain or a catalog reply can outlive the ring. Retain
-        // both current predecessors before leaving the ledger, so recovery
-        // can consume the stored transitions instead of decoding the tape.
-        if tally.cut != 0 && anchored.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
-            anchors = history::hold(&tape, &follower.heads())
-                .map_err(|e| format!("retain decision history: {e}"))?;
-            anchored = Some(Instant::now());
         }
         let terminal = until == Some(tally.cut);
         let (submitter_idle, cursor) = {
@@ -3269,7 +3285,6 @@ struct Recorded {
     gaps: Vec<(u64, u64)>,
     cited_seed: Option<String>,
     split: Option<reaction::replay::Split>,
-    first_ns: Option<u64>,
 }
 
 fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recorded, String> {
@@ -3280,14 +3295,12 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
     let mut source = None;
     let mut first_run = None;
     let mut reader = TapeReader::open(tape).map_err(|e| format!("open tape: {e}"))?;
-    let mut first_ns = None;
     let last = through.map(|head| match &head.prior {
         Some(receipt) => receipt.seq,
         None => head.owner.epoch,
     });
     while last.is_none_or(|seq| reader.next_seq().0 <= seq) {
         let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? else { break };
-        first_ns.get_or_insert(env.stamp.wall_ns);
         if source.is_none() {
             source = Some(tape::blob::sha256_bytes(&tape::record::encode_envelope(&env).map_err(|e| e.to_string())?));
         }
@@ -3461,7 +3474,7 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
         let run = first_run.ok_or("decision without a recorded run")?;
         split = Some(reaction::replay::Split::open(tape, run, std::iter::empty())?);
     }
-    Ok(Recorded { activations, recorded, cited, gaps, cited_seed: cited_seed.flatten(), split, first_ns })
+    Ok(Recorded { activations, recorded, cited, gaps, cited_seed: cited_seed.flatten(), split })
 }
 
 fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
@@ -4340,65 +4353,24 @@ mod tests {
             // Restore both issued reads at the same cut, including the one
             // that retained its predecessor, without re-running a solve.
             let state_path = dir.join("compact.json");
-            let mut next = Follower::attach(&ring, Replica::new(blobs.clone()))
-                .map_err(|e| e.to_string())?;
-            let mut resumed = Tally::new(Meaning::subscribe(dir)?)?;
-            resumed.checkpoint = Some(Checkpoint {
-                path: state_path.clone(), full_observations: false,
-                seed: snapshot_seed_evidence(&tally, chain),
-            });
+            let resumed = Tally::new(Meaning::subscribe(dir)?)?;
             let old = attachment::Attachment::open(dir, resumed.meaning.catalog_epoch()?)?;
             {
                 // Custody issued after this root. The restart still attaches,
                 // reads current books from the cells and replays nothing.
-                let mut live = Follower::attach(&ring, Replica::new(blobs.clone()))
+                let live = Follower::attach(&ring, Replica::new(blobs.clone()))
                     .map_err(|e| e.to_string())?;
                 let mut restarted = Tally::new(Meaning::subscribe(dir)?)?;
                 restarted.checkpoint = Some(Checkpoint {
                     path: state_path.clone(), full_observations: false,
                     seed: snapshot_seed_evidence(&tally, chain),
                 });
-                let (feed, _) = old.restore(&ring, &mut live, &mut restarted, cursor.prior.as_ref())?
+                let (feed, _, _) = old.restore(&ring, &live, &mut restarted, cursor.prior.as_ref())?
                     .ok_or("a later issuance must restore without replay")?;
                 assert_eq!(feed.source.run(), follower.writer());
                 assert!(restarted.checkpoint.is_none() && restarted.reset_market);
                 assert!(restarted.cut != 0 && restarted.cut <= cut);
             }
-            let mut wrong = cursor.clone();
-            wrong.prior.as_mut().ok_or("missing test receipt")?.digest[0] ^= 1;
-            assert!(reaction::replay::recover(dir, &ring, &state_path, &wrong, &mut next, &mut resumed).is_err());
-            assert_eq!(resumed.cut, 0);
-            assert_eq!(next.view().cut_u64(), 0);
-            let attached = resumed.checkpoint.as_mut().ok_or("checkpoint was consumed on error")?;
-            let authentic = attached.seed.clone();
-            attached.seed.source.chain[0] ^= 1;
-            attached.seed.digest = hex(&seed_digest(
-                &attached.seed.source, &attached.seed.fills, &attached.seed.rewards, &attached.seed.sleeves,
-            ));
-            assert!(reaction::replay::recover(dir, &ring, &state_path, &cursor, &mut next, &mut resumed).is_err());
-            assert_eq!(resumed.cut, 0);
-            assert_eq!(next.view().cut_u64(), 0);
-            resumed.checkpoint.as_mut().ok_or("checkpoint lost on mismatch")?.seed = authentic;
-            let (restored_feed, opening) = reaction::replay::recover(
-                dir, &ring, &state_path, &cursor, &mut next, &mut resumed,
-            )?.ok_or("missing recovered market")?;
-            assert_eq!(next.chain(), Some(chain));
-            assert_eq!(next.heads(), follower.heads());
-            assert!(resumed.checkpoint.is_none());
-            assert_eq!(resumed.cut, cut);
-            assert_eq!(resumed.evidence_digest(), tally.evidence_digest());
-            assert_eq!(Some((restored_feed.source.run(), restored_feed.source.position())), tally.prediction.market_cursor());
-            assert!(opening.opening == made.equity && opening.first_ns.as_ref() == Some(&made.at_ns));
-            let mut before = Vec::new();
-            let mut after = Vec::new();
-            tally.prediction.write_checkpoint(&mut before)?;
-            resumed.prediction.write_checkpoint(&mut after)?;
-            assert!(before == after, "cold rejoin changed an open trial or observation");
-            before.clear();
-            after.clear();
-            follower.folded().market.encode(&mut before);
-            next.folded().market.encode(&mut after);
-            assert!(before == after, "cold rejoin changed replayed depth");
             // Start a raw bridge at a nonzero cursor. Make the funded answer
             // available after replay starts, before it reaches the next step.
             let (tx, answers) = std::sync::mpsc::sync_channel(1);

@@ -2,17 +2,21 @@
 //! updates. The ledger owner supplies the view at exactly the same chain.
 //! Keep these parts paired without serializing a second ledger in strategy.
 use super::{
-    format_ratio, market, parse_ratio, prediction, Follower, Ledger, Meaning, SeedEvidence,
-    SeedSource, SleeveLedger, Tally, TapeReader, TermClock,
+    format_ratio, jump, market, parse_ratio, prediction, Follower, Ledger, SeedEvidence,
+    SeedSource, SleeveLedger, Tally,
 };
-use intake::{bus::join::{Head, Heads, Replica}, execution::IssuanceReceipt, ops, Plane};
+#[cfg(test)]
+use super::{Meaning, TapeReader};
+use intake::{bus::join::Heads, execution::IssuanceReceipt, ops};
+#[cfg(test)]
+use intake::{bus::join::Replica, Plane};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::{self, BufReader, Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     thread::{self, JoinHandle},
 };
 use tape::blob::BlobStore;
@@ -145,7 +149,6 @@ impl Frozen {
 
 #[derive(Clone)]
 struct Storage {
-    tape: PathBuf,
     store: BlobStore,
     epoch: Digest,
     code: Digest,
@@ -162,7 +165,6 @@ impl Storage {
         let (code, _) = tape::sha256::hash_file(&std::env::current_exe().map_err(invalid)?)
             .map_err(invalid)?;
         Ok(Self {
-            tape: tape.to_owned(),
             store: BlobStore::new(directory),
             epoch,
             code,
@@ -248,19 +250,24 @@ impl Storage {
         Ok(())
     }
 
+    /// decide's own state as its last decision left it: prediction, attribution, policy run and
+    /// opening equity into `tally`, the market feed attached to the cells as they are now, and
+    /// what the planes' join needs of it ([`jump::Carried`]). The planes themselves come from
+    /// their stores at the newest frontier ([`jump::land`]), never from this root's receipt.
     fn restore(
         &self,
         ring: &Path,
-        follower: &mut Follower,
+        writer: u64,
+        full_observations: bool,
         tally: &mut Tally,
         seed: Option<&SeedEvidence>,
         current: Option<&IssuanceReceipt>,
-    ) -> Result<Option<(market::Feed, Ledger)>, String> {
+    ) -> Result<Option<(market::Feed, Ledger, jump::Carried)>, String> {
         let fence = File::open(self.store.root()).map_err(invalid)?;
         fence.lock_shared().map_err(invalid)?;
         let Some((_, root)) = self.head()? else { return Ok(None) };
         let source = root.source;
-        if root.identity != self.identity(follower.full_observations())
+        if root.identity != self.identity(full_observations)
             || source.cut == 0 || source.first_ns > source.through_ns
             || root.semantic_next > source.cut
             || root.parent_through_ns.is_some_and(|at| at >= source.first_ns)
@@ -273,7 +280,7 @@ impl Storage {
         // The confirmation and compact counts can become durable before
         // this writer publishes its root. Never pair a prior full image
         // with a later decision. Recovery verifies the recorded reads.
-        if source.market.is_some_and(|(run, _)| run != follower.writer()) {
+        if source.market.is_some_and(|(run, _)| run != writer) {
             return Ok(None);
         }
         // Custody may have issued decisions after this root. Their custody
@@ -289,31 +296,12 @@ impl Storage {
         if Some(&root.empirical) != seed.map(|s| &s.digest) && current.is_none() {
             return Err(invalid("empirical checkpoint differs from its attachment"));
         }
-        let _anchors = super::history::hold(&self.tape, &root.heads).map_err(invalid)?;
-        let blobs = TapeReader::open(&self.tape).map_err(invalid)?.blob_store();
-        let open = |plane: Plane, head: Head| {
-            let dir = ops::plane_dir(&self.tape, &root.identity.ledger, plane);
-            let through = head.next.checked_sub(1).ok_or_else(|| invalid("missing publisher head"))?;
-            if !dir.is_dir() {
-                return Ok(None);
-            }
-            let Some(opened) = ops::open_at(&dir, Some(blobs.clone()), through, Some(&head.chain))
-                .map_err(invalid)? else { return Ok(None) };
-            if opened.replica.next() != head.next || opened.replica.view().cut_u64() != head.next {
-                return Err(invalid("publisher checkpoint does not reach its recorded head"));
-            }
-            Ok::<_, String>(Some(opened.replica.into_folded().view))
-        };
-        // With a more recent retention boundary the reader can still restore from the
-        // original tape and verify its empirical seed. Never mix just one side into the state.
-        let Some(catalog) = open(Plane::Catalog, root.heads.catalog)? else { return Ok(None) };
-        let Some(custody) = open(Plane::Custody, root.heads.custody)? else { return Ok(None) };
         let control: Control = serde_json::from_reader(BufReader::new(
             Reader::new(&self.store, &root.control),
         )).map_err(invalid)?;
         let ledger = control.ledger()?;
         let (epoch, run) = control.policy_run;
-        if epoch >= source.cut || run != control.feed.position().0 || run != follower.writer() {
+        if epoch >= source.cut || run != control.feed.position().0 || run != writer {
             return Err(invalid("policy run differs from the retained publisher"));
         }
         let prediction = prediction::State::read_checkpoint(Reader::new(&self.store, &root.prediction))?;
@@ -328,20 +316,11 @@ impl Storage {
             decode_all::<(view::Market, view::state::JointOutcomes)>(&bytes)
                 .map_err(|e| invalid(format!("{e:?}")))?
         };
-        let view = view::View::from_planes(catalog, custody, outcomes).map_err(invalid)?;
         // The books are read as the cells hold them now. Recorded market
         // history serves offline replay and audit, never this restart.
         let resumed = control.feed.position();
         let feed = control.feed.attach(ring, source.cut)?;
-        let term_clock = TermClock::at(&view);
-        // No partially decoded state reaches a consumer. The follower will
-        // check the first unseen step's predecessor against this chain.
-        let joined = Replica::at(view::Folded { view, market }, blobs, root.heads);
-        follower.resume(joined, source.cut).map_err(|e| invalid(format!("ring join: {e:?}")))?;
         tally.heads = Some(root.heads);
-        if let Meaning::Catalog(subscription) = &mut tally.meaning {
-            subscription.observe(source.cut, root.heads.catalog.chain);
-        }
         tally.reset_market = true;
         tally.semantic_next = root.semantic_next;
         tally.prediction = prediction;
@@ -353,14 +332,14 @@ impl Storage {
         tally.policy_run = Some(control.policy_run);
         tally.sleeves = control.sleeves;
         tally.gaps = control.gaps;
-        tally.term_clock = term_clock;
         tally.seed_digest = source.parent;
         tally.first_ns = source.first_ns;
         tally.through_ns = source.through_ns;
         tally.parent_through_ns = root.parent_through_ns;
         tally.checkpoint = None;
         tally.cut = source.cut;
-        Ok(Some((feed, ledger)))
+        let carried = jump::Carried { heads: root.heads, attributed: source.cut, market, outcomes };
+        Ok(Some((feed, ledger, carried)))
     }
 }
 
@@ -378,12 +357,19 @@ impl Attachment {
     pub(super) fn restore(
         &self,
         ring: &Path,
-        follower: &mut Follower,
+        follower: &Follower,
         tally: &mut Tally,
         current: Option<&IssuanceReceipt>,
-    ) -> Result<Option<(market::Feed, Ledger)>, String> {
+    ) -> Result<Option<(market::Feed, Ledger, jump::Carried)>, String> {
         let seed = tally.checkpoint.take();
-        let restored = self.storage.restore(ring, follower, tally, seed.as_ref().map(|c| &c.seed), current)?;
+        let restored = self.storage.restore(
+            ring,
+            follower.writer(),
+            follower.full_observations(),
+            tally,
+            seed.as_ref().map(|c| &c.seed),
+            current,
+        )?;
         if restored.is_none() {
             tally.checkpoint = seed;
         }
@@ -434,23 +420,39 @@ pub(super) fn verify_recorded_attachment(
     let mut catalog = store(Plane::Catalog)?;
     let mut custody = store(Plane::Custody)?;
     let heads = follower.heads();
+    // Each store checkpoints at its plane's first step and stores every step after it, so an
+    // opening carries the replica through the stored steps to wherever it is asked.
+    let (mut steps, mut catalog_steps) = (Vec::new(), Vec::new());
     while raw.next_seq().0 < tally.cut {
         let env = raw.read_next().map_err(invalid)?.ok_or("missing recorded receipt")?;
         if let Some(rows) = source.take(&env).map_err(invalid)? {
-            for (row, store, publisher, head) in [
-                (rows.catalog, &mut catalog, &source.catalog, heads.catalog),
-                (rows.custody, &mut custody, &source.custody, heads.custody),
+            let is_catalog = rows.catalog.is_some();
+            for (row, store, publisher) in [
+                (rows.catalog, &mut catalog, &source.catalog),
+                (rows.custody, &mut custody, &source.custody),
             ] {
                 if let Some(row) = row {
                     let count = ops::Counted::of(publisher.fold().count(), &row.step.receipt);
+                    let first = store.next() == 0;
                     store.append(&row, count).map_err(invalid)?;
-                    if publisher.taken() == head.next {
+                    if first {
                         let snapshot = publisher.snapshot().map_err(|_| invalid("missing test publisher session"))?;
                         store.checkpoint(&publisher.chain(), &snapshot).map_err(invalid)?;
                     }
                 }
             }
+            steps.push(env.seq.0);
+            if is_catalog {
+                catalog_steps.push(env.seq.0);
+            }
         }
+    }
+    // Both stores prove every receipt before the follower's cut.
+    for (store, publisher) in [(&mut catalog, &source.catalog), (&mut custody, &source.custody)] {
+        let mut carried = Vec::new();
+        publisher.fold().carried(&mut carried).map_err(|_| invalid("missing test publisher session"))?;
+        assert_eq!(publisher.taken(), tally.cut);
+        store.carry_through(&publisher.chain(), &carried, publisher.taken()).map_err(invalid)?;
     }
     assert_eq!(source.heads(), heads);
     assert_eq!(Some(source.chain()), follower.chain());
@@ -463,11 +465,52 @@ pub(super) fn verify_recorded_attachment(
     let storage = Storage::open(tape, desk::catalog::Documents::at(tape)?.epoch(tape)?)?;
     let save = |state| storage.write(state, follower.full_observations(), seed.digest.clone(), None);
     let pin = || Frozen::pin(follower, tally, feed, &ledger);
+    let (epoch, run) = tally.policy_run.ok_or("no recorded policy run")?;
+    let owner = intake::execution::PolicyOwner { epoch, run, tape: desk::source_epoch(tape)? };
+    // A reader standing before the last step lands at the stores' frontier past it: the state
+    // the follower reached by taking every step, with what it crossed stated.
+    {
+        let at = *steps.last().ok_or("a recording without steps")?;
+        let mut early = Tally::new(Meaning::subscribe(tape)?)?;
+        let mut prefix = [0; 32];
+        let replica = super::advance_replica_forward(
+            tape, Replica::new(blobs.clone()), at, &mut early, &mut prefix, |_, _| Ok(()),
+        )?;
+        let stood = replica.heads();
+        let view::Folded { view, market } = replica.into_folded();
+        let carried = |heads: Heads| -> Result<jump::Carried, String> {
+            Ok(jump::Carried { heads, attributed: stood.next(), market: market.clone(), outcomes: view.joint_outcomes()? })
+        };
+        // Adversarial: a catalog head the store links differently is another history.
+        assert!(
+            catalog_steps.iter().filter(|cut| **cut < at).count() >= 2,
+            "the store's opening must pass through the carried catalog head"
+        );
+        let mut forged = stood;
+        forged.catalog.chain[0] ^= 1;
+        assert!(jump::land(tape, ring, &blobs, &mut early, carried(forged)?, &owner, false).is_err());
+        let (landed, crossed) = jump::land(tape, ring, &blobs, &mut early, carried(stood)?, &owner, false)?;
+        assert_eq!(crossed, Some((stood.next(), tally.cut)));
+        assert_eq!(landed.heads(), heads);
+        assert_eq!(landed.chain(), follower.chain());
+        let (mut joined, mut jumped) = (Vec::new(), Vec::new());
+        follower.view().encode(&mut joined);
+        landed.view().encode(&mut jumped);
+        assert!(joined == jumped, "the jump and the followed fold differ");
+        assert_eq!((early.cut, early.prediction.next()), (tally.cut, tally.cut));
+        assert_eq!(early.gaps.last(), Some(&(stood.next(), tally.cut)));
+        assert_eq!(early.policy_run, tally.policy_run);
+        assert_eq!(early.sleeves.digest(), tally.sleeves.digest());
+    }
     let restore = |from: &Storage| {
-        let mut next = Follower::attach(ring, Replica::new(blobs.clone())).map_err(invalid)?;
+        let live = Follower::attach(ring, Replica::new(blobs.clone())).map_err(invalid)?;
         let mut state = Tally::new(Meaning::subscribe(tape)?)?;
-        let (attached, opening) = from.restore(ring, &mut next, &mut state, Some(&seed), None)?
+        let (attached, opening, carried) = from
+            .restore(ring, live.writer(), live.full_observations(), &mut state, Some(&seed), None)?
             .ok_or_else(|| invalid("no test attachment"))?;
+        // At the root's own frontier nothing is crossed: the stores hold what decide followed.
+        let (next, crossed) = jump::land(tape, ring, &blobs, &mut state, carried, &owner, false)?;
+        assert_eq!(crossed, None);
         assert!(opening.opening == ledger.opening && opening.first_ns == ledger.first_ns);
         assert_eq!(state.cut, tally.cut);
         assert_eq!(state.policy_run, tally.policy_run);
@@ -517,9 +560,11 @@ pub(super) fn verify_recorded_attachment(
             let mut frozen = pin()?;
             frozen.control.sleeves = sleeves.clone();
             save(frozen)?;
-            let mut next = Follower::attach(ring, Replica::new(blobs.clone())).map_err(invalid)?;
+            let next = Follower::attach(ring, Replica::new(blobs.clone())).map_err(invalid)?;
             let mut state = Tally::new(Meaning::subscribe(tape)?)?;
-            storage.restore(ring, &mut next, &mut state, Some(&seed), None)?.ok_or("missing attachment")?;
+            storage
+                .restore(ring, next.writer(), next.full_observations(), &mut state, Some(&seed), None)?
+                .ok_or("missing attachment")?;
             assert_eq!(state.sleeves.digest(), sleeves.digest());
             Ok::<_, String>(state)
         };

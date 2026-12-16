@@ -2,18 +2,84 @@
 //! The owner of each retained field is explicit. Adding a field to View requires choosing
 //! its source here as well as its checkpoint representation.
 
-use super::{CashLaw, Key, PayoutFix, PositionLaw, Stamp, View};
+use super::{record_cut, CashLaw, Key, PayoutFix, PositionLaw, Stamp, View};
 use crate::event::{declaration_key, scoped_key};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A settlement report can give the first final price, and a public crawl can refine
 /// or contradict it. Neither plane's last value determines that ordered result, nor
 /// does the first final determine the digest of the *last* declaration. Retain just
 /// this intersection in the decision attachment, bound to the same two heads.
+#[derive(Default)]
 pub struct JointOutcomes {
     held: BTreeMap<Key, (PayoutFix, [u8; 32])>,
 }
 crate::encoding::record!(JointOutcomes { held });
+
+impl JointOutcomes {
+    /// The held outcomes of two plane states opened at one frontier by a reader whose own
+    /// outcomes (`carried`) stand at receipt `since`, before it. A held listing that neither plane
+    /// determined again at or after `since` keeps its carried outcome. Any other takes the planes'
+    /// joint determination as the joined fold reaches it: a final over a preliminary, the first
+    /// final of two, disputed where two finals differ, the later of two preliminaries. Where the
+    /// planes hold different last determination statements of the listing, which came last is in
+    /// neither state: the plane whose statement changed its determination later gives it, and
+    /// the second value counts those chosen so.
+    pub fn across(
+        catalog: &View,
+        custody: &View,
+        carried: &Self,
+        since: u64,
+    ) -> Result<(Self, u64), &'static str> {
+        let pinned: BTreeSet<&Key> = catalog.retirement.pins().chain(custody.retirement.pins()).collect();
+        let mut held = BTreeMap::new();
+        let mut unordered = 0;
+        for key in pinned {
+            let (ours, theirs) = (catalog.payout_fixes.get(key), custody.payout_fixes.get(key));
+            let since_carried = |fix: Option<&PayoutFix>| {
+                fix.is_some_and(|fix| record_cut(&fix.record).is_none_or(|cut| cut >= since))
+            };
+            if !since_carried(ours) && !since_carried(theirs) {
+                if let Some(outcome) = carried.held.get(key) {
+                    held.insert(key.clone(), outcome.clone());
+                    continue;
+                }
+            }
+            let fix = match (ours, theirs) {
+                (None, None) => continue,
+                (Some(one), None) | (None, Some(one)) => one.clone(),
+                (Some(a), Some(b)) => joint_fix(a, b)?,
+            };
+            let entity = declaration_key(b'D', fix.listing.id());
+            let changed = |fix: Option<&PayoutFix>| fix.and_then(|fix| record_cut(&fix.record));
+            let digest = match (catalog.declared.get(&entity), custody.declared.get(&entity)) {
+                (Some(a), Some(b)) if a != b => {
+                    unordered += 1;
+                    if changed(theirs) > changed(ours) { *b } else { *a }
+                }
+                (Some(one), _) | (None, Some(one)) => *one,
+                (None, None) => return Err("missing outcome declaration"),
+            };
+            held.insert(key.clone(), (fix, digest));
+        }
+        Ok((Self { held }, unordered))
+    }
+}
+
+/// One listing's determination from both planes, as the joined fold reaches it in receipt order.
+fn joint_fix(a: &PayoutFix, b: &PayoutFix) -> Result<PayoutFix, &'static str> {
+    let at = |fix: &PayoutFix| record_cut(&fix.record).ok_or("a determination's receipt is not a cut");
+    let (first, second) = if at(a)? <= at(b)? { (a, b) } else { (b, a) };
+    Ok(match (first.preliminary, second.preliminary) {
+        (false, false) => {
+            let mut fix = first.clone();
+            fix.disputed |= second.disputed || first.value != second.value || first.unit != second.unit;
+            fix
+        }
+        (false, true) => first.clone(),
+        (true, false) | (true, true) => second.clone(),
+    })
+}
 
 impl View {
     /// Enumerate only the held keys. The public archive of past settlements can

@@ -22,9 +22,6 @@ use tape::{
 mod witness;
 #[path = "replay/marks.rs"]
 mod marks;
-#[path = "replay/recover.rs"]
-mod recover;
-pub(crate) use recover::recover;
 
 /// Nonempty decisions advance issuance without superseding the serving
 /// portfolio. Link each activation to its exact surviving stage, then
