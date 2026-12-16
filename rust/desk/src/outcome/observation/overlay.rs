@@ -12,7 +12,7 @@ use intake::markets::{Markets, Observed, Overlaid, SeriesTick};
 use std::sync::Arc;
 use tape::shm::{
     cells::{SeriesValue, NO_VALID_TIME},
-    changes::Made,
+    changes::{Made, Top},
 };
 use view::{Event, Market, Stamp, StreamTickState};
 
@@ -51,6 +51,43 @@ fn publication(tick: SeriesTick) -> Result<(Event, u64, Stamp), String> {
     ))
 }
 
+/// The forecast fold consumes no ladder levels. Its top must carry
+/// the selected socket's stamps, which can predate the closing socket.
+enum ForecastChange {
+    Book(Arc<str>, Arc<exact::name::Agreement>, Top, Made),
+    Tick(SeriesTick),
+    Retire(String, Option<exact::name::Agreement>),
+    Reset,
+}
+
+impl ForecastChange {
+    fn project(change: &Observed<'_>) -> Option<Self> {
+        Some(match change {
+            Observed::Book { origin, listing, top, depth, .. } => Self::Book(
+                origin.clone(),
+                listing.clone(),
+                *top,
+                Made {
+                    receipt: depth.receipt,
+                    stream_id: depth.stream_id,
+                    wall_ns: depth.wall_ns,
+                    monotonic_ns: depth.monotonic_ns,
+                },
+            ),
+            Observed::Series(tick) => Self::Tick(tick.clone()),
+            Observed::Origin { origin, .. } => Self::Retire(origin.clone(), None),
+            Observed::Ended { origin, listing, .. }
+            | Observed::Lifecycle { origin, listing, .. } => {
+                Self::Retire(origin.clone(), Some(listing.clone()))
+            }
+            Observed::Discontinuity { .. } => Self::Reset,
+            Observed::Print { .. } => return None,
+        })
+    }
+}
+
+type Publication = Result<(Event, u64, Stamp), String>;
+
 impl Head {
     /// A replacement mapping has no continuous quote history with the old
     /// ring. Keep actual fixing samples, corrections and spent risk.
@@ -75,51 +112,44 @@ impl Head {
         // that publishes it is visible. Only a snapshot with a prior
         // prefix needs to initialize its observation basis from cells.
         let start = source.position();
-        let mut anchors = std::mem::take(&mut self.anchors);
-        let mut batch = Vec::new();
-        let overlaid = source
-            .overlay(market, |change| {
-                match &change {
-                    Observed::Book {
-                        origin,
-                        listing,
-                        top,
-                        depth,
-                        ..
-                    } => {
-                        // A close can select an earlier live socket. Its quote
-                        // retains the original observation time and receipt.
-                        let selected = Made {
-                            receipt: depth.receipt, stream_id: depth.stream_id,
-                            wall_ns: depth.wall_ns, monotonic_ns: depth.monotonic_ns,
-                        };
-                        let book = anchors.book(origin, listing, *top, selected);
-                        self.public.index(book);
+        // Keep small drains inline. On a burst, one worker owns the
+        // same fold and receives the same order while intake verifies
+        // immutable depth and the other consumers observe prints. At
+        // most one full chunk is queued. The read never outlives this
+        // scope, including on a failed intake or publication.
+        // classified(measured_machine): amortize the worker handoff over a compact batch.
+        const CHUNK: usize = 256;
+        let (overlaid, batch) = std::thread::scope(|scope| {
+            let mut inline = Some(&mut *self);
+            let mut worker = None;
+            let mut pending = Vec::new();
+            let overlaid = source.overlay(market, |change| {
+                if let Some(input) = ForecastChange::project(&change) {
+                    pending.push(input);
+                    if pending.len() == CHUNK {
+                        let (tx, _) = worker.get_or_insert_with(|| {
+                            let head = inline.take().expect("single forecast owner");
+                            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<ForecastChange>>(1);
+                            (tx, scope.spawn(move || head.forecasts(rx.into_iter().flatten())))
+                        });
+                        let full = std::mem::replace(&mut pending, Vec::with_capacity(CHUNK));
+                        tx.send(full).expect("forecast reader alive until sender closes");
                     }
-                    Observed::Series(tick) => batch.push(self.consume(tick.clone(), &anchors)),
-                    Observed::Discontinuity { .. } => {
-                        // An overwrite invalidates the old book basis. The observations
-                        // already established on tape are retained. Never fill a missing
-                        // second with a neighboring tick.
-                        anchors = Anchors::new(None);
-                        self.public.reset_basis();
-                    }
-                    Observed::Origin { origin, .. } => {
-                        self.public.retire(&mut anchors, origin, None)
-                    }
-                    Observed::Ended {
-                        origin, listing, ..
-                    }
-                    | Observed::Lifecycle {
-                        origin, listing, ..
-                    } => self.public.retire(&mut anchors, origin, Some(listing)),
-                    Observed::Print { .. } => {}
                 }
-                each(change)
-            })
-            .map_err(|e| format!("market overlay: {e}"));
-        self.anchors = anchors;
-        let mut overlaid = overlaid?;
+                each(change);
+            });
+            let batch = if let Some((tx, task)) = worker {
+                if !pending.is_empty() {
+                    tx.send(pending).expect("forecast reader alive until sender closes");
+                }
+                drop(tx);
+                task.join().expect("ordered forecast fold")
+            } else {
+                inline.expect("inline forecast owner").forecasts(pending)
+            };
+            (overlaid, batch)
+        });
+        let mut overlaid = overlaid.map_err(|e| format!("market overlay: {e}"))?;
         // The producer holds the mutable market until the batch ends. Only
         // materializing the latest tick is deferred, never its basis at issue.
         for tick in batch {
@@ -129,6 +159,29 @@ impl Head {
             self.refresh(market, source, &mut overlaid.reads)?;
         }
         Ok(overlaid)
+    }
+
+    fn forecasts(&mut self, changes: impl IntoIterator<Item = ForecastChange>) -> Vec<Publication> {
+        let mut anchors = std::mem::take(&mut self.anchors);
+        let mut batch = Vec::new();
+        for change in changes {
+            match change {
+                ForecastChange::Book(origin, listing, top, selected) => {
+                    let book = anchors.book(&origin, &listing, top, selected);
+                    self.public.index(book);
+                }
+                ForecastChange::Tick(tick) => batch.push(self.consume(tick, &anchors)),
+                ForecastChange::Retire(origin, listing) => {
+                    self.public.retire(&mut anchors, &origin, listing.as_ref());
+                }
+                ForecastChange::Reset => {
+                    anchors = Anchors::new(None);
+                    self.public.reset_basis();
+                }
+            }
+        }
+        self.anchors = anchors;
+        batch
     }
 
     fn consume(

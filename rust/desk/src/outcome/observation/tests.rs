@@ -820,6 +820,7 @@ fn real_market_overlay_values_each_benchmark_publication_on_arrival() {
         )
         .unwrap();
     let file = rows();
+    let mut burst_source = Markets::open_oldest(&ring).unwrap();
     let mut observed = Markets::open_oldest(&ring).unwrap();
     let mut head = Head::new(&risk());
     let mut view = view::Market::default();
@@ -889,6 +890,28 @@ fn real_market_overlay_values_each_benchmark_publication_on_arrival() {
         current.stamp.monotonic_ns,
         u64::try_from(file.len()).unwrap()
     );
+    // A single burst runs the ordered fold on its worker. Every receipt,
+    // carried clock and unresolved study must match the inline reader,
+    // even though the series cell already holds the very last tick.
+    let mut burst = Head::new(&risk());
+    let mut market = view::Market::default();
+    let mut delivered = 0;
+    let result = burst.overlay(&mut market, &mut burst_source, |change| {
+        if let intake::markets::Observed::Series(tick) = change {
+            assert_eq!(tick.made.receipt, delivered);
+            delivered += 1;
+        }
+    }).unwrap();
+    assert_eq!(result.runs.len(), file.len());
+    assert_eq!(delivered, observed.position());
+    let mut expected = Vec::new();
+    let mut actual = Vec::new();
+    head.write_checkpoint(&mut expected).unwrap();
+    burst.write_checkpoint(&mut actual).unwrap();
+    assert!(expected == actual);
+    let quiet = burst.overlay(&mut market, &mut burst_source, |_| panic!("duplicate")).unwrap();
+    assert!(quiet.runs.is_empty());
+    assert_eq!(head.digest(), burst.digest());
     let closed = fixing(latest.ms + 1000);
     assert!(head
         .law(&closed, &instant(latest.ms))
