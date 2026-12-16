@@ -96,6 +96,20 @@ impl Book {
         SemanticCursor { epoch: self.epoch, next, chain, revision, continuation }
     }
 
+    fn index_changes(&mut self, cut: u64, changed: BTreeSet<ClauseId>) {
+        for clause in changed {
+            if let Some(old) = self.latest.insert(clause.clone(), cut) {
+                if let Some(set) = self.by_cut.get_mut(&old) {
+                    set.remove(&clause);
+                    if set.is_empty() {
+                        self.by_cut.remove(&old);
+                    }
+                }
+            }
+            self.by_cut.entry(cut).or_default().insert(clause);
+        }
+    }
+
     #[cfg(test)]
     pub fn answer(&mut self, request: &CatalogRequest, cut: u64, chain: [u8; 32]) -> Result<CatalogReply, String> {
         Ok(self.prepare(request, cut, chain)?())
@@ -115,17 +129,13 @@ impl Book {
         }
         if self.published < cut {
             let changed = self.kept.update(&mut self.one)?;
-            for clause in changed {
+            if !changed.is_empty() {
                 self.revision = cut;
-                if let Some(old) = self.latest.insert(clause.clone(), cut) {
-                    if let Some(set) = self.by_cut.get_mut(&old) {
-                        set.remove(&clause);
-                        if set.is_empty() {
-                            self.by_cut.remove(&old);
-                        }
-                    }
-                }
-                self.by_cut.entry(cut).or_default().insert(clause);
+            }
+            // Before the first publication there is no earlier cursor to
+            // repair. The root already owns every initial clause.
+            if self.published != 0 {
+                self.index_changes(cut, changed);
             }
             self.published = cut;
             self.chain = Some(chain);
@@ -259,9 +269,15 @@ mod tests {
                 let reply = book.answer(&all, fold.taken(), fold.chain())?;
                 assert!(Subscriber::attach(&reply, epoch, fold.taken(), [7; 32]).is_err());
                 attached = Some(Subscriber::attach(&reply, epoch, fold.taken(), fold.chain())?);
+            } else if book.one.decision_census().listings > 0 && book.revision == 0 {
+                // Another subscriber requested a publication before the
+                // final unrelated receipt. Both must name the same edit.
+                drop(book.answer(&all, fold.taken(), fold.chain())?);
             }
         }
         let mut subscriber = attached.ok_or("empty recording")?;
+        assert_eq!(subscriber.publication().delta().revision, subscriber.cursor().revision);
+        assert_eq!(subscriber.cursor().revision, 0);
         let mut restarted = Book::new(crate::tape_bodies(reader.blob_store()), epoch)?;
         let stale = CatalogRequest::FactorsSince { from: subscriber.cursor() };
         assert!(restarted.answer(&stale, fold.taken(), fold.chain()).is_err());
@@ -275,11 +291,28 @@ mod tests {
             replaced.push(0);
         }
         assert!(subscriber.advance(&corrupted, cut, chain).is_err());
+        // A consistently hashed response can still name an edit before
+        // this interval, or claim one that the source has yet to reach.
+        for outside in [from.next, cut + 1] {
+            let mut invalid = reply.clone();
+            let CatalogReply::Changes { to, digest, form, census, removed, replaced, .. } = &mut invalid else {
+                return Err("missing changes".into());
+            };
+            to.revision = outside;
+            *digest = wire::publication_digest(Some(&from), to, false, form, census, removed, replaced);
+            assert!(subscriber.advance(&invalid, cut, chain).is_err());
+        }
         assert_eq!(subscriber.cursor(), from);
         subscriber.advance(&reply, cut, chain)?;
         assert!(subscriber.advance(&reply, cut, chain).is_err());
         assert!(subscriber.decision_census() == book.one.decision_census());
         let current = subscriber.cursor();
+        assert!(current.revision > from.next && current.revision < current.next);
+        assert_eq!(subscriber.publication().delta().revision, current.revision);
+        let fresh = Subscriber::attach(&book.answer(&all, cut, chain)?, epoch, cut, chain)?;
+        assert_eq!(fresh.publication().delta().revision, current.revision);
+        assert_eq!(fresh.publication().through(), cut);
+        assert_eq!(fresh.publication().totals(), subscriber.publication().totals());
         let repeat = book.answer(&CatalogRequest::FactorsSince { from: current }, cut, chain)?;
         subscriber.advance(&repeat, cut, chain)?;
         assert_eq!(subscriber.cursor(), current);

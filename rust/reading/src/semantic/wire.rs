@@ -409,7 +409,7 @@ impl Subscriber {
         Ok(Self {
             cursor: *cursor,
             census: census_of(census)?,
-            publication: super::publication::Publication::attach(next, relation_of(relation, form)?),
+            publication: super::publication::Publication::attach(next, cursor.revision, relation_of(relation, form)?)?,
         })
     }
 
@@ -429,14 +429,11 @@ impl Subscriber {
             return Err("semantic continuation disagrees with evidence or digest".into());
         }
         let scope = scope_of(removed, form)?;
-        if to.revision < from.revision || (to.revision == from.revision) != scope.is_empty() {
-            return Err("semantic revision disagrees with withdrawals".into());
-        }
         let census = census_of(census)?;
         if next == from.next && census != self.census {
             return Err("conflicting census at the same receipt".into());
         }
-        self.publication.advance(from.next, next, &scope, relation_of(replaced, form)?)?;
+        self.publication.advance(from.next, next, to.revision, &scope, relation_of(replaced, form)?)?;
         self.census = census;
         self.cursor = *to;
         Ok(())
