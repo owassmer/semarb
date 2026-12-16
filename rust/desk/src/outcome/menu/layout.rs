@@ -77,7 +77,7 @@ pub(super) struct Layout {
     relation: Option<Weak<LoweredJointRelation>>,
     extra: Extra,
     pub jobs: Vec<Job>,
-    pub factors: Incidence,
+    pub factors: Arc<Incidence>,
 }
 
 pub(super) fn delivery_assets(venue: &Venue) -> Option<[&exact::name::Scoped; 2]> {
@@ -143,17 +143,14 @@ impl Cache {
                 .collect(),
         };
         let relation = publication.map(Arc::downgrade);
-        let current = self.0.as_ref().is_some_and(|old| {
-            old.public.ptr_eq(&markets.generation)
-                && old
-                    .relation
-                    .as_ref()
-                    .zip(relation.as_ref())
-                    .is_some_and(|(a, b)| a.ptr_eq(b))
-                && old.extra == extra
+        let previous = self.0.as_ref().filter(|old| {
+            old.relation.as_ref().zip(relation.as_ref()).is_some_and(|(a, b)| a.ptr_eq(b))
         });
-        if !current {
-            self.0 = Some(Layout::build(markets, lowered, relation, extra));
+        if !previous.is_some_and(|old| old.public.ptr_eq(&markets.generation) && old.extra == extra) {
+            // Membership and custody can move between semantic publications.
+            // They change which occurrences join, never the occurrences themselves.
+            let factors = previous.map(|old| Arc::clone(&old.factors));
+            self.0 = Some(Layout::build(markets, lowered, relation, extra, factors));
         }
         self.0.as_ref().expect("layout bound")
     }
@@ -165,6 +162,7 @@ impl Layout {
         lowered: &LoweredJointRelation,
         relation: Option<Weak<LoweredJointRelation>>,
         extra: Extra,
+        prior: Option<Arc<Incidence>>,
     ) -> Self {
         let mut components =
             Components::new(markets.len() + extra.holdings.len() + extra.working.len());
@@ -207,17 +205,25 @@ impl Layout {
 
         // Only certified row relations merge worlds. Functional combinations
         // and credal dependence remain factored in the joint problem.
-        let mut factors = Incidence::new();
-        for (index, factor) in lowered.factors.iter().enumerate() {
-            let mut first = None;
-            for (position, claim) in factor.claims.iter().enumerate() {
-                let key = claim_key(claim);
-                if matches!(factor.allowed, Allowed::Rows(_)) {
-                    if let Some(&i) = claims.get(&key) {
-                        components.union(i, *first.get_or_insert(i));
-                    }
+        let factors = if let Some(factors) = prior {
+            factors
+        } else {
+            let mut factors = Incidence::new();
+            for (index, factor) in lowered.factors.iter().enumerate() {
+                for (position, claim) in factor.claims.iter().enumerate() {
+                    factors.entry(claim_key(claim)).or_default().push((index, position));
                 }
-                factors.entry(key).or_default().push((index, position));
+            }
+            Arc::new(factors)
+        };
+        // Union always takes the least native coordinate as root, so
+        // visiting in claim order produces the same ordered components.
+        let mut first = BTreeMap::new();
+        for (key, &node) in &claims {
+            for &(index, _) in factors.get(key).into_iter().flatten() {
+                if matches!(lowered.factors[index].allowed, Allowed::Rows(_)) {
+                    components.union(node, *first.entry(index).or_insert(node));
+                }
             }
         }
         let mut groups = BTreeMap::<usize, Job>::new();
@@ -259,7 +265,7 @@ mod tests {
 
     #[test]
     fn projected_rows_follow_the_relation_and_ordered_claims() {
-        let (scoped, _, leg) = one_take(10);
+        let (scoped, mut bankroll, leg) = one_take(10);
         let claims = &scoped.menus[0].domain.claims;
         let key = ClaimKey {
             registry: String::from_utf8(leg.listing.0.clone()).unwrap(),
@@ -277,7 +283,32 @@ mod tests {
             authorities: Vec::new(),
             declared_by: None,
         });
-        let by_claim = BTreeMap::from([(leg.listing, vec![(0, 0), (0, 1)])]);
+        let publication = Arc::new(lowered.clone());
+        let mut directory = super::super::directory::Directory::default();
+        let (markets, _) = directory.materialize();
+        let mut cache = Cache::default();
+        let incidence = cache.bind(&markets, &bankroll, &[], &publication, Some(&publication))
+            .factors.clone();
+        assert_eq!(incidence[&leg.listing], [(0, 0), (0, 1)]);
+        bankroll.holdings.push(crate::outcome::world::HeldClaim {
+            origin: leg.origin.clone(),
+            account: bankroll.pools[0].account.clone(),
+            holding: crate::outcome::Holding {
+                listing: leg.listing.clone(),
+                side: leg.side,
+                quantity: leg.quantity.clone(),
+            },
+            principal_basis: leg.limit.mul(&leg.quantity),
+            venue: claims[0].venue.clone(),
+            settlement: claims[0].settlement.clone(),
+        });
+        let held_layout = cache.bind(&markets, &bankroll, &[], &publication, Some(&publication));
+        assert!(Arc::ptr_eq(&incidence, &held_layout.factors));
+        assert_eq!(held_layout.jobs[0].holdings, [0]);
+        let withdrawn = Arc::new(LoweredJointRelation::default());
+        let empty = cache.bind(&markets, &bankroll, &[], &withdrawn, Some(&withdrawn));
+        assert!(empty.factors.is_empty());
+        let by_claim = incidence;
         let job = Job::default();
         let first = Projection {
             job: &job,
