@@ -396,14 +396,34 @@ pub(super) fn reduce(
         eprintln!("residual scopes {}, holdings {holding}, working {working}, products {products}, joint {}",sub.domain.scopes.len(),sub.domain.atoms.len());
     }
     let (baseline, mut best) = solve_master(&sub, &h, &u, tolerance, terms, goal)?;
-    let incumbent = ext.restore(d, hold, baseline)?;
+    let started = std::time::Instant::now();
     best.units = ext.columns.restore(&best.units);
-    let primal = hold_point(p, &best.units)?;
-    verdict_to_result(check_sparse_primal(&p.portfolio_a, &p.portfolio_b, &primal))?;
     best.prices = ext.resources.restore(&best.prices);
-    best.worst = ext.restore(d, &best.units, best.worst)?;
-    if best.units != hold {
-        best.gain = verdict_to_result(same_law_lower(d, &best.units, hold, &best.worst.dual))?;
+    let mut dual = best.worst.dual.clone();
+    dual.rows = ext.rows.restore(&dual.rows);
+    let units = &best.units;
+    let (incumbent, worst, gain, primal) = direction::independent(
+        d.columns,
+        || ext.restore(d, hold, baseline),
+        || ext.restore(d, units, best.worst),
+        || {
+            if units == hold {
+                Ok(best.gain)
+            } else {
+                verdict_to_result(same_law_lower(d, units, hold, &dual))
+            }
+        },
+        || {
+            let primal = hold_point(p, units)?;
+            verdict_to_result(check_sparse_primal(&p.portfolio_a, &p.portfolio_b, &primal))
+        },
+    );
+    let incumbent = incumbent?;
+    primal?;
+    best.worst = worst?;
+    best.gain = gain?;
+    if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+        eprintln!("extension_checked seconds={}", started.elapsed().as_secs_f64());
     }
     Ok(Some((incumbent, best)))
 }

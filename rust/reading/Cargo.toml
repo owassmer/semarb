@@ -52,3 +52,7 @@ required-features = ["encoder"]
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "document_reader"
+required-features = ["encoder"]

@@ -41,11 +41,20 @@ fn unchanged(joint: &Joint) -> Decision {
     }
 }
 
+/// Only mathematical inputs cross into background optimization. No
+/// submission handle, market cursor or grant can be obtained here.
+struct Kernel<'a> {
+    problem: &'a super::FactoredProblem,
+    hold: &'a std::sync::Arc<Vec<Q>>,
+    depth: &'a super::depth::Depth,
+    precision: &'a Q,
+}
+
 /// Each refuted sweep splits the executable lattice by the actual
 /// excess. A published leaf carries the parent bound while other
 /// branches are open. A closed search takes the largest leaf bound.
 fn funded(
-    joint: &Joint,
+    joint: &Kernel<'_>,
     residual: Option<&Residual<'_>>,
     upper: Vec<exact::num::Q>,
     goal: Goal,
@@ -58,10 +67,10 @@ fn funded(
     let mut root = None;
     while branches.advance() {
         let (held, mut solution) = allocate(
-            &joint.problem,
-            &joint.hold,
+            joint.problem,
+            joint.hold,
             branches.upper(),
-            &joint.precision,
+            joint.precision,
             terms,
             goal,
         )?;
@@ -79,8 +88,8 @@ fn funded(
             let improves = best.as_ref().is_none_or(|(_, prev)| {
                 solution.gain.compare(&prev.gain) == Cmp::Greater
                     || (solution.gain == prev.gain
-                        && prev.units == *joint.hold
-                        && solution.units != *joint.hold)
+                        && prev.units == **joint.hold
+                        && solution.units != **joint.hold)
             });
             if improves {
                 best = Some((held, solution));
@@ -133,37 +142,61 @@ pub(super) fn decide_exact(
     if !column_sleeves.is_empty() && column_sleeves.len() != joint.columns.len() {
         return Err("one statistical attribution per portfolio column required".into());
     }
-    let (_, terms) = resolution(domain, &joint.hold, &joint.precision)?;
-    let structural = column_sleeves
-        .iter()
-        .any(|&s| !sleeves.is_active(s))
-        .then(|| strict_entries(domain));
-    let upper: Vec<_> = joint
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(j, col)| {
-            if residual.is_some_and(|plan| plan.added.contains_key(&j) || (plan.unavailable)(col)) || column_sleeves
-                .get(j)
-                .is_some_and(|&s| !sleeves.is_active(s))
-                && !structural.as_ref().is_some_and(|entries| entries[j])
-            {
-                joint.hold[j].clone()
-            } else {
-                col.units.clone()
-            }
-        })
-        .collect();
+    let kernel = Kernel {
+        problem: &joint.problem, hold: &joint.hold, precision: &joint.precision, depth: &joint.depth,
+    };
+    let eligible = |j: usize| column_sleeves.get(j).is_none_or(|&s| sleeves.is_active(s));
+    let unavailable = |j: usize| residual.is_some_and(|plan| {
+        plan.added.contains_key(&j) || (plan.unavailable)(&joint.columns[j])
+    });
+    match optimize(&kernel, eligible, unavailable, residual, deadline, goal)? {
+        Some(mut decision) => {
+            decision.refusals.clone_from(&joint.refusals);
+            Ok(decision)
+        }
+        None => Ok(timed_out_decision(joint)),
+    }
+}
+
+pub(super) fn refine(certificate: &super::Comparison, end: Instant) -> Result<Option<Decision>, String> {
+    let kernel = Kernel {
+        problem: &certificate.problem, hold: &certificate.hold,
+        precision: &certificate.precision, depth: &certificate.depth,
+    };
+    let eligible = |j: usize| certificate.eligible.get(j).is_none_or(|&active| active);
+    optimize(&kernel, eligible, |_| false, None, Some(end), Goal::CloseGap)
+}
+
+fn optimize(
+    joint: &Kernel<'_>,
+    eligible: impl Fn(usize) -> bool,
+    unavailable: impl Fn(usize) -> bool,
+    residual: Option<&Residual<'_>>,
+    deadline: Option<Instant>,
+    goal: Goal,
+) -> Result<Option<Decision>, String> {
+    let domain = &joint.problem.domain;
+    let (_, terms) = resolution(domain, joint.hold, joint.precision)?;
+    let structural = (0..domain.columns).any(|j| !eligible(j)).then(|| strict_entries(domain));
+    // compile_geometry puts one quantity cap per column first. Cash
+    // revisions and residual debits do not change that ordering.
+    let upper = (0..domain.columns).map(|j| {
+        if unavailable(j) || (!eligible(j) && !structural.as_ref().is_some_and(|entries| entries[j])) {
+            joint.hold[j].clone()
+        } else {
+            joint.problem.portfolio_b[j].clone()
+        }
+    }).collect();
     let result = with_deadline(deadline, || funded(joint, residual, upper, goal, terms));
     let (holding, solution) = match result {
         Ok(value) => value,
-        Err(ProposerError::BudgetExceeded) => return Ok(timed_out_decision(joint)),
+        Err(ProposerError::BudgetExceeded) => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
     // Price the difference under a single joint law. A zero vector here
     // can still carry stochastic wealth in the scope's held claims.
     let same_law_lower = Some(solution.gain);
-    let surplus = verdict_to_result(contingent_surplus(domain, &solution.units, &joint.hold))
+    let surplus = verdict_to_result(contingent_surplus(domain, &solution.units, joint.hold))
         .map_err(|e| e.to_string())?;
     let tier = if surplus {
         Some(Tier::CertifiedSurplus)
@@ -185,7 +218,7 @@ pub(super) fn decide_exact(
         }
     }
     let holding = std::sync::Arc::new(holding);
-    Ok(Decision {
+    Ok(Some(Decision {
         tier,
         changed,
         units: if acts {
@@ -203,9 +236,9 @@ pub(super) fn decide_exact(
         portfolio_upper: Some(solution.upper),
         generated: solution.generated,
         rounds: solution.rounds,
-        refusals: joint.refusals.clone(),
+        refusals: Default::default(),
         prices: std::sync::Arc::new(solution.prices),
         timed_out: false,
         interrupted_after: None,
-    })
+    }))
 }

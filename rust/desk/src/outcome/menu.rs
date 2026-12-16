@@ -34,9 +34,12 @@ use view::{
 };
 
 mod admission;
+pub(super) mod cover;
 pub use admission::AdmissionDelta;
 mod books;
 mod directory;
+mod dispatch;
+pub use dispatch::DispatchOrder;
 mod plan;
 mod scope;
 mod layout;
@@ -274,6 +277,7 @@ struct BatchMemo {
 struct BatchContent {
     digest: [u8; 32],
     passive: Vec<usize>,
+    baskets: Vec<usize>,
 }
 
 pub(super) type BatchId = std::sync::Weak<Vec<Alternative>>;
@@ -359,16 +363,26 @@ impl Alternatives {
             h.update(b"semarb:ordered-alternatives:v1");
             h.update(self.len().to_le_bytes());
             let mut passive = Vec::new();
+            let mut baskets = Vec::new();
             for (i, alternative) in self.iter().enumerate() {
                 h.update(alternative.id());
+                if alternative.legs.len() > 1 && alternative.legs.iter().all(|leg|
+                    leg.mode.immediate() && leg.quote.is_none() && !leg.closing
+                ) {
+                    baskets.push(i);
+                }
                 if alternative.kind == ActKind::PassiveQuote
                     && matches!(alternative.legs.as_slice(), [leg] if !leg.mode.immediate())
                 {
                     passive.push(i);
                 }
             }
-            BatchContent { digest: h.finalize(), passive }
+            BatchContent { digest: h.finalize(), passive, baskets }
         })
+    }
+
+    pub(super) fn baskets(&self) -> &[usize] {
+        &self.content().baskets
     }
 
     pub(super) fn passive_quotes(&self) -> &[usize] {
@@ -376,7 +390,7 @@ impl Alternatives {
     }
 }
 
-fn compute_menu_id(
+pub(super) fn compute_menu_id(
     cut: u64,
     chain: &[u8; 32],
     numeraire: &Key,
@@ -837,7 +851,7 @@ fn surplus_basket(
     claim_books: &[&LiveBook],
     routes: &PortfolioInventory,
 ) -> Result<Option<Alternative>, String> {
-    use proposer::bracket::{solve_tier1_bracket, BookLevel as BracketLevel, InstrumentBook};
+    use proposer::bracket::{BookLevel as BracketLevel, InstrumentBook};
     if claim_books.is_empty() {
         return Ok(None);
     }
@@ -871,7 +885,7 @@ fn surplus_basket(
         }
         if let (Some(p_min), Some(p_max)) = (p_min, p_max) {
             let mut long_possible = false;
-            for l in m.asks.iter() {
+            for l in m.asks.iter().filter(|_| m.admits_buy) {
                 let f = fee_floor(m, &l.price)?;
                 if l.price.add(&f).compare(&p_min) == Cmp::Less {
                     long_possible = true;
@@ -899,7 +913,7 @@ fn surplus_basket(
             .ok_or("bracket book's claim is not in its scope's worlds")?;
         columns.push(ci);
         let mut asks = Vec::with_capacity(m.asks.len());
-        for l in m.asks.iter() {
+        for l in m.asks.iter().filter(|_| m.admits_buy) {
             asks.push(
                 BracketLevel::new(l.price.clone(), l.qty.clone(), fee_floor(m, &l.price)?)
                     .map_err(|e| e.to_string())?,
@@ -934,7 +948,11 @@ fn surplus_basket(
         }
         payoffs.push(row);
     }
-    let bracket = solve_tier1_bracket(&books, &payoffs, &[], None).map_err(|e| e.to_string())?;
+    let roster = claim_books.iter().map(|m| {
+        (m.origin.clone(), m.key.clone(), m.account.clone(), m.admits_buy, m.admits_sell)
+    }).collect();
+    let bracket = domain.basket(roster).basis.solve(&books, &payoffs, &[], None)
+        .map_err(|e| e.to_string())?;
     if !bracket.is_certified_surplus() {
         return Ok(None);
     }
@@ -1371,6 +1389,13 @@ impl Scoped {
                 (updates, fresh)
             })
         };
+        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            eprintln!("menu_books {}", serde_json::json!({
+                "cut": cut, "visited": cells.len(), "invalidated_slots": dirty.len(),
+                "recomputed": updates.len(), "unchanged": index.books.len() - cells.len(),
+                "new_bindings": fresh.len(),
+            }));
+        }
         state.register(&view.market, fresh);
         for (name, entry) in updates {
             state.directory.insert(name, entry);
@@ -1452,7 +1477,10 @@ impl Scoped {
                     job.holdings.clone(), orders, &now, cut, &at, chain, &inventory,
                     &reserved, &mut refused, reward_anchors, &state.worlds, &state.funding,
                 ) {
-                    Ok(menu) => menus.push(menu),
+                    Ok(mut menu) => {
+                        cover::offer(&mut menu, &markets, &job.books, &mut refused);
+                        menus.push(menu);
+                    }
                     Err(reason) => *refused.entry(format!("scope: {reason}")).or_default() += 1,
                 }
             }
@@ -1480,6 +1508,9 @@ impl Scoped {
             merge(build(&layout.jobs));
         }
         drop(markets);
+        // Structural scope reuse cannot retain a prior cut's buying power
+        // or outstanding reservations. Price any smaller tranche as its own act.
+        super::joint::tranche::offer(&mut menus, bankroll, &mut refusals, |leg| state.admits_take(leg))?;
         state.publish(&menus, at)?;
         state.worlds.retain_live()?;
         lap("scopes", &mut timing);

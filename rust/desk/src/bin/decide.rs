@@ -1,7 +1,7 @@
 //! `decide`: the desk's decision process.
 //!
 //! `decide live --ring RING --tape TAPE --report FILE`
-//! `decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD]`
+//! `decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD] [--cuts CUT,...]`
 //! `decide replay --tape TAPE`
 //!
 //! Live valuation reads the catalog publication paired with its receipt
@@ -65,12 +65,16 @@ use view::{
     QuoteGuard, View,
 };
 
+#[path = "decide/amounts.rs"]
+mod amounts;
 #[path = "decide/attachment.rs"]
 mod attachment;
 #[path = "decide/conditional.rs"]
 mod conditional;
 #[path = "decide/handoff.rs"]
 mod handoff;
+#[path = "decide/inputs.rs"]
+mod inputs;
 #[path = "decide/market.rs"]
 mod market;
 #[path = "decide/prediction.rs"]
@@ -87,7 +91,7 @@ use semantics::Meaning;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "decide wait --ring RING\ndecide live --ring RING --tape TAPE --report FILE [--standby SOCKET] [--state FILE] [--zstar-reads FILE]\n\
-                     decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD] [--state FILE] [--zstar-reads FILE]\n\
+                     decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD] [--cuts CUT,...] [--state FILE] [--zstar-reads FILE]\n\
                      decide learn --tape TAPE --state-out FILE [--state FILE] [--until RECORD]\n\
                      decide replay --tape TAPE [--state FILE]";
 
@@ -569,6 +573,7 @@ struct EvidenceRef<'a> {
     heads: Option<Heads>,
     cursor: Option<PolicyCursor>,
     selection_limit: Option<usize>,
+    replay_refined: bool,
     interrupted_branches: Vec<usize>,
     repriced_branches: BTreeMap<usize, usize>,
     market: Option<market::Read>,
@@ -594,6 +599,7 @@ impl Evidence {
         EvidenceRef {
             cursor: None,
             selection_limit: None,
+            replay_refined: false,
             interrupted_branches: Vec::new(),
             repriced_branches: BTreeMap::new(),
             market: None,
@@ -655,8 +661,10 @@ type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
 
 #[derive(Default)]
 struct EconomicState {
+    amounts: Arc<amounts::State>,
     forecast_deadline: (Option<u64>, Option<u64>),
     books: desk::outcome::menu::BookChanges,
+    inputs: inputs::Index,
     clocks: view::market::MarketClockIndex,
     bankroll: desk::outcome::world::BankrollIndex,
     system_laws: desk::outcome::credal::SystemLaws,
@@ -668,8 +676,8 @@ struct EconomicState {
 }
 
 impl EconomicState {
-    /// Drain once at the evaluated read. Each consumer keeps its own pending
-    /// changes until it can value them, including across unfunded cuts.
+    /// Drain each publication batch once. Each consumer keeps its own
+    /// pending changes through in-flight solves and unfunded cuts.
     fn freeze_books(
         &mut self,
         market: &mut view::Market,
@@ -741,7 +749,9 @@ fn prepare_at(
     // Opportunity costs come from marginal constraints on today's actions.
     let rates = BTreeMap::new();
     let t0 = Instant::now();
-    let anchors = rewards.anchors(view, &books, &now, issued.monotonic_ns);
+    let t_anchors = Instant::now();
+    let anchors = rewards.anchors(view, &books, &now, issued.monotonic_ns, &mut state.rewards);
+    let t_menu = Instant::now();
     let mut scoped = Scoped::from_view_cached(view, compiler, lowered, chain, &bankroll, &anchors, issued, &mut state.menus, &books)?;
     let t1 = Instant::now();
     // `K`: the observation head over published fixing series (CF Benchmarks, etc.), the second
@@ -756,6 +766,7 @@ fn prepare_at(
     } = evidence.obs.laws_incremental(
         lowered, &scoped, issued, kinds, view, state.menus.delta(), evidence.semantic_delta,
     )?;
+    let t_observed = Instant::now();
     state.forecast_deadline = forecast_delta.next_deadline();
     for (reason, n) in obs_refused {
         *scoped.refusals.entry(reason).or_default() += n;
@@ -777,24 +788,26 @@ fn prepare_at(
     // Limit-dependent guard values are built from the actual selected leg.
     // RFQs carry their own evidence even on the same agreement.
     let mut listings = conditional::Listings::new();
-    let mut checked = std::collections::HashMap::<_, Result<usize, String>>::new();
+    let context = InputContext {
+        market: &view.market, books: &books, fixings: &fixings, dependencies: &dependencies, issued,
+        replacements: &replacements,
+    };
+    times.makers = state.inputs.begin(&view.market, state.menus.delta());
     let mut next_slot = 0;
     state.menus.require_inputs(
         &mut scoped,
         |leg| {
-            let mut check = || {
-                times.require_current(&view.market, leg, &fixings, &dependencies, issued, &replacements)?;
+            let key = (leg.origin.clone(), leg.listing.clone());
+            let mut check = |observed| {
+                times.require_current(&context, &key, observed, leg)?;
                 let slot = next_slot;
                 next_slot += 1;
                 Ok(slot)
             };
             if leg.quote.is_some() {
-                return check();
+                return check(None);
             }
-            let immediate = leg.mode.immediate();
-            let needs_bid = !immediate && leg.side == Side::Buy;
-            let key = (leg.origin.clone(), leg.listing.clone(), immediate, needs_bid);
-            checked.entry(key).or_insert_with(check).clone()
+            state.inputs.check(&key, &books, leg.mode.immediate(), leg.side == Side::Buy, check)
         },
         |leg| {
             if !conditional.is_empty() {
@@ -802,13 +815,15 @@ fn prepare_at(
             }
         },
     );
-    drop(checked);
+    state.inputs.finish(&times.makers);
+    times.dispatch = state.menus.dispatch_order(&scoped, fills);
     let menu = menu_digest(&scoped);
     let obs_law_count = forecast_delta.law_count();
     if let Some((snapshot, _)) = reaction {
         snapshot.freeze(&scoped, menu, Arc::clone(&books.clocks))?;
     }
     // `K`: System One's credal factors at their counts, the third source (`source_risk(2)`).
+    let t_inputs = Instant::now();
     let system = state.system_laws.at(lowered, kinds)?;
     let credal = system.credal.clone();
     for (reason, n) in &system.refusals {
@@ -816,6 +831,7 @@ fn prepare_at(
     }
     // Pricing and arrival share the same contingent settlement coordinates.
     let mut active_only = CredalSet::vacuous();
+    let t_fills = Instant::now();
     let (fill_laws, refused) = fills.laws_indexed(view, &scoped, &forecast_delta, &books, &mut state.fills, &evidence.routes)?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
@@ -835,6 +851,7 @@ fn prepare_at(
         active_only = active_only.with(z_laws);
     }
     // Retained reward and adverse fills refer to the same exposure horizon.
+    let t_rewards = Instant::now();
     let (reward_laws, refused) = rewards.laws(
         view, &scoped, fills, &at_ns, state.menus.admission(), &mut state.rewards,
     )?;
@@ -857,6 +874,7 @@ fn prepare_at(
     let admissions = Arc::clone(&state.admissions);
     let cursor = evidence.cursor;
     let selection_limit = evidence.selection_limit;
+    let replay_refined = evidence.replay_refined;
     let interrupted_branches = evidence.interrupted_branches;
     let repriced_branches = evidence.repriced_branches;
     let mut ev_obj = json!({
@@ -894,9 +912,39 @@ fn prepare_at(
             t1 - t0, refresh + (t1b - t1)
         );
     }
+    let amounts = state.amounts.clone();
     let funding = state.funding.clone();
     let cancel = scoped.menus.iter().any(|menu| !menu.working.is_empty());
     let expiry = times.search_expiry(read_at, issued.monotonic_ns, cancel, deadline_monotonic_ns)?;
+    if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+        let edits = state.menus.admission();
+        let window = |immediate| {
+            let cap = deadline_monotonic_ns;
+            let remaining = |end: u64| {
+                let end = if cap == 0 { end } else { end.min(cap) };
+                end.checked_sub(issued.monotonic_ns)
+            };
+            json!({
+                "validity_ns": validity_ns(immediate),
+                "remaining_ns": times.horizons[usize::from(immediate)]
+                    .map(|(low, high)| (remaining(low), remaining(high))),
+            })
+        };
+        eprintln!("desk {}", json!({
+            "cut":cut, "authority":expiry.zip(read_at).map(|(end, start)| end.duration_since(start).as_secs_f64()),
+            "immediate":window(true), "resting":window(false),
+            "elapsed":read_at.map(|start| start.elapsed().as_secs_f64()),
+            "anchors":(t_menu - t_anchors).as_secs_f64(), "menu":scoped.timing,
+            "forecast":(t_observed - t1).as_secs_f64(), "inputs":(t_inputs - t_observed).as_secs_f64(),
+            "system":(t_fills - t_inputs).as_secs_f64(), "fills":(t_rewards - t_fills).as_secs_f64(),
+            "rewards":(t1b - t_rewards).as_secs_f64(),
+            "input_checks":{"visited":state.inputs.visited, "evaluated":state.inputs.checked,
+                "clock_reads":state.inputs.reads, "invalidated_books":state.inputs.changed},
+            "admitted_batches":{"visited":edits.len, "replaced":edits.changed.len(), "unchanged":edits.len-edits.changed.len()},
+            "forecast_segments":{"current":forecast_delta.segments().len(), "replaced":forecast_delta.replacements.len(),
+                "withdrawn":forecast_delta.removed.len()},
+        }));
+    }
     let concurrent = change.is_some() && (!conditional.is_empty() || expiry.is_some());
     Ok(Some(conditional::valuation(concurrent, move |ready| {
         let covered = desk::outcome::credal::OrderRef::coverage(&predicted_orders);
@@ -929,6 +977,7 @@ fn prepare_at(
             &fill_laws,
             &active_only.laws,
         );
+        let mut improvement = None;
         conditional::publish(conditional::Pricing {
                 funding: &funding,
                 scoped: &scoped,
@@ -938,6 +987,7 @@ fn prepare_at(
                 listings: &listings,
                 admissions: &admissions,
                 selection_limit,
+                replay_refined,
                 interrupted_branches,
                 repriced_branches,
                 rates: &rates,
@@ -952,10 +1002,14 @@ fn prepare_at(
                 issued, menu, chain, cut, deadline_monotonic_ns,
             }, |bundle| {
                 let conditional::Bundle { priced, mut requests, mut sleeve_orders, mut branches, acts, active, interrupted, repriced, selection_limit, displaced } = bundle;
-                let Priced { joint, decision, rates: priced, searches } = priced;
+                let Priced { refined, joint, decision, rates: priced, searches } = priced;
                 let t2 = Instant::now();
                 let t3 = t2;
                 let mut timing = json!({
+                    // Compare each grant with the issue clock plus elapsed
+                    // shadow time. Contingent requests follow active ones.
+                    "issued_monotonic_ns": issued_at,
+                    "active_requests": active,
                     "menus": (t1 - t0).as_secs_f64(),
                     // The live index freezes before borrowing the evidence.
                     // Charge that work to the same stage as replay reconstruction.
@@ -978,7 +1032,10 @@ fn prepare_at(
                 let mut record = record(
                     &joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests,
                 );
-                record["economics"] = economics(&joint, &decision, &bankroll, &requests[..active], &incentives, &by_engine)?;
+                record["economics"] = economics(&joint, &decision, &bankroll, &requests[..active], &incentives, &by_engine, &amounts)?;
+                if refined {
+                    ev_obj["refined_active"] = json!(true);
+                }
                 if let Some(limit) = selection_limit {
                     ev_obj["selection_limit"] = json!(limit);
                 }
@@ -1081,8 +1138,15 @@ fn prepare_at(
                     equity,
                     at_ns,
                     timing,
-                })).map_err(|_| "policy receiver stopped".to_string())
-        })
+                })).map_err(|_| "policy receiver stopped".to_string())?;
+                // Only detached live or timed shadow work may improve a
+                // published solution. Replay follows the recorded goal.
+                if let Some(end) = expiry.filter(|_| concurrent && !decision.timed_out && !refined) {
+                    improvement = funding.refinement(end)?;
+                }
+                Ok(())
+        })?;
+        Ok(improvement)
     })))
 }
 
@@ -1298,7 +1362,8 @@ fn requests_with_sleeves(
     sleeve_of: &dyn Fn(&Column) -> Sleeve,
     branch: Option<&desk::outcome::observation::ConditionalLaw>,
 ) -> Result<(Vec<OrderRequest>, Vec<SleeveOrderRecord>), String> {
-    let (send, cancel) = orders(joint, decision)?;
+    let (mut send, cancel) = orders(joint, decision)?;
+    times.dispatch.prioritize(&mut send, joint, decision, bankroll, branch.is_some());
     let pred_return = decision_predicted_return(joint, decision);
     let id = |column: usize, leg: usize| {
         let mut h = Sha256::new();
@@ -1517,6 +1582,7 @@ fn economics(
     requests: &[OrderRequest],
     incentives: &[Box<desk::outcome::credal::Accrual>],
     upstream: &BTreeMap<String, u64>,
+    amounts: &amounts::State,
 ) -> Result<Value, String> {
     let mut activity = BTreeMap::<&str,usize>::new();
     for request in requests {
@@ -1564,30 +1630,10 @@ fn economics(
             "credit_due_seconds":terms.and_then(|c| c.release.as_ref()).map(ratio),
         }));
     }
-    let estimate = match &decision.chosen {
-        Some(chosen) if !selected.is_empty() => {
-            let lower = proposer::factored::envelope::cash_difference_floor(
-                &joint.problem.domain,
-                &decision.units,
-                &joint.hold,
-                chosen,
-            ).map_err(|error| error.to_string())?;
-            Some(lower.mul(&joint.wealth_scale.to_q()))
-        }
-        _ => None,
-    };
-    let hourly = match (&estimate,&duration) {
-        (Some(delta),Some(seconds)) if seconds.is_positive() => {
-            // classified(wire_fact): seconds per hour
-            Some(proposer::qmath::q_div(&delta.mul(&Q::from_u64(3600)), seconds).map_err(|e|e.to_string())?)
-        }
-        _ => None,
-    };
-    let recovery_hourly = match (&estimate, &lock) {
-        (Some(delta), Some(seconds)) if seconds.is_positive() => {
-            Some(proposer::qmath::q_div(&delta.mul(&Q::from_u64(3600)), seconds).map_err(|e| e.to_string())?)
-        }
-        _ => None,
+    let [estimate, hourly, recovery_hourly] = if selected.is_empty() {
+        [None, None, None]
+    } else {
+        amounts.report(joint, decision, duration, lock.clone())?
     };
     Ok(json!({
         "priced_by_engine":upstream,
@@ -1595,9 +1641,9 @@ fn economics(
         "selected":selected,
         "entries_by_venue":activity,
         "new_reserve_usd":ratio(&cash_used),
-        "modeled_discounted_net_lower_usd":estimate.as_ref().map(ratio),
-        "modeled_discounted_net_lower_usd_per_exposure_hour":hourly.as_ref().map(ratio),
-        "modeled_discounted_net_lower_usd_per_recovery_hour":recovery_hourly.as_ref().map(ratio),
+        "modeled_discounted_net_lower_usd":estimate,
+        "modeled_discounted_net_lower_usd_per_exposure_hour":hourly,
+        "modeled_discounted_net_lower_usd_per_recovery_hour":recovery_hourly,
         "latest_declared_reuse_seconds":lock.filter(Q::is_positive).as_ref().map(ratio),
     }))
 }
@@ -1755,8 +1801,17 @@ struct Tally {
 }
 
 impl Tally {
+    fn for_tape(tape: &Path, bodies: reading::corpus::Bodies) -> Result<Self, String> {
+        let documents = desk::catalog::Documents::at(tape)?;
+        Self::new(Meaning::reconstruct(&documents, bodies)?)
+    }
+
+    #[cfg(test)]
     fn reconstruct(bodies: reading::corpus::Bodies) -> Result<Self, String> {
-        Self::new(Meaning::reconstruct(bodies)?)
+        Self::new(Meaning::Reconstruct {
+            reader: Box::new(reading::semantic::native::open("decide", bodies, None)?),
+            projection: None,
+        })
     }
 
     fn new(meaning: Meaning) -> Result<Self, String> {
@@ -1910,11 +1965,16 @@ impl Tally {
         h.update(routes.digest());
         h.update(self.prediction.rewards.digest());
         h.update(self.sleeves.digest());
+        if let Some(pin) = self.meaning.document_pin() {
+            h.update(b"semarb/system-one/documents/v1");
+            h.update(pin);
+        }
         h.finalize().into()
     }
 
-    fn census(census: &reading::semantic::live::DecisionCensus) -> Value {
+    fn census(census: &reading::semantic::live::DecisionCensus, pin: Option<[u8; 32]>) -> Value {
         json!({
+            "document_manifest_sha256": pin.map(|id| hex(&id)),
             "listings": census.listings,
             "unread": census.unread,
             "determinations": census.determinations,
@@ -1938,12 +1998,20 @@ impl Tally {
     ) -> Result<EvidenceRef<'a>, String> {
         let routes = self.prediction.round_trips();
         let digest = self.digest_with_routes(&routes);
+        let before = Instant::now();
+        let pin = self.meaning.document_pin();
         let (publication, census) = self.meaning.read(self.semantic_next)?;
-        let census = Self::census(census);
+        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            eprintln!("meaning {}", json!({
+                "cut": self.cut, "seconds": before.elapsed().as_secs_f64(), "work": publication.profile(),
+            }));
+        }
+        let census = Self::census(census, pin);
         let lowered = publication.snapshot();
         Ok(EvidenceRef {
             cursor: None,
             selection_limit: None,
+            replay_refined: false,
             interrupted_branches: Vec::new(),
             repriced_branches: BTreeMap::new(),
             market: None,
@@ -1970,8 +2038,9 @@ impl Tally {
     fn evidence(&mut self) -> Result<Evidence, String> {
         let routes = self.prediction.round_trips();
         let digest = self.digest_with_routes(&routes);
+        let pin = self.meaning.document_pin();
         let (publication, census) = self.meaning.read(self.semantic_next)?;
-        let census = Self::census(census);
+        let census = Self::census(census, pin);
         let lowered = Arc::clone(publication.snapshot());
         Ok(Evidence {
             cut: self.cut,
@@ -1992,9 +2061,6 @@ impl Tally {
         })
     }
 }
-
-/// The version System One's statements name in the decider.
-const SYSTEM_ONE: &str = "decide";
 
 /// Serialize the priced record by reference directly into the lane buffer.
 /// Keep canonical map order for byte-identical decision receipts.
@@ -2114,7 +2180,7 @@ fn submitter_loop(
     tape: PathBuf,
     report: PathBuf,
     state_path: PathBuf,
-    reactor: reaction::Handle,
+    mut reactor: reaction::Handle,
     slot: Arc<(Mutex<SubmitterSlot>, Condvar)>,
 ) -> Result<(), String> {
     let decisions = Submitter::decisions(&tape);
@@ -2173,10 +2239,13 @@ fn submitter_loop(
                         let receipt = cursor.prior.as_ref().ok_or("missing committed issuance")?;
                         let publication = reactor.recorded(job.cut, receipt)?;
                         if made.requests.is_empty() {
+                            // Only an explicit withdrawal takes effect at the
+                            // decision receipt; a staged portfolio needs custody.
+                            reactor.activate(publication)?;
                             published_ns = Some(tape::clock::now().monotonic_ns);
                         } else {
                             let ready = reactor.prepare_grant(
-                                publication, &made.requests, made.plan.as_ref(), &decisions, &orders, job.timeout,
+                                publication, &made.requests, made.plan.as_ref(), &decisions, &orders,
                             );
                             let ready = ready.map(|mut prepared| {
                                 published_ns = Some(tape::clock::now().monotonic_ns);
@@ -2256,6 +2325,7 @@ struct MakerTouch {
 }
 
 impl MakerTouch {
+    #[cfg(test)]
     fn at(market: &view::Market, origin: &str, listing: &Agreement) -> Result<Self, String> {
         let cell = market.cell_of(origin, listing).ok_or("maker lacks market")?;
         let (bids, asks) = match (&cell.book, &cell.top) {
@@ -2304,9 +2374,20 @@ struct InputTimes {
     // A fresh native order can still lack a current observation branch.
     // Only a replacement covering that claim may make it executable.
     latest: Option<u64>,
+    horizons: [Option<(u64, u64)>; 2],
     conditional_only: std::collections::BTreeSet<(String, Key, bool)>,
     clocks: Arc<view::market::MarketClocks>,
-    makers: BTreeMap<(String, Key), MakerTouch>,
+    makers: inputs::Touches,
+    dispatch: desk::outcome::menu::DispatchOrder,
+}
+
+struct InputContext<'a> {
+    market: &'a view::Market,
+    books: &'a BookIndex,
+    fixings: &'a Fixings,
+    dependencies: &'a BTreeMap<(String, Key), Vec<QuoteGuard>>,
+    issued: view::Stamp,
+    replacements: &'a BTreeMap<(String, Key), Vec<&'a desk::outcome::observation::ConditionalLaw>>,
 }
 
 impl InputTimes {
@@ -2316,7 +2397,7 @@ impl InputTimes {
     }
 
     fn from_clocks(clocks: Arc<view::market::MarketClocks>) -> Self {
-        Self { latest: None, clocks, makers: BTreeMap::new(), conditional_only: Default::default() }
+        Self { latest: None, horizons: [None; 2], clocks, makers: Arc::default(), dispatch: Default::default(), conditional_only: Default::default() }
     }
 
     fn book(&self, origin: &str, listing: &Agreement) -> Result<u64, String> {
@@ -2378,39 +2459,34 @@ impl InputTimes {
 
     fn require_current(
         &mut self,
-        market: &view::Market,
+        context: &InputContext<'_>,
+        key: &(String, Key),
+        observed: Option<u64>,
         leg: &desk::outcome::Leg,
-        fixings: &Fixings,
-        dependencies: &BTreeMap<(String, Key), Vec<QuoteGuard>>,
-        issued: view::Stamp,
-        replacements: &BTreeMap<(String, Key), Vec<&desk::outcome::observation::ConditionalLaw>>,
     ) -> Result<(), String> {
-        let key = (leg.origin.clone(), leg.listing.clone());
+        let InputContext { market, books, fixings, dependencies, issued, replacements } = *context;
         let at = issued.monotonic_ns;
         let native = match &leg.quote {
             Some(quote) => self.oldest(quote.oldest_input_ns, &quote.guards, at)?,
-            None => self.clocks.observed(&key).ok_or("order lacks a book")?,
+            None => observed.ok_or("order lacks a book")?,
         };
         let immediate = leg.quote.is_some() || leg.mode.immediate();
         current_at(native, at, immediate)?;
         if leg.quote.is_none() && !leg.mode.immediate() {
-            use std::collections::btree_map::Entry;
-            let touch = match self.makers.entry(key.clone()) {
-                Entry::Occupied(slot) => slot.into_mut(),
-                Entry::Vacant(slot) => {
-                    let listing = Agreement::of(Name::of(&leg.listing.0, &leg.listing.1));
-                    slot.insert(MakerTouch::at(market, &leg.origin, &listing)?)
-                }
-            };
-            touch.own(leg.side)?;
+            if !self.makers.contains_key(key) {
+                let (bid, ask) = books.touch(market, key).ok_or("maker lacks priced book")?;
+                Arc::get_mut(&mut self.makers).ok_or("maker snapshot already issued")?
+                    .insert(key.clone(), MakerTouch { bid: bid.clone(), ask: ask.clone() });
+            }
+            self.makers[key].own(leg.side)?;
         }
         let current = || -> Result<u64, String> {
             let mut first = native;
             let mut cap = u64::MAX;
-            if let Some(inputs) = dependencies.get(&key) {
+            if let Some(inputs) = dependencies.get(key) {
                 first = self.oldest(first, inputs, at)?;
             }
-            if let Some(regions) = fixings.get(&key) {
+            if let Some(regions) = fixings.get(key) {
                 let (guards, deadline) = order_guards(leg, self, Some(regions), issued, 0)?;
                 first = self.oldest(first, &guards, at)?;
                 if deadline <= at {
@@ -2421,7 +2497,7 @@ impl InputTimes {
             current_at(first, at, immediate)?;
             Ok(cap.min(first.checked_add(validity_ns(immediate)).ok_or("input expiry overflow")?))
         };
-        let replacement = replacements.get(&key).into_iter().flatten()
+        let replacement = replacements.get(key).into_iter().flatten()
             .filter(|law| law.valid_until_ns > at && !law.guards.is_empty())
             .filter_map(|law| {
                 // The auction reports each invalid guard separately. It
@@ -2434,11 +2510,16 @@ impl InputTimes {
             Ok(until) => Some(until).max(replacement),
             Err(reason) => {
                 let Some(until) = replacement else { return Err(reason) };
-                self.conditional_only.insert((key.0, key.1, immediate));
+                self.conditional_only.insert((key.0.clone(), key.1.clone(), immediate));
                 Some(until)
             }
         };
         self.latest = self.latest.max(latest);
+        if let Some(end) = latest {
+            let (earliest, latest) = self.horizons[usize::from(immediate)].get_or_insert((end, end));
+            *earliest = (*earliest).min(end);
+            *latest = (*latest).max(end);
+        }
         Ok(())
     }
 }
@@ -2588,7 +2669,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         &state_path,
         tally.checkpoint.as_ref().map(|c| &c.seed),
     )?;
-    let mut attachment = attachment::Attachment::open(&tape)?;
+    let mut attachment = attachment::Attachment::open(&tape, tally.meaning.catalog_epoch()?)?;
     let initial = policy_cursor(&Submitter::decisions(&tape))?;
     let restored = match attachment.restore(&ring, &mut follower, &mut tally, initial.prior.as_ref())? {
         Some(pair) => Some(pair),
@@ -2657,6 +2738,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut wake = ValuationWake { pending: tally.cut != 0, ..Default::default() };
     loop {
         // Freeze this prefix. New arrivals belong to the next valuation.
+        let before_drain = tally.cut;
         let published = follower.published();
         if until.is_some_and(|end| published > end) {
             return Err("publisher passed its terminal cut".into());
@@ -2743,7 +2825,20 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         if market.source.run() != follower.writer() {
             return Err("market and ledger publications belong to different runs".into());
         }
-        wake.pending |= market.drain(&mut follower, &mut tally)?;
+        let changed_market = market.drain(&mut follower, &mut tally)?;
+        wake.pending |= changed_market;
+        wake.pending |= economic.funding.take_improvement();
+        // Index actual new receipts while solving or awaiting custody.
+        // The old snapshot still owns its priced inputs and issuance chain.
+        // Draining here neither consumes a wake nor advances the WAL read.
+        if (portfolio.searching.is_some() || !submitter_idle)
+            && (changed_market || tally.cut != before_drain || tally.reset_market)
+        {
+            let (books, changed) = economic.freeze_books(
+                follower.market_mut(), tally.cut, std::mem::take(&mut tally.reset_market),
+            );
+            snapshot.advance(&follower.folded().market, &mut market.source, &books.clocks, &changed)?;
+        }
         if submitter_idle && portfolio.searching.is_none() && standby.is_none() {
             attachment.maintain(&follower, &tally, market, &ledger)?;
         }
@@ -2868,7 +2963,7 @@ fn learn(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         .map(|s| s.parse::<u64>().map_err(|_| "invalid final record"))
         .transpose()?;
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
-    let mut tally = Tally::reconstruct(desk::tape_bodies(reader.blob_store()))?;
+    let mut tally = Tally::for_tape(&tape, desk::tape_bodies(reader.blob_store()))?;
     if let Some(path) = fields.remove("--state") {
         apply_seed_evidence(&mut tally, &load_seed_evidence(Path::new(&path))?)?;
     }
@@ -2919,6 +3014,18 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     };
     let from = record_bound("--from")?;
     let until = record_bound("--until")?;
+    // Fixed exclusive cuts provide repeatable warm vs cold diagnostics.
+    // Only the choice of inputs changes. Authority still starts at the read.
+    let mut cuts = fields.remove("--cuts").map(|list| {
+        let values = list.split(',').map(|item| item.parse::<u64>().map_err(|_| "invalid shadow cut"))
+            .collect::<Result<VecDeque<_>, _>>()?;
+        if values.front() == Some(&0) || !values.iter().is_sorted_by(|a, b| a < b)
+            || from.is_some() || until.is_some()
+        {
+            return Err("--cuts requires strictly increasing positive cuts without --from or --until");
+        }
+        Ok(values)
+    }).transpose()?;
     let state_path = fields.remove("--state").map(PathBuf::from);
     let mut zstar_tailer = fields
         .remove("--zstar-reads")
@@ -2934,7 +3041,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(reader.blob_store())));
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    let mut tally = Tally::reconstruct(desk::tape_bodies(reader.blob_store()))?;
+    let mut tally = Tally::for_tape(&tape, desk::tape_bodies(reader.blob_store()))?;
     if let Some(p) = &state_path {
         if p.exists() {
             let seed = load_seed_evidence(p)?;
@@ -2984,7 +3091,12 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             continue;
         };
         let at = now.ticks_ns().to_q();
-        if at.compare(&due_ns) == exact::num::Cmp::Less {
+        if let Some(targets) = &mut cuts {
+            if targets.front() != Some(&view.cut_u64()) {
+                continue;
+            }
+            targets.pop_front();
+        } else if at.compare(&due_ns) == exact::num::Cmp::Less {
             continue;
         }
         let started = Instant::now();
@@ -3042,10 +3154,16 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             writeln!(out, "{line}").map_err(|e| e.to_string())?;
             out.flush().map_err(|e| e.to_string())?;
         }
+        if cuts.as_ref().is_some_and(VecDeque::is_empty) {
+            break;
+        }
         let took = Q::from_u64(
             u64::try_from(started.elapsed().as_nanos()).map_err(|_| "decision time overflow")?,
         );
         due_ns = at.add(&took);
+    }
+    if let Some(missing) = cuts.and_then(|targets| targets.front().copied()) {
+        return Err(format!("tape lacks timed shadow cut {missing}"));
     }
     eprintln!("decide shadow: {decided} decisions, {unfunded} cuts with no funded pool");
     Ok(())
@@ -3065,6 +3183,7 @@ struct Cited {
 /// One interpretation of durable issuance and the ordered evidence it
 /// cites. Restart stops at custody's verified receipt. Audit checks all.
 struct Recorded {
+    activations: reaction::replay::Activations,
     recorded: BTreeMap<(u64, u64), Vec<u8>>,
     cited: BTreeMap<(u64, u64), Cited>,
     gaps: Vec<(u64, u64)>,
@@ -3076,6 +3195,7 @@ struct Recorded {
 fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recorded, String> {
     // The WAL sequence orders distinct publications at one evidence prefix.
     let mut recorded: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
+    let mut activations = reaction::replay::Activations::default();
     let mut cursor = None;
     let mut source = None;
     let mut first_run = None;
@@ -3093,9 +3213,18 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
         }
         if let Record::Began { run_id, .. } = &env.record {
             first_run.get_or_insert(*run_id);
+            activations.clear();
             cursor = Some(PolicyCursor::new(intake::execution::PolicyOwner {
                 tape: source.ok_or("missing source epoch")?, epoch: env.seq.0, run: *run_id,
             }));
+        }
+        if let Record::OrderIntent { payload, .. } = &env.record {
+            activations.intent(env.seq.0, payload)?;
+        }
+        if matches!(&env.record, Record::Frame { origin, channel, kind: intake::execution::ACTIVATION_KIND, .. }
+            if origin == intake::execution::VERIFIER_ORIGIN && channel == intake::execution::VERIFIER_CHANNEL)
+        {
+            activations.accept(&env.record, env.seq.0)?;
         }
         if let Record::EconomicDecision {
             cut,
@@ -3106,6 +3235,7 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
             let current = cursor.as_mut().ok_or("decision before run")?;
             let digest = tape::blob::sha256_bytes(payload);
             let mut retain = false;
+            let mut nonempty = false;
             if *schema == ECONOMIC_INLINE_SCHEMA {
                 if cut.0 > env.seq.0 {
                     return Err("decision cites a future prefix".into());
@@ -3113,6 +3243,7 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
                 #[derive(serde::Deserialize)]
                 struct Header {
                     issuance: Issuance,
+                    orders: Vec<String>,
                     #[serde(default)]
                     retain_grant: bool,
                 }
@@ -3121,7 +3252,15 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
                     return Err("decision issuance lineage mismatch".into());
                 }
                 retain = header.retain_grant;
+                nonempty = !header.orders.is_empty();
                 recorded.insert((cut.0, env.seq.0), payload.clone());
+            }
+            if !retain {
+                if nonempty {
+                    activations.stage(current, env.seq.0, digest)?;
+                } else {
+                    activations.clear();
+                }
             }
             current.commit(env.seq.0, digest, retain)?;
         }
@@ -3242,7 +3381,7 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
         let run = first_run.ok_or("decision without a recorded run")?;
         split = Some(reaction::replay::Split::open(tape, run, std::iter::empty())?);
     }
-    Ok(Recorded { recorded, cited, gaps, cited_seed: cited_seed.flatten(), split, first_ns })
+    Ok(Recorded { activations, recorded, cited, gaps, cited_seed: cited_seed.flatten(), split, first_ns })
 }
 
 fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
@@ -3251,7 +3390,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     if !fields.is_empty() {
         return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
     }
-    let Recorded { recorded, cited, gaps, cited_seed, mut split, .. } = decision_history(&tape, None)?;
+    let Recorded { activations, recorded, cited, gaps, cited_seed, mut split, .. } = decision_history(&tape, None)?;
     let mut last_use = BTreeMap::new();
     for (&key, citation) in &cited {
         last_use.insert(citation.at, key);
@@ -3262,7 +3401,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(reader.blob_store())));
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    let mut tally = Tally::reconstruct(desk::tape_bodies(reader.blob_store()))?;
+    let mut tally = Tally::for_tape(&tape, desk::tape_bodies(reader.blob_store()))?;
     if let Some(expected_seed) = &cited_seed {
         let seed_file = state_path
             .as_ref()
@@ -3333,6 +3472,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let mut priced_evidence = evidence.as_ref();
             priced_evidence.cursor = Some(serde_json::from_value(recorded["issuance"]["cursor"].clone())
                 .map_err(|e| format!("invalid issuance cursor: {e}"))?);
+            priced_evidence.replay_refined = recorded["evidence"].get("refined_active") == Some(&Value::Bool(true));
             priced_evidence.selection_limit = recorded["evidence"].get("selection_limit")
                 .map(|n| serde_json::from_value(n.clone())).transpose().map_err(|e| e.to_string())?;
             if let Some(repriced) = recorded["evidence"].get("repriced_branches") {
@@ -3370,6 +3510,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     "the decision recorded at cut {cut} differs from its replay"
                 ));
             }
+            activations.verify(*cut, key.1, &made.requests)?;
             ledger.note(&made.equity, &made.at_ns);
             if last_use.get(at) == Some(*key) {
                 read.remove(at);
@@ -3632,7 +3773,7 @@ mod tests {
         }
         if use_catalog && gap_before.is_none() {
             let rebuild = |seed: Option<SeedEvidence>, full_observations| -> Result<SeedEvidence, String> {
-                let mut restored = Tally::reconstruct(desk::tape_bodies(blobs.clone()))?;
+                let mut restored = Tally::for_tape(dir, desk::tape_bodies(blobs.clone()))?;
                 restored.checkpoint = seed.map(|seed| Checkpoint {
                     path: dir.join("state.json"),
                     seed,
@@ -3716,7 +3857,7 @@ mod tests {
             append(true, &mut store)?;
             store.flush().map_err(|e| e.to_string())?;
             assert_eq!(first.digest, rebuild(None, true)?.digest);
-            let mut partial = Tally::reconstruct(desk::tape_bodies(blobs.clone()))?;
+            let mut partial = Tally::for_tape(dir, desk::tape_bodies(blobs.clone()))?;
             let mut held = [0; 32];
             let prefix = advance_replica_forward(
                 dir, Replica::new(dir, blobs.clone()), inc_seq, &mut partial, &mut held,
@@ -3734,7 +3875,7 @@ mod tests {
         let mut tally = if use_catalog {
             Tally::new(Meaning::subscribe(dir)?)?
         } else {
-            Tally::reconstruct(desk::tape_bodies(blobs.clone()))?
+            Tally::for_tape(dir, desk::tape_bodies(blobs.clone()))?
         };
         let replica = if let Some(target) = gap_before {
             let mut repaired_chain = [0; 32];
@@ -4095,7 +4236,7 @@ mod tests {
                 path: state_path.clone(), full_observations: false,
                 seed: snapshot_seed_evidence(&tally, chain),
             });
-            let old = attachment::Attachment::open(dir)?;
+            let old = attachment::Attachment::open(dir, resumed.meaning.catalog_epoch()?)?;
             assert!(old.restore(&ring, &mut next, &mut resumed, cursor.prior.as_ref())?.is_none());
             let mut wrong = cursor.clone();
             wrong.prior.as_mut().ok_or("missing test receipt")?.digest[0] ^= 1;
@@ -4498,7 +4639,7 @@ mod tests {
             region(Some(q(4_999_970, 100)), None),
         ])]);
         let mut times = InputTimes::at(&Folded::default());
-        times.makers.insert(key.clone(), MakerTouch { bid: Some(q(45, 100)), ask: None });
+        Arc::get_mut(&mut times.makers).unwrap().insert(key.clone(), MakerTouch { bid: Some(q(45, 100)), ask: None });
         let (taking, deadline) = order_guards(&ioc, &times, fixings.get(&key).map(Vec::as_slice), issued, 0).unwrap();
         assert_eq!(deadline, 1_000_000_016);
         assert!(matches!(
@@ -4768,6 +4909,7 @@ mod tests {
             "IOC unwind must emit no resting guards"
         );
 
+        amounts::check_reuse(&priced.joint, &priced.decision);
         conditional::assert_ready_before_straggler(priced);
 
         // A future book band supplies the missing settlement law. Even a
@@ -4810,6 +4952,7 @@ mod tests {
                 rates: &rates,
                 contingent,
                 selection_limit: None,
+                replay_refined: false,
                 interrupted_branches: interrupted_branches.clone(),
                 repriced_branches: repriced.clone(),
                 sleeves: &SleeveLedger::new(),

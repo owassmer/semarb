@@ -72,6 +72,7 @@ use crate::semantic::egraph::{
 use crate::semantic::execution::{derive_supervision, CandidateInterpretation, ObservedHistory};
 use crate::semantic::family::{Families, FamilyDelta, Member, TemplateChange, ALIGNMENT_CELLS};
 use crate::semantic::graph::{ByteSpan, GraphChoice, TypedEdge};
+use crate::semantic::native::{DocumentEvidence, DocumentSpan, Index, Proposals};
 use crate::semantic::observed::{Observed, ObservedCensus};
 use crate::source_text::{PassageText, SourceText};
 
@@ -84,6 +85,12 @@ type TextFamily = ([u8; 32], String, usize);
 /// Per text family of a listing, the spans of its fills at the slots that do not name the
 /// observation (none where its text is held unaligned).
 type Signature = BTreeMap<TextFamily, Option<Vec<Range<usize>>>>;
+
+struct Verbatim {
+    key: String,
+    signature: Signature,
+    reused: bool,
+}
 
 /// The spans of a listing's fills in one text family at the slots that do not name the
 /// observation: what its verbatim key keeps out of that text. None where the text is held
@@ -898,6 +905,7 @@ struct Binding {
     declared: Option<(Program, WallAuthority)>,
     /// Every page of each governing document it names that the view holds: layer and text.
     governing: Vec<(String, Arc<str>)>,
+    documents: Proposals,
     /// The latest record its declaration and governing documents were stated at.
     evidence: Mag,
     /// What it pays as a function of the legs it declares, where it declares any and its terms
@@ -1367,6 +1375,10 @@ struct Readers {
 
 /// System One's fold: the hypergraph of every listing's reading, kept current per receipt.
 pub struct SystemOne {
+    pub(super) receipts: usize,
+    pub(super) declarations: super::egraph::Work,
+    pub(super) construction_search: super::egraph::Work,
+    pub(super) text_keys: super::egraph::Work,
     version: String,
     graph: CredalEGraph,
     term_clock: TermClock,
@@ -1411,6 +1423,9 @@ pub struct SystemOne {
     /// stated two values.
     counts: BTreeMap<(String, String), (u64, u64)>,
     changed_trials: BTreeSet<String>,
+    // A learned fixing is stated beside the graph. Its authority can
+    // change even when a lone claim has no unification edge to update.
+    changed_terms: BTreeSet<ClaimKey>,
     changed_parents: BTreeSet<(String, String)>,
     changed_pools: BTreeSet<String>,
     /// Under each (issuer, agreement): how many of its listings are settled, and how many stated
@@ -1443,6 +1458,7 @@ pub struct SystemOne {
     /// The pages of each governing document version the view holds, by digest: each page's
     /// layer name and text.
     pages: BTreeMap<[u8; 32], Vec<(String, Arc<str>)>>,
+    pub(super) documents: Index,
     /// Failures are scoped to one digest and retried on its next publication.
     unreadable_governing: BTreeMap<[u8; 32], String>,
     /// The tape's blob read, for the governing bodies the view retains by digest.
@@ -1476,7 +1492,7 @@ pub struct SystemOne {
     rebuilds: Option<BTreeSet<String>>,
     /// The published series the tape carries, and the fixing each listing's recorded values
     /// reproduce.
-    observed: Observed,
+    pub(super) observed: Observed,
 }
 
 /// Declared field, text parameter and numeral position within that text.
@@ -1622,6 +1638,10 @@ impl SystemOne {
         }
         Ok(Self {
             version: version.to_owned(),
+            receipts: 0,
+            declarations: Default::default(),
+            construction_search: Default::default(),
+            text_keys: Default::default(),
             term_clock: TermClock::default(),
             scope_index: BTreeMap::new(),
             graph: CredalEGraph::default(),
@@ -1648,6 +1668,7 @@ impl SystemOne {
             anchors: BTreeMap::new(),
             counts: BTreeMap::new(),
             changed_trials: BTreeSet::new(),
+            changed_terms: BTreeSet::new(),
             changed_parents: BTreeSet::new(),
             changed_pools: BTreeSet::new(),
             stated_under: BTreeMap::new(),
@@ -1663,6 +1684,7 @@ impl SystemOne {
             applicable: BTreeMap::new(),
             programs: Programs::default(),
             pages: BTreeMap::new(),
+            documents: Index::default(),
             unreadable_governing: BTreeMap::new(),
             bodies: None,
             naming: BTreeMap::new(),
@@ -1777,6 +1799,20 @@ impl SystemOne {
         std::mem::take(&mut self.lessons)
     }
 
+    pub fn document_pin(&self) -> Option<[u8; 32]> {
+        self.documents.pin
+    }
+
+    pub fn document_evidence(&self, claim: &ClaimKey) -> impl Iterator<Item = &DocumentEvidence> {
+        self.listings.get(claim).into_iter()
+            .flat_map(|listed| &listed.binding.documents).flat_map(|doc| &doc.links)
+    }
+
+    pub fn document_spans(&self, claim: &ClaimKey) -> impl Iterator<Item = &DocumentSpan> {
+        self.listings.get(claim).into_iter()
+            .flat_map(|listed| &listed.binding.documents).flat_map(|doc| &doc.spans)
+    }
+
     pub fn graph(&self) -> &CredalEGraph {
         &self.graph
     }
@@ -1866,14 +1902,26 @@ impl SystemOne {
     pub fn track_changes(&mut self) {
         self.graph.track_changes();
         self.changed_trials.clear();
+        self.changed_terms.clear();
         self.changed_parents.clear();
         self.changed_pools.clear();
     }
 
     /// A changed count leaves the feasible rows intact. The indexed
     /// publication can update those authorities without re-solving rows.
-    pub(super) fn take_publication(&mut self) -> Result<super::publication::Patch, String> {
+    pub(super) fn take_publication(
+        &mut self,
+        previous: &super::publication::Delta,
+    ) -> Result<super::publication::Patch, String> {
         let mut scope = self.graph.take_changed();
+        for claim in std::mem::take(&mut self.changed_terms) {
+            let key = (claim.registry.as_bytes().to_vec(), claim.code.as_bytes().to_vec());
+            for row in previous.readings(&key) {
+                if !scope.contains(&row.clause) && row.observation_term != self.observation_term(&claim) {
+                    scope.insert(row.clause.clone());
+                }
+            }
+        }
         self.graph.connected(&mut scope);
         let replacement = match self.lower_changed(&scope) {
             Ok(rows) => rows,
@@ -1909,6 +1957,11 @@ impl SystemOne {
     /// the take, on the claims and factors it restates.
     pub fn take_changed(&mut self) -> Result<(BTreeSet<ClauseId>, LoweredJointRelation), String> {
         let mut scope = BTreeSet::new();
+        for claim in std::mem::take(&mut self.changed_terms) {
+            if let Some(listed) = self.listings.get(&claim) {
+                scope.insert(listed.read.clause()?);
+            }
+        }
         for name in std::mem::take(&mut self.changed_trials) {
             if let Some(c) = self.constructions.get(&name) {
                 for member in &c.members {
@@ -1996,6 +2049,7 @@ impl SystemOne {
         view: &View,
         events: impl IntoIterator<Item = &'a Event>,
     ) -> Result<(), String> {
+        self.receipts += 1;
         self.batch(|one| one.fold_receipt(view, events))
     }
 
@@ -2120,6 +2174,9 @@ impl SystemOne {
         {
             if let Some(cut) = view.cut_u64().checked_sub(1) {
                 if !view.declaration_changed_at(event, cut) {
+                    self.declarations.visited += 1;
+                    self.declarations.unchanged += 1;
+                    self.declarations.reused += 1;
                     return Ok(());
                 }
             }
@@ -2161,7 +2218,7 @@ impl SystemOne {
     /// The text pages of every governing document a listing names whose bytes the view holds,
     /// each a layer named by its text's digest. A document whose bytes yield no text is counted
     /// by why.
-    fn governing_pages(&mut self, view: &View, read: &Read) -> Vec<(String, Arc<str>)> {
+    fn governing_pages(&mut self, view: &View, read: &Read, proposals: &mut Proposals) -> Result<Vec<(String, Arc<str>)>, String> {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         for (registry, code) in &read.sources {
@@ -2198,11 +2255,14 @@ impl SystemOne {
                     Err(why) => Err(why.clone()),
                 };
                 let pages = match read {
-                    Ok(text) => (1..=text.page_count())
+                    Ok(text) => {
+                        self.documents.verify(key, &text)?;
+                        (1..=text.page_count())
                         .filter_map(|n| text.page(n))
                         .filter(|page| !page.trim().is_empty())
                         .map(|page| (digest(page.as_bytes()), Arc::from(page)))
-                        .collect(),
+                        .collect()
+                    }
                     Err(why) => {
                         self.unreadable_governing.insert(key, why);
                         continue;
@@ -2210,13 +2270,25 @@ impl SystemOne {
                 };
                 self.pages.insert(key, pages);
             }
+            if let Some(rows) = self.documents.bound.get(&key) {
+                if !rows.spans.is_empty() && !proposals.iter().any(|p| Arc::ptr_eq(p, rows)) {
+                    proposals.push(rows.clone());
+                }
+            }
             for page in self.pages.get(&key).into_iter().flatten() {
                 if seen.insert(page.0.clone()) {
                     out.push(page.clone());
                 }
             }
         }
-        out
+        // Keep the original page. Add each distinct, positively attached
+        // verbatim clause as a program context and a reproducible lesson layer.
+        for row in proposals.iter().flat_map(|rows| &rows.links) {
+            if seen.insert(row.citation.clone()) {
+                out.push((row.citation.clone(), row.text.clone()));
+            }
+        }
+        Ok(out)
     }
 
     /// A construction's programs went from `before` to `after`: keep its issuer's distinct
@@ -2412,6 +2484,7 @@ impl SystemOne {
                 return Err(format!("a listing whose name is not UTF-8: {why:?}"));
             }
         };
+        self.declarations.visited += 1;
         // The listing as the view holds it, made once: read here, and restated with it below.
         let (held, lineage) = match view.listing_with_lineage(agreement) {
             Some((listing, lineage)) => (Some(listing), lineage),
@@ -2441,6 +2514,7 @@ impl SystemOne {
                 None
             }
         };
+        self.declarations.recomputed += 1;
         let mut hidden = BTreeSet::new();
         for ancestor in lineage.into_iter().skip(1) {
             if fresh.as_ref().is_some_and(|read| read.parents.iter().any(|(registry, code)| {
@@ -2468,6 +2542,7 @@ impl SystemOne {
         }
         if let Some(previous) = self.listings.get(&claim) {
             if Some(&previous.read) == fresh.as_ref() {
+                self.declarations.unchanged += 1;
                 if publication_changed {
                     let same = fresh.map(|read| (read, previous.written.clone()));
                     return self.restate_listing(view, agreement, &claim, same, held);
@@ -2475,6 +2550,7 @@ impl SystemOne {
                 return Ok(());
             }
         }
+        self.declarations.invalidated += usize::from(self.listings.contains_key(&claim));
         // The family learns what this listing declares, in place of what it declared before.
         let mut moved: Vec<(String, Vec<(String, String)>)> = Vec::new();
         if let Some(previous) = self.listings.get(&claim) {
@@ -2540,7 +2616,20 @@ impl SystemOne {
 
     fn bind(&mut self, view: &View, listing: &Listing, read: &Read) -> Result<Binding, String> {
         let claim = &read.claim;
-        let governing = self.governing_pages(view, read);
+        let mut documents = Vec::new();
+        let governing = self.governing_pages(view, read, &mut documents)?;
+        if self.documents.pin.is_some() {
+            let previous = self.listings.get(claim).map(|l| &l.binding.documents);
+            let work = &mut self.documents.work;
+            work.visited += 1;
+            if previous == Some(&documents) {
+                work.reused += 1;
+                work.unchanged += 1;
+            } else {
+                work.invalidated += usize::from(previous.is_some());
+                work.recomputed += 1;
+            }
+        }
         let mut evidence = listing.records.iter().max_by(|a, b| by_mag(a, b))
             .ok_or("a listing the view holds by no record")?.clone();
         let settlement = self.compiler.compile_tracking(view, listing, &mut |version| {
@@ -2604,7 +2693,7 @@ impl SystemOne {
             }),
             Err(_) => None,
         };
-        Ok(Binding { declared, fixing, combination, governing, evidence })
+        Ok(Binding { declared, fixing, combination, governing, documents, evidence })
     }
 
     fn rebind(&mut self, claim: &ClaimKey, binding: Binding) -> Result<(), String> {
@@ -2671,7 +2760,7 @@ impl SystemOne {
                     .ok_or("a listing read that the view does not hold")?;
                 let binding = self.bind(view, &listing, &read)?;
                 if self.listings.get(claim).is_some_and(|old| {
-                    old.read == read && old.written == written
+                    old.read == read && old.written == written && old.binding.documents == binding.documents
                         && old.binding.combination.is_some() == binding.combination.is_some()
                 }) {
                     return self.rebind(claim, binding);
@@ -2686,6 +2775,11 @@ impl SystemOne {
         let mut touched: BTreeSet<ClauseId> = BTreeSet::new();
         let mut rebuild: BTreeSet<String> = BTreeSet::new();
         if let Some(previous) = self.listings.remove(claim) {
+            // A new edition can add or withdraw a duration while leaving
+            // this claim in the same series group with the same settlement.
+            if fresh.as_ref().is_some_and(|(_,_,_,b)| b.documents != previous.binding.documents) {
+                self.observed.retract(claim);
+            }
             if let Some((_, _, stated)) = &previous.determined {
                 self.pair_evidence(&previous.read, stated, false, &mut touched)?;
             }
@@ -2767,13 +2861,14 @@ impl SystemOne {
         if let Some((read, written, listing, binding)) = fresh {
             set_reason(&mut self.unread, &mut self.decision.unread, claim, None);
             let construction = read.construction(&written);
-            self.observed.listed(
-                claim,
-                &read.pool,
-                &construction,
-                &read.text,
-                &read.numerals,
-                &listing,
+            // Only operands from a currently retained, cited edition enter
+            // the search. They propose series names and whole window lengths.
+            // Exact publisher samples, trial matches and disagreement counts
+            // still determine whether a fixing can be used. Declared terms
+            // retain their own authority.
+            self.documents.windows += self.observed.listed_with_documents(
+                claim, &read.pool, &construction, &read.text, &read.numerals,
+                &listing, &binding.documents,
             );
             self.pools
                 .entry(read.pool.clone())
@@ -3189,6 +3284,8 @@ impl SystemOne {
         let Some(c) = self.constructions.get_mut(construction) else {
             return Ok(touched);
         };
+        self.construction_search.visited += 1;
+        self.construction_search.recomputed += 1;
         let before: Vec<Program> = c.programs().to_vec();
         c.space = None;
         c.unexplained = None;
@@ -3235,6 +3332,11 @@ impl SystemOne {
             Some(c) => c.programs().to_vec(),
             None => Vec::new(),
         };
+        if before == now {
+            self.construction_search.unchanged += 1;
+        } else {
+            self.construction_search.invalidated += usize::from(!before.is_empty());
+        }
         let changed = self.pool_shift(&pool, &before, &now);
         touched.extend(self.tick_zero_clauses_reading(&pool, &changed)?);
         Ok(touched)
@@ -3467,43 +3569,36 @@ impl SystemOne {
         self.rekeyed(key, &members)
     }
 
-    /// What [`Self::verbatim_key`] reads of a listing beyond its own fixed texts and form: per
-    /// text family, the spans of the fills at the slots that do not name the observation, or none
-    /// where the text is held unaligned. Equal signatures give one key, so a realignment that
-    /// leaves a listing's signature as it was needs neither its key nor its restatement.
-    fn verbatim_signature(&self, claim: &ClaimKey, listed: &Listed) -> Signature {
-        let mut out = Signature::new();
-        for (family, _) in families_of(listed.form, &listed.read) {
+    /// A listing replacement drops its old key and signature before any
+    /// new edges are stated. While that identity stands, its texts and form
+    /// are fixed. Only the exact ordered spans excluded from each text can
+    /// affect the hash. None (unaligned) differs from an empty exclusion.
+    fn verbatim(&self, claim: &ClaimKey, listed: &Listed) -> Verbatim {
+        let texts = families_of(listed.form, &listed.read);
+        let mut signature = Signature::new();
+        for (family, _) in &texts {
             let kept = kept_spans(
-                self.aligned.family(&family).and_then(|f| f.fills(claim)),
-                self.observing.get(&family),
+                self.aligned.family(family).and_then(|f| f.fills(claim)),
+                self.observing.get(family),
             );
-            out.insert(family, kept);
+            signature.insert(family.clone(), kept);
         }
-        out
-    }
-
-    /// A listing's observation, from its texts alone: its form, and each of its texts less what it
-    /// writes at the slots that restate a strike. That is what it writes at every slot that names
-    /// the observation, between what all its siblings write, and it stays the same however those
-    /// slots are drawn: a sibling that widens one moves no listing's observation. A text held
-    /// unaligned names its listing alone.
-    fn verbatim_key(&self, claim: &ClaimKey, listed: &Listed) -> String {
+        if let Some(key) = self.verbatim_of.get(claim) {
+            if self.verbatim_signed.get(claim) == Some(&signature) {
+                return Verbatim { key: key.clone(), signature, reused: true };
+            }
+        }
         let mut key = Sha256::new();
         key.update(listed.form);
-        for (family, text) in families_of(listed.form, &listed.read) {
+        for (family, text) in texts {
             key.update(family.1.len().to_le_bytes());
             key.update(family.1.as_bytes());
             key.update(family.2.to_le_bytes());
-            let fills = self.aligned.family(&family).and_then(|f| f.fills(claim));
-            match (fills, self.observing.get(&family)) {
-                (Some(fills), Some(observing)) => {
+            match &signature[&family] {
+                Some(fills) => {
                     let bytes = text.as_bytes();
                     let mut at = 0;
-                    for (fill, names) in fills.iter().zip(observing) {
-                        if *names {
-                            continue;
-                        }
+                    for fill in fills {
                         let kept = &bytes[at..fill.start];
                         key.update(kept.len().to_le_bytes());
                         key.update(kept);
@@ -3513,7 +3608,7 @@ impl SystemOne {
                     key.update(rest.len().to_le_bytes());
                     key.update(rest);
                 }
-                (None, Some(_) | None) | (Some(_), None) => {
+                None => {
                     key.update(claim.registry.len().to_le_bytes());
                     key.update(claim.registry.as_bytes());
                     key.update(claim.code.len().to_le_bytes());
@@ -3522,7 +3617,7 @@ impl SystemOne {
             }
         }
         let d: [u8; 32] = key.finalize().into();
-        hex(&d)
+        Verbatim { key: hex(&d), signature, reused: false }
     }
 
     /// An anchor leaving its class invalidates every edge to the old span.
@@ -3556,16 +3651,26 @@ impl SystemOne {
         for claim in self.observed.settle() {
             if let Some(l) = self.listings.get(&claim) {
                 settled.insert(l.read.clause()?);
+                if self.graph.tracking && l.binding.fixing.is_none() {
+                    self.changed_terms.insert(claim);
+                }
             }
         }
         // Re-index changed keys before emitting any edges. Otherwise the
         // first sibling can still see yesterday's anchor during a revision.
         let mut moved = Vec::new();
+        // Keep the exact result across anchor removal. Detaching anchors
+        // does not change the alignment, text, or construction of a claim.
+        let mut checked = BTreeMap::new();
         for clause in &settled {
             for claim in self.by_clause.get(clause).into_iter().flatten() {
                 let Some(listed) = self.listings.get(claim) else { continue };
-                let changed = self.verbatim_of.get(claim)
-                    .is_some_and(|old| *old != self.verbatim_key(claim, listed));
+                let changed = self.verbatim_of.get(claim).is_some_and(|old| {
+                    let now = self.verbatim(claim, listed);
+                    let changed = *old != now.key;
+                    checked.insert(claim.clone(), now);
+                    changed
+                });
                 let fixing = self.observed.own_fixing(claim).map(|(key, _)| key);
                 if changed || self.fixing_of.get(claim) != fixing.as_ref() {
                     moved.push((claim.clone(), clause.clone()));
@@ -3593,7 +3698,7 @@ impl SystemOne {
                 .collect();
             let mut edges: Vec<HyperEdge> = Vec::new();
             for claim in members {
-                self.edges_of(&claim, &mut edges)?;
+                self.edges_of(&claim, &mut edges, checked.remove(&claim))?;
             }
             deltas.push((clause.clone(), edges));
         }
@@ -3619,7 +3724,12 @@ impl SystemOne {
         Ok(())
     }
 
-    fn edges_of(&mut self, claim: &ClaimKey, edges: &mut Vec<HyperEdge>) -> Result<(), String> {
+    fn edges_of(
+        &mut self,
+        claim: &ClaimKey,
+        edges: &mut Vec<HyperEdge>,
+        checked: Option<Verbatim>,
+    ) -> Result<(), String> {
         self.reading_kind.remove(claim);
         self.without_candidates.remove(claim);
         let Some(listed) = self.listings.get(claim) else {
@@ -3726,6 +3836,14 @@ impl SystemOne {
         }
         let coords = listed.read.coords(&listed.written)?;
         let undetermined = listed.determined.is_none();
+        let citation = (!listed.binding.documents.is_empty()).then(|| {
+            let mut h = Sha256::new();
+            for doc in &listed.binding.documents {
+                h.update(doc.spans[0].model);
+                h.update(doc.spans[0].document);
+            }
+            hex(&h.finalize().into())
+        });
         let (weights, weigher, weighed) = self.weights(claim, &programs)?;
         self.reading_kind.insert(claim.clone(), (tick_zero, weighed));
         if tick_zero && undetermined {
@@ -3733,7 +3851,10 @@ impl SystemOne {
         }
         let id = |what: &str| format!("{what} {} {}", claim.registry, claim.code);
         edges.push(HyperEdge {
-            id: id("reading"),
+            id: match citation {
+                Some(hash) => format!("{} native {hash}", id("reading")),
+                None => id("reading"),
+            },
             stratum: Stratum::NormativeConsequence,
             kind: HyperEdgeKind::NormativeReading {
                 claim: claim.clone(),
@@ -3775,10 +3896,19 @@ impl SystemOne {
         }
         let observation = coords.first().ok_or("a listing with no observation")?.clone();
         // By its texts: the first listing read with the same verbatim observation.
-        let key = self.verbatim_key(claim, listed);
-        self.verbatim_of.insert(claim.clone(), key.clone());
-        let signature = self.verbatim_signature(claim, listed);
-        self.verbatim_signed.insert(claim.clone(), signature);
+        let Verbatim { key, signature, reused } = match checked {
+            Some(now) => now,
+            None => self.verbatim(claim, listed),
+        };
+        self.text_keys.visited += 1;
+        self.text_keys.recomputed += usize::from(!reused);
+        self.text_keys.reused += usize::from(reused);
+        self.text_keys.invalidated += usize::from(!reused && self.verbatim_signed.contains_key(claim));
+        self.text_keys.unchanged += usize::from(reused || self.verbatim_of.get(claim) == Some(&key));
+        if !reused || !self.verbatim_of.contains_key(claim) {
+            self.verbatim_of.insert(claim.clone(), key.clone());
+            self.verbatim_signed.insert(claim.clone(), signature);
+        }
         let anchor = self.verbatim.entry(key).or_insert_with(|| claim.clone()).clone();
         if anchor != *claim {
             if let Some(a) = self.listings.get(&anchor) {

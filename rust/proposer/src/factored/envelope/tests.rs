@@ -561,6 +561,38 @@ fn conjunction_is_settled_once_across_scopes_and_contradictions_are_reported() {
     // The conjunction is allowed to restrict K, never Gamma.
     assert!(best.worst.lower.wealth_min == Q::from_u64(8));
     assert!(best.worst.support.iter().all(|p| p.worlds == vec![1, 1]));
+    // Interleave an independent copy whose terms use the first row.
+    // Its adverse world is unconstrained by the conjunction of 0 and 2.
+    // The cash floor also checks the unscaled oracle under cfg(test).
+    let mut mixed = (*p.domain).clone();
+    mixed.scopes.insert(1, mixed.scopes[0].clone());
+    mixed.atoms[0].tests[1].scope = 2;
+    let mut marked = best.worst.clone();
+    marked.dual.rows = vec![Q::one(); 3];
+    let compare = |domain: &FactoredDomain| {
+        cash_difference_floor(domain, &best.units, &[Q::zero(), Q::zero()], &marked).unwrap()
+    };
+    let linked = compare(&mixed);
+    let mut fractional = mixed.clone();
+    mixed.atoms.clear();
+    assert!(q_lt(&linked, &compare(&mixed)));
+
+    let q = |n, d| crate::qmath::q_ratio_u64(n, d).unwrap();
+    fractional.bounds = vec![q(2, 3), q(5, 7).neg(), q(3, 8)];
+    fractional.atoms[0].coefficient = q(7, 13);
+    let one = &mut fractional.scopes[0];
+    one.legs.push(one.legs[0].clone());
+    one.legs[1].cash[1] = q(3, 17).neg();
+    one.terms[1].legs.push(1);
+    one.terms[1].coefficient = q(1, 6);
+    marked.dual.rows = vec![q(9, 10), q(1, 25), q(3, 5)];
+    marked.lower.wealth_min = q(1, 19);
+    marked.lower.wealth_max = q(89, 23);
+    let floor = cash_difference_floor(
+        &fractional, &[q(1, 2), q(2, 11)], &[q(3, 4), Q::zero()], &marked,
+    ).unwrap();
+    assert!(floor.is_negative());
+
     std::sync::Arc::make_mut(&mut p.domain).bounds.push(Q::zero());
     std::sync::Arc::make_mut(&mut p.domain).atoms.push(JointAtom {
         row: 3,
@@ -709,4 +741,73 @@ fn shared_funding_reprices_local_alternatives_and_proves_the_original_gap() {
     let hold = funding::solve(&a, &b, &vec![Q::zero(); c.len()], 4, 1).unwrap().unwrap();
     assert!(hold.objective.is_zero());
     assert!(hold.primal[..4].iter().all(Q::is_zero));
+}
+
+#[test]
+fn retained_master_matches_fresh_on_new_capacity_and_law() {
+    let scope = FactoredScope {
+        worlds: 1, base: vec![Q::zero()], continuation: vec![Q::zero()],
+        legs: vec![FactoredLeg { column: 0, cash: vec![Q::one()] }],
+        terms: vec![FactoredTerm { world: 0, row: 0, legs: vec![0], coefficient: Q::one() }],
+    };
+    let mut p = problem(vec![scope], vec![Q::one()], 1);
+    p.portfolio_a = SparseMatrix {
+        rows: 1, columns: 2,
+        coefficients: (0..2).map(|column| SparseCoefficient { row: 0, column, value: Q::one() }).collect(),
+    }.into();
+    for (cap, floor) in [(1, 1), (1, 1), (0, 1), (1, 0), (1, 1)] {
+        p.portfolio_b = vec![Q::from_u64(cap)].into();
+        std::sync::Arc::make_mut(&mut p.domain).bounds[0] = Q::from_u64(floor);
+        let (held, result) = solve_master(&p, &[Q::zero()], &[Q::one()], &Q::one(), 8, Goal::Publish).unwrap();
+        let (cold, fresh) = solve_fresh(&p, &[Q::zero()], &[Q::one()], &Q::one(), 8, Goal::Publish).unwrap();
+        assert!(held.law == cold.law && held.support == cold.support && held.upper == cold.upper);
+        assert!(result.units == fresh.units && result.prices == fresh.prices);
+        assert!(result.gain == fresh.gain && result.upper == fresh.upper);
+        assert!(result.worst.support == fresh.worst.support && result.worst.law == fresh.worst.law);
+        assert!(result.worst.dual.rows == fresh.worst.dual.rows);
+        assert_eq!(result.gain.is_positive(), cap == 1 && floor == 1);
+    }
+}
+
+#[test]
+fn an_interrupted_master_retains_the_current_branch_and_matches_cold() {
+    let p = problem(vec![FactoredScope {
+        worlds: 1,
+        base: vec![Q::zero()],
+        continuation: vec![Q::zero()],
+        legs: vec![FactoredLeg { column: 0, cash: vec![Q::one()] }],
+        terms: vec![FactoredTerm {
+            row: 0, world: 0, legs: vec![0], coefficient: Q::one(),
+        }],
+    }], vec![Q::one()], 1);
+    let hold = [Q::zero()];
+    let tolerance = crate::qmath::q_ratio_u64(1, 1_000_000).unwrap();
+    let solve = |interrupt| {
+        let mut cuts = Vec::new();
+        for point in support::feasible(&p.domain).unwrap().points {
+            let anchor = evaluate(&p.domain, &hold, &point).unwrap().0;
+            cuts.push(tangent(&p.domain, point, &anchor, 8, &hold).unwrap());
+        }
+        let mut search = Search {
+            problem: &p, hold: &hold, cuts, solvency: vec![], terms: 8,
+            tolerance: &tolerance, rounds: 0,
+        };
+        let mut frontier = Frontier::new(Node { lower: hold.to_vec(), upper: vec![Q::one()] });
+        if interrupt {
+            let expired = with_deadline(Some(std::time::Instant::now()), || {
+                search.solve(&mut frontier, Goal::CloseGap)
+            });
+            assert!(matches!(expired, Err(ProposerError::BudgetExceeded)));
+            assert!(frontier.visiting);
+            assert!(!std::ptr::eq(Goal::Publish.state(), Goal::CloseGap.state()));
+            let published = solve_master(&p, &hold, &[Q::one()], &tolerance, 8, Goal::Publish)
+                .unwrap().1;
+            assert!(published.gain.is_positive());
+        }
+        search.solve(&mut frontier, Goal::CloseGap).unwrap()
+    };
+    let warm = solve(true);
+    let cold = solve(false);
+    assert!(warm.gain.is_positive() && warm.units == cold.units && warm.gain == cold.gain);
+    assert!(warm.upper == cold.upper && warm.prices == cold.prices && warm.rounds == cold.rounds);
 }

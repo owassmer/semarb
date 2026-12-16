@@ -182,7 +182,42 @@ pub struct GrantReady {
 /// bytes, and the act it asks for.
 pub use view::{Act, OrderRequest};
 
+/// Publisher identity of both custody verifier frame kinds.
+pub const VERIFIER_ORIGIN: &str = "capture";
 pub const VERIFIER_CHANNEL: &str = "order/verifier";
+// classified(wire_fact): capture verifier stream, kind 1 identifies the verifier, 2 activates a grant.
+pub const ACTIVATION_KIND: u16 = 2;
+
+impl GrantReady {
+    pub fn activation(&self) -> Result<tape::record::Record, String> {
+        Ok(tape::record::Record::Frame {
+            stream_id: 0, origin: VERIFIER_ORIGIN.into(), channel: VERIFIER_CHANNEL.into(),
+            account: String::new(), direction: tape::record::Direction::In, kind: ACTIVATION_KIND,
+            payload: serde_json::to_vec(self).map_err(|e| e.to_string())?,
+        })
+    }
+
+    pub fn decode_activation(
+        record: &tape::record::Record, seq: u64, run: Option<(u64, u64)>,
+    ) -> Result<Self, String> {
+        let tape::record::Record::Frame {
+            stream_id: 0, origin, channel, account, direction: tape::record::Direction::In,
+            kind: ACTIVATION_KIND, payload,
+        } = record else { return Err("invalid_activation_frame".into()) };
+        let ack: Self = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+        let owner = &ack.binding.owner;
+        let ids: std::collections::BTreeSet<_> = ack.ready.iter().chain(ack.failed.keys()).collect();
+        if origin != VERIFIER_ORIGIN || channel != VERIFIER_CHANNEL || !account.is_empty()
+            || run != Some((owner.epoch, owner.run)) || ack.binding.policy.owner_epoch != owner.epoch
+            || ack.seq <= owner.epoch || ack.seq >= ack.through || ack.through > seq
+            || ack.ready.is_empty() || ids.len() != ack.ready.len() + ack.failed.len()
+            || ids.iter().any(|id| id.is_empty()) || u64::try_from(ids.len()) != Ok(ack.orders)
+        {
+            return Err("invalid_activation_receipt".into());
+        }
+        Ok(ack)
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -200,7 +235,7 @@ impl Verifier {
     pub fn record(&self) -> Result<tape::record::Record, String> {
         Ok(tape::record::Record::Frame {
             stream_id: 0,
-            origin: "capture".into(),
+            origin: VERIFIER_ORIGIN.into(),
             channel: VERIFIER_CHANNEL.into(),
             account: String::new(),
             direction: tape::record::Direction::In,
@@ -222,7 +257,7 @@ impl Verifier {
             return Err("invalid verifier frame".into());
         };
         let v: Self = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
-        if origin != "capture"
+        if origin != VERIFIER_ORIGIN
             || channel != VERIFIER_CHANNEL
             || !account.is_empty()
             || v.protocol != crate::admission::PROTOCOL

@@ -1,15 +1,14 @@
-//! A durable decision supersedes its predecessor. Only custody's response
-//! to its exact ordered templates can arm any of the new alternatives.
+//! A nonempty decision is staged. Only custody's durable acceptance of its
+//! exact ordered templates can replace a serving portfolio.
 use super::{advance_write, authorized, template, Activation, Handle, Plan};
 use intake::execution::GrantReady;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::atomic::Ordering,
-    time::Duration,
 };
 use tape::{
     clock,
-    submission::{PreparedSubmission, Submitter, WriteFailure, Writing},
+    submission::{PreparedSubmission, Submitter, Unrecorded, WriteFailure, Writing},
 };
 use view::encoding::GrantTrigger;
 use view::{Act, OrderRequest};
@@ -128,7 +127,6 @@ impl Handle {
         plan: Option<&Plan>,
         decisions: &Submitter,
         orders: &Submitter,
-        timeout: Duration,
     ) -> Result<Prepared, String> {
         let seq = publication.seq;
         let cancels;
@@ -151,13 +149,40 @@ impl Handle {
             requests: templates,
         })
         .map_err(|e| e.to_string())?;
-        let pending = decisions.begin(&bytes).map_err(|e| e.to_string())?;
-        // Establish IPC while custody resolves the grant. No bytes can
-        // leave these sockets until the whole alternative is authorized.
-        let sockets = (0..requests.len()).map(|_| orders.prepare()).collect::<Vec<_>>();
-        let receipt = pending.finish_within(timeout).map_err(|e| e.to_string())?;
-        let ack =
-            serde_json::from_str(&receipt).map_err(|e| format!("invalid grant receipt: {e}"))?;
+        let expiry = requests.iter().map(|r| r.deadline_monotonic_ns).max()
+            .ok_or("empty preparation")?;
+        if self.staged != seq || clock::now().monotonic_ns >= expiry {
+            return Err("stale preparation".into());
+        }
+        // Obtain local order capacity before asking custody to switch.
+        // A local connection failure cannot displace the serving policy.
+        let sockets = (0..requests.len()).map(|_| orders.prepare())
+            .collect::<std::io::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+        // Lost replies are ambiguous. Ask for the exact same activation
+        // receipt, without recording another decision or changing deadlines.
+        let ack = 'receipt: loop {
+            if plan.is_some_and(|p| p.retired.load(Ordering::Acquire)) {
+                return Err("reaction reader retired before preparation".into());
+            }
+            if clock::now().monotonic_ns >= expiry {
+                return Err("preparation expired before custody acknowledgement".into());
+            }
+            let mut pending = decisions.begin(&bytes).map_err(|e| e.to_string())?;
+            loop {
+                match pending.ready() {
+                    Ok(true) => break,
+                    Ok(false) if clock::now().monotonic_ns < expiry => std::thread::yield_now(),
+                    Ok(false) => return Err("preparation expired awaiting custody".into()),
+                    Err(_) => continue 'receipt,
+                }
+            }
+            match pending.reply() {
+                Ok(receipt) => break serde_json::from_str(&receipt)
+                    .map_err(|e| format!("invalid grant receipt: {e}"))?,
+                Err(Unrecorded::Refused(reason)) => return Err(reason),
+                Err(Unrecorded::Unanswered(_)) => continue,
+            }
+        };
         self.arm(publication, requests, plan, ack, sockets, orders)
     }
 
@@ -167,7 +192,7 @@ impl Handle {
         requests: &[OrderRequest],
         plan: Option<&Plan>,
         ack: GrantReady,
-        connections: Vec<std::io::Result<PreparedSubmission>>,
+        connections: Vec<PreparedSubmission>,
         orders: &Submitter,
     ) -> Result<Prepared, String> {
         let super::Publication { cut, seq, policy, payload } = publication;
@@ -178,13 +203,14 @@ impl Handle {
             return Err("custody prepared a different issuance".into());
         }
         ack.binding.verify(payload)?;
-        if self.current.load(Ordering::Acquire) != seq {
-            return Err("superseded custody sequence".into());
-        }
         let columns = membership(cut, seq, requests, &ack)?;
         if plan.is_some_and(|plan| plan.cut != cut) {
             return Err("superseded conditional grant".into());
         }
+        if ack.ready.is_empty() {
+            return Err("custody activated no orders".into());
+        }
+        self.activate(publication)?;
         let mut prepared = Prepared {
             ack,
             unavailable: BTreeMap::new(),
@@ -202,8 +228,8 @@ impl Handle {
                 // Preflight can outlive the local socket deadline. Only
                 // reuse a connection with a live reservation.
                 let connection = match connections.next() {
-                    Some(Ok(socket)) if !socket.expired() => Ok(socket),
-                    Some(Ok(_) | Err(_)) | None => orders.prepare(),
+                    Some(socket) if !socket.expired() => Ok(socket),
+                    Some(_) | None => orders.prepare(),
                 };
                 match connection {
                     Ok(socket) => Some(socket),

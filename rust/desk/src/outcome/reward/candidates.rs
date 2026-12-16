@@ -14,6 +14,10 @@ pub struct RewardIndex {
     batches: BTreeMap<usize, Vec<(usize, Key)>>,
     quotes: BTreeMap<Key, BTreeSet<Position>>,
     eligible: BTreeSet<Position>,
+    pub(super) counts: Option<std::sync::Arc<BTreeMap<super::Kind, super::Count>>>,
+    pub(super) retained_searches: usize,
+    pub(super) scores: BTreeMap<(String, Key), Vec<super::Scored>>,
+    pub(super) anchors: BTreeMap<(usize, Key), std::sync::Arc<super::AnchorPair>>,
 }
 
 impl RewardIndex {
@@ -105,7 +109,15 @@ impl RewardIndex {
         for &(slot, alt) in &self.eligible {
             let leg = &scoped.menus[slot].alternatives[alt].legs[0];
             if seen.insert(OrderKey::sized(leg)) {
-                if let Some((_, batch)) = jobs.last_mut().filter(|(i, _)| *i == slot) {
+                // A coupled scope can contain many independent books. Every
+                // contiguous run of quotes on one book shares its score walk.
+                if let Some((_, batch)) = jobs.last_mut().filter(|(i, batch)| {
+                    if *i != slot {
+                        return false;
+                    }
+                    let first = &scoped.menus[slot].alternatives[batch[0]].legs[0];
+                    first.origin == leg.origin && first.listing == leg.listing
+                }) {
                     batch.push(alt);
                 } else {
                     jobs.push((slot, vec![alt]));

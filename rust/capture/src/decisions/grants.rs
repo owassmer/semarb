@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use intake::execution::{ExerciseId, PolicyBinding, PolicyOwner, PolicyCursor, Issuance};
+use intake::execution::{GrantReady, ExerciseId, PolicyBinding, PolicyOwner, PolicyCursor, Issuance};
 use serde::Deserialize;
 use tape::blob::{digest_hex, sha256_bytes};
 use tape::record::{Record, Seq, ECONOMIC_INLINE_SCHEMA};
@@ -43,11 +43,13 @@ struct Decision {
     authorizations: Vec<Authorization>,
 }
 
-/// The current decision only. A consumed id stays present as a tombstone until
+/// One serving decision and its tentative successor. Spent IDs remain until
 /// supersession. The persistent custody ledger enforces uniqueness across decisions.
 #[derive(Default)]
 pub(crate) struct Grants {
-    pub(crate) last_direct_intent: Option<Seq>,
+    staged: Option<Box<Grants>>,
+    receipt: Option<Arc<GrantReady>>,
+    pub(crate) last_intent: Option<Seq>,
     pub(crate) rights: Option<Arc<crate::orders::prepare::Rights>>,
     // No writer or socket may keep a superseded publication alive.
     active: Arc<()>,
@@ -55,6 +57,7 @@ pub(crate) struct Grants {
     pub(crate) prepared: Vec<Option<Arc<crate::orders::prepare::Slot>>>,
     bindings: Arc<Bindings>,
     spent: Vec<bool>,
+    live_until: BTreeSet<(u64, usize)>,
 }
 
 #[derive(Default)]
@@ -130,6 +133,7 @@ impl PublicationChange {
             grants.insert(grant.client_order_id.clone(), (i, grant));
         }
         Ok(Self::Replace(Grants {
+            live_until: grants.values().map(|(index, g)| (g.expires_monotonic_ns, *index)).collect(),
             spent: vec![false; grants.len()],
             bindings: Arc::new(Bindings { entries: grants, binding: None }),
             ..Grants::default()
@@ -138,18 +142,77 @@ impl PublicationChange {
 }
 
 impl Grants {
-    pub(crate) fn bind(&mut self, owner: &PolicyOwner, previous: &Self, payload: [u8; 32]) -> Result<(), &'static str> {
-        let parent = previous.bindings.binding.as_ref().map(|binding| binding.policy);
-        let binding = PolicyBinding::successor(owner, parent, payload)?;
+    pub(crate) fn bind(&mut self, cursor: &PolicyCursor, payload: [u8; 32]) -> Result<(), &'static str> {
+        // Issuance ancestry advances even if preparation later fails.
+        let binding = PolicyBinding::successor(&cursor.owner, cursor.policy(), payload)?;
         Arc::get_mut(&mut self.bindings).ok_or("already_shared_grant")?.binding = Some(binding);
         Ok(())
     }
 
-    pub(crate) fn unprepared(&self, seq: u64) -> Result<Arc<Bindings>, &'static str> {
-        if self.seq != Some(seq) || !self.prepared.is_empty() {
-            return Err("decision_superseded_or_prepared");
+    pub(crate) fn stage(&mut self, mut next: Self, seq: Seq) -> Option<Box<Self>> {
+        next.seq = Some(seq.0);
+        if next.bindings.entries.is_empty() {
+            next.last_intent = self.last_intent;
+            let mut prior = std::mem::replace(self, next);
+            drop(std::mem::take(&mut prior.active));
+            return Some(Box::new(prior));
         }
-        Ok(self.bindings.clone())
+        self.staged.replace(Box::new(next))
+    }
+
+    pub(crate) fn preparation(&self, seq: u64) -> Result<(Arc<Bindings>, Option<Arc<GrantReady>>), &'static str> {
+        if self.seq == Some(seq) && self.receipt.is_some() {
+            return Ok((self.bindings.clone(), self.receipt.clone()));
+        }
+        let next = self.staged.as_ref().filter(|g| g.seq == Some(seq)).ok_or("decision_superseded")?;
+        Ok((next.bindings.clone(), None))
+    }
+
+    fn candidate(&self, ready: &GrantReady) -> Result<&Self, &'static str> {
+        let next = self.staged.as_deref().filter(|g| g.seq == Some(ready.seq)).ok_or("decision_superseded")?;
+        if next.bindings.policy()? != &ready.binding || ready.ready.is_empty()
+            || next.spent.len() != ready.ready.len() + ready.failed.len()
+            || ready.ready.iter().chain(ready.failed.keys()).any(|id| !next.names(id))
+        {
+            return Err("activation_membership_mismatch");
+        }
+        if !ready.failed.is_empty() {
+            let failed: BTreeSet<_> = ready.failed.keys()
+                .map(|id| next.bindings.entries[id].1.alternative).collect();
+            if ready.ready.iter().any(|id| failed.contains(&next.bindings.entries[id].1.alternative)) {
+                return Err("partial_alternative_activation");
+            }
+        }
+        Ok(next)
+    }
+
+    pub(crate) fn activate(&mut self, ready: Arc<GrantReady>) -> Result<Self, &'static str> {
+        self.candidate(&ready)?;
+        let mut next = *self.staged.take().expect("verified candidate");
+        for id in ready.failed.keys() {
+            let (index, grant) = &next.bindings.entries[id];
+            next.spent[*index] = true;
+            next.live_until.remove(&(grant.expires_monotonic_ns, *index));
+        }
+        next.receipt = Some(ready);
+        next.last_intent = self.last_intent;
+        let mut prior = std::mem::replace(self, next);
+        drop(std::mem::take(&mut prior.active));
+        Ok(prior)
+    }
+
+    pub(crate) fn verify_switch(&self, bindings: &Arc<Bindings>, ready: &GrantReady, now: u64) -> Result<(), &'static str> {
+        let next = self.candidate(ready)?;
+        if !Arc::ptr_eq(bindings, &next.bindings) {
+            return Err("decision_superseded");
+        }
+        if self.last_intent.is_some_and(|intent| intent.0 >= ready.through) {
+            return Err("reservation_after_proof");
+        }
+        if !ready.failed.is_empty() && self.live_until.last().is_some_and(|&(until, _)| now < until) {
+            return Err("incomplete_successor");
+        }
+        Ok(())
     }
 
     /// A direct entry must have charged the exact publication that still
@@ -159,7 +222,7 @@ impl Grants {
         id: &str,
         charged: Option<&Arc<crate::orders::prepare::Rights>>,
     ) -> Result<(), &'static str> {
-        if self.names(id) {
+        if self.names(id) || self.staged.as_ref().is_some_and(|next| next.names(id)) {
             return Err("missing_decision_reference");
         }
         match (self.rights.as_ref(), charged) {
@@ -228,6 +291,8 @@ impl Grants {
         }
         slot.check()?;
         self.spent[index] = true;
+        let deadline = self.bindings.entries[&exercise.request.client_order_id].1.expires_monotonic_ns;
+        self.live_until.remove(&(deadline, index));
         Ok(())
     }
 
@@ -245,6 +310,8 @@ impl Grants {
     pub(crate) fn consume(&mut self, exercise: &Exercise, now: u64) -> Result<(), &'static str> {
         let index = self.grant(exercise, now, true)?;
         self.spent[index] = true;
+        let deadline = self.bindings.entries[&exercise.request.client_order_id].1.expires_monotonic_ns;
+        self.live_until.remove(&(deadline, index));
         Ok(())
     }
 }
@@ -415,16 +482,18 @@ impl Publication {
                 return Err("decision_chain_mismatch".into());
             }
         }
-        let mut current = self.grants.lock().map_err(|_| "decision_publication_lost")?;
-        grants.bind(&self.cursor.owner, &current, payload_hash)?;
+        grants.bind(&self.cursor, payload_hash)?;
+        // A tentative issuance cannot stall exercise during its durable write.
+        // An explicit withdrawal must serialize with the old reservation.
+        let lock = || self.grants.lock().map_err(|_| "decision_publication_lost");
+        let fence = if grants.bindings.entries.is_empty() { Some(lock()?) } else { None };
         let env = writer.append_durable_with_deps(record, evidence)
             .map_err(|e| format!("decision_wal_failed:{:?}", e.kind()))?;
         self.cursor.commit(env.seq.0, payload_hash, false)?;
-        grants.seq = Some(env.seq.0);
-        let previous = std::mem::replace(&mut *current, grants);
-        drop(previous.active);
+        let mut current = match fence { Some(guard) => guard, None => lock()? };
+        let prior = current.stage(grants, env.seq);
         drop(current);
-        drop(previous.prepared);
+        drop(prior);
         Ok(env.seq)
     }
 }

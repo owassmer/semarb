@@ -4,7 +4,46 @@
 //! taking their Cartesian product. This produces a feasible starting law
 //! only. The optimizer and the checker retain the full joint ambiguity set.
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
+
+// A worker owns the previous comparison's local results exclusively for
+// this solve. An overlapping solve starts cold. Publish completed entries
+// even on expiry, so work already checked survives an interrupted search.
+// Slot numbers only propose matches. Each reader compares its full inputs.
+pub(super) struct Previous<T: 'static> {
+    home: &'static Mutex<Vec<Mutex<Option<T>>>>,
+    pub(super) slots: Vec<Mutex<Option<T>>>,
+}
+
+impl<T: 'static> Previous<T> {
+    pub(super) fn take(home: &'static Mutex<Vec<Mutex<Option<T>>>>, count: usize) -> Self {
+        let mut slots = match home.try_lock() {
+            Ok(mut old) => std::mem::take(&mut *old),
+            Err(_) => Vec::new(),
+        };
+        slots.resize_with(count, Mutex::default);
+        Self { home, slots }
+    }
+}
+
+impl<T: 'static> Drop for Previous<T> {
+    fn drop(&mut self) {
+        if let Ok(mut old) = self.home.try_lock() {
+            std::mem::swap(&mut *old, &mut self.slots);
+        }
+    }
+}
+
+struct Screen {
+    model: FactoredDomain,
+    hold: Vec<Q>,
+    upper: Vec<Q>,
+    scale: Q,
+    witness: Option<Support>,
+}
+static SCREENS: Mutex<Vec<Mutex<Option<Screen>>>> = Mutex::new(Vec::new());
 
 #[derive(Default)]
 struct Component {
@@ -97,6 +136,72 @@ fn components(d: &FactoredDomain, funding: Option<&SparseMatrix>) -> Vec<Compone
     groups.into_values().collect()
 }
 
+// A feasible marginal on a disconnected component with constant wealth
+// bounds the dual contribution there by zero. Setting its prices to zero
+// attains that bound. Keep each whole joint predicate and all held risk.
+pub(super) fn restrict_prices(d: &FactoredDomain, hold: &[Q], units: &[Q], multipliers: &mut [Q]) {
+    for group in components(d, None) {
+        let exposed = group.scopes.iter().any(|&s| {
+            let scope = &d.scopes[s];
+            scope.base.iter().any(|x| !x.is_zero())
+                || scope.continuation.iter().any(|x| !x.is_zero())
+                || scope.legs.iter().any(|leg| !hold[leg.column].is_zero() || !units[leg.column].is_zero())
+        });
+        if !exposed {
+            for row in group.rows {
+                multipliers[row] = Q::zero();
+            }
+        }
+    }
+}
+
+// Propose a subset of a discrete trial. The sign-dependent slopes
+// charge each loss at the low-wealth endpoint, each gain at the high
+// endpoint. These scores never replace joint funding or certification.
+pub(super) fn profitable_subset(
+    d: &FactoredDomain, held: &[Q], units: &[Q], dual: &FactoredDual, lo: &Q, hi: &Q,
+) -> Result<Option<(Vec<Q>, FactoredDual)>> {
+    let mut candidate = units.to_vec();
+    let mut priced = dual.clone();
+    // Join every appearance of a column, even across separate scopes.
+    // This trial is projected. The original signed funding rows are
+    // checked together on the restored proposal before publication.
+    let incidence = SparseMatrix { rows: 0, columns: d.columns, coefficients: Vec::new() };
+    for group in components(d, Some(&incidence)) {
+        check_deadline()?;
+        if !group.scopes.iter().any(|&s| d.scopes[s].legs.iter().any(|leg| {
+            units[leg.column] != held[leg.column]
+        })) {
+            continue;
+        }
+        let mut local = group.domain(d);
+        local.free_wealth = Q::zero();
+        for (scope, &s) in local.scopes.iter_mut().zip(&group.scopes) {
+            for (leg, origin) in scope.legs.iter_mut().zip(&d.scopes[s].legs) {
+                let delta = units[origin.column].sub(&held[origin.column]);
+                for cash in &mut leg.cash {
+                    let payoff = cash.mul(&delta);
+                    *cash = q_div(&payoff, if payoff.is_negative() { lo } else { hi })?;
+                }
+            }
+        }
+        let prices: Vec<_> = group.rows.iter().map(|&r| dual.rows[r].clone()).collect();
+        let credit = q_dot(&prices, &local.bounds)?;
+        let score = exact::factored::secant_minimum(&local, &credit, &Q::one(), &[Q::one()], &prices);
+        if !score.is_positive() {
+            for s in group.scopes {
+                for leg in &d.scopes[s].legs {
+                    candidate[leg.column] = held[leg.column].clone();
+                }
+            }
+            for row in group.rows {
+                priced.rows[row] = Q::zero();
+            }
+        }
+    }
+    Ok((candidate != units && candidate != held).then_some((candidate, priced)))
+}
+
 impl Component {
     fn domain(&self, d: &FactoredDomain) -> FactoredDomain {
         let row = |r| {
@@ -140,6 +245,7 @@ impl Component {
     }
 }
 
+#[derive(Clone)]
 struct Marginal {
     scopes: Vec<usize>,
     support: Support,
@@ -193,12 +299,20 @@ fn couple(mut point: FactoredPoint, mut parts: Vec<Marginal>) -> Result<Support>
 /// negative of the right side as a linear activity for each possible
 /// change of sign. Infeasibility here leaves the original problem open.
 /// The caller verifies the actual gradient over the funding polytope.
+#[cfg(test)]
 pub(super) fn adverse(d: &FactoredDomain, hold: &[Q], upper: &[Q]) -> Result<Option<Support>> {
     solve(&adverse_domain(d, hold, upper)?)
 }
 
+#[cfg(test)]
 fn adverse_domain(d: &FactoredDomain, hold: &[Q], upper: &[Q]) -> Result<FactoredDomain> {
-    use exact::factored::FactoredTerm;
+    let mut model = d.clone();
+    let scale = adverse_scale(d, hold)?;
+    add_directions(&mut model, hold, upper, &AdverseCash::new(&scale))?;
+    Ok(model)
+}
+
+fn adverse_scale(d: &FactoredDomain, hold: &[Q]) -> Result<Q> {
     let (low, high) = wealth_range(d, hold);
     // The adverse inequality E[L * signed_+ + H * signed_-] >= 0 is homogeneous
     // in (L, H). Normalizing by L avoids multiplying every leg coefficient by
@@ -212,8 +326,53 @@ fn adverse_domain(d: &FactoredDomain, hold: &[Q], upper: &[Q]) -> Result<Factore
         let grid = super::super::two_to(16);
         crate::qmath::q_floor_on_grid(&ratio.neg(), &grid).neg()
     };
-    let mut model = d.clone();
-    let mut changes = vec![Vec::new(); d.columns];
+    Ok(neg_scale)
+}
+
+// Each screen uses one adverse wealth ratio for every scope. Equal cash
+// payoffs share a single reduced rational product even across worker batches.
+// The canonical limbs only index entries. Full Q equality decides reuse.
+#[derive(PartialEq, Eq)]
+struct Loss(Q);
+
+impl Hash for Loss {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if let Q::Of { size, .. } = &self.0 {
+            for mag in [size.numer().as_mag(), size.denom().as_mag()] {
+                mag.limb_len().hash(state);
+                for i in 0..mag.limb_len() {
+                    mag.limb_at(i).hash(state);
+                }
+            }
+        }
+    }
+}
+
+struct AdverseCash<'a> {
+    scale: &'a Q,
+    products: Mutex<HashMap<Loss, Arc<OnceLock<Q>>>>,
+    visited: std::sync::atomic::AtomicUsize,
+}
+
+impl<'a> AdverseCash<'a> {
+    fn new(scale: &'a Q) -> Self {
+        Self { scale, products: Mutex::default(), visited: Default::default() }
+    }
+
+    fn coefficient(&self, signed: Q) -> Q {
+        if !signed.is_negative() || *self.scale == Q::one() {
+            return signed;
+        }
+        self.visited.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let entry = self.products.lock().expect("adverse products")
+            .entry(Loss(signed.clone())).or_default().clone();
+        entry.get_or_init(|| signed.mul(self.scale)).clone()
+    }
+}
+
+fn add_directions(model: &mut FactoredDomain, hold: &[Q], upper: &[Q], cash: &AdverseCash<'_>) -> Result<()> {
+    use exact::factored::FactoredTerm;
+    let mut changes = vec![Vec::new(); model.columns];
     for (j, rows) in changes.iter_mut().enumerate() {
         if q_lt(&hold[j], &upper[j]) {
             rows.push((model.bounds.len(), false));
@@ -233,15 +392,11 @@ fn adverse_domain(d: &FactoredDomain, hold: &[Q], upper: &[Q]) -> Result<Factore
                         continue;
                     }
                     let signed = if retire { value.clone() } else { value.neg() };
-                    let coefficient = if signed.is_negative() {
-                        if neg_scale == Q::one() {
-                            signed
-                        } else {
-                            signed.mul(&neg_scale)
-                        }
-                    } else {
-                        signed
-                    };
+                    #[cfg(test)]
+                    let cold = if signed.is_negative() { signed.mul(cash.scale) } else { signed.clone() };
+                    let coefficient = cash.coefficient(signed);
+                    #[cfg(test)]
+                    assert!(coefficient == cold);
                     scope.terms.push(FactoredTerm {
                         row,
                         world,
@@ -253,14 +408,31 @@ fn adverse_domain(d: &FactoredDomain, hold: &[Q], upper: &[Q]) -> Result<Factore
         }
         scope.terms.sort_by_key(|t| (t.world, t.row));
     }
-    Ok(model)
+    Ok(())
 }
 
 /// Lift a residual LP dual onto the original scopes. Contact already
 /// covers components whose rows held without solving a marginal LP.
+#[derive(Clone)]
 pub(super) struct Screened {
+    scale: Q,
     point: FactoredPoint,
     parts: Vec<Marginal>,
+}
+
+/// The screen already supplied adverse witnesses on the complementary
+/// components. Only price the residual, at the original wealth ratio.
+/// The caller still verifies the lifted law and whole-portfolio tangent.
+pub(super) fn residual(
+    screened: Screened,
+    scopes: Vec<usize>,
+    mut local: FactoredDomain,
+    hold: &[Q],
+    upper: &[Q],
+) -> Result<Option<Support>> {
+    add_directions(&mut local, hold, upper, &AdverseCash::new(&screened.scale))?;
+    let Some(law) = solve(&local)? else { return Ok(None) };
+    restore(screened, scopes, law).map(Some)
 }
 
 pub(super) fn restore(
@@ -268,7 +440,7 @@ pub(super) fn restore(
     scopes: Vec<usize>,
     support: Support,
 ) -> Result<Support> {
-    let Screened { point, mut parts } = screened;
+    let Screened { point, mut parts, .. } = screened;
     parts.push(Marginal { scopes, support, cursor: 0, end: Q::zero() });
     couple(point, parts)
 }
@@ -284,7 +456,10 @@ pub(super) enum Reduction {
 /// coupling with incumbent wealth. No numerical sign can drop a trade.
 pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Reduction> {
     let d = &p.domain;
-    let model = adverse_domain(d, hold, upper)?;
+    let scale = adverse_scale(d, hold)?;
+    let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
+    let began = std::time::Instant::now();
+    let rebuilt = std::sync::atomic::AtomicUsize::new(0);
     let mut protected: Vec<_> = hold.iter().map(Q::is_positive).collect();
     for e in &p.portfolio_a.coefficients {
         if e.column < d.columns && e.value.is_negative() {
@@ -292,11 +467,38 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
         }
     }
     let mut active = vec![false; d.scopes.len()];
-    let point = direction::contact(&model);
-    let activity = evaluate(&model, &vec![Q::zero(); d.columns], &point)?.2;
+    // The added rows are single-leg tests bounded below by zero.
+    // Contact turns off every leg with a negative coefficient in any
+    // world. Every added row therefore holds at contact by construction.
+    // The column joins in components already connect every pair of
+    // scopes that could share one of those rows.
+    let mut point = direction::contact(d);
+    for (scope, fills) in d.scopes.iter().zip(&mut point.fills) {
+        check_deadline()?;
+        for (leg, bit) in scope.legs.iter().zip(fills) {
+            let j = leg.column;
+            if q_lt(&hold[j], &upper[j]) && leg.cash.iter().any(Q::is_positive)
+                || hold[j].is_positive() && leg.cash.iter().any(Q::is_negative)
+            {
+                *bit = false;
+            }
+        }
+    }
+    let activity = evaluate(d, &vec![Q::zero(); d.columns], &point)?.2;
+    #[cfg(test)]
+    {
+        let dense = adverse_domain(d, hold, upper)?;
+        assert!(point == direction::contact(&dense));
+        let all = evaluate(&dense, &vec![Q::zero(); d.columns], &point)?.2;
+        assert!(all[..activity.len()] == activity);
+        assert!(all[activity.len()..].iter().all(|a| !a.is_negative()));
+    }
     let mut parts = Vec::new();
-    let groups = components(&model, Some(&p.portfolio_a));
+    let groups = components(d, Some(&p.portfolio_a));
     let count = groups.len();
+    let cash = AdverseCash::new(&scale);
+    let previous = Previous::take(&SCREENS, d.scopes.len());
+    let hits = std::sync::atomic::AtomicUsize::new(0);
     let screen_group = |group: Component| -> Result<(Vec<usize>, Option<Support>, bool)> {
         check_deadline()?;
         if group.scopes.is_empty() {
@@ -306,10 +508,43 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
             d.scopes[s].legs.iter().any(|leg| protected[leg.column])
         });
         if !required {
-            if group.rows.iter().all(|&r| !q_lt(&activity[r], &model.bounds[r])) {
+            if group.rows.iter().all(|&r| !q_lt(&activity[r], &d.bounds[r])) {
                 return Ok((group.scopes, None, false));
             }
-            let local = group.domain(&model);
+            // Reconstruct only the residual component. Preserve the
+            // global row order and the global incumbent wealth interval.
+            let mut local = group.domain(d);
+            let mut columns: Vec<_> = group.scopes.iter()
+                .flat_map(|&s| d.scopes[s].legs.iter().map(|leg| leg.column)).collect();
+            columns.sort_unstable();
+            columns.dedup();
+            for (scope, &s) in local.scopes.iter_mut().zip(&group.scopes) {
+                for (leg, original) in scope.legs.iter_mut().zip(&d.scopes[s].legs) {
+                    leg.column = columns.binary_search(&original.column).expect("component column");
+                }
+            }
+            local.columns = columns.len();
+            let select = |values: &[Q]| columns.iter().map(|&j| values[j].clone()).collect::<Vec<_>>();
+            let held = select(hold);
+            let caps = select(upper);
+            let mut slot = previous.slots[group.scopes[0]].lock().expect("exclusive screen");
+            if let Some(saved) = slot.as_ref().filter(|old| old.scale == scale && old.hold == held
+                && old.upper == caps && old.model == local)
+            {
+                if profile {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Ok((group.scopes, saved.witness.clone(), saved.witness.is_none()));
+            }
+            let model = local.clone();
+            add_directions(&mut local, &held, &caps, &cash)?;
+            local.columns = 1;
+            for leg in local.scopes.iter_mut().flat_map(|scope| &mut scope.legs) {
+                leg.column = 0;
+            }
+            if profile {
+                rebuilt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             // The relaxed LP may give inconsistent joint events. Accept
             // the reconstructed dual only after testing all products.
             let ends = match fill_orientations(&local) {
@@ -317,6 +552,7 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
                 None => local.scopes.iter().map(|s| vec![false; s.legs.len()]).collect(),
             };
             let witness = linear(&local, &ends, true)?;
+            *slot = Some(Screen { model, hold: held, upper: caps, scale: scale.clone(), witness: witness.clone() });
             if let Some(support) = witness {
                 return Ok((group.scopes, Some(support), false));
             }
@@ -388,11 +624,19 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
             }
         }
     }
+    if profile {
+        let recomputed = rebuilt.load(std::sync::atomic::Ordering::Relaxed);
+        let products = cash.products.lock().expect("adverse products").len();
+        let visits = cash.visited.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!("adverse_cash visited={visits} recomputed={products} unchanged={}", visits - products);
+        eprintln!("screen components_visited={count} recomputed={recomputed} unchanged={} active_scopes={} seconds={}",
+            hits.load(std::sync::atomic::Ordering::Relaxed), active.iter().filter(|v| **v).count(), began.elapsed().as_secs_f64());
+    }
     if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
         eprintln!("direction components: {count}, active scopes {} of {}", active.iter().filter(|v| **v).count(), active.len());
     }
     if active.iter().any(|v| *v) {
-        Ok(Reduction::Active(active, Screened { point, parts }))
+        Ok(Reduction::Active(active, Screened { point, parts, scale }))
     } else {
         couple(point, parts).map(Reduction::Stationary)
     }
@@ -561,7 +805,12 @@ fn linear(d: &FactoredDomain, suffix: &[Vec<bool>], screen: bool) -> Result<Opti
     let events = direction::price_worlds(&mut matrix, &mut cost, d, None)?;
     let native = cost.len();
     let (a, b, c) = matrix.standard(cost);
-    let lp = match crate::sparse_portfolio::numerical::checked_face(&a, &b, &c, native, true)? {
+    let candidate = if screen {
+        crate::sparse_portfolio::numerical::screen_candidate(&a, &b, &c, native)?
+    } else {
+        crate::sparse_portfolio::numerical::checked_face(&a, &b, &c, native, true)?
+    };
+    let lp = match candidate {
         Some(face) => face,
         None if screen => {
             // A failed numerical basis cannot justify elimination. Keep

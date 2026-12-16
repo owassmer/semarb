@@ -29,8 +29,48 @@ pub(super) struct Depth {
     representatives: Box<[u64]>,
 }
 
+impl super::Joint {
+    /// Include the entire selected portfolio and all prior reservations
+    /// when asking whether a reverse walk is executable on this cut.
+    pub(in crate::outcome) fn covers_reverse(
+        &self, decision: &super::Decision, inventory: &PortfolioInventory, reverse: &[RouteUse],
+    ) -> Result<bool, String> {
+        let units = decision.changed.iter().map(|&i| (i, decision.units[i].clone())).collect();
+        let armed = self.depth.with_armed(&units)?;
+        let (resources, routes) = capacities(inventory, &armed, reverse).map_err(|e| e.to_string())?;
+        Ok(matches!(
+            check_shared_liquidity(&resources, &routes, &armed, reverse),
+            Verdict::Established { .. }
+        ))
+    }
+}
+
 fn invalid(reason: &str) -> ProposerError {
     ProposerError::InvalidInput(reason.to_owned())
+}
+
+pub(super) fn capacities(
+    inventory: &PortfolioInventory, reserved: &[RouteUse], proposed: &[RouteUse],
+) -> Result<(Vec<exact::liquidity::ResourceCapacity>, Vec<exact::liquidity::RouteCapacity>), ProposerError> {
+    // Segment IDs are local to the history of the depth index. Use
+    // first economic occurrence for a reproducible conflict witness.
+    let mut ids = BTreeSet::new();
+    let mut shared = BTreeSet::new();
+    let mut routes = Vec::new();
+    let mut resources = Vec::new();
+    for usage in proposed.iter().chain(reserved) {
+        if !ids.insert(usage.route_id) {
+            continue;
+        }
+        let route = inventory.route_capacity(usage.route_id)
+            .ok_or_else(|| invalid("missing execution route"))?;
+        if shared.insert(route.resource_id) {
+            resources.push(inventory.resource_capacity(route.resource_id)
+                .ok_or_else(|| invalid("missing depth resource"))?);
+        }
+        routes.push(route);
+    }
+    Ok((resources, routes))
 }
 
 impl Depth {
@@ -105,6 +145,20 @@ impl Depth {
             return true;
         }
         self.representatives.iter().all(|&id| self.inventory.shares_route(&menu.inventory, id))
+    }
+
+    /// Compare the nonlinear executable-depth constraints after native
+    /// rebinding. Equal touch rows alone say nothing about deeper levels.
+    /// Segment identity covers every capacity and shared resource on it.
+    pub(super) fn same_constraints(&self, other: &Self) -> bool {
+        self.reserved == other.reserved
+            && self.ladder.len() == other.ladder.len()
+            && self.ladder.iter().zip(&other.ladder).all(|(a, b)| {
+                a.column == b.column && a.per_unit == b.per_unit
+                    && (Arc::ptr_eq(&a.routes.0, &b.routes.0) || a.routes.0 == b.routes.0)
+            })
+            && (Arc::ptr_eq(&self.inventory, &other.inventory)
+                || self.representatives.iter().all(|&id| self.inventory.shares_route(&other.inventory, id)))
     }
 
     /// min(per_unit*x, touch) is concave. Its endpoint chord is a
@@ -218,24 +272,7 @@ impl Depth {
         if proposed.is_empty() {
             return Ok(BTreeMap::new());
         }
-        // Segment IDs are local to the history of the depth index. Use
-        // first economic occurrence for a reproducible conflict witness.
-        let mut ids = BTreeSet::new();
-        let mut shared = BTreeSet::new();
-        let mut routes = Vec::new();
-        let mut resources = Vec::new();
-        for usage in proposed.iter().chain(reserved) {
-            if !ids.insert(usage.route_id) {
-                continue;
-            }
-            let route = self.inventory.route_capacity(usage.route_id)
-                .ok_or_else(|| invalid("missing execution route"))?;
-            if shared.insert(route.resource_id) {
-                resources.push(self.inventory.resource_capacity(route.resource_id)
-                    .ok_or_else(|| invalid("missing depth resource"))?);
-            }
-            routes.push(route);
-        }
+        let (resources, routes) = capacities(&self.inventory, reserved, &proposed)?;
         let (kind, index, excess) =
             match check_shared_liquidity(&resources, &routes, reserved, &proposed) {
                 Verdict::Established { .. } => return Ok(BTreeMap::new()),
@@ -334,6 +371,16 @@ mod tests {
             ladder: vec![at_touch(0), at_touch(1)],
             representatives: Box::new([route_id]),
         };
+        let mut rebound = Depth {
+            inventory: depth.inventory.clone(),
+            reserved: depth.reserved.clone(),
+            ladder: vec![at_touch(0), at_touch(1)],
+            representatives: depth.representatives.clone(),
+        };
+        assert!(depth.same_constraints(&rebound));
+        rebound.ladder[1].routes = RouteLadder::single(route_id, half.clone());
+        assert!(!depth.same_constraints(&rebound));
+        rebound.ladder[1] = at_touch(1);
         assert!(depth.conflict(&[Q::one(), Q::one()]).unwrap().is_empty());
         let split = depth.conflict(&[Q::one(), Q::from_u64(2)]).unwrap();
         assert!(split[&0] == Q::zero() && split[&1] == Q::one());
@@ -359,6 +406,7 @@ mod tests {
             route_id,
             quantity: half,
         }]);
+        assert!(!depth.same_constraints(&rebound));
         // A reservation elsewhere in the portfolio must not disable
         // screening or disappear when the final candidate is projected.
         use crate::outcome::{joint::{LawBook, PricingCut}, tests::decision::one_take};

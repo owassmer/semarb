@@ -481,7 +481,7 @@ pub(crate) fn reconcile(folded: &view::Folded, grants: &Shared, changes: &Change
         if active.unspent(i)
             && active.prepared[i].as_ref().is_some_and(|slot| Arc::ptr_eq(slot, &old))
         {
-            if active.last_direct_intent.is_some_and(|seq| seq.0 >= folded.view.cut_u64()) {
+            if active.last_intent.is_some_and(|seq| seq.0 >= folded.view.cut_u64()) {
                 (old.notify)();
                 continue;
             }
@@ -563,8 +563,16 @@ impl Slot {
         wire.rights = Some(Arc::clone(&rights));
         let mut exercise = self.template.lock().unwrap().clone();
         Arc::make_mut(&mut exercise).request.deadline_monotonic_ns = wire.deadline_monotonic_ns;
+        use view::encoding::Encoded;
+        let mut checkpoint = Vec::new();
+        folded.view.encode(&mut checkpoint);
+        let restored = view::Folded {
+            view: decode_all(&checkpoint).expect("cold custody checkpoint"),
+            market: folded.market.clone(),
+        };
+        wire.funding = None;
         let cold = |pending: &[PendingIntent]| {
-            check_admission(folded, pending, &wire, &local, None, Some(&mut None))
+            check_admission(&restored, pending, &wire, &local, None, Some(&mut None))
         };
         let live = |pending: &[PendingIntent]| {
             self.activate(&exercise, Arc::clone(&rights), pending, folded.view.cut_u64(), &local, None)
@@ -800,6 +808,81 @@ fn earlier(until: &mut Option<UtcInstant>, next: &UtcInstant) {
     }
 }
 
+fn evidence(
+    view: &View,
+    request: &OrderRequest,
+    account: &str,
+    targets: &[Agreement],
+    venue: Arc<CustodyBinding>,
+    mut until: Option<UtcInstant>,
+    prepared_at: u64,
+) -> Result<Evidence, String> {
+    if let Some(listing) = targets.first() {
+        match view.scheduled_trading_close(listing) {
+            view::ScheduledTradingClose::Declared(close) => earlier(&mut until, &close),
+            view::ScheduledTradingClose::Conflicting(_) => return Err("conflicting_trading_close".into()),
+            view::ScheduledTradingClose::Absent => {}
+        }
+    }
+    let tender = match &request.act {
+        Act::RfqQuote { rfq_id, .. } => Some(rfq_id.as_str()),
+        Act::Enter { .. } | Act::Cancel { .. } => None,
+    };
+    let binding = view.bind_custody(&request.origin, account, targets, tender);
+    Ok(Evidence { binding, venue, expires: request.deadline_monotonic_ns, prepared_at, until })
+}
+
+/// Direct submissions use the same feed and venue witnesses as grants.
+/// The WAL transfers funding and private depth to the order itself. Only
+/// the independent evidence and target image must remain live afterwards.
+pub(super) struct Direct {
+    group: Group,
+    target: Option<(tape::shm::cells::PreparedBook, u64)>,
+    depth: Option<view::liquidity::PreparedBook>,
+}
+
+impl Direct {
+    pub(super) fn bind(
+        view: &View,
+        request: &OrderRequest,
+        account: &str,
+        wall_ns: u64,
+        target: Option<(tape::shm::cells::PreparedBook, u64)>,
+    ) -> Result<Self, String> {
+        let at = utc_from_wall_ns(wall_ns);
+        let targets = listings(view, request)?;
+        let (venue, until) = view.bind_venue(&request.origin, &at);
+        let row = evidence(view, request, account, &targets, Arc::new(venue), until, wall_ns)?;
+        let depth = match &request.act {
+            Act::Enter { listing, post_only: false, .. } => {
+                if target.is_none() {
+                    return Err("missing_market_cells".into());
+                }
+                Some(view::liquidity::PreparedBook::bind(view, &request.origin, listing, &at)?)
+            }
+            Act::Enter { .. } | Act::RfqQuote { .. } => None,
+            Act::Cancel { .. } => return Err("unexpected_direct_cancel".into()),
+        };
+        Ok(Self { group: Group::bind(&[row]), target, depth })
+    }
+
+    pub(super) fn check(&self) -> Result<(), &'static str> {
+        self.check_dispatch()?;
+        if self.depth.as_ref().is_some_and(|book| !book.valid_at(&utc_from_wall_ns(clock::now().wall_ns))) {
+            return Err("liquidity_binding_changed");
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_dispatch(&self) -> Result<(), &'static str> {
+        self.group.check()?;
+        if let Some((book, sequence)) = &self.target {
+            book.verify_at(*sequence).map_err(|_| "market_book_changed")?;
+        }
+        Ok(())
+    }
+}
+
 fn bind(
     folded: &view::Folded,
     exercise: &Exercise,
@@ -822,7 +905,7 @@ fn bind(
     let (_, _, account) = destination(view, origin, request.account.as_deref(), local, &at)
         .map_err(|err| err.reason)?;
     let targets = listings(view, &request)?;
-    let (venue, mut until) = venues.entry(origin.clone()).or_insert_with(|| {
+    let (venue, until) = venues.entry(origin.clone()).or_insert_with(|| {
         let (binding, until) = view.bind_venue(origin, &at);
         (Arc::new(binding), until)
     }).clone();
@@ -840,23 +923,14 @@ fn bind(
         }
         if listing == &targets[0] {
             listing_trades(view, origin, listing)?;
-            match view.scheduled_trading_close(listing) {
-                view::ScheduledTradingClose::Declared(close) => earlier(&mut until, &close),
-                view::ScheduledTradingClose::Conflicting(_) => return Err("conflicting_trading_close".into()),
-                view::ScheduledTradingClose::Absent => {}
-            }
         }
         if view.payout_fix(listing).is_some_and(|fix| fix.disputed) {
             return Err("disputed_settlement".into());
         }
     }
     let wire = prepare_request_bytes(folded, &request, local).map_err(|err| err.reason)?;
-    let tender = match &request.act {
-        Act::RfqQuote { rfq_id, .. } => Some(rfq_id.as_str()),
-        Act::Enter { .. } | Act::Cancel { .. } => None,
-    };
-    let binding = view.bind_custody(origin, &account, &targets, tender);
-    Ok((wire, account, Evidence { binding, venue, expires, prepared_at: now.wall_ns, until }))
+    let row = evidence(view, &request, &account, &targets, venue, until, now.wall_ns)?;
+    Ok((wire, account, row))
 }
 
 /// Siblings execute together. Distinct alternatives may compete for the
@@ -895,8 +969,11 @@ impl Context {
             templates.push(exercise);
         }
         // Hash the canonical templates off the publication/WAL lock.
-        let bindings = grants.lock().map_err(|_| "decision_publication_lost")?.unprepared(seq)?;
+        let (bindings, receipt) = grants.lock().map_err(|_| "decision_publication_lost")?.preparation(seq)?;
         let expires = bindings.verify(&templates)?;
+        if let Some(receipt) = receipt {
+            return Ok((*receipt).clone());
+        }
         self.warmup.request(&templates, &expires)?;
         let templates = Arc::new(templates);
         let scan = templates.clone();
@@ -1017,19 +1094,25 @@ impl Context {
         let (prepared, result, rights) = self.ledger.now(move |folded| {
             Rights::bind(folded, prepared, result, &changes)
         }).map_err(|_| "custody_ledger_ended")?;
+        if result.ready.is_empty() {
+            return Err("no_executable_grant".into());
+        }
+        let activation = result.activation()?;
+        let receipt = Arc::new(result.clone());
         let mut current = grants.lock().map_err(|_| "decision_publication_lost")?;
-        if !Arc::ptr_eq(&current.unprepared(seq)?, &bindings) {
-            return Err("decision_superseded_or_consumed".into());
-        }
-        if current.last_direct_intent.is_some_and(|intent| intent.0 >= result.through) {
-            return Err("direct_reservation_after_proof".into());
-        }
+        current.verify_switch(&bindings, &result, clock::now().monotonic_ns)?;
         for slot in prepared.iter().flatten() {
             slot.check()?;
         }
+        writer.append_durable_with_deps(activation, &[Seq(seq)]).map_err(|err| {
+            self.stop.trigger("activation_wal_failed");
+            err.to_string()
+        })?;
+        let prior = current.activate(receipt)?;
         current.prepared = prepared;
         current.rights = Some(rights);
-
+        drop(current);
+        drop(prior);
         Ok(result)
     }
 }

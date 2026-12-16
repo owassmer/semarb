@@ -39,6 +39,7 @@ mod tests;
 
 type Result<T> = std::result::Result<T, ProposerError>;
 
+#[derive(Clone)]
 pub struct Allocation {
     pub units: Vec<Q>,
     pub worst: WorstCase,
@@ -64,6 +65,21 @@ struct Cut {
     height: Q,
 }
 
+// The least common denominator grows only when a new factor is needed.
+// PosQ reduces d / current, whose numerator is d / gcd(d, current).
+fn common_unit<'a>(values: impl Iterator<Item = &'a Q>) -> Q {
+    let mut unit = PosMag::one();
+    for value in values {
+        if let Q::Of { size, .. } = value {
+            let d = size.denom();
+            if *d != unit && *d != PosMag::one() && !unit.as_mag().div_rem(d).rem.is_zero() {
+                unit = unit.mul(PosQ::of(d.clone(), unit.clone()).numer());
+            }
+        }
+    }
+    PosQ::whole(unit).to_q()
+}
+
 /// Floor E_P[W(x) - W(h)] for the *same* P and world. Held wealth
 /// and continuation cancel pointwise. Prices from the log problem
 /// propose a nonnegative dual in wealth units. The exact minimum on the
@@ -80,20 +96,30 @@ pub fn cash_difference_floor(
         return Err(invalid("cash comparison dimensions"));
     }
     let delta: Vec<_> = units.iter().zip(hold).map(|(x, h)| x.sub(h)).collect();
+    // Scale by a single positive integer throughout. Clear the factors
+    // separately so even the first price × wealth products are integral.
+    let price_unit = common_unit(checked.dual.rows.iter());
+    let wealth_unit = common_unit([&checked.lower.wealth_min, &checked.lower.wealth_max].into_iter());
+    let low = checked.lower.wealth_min.mul(&wealth_unit);
+    let high = checked.lower.wealth_max.mul(&wealth_unit);
     let mut y = Vec::with_capacity(d.bounds.len());
+    #[cfg(test)]
+    let mut original = Vec::new();
     for (price, bound) in checked.dual.rows.iter().zip(&d.bounds) {
         if price.is_negative() {
             return Err(invalid("negative evidence price"));
         }
-        let scale = if bound.is_negative() {
-            &checked.lower.wealth_min
-        } else {
-            &checked.lower.wealth_max
-        };
+        let scale = if bound.is_negative() { &low } else { &high };
         if scale.is_negative() {
             return Err(invalid("negative wealth scale"));
         }
-        y.push(price.mul(scale));
+        #[cfg(test)]
+        original.push(price.mul(if bound.is_negative() {
+            &checked.lower.wealth_min
+        } else {
+            &checked.lower.wealth_max
+        }));
+        y.push(price.mul(&price_unit).mul(scale));
     }
     let mut scopes = Vec::new();
     let mut joint_scope = vec![false; d.scopes.len()];
@@ -146,8 +172,28 @@ pub fn cash_difference_floor(
         scopes,
         atoms,
     };
+    // Clear every active coefficient, including joint predicates and
+    // credits, plus the separate quantity factor on the cash legs.
+    let cash = change.scopes.iter().flat_map(|scope| &scope.legs)
+        .filter(|leg| !delta[leg.column].is_zero()).flat_map(|leg| &leg.cash);
+    let terms = change.scopes.iter().flat_map(|scope| &scope.terms).map(|term| &term.coefficient);
+    let predicates = change.atoms.iter().map(|atom| &atom.coefficient);
+    let bounds = d.bounds.iter().zip(&y).filter(|(_, price)| !price.is_zero()).map(|(b, _)| b);
+    let flows = common_unit(cash.chain(terms).chain(predicates).chain(bounds))
+        .mul(&common_unit(delta.iter()));
+    for price in &mut y {
+        *price = price.mul(&flows);
+    }
+    let slope = price_unit.mul(&wealth_unit).mul(&flows);
     let credit = q_dot(&y, &d.bounds)?;
-    Ok(secant_minimum(&change, &credit, &Q::one(), &delta, &y))
+    let scaled = secant_minimum(&change, &credit, &slope, &delta, &y);
+    let floor = q_div(&scaled, &slope)?;
+    #[cfg(test)]
+    {
+        let raw = q_dot(&original, &d.bounds)?;
+        assert!(floor == secant_minimum(&change, &raw, &Q::one(), &delta, &original));
+    }
+    Ok(floor)
 }
 
 fn cash(domain: &FactoredDomain, p: &FactoredPoint) -> Vec<Q> {
@@ -449,6 +495,43 @@ impl Support {
     }
 }
 
+// A timeout can interrupt pricing between two globally valid cuts.
+// Keep only completed basis updates, every open sibling, and the
+// best certified leaf. The entire mathematical input is checked again.
+struct Frontier {
+    branches: Branches,
+    visiting: bool,
+    root_upper: Option<Q>,
+    best: Option<Allocation>,
+    ceiling: Option<Q>,
+    basis: Basis,
+    pending: Option<(SparseSolution, Q)>,
+}
+
+impl Frontier {
+    fn new(root: Node) -> Self {
+        Self {
+            branches: Branches::new(root), visiting: false, root_upper: None,
+            best: None, ceiling: None, basis: Basis::default(), pending: None,
+        }
+    }
+}
+
+struct Paused {
+    problem: FactoredProblem,
+    hold: Vec<Q>,
+    upper: Vec<Q>,
+    tolerance: Q,
+    terms: u64,
+    goal: Goal,
+    frontier: Frontier,
+    cuts: Vec<Cut>,
+    solvency: Vec<(Vec<Q>, Q)>,
+    precision: u64,
+    rounds: usize,
+}
+
+
 struct Search<'a> {
     problem: &'a FactoredProblem,
     hold: &'a [Q],
@@ -622,30 +705,32 @@ impl Search<'_> {
         }
     }
 
-    fn solve(&mut self, root: Node, goal: Goal) -> Result<Allocation> {
-        let mut branches = Branches::new(root);
-        // Until the first split, every relaxation covers all descendants.
-        // A child bound cannot certify the siblings still on the stack.
-        let mut root_upper = None;
-        let mut best: Option<Allocation> = None;
-        let mut ceiling: Option<Q> = None;
-        while branches.advance() {
+    fn solve(&mut self, work: &mut Frontier, goal: Goal) -> Result<Allocation> {
+        let Frontier { branches, visiting, root_upper, best, ceiling, basis, pending } = work;
+        while *visiting || branches.advance() {
+            *visiting = true;
             let node = &branches.node;
-            let mut basis = Basis::default();
             loop {
                 check_deadline()?;
-                self.rounds += 1;
-                let Some((lp, bound)) = self.master(node, &mut basis)? else {
-                    break;
+                let (lp, bound) = if let Some(saved) = pending.take() {
+                    saved
+                } else {
+                    // Never reuse a dictionary interrupted during a pivot.
+                    let mut update = std::mem::take(basis);
+                    let priced = self.master(node, &mut update)?;
+                    *basis = update;
+                    self.rounds += 1;
+                    let Some(answer) = priced else { break };
+                    answer
                 };
                 if branches.pending() == 0 && root_upper.is_none() {
-                    root_upper = Some(bound.clone());
+                    *root_upper = Some(bound.clone());
                 }
                 if best
                     .as_ref()
                     .is_some_and(|a| !q_lt(&a.gain.add(self.tolerance), &bound))
                 {
-                    ceiling = Some(match ceiling {
+                    *ceiling = Some(match ceiling.take() {
                         Some(u) => u.max(&bound),
                         None => bound,
                     });
@@ -677,9 +762,16 @@ impl Search<'_> {
                     );
                 }
                 let before = self.solvency.len();
-                let Some((worst, gain)) = self.separate(&x, &lp, &bound)? else {
+                let separated = match self.separate(&x, &lp, &bound) {
+                    Ok(answer) => answer,
+                    Err(reason) => {
+                        *pending = Some((lp, bound));
+                        return Err(reason);
+                    }
+                };
+                let Some((worst, gain)) = separated else {
                     if self.solvency.len() != before {
-                        basis = Basis::default();
+                        *basis = Basis::default();
                     }
                     continue;
                 };
@@ -695,7 +787,7 @@ impl Search<'_> {
                 let p = self.problem;
                 let primal = hold_point(p, &x)?;
                 verdict_to_result(check_sparse_primal(&p.portfolio_a, &p.portfolio_b, &primal))?;
-                ceiling = Some(match ceiling {
+                *ceiling = Some(match ceiling.take() {
                     Some(u) => u.max(&bound),
                     None => bound.clone(),
                 });
@@ -716,16 +808,18 @@ impl Search<'_> {
                 };
                 if goal == Goal::Publish && candidate.gain.is_positive() && branches.pending() != 0 {
                     return Ok(Allocation {
-                        upper: root_upper.ok_or_else(|| invalid("missing root relaxation"))?,
+                        upper: root_upper.take().ok_or_else(|| invalid("missing root relaxation"))?,
                         ..candidate
                     });
                 }
-                best = Some(candidate);
+                *best = Some(candidate);
                 break;
             }
+            *visiting = false;
+            *basis = Basis::default();
         }
-        let mut result = best.ok_or_else(|| invalid("no solvent executable portfolio"))?;
-        result.upper = ceiling.ok_or_else(|| invalid("empty portfolio search"))?;
+        let mut result = best.take().ok_or_else(|| invalid("no solvent executable portfolio"))?;
+        result.upper = ceiling.take().ok_or_else(|| invalid("empty portfolio search"))?;
         result.rounds = self.rounds;
         result.generated = self.cuts.len();
         Ok(result)
@@ -859,7 +953,83 @@ fn optimize(
     solve_master(problem, hold, upper, tolerance, terms, goal)
 }
 
+// The same residual problem can survive a change to projected markets.
+// Its checked dual, joint scenarios and bound can then be lifted with
+// today's extension. The caller still checks the restored full portfolio.
+struct CertifiedMaster {
+    problem: FactoredProblem,
+    hold: Vec<Q>,
+    upper: Vec<Q>,
+    tolerance: Q,
+    terms: u64,
+    goal: Goal,
+    answer: (WorstCase, Allocation),
+}
+
+// Refinement may run between successive publications, including while
+// one of them is interrupted. Never let it evict publication state or
+// substitute its answer (including round count) for a publication.
+struct GoalState {
+    paused: std::sync::Mutex<Option<Box<Paused>>>,
+    certified: std::sync::Mutex<Option<std::sync::Arc<CertifiedMaster>>>,
+}
+
+impl GoalState {
+    const fn new() -> Self {
+        Self {
+            paused: std::sync::Mutex::new(None),
+            certified: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl Goal {
+    fn state(self) -> &'static GoalState {
+        static PUBLICATION: GoalState = GoalState::new();
+        static REFINEMENT: GoalState = GoalState::new();
+        match self {
+            Goal::Publish => &PUBLICATION,
+            Goal::CloseGap => &REFINEMENT,
+        }
+    }
+}
+
 fn solve_master(
+    problem: &FactoredProblem,
+    hold: &[Q],
+    upper: &[Q],
+    tolerance: &Q,
+    terms: u64,
+    goal: Goal,
+) -> Result<(WorstCase, Allocation)> {
+    check_deadline()?;
+    let previous = match goal.state().certified.try_lock() {
+        Ok(saved) => saved.clone(),
+        Err(_) => None,
+    };
+    let saved = previous.filter(|v| v.goal == goal && v.terms == terms && v.tolerance == *tolerance
+        && v.hold == hold && v.upper == upper && v.problem.domain == problem.domain
+        && v.problem.portfolio_a == problem.portfolio_a && v.problem.portfolio_b == problem.portfolio_b);
+    if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+        eprintln!("master_certificate scopes={} reused={}", problem.domain.scopes.len(), saved.is_some());
+    }
+    if let Some(v) = saved {
+        check_deadline()?;
+        return Ok(v.answer.clone());
+    }
+    let answer = solve_fresh(problem, hold, upper, tolerance, terms, goal)?;
+    let checked = std::sync::Arc::new(CertifiedMaster {
+        problem: problem.clone(), hold: hold.to_vec(), upper: upper.to_vec(),
+        tolerance: tolerance.clone(), terms, goal, answer: answer.clone(),
+    });
+    let _previous = match goal.state().certified.try_lock() {
+        Ok(mut slot) => slot.replace(checked),
+        Err(_) => None,
+    };
+    Ok(answer)
+}
+
+fn solve_fresh(
     problem: &FactoredProblem,
     hold: &[Q],
     upper: &[Q],
@@ -869,54 +1039,79 @@ fn solve_master(
 ) -> Result<(WorstCase, Allocation)> {
     let d = &problem.domain;
     let (low, high) = wealth_range(d, hold);
-    if let Some(worst) = adverse_law(d, hold, upper, terms, (&low, &high))? {
-        let result = Allocation {
-            units: hold.to_vec(),
-            gain: Q::zero(),
-            upper: Q::zero(),
-            prices: vec![Q::zero(); problem.portfolio_b.len()],
-            rounds: 0,
-            generated: worst.support.len(),
-            worst: worst.clone(),
-        };
-        return Ok((worst, result));
-    }
-    if low == high
-        && d.scopes
-            .iter()
-            .all(|s| s.continuation.iter().all(Q::is_zero))
-    {
-        if let Some(chain) = chain::Chain::propose(d) {
-            if let Some(certified) = chain.price_basis(problem, hold, upper, tolerance, terms)? {
+    let paused = match goal.state().paused.try_lock() {
+        Ok(mut slot) => slot.take(),
+        Err(_) => None,
+    };
+    let resume = paused.filter(|v| v.goal == goal && v.terms == terms && v.tolerance == *tolerance
+        && v.hold == hold && v.upper == upper && v.problem.domain == problem.domain
+        && v.problem.portfolio_a == problem.portfolio_a && v.problem.portfolio_b == problem.portfolio_b);
+    let (mut search, mut frontier) = if let Some(saved) = resume {
+        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            eprintln!("master_resume rounds={} cuts={} pending={}", saved.rounds, saved.cuts.len(), saved.frontier.branches.pending());
+        }
+        (Search {
+            problem, hold, cuts: saved.cuts, solvency: saved.solvency, terms: saved.precision,
+            tolerance, rounds: saved.rounds,
+        }, saved.frontier)
+    } else {
+        if let Some(worst) = adverse_law(d, hold, upper, terms, (&low, &high))? {
+            let result = Allocation {
+                units: hold.to_vec(),
+                gain: Q::zero(),
+                upper: Q::zero(),
+                prices: vec![Q::zero(); problem.portfolio_b.len()],
+                rounds: 0,
+                generated: worst.support.len(),
+                worst: worst.clone(),
+            };
+            return Ok((worst, result));
+        }
+        if low == high
+            && d.scopes
+                .iter()
+                .all(|s| s.continuation.iter().all(Q::is_zero))
+        {
+            if let Some(chain) = chain::Chain::propose(d) {
+                if let Some(certified) = chain.price_basis(problem, hold, upper, tolerance, terms)? {
+                    return Ok(certified);
+                }
+            }
+        }
+        let support = support::feasible(d)?;
+        if goal == Goal::Publish {
+            if let Some(certified) = direction::incumbent(problem, hold, upper, terms, &support)? {
                 return Ok(certified);
             }
         }
-    }
-    let support = support::feasible(d)?;
-    if goal == Goal::Publish {
-        if let Some(certified) = direction::incumbent(problem, hold, upper, terms, &support)? {
-            return Ok(certified);
+        let mut cuts = Vec::with_capacity(support.points.len());
+        for point in support.points {
+            let anchor = evaluate(d, hold, &point)?.0;
+            cuts.push(tangent(d, point, &anchor, terms, hold)?);
         }
-    }
-    let mut cuts = Vec::with_capacity(support.points.len());
-    for point in support.points {
-        let anchor = evaluate(d, hold, &point)?.0;
-        cuts.push(tangent(d, point, &anchor, terms, hold)?);
-    }
-    let mut search = Search {
-        problem,
-        hold,
-        cuts,
-        solvency: Vec::new(),
-        terms,
-        tolerance,
-        rounds: 0,
+        let root = Node {
+            lower: vec![Q::zero(); d.columns],
+            upper: upper.iter().map(|v| v.floored().floor.to_q()).collect(),
+        };
+        (Search {
+            problem, hold, cuts, solvency: Vec::new(), terms, tolerance, rounds: 0,
+        }, Frontier::new(root))
     };
-    let root = Node {
-        lower: vec![Q::zero(); d.columns],
-        upper: upper.iter().map(|v| v.floored().floor.to_q()).collect(),
+    let result = match search.solve(&mut frontier, goal) {
+        Err(ProposerError::BudgetExceeded) => {
+            let saved = Box::new(Paused {
+                problem: problem.clone(), hold: hold.to_vec(), upper: upper.to_vec(),
+                tolerance: tolerance.clone(), terms, goal, frontier, cuts: search.cuts,
+                solvency: search.solvency, precision: search.terms, rounds: search.rounds,
+            });
+            let _previous = match goal.state().paused.try_lock() {
+                Ok(mut slot) => slot.replace(saved),
+                Err(_) => None,
+            };
+            return Err(ProposerError::BudgetExceeded);
+        }
+        result => result?,
     };
-    let result = search.solve(root, goal)?;
     let end = if low == high { low.add(&low) } else { high };
     let dual = FactoredDual {
         normalization: Q::zero(),

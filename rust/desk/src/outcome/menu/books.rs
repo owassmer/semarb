@@ -10,11 +10,13 @@ pub(super) struct IndexedBook {
     pub slot: usize,
     pub levels: OnceLock<Levels>,
     touch: OnceLock<(Option<Q>, Option<Q>)>,
+    full_ns: Option<u64>,
 }
 
 #[derive(Default)]
 pub struct BookIndex {
     by_key: BTreeMap<Key, BTreeSet<usize>>,
+    full: BTreeMap<(u64, usize), Key>,
     pub(super) books: BTreeMap<Name, IndexedBook>,
     pub clocks: Arc<view::market::MarketClocks>,
 }
@@ -29,6 +31,7 @@ impl BookIndex {
         let mut index = Self {
             books: BTreeMap::new(),
             by_key: BTreeMap::new(),
+            full: BTreeMap::new(),
             clocks,
         };
         for (slot, cell) in market.cells().iter().enumerate() {
@@ -39,6 +42,16 @@ impl BookIndex {
 
     fn update(&mut self, slot: usize, cell: &Cell) {
         let name = (cell.origin.clone(), scoped_key(cell.listing.id()));
+        let full_ns = cell.book.as_ref().map(|book| book.updated_at.monotonic_ns);
+        let prior = self.books.get(&name).and_then(|row| row.full_ns);
+        if prior != full_ns {
+            if let Some(old) = prior {
+                self.full.remove(&(old, slot));
+            }
+            if let Some(now) = full_ns {
+                self.full.insert((now, slot), name.1.clone());
+            }
+        }
         if cell.book.is_none() && cell.top.is_none() {
             self.books.remove(&name);
             if let Some(slots) = self.by_key.get_mut(&name.1) {
@@ -55,6 +68,7 @@ impl BookIndex {
             debug_assert_eq!(current.slot, slot);
             current.levels.take();
             current.touch.take();
+            current.full_ns = full_ns;
             return;
         }
         self.by_key.entry(name.1.clone()).or_default().insert(slot);
@@ -64,15 +78,29 @@ impl BookIndex {
                 slot,
                 levels: OnceLock::new(),
                 touch: OnceLock::new(),
+                full_ns,
             },
         );
+    }
+
+    /// Rewards require actual full depth within the resting window. A
+    /// sibling on the same socket cannot refresh the score of this book.
+    pub(in crate::outcome) fn current_full(&self, at: u64) -> impl Iterator<Item = (&Key, usize)> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let start = match at.checked_sub(super::validity_ns(false)) {
+            Some(expired) => Excluded((expired, usize::MAX)),
+            None => Unbounded,
+        };
+        self.full.range((start, Included((at, usize::MAX))))
+            .filter(move |((ns, _), _)| super::current_at(*ns, at, false).is_ok())
+            .map(|((_, slot), key)| (key, *slot))
     }
 
     pub(in crate::outcome) fn slots(&self, listing: &Key) -> impl Iterator<Item = usize> + '_ {
         self.by_key.get(listing).into_iter().flatten().copied()
     }
 
-    pub(in crate::outcome) fn touch(
+    pub fn touch(
         &self,
         market: &Market,
         key: &Name,
@@ -405,6 +433,10 @@ impl MenuState {
         now: &UtcInstant,
         bankroll: &super::BankrollState,
     ) -> Arc<super::PortfolioInventory> {
+        let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some().then(std::time::Instant::now);
+        let mut reached = 0;
+        let mut reused = 0;
+        let mut principal_time = std::time::Duration::ZERO;
         let exposed: BTreeSet<_> = bankroll
             .holdings
             .iter()
@@ -442,9 +474,20 @@ impl MenuState {
                     .filter(|a| a.matches(m) && a.funding.as_ref().zip(funding)
                         .is_some_and(|(a, b)| Arc::ptr_eq(a, b)));
                 let principal = match existing {
-                    Some(old) => old.principal.clone(),
+                    Some(old) => {
+                        reused += 1;
+                        old.principal.clone()
+                    }
                     None if held => None,
-                    None => super::principal_reach(m, bankroll),
+                    None => {
+                        let begin = profile.map(|_| std::time::Instant::now());
+                        let result = super::principal_reach(m, bankroll);
+                        if let Some(begin) = begin {
+                            principal_time += begin.elapsed();
+                        }
+                        reached += 1;
+                        result
+                    }
                 };
                 AccountReach {
                     funding: funding.cloned(),
@@ -475,7 +518,15 @@ impl MenuState {
                 },
             );
         }
+        let snapshot = std::time::Instant::now();
         let inventory = self.depth.snapshot(&view.view, &view.market, now, &self.pending, changes);
+        if let Some(begin) = profile {
+            eprintln!("reach {}", serde_json::json!({
+                "cut": view.cut_u64(), "visited": reused + reached, "unchanged": reused,
+                "recomputed": reached, "principal": principal_time.as_secs_f64(),
+                "roster": (snapshot - begin).as_secs_f64(), "snapshot": snapshot.elapsed().as_secs_f64(),
+            }));
+        }
         // A mirror, standing reservation or authority change can replace a
         // native route even if this listing received no price update.
         for name in self.depth.changed_books() {
@@ -860,6 +911,15 @@ mod tests {
             let cold = view::market::MarketClocks::at(market, cut);
             let rebuilt = BookIndex::build(market, frozen.clocks.clone());
             assert_eq!(frozen.by_key, rebuilt.by_key);
+            assert_eq!(frozen.full, rebuilt.full);
+            for at in [0, cut, cut + super::super::validity_ns(false)] {
+                let expected = market.cells().iter().enumerate().filter_map(|(slot, cell)| {
+                    let book = cell.book.as_ref()?;
+                    super::super::current_at(book.updated_at.monotonic_ns, at, false)
+                        .is_ok().then(|| (scoped_key(cell.listing.id()), slot))
+                }).collect::<BTreeSet<_>>();
+                assert_eq!(frozen.current_full(at).map(|(k, i)| (k.clone(), i)).collect::<BTreeSet<_>>(), expected);
+            }
             for key in frozen.books.keys() {
                 assert_eq!(frozen.observed(key), cold.observed(key));
             }
@@ -927,6 +987,9 @@ mod tests {
             let next = freeze(&mut market, 10_000_000_001);
             assert_eq!(first.observed(&key), Some(4_000_000_000));
             let sibling_slot = next.books[&sibling].slot;
+            assert_eq!(next.current_full(10_000_000_000).collect::<Vec<_>>(), vec![(&sibling.1, sibling_slot)]);
+            assert_eq!(next.current_full(4_000_000_000).collect::<Vec<_>>(), vec![(&key.1, slot)]);
+            assert!(next.current_full(9_000_000_000).next().is_none());
             let dirty = advance(&market, &next, BTreeSet::from([sibling_slot]), 10_000_000_001);
             assert!(dirty.contains(&slot));
             assert!(advance(&market, &next, BTreeSet::new(), 11_000_000_000).is_empty());

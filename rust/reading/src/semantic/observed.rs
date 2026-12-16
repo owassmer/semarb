@@ -36,7 +36,7 @@ use exact::schema::ParamValue;
 use view::terms::{Fixing, Operator, PublishedSeries};
 use view::{scoped_key, Event, Listing};
 
-use crate::semantic::egraph::{ClaimKey, WallAuthority};
+use crate::semantic::egraph::{ClaimKey, WallAuthority, Work};
 
 /// The registry a publisher's key is in, as a fixing and a relayed tick both name it.
 const PUBLISHER: &[u8] = b"publisher";
@@ -122,6 +122,33 @@ impl Shape {
 pub struct ReadFixing {
     pub fixing: Fixing,
     pub basis: Option<WallAuthority>,
+}
+
+/// Operand proposals shared by all declarations of one verified document.
+/// Tokenization and numeric parsing are done once, away from the per-claim fold.
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct Candidates {
+    tokens: BTreeSet<String>,
+    wholes: BTreeSet<u64>,
+    percentages: BTreeSet<u64>,
+}
+
+fn names(text:&str) -> impl Iterator<Item=&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|t| !t.is_empty())
+}
+
+impl Candidates {
+    pub(super) fn add(&mut self, operand:&str) {
+        self.tokens.extend(names(operand).map(str::to_owned));
+        for t in crate::align::tokens(operand).into_iter().filter(|t| t.numeric) {
+            let Some(q)=operand.get(t.span.clone()).and_then(crate::quantity::quantity) else {continue};
+            let Some(n)=whole(&q) else {continue};
+            self.wholes.insert(n);
+            if operand[t.span.end..].trim_start().as_bytes().first() == Some(&b'%') {
+                self.percentages.insert(n);
+            }
+        }
+    }
 }
 
 /// What a listing states that a term can bind.
@@ -314,6 +341,55 @@ struct Forecast {
     disagreement: Option<bool>,
 }
 
+type Mentions = BTreeMap<Arc<str>, BTreeSet<Arc<ClaimKey>>>;
+
+/// Both slices are the distinct tokens collected in lexical order by
+/// listed. Walk them once, leaving every surviving reverse edge in place.
+fn revise_mentions(
+    index: &mut Mentions,
+    work: &mut Work,
+    claim: &ClaimKey,
+    before: &[Arc<str>],
+    after: &[Arc<str>],
+) {
+    let mut old = before.iter().peekable();
+    let mut new = after.iter().peekable();
+    let mut shared = None;
+    loop {
+        use std::cmp::Ordering;
+        let order = match (old.peek(), new.peek()) {
+            (Some(a), Some(b)) => a.cmp(b),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => break,
+        };
+        work.visited += 1;
+        match order {
+            Ordering::Equal => {
+                old.next();
+                new.next();
+                work.unchanged += 1;
+                work.reused += 1;
+            }
+            Ordering::Less => {
+                let token = old.next().expect("a departed token");
+                let claims = index.get_mut(token).expect("a held mention");
+                claims.remove(claim);
+                if claims.is_empty() {
+                    index.remove(token);
+                }
+                work.invalidated += 1;
+            }
+            Ordering::Greater => {
+                let token = new.next().expect("a new token");
+                let name = shared.get_or_insert_with(|| Arc::new(claim.clone()));
+                index.entry(token.clone()).or_default().insert(name.clone());
+                work.recomputed += 1;
+            }
+        }
+    }
+}
+
 /// The search's state.
 #[derive(Default)]
 pub struct Observed {
@@ -339,7 +415,8 @@ pub struct Observed {
     stale: BTreeSet<String>,
     // A new publisher can affect only declarations mentioning its
     // identifier and searches that explicitly range over every series.
-    mentions: BTreeMap<Arc<str>, BTreeSet<Arc<ClaimKey>>>,
+    mentions: Mentions,
+    pub(super) mention_work: Work,
     unrestricted: BTreeSet<String>,
     // Every possible final second of an unrestricted determination. A
     // newly encountered series cannot affect a trial without this tick.
@@ -561,19 +638,6 @@ impl Observed {
         }
     }
 
-    fn forget_mentions(&mut self, claim: &ClaimKey) {
-        if let Some(stated) = self.listings.get(claim) {
-            for token in &stated.tokens {
-                if let Some(claims) = self.mentions.get_mut(token) {
-                    claims.remove(claim);
-                    if claims.is_empty() {
-                        self.mentions.remove(token);
-                    }
-                }
-            }
-        }
-    }
-
     /// A listing declared or amended: what it states that a term can bind.
     pub fn listed(
         &mut self,
@@ -584,6 +648,23 @@ impl Observed {
         numerals: &[(Q, std::ops::Range<usize>)],
         listing: &Listing,
     ) {
+        self.listed_with_documents(claim,pool,construction,text,numerals,listing,&[]);
+    }
+
+    /// The original declaration supplies the word group. The document can
+    /// add whole-window and publisher candidates, never a declaration,
+    /// forecast outcome or certified authority.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn listed_with_documents(
+        &mut self,
+        claim: &ClaimKey,
+        pool: &str,
+        construction: &str,
+        text: &str,
+        numerals: &[(Q, std::ops::Range<usize>)],
+        listing: &Listing,
+        documents: &[Arc<super::native::DocumentProposals>],
+    ) -> usize {
         let mut instants: Vec<(String, UtcInstant, i64)> = Vec::new();
         let mut conflicting: BTreeSet<String> = BTreeSet::new();
         for p in &listing.params {
@@ -621,9 +702,8 @@ impl Observed {
         if let Some(rest) = text.get(at..) {
             word_group.push_str(rest);
         }
-        let tokens: Box<[Arc<str>]> = text
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .filter(|t| !t.is_empty())
+        let tokens: Box<[Arc<str>]> = names(text)
+            .chain(documents.iter().flat_map(|d| d.candidates.tokens.iter().map(String::as_str)))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .map(|word| match self.mentions.get_key_value(word) {
@@ -637,14 +717,19 @@ impl Observed {
                 attribution.add(construction, token, publisher);
             }
         }
+        let mut wholes: BTreeSet<_> = numerals.iter().filter_map(|(q, _)| whole(q)).collect();
+        let declared = wholes.len();
+        wholes.extend(documents.iter().flat_map(|d| &d.candidates.wholes).copied());
+        let additional = wholes.len() - declared;
         let stated = Stated {
             pool: pool.to_owned(),
             construction: construction.to_owned(),
             instants,
-            wholes: numerals.iter().filter_map(|(q, _)| whole(q)).collect(),
+            wholes,
             percentages: numerals.iter()
                 .filter(|(_, span)| text.get(span.end..).is_some_and(|tail| tail.trim_start().as_bytes().first() == Some(&b'%')))
                 .filter_map(|(q, _)| whole(q))
+                .chain(documents.iter().flat_map(|d| &d.candidates.percentages).copied())
                 .collect(),
             tokens,
             word_group,
@@ -667,20 +752,21 @@ impl Observed {
         self.by_pool.entry(pool.to_owned()).or_default().insert(claim.clone());
         self.members.entry(key.clone()).or_default().insert(claim.clone());
         let moved = self.trialed.get(claim).is_some_and(|k| *k != key);
-        self.forget_mentions(claim);
-        let shared = Arc::new(claim.clone());
-        for token in &stated.tokens {
-            self.mentions.entry(token.clone()).or_default().insert(shared.clone());
-        }
+        let before: &[Arc<str>] = match self.listings.get(claim) {
+            Some(previous) => &previous.tokens,
+            None => &[],
+        };
+        revise_mentions(&mut self.mentions, &mut self.mention_work, claim, before, &stated.tokens);
         self.listings.insert(claim.clone(), stated);
         if moved {
             self.retract(claim);
         }
+        additional
     }
 
     pub fn withdrawn(&mut self, claim: &ClaimKey) {
-        self.forget_mentions(claim);
         if let Some(previous) = self.listings.remove(claim) {
+            revise_mentions(&mut self.mentions, &mut self.mention_work, claim, &previous.tokens, &[]);
             if let Some(members) = self.by_pool.get_mut(&previous.pool) {
                 members.remove(claim);
             }
@@ -1317,6 +1403,49 @@ impl Observed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amended_and_withdrawn_recorded_mentions_equal_a_fresh_reverse_index() {
+        let reply: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/kalshi_kxhighny_markets_reply.json"
+        )).unwrap();
+        let markets = reply["markets"].as_array().unwrap();
+        let claim = |n: usize| ClaimKey {
+            registry: "kalshi market".into(),
+            code: markets[n]["ticker"].as_str().unwrap().into(),
+        };
+        let words = |n: usize, field: &str| markets[n][field].as_str().unwrap()
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|s| !s.is_empty()).map(Arc::<str>::from)
+            .collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        let a = words(0, "rules_primary");
+        let b = words(1, "rules_primary");
+        let revised = words(0, "title");
+        let mut index = Mentions::new();
+        let mut work = Work::default();
+        let mut held = BTreeMap::<ClaimKey, Vec<Arc<str>>>::new();
+        for (key, after) in [
+            (claim(0), &a), (claim(1), &b), (claim(0), &a),
+            (claim(0), &revised), (claim(0), &Vec::new()), (claim(1), &Vec::new()),
+        ] {
+            let before = std::mem::replace(held.entry(key.clone()).or_default(), after.clone());
+            let prior = work;
+            revise_mentions(&mut index, &mut work, &key, &before, after);
+            let mut cold = Mentions::new();
+            for (name, tokens) in &held {
+                for token in tokens {
+                    cold.entry(token.clone()).or_default().insert(Arc::new(name.clone()));
+                }
+            }
+            assert_eq!(index, cold);
+            let same = before.iter().filter(|token| after.contains(token)).count();
+            assert_eq!(work.reused - prior.reused, same);
+            assert_eq!(work.invalidated - prior.invalidated, before.len() - same);
+            assert_eq!(work.recomputed - prior.recomputed, after.len() - same);
+        }
+        assert!(work.reused > 0 && work.invalidated > 0);
+        assert!(index.is_empty());
+    }
 
     #[test]
     fn sparse_trials_match_every_relayed_series_and_reopen_on_a_missing_endpoint() {

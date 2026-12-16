@@ -762,15 +762,22 @@ impl OrderInbox {
         &mut self,
         origin: &str,
         listing: &exact::name::Agreement,
-    ) -> Option<(u32, tape::shm::cells::CellRead)> {
+        run_id: u64,
+    ) -> Option<(u32, tape::shm::cells::CellRead, tape::shm::cells::PreparedBook)> {
         let cells = self.cells_reader()?;
         let Ok(mut reader) = cells.try_lock() else { return None };
-        let slot = reader.slot(origin, listing.id().registry(), listing.id().code())?;
-        if reader.read(slot, &mut self.cell_scratch) {
-            Some((slot, self.cell_scratch.clone()))
-        } else {
-            None
+        if reader.run() != run_id || !reader.current() {
+            self.cells = None;
+            return None;
         }
+        let slot = reader.slot(origin, listing.id().registry(), listing.id().code())?;
+        if !reader.read(slot, &mut self.cell_scratch) {
+            return None;
+        }
+        let image = &self.cell_scratch;
+        let owner = reader.slot(origin, b"", b"")?;
+        let book = reader.prepare_book(slot, owner, image.epoch, image.seq)?;
+        Some((slot, image.clone(), book))
     }
 
     fn next_order(&mut self) -> Option<PendingSubmission> {
@@ -1540,6 +1547,7 @@ struct PreparedSubmission {
     grant: Option<Arc<GrantBytes>>,
     rights: Option<Arc<prepare::Rights>>,
     funding: Option<view::state::FundingRevision>,
+    direct: Option<Arc<prepare::Direct>>,
     deadline_monotonic_ns: u64,
     authorized: Option<Arc<view::Exercise>>,
 }
@@ -1618,6 +1626,7 @@ impl NativeWire {
             grant: None,
             rights: None,
             funding: None,
+            direct: None,
             prepared: Arc::new(PreparedWire { wire: self, wal: out, liquidity_at, debit, loss }),
             deadline_monotonic_ns,
             authorized: None,
@@ -3092,6 +3101,7 @@ fn handle_order(
 
     // Plane 2 SHM book cell read (lock-free seqlock copy, ~100 ns) performed strictly on the
     // boundary thread before reading `as_custody`. Passive `post_only` orders and cancels skip it.
+    let mut direct_target = None;
     let shm_cell = match (&enter_info, &prepared, &asked) {
         (_, Some(slot), Asked::Request(order)) if matches!(order.request.act, Act::Enter { post_only: false, .. }) => {
             match slot.market.target(order) {
@@ -3102,7 +3112,10 @@ fn handle_order(
                 }
             }
         }
-        (Some((listing, false)), _, _) => inbox.read_shm_cell(origin, listing),
+        (Some((listing, false)), _, _) => inbox.read_shm_cell(origin, listing, run_id).map(|(slot, image, book)| {
+            direct_target = Some((book, image.seq));
+            (slot, image)
+        }),
         _ => None,
     };
 
@@ -3169,6 +3182,11 @@ fn handle_order(
                             || old.wire.debit != prep.prepared.debit || old.wire.loss != prep.prepared.loss
                     }) {
                         return Err(Refusal::reply("reservation_changed"));
+                    }
+                    if !admitted.cancel {
+                        let proof = prepare::Direct::bind(&folded.view, &exercise.request,
+                            &admitted.account, local.wall_ns, direct_target).map_err(Refusal::reply)?;
+                        prep.direct = Some(Arc::new(proof));
                     }
                     prep.funding = folded.view.funding_revision(&prep.origin, &admitted.account);
                     Ok((HandledSubmission::Prepared(prep), admitted))
@@ -3673,7 +3691,11 @@ fn handle_order(
             if !is_cancel {
                 publication = Some(current.validity());
             }
-            writer.append_durable_with_deps(intent, &evidence_seqs)
+            let append = writer.append_durable_with_deps(intent, &evidence_seqs);
+            if let Ok(env) = &append {
+                current.last_intent = Some(env.seq);
+            }
+            append
         }
         HandledSubmission::Prepared(_) if is_cancel => writer.append_durable_with_deps(intent, &evidence_seqs),
         HandledSubmission::Prepared(prep) => {
@@ -3695,13 +3717,17 @@ fn handle_order(
                 let _ = pending.reply(false, reason);
                 return;
             }
+            if let Err(reason) = prep.direct.as_ref().ok_or("direct_proof_missing").and_then(|proof| proof.check()) {
+                let _ = pending.reply(false, reason);
+                return;
+            }
             if !prep.funding.as_ref().is_some_and(view::state::FundingRevision::current) {
                 let _ = pending.reply(false, "funding_changed_before_commit");
                 return;
             }
             let append = writer.append_durable_with_deps(intent, &evidence_seqs);
             if let Ok(env) = &append {
-                current.last_direct_intent = Some(env.seq);
+                current.last_intent = Some(env.seq);
             }
             append
         }
@@ -3855,7 +3881,14 @@ fn dispatch_committed(
         deadline_mono,
         deadline_instant,
     );
-    if let Some(active) = publication {
+    let direct = match &handled {
+        HandledSubmission::Prepared(prep) => prep.direct.clone(),
+        #[cfg(test)]
+        HandledSubmission::Wire(_) => None,
+    };
+    if let Some(proof) = direct {
+        probe.before_write(move || proof.check_dispatch().map_err(io::Error::other));
+    } else if let Some(active) = publication {
         probe.before_write(move || {
             if let Some(slot) = &prepared {
                 slot.check_dispatch().map_err(io::Error::other)?;
@@ -5389,6 +5422,24 @@ mod tests {
             admit_wire_liquidity_with_overlay(&view, "kalshi", body, &at, &overlay),
             Err(reason) if reason == "rfq_already_committed"
         ));
+        // A direct quote still owns the invitation after its own WAL
+        // folds. Feed withdrawal invalidates it even after that transfer.
+        let now = tape::clock::now();
+        let mut live = request.clone();
+        live.deadline_monotonic_ns = now.monotonic_ns + 60_000_000_000;
+        let mut feed = fixture(false, &[]);
+        let direct = prepare::Direct::bind(&feed.view, &live, "primary", now.wall_ns, None)
+            .expect("direct quote");
+        direct.check().expect("valid through commit");
+        feed.view.record_liquidity_reservation(key.clone(), quote.reservation.clone()).unwrap();
+        direct.check_dispatch().expect("own reservation retained the feed witness");
+        let mut withdrawn = solicitation.clone();
+        let Event::RfqSignal { action, .. } = &mut withdrawn else { unreachable!() };
+        *action = RfqAction::Deleted;
+        feed.apply(4, st, &withdrawn);
+        assert_eq!(direct.check(), Err("custody_evidence_changed"));
+        assert_eq!(direct.check_dispatch(), Err("custody_evidence_changed"));
+        assert!(prepare::Direct::bind(&feed.view, &live, "primary", now.wall_ns, None).is_err());
         view.view.record_liquidity_reservation(key, quote.reservation).expect("durable quote");
         assert_eq!(invitations.claim(&view.view, 2, &request), Err("rfq_already_committed"));
         assert!(matches!(

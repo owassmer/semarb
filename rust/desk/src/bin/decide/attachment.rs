@@ -150,7 +150,7 @@ fn invalid(e: impl std::fmt::Display) -> String {
 }
 
 impl Storage {
-    fn open(tape: &Path) -> Result<Self, String> {
+    fn open(tape: &Path, epoch: Digest) -> Result<Self, String> {
         let directory = tape.join("decision-attachment");
         fs::DirBuilder::new().mode(0o700).recursive(true).create(&directory).map_err(invalid)?;
         let (code, _) = tape::sha256::hash_file(&std::env::current_exe().map_err(invalid)?)
@@ -158,7 +158,7 @@ impl Storage {
         Ok(Self {
             tape: tape.to_owned(),
             store: BlobStore::new(directory),
-            epoch: desk::source_epoch(tape)?,
+            epoch,
             code,
         })
     }
@@ -351,8 +351,8 @@ pub(super) struct Attachment {
 }
 
 impl Attachment {
-    pub(super) fn open(tape: &Path) -> Result<Self, String> {
-        Ok(Self { storage: Storage::open(tape)?, writer: None, pending: None })
+    pub(super) fn open(tape: &Path, epoch: Digest) -> Result<Self, String> {
+        Ok(Self { storage: Storage::open(tape, epoch)?, writer: None, pending: None })
     }
 
     pub(super) fn restore(
@@ -440,7 +440,7 @@ pub(super) fn verify_recorded_attachment(
     let mut ledger = Ledger::default();
     ledger.note(&super::account_equity(follower.view(), &bankroll), &now.ticks_ns().to_q());
     let seed = super::snapshot_seed_evidence(tally, source.chain());
-    let storage = Storage::open(tape)?;
+    let storage = Storage::open(tape, desk::catalog::Documents::at(tape)?.epoch(tape)?)?;
     let save = |state| storage.write(state, follower.full_observations(), seed.digest.clone(), None);
     let pin = || Frozen::pin(follower, tally, feed, &ledger);
     let restore = |from: &Storage| {

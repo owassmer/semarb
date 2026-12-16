@@ -337,6 +337,51 @@ impl Tier1Bracket {
     }
 }
 
+/// Retained by the owner of one executable roster. A hit reuses only
+/// the LP basis. The fills and kernel bracket are always bound afresh.
+#[derive(Default)]
+pub struct BracketBasis {
+    previous: std::sync::Mutex<Option<Box<Retained>>>,
+}
+
+struct Retained {
+    books: Vec<InstrumentBook>,
+    worlds: Vec<Vec<Q>>,
+    tails: Vec<Vec<Q>>,
+    budget: Option<Budget>,
+    lp: StandardFormLp,
+    basis: crate::simplex::CertifiedBasis,
+}
+
+impl Retained {
+    // These are all inputs to A and c, including the identities of
+    // positive-capacity levels. Only the numerical RHS may differ.
+    fn same_program(&self, books: &[InstrumentBook], worlds: &[Vec<Q>], tails: &[Vec<Q>], budget: Option<&Budget>) -> bool {
+        let equal = |a: &[BookLevel], b: &[BookLevel]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x,y)| {
+                x.price == y.price && x.max_fee_per_ct == y.max_fee_per_ct
+                    && x.qty.is_positive() == y.qty.is_positive()
+            })
+        };
+        self.books.len() == books.len() && self.worlds == worlds && self.tails == tails
+            && self.books.iter().zip(books).all(|(x,y)| {
+                x.flat_ticket_fee == y.flat_ticket_fee && equal(&x.asks, &y.asks) && equal(&x.bids, &y.bids)
+            }) && match (self.budget.as_ref(), budget) {
+                (None, None) => true,
+                (Some(x), Some(y)) => x.payout_caps == y.payout_caps && x.payout_floors == y.payout_floors,
+                (None, Some(_)) | (Some(_), None) => false,
+            }
+    }
+}
+
+impl BracketBasis {
+    pub fn solve(
+        &self, books: &[InstrumentBook], worlds: &[Vec<Q>], tails: &[Vec<Q>], budget: Option<&Budget>,
+    ) -> Result<Tier1Bracket, ProposerError> {
+        bracket(books, worlds, tails, budget, Some(self))
+    }
+}
+
 /// Solve the exact finite-depth Tier-1 primal-dual bracket over `books` and non-empty admissible
 /// world payoff rows `world_payoffs` (`W x N`, plus optional asymptotic ray constraints `tail_slopes`
 /// enforcing `w^T s >= 0` for continuous piecewise-linear right-tail protection!), with the plan's
@@ -346,6 +391,16 @@ pub fn solve_tier1_bracket(
     world_payoffs: &[Vec<Q>],
     tail_slope_constraints: &[Vec<Q>],
     budget: Option<&Budget>,
+) -> Result<Tier1Bracket, ProposerError> {
+    bracket(books, world_payoffs, tail_slope_constraints, budget, None)
+}
+
+fn bracket(
+    books: &[InstrumentBook],
+    world_payoffs: &[Vec<Q>],
+    tail_slope_constraints: &[Vec<Q>],
+    budget: Option<&Budget>,
+    cache: Option<&BracketBasis>,
 ) -> Result<Tier1Bracket, ProposerError> {
     let n = books.len();
     let w_count = world_payoffs.len();
@@ -443,114 +498,143 @@ pub fn solve_tier1_bracket(
     let total_cols = z_col + budget_rows;
 
     let total_rows = n_ask + n_bid + w_count + n_tail + budget_rows;
-    let mut a: Vec<Vec<Q>> = Vec::with_capacity(total_rows);
-    let mut b: Vec<Q> = Vec::with_capacity(total_rows);
+    let prior = cache.and_then(|owner| match owner.previous.try_lock() {
+        Ok(mut slot) => slot.take(),
+        Err(_) => None,
+    });
+    let visited = usize::from(prior.is_some());
+    let matching = prior.filter(|old| old.same_program(books, world_payoffs, tail_slope_constraints, budget));
+    let mut edits = 0;
+    let (lp, warm) = if let Some(mut old) = matching {
+        for (b, level) in old.lp.b.iter_mut().zip(ask_vars.iter().chain(&bid_vars)) {
+            if *b != level.2 {
+                b.clone_from(&level.2);
+                edits += 1;
+            }
+        }
+        if let Some(limit) = budget {
+            let row = &mut old.lp.b[total_rows - 1];
+            if *row != limit.loss {
+                row.clone_from(&limit.loss);
+                edits += 1;
+            }
+        }
+        let warm = crate::simplex::try_reuse_basis(&old.lp, &old.basis)?;
+        (old.lp, warm)
+    } else {
+        let mut a: Vec<Vec<Q>> = Vec::with_capacity(total_rows);
+        let mut b: Vec<Q> = Vec::with_capacity(total_rows);
 
-    // Ask capacity rows: x^+_i + s^+_i = q_i
-    let mut ai: usize = 0;
-    while ai < n_ask {
-        let mut row = vec![Q::zero(); total_cols];
-        row[ai] = Q::one();
-        row[s_ask_start + ai] = Q::one();
-        a.push(row);
-        b.push(ask_vars[ai].2.clone());
-        ai += 1;
-    }
-    // Bid capacity rows: x^-_i + s^-_i = q_i
-    let mut bi: usize = 0;
-    while bi < n_bid {
-        let mut row = vec![Q::zero(); total_cols];
-        row[bid_start + bi] = Q::one();
-        row[s_bid_start + bi] = Q::one();
-        a.push(row);
-        b.push(bid_vars[bi].2.clone());
-        bi += 1;
-    }
-    // World payoff rows: sum_k Y[w, k] * (sum x^+ - sum x^-) - t^+ + t^- - u_w = 0
-    let mut wi: usize = 0;
-    while wi < w_count {
-        let mut row = vec![Q::zero(); total_cols];
-        let mut ai2: usize = 0;
-        while ai2 < n_ask {
-            let inst = ask_vars[ai2].0;
-            row[ai2] = world_payoffs[wi][inst].clone();
-            ai2 += 1;
+        // Ask capacity rows: x^+_i + s^+_i = q_i
+        let mut ai: usize = 0;
+        while ai < n_ask {
+            let mut row = vec![Q::zero(); total_cols];
+            row[ai] = Q::one();
+            row[s_ask_start + ai] = Q::one();
+            a.push(row);
+            b.push(ask_vars[ai].2.clone());
+            ai += 1;
         }
-        let mut bi2: usize = 0;
-        while bi2 < n_bid {
-            let inst = bid_vars[bi2].0;
-            row[bid_start + bi2] = world_payoffs[wi][inst].neg();
-            bi2 += 1;
+        // Bid capacity rows: x^-_i + s^-_i = q_i
+        let mut bi: usize = 0;
+        while bi < n_bid {
+            let mut row = vec![Q::zero(); total_cols];
+            row[bid_start + bi] = Q::one();
+            row[s_bid_start + bi] = Q::one();
+            a.push(row);
+            b.push(bid_vars[bi].2.clone());
+            bi += 1;
         }
-        row[t_pos_col] = Q::one().neg();
-        row[t_neg_col] = Q::one();
-        row[u_start + wi] = Q::one().neg();
-        a.push(row);
-        b.push(Q::zero());
-        wi += 1;
-    }
-    // Asymptotic tail slope rows: sum_k S[r, k] * (sum x^+ - sum x^-) - v_r = 0
-    let mut ti: usize = 0;
-    while ti < n_tail {
-        let mut row = vec![Q::zero(); total_cols];
-        let mut ai2: usize = 0;
-        while ai2 < n_ask {
-            let inst = ask_vars[ai2].0;
-            row[ai2] = tail_slope_constraints[ti][inst].clone();
-            ai2 += 1;
+        // World payoff rows: sum_k Y[w, k] * (sum x^+ - sum x^-) - t^+ + t^- - u_w = 0
+        let mut wi: usize = 0;
+        while wi < w_count {
+            let mut row = vec![Q::zero(); total_cols];
+            let mut ai2: usize = 0;
+            while ai2 < n_ask {
+                let inst = ask_vars[ai2].0;
+                row[ai2] = world_payoffs[wi][inst].clone();
+                ai2 += 1;
+            }
+            let mut bi2: usize = 0;
+            while bi2 < n_bid {
+                let inst = bid_vars[bi2].0;
+                row[bid_start + bi2] = world_payoffs[wi][inst].neg();
+                bi2 += 1;
+            }
+            row[t_pos_col] = Q::one().neg();
+            row[t_neg_col] = Q::one();
+            row[u_start + wi] = Q::one().neg();
+            a.push(row);
+            b.push(Q::zero());
+            wi += 1;
         }
-        let mut bi2: usize = 0;
-        while bi2 < n_bid {
-            let inst = bid_vars[bi2].0;
-            row[bid_start + bi2] = tail_slope_constraints[ti][inst].neg();
-            bi2 += 1;
+        // Asymptotic tail slope rows: sum_k S[r, k] * (sum x^+ - sum x^-) - v_r = 0
+        let mut ti: usize = 0;
+        while ti < n_tail {
+            let mut row = vec![Q::zero(); total_cols];
+            let mut ai2: usize = 0;
+            while ai2 < n_ask {
+                let inst = ask_vars[ai2].0;
+                row[ai2] = tail_slope_constraints[ti][inst].clone();
+                ai2 += 1;
+            }
+            let mut bi2: usize = 0;
+            while bi2 < n_bid {
+                let inst = bid_vars[bi2].0;
+                row[bid_start + bi2] = tail_slope_constraints[ti][inst].neg();
+                bi2 += 1;
+            }
+            row[v_start + ti] = Q::one().neg();
+            a.push(row);
+            b.push(Q::zero());
+            ti += 1;
         }
-        row[v_start + ti] = Q::one().neg();
-        a.push(row);
-        b.push(Q::zero());
-        ti += 1;
-    }
-    // The budget row: sum (c^+ - floor) x^+ + sum (cap - r^-) x^- + z = loss, the worst loss within it.
-    if let Some(budget) = budget {
-        let mut row = vec![Q::zero(); total_cols];
-        for (ai5, var) in ask_vars.iter().enumerate() {
-            row[ai5] = var.3.sub(&budget.payout_floors[var.0]);
+        // The budget row: sum (c^+ - floor) x^+ + sum (cap - r^-) x^- + z = loss, the worst loss within it.
+        if let Some(budget) = budget {
+            let mut row = vec![Q::zero(); total_cols];
+            for (ai5, var) in ask_vars.iter().enumerate() {
+                row[ai5] = var.3.sub(&budget.payout_floors[var.0]);
+            }
+            for (bi5, var) in bid_vars.iter().enumerate() {
+                row[bid_start + bi5] = budget.payout_caps[var.0].sub(&var.3);
+            }
+            row[z_col] = Q::one();
+            a.push(row);
+            b.push(budget.loss.clone());
         }
-        for (bi5, var) in bid_vars.iter().enumerate() {
-            row[bid_start + bi5] = budget.payout_caps[var.0].sub(&var.3);
-        }
-        row[z_col] = Q::one();
-        a.push(row);
-        b.push(budget.loss.clone());
-    }
 
-    // Objective: minimize `sum c^+ x^+ - sum r^- x^- - t^+ + t^-` (= -surplus).
-    let mut c = vec![Q::zero(); total_cols];
-    let mut ai3: usize = 0;
-    while ai3 < n_ask {
-        c[ai3] = ask_vars[ai3].3.clone();
-        ai3 += 1;
-    }
-    let mut bi3: usize = 0;
-    while bi3 < n_bid {
-        c[bid_start + bi3] = bid_vars[bi3].3.neg();
-        bi3 += 1;
-    }
-    c[t_pos_col] = Q::one().neg();
-    c[t_neg_col] = Q::one();
+        // Objective: minimize `sum c^+ x^+ - sum r^- x^- - t^+ + t^-` (= -surplus).
+        let mut c = vec![Q::zero(); total_cols];
+        let mut ai3: usize = 0;
+        while ai3 < n_ask {
+            c[ai3] = ask_vars[ai3].3.clone();
+            ai3 += 1;
+        }
+        let mut bi3: usize = 0;
+        while bi3 < n_bid {
+            c[bid_start + bi3] = bid_vars[bi3].3.neg();
+            bi3 += 1;
+        }
+        c[t_pos_col] = Q::one().neg();
+        c[t_neg_col] = Q::one();
 
-    let lp = StandardFormLp::build(a, b, c)?;
-    let sol = solve_standard_form(&lp)?;
+        (StandardFormLp::build(a, b, c)?, None)
+    };
+    let reused = usize::from(warm.is_some());
+    let sol = match warm {
+        Some(solution) => solution,
+        None => solve_standard_form(&lp)?,
+    };
     verify_lp_solution(&lp, &sol)?;
 
-    let (primal_vec, dual_vec, pivots) = match sol {
+    let (primal_vec, dual_vec, pivots, basis) = match sol {
         LpSolution::Optimal {
             primal,
             dual,
             objective: _,
-            basis: _,
+            basis,
             pivots,
-        } => (primal, dual, pivots),
+        } => (primal, dual, pivots, basis),
         LpSolution::Infeasible {
             farkas_ray: _,
             from_structural_reduction: _,
@@ -769,6 +853,19 @@ pub fn solve_tier1_bracket(
         budget,
         &bracket,
     )?;
+    if let Some(owner) = cache {
+        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            eprintln!("basket_basis visited={visited} rhs_changed={edits} invalidated={} recomputed={} unchanged={reused} pivots={pivots}",
+                visited - reused, 1 - reused);
+        }
+        let current = Box::new(Retained {
+            books: books.to_vec(), worlds: world_payoffs.to_vec(), tails: tail_slope_constraints.to_vec(),
+            budget: budget.cloned(), lp, basis,
+        });
+        if let Ok(mut slot) = owner.previous.try_lock() {
+            *slot = Some(current);
+        }
+    }
     Ok(bracket)
 }
 
@@ -1228,4 +1325,31 @@ pub fn model_free_put_strip_es_bound(
         optimal_strike: puts[best_idx].strike.clone(),
         upper_bound: certified_min,
     })
+}
+
+#[cfg(test)]
+mod basket_tests {
+    use super::*;
+
+    #[test]
+    fn quantity_reuses_the_certified_face_until_the_other_side_binds() {
+        let basis = BracketBasis::default();
+        let worlds = vec![vec![Q::one(), Q::zero()], vec![Q::zero(), Q::one()]];
+        let ask = |price, qty| InstrumentBook::new(vec![BookLevel::new(
+            crate::qmath::q_ratio_u64(price, 100).unwrap(), Q::from_u64(qty), Q::zero(),
+        ).unwrap()], vec![]);
+        let compare = |books: &[InstrumentBook], rows: &[Vec<Q>]| {
+            let warm = basis.solve(books, rows, &[], None).unwrap();
+            let cold = solve_tier1_bracket(books, rows, &[], None).unwrap();
+            assert!(warm.primal == cold.primal && warm.dual == cold.dual);
+            warm.simplex_pivots
+        };
+        assert!(compare(&[ask(40, 4), ask(30, 7)], &worlds) > 0);
+        assert_eq!(compare(&[ask(40, 5), ask(30, 7)], &worlds), 0);
+        assert!(compare(&[ask(40, 8), ask(30, 7)], &worlds) > 0);
+        assert!(compare(&[ask(41, 8), ask(30, 7)], &worlds) > 0);
+        let reversed = vec![worlds[1].clone(), worlds[0].clone()];
+        assert!(compare(&[ask(41, 8), ask(30, 7)], &reversed) > 0);
+        assert!(compare(&[ask(41, 8), ask(30, 0)], &reversed) > 0);
+    }
 }

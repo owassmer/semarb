@@ -304,6 +304,35 @@ pub fn directional_ladder_margin(signed_positions: &[Q]) -> Q {
     cert_directional_ladder_margin(signed_positions)
 }
 
+/// Largest pre-fill step at a known per-unit debit. Each row is a distinct
+/// pool or shared funding constraint. The balance already includes every
+/// confirmed release, so no forecast proceeds enter the prefix proof.
+pub fn confirmed_tranche(
+    capacity: &Q,
+    available_and_cost: &[(&Q, &Q)],
+    whole_units: bool,
+) -> Result<Q, ProposerError> {
+    if capacity.is_negative() || available_and_cost.is_empty() {
+        return Err(ProposerError::InvalidInput("missing tranche capacity or funding".into()));
+    }
+    let mut step = capacity.clone();
+    for &(free, cost) in available_and_cost {
+        if free.is_negative() || cost.is_negative() {
+            return Err(ProposerError::InvalidInput("negative tranche resource".into()));
+        }
+        if cost.is_positive() {
+            step = step.min(&q_div(free, cost)?);
+        }
+    }
+    if whole_units {
+        step = step.floored().floor.to_q();
+    }
+    for &(free, cost) in available_and_cost {
+        verify_phase2_prefix_release(free, &Q::zero(), &cost.mul(&step))?;
+    }
+    Ok(step)
+}
+
 /// **Pillar 4 Self-Financing Tranche-Chunked Margin Recycling (`tranche_chunked_recycling_breakthrough`):**
 /// On a recognized zero-post-margin directional offset (`buy lower @ ask_a`, `sell higher @ bid_b`,
 /// `0 < ask_a < bid_b < 1`, standalone pre-fill peak funding `c_peak = ask_a + (1 - bid_b)`):
@@ -333,13 +362,7 @@ pub fn plan_self_financing_tranches(
     let mut rem = total_depth.clone();
     let mut tranches: Vec<Q> = Vec::new();
     while rem.is_positive() {
-        let max_q = q_div(&cash, &c_peak)?;
-        let raw_step = rem.min(&max_q);
-        let step = if integer_tranches {
-            raw_step.floored().floor.to_q()
-        } else {
-            raw_step
-        };
+        let step = confirmed_tranche(&rem, &[(&cash, &c_peak)], integer_tranches)?;
         if !step.is_positive() {
             break;
         }

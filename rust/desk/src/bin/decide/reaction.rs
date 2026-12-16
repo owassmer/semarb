@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TryRecvError},
         Arc,
     },
@@ -91,6 +91,7 @@ pub(super) struct Plan {
     templates: Vec<Vec<u8>>,
     columns: Vec<u64>,
     activate: SyncSender<Activation>,
+    retired: Arc<AtomicBool>,
 }
 
 fn template(request: &OrderRequest, reads: &[MarketRead]) -> Vec<u8> {
@@ -188,7 +189,9 @@ impl Plan {
         let (activate, activation) = sync_channel(1);
         let (tx, rx) = sync_channel(remaining);
         let (retire, retired) = sync_channel(1);
+        let inactive = Arc::new(AtomicBool::new(false));
         let work = Box::new(Work {
+            retired: inactive.clone(),
             cut: decision.cut,
             activation,
             armed: None,
@@ -215,6 +218,7 @@ impl Plan {
             grants,
             templates,
             columns: alternatives,
+            retired: inactive,
             activate,
         })
     }
@@ -275,6 +279,7 @@ impl Offers {
 }
 
 struct Work {
+    retired: Arc<AtomicBool>,
     cut: u64,
     activation: Receiver<Activation>,
     armed: Option<Activation>,
@@ -383,6 +388,9 @@ fn consume(plans: Receiver<Registration>, current: Arc<AtomicU64>, dispatch: Sen
                 Err(reason) => eprintln!("decide reaction at {}: {reason}", policy.work.cut),
             }
             let Policy { work, tx, retire } = policies.remove(index);
+            // The batch may retain this box behind the serving grant.
+            // Signal withdrawal before moving it off the reader thread.
+            work.retired.store(true, Ordering::Release);
             if retire.try_send(work).is_err() {
                 eprintln!("decide reaction retirement receiver stopped");
                 return;
@@ -483,6 +491,9 @@ impl Batch {
 /// Superseding a custody sequence disarms the former policy, including bytes awaiting IPC.
 /// The submitter connects off the reader core. A separate thread collects replies.
 pub(super) struct Handle {
+    // The serial WAL writer advances the staged sequence. The reader
+    // follows only durable activation or an explicit empty replacement.
+    staged: u64,
     current: Arc<AtomicU64>,
     feed: ChangesReader,
     prepare: Sender<Registration>,
@@ -548,6 +559,7 @@ impl Handle {
             .map_err(|e| e.to_string())?;
         ready.recv().map_err(|_| "reaction startup failed")??;
         Ok(Self {
+            staged: 0,
             current,
             feed,
             prepare,
@@ -565,20 +577,32 @@ impl Handle {
         Ok(snapshot)
     }
 
-    /// Durable supersession revokes the previous grant even when preparing
-    /// the replacement fails or the winning decision is to hold.
-    pub(super) fn recorded(&self, cut: u64, receipt: &intake::execution::IssuanceReceipt) -> Result<Publication, String> {
+    /// Recording a successor reserves its place in the issuance chain.
+    /// Its predecessor can still exercise while custody checks the templates.
+    pub(super) fn recorded(&mut self, cut: u64, receipt: &intake::execution::IssuanceReceipt) -> Result<Publication, String> {
         let seq = receipt.seq;
         if seq < cut {
             return Err("receipt precedes the decision cut".into());
         }
         let policy = receipt.policy.ok_or("missing replacement policy")?;
+        if seq <= self.staged {
+            return Err("conditional issuance sequence did not advance".into());
+        }
+        self.staged = seq;
+        Ok(Publication { cut, seq, policy, payload: receipt.digest })
+    }
+
+    pub(super) fn activate(&self, publication: Publication) -> Result<(), String> {
+        let seq = publication.seq;
+        if self.staged != seq {
+            return Err("superseded custody sequence".into());
+        }
         self.current
             .try_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
                 (seq > previous).then_some(seq)
             })
             .map_err(|_| "conditional grant sequence did not advance")?;
-        Ok(Publication { cut, seq, policy, payload: receipt.digest })
+        Ok(())
     }
 }
 

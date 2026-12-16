@@ -2837,6 +2837,38 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
         ]
     );
 
+    // A decision-free taker binds the exact image admitted from this
+    // socket. Moving that same book fences both WAL and dispatch.
+    let listing = exact::name::Agreement::of(exact::name::Scoped::of(b"kalshi market", b"KXKA"));
+    let request = view::OrderRequest {
+        client_order_id: "direct-depth".into(), origin: "kalshi".into(), account: None,
+        act: view::Act::Enter {
+            listing: listing.clone(), intent: view::OrderIntent::BuyLong,
+            quantity: exact::num::Q::one(), limit: exact::decimal::read(
+                b"0.50", exact::decimal::Exponents::None,
+            ).unwrap(),
+            immediate: true, post_only: false,
+        },
+        deadline_monotonic_ns: deadline, decision: None, guards: Vec::new(),
+    };
+    let mut inbox = super::OrderInbox { cells_path: Some(path.clone()), ..Default::default() };
+    assert!(inbox.read_shm_cell("kalshi", &listing, 2).is_none());
+    let (_, image, book) = inbox.read_shm_cell("kalshi", &listing, 1).expect("same run");
+    assert_eq!(image.seq, depth.seq);
+    let proof = super::prepare::Direct::bind(
+        &folded.view, &request, "drill-key", now.wall_ns, Some((book, image.seq)),
+    ).expect("direct taker");
+    proof.check().expect("unchanged image");
+    proof.check_dispatch().expect("unchanged feed");
+    let moved = serde_json::to_vec(&json!({
+        "type": "orderbook_snapshot", "sid": 1, "seq": 3,
+        "msg": {"market_ticker":"KXKA", "yes_dollars_fp":[["0.49","1000.00"]],
+                "no_dollars_fp":[["0.50","1.00"]]}
+    })).unwrap();
+    socket.frame(&moved, cut, tape::clock::now());
+    assert_eq!(proof.check(), Err("market_book_changed"));
+    assert_eq!(proof.check_dispatch(), Err("market_book_changed"));
+
     // Adversarial 1: raising ord-1's recorded debit to $95 leaves $5, so Auditor contradicts ord-2.
     let overdrawn = rewritten(&dir, "overlay-overdrawn", |record| {
         if let Record::OrderIntent {
@@ -4333,7 +4365,21 @@ mod plane1_custody_drills {
         }
         assert!(handshake_rx.try_recv().is_err());
         requests.swap(1, 2);
-        let ready = preparation.prepare(&writer, &publication.grants, prepare(requests)).unwrap();
+        let ready = preparation.prepare(&writer, &publication.grants, prepare(requests.clone())).unwrap();
+        let through = writer.next_seq();
+        let retried = preparation.prepare(&writer, &publication.grants, prepare(requests.clone())).unwrap();
+        assert_eq!(ready, retried);
+        assert_eq!(writer.next_seq(), through);
+        let decode = |ack: &intake::execution::GrantReady, at, run| {
+            intake::execution::GrantReady::decode_activation(&ack.activation().unwrap(), at, Some((began.seq.0, run)))
+        };
+        assert_eq!(decode(&ready, through.0 - 1, run_id).unwrap(), ready);
+        assert!(decode(&ready, through.0, run_id ^ 1).is_err());
+        assert!(decode(&ready, ready.through - 1, run_id).is_err());
+        let mut overlap = ready.clone();
+        overlap.ready[0] = overlap.ready[1].clone();
+        assert!(decode(&overlap, through.0, run_id).is_err());
+        assert!(publication.grants.lock().unwrap().activate(Arc::new(ready.clone())).is_err());
         assert_eq!(ready.orders, 4);
         let digest = tape::blob::sha256_bytes(&serde_json::to_vec(&grant).unwrap());
         ready.binding.verify(digest).unwrap();
@@ -4394,6 +4440,31 @@ mod plane1_custody_drills {
             interrupted[field] = original;
         }
         publication.record(&writer, interruption(&interrupted), &[seq]).unwrap();
+        // A durable replacement that is not yet fully prepared cannot
+        // revoke the standing pair. Exercise it through both attempts.
+        let mut pending = grant.clone();
+        pending["issuance"]["cursor"] = json!(publication.cursor);
+        let replacement = publication.record(&writer, Record::EconomicDecision {
+            cut: tape::record::Seq(cut), schema: tape::record::ECONOMIC_INLINE_SCHEMA,
+            payload: serde_json::to_vec(&pending).unwrap(),
+        }, &[snap_env.seq]).unwrap();
+        {
+            let active = publication.grants.lock().unwrap();
+            let (candidate, previous) = active.preparation(replacement.0).unwrap();
+            assert!(previous.is_none());
+            let mut partial = ready.clone();
+            partial.seq = replacement.0;
+            partial.through = replacement.0 + 1;
+            partial.binding = candidate.policy().unwrap().clone();
+            assert_eq!(active.verify_switch(&candidate, &partial, tape::clock::now().monotonic_ns),
+                Err("incomplete_successor"));
+            assert!(active.preparation(seq.0).unwrap().1.as_deref() == Some(&ready));
+        }
+        let mut invalid = requests;
+        invalid.swap(1, 2);
+        assert!(matches!(preparation.prepare(&writer, &publication.grants,
+            super::super::prepare::Request::Prepare { seq: replacement.0, requests: invalid }),
+            Err(reason) if reason == "grant_membership_mismatch"));
         assert_eq!(publication.grants.lock().unwrap().seq, Some(seq.0));
         let key = view::scoped_key(kxka.id());
         assert!(ledger.view_as_folded(move |v| v.held_pin(&key).is_some()).unwrap());

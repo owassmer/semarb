@@ -359,9 +359,15 @@ fn repeated_and_extended_market_pages_match_cold_reconstruction() -> Result<(), 
         assert!(canonical(kept.snapshot().as_ref().clone()) == canonical(rebuilt));
         assert_eq!(digest, cold.graph().canonical_digest()?);
         let held = kept.snapshot().clone();
+        let before = kept.profile();
         frame(&mut view, &mut one, "kalshi", "rest/markets", &body);
         assert!(kept.update(&mut one)?.is_empty());
         assert!(std::sync::Arc::ptr_eq(&held, kept.snapshot()));
+        let after = kept.profile();
+        assert_eq!(before["projection_rows"], after["projection_rows"]);
+        assert_eq!(before["producer"]["factor_rows"], after["producer"]["factor_rows"]);
+        let skipped = |p: &Value| p["producer"]["declarations"]["reused"].as_u64().unwrap();
+        assert!(skipped(&after) > skipped(&before));
         assert_eq!(one.graph().canonical_digest()?, digest);
     }
     Ok(())
@@ -1954,8 +1960,38 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
     let mut step = |view: &mut view::Folded, one: &mut SystemOne, kept: &mut reading::semantic::publication::Publication, body: Vec<u8>| {
         frame(view, one, "kalshi", "rest/markets", &body);
         check_decision_counts(one);
+        // A scope may contain an unchanged sibling. Independently compare
+        // all its readings and incident factors, retaining each multiplicity
+        // and distinguishing a certified factor from a credal one.
+        let incidence = |relation: &LoweredJointRelation| {
+            use view::encoding::Encoded;
+            let mut by_claim = BTreeMap::<_, Vec<Vec<u8>>>::new();
+            for row in &relation.claims {
+                let mut bytes = vec![0];
+                row.encode(&mut bytes);
+                by_claim.entry(row.claim.clone()).or_default().push(bytes);
+            }
+            for (tag, factors) in [(1, &relation.factors), (2, &relation.credal_factors)] {
+                for factor in factors {
+                    let mut bytes = vec![tag];
+                    factor.encode(&mut bytes);
+                    for claim in &factor.claims {
+                        by_claim.entry(claim.clone()).or_default().push(bytes.clone());
+                    }
+                }
+            }
+            for rows in by_claim.values_mut() {
+                rows.sort_unstable();
+            }
+            by_claim
+        };
         let prior = kept.delta().revision;
+        let before = incidence(kept.snapshot());
         let scope = kept.update(one).expect("the frame's changes");
+        let after = incidence(kept.snapshot());
+        let affected: BTreeSet<_> = before.keys().chain(after.keys())
+            .filter(|key| before.get(*key) != after.get(*key)).cloned().collect();
+        assert_eq!(kept.delta().changed_claims, affected);
         assert_eq!(kept.delta().parent, Some(prior));
         assert_eq!(kept.delta().revision, prior + 1);
         let mut totals = BTreeMap::new();
@@ -1973,9 +2009,6 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
             }
             let key = (claim.claim.registry.as_bytes().to_vec(), claim.claim.code.as_bytes().to_vec());
             assert!(kept.delta().readings(&key).any(|row| std::ptr::eq(row, claim)));
-            if scope.contains(&claim.clause) {
-                assert!(kept.delta().changed_claims.contains(&claim.claim));
-            }
         }
         let current = kept.snapshot();
         let all = || current.factors.iter().chain(&current.credal_factors);
@@ -2016,6 +2049,9 @@ fn the_changes_taken_after_each_frame_keep_a_relation_equal_to_the_whole_lowerin
     let stale = one.lowered().expect("lowered");
     step(&mut view, &mut one, &mut kept, COMBINATIONS.as_bytes().to_vec());
     assert!(same_relation(&stale, &one.lowered().expect("lowered")).is_err());
+    let keys = &kept.profile()["producer"]["text_keys"];
+    assert!(keys["reused"].as_u64().unwrap() > 0);
+    assert!(keys["recomputed"].as_u64().unwrap() > 0);
     let kept = kept.snapshot();
     eprintln!(
         "{frames} frames, {restated} claims restated in all, {} claims and {} + {} factors at the end",
@@ -2072,9 +2108,12 @@ fn an_issuer_s_identified_window_chooses_among_windows_a_group_cannot_tell_apart
             let series = serde_json::to_vec(&fixture["series"]).expect("the series reply");
             frame(&mut view, &mut one, "kalshi", "rest/series", &series);
         }
+        let mut kept = reading::semantic::publication::Publication::start(&mut one).unwrap();
         for fixture in &fixtures {
             let event = serde_json::to_vec(&fixture["events_settled"]).expect("the event reply");
             frame(&mut view, &mut one, "kalshi", "rest/events_settled", &event);
+            kept.update(&mut one).unwrap();
+            same_relation(kept.snapshot(), &one.lowered().unwrap()).unwrap();
         }
         one
     };
@@ -2429,5 +2468,79 @@ fn governing_conflict_and_late_authority_change_the_fixing_without_a_quote() -> 
             assert!(reading.observation_term == observed);
         }
     }
+    Ok(())
+}
+
+/// The native fixture is document_reader output on the archived issuer's
+/// BTC terms (GOVERNING[0]) and a second, abstaining retained source.
+#[test]
+fn native_document_links_bind_only_the_retained_edition_and_replay() -> Result<(), String> {
+    use reading::semantic::{native, publication::Publication};
+    use sha2::{Digest, Sha256};
+    use std::{path::Path, sync::Arc};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native");
+    let manifest = root.join("manifest.json");
+    let build = |pin: Option<&Path>| native::open("system-one test", Arc::new(|_| Err("inline archive".into())), pin);
+    let mut one = build(Some(&manifest))?;
+    let mut replay = build(Some(&manifest))?;
+    let mut bare = build(None)?;
+    assert_eq!(one.document_pin(), Some(Sha256::digest(include_bytes!("../fixtures/native/manifest.json")).into()));
+    assert_eq!(bare.document_pin(), None);
+    assert!(build(Some(&root.join("absent"))).is_err());
+    let (mut view, _) = folded_on(&[]);
+    let mut fixture: Value = serde_json::from_str(LADDER).unwrap();
+    // Isolate a single contract for the source-conflict intervention.
+    let market = markets(&fixture)[0].clone();
+    fixture["events_settled"]["events"][0]["markets"] = json!([market]);
+    let series = serde_json::to_vec(&fixture["series"]).unwrap();
+    let event = serde_json::to_vec(&fixture["events_settled"]).unwrap();
+    let (mut second, _) = folded_on(&[]);
+    let (mut plain, _) = folded_on(&[]);
+    for (v, reader) in [(&mut view, &mut one), (&mut second, &mut replay), (&mut plain, &mut bare)] {
+        frame(v, reader, "kalshi", "rest/series", &series);
+    }
+    let mut published = Publication::start(&mut one)?;
+    for (url, body) in GOVERNING {
+        let doc = governing_record(url, body);
+        for (v, reader) in [(&mut view, &mut one), (&mut second, &mut replay), (&mut plain, &mut bare)] {
+            frame(v, reader, "issuer", "http/governing", &doc);
+        }
+        published.update(&mut one)?;
+        same_relation(published.snapshot(), &replay.lowered()?)?;
+    }
+    for (v, reader) in [(&mut view, &mut one), (&mut second, &mut replay), (&mut plain, &mut bare)] {
+        frame(v, reader, "kalshi", "rest/events_settled", &event);
+    }
+    published.update(&mut one)?;
+    same_relation(published.snapshot(), &replay.lowered()?)?;
+    let baseline = bare.lowered()?;
+    let after = published.snapshot();
+    let row = after.claims.first().ok_or("no lowered reading")?;
+    let evidence: Vec<_> = one.document_evidence(&row.claim).collect();
+    assert_eq!(evidence.len(), 5);
+    assert_eq!(one.document_spans(&row.claim).count(), 58);
+    for e in &evidence {
+        for endpoint in [e.head,e.tail] {
+            assert!(one.document_spans(&row.claim).any(|s|s.bytes==endpoint && s.page==e.page && s.document==e.document));
+        }
+    }
+    assert_eq!(bare.document_evidence(&row.claim).count(), 0);
+    for e in &evidence {
+        assert_eq!(e.document.as_slice(), view::source::sha256_digest(GOVERNING[0].1).bytes());
+        assert!(e.operands().iter().all(|s| !s.is_empty()));
+        eprintln!("native {:?} {} {:?}", e.operands()[0],e.relation,e.operands()[1]);
+    }
+    let old = baseline.claims.iter().find(|c| c.claim == row.claim).unwrap();
+    assert_ne!(old.edge, row.edge);
+    assert!(old.basis == row.basis && old.programs == row.programs);
+    assert!(baseline.factors == after.factors);
+    let (url,_) = GOVERNING[0];
+    let dispute = governing_record(url,GOVERNING[1].1);
+    frame(&mut view,&mut one,"issuer","http/governing",&dispute);
+    assert_eq!(one.document_evidence(&row.claim).count(),0);
+    assert_eq!(one.document_spans(&row.claim).count(),0);
+    assert!(published.profile()["producer"]["sources"]["proposals"] == 5);
+    published.update(&mut one)?;
+    assert!(published.profile()["producer"]["document_bindings"]["invalidated"].as_u64().unwrap()>0);
     Ok(())
 }
