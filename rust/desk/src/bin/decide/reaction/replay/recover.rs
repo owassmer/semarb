@@ -78,6 +78,7 @@ pub(crate) fn recover(
             || rebuilt.heads != Some(heads)
             || heads.chain() != chain
             || record["cut"] != cut
+            || !rebuilt.catalog_observed()
             || rebuilt.semantic_next != reference.semantic_next
             || reference
                 .gaps

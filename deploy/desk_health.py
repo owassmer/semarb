@@ -13,13 +13,16 @@ def latest(path):
     """Read the two most recent complete rows, including a partial tail as a write barrier."""
     with path.open("rb") as log:
         offset = log.seek(0, os.SEEK_END)
-        data = b""
-        while offset and data.count(b"\n") < 3:
+        chunks = []
+        missing = 3
+        while offset and missing > 0:
             length = min(offset, 65536)
             offset -= length
             log.seek(offset)
-            data = log.read(length) + data
-    lines = data.split(b"\n")
+            chunk = log.read(length)
+            missing -= chunk.count(b"\n")
+            chunks.append(chunk)
+    lines = b"".join(reversed(chunks)).rsplit(b"\n", 3)
     return [json.loads(line) for line in lines[-3:-1]], bool(lines[-1])
 
 

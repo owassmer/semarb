@@ -29,6 +29,18 @@ pub(super) enum Meaning {
 }
 
 impl Meaning {
+    /// A valuation asking for a proof fixes its ledger cut until it knows
+    /// the actual reply frontier. Then join exactly through that frontier.
+    /// A proof behind the current cut still has to pass Subscription::ready.
+    pub(super) fn valuation_limit(&self, cut: u64, published: u64) -> u64 {
+        let Self::Catalog(subscription) = self else { return published };
+        match &subscription.stage {
+            Stage::Receiving => cut,
+            Stage::Pairing(root) => published.min(cut.max(root.cursor().next)),
+            Stage::Detached | Stage::Verified(_) => published,
+        }
+    }
+
     pub(super) fn reconstruct(documents: &Documents, bodies: reading::corpus::Bodies) -> Result<Self, String> {
         Ok(Self::Reconstruct {
             reader: Box::new(documents.reader(bodies)?),
@@ -111,7 +123,7 @@ impl Subscription {
                 while let Ok((mut at_least, mut prior)) = work.recv() {
                     let mut retry = Duration::from_millis(1);
                     loop {
-                        let candidate = receive(&path, &mut stream, epoch, at_least, prior.take());
+                        let candidate = receive(&path, &mut stream, epoch, at_least, &mut prior);
                         match candidate {
                             Ok(next) => {
                                 if result.send(next).is_err() {
@@ -120,8 +132,8 @@ impl Subscription {
                                 break;
                             }
                             Err(why) => {
-                                // A publisher restart invalidates the continuation.
-                                // Reattach in this thread while evidence keeps moving.
+                                // Transport failure preserves the verified parent.
+                                // A new publisher can explicitly reject its generation.
                                 stream = None;
                                 eprintln!("decide: catalog reattachment: {why}");
                                 match work.recv_timeout(retry) {
@@ -228,7 +240,7 @@ fn receive(
     connection: &mut Option<UnixStream>,
     epoch: [u8; 32],
     at_least: u64,
-    prior: Option<Snapshot>,
+    prior: &mut Option<Snapshot>,
 ) -> Result<Snapshot, String> {
     let stream = match connection {
         Some(stream) => stream,
@@ -241,10 +253,14 @@ fn receive(
             if frame::<Forms>(&mut stream)? != catalog_forms() {
                 return Err("catalog forms disagree".into());
             }
+            // The dedicated reader can be parked on a future prefix during
+            // cold recovery. A live publisher answers once it reaches that
+            // bound. Losing the socket still interrupts the read immediately.
+            stream.set_read_timeout(None).map_err(|e| e.to_string())?;
             connection.insert(stream)
         }
     };
-    let request = match &prior {
+    let request = match prior.as_ref() {
         None => CatalogRequest::Factors { claims: Vec::new(), at_least },
         Some(root) => CatalogRequest::FactorsSince { from: root.cursor(), at_least },
     };
@@ -252,7 +268,7 @@ fn receive(
     request.encode(&mut encoded);
     write_frame(stream, &encoded).map_err(|e| e.to_string())?;
     let reply = frame::<CatalogReply>(stream)?;
-    match (prior, &reply) {
+    match (prior.take(), &reply) {
         (_, CatalogReply::Lowered { cursor, .. } | CatalogReply::Changes { to: cursor, .. })
             if cursor.next < request.at_least() =>
         {
@@ -303,6 +319,7 @@ pub(super) fn verify_recorded_catalog(
     subscription.observe(1, first.chain);
     assert!(!subscription.ready(1, 1)?);
     subscription.observe(latest.0, latest.1);
+    assert_eq!(tally.meaning.valuation_limit(1, final_cut), 1);
     let (mut stream, _) = socket.accept().map_err(|e| e.to_string())?;
     stream.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
@@ -349,6 +366,8 @@ pub(super) fn verify_recorded_catalog(
             assert!(subscription.pair(forged).is_err());
             subscription.links = witnesses;
         }
+        // New arrivals never move an outstanding pairing past its reply.
+        assert_eq!(tally.meaning.valuation_limit(1, final_cut + 1), through);
         assert_eq!(tally.semantics_ready(final_cut)?, through == final_cut);
         if through == 1 {
             assert!(tally.borrow_evidence(&[]).is_err());
@@ -359,5 +378,24 @@ pub(super) fn verify_recorded_catalog(
     assert!(reading::semantic::wire::relation_bytes(projection.snapshot())
         == reading::semantic::wire::relation_bytes(&book.one.lowered()?));
     assert!(tally.semantics_ready(final_cut)?);
+    assert_eq!(tally.meaning.valuation_limit(final_cut, final_cut + 1), final_cut + 1);
+    // Challenge the authenticated reply with the same sparse coverage
+    // but only the opening clock witnessed. A private crossing cannot be
+    // discharged by further custody activity, or by the old reply.
+    let heads = tally.heads.ok_or("missing split fixture heads")?;
+    let required = tally.semantic_next;
+    let mut tail = heads;
+    tail.catalog = intake::bus::join::Head { next: 1, chain: first.chain };
+    tally.heads = Some(tail);
+    assert!(!tally.semantics_ready(final_cut)?);
+    assert!(tally.borrow_evidence(&[]).is_err());
+    assert!(tally.evidence().is_err());
+    tally.observe_heads(tail);
+    assert_eq!(tally.semantic_next, required);
+    assert!(!tally.semantics_ready(final_cut)?);
+    tally.observe_heads(heads);
+    assert_eq!(tally.semantic_next, heads.catalog.next);
+    assert!(tally.semantics_ready(final_cut)?);
+    tally.semantic_next = required;
     Ok(())
 }

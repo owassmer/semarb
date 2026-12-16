@@ -34,7 +34,7 @@ use exact::name::{Quantity, Scoped};
 use exact::num::{Int, Part, PosMag, PosQ, Q, Sign};
 use exact::schema::ParamValue;
 use view::terms::{Fixing, Operator, PublishedSeries};
-use view::{scoped_key, Event, Listing};
+use view::{Event, Listing};
 
 use crate::semantic::egraph::{ClaimKey, WallAuthority, Work};
 
@@ -606,37 +606,35 @@ impl Group {
     }
 }
 
+/// Only the publisher's own statement for a whole second can update a
+/// fixing. Use the identical test on the decision and interpretation lanes.
+pub fn recognizes_tick(event: &Event) -> bool {
+    tick_value(event).is_some()
+}
+
+fn tick_value(event: &Event) -> Option<(&[u8], &str, i64, &Q)> {
+    let Event::StreamTick { party, quantity, value, valid_at: Some(at), .. } = event else {
+        return None;
+    };
+    let publisher = party.id().code();
+    if party.id().registry() != PUBLISHER || publisher != quantity.id().registry() {
+        return None;
+    }
+    let ns = int_i128(at.ticks_ns())?;
+    let Ok(ms) = i64::try_from(ns.div_euclid(NS_PER_MS)) else { return None };
+    if ns.rem_euclid(NS_PER_MS) != 0 || ms.rem_euclid(MS_PER_S) != 0 {
+        return None;
+    }
+    let Ok(id) = std::str::from_utf8(quantity.id().code()) else { return None };
+    Some((publisher, id, ms, value))
+}
+
 impl Observed {
-    /// Take a tick: a publisher's own value of its series, at a whole second, extends the
-    /// series' path. The first value stated of a second is the one kept.
+    /// The first value stated for each second is the one kept.
     pub fn tick(&mut self, event: &Event) {
-        let Event::StreamTick {
-            party,
-            quantity,
-            value,
-            valid_at: Some(at),
-            ..
-        } = event
-        else {
-            return;
-        };
-        let (registry, publisher) = scoped_key(party.id());
-        if registry != PUBLISHER || publisher != quantity.id().registry() {
-            return;
+        if let Some((publisher, id, ms, value)) = tick_value(event) {
+            self.record(Series { publisher: publisher.to_vec(), id: id.to_owned() }, ms, value);
         }
-        let Some(ns) = int_i128(at.ticks_ns()) else {
-            return;
-        };
-        let Ok(id) = String::from_utf8(quantity.id().code().to_vec()) else {
-            return;
-        };
-        let Ok(ms) = i64::try_from(ns.div_euclid(NS_PER_MS)) else {
-            return;
-        };
-        if ns.rem_euclid(NS_PER_MS) != 0 || ms.rem_euclid(MS_PER_S) != 0 {
-            return;
-        }
-        self.record(Series { publisher, id }, ms, value);
     }
 
     fn record(&mut self, series: Series, ms: i64, value: &Q) {

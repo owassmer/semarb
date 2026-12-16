@@ -1766,16 +1766,17 @@ struct Evidence {
     digest: [u8; 32],
 }
 
-fn semantic_event(event: &view::Event) -> bool {
+fn semantic_event(view: &view::View, cut: u64, event: &view::Event) -> bool {
+    if let view::Event::ListingDeclared { .. } | view::Event::AgreementTerms { .. } = event {
+        return view.declaration_changed_at(event, cut);
+    }
     matches!(event,
-        view::Event::ListingDeclared { .. }
-        | view::Event::AgreementTerms { .. }
-        | view::Event::Determination { .. }
+        view::Event::Determination { .. }
         | view::Event::SettlementFinalized { .. }
         | view::Event::SourceServed { .. }
         | view::Event::SourceUnavailable { .. }
-        | view::Event::VenueTermDeclared(_)
-        | view::Event::StreamTick { .. })
+        | view::Event::VenueTermDeclared(_))
+        || reading::semantic::observed::recognizes_tick(event)
 }
 
 struct Checkpoint {
@@ -1845,7 +1846,7 @@ impl Tally {
         if heads.next() != applied.outcome.cut + 1 {
             return Err("joined receipt differs from the published cut".into());
         }
-        self.heads = Some(heads);
+        self.observe_heads(heads);
         if self.cut == 0 {
             if let Some(checkpoint) = self.checkpoint.take() {
                 let Checkpoint { path, seed, .. } = &checkpoint;
@@ -1923,7 +1924,7 @@ impl Tally {
     ) -> Result<(), String> {
         self.step_fast_only(receipt, view, step)?;
         let crossed = self.term_clock.receipt(step.stamp.wall_ns, &step.events);
-        if crossed || step.events.iter().any(semantic_event) {
+        if crossed || step.events.iter().any(|event| semantic_event(view, step.cut, event)) {
             self.semantic_next = self.cut;
         }
         if let Meaning::Reconstruct { reader, .. } = &mut self.meaning {
@@ -1933,7 +1934,25 @@ impl Tally {
         Ok(())
     }
 
+    fn observe_heads(&mut self, heads: Heads) {
+        // A custody-only wall crossing can change the effective terms. A
+        // sparse catalog tail authenticates no new wall. Bind that change
+        // to the first actual catalog step after it, even if that step has
+        // no events. An in-flight reply for the tail must not satisfy it.
+        if !self.catalog_observed() && heads.catalog.next >= self.semantic_next {
+            self.semantic_next = heads.catalog.next;
+        }
+        self.heads = Some(heads);
+    }
+
+    fn catalog_observed(&self) -> bool {
+        self.heads.is_none_or(|heads| heads.catalog.next >= self.semantic_next)
+    }
+
     fn semantics_ready(&mut self, covered: u64) -> Result<bool, String> {
+        if !self.catalog_observed() {
+            return Ok(false);
+        }
         match &mut self.meaning {
             Meaning::Catalog(subscription) => subscription.ready(self.semantic_next, covered),
             Meaning::Reconstruct { .. } => Ok(true),
@@ -2007,6 +2026,9 @@ impl Tally {
         &'a mut self,
         zstar_reads: &'a [JointRead],
     ) -> Result<EvidenceRef<'a>, String> {
+        if !self.catalog_observed() {
+            return Err("catalog has not observed a change in governing evidence".into());
+        }
         let routes = self.prediction.round_trips();
         let digest = self.digest_with_routes(&routes);
         let before = Instant::now();
@@ -2047,6 +2069,9 @@ impl Tally {
 
     /// Owned snapshot of evidence (used by `replay()` when a recorded decision cites an earlier cut).
     fn evidence(&mut self) -> Result<Evidence, String> {
+        if !self.catalog_observed() {
+            return Err("catalog has not observed a change in governing evidence".into());
+        }
         let routes = self.prediction.round_trips();
         let digest = self.digest_with_routes(&routes);
         let pin = self.meaning.document_pin();
@@ -2754,6 +2779,15 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         if until.is_some_and(|end| published > end) {
             return Err("publisher passed its terminal cut".into());
         }
+        // Join the next valuation at its authenticated semantic reply.
+        // Otherwise arrivals during every decode can overtake every proof.
+        // Neither publication, the market feed, the reaction lane nor an
+        // in-flight search waits on this consumer's choice of prefix.
+        let through = if portfolio.searching.is_none() && tally.catalog_observed() {
+            tally.meaning.valuation_limit(tally.cut, published)
+        } else {
+            published
+        };
         // A gap can span millions of receipts. Deliver on the same paired
         // prefix inside recovery as on the ring, even during decoder warmup.
         let (lock, cvar) = &*slot;
@@ -2776,7 +2810,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         loop {
             deliver(&mut tally, chain)?;
             match follower
-                .poll_through(published)
+                .poll_through(through)
                 .map_err(|s| format!("ring stopped: {s:?}"))?
             {
                 Followed::Step(applied) => {
@@ -2853,8 +2887,8 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         if submitter_idle && portfolio.searching.is_none() && standby.is_none() {
             attachment.maintain(&follower, &tally, market, &ledger)?;
         }
-        // Decode and lower off this thread. Market and custody changes
-        // continue to drain while the matching projection is in flight.
+        // Decode and lower off this thread. The market read remains
+        // independently current and the capture owner rechecks custody.
         let paired = tally.cut != 0 && tally.semantics_ready(follower.covered())?;
         if let Some(candidate) = standby.take_if(|_| paired) {
             candidate.activate(&tape, tally.first_ns, tally.cut)?;
