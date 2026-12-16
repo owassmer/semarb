@@ -508,27 +508,41 @@ def test_release_superseded_while_staging_cannot_activate(monkeypatch):
     monkeypatch.setattr(release, "on_desk", lambda *a: pytest.fail("stale promotion"))
     assert not advance.activate({}, "live", "candidate")
 
-def test_btc_execution_window_and_conditional_submission(monkeypatch):
-    monkeypatch.syspath_prepend(str(ROOT / "deploy"))
-    advance = load(ROOT / "deploy" / "advance.py", "advance")
-    # 0735Z cut 7653. Vary publication across its immutable authorization boundary.
+def btc_proposal():
+    # 0735Z cut 7653. Preserve the actual order identity and grant lifetime.
     read = 24941840381153
     expires = 24942227637614
     order = "1701f0d9dce313ee4ffaf11a2e78e120"
-    grant = dict(client_order_id=order, cut=7653, expires_monotonic_ns=expires)
+    grant = dict(client_order_id=order, cut=7653, expires_monotonic_ns=expires, alternative=7,
+                 pin=["kalshi", [[1], [2]]])
     market = dict(run=1797320105231880462, wall_ns=1797320108471377940, monotonic_ns=read, gaps=[])
     decision = dict(cut=7653, evidence=dict(market=market), columns_total=21655,
                     search_interrupted=False, acts=[{}], orders=[order], economics={}, sleeves={},
                     cash="0", capital=dict(ledgers=[]), chosen={}, holding={}, authorizations=[grant])
-    row = dict(decision=decision, recorded={"Ok": "recorded:139235"}, sent=[],
-               timing=dict(menus=1.033939976, credal=0.395560068, searches=1.396495344))
+    ack = dict(seq=139235, through=139236, orders=1, ready=[order], failed={},
+               binding=dict(owner=dict(run=market["run"], epoch=0), policy=dict(owner_epoch=0)))
+    return dict(decision=decision, recorded={"Ok": "recorded:139235"}, sent=[],
+                recording_started_ns=read+100, recording_finished_ns=read+200,
+                preparation={"Ok": ack}, unavailable_columns={}, published_ns=read+300,
+                timing=dict(menus=1.033939976, credal=0.395560068, searches=1.396495344))
+
+
+def test_btc_execution_window_and_conditional_submission(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "deploy"))
+    advance = load(ROOT / "deploy" / "advance.py", "advance")
+    row = btc_proposal()
+    grant = row["decision"]["authorizations"][0]
+    read = row["decision"]["evidence"]["market"]["monotonic_ns"]
+    expires, order = grant["expires_monotonic_ns"], grant["client_order_id"]
+    receipt = row.pop("preparation")
+    row.pop("published_ns")
     report = advance.summarize([row], 0)
     cut = report["cuts"][0]
     assert cut["combined_seconds"] == pytest.approx(2.825995388)
-    assert cut["authorizations"][0]["window_at_read_ns"] == 387256461
+    assert cut["proposals"][0]["window_at_read_ns"] == 387256461
+    assert report["authorized_orders"] == 0 and not cut["authorizations"]
     assert report["completed_comparisons"] == 1 and report["timely_comparisons"] == 0
-    row.update(recording_started_ns=read + 100, recording_finished_ns=read + 200,
-               published_ns=expires)
+    row.update(preparation=receipt, published_ns=expires)
     expired = advance.summarize([row], 0)
     assert expired["expired_at_publication"] == 1 and expired["timely_comparisons"] == 0
     row["published_ns"] = read + 300
@@ -543,6 +557,53 @@ def test_btc_execution_window_and_conditional_submission(monkeypatch):
     timing["ipc_written_ns"] = read + 799
     with pytest.raises(ValueError, match="conditional submission clock"):
         advance.summarize([row], 0, [reaction])
+
+
+def test_score_counts_only_accepted_and_locally_available_alternatives(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "deploy"))
+    advance = load(ROOT / "deploy" / "advance.py", "advance")
+    row = btc_proposal()
+    grant, = row["decision"]["authorizations"]
+    ack = row["preparation"]["Ok"]
+    for identity, column in [("paired", 7), ("refused", 8), ("live", 9)]:
+        row["decision"]["orders"].append(identity)
+        row["decision"]["authorizations"].append(dict(grant, client_order_id=identity, alternative=column))
+    ack.update(orders=4, ready=[grant["client_order_id"], "paired", "live"], failed={"refused": "insufficient"})
+    row["unavailable_columns"] = {"7": "prepared socket expired"}
+    report = advance.summarize([row], 0)
+    assert report["authorized_orders"] == 1
+    assert report["proposed_orders"] == 4 and report["custody_ready_orders"] == 3
+    assert [a["id"] for a in report["cuts"][0]["authorizations"]] == ["live"]
+    assert not report["timely_comparisons"]
+    for change in (dict(seq=139234), dict(through=139235), dict(orders=3),
+                   dict(ready=["live", "live", "paired"]), dict(ready=["live", "foreign", "paired"]),
+                   dict(ready=["live", "paired"], failed={grant["client_order_id"]: "failed", "refused": "failed"})):
+        with pytest.raises(ValueError, match="custody"):
+            advance.summarize([dict(row, preparation={"Ok": dict(ack, **change)})], 0)
+    for preparation in (None, {"Err": "not prepared"}):
+        failed = dict(row, preparation=preparation, published_ns=None, unavailable_columns={})
+        report = advance.summarize([failed], 0, [{"conditional_order": "live"}])
+        assert not report["authorized_orders"] and not report["conditional_submissions"]
+
+
+def test_direct_cancel_can_start_during_arming_but_no_entry_can(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "deploy"))
+    advance = load(ROOT / "deploy" / "advance.py", "advance")
+    row = btc_proposal()
+    grant, = row["decision"]["authorizations"]
+    start = row["published_ns"] - 20
+    result = dict(id=grant["client_order_id"], submission_started_ns=start, capture_reply_ns=start+45,
+                  deadline_ns=grant["expires_monotonic_ns"], reply={"Ok": "recorded"})
+    row["sent"].append(result)
+    with pytest.raises(ValueError, match="submission clock"):
+        advance.summarize([row], 0)
+    grant["pin"] = None
+    cut, = advance.summarize([row], 0)["cuts"]
+    assert cut["direct_submissions"][0]["read_to_submission_ns"] == 280
+    for change in [dict(id="foreign"), dict(submission_started_ns=row["recording_finished_ns"]-1),
+                   dict(capture_reply_ns=start-1)]:
+        with pytest.raises(ValueError, match="submission clock"):
+            advance.summarize([dict(row, sent=[dict(result, **change)])], 0)
 
 
 def test_execution_journal_rejects_corrupt_or_misattributed_receipts(tmp_path):

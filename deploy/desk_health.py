@@ -26,6 +26,52 @@ def latest(path):
     return [json.loads(line) for line in lines[-3:-1]], bool(lines[-1])
 
 
+def grant_status(row):
+    """Match proposed IDs to custody's complete alternatives and local socket reservations."""
+    decision = row["decision"]
+    grants = decision.get("authorizations", [])
+    ids = [grant["client_order_id"] for grant in grants]
+    if (len(set(ids)) != len(ids) or sorted(ids) != sorted(decision["orders"])
+            or any(not identity for identity in ids)
+            or any(grant["cut"] != decision["cut"] for grant in grants)):
+        raise ValueError("ambiguous order authorization")
+    ack = (row.get("preparation") or {}).get("Ok")
+    unavailable = row.get("unavailable_columns", {})
+    if ack is None:
+        if unavailable:
+            raise ValueError("socket failures without custody readiness")
+        return dict.fromkeys(ids, "unconfirmed")
+    ready, failed = set(ack["ready"]), set(ack["failed"])
+    binding = ack["binding"]
+    owner = binding["owner"]
+    if (set(row["preparation"]) != {"Ok"} or row["recorded"].get("Ok") != f'recorded:{ack["seq"]}'
+            or not decision["cut"] <= ack["seq"] < ack["through"]
+            or owner["run"] != decision["evidence"]["market"]["run"]
+            or owner["epoch"] != binding["policy"]["owner_epoch"] or owner["epoch"] >= ack["seq"]
+            or not ready or len(ready) != len(ack["ready"]) or ready & failed
+            or ack["orders"] != len(ids) or ready | failed != set(ids)):
+        raise ValueError("custody readiness differs from decision")
+    columns = {}
+    result = {}
+    for grant in grants:
+        key = grant["client_order_id"]
+        column = str(grant["alternative"])
+        admitted = key in ready
+        if columns.setdefault(column, admitted) != admitted:
+            raise ValueError("partial custody readiness for an alternative")
+        if not admitted:
+            result[key] = "refused"
+        elif column in unavailable:
+            result[key] = "unavailable"
+        elif row.get("published_ns") is None:
+            result[key] = "unpublished"
+        else:
+            result[key] = "authorized"
+    if any(not columns.get(column) for column in unavailable):
+        raise ValueError("unavailable socket outside custody readiness")
+    return result
+
+
 def decision_outcome(row):
     decision = row["decision"]
     if decision["search_interrupted"]:
@@ -40,8 +86,12 @@ def decision_outcome(row):
     read = decision["evidence"]["market"]["monotonic_ns"]
     if published < read:
         return "clock_error"
-    if sorted(decision["orders"]) != sorted(g["client_order_id"] for g in decision["authorizations"]):
+    try:
+        statuses = grant_status(row)
+    except (KeyError, ValueError, TypeError):
         return "authorization_mismatch"
+    if any(state != "authorized" for state in statuses.values()):
+        return "preparation_incomplete"
     if any(grant["expires_monotonic_ns"] <= published for grant in decision["authorizations"]):
         return "expired_at_publication"
     if published - read >= 1_000_000_000:
