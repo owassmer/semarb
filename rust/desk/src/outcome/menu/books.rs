@@ -174,7 +174,7 @@ use exact::{
     instant::UtcInstant,
     num::{PosQ, Q},
 };
-use view::{Listing, View};
+use view::Listing;
 
 /// Values derived from the applicable terms. Never includes balance, depth,
 /// eligibility, collateral, open orders or a previously granted authorization.
@@ -818,7 +818,7 @@ mod tests {
         name::{Agreement, Scoped},
         schema::BookExtent,
     };
-    use view::{market::MarketClockIndex, Event, OriginState, Stamp};
+    use view::{market::MarketClockIndex, Event, OriginState, Stamp, View};
 
     #[test]
     fn initial_directory_skips_history_then_tracks_new_and_retired_listings() {
