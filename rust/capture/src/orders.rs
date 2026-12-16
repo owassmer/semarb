@@ -3600,6 +3600,7 @@ fn handle_order(
             intent_meta.to_string().into_bytes()
         }
     };
+    let payload_sha256 = prepared.as_ref().map(|_| tape::blob::sha256_bytes(&intent_meta));
     let intent = Record::OrderIntent {
         client_order_id: client_order_id.to_owned(),
         origin: origin.to_owned(),
@@ -3685,7 +3686,11 @@ fn handle_order(
     // A cancel WAL is not proof of cancellation. Only the matching response
     // or the keeper's terminal state can retire the resting order's guard.
 
+    let receipt = prepared.as_ref().zip(payload_sha256).map(|(slot, payload_sha256)| DurableIntent {
+        seq: intent_seq, identity: slot.identity, payload_sha256,
+    });
     let order = AwaitingDurability {
+        payload_sha256,
         pending, source, handled, owned_method, owned_target, owned_account,
         listing_code, asset_code, ep_cfg, resolved_host,
         is_cancel, priority, deadline_instant, deadline_mono,
@@ -3693,11 +3698,36 @@ fn handle_order(
         publication, quote_receipt, ticket_cancel, cancel_target_client,
         cancel_native_id, broker_client, resolved_tws_cancel_id,
     };
-    dispatch_committed(order, intent_seq, ledger, writer, creds, governor, stop, run_id, lane, inbox);
+    dispatch_committed(order, intent_seq, ledger, writer, creds, governor, stop, run_id, lane, inbox, receipt);
+}
+
+/// Created by custody only after the ordered intent is durable. Dispatch
+/// consumes this receipt once, before signing or touching either transport.
+struct DurableIntent {
+    seq: u64,
+    identity: intake::execution::ExerciseId,
+    payload_sha256: [u8; 32],
+}
+
+impl DurableIntent {
+    fn verify(
+        receipt: Option<Self>,
+        seq: u64,
+        slot: Option<&prepare::Slot>,
+        expected: Option<[u8; 32]>,
+    ) -> Result<(), &'static str> {
+        match (slot, expected, receipt) {
+            (None, None, None) => Ok(()),
+            (Some(slot), Some(digest), Some(proof))
+                if proof.seq == seq && proof.identity == slot.identity && proof.payload_sha256 == digest => Ok(()),
+            _ => Err("durable_intent_mismatch"),
+        }
+    }
 }
 
 /// Own the socket, native request and original authority together across the durability boundary.
 struct AwaitingDurability {
+    payload_sha256: Option<[u8; 32]>,
     pending: PendingSubmission,
     source: Asked,
     handled: HandledSubmission,
@@ -3737,8 +3767,10 @@ fn dispatch_committed(
     run_id: u64,
     lane: &mut http::Lane,
     inbox: &mut OrderInbox,
+    receipt: Option<DurableIntent>,
 ) {
     let AwaitingDurability {
+        payload_sha256,
         pending, source, handled, owned_method, owned_target, owned_account,
         listing_code, asset_code, ep_cfg, resolved_host,
         is_cancel, priority, deadline_instant, deadline_mono,
@@ -3749,6 +3781,12 @@ fn dispatch_committed(
     let (client_order_id, origin, guards) = source.parts();
     let request_guards = guards.iter().cloned();
     let (method, target, account) = (owned_method.as_str(), owned_target.as_str(), owned_account.as_str());
+    if let Err(reason) = DurableIntent::verify(receipt, intent_seq, prepared.as_deref(), payload_sha256) {
+        refuse_pre_send(
+            pending, writer, stop, client_order_id, origin, account, reason, &mut inbox.pending_intents,
+        );
+        return;
+    }
     // The socket was obtained before the WAL. Never sign an expired intent.
     if Instant::now() >= deadline_instant {
         refuse_pre_send(

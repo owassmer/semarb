@@ -4362,6 +4362,22 @@ mod plane1_custody_drills {
             use view::encoding::GrantTrigger;
             let slot = publication.grants.lock().unwrap().slot(seq.0, 0).unwrap().clone();
             let trigger = GrantTrigger::decode(&bytes).unwrap().unwrap();
+            let digest = tape::blob::sha256_bytes(&serde_json::to_vec(&grant).unwrap());
+            let proof = || super::super::DurableIntent {
+                seq: seq.0, identity: slot.identity, payload_sha256: digest,
+            };
+            let verify = |receipt| super::super::DurableIntent::verify(receipt, seq.0, Some(&slot), Some(digest));
+            assert_eq!(verify(Some(proof())), Ok(()));
+            assert!(verify(None).is_err());
+            let mut wrong = proof();
+            wrong.identity.occurrence += 1;
+            assert!(verify(Some(wrong)).is_err());
+            let mut wrong = proof();
+            wrong.payload_sha256[0] ^= 1;
+            assert!(verify(Some(wrong)).is_err());
+            let mut wrong = proof();
+            wrong.seq += 1;
+            assert!(verify(Some(wrong)).is_err());
             // A malformed first attempt cannot poison the only prepared slot.
             let mut other = Vec::new();
             GrantTrigger::write(&mut other, seq.0, 0, order.deadline_monotonic_ns + 1, &exercise.reads);
