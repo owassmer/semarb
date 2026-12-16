@@ -109,7 +109,15 @@ impl RewardIndex {
         for &(slot, alt) in &self.eligible {
             let leg = &scoped.menus[slot].alternatives[alt].legs[0];
             if seen.insert(OrderKey::sized(leg)) {
-                if let Some((_, batch)) = jobs.last_mut().filter(|(i, _)| *i == slot) {
+                // A coupled scope can contain many independent books. Every
+                // contiguous run of quotes on one book shares its score walk.
+                if let Some((_, batch)) = jobs.last_mut().filter(|(i, batch)| {
+                    if *i != slot {
+                        return false;
+                    }
+                    let first = &scoped.menus[slot].alternatives[batch[0]].legs[0];
+                    first.origin == leg.origin && first.listing == leg.listing
+                }) {
                     batch.push(alt);
                 } else {
                     jobs.push((slot, vec![alt]));

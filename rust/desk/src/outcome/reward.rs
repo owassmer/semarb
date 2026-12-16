@@ -1023,6 +1023,7 @@ type RetentionIndex = std::sync::Arc<BTreeMap<Cohort, Retention>>;
 
 
 mod candidates;
+mod pricing;
 pub use candidates::RewardIndex;
 
 /// The programs the tape has stated and the counts of what a quote joining the touch retained.
@@ -1816,7 +1817,7 @@ impl Rewards {
         }).collect();
         markets.sort_unstable_by_key(|&(market, _, slot)| (market, slot));
         let prior = &index.anchors;
-        let build = |chunk: &[(&Key, &Vec<Key>, usize)]| {
+        let build = |chunk: &[(&Key, &Vec<Key>, usize)], _: &mut ()| {
             let mut rows = Vec::new();
             for &(market, ids, slot) in chunk {
                 let cell = &view.market.cells()[slot];
@@ -1846,19 +1847,7 @@ impl Rewards {
             }
             rows
         };
-        let threads = match std::thread::available_parallelism() {
-            Ok(n) => n.get(),
-            Err(_) => 1,
-        };
-        let batches = if threads == 1 || markets.len() < threads {
-            vec![build(&markets)]
-        } else {
-            std::thread::scope(|scope| {
-                let workers = markets.chunks(markets.len().div_ceil(threads))
-                    .map(|chunk| scope.spawn(|| build(chunk))).collect::<Vec<_>>();
-                workers.into_iter().map(|worker| worker.join().expect("anchor worker")).collect()
-            })
-        };
+        let batches = pricing::ordered("anchors", &markets, build);
         let mut next = BTreeMap::new();
         let mut unchanged = 0;
         for (market, asset, key, row) in batches.into_iter().flatten() {
@@ -1930,12 +1919,11 @@ impl Rewards {
         let same_counts = index.counts.as_ref().is_some_and(|old|
             Arc::ptr_eq(old, &self.kinds) || *old == self.kinds
         );
-        let score_batch = |batch: &[(usize, Vec<usize>)]| -> BatchOutcome {
+        let score_batch = |batch: &[(usize, Vec<usize>)], confidence: &mut BTreeMap<Kind, (Q, Q)>| -> BatchOutcome {
             let mut scoring = Scoring::default();
             let mut laws = Vec::new();
             let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
             let mut refuse = |why: &str| *refusals.entry(why.to_owned()).or_default() += 1;
-            let mut confidence: BTreeMap<Kind, (Q, Q)> = BTreeMap::new();
             for (m_idx, alt_indices) in batch {
                 let menu = &scoped.menus[*m_idx];
                 let mut displays = BTreeMap::new();
@@ -2209,28 +2197,7 @@ impl Rewards {
             }
             Ok((laws, refusals, scoring))
         };
-        let threads = match std::thread::available_parallelism() {
-            Ok(n) => n.get(),
-            Err(_) => 1,
-        };
-        // classified(measured_machine): parallel thread dispatch threshold avoids spawning overhead on small cuts
-        let parallel_threshold = 64usize;
-        let results = if threads > 1 && jobs.len() >= parallel_threshold {
-            let chunk_size = jobs.len().div_ceil(threads);
-            std::thread::scope(|s| {
-                    let mut handles = Vec::new();
-                    for chunk in jobs.chunks(chunk_size) {
-                        let run = &score_batch;
-                        handles.push(s.spawn(move || run(chunk)));
-                    }
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("reward scoring thread panicked"))
-                        .collect()
-                })
-        } else {
-            vec![score_batch(&jobs)]
-        };
+        let results = pricing::ordered("rates", &jobs, score_batch);
         let mut laws = Vec::new();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
         let mut next = BTreeMap::new();
