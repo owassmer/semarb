@@ -306,6 +306,7 @@ impl Context {
             (folded.view.cut_u64(), folded.market.is_apart(), rows)
         }).map_err(|_| "custody_ledger_ended")?;
         let mut result = GrantReady {
+            binding: bindings.policy()?.clone(),
             seq, through, orders: u64::try_from(templates.len()).map_err(|_| "grant_count_overflow")?, ready: Vec::new(), failed: BTreeMap::new(),
         };
         let mut groups = BTreeMap::<u64, Vec<_>>::new();

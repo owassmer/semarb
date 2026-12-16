@@ -695,26 +695,33 @@ fn run_with(
     };
 
     // Record the run boundary with executable digest and monotonic clock identity.
-    if let Err(err) = writer.append_durable(Record::Began {
+    let began = match writer.append_durable(Record::Began {
         run_id,
         monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
         binary_sha256: build,
     }) {
-        let _ = writer.close("began_write_error");
-        return Err(format!("append Record::Began: {err}"));
-    }
+        Ok(env) => env,
+        Err(err) => {
+            let _ = writer.close("began_write_error");
+            return Err(format!("append Record::Began: {err}"));
+        }
+    };
     // What a mandate for this tape names: whoever deploys reads it here.
-    match orders::tape_identity(&writer) {
-        Ok((_, digest)) => println!(
-            "capture: tape {} first envelope sha256 {}",
-            config.directory.display(),
-            digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        ),
+    let tape = match orders::tape_identity(&writer) {
+        Ok((_, digest)) => {
+            println!(
+                "capture: tape {} first envelope sha256 {}",
+                config.directory.display(),
+                digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            );
+            digest
+        }
         Err(reason) => {
             let _ = writer.close("tape_identity_error");
             return Err(reason);
         }
-    }
+    };
+    let owner = intake::execution::PolicyOwner { tape, epoch: began.seq.0, run: run_id };
     // The taps spill to disk during replay. Only a reader requesting a
     // particular cut waits for it, so recording can start immediately.
     // The source bundle is loaded before anything can take a frame: its declarations bind the
@@ -899,7 +906,7 @@ fn run_with(
                 ))
             }
         };
-    let publication = decisions::grants::Publication::new(config.bus.as_ref().map(|bus| (bus.ring.clone(), run_id)));
+    let publication = decisions::grants::Publication::new(config.bus.as_ref().map(|bus| bus.ring.clone()), owner);
     let grants = Arc::clone(&publication.grants);
     let mut order_hosts = config.host_overrides.clone();
     if let Some(ref tws) = config.tws {
