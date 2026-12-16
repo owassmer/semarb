@@ -223,8 +223,8 @@ fn amendment_links_resolve_only_the_editions_they_order() {
     };
     for order in [[0, 1], [1, 0]] {
         let mut view = Folded::default();
-        for (cut, index) in order.into_iter().enumerate() {
-            apply(&mut view, cut as u64, &documents[index].clone().into_event());
+        for (cut, index) in (0u64..).zip(order) {
+            apply(&mut view, cut, &documents[index].clone().into_event());
         }
         apply(&mut view, 2, &amends(2, 0));
         let SourceResolution::NormativeConflict { competing } = view.source_resolution(&source()) else {
