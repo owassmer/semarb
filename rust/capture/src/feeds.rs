@@ -889,27 +889,132 @@ impl PageKeys {
 struct LifecycleKeys {
     targets: BTreeMap<String, symbols::LifecycleTarget>,
     advanced: bool,
+    /// For each listing asked for the underlying its determination rests on: when it was
+    /// nominated and how many requests have been made.
+    asked: BTreeMap<String, (Instant, usize)>,
+    /// Listings every allowed request for which was answered without the value, the market
+    /// still not final: the venue states none for them, or not within the schedule.
+    exhausted: u64,
+    /// Listings the reply showed final with no value: the venue states none for them.
+    finalized_unstated: u64,
+    /// The two counts as last reported.
+    reported: (u64, u64),
+}
+
+// classified(venue_cited): Kalshi GET /markets, "Responses are cached for a short time, so prices, sizes and status can lag the exchange by several seconds"
+/// When each request for a determination's stated underlying is due, after its nomination. The
+/// venue's listings are served from a cache that can lag the exchange by several seconds, so the
+/// first request waits past that lag, which also gathers a boundary's determinations into full
+/// batches; past the last request the replies stand as stated.
+const STATED_AFTER_SECS: [u64; 3] = [3, 10, 30];
+
+/// Whether an endpoint runs on this pass. A pass the poll interval timed runs every endpoint on
+/// its cycle schedule; one a nomination or a due lookup woke early runs only the lifecycle
+/// lookups, so a burst of determinations never multiplies the scheduled polls.
+fn runs_this_pass(
+    ep: &view::RestEndpointSpec,
+    linked_lane: bool,
+    timed: bool,
+    force_initial_symbols: bool,
+    cycle: u64,
+) -> bool {
+    if linked_lane {
+        return true;
+    }
+    if !timed {
+        return ep.key_query.as_ref().is_some_and(|q| q.lifecycle.is_some());
+    }
+    let n = u64::from(ep.every_n_cycles.max(1));
+    force_initial_symbols || cycle % n == u64::from(ep.phase_offset) % n
 }
 
 impl LifecycleKeys {
+    /// Put the requests due on `ep` at `now` in `keys`. A listing asked for a stated underlying
+    /// whose every allowed request was answered without it ends here, counted.
     fn prepare(
         &mut self,
         bus: &SymbolBus,
         index: usize,
         ep: &view::RestEndpointSpec,
         keys: &mut PageKeys,
+        now: Instant,
     ) {
         bus.take_nominations(&mut self.targets);
-        keys.0.entry(index).or_default().extend(
-            self.targets
-                .values()
-                .filter(|target| target.channel == ep.channel)
-                .map(|target| target.key.clone()),
-        );
+        let mut due = Vec::new();
+        let mut exhausted = 0;
+        let asked = &mut self.asked;
+        self.targets.retain(|key, target| {
+            if target.channel != ep.channel {
+                return true;
+            }
+            if target.need == symbols::Need::Declaration {
+                due.push(target.key.clone());
+                return true;
+            }
+            let (nominated, made) = asked.entry(key.clone()).or_insert((now, 0));
+            let Some(after) = STATED_AFTER_SECS.get(*made) else {
+                exhausted += 1;
+                asked.remove(key);
+                return false;
+            };
+            if nominated.checked_add(Duration::from_secs(*after)).is_none_or(|at| at <= now) {
+                due.push(target.key.clone());
+                *made += 1;
+            }
+            true
+        });
+        keys.0.entry(index).or_default().extend(due);
+        // A request replaced by one for the declaration keeps no schedule.
+        let targets = &self.targets;
+        self.asked.retain(|key, _| {
+            targets.get(key).is_some_and(|t| t.need == symbols::Need::StatedUnderlying)
+        });
+        self.exhausted += exhausted;
+    }
+
+    /// Both counts of determined listings whose lookup stated no underlying, where they changed
+    /// since last reported: (still without one after every request, finalized without one).
+    fn report(&mut self) -> Option<(u64, u64)> {
+        let now = (self.exhausted, self.finalized_unstated);
+        (now != self.reported).then(|| {
+            self.reported = now;
+            now
+        })
+    }
+
+    /// When the next request for a stated underlying falls due: none once every allowed request
+    /// is made, so the listing ends at the next pass without waking the lane early.
+    fn next_due(&self) -> Option<Instant> {
+        self.targets
+            .iter()
+            .filter(|(_, target)| target.need == symbols::Need::StatedUnderlying)
+            .filter_map(|(key, _)| {
+                let (nominated, made) = self.asked.get(key)?;
+                let after = STATED_AFTER_SECS.get(*made)?;
+                nominated.checked_add(Duration::from_secs(*after))
+            })
+            .min()
     }
 
     fn delivered(&mut self, bus: &SymbolBus, channel: &str, events: &[view::Event]) {
         for event in events {
+            // The value stated, or the market final without one: either answers the request.
+            if let view::Event::Determination { listing, stated_underlying, preliminary, .. } = event {
+                let Ok(child) = std::str::from_utf8(listing.id().code()) else {
+                    continue;
+                };
+                let asked = self.targets.get(child).is_some_and(|requested| {
+                    requested.channel == channel && requested.need == symbols::Need::StatedUnderlying
+                });
+                if asked && (stated_underlying.is_some() || !preliminary) {
+                    self.targets.remove(child);
+                    self.asked.remove(child);
+                    if stated_underlying.is_none() {
+                        self.finalized_unstated += 1;
+                    }
+                }
+                continue;
+            }
             let view::Event::ListingDeclared {
                 listing, params, ..
             } = event
@@ -922,7 +1027,8 @@ impl LifecycleKeys {
             let Some(requested) = self.targets.get_mut(child) else {
                 continue;
             };
-            if requested.channel != channel {
+            // A declaration answers a request for the declaration, not for a stated value.
+            if requested.channel != channel || requested.need != symbols::Need::Declaration {
                 continue;
             }
             if let Some(parent) = &requested.follow {
@@ -996,8 +1102,17 @@ pub(crate) fn run_rest_manifest_poller(
     let mut err_log_seen: BTreeSet<(String, u16)> = BTreeSet::new();
     let mut env_recorded_hosts: BTreeSet<String> = BTreeSet::new();
     let mut cycle: u64 = 0;
+    let interval = Duration::from_secs(manifest.poll_interval_secs.max(1));
+    // When the last pass the poll interval timed began.
+    let mut timed_at: Option<Instant> = None;
 
     while !stop.is_stopped() {
+        let started = Instant::now();
+        let timed = linked_lane
+            || timed_at.is_none_or(|at| started.checked_duration_since(at).is_some_and(|d| d >= interval));
+        if timed {
+            timed_at = Some(started);
+        }
         // A roster belongs to this cycle only; no page can nominate
         // wallets before the complete parent list has closed.
         // The parent lane determines cadence. Only this consumer waits for
@@ -1015,11 +1130,9 @@ pub(crate) fn run_rest_manifest_poller(
             if ep.auth_only && !authed {
                 continue;
             }
-            let n = u64::from(ep.every_n_cycles.max(1));
-            let phase = u64::from(ep.phase_offset);
             let mut walks = symbol_bus.walks(&manifest, ep);
             let force_initial_symbols = walks.iter().any(|walk| walk.bus.is_empty());
-            if !linked_lane && !force_initial_symbols && cycle % n != phase % n {
+            if !runs_this_pass(ep, linked_lane, timed, force_initial_symbols, cycle) {
                 continue;
             }
 
@@ -1040,7 +1153,14 @@ pub(crate) fn run_rest_manifest_poller(
             let mut ep_walk_completed = false;
             let live_query = ep.key_query.as_ref().and_then(|query| query.lifecycle.as_ref());
             if live_query.is_some() {
-                live_keys.prepare(&symbol_bus, ep_idx, ep, &mut page_keys);
+                live_keys.prepare(&symbol_bus, ep_idx, ep, &mut page_keys, Instant::now());
+                if let Some((exhausted, finalized)) = live_keys.report() {
+                    eprintln!(
+                        "capture: {origin} {}: determined listings whose lookup stated no underlying: {finalized} finalized without one, {exhausted} still without one after {} requests",
+                        ep.channel,
+                        STATED_AFTER_SECS.len(),
+                    );
+                }
             }
             let paths = page_keys.paths(ep_idx, ep);
             let mut handle_page = |body: &[u8], val: &Value, _page_num: usize| {
@@ -1585,19 +1705,30 @@ pub(crate) fn run_rest_manifest_poller(
             symbol_bus.prune_expired_live_declared(clock::now().wall_ns / 1_000_000_000);
         }
 
-        if let Some(n) = cycle.checked_add(1) {
-            cycle = n;
-        } else {
-            cycle = 1;
+        // Only a timed pass advances the schedule: an early one ran the lookups alone.
+        if timed {
+            if let Some(n) = cycle.checked_add(1) {
+                cycle = n;
+            } else {
+                cycle = 1;
+            }
         }
-        let interval = Duration::from_secs(manifest.poll_interval_secs.max(1));
         if linked_lane || std::mem::take(&mut live_keys.advanced) {
             continue;
         }
         if !listens {
             stop.sleep_interruptible(interval);
         } else {
-            symbol_bus.wait_for_nominations(&stop, interval);
+            // Wake for the next timed pass, a nomination, or a lookup due on its own schedule.
+            let next_timed = timed_at.and_then(|at| at.checked_add(interval));
+            let wait = match [next_timed, live_keys.next_due()].into_iter().flatten().min() {
+                Some(due) => match due.checked_duration_since(Instant::now()) {
+                    Some(left) => left,
+                    None => Duration::ZERO,
+                },
+                None => interval,
+            };
+            symbol_bus.wait_for_nominations(&stop, wait);
         }
     }
 }
@@ -2217,6 +2348,13 @@ fn publish_ws_lifecycle_symbols(
             view::Event::SettlementFinalized { listing } => {
                 if let Ok(code) = std::str::from_utf8(listing.id().code()) {
                     symbol_bus.retire_live_declared(code);
+                }
+            }
+            // The venue's live determination withholds the value it rests on: its listing
+            // lookup states it.
+            view::Event::Determination { listing, stated_underlying: None, .. } => {
+                if let Ok(code) = std::str::from_utf8(listing.id().code()) {
+                    symbol_bus.nominate_stated(code);
                 }
             }
             view::Event::AgreementTerms { .. }
@@ -4287,6 +4425,173 @@ mod tests {
         assert!(super::declared_message(&removal, &with(true, (0, 1), None)).is_err());
     }
 
+    /// A live determination that states no underlying asks the venue's market lookup for it, in
+    /// batches and on a bounded schedule. A reply that states it, or shows the market final
+    /// without it, discharges the request; one that never does ends after the last request,
+    /// counted, never a hang. A wake ahead of the poll runs the lookups alone.
+    #[test]
+    fn a_determination_without_its_underlying_asks_the_lookup_on_a_bounded_schedule() {
+        use std::time::{Duration, Instant};
+        let declarations =
+            codec::terms::decode_venue_terms(include_bytes!("../../../rows/sources/kalshi.json"))
+                .unwrap();
+        let manifest = declarations
+            .iter()
+            .find_map(|event| {
+                if let view::Event::VenueTermDeclared(term) = event {
+                    if let view::VenueTermRule::FeedManifest(manifest) = &term.rule {
+                        return Some(manifest);
+                    }
+                }
+                None
+            })
+            .unwrap();
+        let bus = super::SymbolBus::for_manifest(manifest);
+        let codecs = codec::declared().expect("checked-in declarations");
+        let (idx, market) = manifest
+            .rest_endpoints
+            .iter()
+            .enumerate()
+            .find(|(_, ep)| ep.channel == "rest/markets")
+            .unwrap();
+        let ws: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../rows/evidence/fixtures/kalshi/lifecycle_determined_binary.json"
+        ))
+        .unwrap();
+        let ticker = ws["payload"]["msg"]["market_ticker"].as_str().unwrap().to_owned();
+        let frame = |ticker: &str| {
+            let mut frame = ws["payload"].clone();
+            frame["msg"]["market_ticker"] = ticker.into();
+            serde_json::to_vec(&frame).unwrap()
+        };
+        let publish = |channel: &str, payload: &[u8]| {
+            super::publish_ws_lifecycle_symbols(&codecs, "kalshi", channel, "", 1, payload, &bus)
+        };
+        // The venue's own reply for the same market, read after its determination: it states
+        // the value. Without it, the same market still determined, or already final.
+        let rest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../rows/evidence/fixtures/kalshi/rest_markets_determined_binary.json"
+        ))
+        .unwrap();
+        let reply = |payload: &serde_json::Value| {
+            codec::declared_frame("kalshi", "rest/markets", "", 1, &serde_json::to_vec(payload).unwrap())
+                .unwrap()
+        };
+        let determination = |events: &[view::Event]| {
+            events.iter().find_map(|e| {
+                if let view::Event::Determination { stated_underlying, preliminary, .. } = e {
+                    return Some((stated_underlying.is_some(), *preliminary));
+                }
+                None
+            })
+        };
+        let stated = reply(&rest["payload"]);
+        let mut withheld = rest["payload"].clone();
+        withheld["markets"][0].as_object_mut().unwrap().remove("expiration_value");
+        let final_unstated = reply(&withheld);
+        withheld["markets"][0]["status"] = "determined".into();
+        let pending_unstated = reply(&withheld);
+        let live = codec::declared_frame("kalshi", "ws/v2", "", 1, &frame(&ticker)).unwrap();
+        assert_eq!(determination(&live).map(|d| d.0), Some(false));
+        assert_eq!(determination(&stated), Some((true, false)));
+        assert_eq!(determination(&final_unstated), Some((false, false)));
+        assert_eq!(determination(&pending_unstated), Some((false, true)));
+        let at = |t0: Instant, s: u64| t0.checked_add(Duration::from_secs(s)).unwrap();
+        let one = vec![format!("{}?tickers={ticker}", market.path)];
+
+        // Positive: asked once the venue's lag has passed, though a determined listing is no
+        // longer live; a reply still without the value is asked again on schedule, and the reply
+        // that states it ends the request.
+        let t0 = Instant::now();
+        publish("ws/v2", &frame(&ticker));
+        let mut pending = super::LifecycleKeys::default();
+        let mut pages = super::PageKeys::default();
+        pending.prepare(&bus, idx, market, &mut pages, t0);
+        assert!(pages.paths(idx, market).is_empty());
+        assert_eq!(pending.next_due(), Some(at(t0, 3)));
+        pending.prepare(&bus, idx, market, &mut pages, at(t0, 3));
+        assert_eq!(pages.paths(idx, market), one);
+        pending.delivered(&bus, &market.channel, &pending_unstated);
+        assert_eq!(pending.next_due(), Some(at(t0, 10)));
+        pending.prepare(&bus, idx, market, &mut pages, at(t0, 5));
+        assert!(pages.paths(idx, market).is_empty());
+        pending.prepare(&bus, idx, market, &mut pages, at(t0, 10));
+        assert_eq!(pages.paths(idx, market), one);
+        pending.delivered(&bus, &market.channel, &stated);
+        assert!(pending.targets.is_empty() && pending.next_due().is_none());
+        pending.prepare(&bus, idx, market, &mut pages, at(t0, 60));
+        assert!(pages.paths(idx, market).is_empty());
+        assert_eq!(pending.report(), None);
+
+        // Adversarial: a determination that states its underlying asks nothing, and a
+        // declaration of the asked listing does not answer a request for its value.
+        publish("rest/markets", &serde_json::to_vec(&rest["payload"]).unwrap());
+        pending.prepare(&bus, idx, market, &mut pages, at(t0, 100));
+        assert!(pending.targets.is_empty() && pages.paths(idx, market).is_empty());
+        publish("ws/v2", &frame(&ticker));
+        pending.prepare(&bus, idx, market, &mut pages, at(t0, 100));
+        pending.prepare(&bus, idx, market, &mut pages, at(t0, 103));
+        assert_eq!(pages.paths(idx, market), one);
+        let declared = reply(&serde_json::json!({"markets": [{"ticker": ticker, "event_ticker": "DECLARED"}]}));
+        pending.delivered(&bus, &market.channel, &declared);
+        assert!(pending.targets.contains_key(&ticker));
+        // A reply showing the market final without a value answers at once, counted apart.
+        pending.delivered(&bus, &market.channel, &final_unstated);
+        assert!(pending.targets.is_empty() && pending.next_due().is_none());
+        assert_eq!(pending.report(), Some((0, 1)));
+
+        // Bounded: replies that never state the value, the market never final, end the request
+        // after its last one, counted, with the lane never woken for it again.
+        let t1 = at(t0, 200);
+        publish("ws/v2", &frame(&ticker));
+        let mut requests = 0;
+        for s in [0, 1, 3, 5, 10, 20, 30, 31, 60, 600] {
+            pending.prepare(&bus, idx, market, &mut pages, at(t1, s));
+            let paths = pages.paths(idx, market);
+            requests += paths.len();
+            if !paths.is_empty() {
+                pending.delivered(&bus, &market.channel, &pending_unstated);
+            }
+        }
+        assert_eq!(requests, super::STATED_AFTER_SECS.len());
+        assert_eq!(pending.report(), Some((1, 1)));
+        assert!(pending.targets.is_empty() && pending.next_due().is_none());
+
+        // Batched: a boundary's determinations, gathered over the first delay, are asked for in
+        // requests of the lookup's batch.
+        let t2 = at(t0, 1000);
+        let burst: Vec<String> = (0..120).map(|n| format!("{ticker}-{n}")).collect();
+        for t in &burst {
+            publish("ws/v2", &frame(t));
+        }
+        pending.prepare(&bus, idx, market, &mut pages, t2);
+        assert!(pages.paths(idx, market).is_empty());
+        pending.prepare(&bus, idx, market, &mut pages, at(t2, 3));
+        let paths = pages.paths(idx, market);
+        let batch = market.key_query.as_ref().unwrap().batch_size.get();
+        let sizes: Vec<usize> = paths.iter()
+            .map(|path| {
+                let (_, tickers) = path.rsplit_once("tickers=").expect("a batch");
+                let tickers = tickers.replace("%2C", ",");
+                burst.iter().filter(|t| tickers.split(',').any(|p| p == t.as_str())).count()
+            })
+            .collect();
+        assert_eq!(sizes, vec![batch, batch, burst.len() - 2 * batch]);
+
+        // Isolated: a pass woken ahead of the poll runs the lifecycle lookups alone; a timed pass
+        // runs each endpoint on its cycle schedule.
+        let lookup = |ep: &view::RestEndpointSpec| ep.key_query.as_ref().is_some_and(|q| q.lifecycle.is_some());
+        let early: Vec<_> = manifest.rest_endpoints.iter()
+            .filter(|ep| super::runs_this_pass(ep, false, false, false, 7)).collect();
+        assert!(!early.is_empty() && early.iter().all(|ep| lookup(ep)));
+        assert!(early.iter().any(|ep| ep.channel == "rest/markets"));
+        for ep in &manifest.rest_endpoints {
+            let n = u64::from(ep.every_n_cycles.max(1));
+            assert_eq!(super::runs_this_pass(ep, false, true, false, 7), 7 % n == u64::from(ep.phase_offset) % n);
+        }
+        assert!(manifest.rest_endpoints.iter().any(|ep| !lookup(ep) && super::runs_this_pass(ep, false, true, false, 7)));
+    }
+
     #[test]
     fn lifecycle_parent_lookup_retries_missing_children_and_survives_inflight_corrections() {
         let declarations =
@@ -4331,7 +4636,7 @@ mod tests {
             super::publish_ws_lifecycle_symbols(&codec::declared().expect("checked-in declarations"), "kalshi", "ws/v2", "", 1, &wire, &bus);
             let mut pending = super::LifecycleKeys::default();
             let mut pages = super::PageKeys::default();
-            pending.prepare(&bus, market_idx, market, &mut pages);
+            pending.prepare(&bus, market_idx, market, &mut pages, std::time::Instant::now());
             let paths = pages.paths(market_idx, market);
             assert_eq!(
                 paths,
@@ -4349,13 +4654,13 @@ mod tests {
             };
             let partial = receipt(serde_json::json!({"ticker":child}));
             pending.delivered(&bus, &market.channel, &partial);
-            pending.prepare(&bus, market_idx, market, &mut pages);
+            pending.prepare(&bus, market_idx, market, &mut pages, std::time::Instant::now());
             assert_eq!(pages.paths(market_idx, market), paths);
             let reply = receipt(serde_json::json!({"ticker":child,"event_ticker":"DECLARED"}));
             pending.delivered(&bus, &market.channel, &reply);
             assert!(pending.advanced);
             let (idx, parent) = lookup(parent_channel);
-            pending.prepare(&bus, idx, parent, &mut pages);
+            pending.prepare(&bus, idx, parent, &mut pages, std::time::Instant::now());
             assert_eq!(
                 pages.paths(idx, parent),
                 vec![format!("{}&tickers=DECLARED", parent.path)]
@@ -4385,7 +4690,7 @@ mod tests {
         let mut pending = super::LifecycleKeys::default();
         let mut pages = super::PageKeys::default();
         publish();
-        pending.prepare(&bus, idx, endpoint, &mut pages);
+        pending.prepare(&bus, idx, endpoint, &mut pages, std::time::Instant::now());
         let paths = pages.paths(idx, endpoint);
         assert_eq!(paths,vec!["/trade-api/v2/events?with_nested_markets=true&tickers=KXNBATEAMTOTAL-26DEC07GSWNOP"]);
         let events = codec::declared_frame("kalshi", "ws/v2", "", 1, &wire).unwrap();
@@ -4400,14 +4705,14 @@ mod tests {
         )
         .unwrap();
         pending.delivered(&bus, &endpoint.channel, &wrong);
-        pending.prepare(&bus, idx, endpoint, &mut pages);
+        pending.prepare(&bus, idx, endpoint, &mut pages, std::time::Instant::now());
         assert_eq!(pages.paths(idx, endpoint), paths);
         publish();
         pending.delivered(&bus, &endpoint.channel, &events);
-        pending.prepare(&bus, idx, endpoint, &mut pages);
+        pending.prepare(&bus, idx, endpoint, &mut pages, std::time::Instant::now());
         assert_eq!(pages.paths(idx, endpoint), paths);
         pending.delivered(&bus, &endpoint.channel, &events);
-        pending.prepare(&bus, idx, endpoint, &mut pages);
+        pending.prepare(&bus, idx, endpoint, &mut pages, std::time::Instant::now());
         assert!(pages.paths(idx, endpoint).is_empty());
     }
 
@@ -4806,7 +5111,7 @@ mod tests {
         let mut pending = super::LifecycleKeys::default();
         let mut pages = super::PageKeys::default();
         publish();
-        pending.prepare(&bus, index, endpoint, &mut pages);
+        pending.prepare(&bus, index, endpoint, &mut pages, std::time::Instant::now());
         assert_eq!(
             pages.paths(index, endpoint),
             ["/api/v3/brokerage/market/products/BTC-USD"]
@@ -4838,7 +5143,7 @@ mod tests {
             sources.push(source);
         }
         publish();
-        pending.prepare(&bus, index, endpoint, &mut pages);
+        pending.prepare(&bus, index, endpoint, &mut pages, std::time::Instant::now());
         assert!(pages.paths(index, endpoint).is_empty());
         bus.retire_live_declared("BTC-USD");
         assert_eq!(bus.len(), 2);

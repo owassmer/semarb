@@ -1,0 +1,3 @@
+{
+ "states": "Inputs of the reader edition's witness (deploy/system-one, manifest key \"witness\"): Kalshi's series replies and settled events (GET /trade-api/v2/series/{S}, /events/{E}?with_nested_markets=true, fetched 2026-12-16T20:00Z; each event's 8 strikes nearest its expiration_value), and every whole-second value of the 23 CF Benchmarks indices Kalshi relayed on cfbenchmarks_value over 05:58:58-06:00:01Z on 2026-12-14 (tape 0536Z, as reading/tests/fixtures/kalshi_relayed_cf_benchmarks_values.json) and 15:58:58-16:00:01Z on 2026-12-16 (tape-20261216T154546Z ledger_00000140-212). Built by `cargo run -p desk --example witness_pack`."
+}

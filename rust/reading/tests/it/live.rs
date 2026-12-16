@@ -42,9 +42,18 @@ fn folded(reply: &[u8]) -> (view::Folded, SystemOne) {
 
 /// The venue's declarations, then each Kalshi reply on its channel, folded event by event.
 fn folded_on(replies: &[(&str, &[u8])]) -> (view::Folded, SystemOne) {
+    folded_carrying(&Vec::new(), replies)
+}
+
+/// [`folded_on`], with publisher values from earlier tapes carried before the first receipt.
+fn folded_carrying(
+    carried: &reading::semantic::observed::Carried,
+    replies: &[(&str, &[u8])],
+) -> (view::Folded, SystemOne) {
     let mut view = view::Folded::default();
     let mut one = SystemOne::new("system-one test").expect("a version");
     one.keep_lessons();
+    one.carry(carried).expect("carried before the tape");
     let dir = codec::terms::locate_sources_dir().expect("rows/sources");
     for f in codec::provenance::load_scoped_bundle(&dir, |_| false)
         .expect("the declarations")
@@ -1547,6 +1556,319 @@ fn ladder_on_ticks(fixture: &Value, change: impl Fn(&str, u64, &str) -> String) 
     one.apply_transition(&view, &events).expect("the fold takes the ticks");
     frame(&mut view, &mut one, "kalshi", "rest/events_settled", &event);
     (view, one)
+}
+
+/// The ETH hour that closed at the same instant, 06:00Z on 14 December 2026: 300 markets, each
+/// settled at 1478.07 by its text's "Ethereum Real-Time Index (ERTI)", an identifier Kalshi relays
+/// no series under. Its series reply and the event reply as Kalshi served them on 16 December.
+const LADDER_ETH: &str = include_str!("../fixtures/kalshi_kxethd_event_reply.json");
+
+/// The two governing documents every KXETHD market names, as Kalshi served them on 16 December.
+const GOVERNING_ETH: [(&str, &[u8]); 2] = [
+    (
+        "https://assets.kalshi.com/contract_terms/ETH.pdf",
+        include_bytes!("../fixtures/kalshi_contract_terms_ETH.pdf"),
+    ),
+    (
+        "https://assets.kalshi.com/regulatory/product-certifications/ETH.pdf",
+        include_bytes!("../fixtures/kalshi_product_certification_ETH.pdf"),
+    ),
+];
+
+/// A ladder's replies and the governing documents its markets name.
+type Ladder<'a> = (&'a Value, &'a [(&'a str, &'a [u8])]);
+/// A fixing as (series, seconds, closure, places).
+type Fixing = (String, Q, Vec<u8>, Q);
+/// What a test does to one relayed value: keep it, change it, or drop it.
+type Change = fn(&str, u64, &str) -> Option<String>;
+
+/// The relayed values as a later tape carries them, each kept, changed or dropped by `change`.
+fn carried_relay(change: impl Fn(&str, u64, &str) -> Option<String>) -> reading::semantic::observed::Carried {
+    let ticks: Vec<(String, u64, String)> = serde_json::from_str(RELAYED).expect("the relayed values");
+    let mut by: BTreeMap<String, BTreeMap<i64, Q>> = BTreeMap::new();
+    for (index, ms, value) in &ticks {
+        if let Some(value) = change(index, *ms, value) {
+            let second = i64::try_from(*ms / 1000).expect("a second");
+            by.entry(index.clone()).or_default()
+                .insert(second, reading::quantity::quantity(&value).expect("a decimal"));
+        }
+    }
+    by.into_iter()
+        .map(|(index, seconds)| {
+            let first = *seconds.keys().next().expect("a value");
+            let last = *seconds.keys().last().expect("a value");
+            let values = (first..=last).map(|s| seconds.get(&s).cloned()).collect();
+            ("cf benchmarks".to_owned(), index, first, values)
+        })
+        .collect()
+}
+
+/// A fresh tape whose only publisher values are `carried`: the venue's declarations, each
+/// ladder's series reply and governing documents, then each ladder's event reply, in `order`.
+fn ladders_carried(
+    carried: &reading::semantic::observed::Carried,
+    ladders: &[Ladder<'_>],
+    order: &[usize],
+) -> (view::Folded, SystemOne) {
+    let (mut view, mut one) = folded_carrying(carried, &[]);
+    for (fixture, governing) in ladders {
+        let series = serde_json::to_vec(&fixture["series"]).expect("the series reply");
+        frame(&mut view, &mut one, "kalshi", "rest/series", &series);
+        for (url, body) in *governing {
+            frame(&mut view, &mut one, "issuer", "http/governing", &governing_record(url, body));
+        }
+    }
+    for &i in order {
+        let event = serde_json::to_vec(&ladders[i].0["events_settled"]).expect("the event reply");
+        frame(&mut view, &mut one, "kalshi", "rest/events_settled", &event);
+    }
+    (view, one)
+}
+
+/// The BTC ladder with one market of the next hour, still open, under the same construction.
+fn with_next_hour_open(fixture: &Value) -> Value {
+    let mut out = fixture.clone();
+    let event = out["events_settled"]["events"][0].clone();
+    let settled = &event["markets"][0];
+    let mut open = moved(
+        settled,
+        &[("1 AM EST", "2 AM EST"), ("2026-12-14T06:", "2026-12-14T07:"), ("26DEC1401", "26DEC1402")],
+        &settled["ticker"].as_str().expect("a ticker").replace("26DEC1401", "26DEC1402"),
+        "KXBTCD-26DEC1402",
+    );
+    let fields = open.as_object_mut().expect("a market");
+    for settled_only in ["result", "expiration_value", "settlement_value", "settlement_value_dollars", "settlement_ts"] {
+        fields.remove(settled_only);
+    }
+    fields.insert("status".into(), json!("active"));
+    let mut next = event.clone();
+    next["event_ticker"] = json!("KXBTCD-26DEC1402");
+    next["markets"] = json!([open]);
+    out["events_settled"]["events"].as_array_mut().expect("events").push(next);
+    out
+}
+
+/// The fixing a claim reads, as (series, seconds, closure, places), where it reads one.
+fn fixing_of(claim: &reading::semantic::egraph::LoweredClaim) -> Option<Fixing> {
+    use exact::schema::ParamValue;
+    let term = claim.observation_term.as_ref()?;
+    let key = |code: &[u8]| (b"parameter".to_vec(), code.to_vec());
+    let mean = term.fixing.operators.first()?;
+    let ParamValue::Scalar { value: seconds } = mean.params.get(&key(b"seconds"))? else { return None };
+    let ParamValue::Quantity { quantity } = mean.params.get(&key(b"interval"))? else { return None };
+    let round = term.fixing.operators.get(1)?;
+    let ParamValue::Scalar { value: places } = round.params.get(&key(b"places"))? else { return None };
+    Some((term.fixing.series.id.clone(), seconds.clone(), quantity.id().code().to_vec(), places.clone()))
+}
+
+/// A fresh tape that carries the publisher values an earlier one recorded reads, from its first
+/// receipts, the fixing each ladder's recorded settlement reproduces, on real data.
+///
+/// Cold equals carried: the BTC ladder over the carried values reads exactly what it reads over
+/// the same values folded as the tape's own ticks. Cut 0: the next hour's open KXBTCD market reads
+/// BRTI's 60-second mean at its own close before any of its own values exist. ERTI: the ETH
+/// ladder's text names no relayed series; of the 23 carried, only ETHUSD_RTI reproduces 1478.07,
+/// and its one release leaves 1-, 2- and 60-second windows that the BTC group's identified window
+/// chooses among, in either order. Adversarial: one carried BRTI value in the window changed, or
+/// one second of it missing, and no BTC market reads a fixing.
+#[test]
+fn carried_ticks_read_each_ladder_s_fixing_from_the_tape_s_first_receipts() -> Result<(), String> {
+    let btc: Value = serde_json::from_str(LADDER).expect("the BTC hour");
+    let eth: Value = serde_json::from_str(LADDER_ETH).expect("the ETH hour");
+    let carried = carried_relay(|_, _, value| Some(value.to_owned()));
+
+    let (_, live) = ladder_on_ticks(&btc, |_, _, value| value.to_owned());
+    let (_, cold) = ladders_carried(&carried, &[(&btc, &GOVERNING)], &[0]);
+    assert_eq!(cold.census().observed, live.census().observed);
+    same_relation(&cold.lowered()?, &live.lowered()?)?;
+
+    let brti = |seconds: u64| Some(("BRTI".to_owned(), Q::from_u64(seconds), b"start_closed_end_open".to_vec(), Q::from_u64(2)));
+    let next = with_next_hour_open(&btc);
+    let (_, one) = ladders_carried(&carried, &[(&next, &GOVERNING)], &[0]);
+    let lowered = one.lowered()?;
+    let open: Vec<_> = lowered.claims.iter().filter(|c| c.claim.code.split('-').nth(1) == Some("26DEC1402")).collect();
+    assert_eq!(open.len(), 1);
+    assert!(fixing_of(open[0]) == brti(60), "the open market reads BRTI's 60-second mean");
+    let close_ms = 1_797_231_600_000u64;
+    let term = open[0].observation_term.as_ref().expect("a fixing");
+    let exact::schema::ParamValue::Instant { value: end } =
+        &term.fixing.operators[0].params[&(b"parameter".to_vec(), b"end".to_vec())]
+    else {
+        return Err("a window end that is no instant".into());
+    };
+    assert!(end.ticks_ns().to_q() == Q::from_u64(close_ms).mul(&Q::from_u64(1_000_000)));
+
+    let ethusd = Some(("ETHUSD_RTI".to_owned(), Q::from_u64(60), b"start_closed_end_open".to_vec(), Q::from_u64(2)));
+    let ladders: [Ladder<'_>; 2] = [(&btc, &GOVERNING), (&eth, &GOVERNING_ETH)];
+    let (_, forward) = ladders_carried(&carried, &ladders, &[0, 1]);
+    let (_, backward) = ladders_carried(&carried, &ladders, &[1, 0]);
+    for one in [&forward, &backward] {
+        let lowered = one.lowered()?;
+        let read = |prefix: &str| lowered.claims.iter()
+            .filter(|c| c.claim.code.split('-').next() == Some(prefix))
+            .map(fixing_of)
+            .collect::<Vec<_>>();
+        assert!(read("KXBTCD") == vec![brti(60); 188], "every KXBTCD market reads BRTI");
+        assert!(read("KXETHD") == vec![ethusd.clone(); 300], "every KXETHD market reads ETHUSD_RTI");
+    }
+    same_relation(&forward.lowered()?, &backward.lowered()?)?;
+    let (_, alone) = ladders_carried(&carried, &[(&eth, &GOVERNING_ETH)], &[0]);
+    assert!(alone.lowered()?.claims.iter().all(|c| fixing_of(c).is_none()));
+
+    // 05:59:30Z, inside the BTC hour's window [05:59:00Z, 06:00:00Z).
+    let inside = 1_797_227_970_000u64;
+    assert!(inside >= close_ms - 3_600_000 - 60_000 && inside < close_ms - 3_600_000);
+    let changes: [Change; 2] = [
+        // One dollar more on one second moves the mean by 1/60, past the stated cent.
+        |index, ms, value| {
+            if index != "BRTI" || ms != 1_797_227_970_000 {
+                return Some(value.to_owned());
+            }
+            let (whole, cents) = value.split_once('.').expect("a decimal");
+            Some(format!("{}.{cents}", whole.parse::<u64>().expect("whole dollars") + 1))
+        },
+        |index, ms, value| (index != "BRTI" || ms != 1_797_227_970_000).then(|| value.to_owned()),
+    ];
+    for change in changes {
+        let (_, one) = ladders_carried(&carried_relay(change), &[(&btc, &GOVERNING)], &[0]);
+        assert!(one.lowered()?.claims.iter().all(|c| fixing_of(c).is_none()));
+    }
+    Ok(())
+}
+
+/// This checkout's reader edition (`deploy/system-one`).
+fn edition() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/system-one")
+}
+
+/// The witness the edition's manifest pins.
+fn edition_witness() -> Result<reading::semantic::witness::Witness, String> {
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(edition().join("manifest.json")).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let pin = manifest["witness"].as_str().ok_or("the edition pins no witness")?;
+    reading::semantic::witness::Witness::read(&std::fs::read(edition().join(pin)).map_err(|e| e.to_string())?)
+}
+
+/// Each witnessed family, its event at 2026-12-16T16:00Z and the next one, the index its
+/// settlements reproduce, and the places they are written to.
+const WITNESSED: [(&str, &str, &str, &str, u64); 17] = [
+    ("KXBTCD", "26DEC1611", "26DEC1612", "BRTI", 2), ("KXETHD", "26DEC1611", "26DEC1612", "ETHUSD_RTI", 2),
+    ("KXSOLD", "26DEC1611", "26DEC1612", "SOLUSD_RTI", 4), ("KXXRPD", "26DEC1611", "26DEC1612", "XRPUSD_RTI", 4),
+    ("KXDOGED", "26DEC1611", "26DEC1612", "DOGEUSD_RTI", 7), ("KXHYPED", "26DEC1611", "26DEC1612", "HYPEUSD_RTI", 4),
+    ("KXBTC", "26DEC1611", "26DEC1612", "BRTI", 2), ("KXETH", "26DEC1611", "26DEC1612", "ETHUSD_RTI", 2),
+    ("KXSOLE", "26DEC1611", "26DEC1612", "SOLUSD_RTI", 4), ("KXXRP", "26DEC1611", "26DEC1612", "XRPUSD_RTI", 4),
+    ("KXDOGE", "26DEC1611", "26DEC1612", "DOGEUSD_RTI", 7),
+    ("KXBTC15M", "26DEC161100", "26DEC161115", "BRTI", 2), ("KXETH15M", "26DEC161100", "26DEC161115", "ETHUSD_RTI", 2),
+    ("KXSOL15M", "26DEC161100", "26DEC161115", "SOLUSD_RTI", 4), ("KXXRP15M", "26DEC161100", "26DEC161115", "XRPUSD_RTI", 4),
+    ("KXDOGE15M", "26DEC161100", "26DEC161115", "DOGEUSD_RTI", 7), ("KXHYPE15M", "26DEC161100", "26DEC161115", "HYPEUSD_RTI", 4),
+];
+
+/// A fresh tape folded by `one`: the venue's declarations, each family's series, the settlements
+/// its first walk brings (each family's real event after the witnessed ones, at 17:00Z or 16:15Z
+/// on 16 December, whose windows no value of the witness or the tape holds), then each family's
+/// event of 2026-12-17T16:00Z, still open, with no publisher value of its own.
+fn fresh_tape(mut one: SystemOne) -> Result<SystemOne, String> {
+    let read = |path: std::path::PathBuf| std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()));
+    let mut view = view::Folded::default();
+    let dir = codec::terms::locate_sources_dir().ok_or("rows/sources")?;
+    for f in codec::provenance::load_scoped_bundle(&dir, |_| false).map_err(|e| e.to_string())?.frames {
+        frame(&mut view, &mut one, &f.origin, &f.channel, &f.payload);
+    }
+    let inputs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence/fixtures/witness");
+    let walk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/witness_walk");
+    for (family, witnessed, later, _, _) in WITNESSED {
+        frame(&mut view, &mut one, "kalshi", "rest/series", &read(inputs.join(format!("series_{family}.json")))?);
+        frame(&mut view, &mut one, "kalshi", "rest/events_settled", &read(walk.join(format!("events_settled_{family}-{later}.json")))?);
+        let settled: Value = serde_json::from_slice(&read(inputs.join(format!("events_settled_{family}-{witnessed}.json")))?)
+            .map_err(|e| e.to_string())?;
+        let next = witnessed.replace("26DEC16", "26DEC17");
+        let mut event = settled["events"][0].clone();
+        let mut opened = Vec::new();
+        for market in event["markets"].as_array().ok_or("markets")? {
+            let ticker = market["ticker"].as_str().ok_or("a ticker")?.replace(witnessed, &next);
+            let mut open = moved(
+                market,
+                &[("Dec 16", "Dec 17"), ("December 16", "December 17"), ("2026-12-16T", "2026-12-17T"), (witnessed, &next)],
+                &ticker,
+                &format!("{family}-{next}"),
+            );
+            let fields = open.as_object_mut().ok_or("a market")?;
+            for settled_only in ["result", "expiration_value", "settlement_value", "settlement_value_dollars", "settlement_ts"] {
+                fields.remove(settled_only);
+            }
+            fields.insert("status".into(), json!("active"));
+            opened.push(open);
+        }
+        event["event_ticker"] = json!(format!("{family}-{next}"));
+        event["markets"] = json!(opened);
+        let reply = serde_json::to_vec(&json!({"cursor": "", "events": [event]})).map_err(|e| e.to_string())?;
+        frame(&mut view, &mut one, "kalshi", "rest/events", &reply);
+    }
+    Ok(one)
+}
+
+/// Each family's open markets of 2026-12-17T16:00Z, as `one` lowers them.
+fn open_of<'a>(
+    lowered: &'a reading::semantic::egraph::LoweredJointRelation,
+    family: &str,
+) -> Vec<&'a reading::semantic::egraph::LoweredClaim> {
+    lowered.claims.iter()
+        .filter(|c| c.claim.code.split('-').next() == Some(family))
+        .filter(|c| c.claim.code.split('-').nth(1).is_some_and(|e| e.split_at(5).0 == "26DEC" && e.split_at(5).1.split_at(2).0 == "17"))
+        .collect()
+}
+
+/// A fresh tape opened with this checkout's reader edition (`native::open`, its document index
+/// and the witness its manifest pins) reads, from its first receipts, each family's fixing at
+/// its own instant: every open market of every witnessed family, at an hour no value of which
+/// the tape holds, reads its index's 60-second mean over [close - 60 s, close) at the places the
+/// family's settlements are written to. KXETHD, KXETH and the quarter-hour families name no
+/// relayed series; their witnessed settlements leave ETHUSD_RTI and the rest. The same tape read
+/// without the witness reads no fixing for any of them; a witness with one BRTI second changed
+/// leaves no BTC family a fixing.
+#[test]
+fn a_fresh_tape_reads_each_family_s_fixing_from_the_edition_s_witness() -> Result<(), String> {
+    let manifest = edition().join("manifest.json");
+    let opened = reading::semantic::native::open("system-one test", std::sync::Arc::new(|_| Err("inline archive".into())), Some(&manifest))?;
+    let one = fresh_tape(opened)?;
+    let lowered = one.lowered()?;
+    for (family, _, _, index, places) in WITNESSED {
+        let open = open_of(&lowered, family);
+        assert!(!open.is_empty(), "{family}: open markets lowered");
+        let expected = Some((index.to_owned(), Q::from_u64(60), b"start_closed_end_open".to_vec(), Q::from_u64(places)));
+        for claim in open {
+            assert!(fixing_of(claim) == expected, "{}: {index}'s 60-second mean at {places} places", claim.claim.code);
+            assert!(claim.observation_term.as_ref().is_some_and(|t| t.basis.is_some()), "{}: with evidence", claim.claim.code);
+        }
+    }
+
+    let without = fresh_tape(SystemOne::new("system-one test")?)?;
+    let lowered = without.lowered()?;
+    for (family, _, _, _, _) in WITNESSED {
+        assert!(open_of(&lowered, family).iter().all(|c| fixing_of(c).is_none()), "{family}: no fixing without the witness");
+    }
+
+    let witness = edition_witness()?;
+    let mut changed = reading::semantic::witness::Witness::read(&witness.bytes())?;
+    // 2026-12-16T15:59:30Z, inside the second witnessed window.
+    let second = 1_797_436_770i64;
+    for (_, id, first, values) in &mut changed.carried {
+        let held = i64::try_from(values.len()).map_err(|e| e.to_string())?;
+        if id == "BRTI" && *first <= second && second - *first < held {
+            let at = usize::try_from(second - *first).map_err(|e| e.to_string())?;
+            let value = values[at].as_ref().ok_or("a held second")?;
+            values[at] = Some(value.add(&Q::one()));
+        }
+    }
+    let mut one = SystemOne::new("system-one test")?;
+    one.witness(&changed)?;
+    let lowered = fresh_tape(one)?.lowered()?;
+    for family in ["KXBTCD", "KXBTC", "KXBTC15M"] {
+        assert!(open_of(&lowered, family).iter().all(|c| fixing_of(c).is_none()), "{family}: no fixing from a changed witness");
+    }
+    Ok(())
 }
 
 /// On the recorded hour, change one measured settlement into a word-only

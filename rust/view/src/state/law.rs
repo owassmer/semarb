@@ -187,7 +187,8 @@ pub struct CashLaw {
     pub(super) by_term: BTreeMap<u64, BTreeSet<String>>,
     pub(super) by_agreement: BTreeMap<Key, BTreeSet<String>>,
     pub(super) by_code: BTreeMap<Vec<u8>, BTreeSet<String>>,
-    /// Count of settlement claims received after `opening` with `applied_cash.is_none()`.
+    /// Count of settlement claims with `applied_cash.is_none()` that the opening does not
+    /// reflect: placed against it as a posting is, by receipt and the venue's instant.
     pub(super) unapplied_claims: u64,
     /// How many times the fold derived this state over the ledger because a step did not
     /// decide it. Its growth against the account's records is the law's cost.
@@ -688,18 +689,39 @@ impl CashLaw {
         }
     }
 
-    pub(super) fn refresh_unapplied_claims(&mut self, ledger: &AccountLedger) {
-        self.unapplied_claims = match self.opening {
-            Some(opening) => u64::try_from(
-                ledger
-                    .settlement_claims
-                    .values()
-                    .filter(|claim| claim.applied_cash.is_none() && claim.received_cut > opening)
-                    .count(),
-            )
-            .expect("claim count fits u64"),
-            None => 0,
+    /// A settlement the opening reflects is part of the opening, however late its record
+    /// arrives: a venue's history is read after its balances, and activity before custody
+    /// began is no condition of the account (ACCEPTANCE B2). Only a claim the opening does not
+    /// reflect, or that nothing places, waits for its cash.
+    pub(super) fn refresh_unapplied_claims(&mut self, ledger: &AccountLedger, clock: Option<ClockBound>) {
+        let Some(at) = self.opening.and_then(|opening| stated(opening, ledger)) else {
+            self.unapplied_claims = 0;
+            return;
         };
+        let bounds = ClockBounds::of(&at, clock);
+        let mut unapplied = 0_u64;
+        for claim in ledger.settlement_claims.values() {
+            if claim.applied_cash.is_some() {
+                continue;
+            }
+            let (placement, read) = place_bounded(
+                &super::Placeable {
+                    cut: claim.received_cut,
+                    booked: claim.effective_at.as_ref(),
+                    own: false,
+                },
+                &at,
+                &bounds,
+            );
+            if read {
+                self.clock_read = true;
+                self.clock = clock;
+            }
+            if placement != Placement::Within {
+                unapplied += 1;
+            }
+        }
+        self.unapplied_claims = unapplied;
     }
 
     pub(super) fn refresh_all_terms(&mut self, view: &View, ledger: &AccountLedger) {
@@ -720,7 +742,8 @@ impl CashLaw {
         for id in ids {
             self.refresh_posting(view, ledger, &id);
         }
-        self.refresh_unapplied_claims(ledger);
+        let (_, clock) = view.law_basis(&ledger.origin);
+        self.refresh_unapplied_claims(ledger, clock);
     }
 
     /// `O(1)` stepped verdict for every post-opening posting's term, uniqueness, and settlement
@@ -880,7 +903,12 @@ impl CashLaw {
 
     /// A statement of total cash received at `cut`, later than every record the state has read.
     /// False where the step does not decide the state and it is derived.
-    pub(super) fn statement_received(&mut self, ledger: &AccountLedger, cut: u64) -> bool {
+    pub(super) fn statement_received(
+        &mut self,
+        ledger: &AccountLedger,
+        cut: u64,
+        clock: Option<ClockBound>,
+    ) -> bool {
         let Some(counted) = self.seen.statements.checked_add(1) else {
             return false;
         };
@@ -913,7 +941,7 @@ impl CashLaw {
                 }
                 self.opening = Some(cut);
                 self.explained = Some(attested.total_cash.clone());
-                self.refresh_unapplied_claims(ledger);
+                self.refresh_unapplied_claims(ledger, clock);
                 true
             }
         }

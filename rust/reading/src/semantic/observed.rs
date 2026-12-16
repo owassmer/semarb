@@ -672,6 +672,11 @@ pub fn recognizes_tick(event: &Event) -> bool {
     tick_value(event).is_some()
 }
 
+/// Values publishers stated for whole seconds, recorded before the tape: each series by its
+/// publisher's code and its own identifier, from its first second, then one value, or none, for
+/// each second after it.
+pub type Carried = Vec<(String, String, i64, Vec<Option<Q>>)>;
+
 fn tick_value(event: &Event) -> Option<(&[u8], &str, i64, &Q)> {
     let Event::StreamTick { party, quantity, value, valid_at: Some(at), .. } = event else {
         return None;
@@ -690,6 +695,23 @@ fn tick_value(event: &Event) -> Option<(&[u8], &str, i64, &Q)> {
 }
 
 impl Observed {
+    /// Hold values recorded before the tape as the tape's own are held: the first stated for a
+    /// second is the one kept, whichever came first.
+    pub fn carry(&mut self, carried: &Carried) -> Result<(), String> {
+        for (publisher, id, first, values) in carried {
+            let series = Series { publisher: publisher.as_bytes().to_vec(), id: id.clone() };
+            let mut second = *first;
+            for value in values {
+                if let Some(value) = value {
+                    let ms = second.checked_mul(MS_PER_S).ok_or("a carried second past the clock")?;
+                    self.record(series.clone(), ms, value);
+                }
+                second = second.checked_add(1).ok_or("a carried second past the clock")?;
+            }
+        }
+        Ok(())
+    }
+
     /// The first value stated for each second is the one kept.
     pub fn tick(&mut self, event: &Event) {
         if let Some((publisher, id, ms, value)) = tick_value(event) {
