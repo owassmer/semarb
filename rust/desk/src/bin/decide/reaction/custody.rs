@@ -167,7 +167,11 @@ impl Handle {
         ack: GrantReady,
         orders: &Submitter,
     ) -> Result<Prepared, String> {
-        let super::Publication { cut, seq } = publication;
+        let super::Publication { cut, seq, payload } = publication;
+        if ack.binding.owner.run != self.feed.run() {
+            return Err("foreign policy writer".into());
+        }
+        ack.binding.verify(payload)?;
         if self.current.load(Ordering::Acquire) != seq {
             return Err("superseded custody sequence".into());
         }

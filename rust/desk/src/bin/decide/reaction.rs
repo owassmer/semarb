@@ -51,6 +51,7 @@ mod tests;
 struct Timing {
     newest_input_ns: u64,
     crossing_ns: u64,
+    crossing_wall_ns: u64,
     triggered_ns: u64,
     encoded_ns: u64,
     ipc_begin_ns: u64,
@@ -258,6 +259,7 @@ impl Offers {
             let (own, rest) = reads.split_at(packet.read_count);
             reads = rest;
             packet.timing.crossing_ns = trigger.crossing_ns;
+            packet.timing.crossing_wall_ns = trigger.crossing_wall_ns;
             packet.write(activation.seq, trigger.deadline_monotonic_ns, own);
             packet.timing.ipc_begin_ns = clock::now().monotonic_ns;
             let started = socket.start(std::mem::take(&mut packet.bytes), || {
@@ -565,7 +567,7 @@ impl Handle {
 
     /// Durable supersession revokes the previous grant even when preparing
     /// the replacement fails or the winning decision is to hold.
-    pub(super) fn recorded(&self, cut: u64, receipt: &str) -> Result<Publication, String> {
+    pub(super) fn recorded(&self, cut: u64, receipt: &str, payload: [u8; 32]) -> Result<Publication, String> {
         let ("recorded", value) = receipt.split_once(':').ok_or("missing decision receipt")? else {
             return Err("unexpected decision receipt".into());
         };
@@ -578,13 +580,14 @@ impl Handle {
                 (seq > previous).then_some(seq)
             })
             .map_err(|_| "conditional grant sequence did not advance")?;
-        Ok(Publication { cut, seq })
+        Ok(Publication { cut, seq, payload })
     }
 }
 
 /// The evidence prefix can be identical across successive custody grants.
 #[derive(Clone, Copy)]
 pub(super) struct Publication {
+    payload: [u8; 32],
     cut: u64,
     seq: u64,
 }

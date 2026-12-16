@@ -2015,22 +2015,14 @@ const SYSTEM_ONE: &str = "decide";
 
 /// Serialize the priced record by reference directly into the lane buffer.
 /// Keep canonical map order for byte-identical decision receipts.
-fn lane_request(cut: u64, decision: &Value) -> Result<Vec<u8>, String> {
-    #[derive(Serialize)]
-    struct Request<'a> {
-        cut: u64,
-        decision: &'a Value,
-        evidence_seqs: [u64; 0],
-        kind: &'static str,
-        schema: u16,
-    }
-    serde_json::to_vec(&Request {
-        cut,
-        decision,
-        evidence_seqs: [],
-        kind: "economic_decision",
-        schema: ECONOMIC_INLINE_SCHEMA,
-    }).map_err(|e| format!("encode decision: {e}"))
+fn lane_request(cut: u64, decision: &Value) -> Result<(Vec<u8>, [u8; 32]), String> {
+    let mut bytes = format!(r#"{{"cut":{cut},"decision":"#).into_bytes();
+    let start = bytes.len();
+    serde_json::to_writer(&mut bytes, decision).map_err(|e| format!("encode decision: {e}"))?;
+    let payload = tape::blob::sha256_bytes(&bytes[start..]);
+    write!(&mut bytes, r#","evidence_seqs":[],"kind":"economic_decision","schema":{ECONOMIC_INLINE_SCHEMA}}}"#)
+        .map_err(|e| format!("encode decision header: {e}"))?;
+    Ok((bytes, payload))
 }
 
 fn options(args: &[String]) -> Result<BTreeMap<String, String>, String> {
@@ -2152,7 +2144,7 @@ fn submitter_loop(
         let mut recorded_ledger = None;
         match job.made {
             Ok(made) => {
-                let request = lane_request(job.cut, &made.record)?;
+                let (request, payload) = lane_request(job.cut, &made.record)?;
                 let recording_started = tape::clock::now().monotonic_ns;
                 let recorded = decisions
                     .send_within(&request, job.timeout)
@@ -2164,7 +2156,7 @@ fn submitter_loop(
                 let mut unavailable = BTreeMap::new();
                 if let Ok(receipt) = &recorded {
                     if made.record.get("retain_grant") != Some(&Value::Bool(true)) {
-                        let publication = reactor.recorded(job.cut, receipt)?;
+                        let publication = reactor.recorded(job.cut, receipt, payload)?;
                         if made.requests.is_empty() {
                             published_ns = Some(tape::clock::now().monotonic_ns);
                         } else {
@@ -3877,7 +3869,7 @@ mod tests {
                             "decision": record,
                             "evidence_seqs": [],
                         });
-                        assert_eq!(lane_request(cut, &record)?, expected.to_string().as_bytes());
+                        assert_eq!(lane_request(cut, &record)?.0, expected.to_string().as_bytes());
                         let seed = job.seed.ok_or("missing handoff seed")?.finish();
                         assert_eq!(seed.source.chain, chain);
                         assert_eq!(seed.source.cut, cut);

@@ -88,6 +88,8 @@ pub struct Finding {
 pub struct Auditor {
     scan: TapeReader,
     build: Option<[u8; 32]>,
+    owner: Option<intake::execution::PolicyOwner>,
+    tape_digest: Option<[u8; 32]>,
     releases: Releases,
     replay: TapeReader,
     fold: Publisher,
@@ -144,6 +146,8 @@ impl Auditor {
         Ok(Self {
             scan: open()?,
             build: None,
+            owner: None,
+            tape_digest: None,
             releases: Releases::Single,
             replay: open()?,
             fold: Publisher::new(fold),
@@ -218,7 +222,18 @@ impl Auditor {
             else {
                 return Ok(None);
             };
-            if matches!(env.record, Record::Began { .. }) {
+            if self.tape_digest.is_none() {
+                let bytes = tape::record::encode_envelope(&env).map_err(|e| e.to_string())?;
+                self.tape_digest = Some(tape::blob::sha256_bytes(&bytes));
+            }
+            if let Record::Began { run_id, .. } = &env.record {
+                let began = match self.scan.custody_original_seq(env.seq).map_err(|e| e.to_string())? {
+                    Some(original) => original,
+                    None => env.seq,
+                };
+                self.owner = Some(intake::execution::PolicyOwner {
+                    run: *run_id, epoch: began.0, tape: self.tape_digest.ok_or("missing_tape_identity")?,
+                });
                 self.grants = crate::decisions::grants::Grants::default();
             }
             if matches!(env.record, Record::Began { .. } | Record::OrderOutcome { .. }) {
@@ -246,10 +261,14 @@ impl Auditor {
                 }
             }
             match &env.record {
-                Record::EconomicDecision { .. } => {
+                Record::EconomicDecision { payload, .. } => {
                     use crate::decisions::grants::PublicationChange;
                     match PublicationChange::read(&env.record)? {
-                        PublicationChange::Replace(grants) => self.grants = grants,
+                        PublicationChange::Replace(mut grants) => {
+                            let owner = self.owner.as_ref().ok_or("decision_before_run")?;
+                            grants.bind(owner, &self.grants, tape::blob::sha256_bytes(payload))?;
+                            self.grants = grants;
+                        }
                         PublicationChange::Retain { cut, chain } => {
                             if cut > env.seq.0 || hex(&self.chain_at(cut)?) != chain {
                                 return Err("invalid retained decision chain".into());

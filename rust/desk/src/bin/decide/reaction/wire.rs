@@ -21,6 +21,7 @@ struct Leg {
     deadline: u64,
     trigger: Option<(u64, u64)>,
     crossing_ns: u64,
+    crossing_wall_ns: u64,
     intent: Option<(u64, String, u64)>,
     receipt: Option<transport::Receipt>,
 }
@@ -123,10 +124,12 @@ impl Conversion {
         let mut emitted = 0;
         let mut latencies = Vec::new();
         let mut crossings = Vec::new();
+        let mut transmissions = Vec::new();
         for opportunity in self.opportunities.values() {
             let mut newest = None;
             let mut crossing = None;
             let mut last = None;
+            let mut last_tx = Some(0u64);
             let mut complete = true;
             let mut timely = true;
             for id in &opportunity.ids {
@@ -134,6 +137,15 @@ impl Conversion {
                 if leg.trigger.is_some() {
                     complete &= *crossing.get_or_insert(leg.crossing_ns) == leg.crossing_ns;
                 }
+                // The receipt may use application drain time where ingress
+                // stamping is unavailable. Keep this interval distinct from
+                // both monotonic flush time and raw hardware clock readings.
+                let elapsed = leg.receipt.as_ref()
+                    .and_then(|receipt| receipt.transmission.as_ref())
+                    .and_then(|tx| tx.software_wall_ns)
+                    .and_then(|end| end.checked_sub(leg.crossing_wall_ns))
+                    .filter(|_| leg.crossing_wall_ns != 0);
+                last_tx = last_tx.zip(elapsed).map(|(old, new)| old.max(new));
                 newest = newest.max(leg.trigger.map(|t| t.0));
                 match leg.flushed() {
                     Some((end, valid)) => {
@@ -151,29 +163,42 @@ impl Conversion {
             if complete {
                 if let (Some(input), Some(end), Some(start)) = (newest, last, crossing) {
                     crossings.push(end - start);
+                    transmissions.extend(last_tx);
                     emitted += usize::from(timely);
                     latencies.push(end - input);
                 }
             }
         }
-        crossings.sort_unstable();
-        let percentile = |permille: usize| {
-            (crossings.len() * permille).div_ceil(1000).checked_sub(1).map(|i| crossings[i])
+        let distribution = |values: &mut [u64]| {
+            values.sort_unstable();
+            let rank = |permille: usize| {
+                (values.len() * permille).div_ceil(1000).checked_sub(1).map(|i| values[i])
+            };
+            json!({"samples": values.len(), "p50":rank(500), "p99":rank(990),
+                "p999":rank(999), "max":values.last()})
         };
         latencies.sort_unstable();
         let rank = (latencies.len() * 999).div_ceil(1000);
         let p999 = rank.checked_sub(1).map(|i| latencies[i]);
+        let receipts = self.legs.values().filter_map(|leg| leg.receipt.as_ref());
+        let bytes = receipts.clone().filter_map(|receipt| receipt.transmission.as_ref());
+        let software = bytes.clone().filter(|tx| tx.software_wall_ns.is_some()).count();
+        let device = bytes.filter(|tx| tx.hardware_raw_ns.is_some()).count();
+        let attempted = receipts.count();
         json!({
-            "run":self.run, "qualified_alternatives":qualified, "dormant_alternatives":dormant,
+            "run":self.run,
+            "last_accepted_byte": {
+                "kernel_software_samples":software, "missing_software":attempted - software,
+                "device_raw_samples":device, "missing_device":attempted - device,
+            }, "qualified_alternatives":qualified, "dormant_alternatives":dormant,
             "displaced_active":self.displaced,"all_legs_flushed_in_time":emitted,
             "conversion":(qualified>0).then(|| format!("{emitted}/{qualified}")),
             "all_legs_flushed":latencies.len(),
             "intent_legs":self.legs.values().filter(|l| l.intent.is_some()).count(),
             "transport_legs":self.legs.values().filter(|l| l.receipt.is_some()).count(),
-            "crossing_to_last_flush_ns": {
-                "samples": crossings.len(), "p50": percentile(500), "p99": percentile(990),
-                "p999": percentile(999), "max": crossings.last(),
-            },
+            "crossing_to_last_flush_ns":distribution(&mut crossings),
+            "crossing_receipt_to_last_kernel_tx_ns":distribution(&mut transmissions),
+            "qualified_without_kernel_interval":qualified - transmissions.len(),
             "latest_input_to_last_flush_p999_ns":p999
         })
     }
@@ -188,6 +213,7 @@ enum Event {
         id: String,
         deadline: u64,
         crossing: u64,
+        crossing_wall: u64,
         input: u64,
         at: u64,
     },
@@ -231,12 +257,14 @@ impl Tracker {
                             id,
                             deadline,
                             crossing,
+                            crossing_wall,
                             input,
                             at,
                         } => {
                             if let Some(leg) = state.legs.get_mut(&id) {
                                 leg.deadline = leg.deadline.min(deadline);
                                 leg.crossing_ns = crossing;
+                                leg.crossing_wall_ns = crossing_wall;
                                 leg.trigger = Some((input, at));
                             }
                         }
@@ -301,6 +329,7 @@ impl Tracker {
             id: request.client_order_id.clone(),
             deadline: request.deadline_monotonic_ns,
             crossing: timing.crossing_ns,
+            crossing_wall: timing.crossing_wall_ns,
             input: timing.newest_input_ns,
             at: timing.triggered_ns,
         });
@@ -405,6 +434,7 @@ mod tests {
                 origin: "test".into(),
                 account: "acct".into(),
                 client_order_id: id.into(),
+                transmission: None,
                 write_start_monotonic_ns: 40,
                 write_end_monotonic_ns: 80,
                 write_outcome: outcome,
