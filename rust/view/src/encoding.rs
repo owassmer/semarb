@@ -1468,6 +1468,7 @@ choice!(Op {
     15 => PinListing { agreement, held },
     16 => OpenSet { origin, channel, path, stated, completes },
     17 => CatalogRetention { proof },
+    18 => HistoryCoverage { origin, through, pins },
 });
 choice!(Event {
     0 => ListingDeclared { listing, constituting_source, params, legs },

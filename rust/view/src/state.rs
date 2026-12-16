@@ -7257,6 +7257,7 @@ impl View {
     /// A run began or stopped: what the ledger held of the session goes. The market's half is
     /// [`crate::market::Market::retire_all`]; [`crate::Folded`] applies both.
     pub(crate) fn retire_session(&mut self, cut: u64) {
+        self.retire_coverage();
         self.depth_events.funding(cut);
         self.bindings = Default::default();
         self.funding_index.clear();

@@ -8,7 +8,7 @@
 //! remain on tape for the next start. The external checkpointer builds full
 //! checkpoints from the stored steps and these session bytes.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1022,46 +1022,23 @@ fn apply(
     outcome
 }
 
-/// Emit one public projection when the earliest complete inventory/history boundary
-/// advances. An unrelated packet never scans account history. The projection takes a new
-/// tape receipt in normal sequence, so an archive or a lagging catalog sees identical pins.
-#[derive(Default)]
-struct Retention {
-    sent: BTreeMap<String, u64>,
-}
-
-impl Retention {
-    fn after(&mut self, writer: &TapeWriter, publisher: &Publisher, row: &Published) -> Result<(), String> {
-        let mut changed = BTreeSet::new();
-        for op in &row.step.transition.ops {
-            if let view::Op::HistoryRevision { stream, .. } = op {
-                changed.insert(&stream.0);
-            } else if let view::Op::KeeperDelivery(delivery) = op {
-                changed.insert(&delivery.origin);
-            } else if let view::Op::Apply { event: view::Event::PositionEvidence {
-                origin, fact: view::PositionFact::Inventory { .. }, ..
-            }, .. } = op {
-                changed.insert(origin);
-            }
-        }
-        for origin in changed {
-            let Some(through) = publisher.fold().history_prefix(origin) else { continue };
-            if self.sent.get(origin).is_some_and(|sent| *sent >= through) {
-                continue;
-            }
+/// Publish a projection only for a walk the custody publisher just certified.
+/// Issuance is part of the chained step. No private account row enters the catalog.
+fn project_history(writer: &TapeWriter, publisher: &Publisher, row: &Published) -> Result<(), String> {
+    for op in &row.step.transition.ops {
+        if let view::Op::HistoryCoverage { origin, through, .. } = op {
             let proof = view::custody::CatalogRetention {
                 origin: origin.clone(),
-                through,
+                through: *through,
                 custody_cut: row.step.cut() + 1,
                 custody_chain: row.chain,
                 pins: publisher.view().retention_pins(origin),
             };
             writer.ingest(clock::now(), intake::pin::retention(&proof), tape::retention::StorageClass::Permanent)
                 .map_err(|e| format!("record custody history prefix for {origin}: {e}"))?;
-            self.sent.insert(origin.clone(), through);
         }
-        Ok(())
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1084,7 +1061,6 @@ fn follow_custody(
     // sockets (an RFQ's leg books) and what is told of the pools follows the tape as custody does,
     // never behind the exact fold.
     let mut pools = crate::pools::PoolWatch::default();
-    let mut retention = Retention::default();
     let answer_custody = |waiting: &mut Vec<Read>, publisher: &Publisher| {
         retry.set(false);
         // Only a dependency change schedules a proof refresh.
@@ -1139,7 +1115,7 @@ fn follow_custody(
         }
         ledger.changes.advance(publisher.view(), &published.step.transition);
         if live && !stop.is_stopped() {
-            retention.after(writer, publisher, &published)?;
+            project_history(writer, publisher, &published)?;
         }
         if live {
             if let Some(feed) = ledger.demand.get() {

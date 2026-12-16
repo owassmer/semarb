@@ -1282,12 +1282,18 @@ impl Fold {
     /// on `plane`, and every other receipt only advances its cut, so its steps keep the tape's
     /// sequence numbers.
     pub fn for_plane(mut self, plane: codec::Plane) -> Self {
-        self.session.plane = SessionPlane::of(plane);
-        if plane == codec::Plane::Catalog {
+        self.select_plane(SessionPlane::of(plane));
+        self
+    }
+
+    // Cold replay before the first checkpoint starts with the publisher's retention
+    // rule too. A carried session has no View from which to recover this setting.
+    fn select_plane(&mut self, plane: SessionPlane) {
+        self.session.plane = plane;
+        if plane == SessionPlane::Catalog {
             self.folded.view.follow_catalog();
         }
         self.restore_market_mode();
-        self
     }
 
     /// The one plane this fold reads, where it reads one ([`Self::for_plane`]): `None` for a fold
@@ -1365,8 +1371,7 @@ impl Fold {
 
     /// Read custody and catalog receipts, leaving market data to the cells.
     pub fn exact(mut self) -> Self {
-        self.session.plane = SessionPlane::Exact;
-        self.folded.market = view::Market::apart();
+        self.select_plane(SessionPlane::Exact);
         self
     }
 
@@ -1421,6 +1426,35 @@ impl Fold {
         self.folded.view.history_prefix(origin, |account, stream| {
             self.history.through(origin, account, stream)
         })
+    }
+
+    /// The custody publisher commits coverage in the receipt that established
+    /// it. A later projection can cite that exact step even after another walk.
+    fn issue_coverage(&mut self, cut: u64, stamp: Stamp) {
+        let mut changed = std::collections::BTreeSet::new();
+        for op in &self.ops {
+            if let Op::HistoryRevision { stream, .. } = op {
+                changed.insert(&stream.0);
+            } else if let Op::KeeperDelivery(delivery) = op {
+                changed.insert(&delivery.origin);
+            } else if let Op::Apply { event: Event::PositionEvidence {
+                origin, fact: view::PositionFact::Inventory { .. }, ..
+            }, .. } = op {
+                changed.insert(origin);
+            }
+        }
+        let mut issued = Vec::new();
+        for origin in changed {
+            if let Some(through) = self.history_prefix(origin) {
+                issued.push(Op::HistoryCoverage {
+                    origin: origin.clone(), through, pins: self.view().retention_digest(origin),
+                });
+            }
+        }
+        for op in issued {
+            self.folded.apply_op(cut, stamp, &op);
+            self.ops.push(op);
+        }
     }
 
     pub fn view(&self) -> &View {
@@ -1554,10 +1588,9 @@ impl Fold {
         let session = Session::decode(&mut input)?;
         let mut fold = if session.custody_only { Self::custody() } else { Self::new() };
         fold.blob_store = blobs;
-        fold.session.plane = session.plane;
+        fold.select_plane(session.plane);
         fold.session.standing = session.standing;
         fold.session.decoder = fold.session.fresh();
-        fold.restore_market_mode();
         Ok(fold)
     }
 
@@ -2579,6 +2612,9 @@ impl Fold {
             }
         }
 
+        if self.folded.view.is_custody_only() && decode_error.is_none() {
+            self.issue_coverage(cut, stamp);
+        }
         let mut transition = Transition { cut, stamp, ops: std::mem::take(&mut self.ops) };
         if session.plane.holds_market_apart() {
             crate::split::exact_only(&mut transition);

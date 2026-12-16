@@ -210,6 +210,7 @@ fn touched(view: &View, transition: &Transition) -> Touched {
             | Op::RetireSessionBooks
             | Op::Observation(..)
             | Op::DecisionReceipt { .. }
+            | Op::HistoryCoverage { .. }
             | Op::CatalogRetention { .. }
             | Op::PinListing { .. }
             | Op::OpenSet { .. } => continue,

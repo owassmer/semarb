@@ -234,6 +234,9 @@ pub enum Op {
     RetireKeeperStream { origin: String, stream: u64 },
     /// `View::record_keeper_delivery`.
     KeeperDelivery(Delivery),
+    /// Custody completed every required account walk. This step commits the
+    /// exclusive prefix and exact scoped keys before capture records their projection.
+    HistoryCoverage { origin: String, through: u64, pins: [u8; 32] },
     /// Apply a custody certificate before retiring catalog listings it covers.
     CatalogRetention { proof: Box<crate::custody::CatalogRetention> },
     /// `View::record_history_revision`: a completed walk or whole statement of an account's
@@ -284,6 +287,7 @@ impl Op {
             | Op::RetireKeeperStream { .. }
             | Op::KeeperDelivery(_)
             | Op::HistoryRevision { .. }
+            | Op::HistoryCoverage { .. }
             | Op::CatalogRetention { .. }
             | Op::PinListing { .. }
             | Op::OpenSet { .. } => None,
@@ -314,6 +318,7 @@ impl Op {
             | Op::RetireKeeperStream { .. }
             | Op::KeeperDelivery(_)
             | Op::HistoryRevision { .. }
+            | Op::HistoryCoverage { .. }
             | Op::CatalogRetention { .. }
             | Op::PinListing { .. }
             | Op::OpenSet { .. } => false,
@@ -394,6 +399,9 @@ impl View {
             Op::KeeperDelivery(delivery) => self.record_keeper_delivery(delivery.clone()),
             Op::HistoryRevision { stream, id, sources } => {
                 self.record_history_revision(stream.clone(), id.clone(), sources.clone())
+            }
+            Op::HistoryCoverage { origin, through, pins } => {
+                self.record_coverage(cut, origin, *through, *pins);
             }
             Op::CatalogRetention { proof } => {
                 self.advance(cut, stamp);

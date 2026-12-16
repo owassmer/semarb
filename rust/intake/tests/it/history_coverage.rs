@@ -96,7 +96,10 @@ fn trade(id: &str, intent: &str) -> serde_json::Value {
 }
 
 fn fold_with_sources() -> Fold {
-    let mut fold = Fold::declared().expect("checked-in declarations");
+    opened(Fold::declared().expect("checked-in declarations"))
+}
+
+fn opened(mut fold: Fold) -> Fold {
     fold.load_default_venue_terms()
         .expect("published declarations and retained source bytes");
     // Custody of the origin begins before anything the venue states for the account: its
@@ -140,6 +143,60 @@ fn opening(fold: &Fold) -> Option<u64> {
         .account("polymarket-us", "coverage-control", &codec::num::usd_asset())
         .expect("ledger");
     fold.view().opening(ledger)
+}
+
+#[test]
+fn retirement_requires_the_exact_completed_walk_and_its_pin_digest_across_restart() {
+    let mut fold = opened(Fold::declared_custody().unwrap().for_plane(intake::Plane::Custody));
+    let inventory = frame(
+        3, "polymarket-us", "rest/positions", Direction::In,
+        json!({"positions":{},"nextCursor":"","eof":true}),
+    );
+    for record in [inventory_request(2), inventory, request(4, 1, None), page(5, "next", false)] {
+        let step = fold.take(&record);
+        assert!(step.decode_error.is_none(), "{:?}", step.decode_error);
+        assert!(!step.transition.ops.iter().any(|op| matches!(op, view::Op::HistoryCoverage { .. })));
+    }
+    let mut bytes = Vec::new();
+    fold.snapshot(&mut bytes).unwrap();
+    let mut interrupted = Fold::resume(&bytes, None).unwrap();
+    let wrong = interrupted.take(&request(6, 2, Some("wrong-cursor")));
+    assert!(wrong.decode_error.is_some());
+    assert!(interrupted.history_prefix("polymarket-us").is_none());
+    assert!(fold.take(&request(6, 2, Some("next"))).decode_error.is_none());
+    let mut last = page(7, "", true);
+    if let Record::Frame { kind, .. } = &mut last.record {
+        *kind = codec::FRAME_KIND_HISTORY_COMPLETE;
+    }
+    let step = fold.take(&last);
+    assert!(step.decode_error.is_none(), "{:?}", step.decode_error);
+    let (origin, through, pins) = step.transition.ops.iter().find_map(|op| {
+        let view::Op::HistoryCoverage { origin, through, pins } = op else { return None };
+        Some((origin.clone(), *through, *pins))
+    }).expect("both native account walks completed");
+    assert_eq!(through, 2, "the inventory began before the history walk");
+    assert_eq!(pins, fold.view().retention_digest(&origin));
+    let proof = view::custody::CatalogRetention {
+        pins: fold.view().retention_pins(&origin), origin, through, custody_cut: 8, custody_chain: [3; 32],
+    };
+    bytes.clear();
+    fold.snapshot(&mut bytes).unwrap();
+    let mut resumed = Fold::resume(&bytes, None).unwrap();
+    let receipt = |at: u64, issue: &view::custody::CatalogRetention| Envelope {
+        seq: Seq(at), stamp: page(at, "", true).stamp, record: intake::pin::retention(issue),
+    };
+    let mut forged = proof.clone();
+    forged.through = proof.custody_cut;
+    assert!(resumed.take(&receipt(8, &forged)).decode_error.is_some());
+    forged = proof.clone();
+    forged.pins.push((b"polymarket-us market".to_vec(), b"not-recorded".to_vec()));
+    assert!(resumed.take(&receipt(9, &forged)).decode_error.is_some());
+    assert!(resumed.view().certified_through(&proof.origin).is_none());
+    let delivered = resumed.take(&receipt(10, &proof));
+    assert!(delivered.decode_error.is_none(), "{:?}", delivered.decode_error);
+    assert_eq!(resumed.view().certified_through(&proof.origin), Some(2));
+    assert!(resumed.view().check_issued(&proof).is_err());
+    assert!(resumed.take(&receipt(11, &proof)).decode_error.is_some());
 }
 
 #[test]

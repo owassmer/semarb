@@ -168,6 +168,9 @@ pub(crate) fn accept(
             let proof = decode_all::<view::custody::CatalogRetention>(payload)
                 .map_err(|err| format!("malformed retention proof: {err}"))?;
             folded.view.check_retention(env.seq.0, &proof).map_err(str::to_owned)?;
+            if folded.view.is_custody_only() {
+                folded.view.check_issued(&proof).map_err(str::to_owned)?;
+            }
             let op = Op::CatalogRetention { proof: Box::new(proof) };
             folded.apply_op(env.seq.0, stamp, &op);
             ops.push(op);

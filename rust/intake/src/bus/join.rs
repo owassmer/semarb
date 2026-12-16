@@ -191,10 +191,12 @@ fn common<'a>(catalog: &'a Step, custody: &Step) -> io::Result<Cow<'a, Step>> {
         }
         if matches!(
             op,
-            Op::Apply {
-                event: view::Event::AccountEvidence { .. } | view::Event::PositionEvidence { .. },
-                ..
-            }
+            Op::HistoryCoverage { .. }
+                | Op::Apply {
+                    event: view::Event::AccountEvidence { .. }
+                        | view::Event::PositionEvidence { .. },
+                    ..
+                }
         ) {
             joined.to_mut().transition.ops.push(op.clone());
         } else if !public.any(|kept| op == kept) {
@@ -411,6 +413,7 @@ impl Replica {
                 self.view()
                     .check_retention(step.cut(), proof)
                     .map_err(invalid)?;
+                self.view().check_issued(proof).map_err(invalid)?;
                 if proof.custody_chain != self.custody.chain_at(proof.custody_cut)? {
                     return Err(invalid("unlinked retirement certificate"));
                 }

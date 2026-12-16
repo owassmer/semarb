@@ -405,6 +405,7 @@ impl GuardBook {
                 | Op::RetireKeeperStream { .. }
                 | Op::KeeperDelivery(_)
                 | Op::HistoryRevision { .. }
+                | Op::HistoryCoverage { .. }
                 | Op::CatalogRetention { .. }
                 | Op::PinListing { .. }
                 | Op::OpenSet { .. } => {}

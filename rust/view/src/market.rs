@@ -972,6 +972,7 @@ impl Market {
             | Op::RetireKeeperStream { .. }
             | Op::KeeperDelivery(_)
             | Op::HistoryRevision { .. }
+            | Op::HistoryCoverage { .. }
             | Op::CatalogRetention { .. }
             | Op::PinListing { .. }
             | Op::OpenSet { .. } => {}
@@ -1508,6 +1509,7 @@ impl Folded {
             | Op::RetireKeeperStream { .. }
             | Op::KeeperDelivery(_)
             | Op::HistoryRevision { .. }
+            | Op::HistoryCoverage { .. }
             | Op::CatalogRetention { .. }
             | Op::PinListing { .. }
             | Op::OpenSet { .. } => return self.view.apply_op(cut, stamp, op),

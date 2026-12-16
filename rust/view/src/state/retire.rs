@@ -42,6 +42,10 @@ use crate::event::{scoped_key, Event};
 use crate::terms::VenueTermRule;
 use crate::custody::CatalogRetention;
 
+/// Each issued certificate is identified by the custody step that established it.
+/// A second walk can finish before the first certificate returns through the recorder.
+type Issued = BTreeMap<String, BTreeMap<u64, (u64, [u8; 32])>>;
+
 /// What retirement holds: the pinned, the ended not yet retired, and the retired.
 #[derive(Clone, Default)]
 pub(crate) struct Retirement {
@@ -58,6 +62,7 @@ pub(crate) struct Retirement {
     /// A catalog and its joined reader release private-origin endings only from the same proof.
     projected: bool,
     covered: BTreeMap<String, u64>,
+    issued: Issued,
     /// Both cursors are local to the current receipt. Checkpoints always resume
     /// at a later receipt and must never inherit either publisher's event cache.
     swept: u64,
@@ -68,7 +73,7 @@ pub(crate) struct Retirement {
     /// How many listings have retired since.
     retired_since_kept: u64,
 }
-crate::encoding::record!(Retirement { pinned, private, ended, waiting, projected, covered, retired, names_kept, retired_since_kept; derived swept, custody_receipt });
+crate::encoding::record!(Retirement { pinned, private, ended, waiting, projected, covered, issued, retired, names_kept, retired_since_kept; derived swept, custody_receipt });
 
 impl Retirement {
     pub(super) fn projects_catalog(&self) -> bool {
@@ -82,11 +87,15 @@ impl Retirement {
     /// Union only the private key projection. An ended contract must not have been
     /// retired in the catalog before the private history naming it was applied.
     pub(super) fn join_pins(&mut self, custody: Self) -> Result<(), &'static str> {
+        if self.covered != custody.covered {
+            return Err("catalog and custody cover different history prefixes");
+        }
         if !custody.pinned.is_disjoint(&self.retired) {
             return Err("custody names a retired catalog listing");
         }
         self.pinned.extend(custody.pinned);
         self.private = custody.private;
+        self.issued = custody.issued;
         Ok(())
     }
 
@@ -129,6 +138,45 @@ impl View {
             .cloned().collect()
     }
 
+    /// The digest is over canonical scoped key pairs, with their individual
+    /// field lengths, in the same order in which they are transmitted.
+    pub fn pin_digest<'a>(pins: impl IntoIterator<Item = &'a Key>) -> [u8; 32] {
+        use crate::encoding::Encoded;
+        use sha2::Digest;
+        let mut bytes = b"semarb/custody/retained-keys/1".to_vec();
+        for key in pins {
+            key.encode(&mut bytes);
+        }
+        sha2::Sha256::digest(bytes).into()
+    }
+
+    pub fn retention_digest(&self, origin: &str) -> [u8; 32] {
+        Self::pin_digest(self.retirement.pins()
+            .filter(|key| super::stored::registry_belongs_to(&key.0, origin)))
+    }
+
+    pub(crate) fn record_coverage(&mut self, cut: u64, origin: &str, through: u64, digest: [u8; 32]) {
+        self.retirement.issued.entry(origin.to_owned()).or_default()
+            .insert(cut + 1, (through, digest));
+    }
+
+    pub(super) fn retire_coverage(&mut self) {
+        self.retirement.issued.clear();
+    }
+
+    /// The custody publisher and decision join both hold the issuing step.
+    /// A valid chain beside an invented prefix or key set is insufficient.
+    pub fn check_issued(&self, proof: &CatalogRetention) -> Result<(), &'static str> {
+        let Some(&(through, digest)) = self.retirement.issued.get(&proof.origin)
+            .and_then(|issued| issued.get(&proof.custody_cut)) else {
+                return Err("no custody walk completed at the cited prefix");
+            };
+        if proof.through != through || Self::pin_digest(&proof.pins) != digest {
+            return Err("custody retention differs from the completed walks");
+        }
+        Ok(())
+    }
+
     pub fn check_retention(&self, cut: u64, proof: &CatalogRetention) -> Result<(), &'static str> {
         if proof.origin.is_empty() || proof.through == 0 || proof.through > proof.custody_cut
             || proof.custody_cut > cut || self.certified_through(&proof.origin).is_some_and(|seen| proof.through <= seen)
@@ -152,6 +200,12 @@ impl View {
     }
 
     pub(crate) fn apply_retention(&mut self, cut: u64, proof: &CatalogRetention) {
+        if let Some(issued) = self.retirement.issued.get_mut(&proof.origin) {
+            issued.retain(|&cut, _| cut > proof.custody_cut);
+            if issued.is_empty() {
+                self.retirement.issued.remove(&proof.origin);
+            }
+        }
         self.retirement.pinned.extend(proof.pins.iter().cloned());
         self.retirement.covered.insert(proof.origin.clone(), proof.through);
         // Install all pins before looking at even the first queued ending. An ending
@@ -366,7 +420,9 @@ impl View {
                 through = through.min(delivery.window.request.seq);
             }
         }
-        (through != 0 && self.certified_through(origin).is_none_or(|seen| through > seen)).then_some(through)
+        let pending = self.retirement.issued.get(origin).and_then(|issued| issued.last_key_value());
+        (through != 0 && self.certified_through(origin).is_none_or(|seen| through > seen)
+            && pending.is_none_or(|(_, (issued, _))| through > *issued)).then_some(through)
     }
 
     fn accounts_stated(&self, origin: &str) -> bool {
@@ -704,11 +760,16 @@ mod tests {
         let mut omitted = proof.clone();
         omitted.pins.pop().unwrap();
         assert!(joined.check_retention(9, &omitted).is_err());
+        let earlier = custody.view.clone();
         for state in [&mut catalog, &mut custody, &mut joined] {
             state.check_retention(9, &proof).unwrap();
             state.apply_op(9, stamp(9), &Op::CatalogRetention { proof: Box::new(proof.clone()) });
         }
         assert_eq!(census(&joined, "ended_listings_waiting"), 0);
+        assert!(matches!(
+            View::from_planes(catalog.view.clone(), earlier, joined.joint_outcomes().unwrap()),
+            Err("catalog and custody cover different history prefixes")
+        ));
         compare(&catalog, &custody, &joined);
     }
 
