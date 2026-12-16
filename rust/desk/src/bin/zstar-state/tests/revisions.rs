@@ -154,6 +154,8 @@ fn claim_withdrawal_preserves_the_other_lessons_of_the_same_receipt() -> Test<()
     let mut train = options(&root, &reader, "train", first);
     train.through = Some(first + 2);
     train.batch = 1024;
+    let architecture = train.architecture;
+    let rates = train.rates;
     replay::run(train)?;
     let trained: Value = serde_json::from_slice(&fs::read(root.join("train.json"))?)?;
     assert_eq!(trained["refit_after_withdrawal"], true);
@@ -163,6 +165,91 @@ fn claim_withdrawal_preserves_the_other_lessons_of_the_same_receipt() -> Test<()
         set.extent().rows - set.withdrawals()?
     );
     assert_eq!(trained["targets"], report["targets"]);
+
+    // The earlier fit must still see both labels. A resume past the
+    // correction cannot inherit the earlier gradient or Adam moments.
+    use crate::fit::{self, FitOptions, Split};
+    let fit_segment = |name: &str, segments, resume| -> Test<Value> {
+        let report = root.join(format!("{name}.json"));
+        fit::run(FitOptions {
+            rows: set_path.clone(),
+            reader: reader.clone(),
+            checkpoint: root.join(format!("{name}.pack")),
+            report: report.clone(),
+            device: "flex".into(),
+            train: Split::Segments(segments),
+            readings: None,
+            epochs: 1,
+            batch: 1024,
+            rates,
+            resume,
+            architecture,
+        })?;
+        Ok(serde_json::from_slice(&fs::read(report)?)?)
+    };
+    let prefix = fit_segment("prefix", 1, None)?;
+    assert_eq!(set.boundary(0)?.through, first);
+    assert_eq!(prefix["trained_through"], first);
+    assert_eq!(prefix["training_examples"], complete.len());
+    assert_eq!(prefix["model_invalidated_at"], first + 2);
+
+    // Examples inherit a checkpoint's recall, filters and coder even
+    // when the optimizer starts fresh. Check both sides of the dispute.
+    for (name, end, corrected) in [("before", first + 1, false), ("after", first + 3, true)] {
+        let path = root.join(name);
+        let mut recode = options(&root, &reader, name, first);
+        recode.reads = None;
+        recode.end = Some(end);
+        recode.rows = Some((path.clone(), 1));
+        recode.resume = Some(root.join("prefix.pack"));
+        replay::run(recode)?;
+        let coded = dataset::Reader::open(&path)?;
+        let status: Value = serde_json::from_slice(&fs::read(root.join(format!("{name}.json")))?)?;
+        if corrected {
+            assert_eq!(status["recoded_after_withdrawal_at"], first + 2);
+            assert_eq!(coded.origin(), set.origin());
+            assert_eq!(lesson_ids(&coded, end)?, kept);
+            // Every sealed example and the completion statement must
+            // match an independent run that never loaded the revoked fit.
+            for entry in fs::read_dir(&set_path)? {
+                let source = entry?;
+                assert_eq!(
+                    fs::read(source.path())?,
+                    fs::read(path.join(source.file_name()))?
+                );
+            }
+        } else {
+            assert!(status["recoded_after_withdrawal_at"].is_null());
+            assert_eq!(coded.origin().through, Some(first));
+            assert_eq!(
+                serde_json::to_value(coded.origin().checkpoint)?,
+                prefix["checkpoint_sha256"]
+            );
+            assert_eq!(lesson_ids(&coded, end)?, complete);
+        }
+    }
+    let refit = fit_segment(
+        "refit",
+        set.extent().segments,
+        Some(root.join("prefix.pack")),
+    )?;
+    assert_eq!(refit["fit"]["retrained_after_withdrawal"], first);
+    assert_eq!(refit["refit_after_withdrawal"], true);
+    assert!(refit["model_invalidated_at"].is_null());
+    assert_eq!(refit["steps"], 1);
+    for field in [
+        "training_examples",
+        "trained_through",
+        "prefix_sha256",
+        "training_loss_last",
+        "learned_timescales_s",
+        "learned_tail_df",
+    ] {
+        assert_eq!(
+            refit[field], trained[field],
+            "clean refit differs on {field}"
+        );
+    }
     fs::remove_dir_all(root)?;
     Ok(())
 }

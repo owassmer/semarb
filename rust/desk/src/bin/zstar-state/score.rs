@@ -266,6 +266,10 @@ pub struct Report {
     pub withdrawn_rows: u64,
     pub withdrawn_claims: u64,
     pub refit_after_withdrawal: bool,
+    /// The receipt requiring examples to be coded again from the clean origin.
+    pub recoded_after_withdrawal_at: Option<u64>,
+    /// Held-out questions that opened after a training label was withdrawn.
+    pub withheld_after_withdrawal: u64,
     pub model_invalidated_at: Option<u64>,
     /// `examples`: the sealed segments and the rows of the set this run has written.
     pub rows: Option<(u64, u64)>,

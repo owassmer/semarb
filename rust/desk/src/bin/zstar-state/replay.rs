@@ -9,6 +9,8 @@ use intake::bus::{Receipt, Replica};
 use latent::world::{Basis, Intervention};
 #[path = "actions.rs"]
 mod actions;
+#[path = "origin.rs"]
+mod origin;
 use exact::name::Agreement;
 use exact::num::{Sign, Q};
 use latent::world::dataset::{self, Reference};
@@ -1373,7 +1375,7 @@ pub(super) fn run(options: Options) -> Result<(), String> {
     Ok(())
 }
 
-fn pass(options: Options, refit: Option<Refit>) -> Result<Option<(Options, Refit)>, String> {
+fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, Refit)>, String> {
     let device = device(&options.device)?;
     let prior = match &options.prior {
         Some(cfg) => {
@@ -1392,6 +1394,23 @@ fn pass(options: Options, refit: Option<Refit>) -> Result<Option<(Options, Refit
         prior_sha256: prior_digest,
         ..Report::default()
     };
+    // The tape is read as its published steps, from a store of it whose records this build reads
+    // (`intake::ops::Steps`): one decode, made by the process that held the bytes, for every
+    // reader of history. A tape with none is refused, with why each store it holds was passed over.
+    let found = intake::ops::Steps::open(&options.tape).map_err(|e| e.to_string())?;
+    let Some(mut steps) = found.steps else {
+        let passed: Vec<String> = found
+            .passed
+            .iter()
+            .map(|(dir, why)| format!("{}: {why}", dir.display()))
+            .collect();
+        return Err(format!(
+            "{} has no ops store whose records this build reads ({}); write one at this build with ops_archive",
+            options.tape.display(),
+            passed.join("; ")
+        ));
+    };
+    let mut support = None;
     let resume = if options.through.is_some() || options.rows.is_some() {
         options.resume.as_ref()
     } else {
@@ -1414,7 +1433,15 @@ fn pass(options: Options, refit: Option<Refit>) -> Result<Option<(Options, Refit
             report.prefix_sha256 = Some(trainer.lineage().prefix);
             report.steps = trainer.lineage().steps;
         }
-        if refit.as_ref().is_some_and(|changes| changes.inherited(c)) {
+        if options.rows.is_some() {
+            let checked = origin::Support::read(steps.dir(), trainer.lineage(), options.end)?;
+            options.end = Some(checked.through);
+            report.recoded_after_withdrawal_at = checked.revised_at;
+            support = Some(checked);
+        }
+        if report.recoded_after_withdrawal_at.is_some()
+            || refit.as_ref().is_some_and(|changes| changes.inherited(c))
+        {
             resumed = None;
             let mut fresh = Trainer::new(&options.reader, device, trainer.lineage().architecture)?;
             fresh.set_prior(prior_digest);
@@ -1477,22 +1504,6 @@ fn pass(options: Options, refit: Option<Refit>) -> Result<Option<(Options, Refit
         }
     } else {
         Engine::Direct(Box::new(model))
-    };
-    // The tape is read as its published steps, from a store of it whose records this build reads
-    // (`intake::ops::Steps`): one decode, made by the process that held the bytes, for every
-    // reader of history. A tape with none is refused, with why each store it holds was passed over.
-    let found = intake::ops::Steps::open(&options.tape).map_err(|e| e.to_string())?;
-    let Some(mut steps) = found.steps else {
-        let passed: Vec<String> = found
-            .passed
-            .iter()
-            .map(|(dir, why)| format!("{}: {why}", dir.display()))
-            .collect();
-        return Err(format!(
-            "{} has no ops store whose records this build reads ({}); write one at this build with ops_archive",
-            options.tape.display(),
-            passed.join("; ")
-        ));
     };
     let blobs = TapeReader::open(&options.tape)
         .map_err(|e| e.to_string())?
@@ -1722,6 +1733,16 @@ fn pass(options: Options, refit: Option<Refit>) -> Result<Option<(Options, Refit
     let end = run.report.last_seq.ok_or("a recording of no records")?;
     if previous.is_some_and(|trained| trained >= end) {
         return Err("checkpoint is not before the tape's end".into());
+    }
+    if let Some(support) = support {
+        let revised_at = run
+            .removed
+            .values()
+            .filter_map(|&(first, at)| (first <= support.trained && support.trained < at).then_some(at))
+            .min();
+        if (end, prefix, revised_at) != (support.through, support.prefix, support.revised_at) {
+            return Err("checkpoint evidence changed while coding examples".into());
+        }
     }
     run.interrupt(end)?;
     if let Some(sampler) = &run.sampler {

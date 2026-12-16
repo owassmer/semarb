@@ -1524,10 +1524,17 @@ impl Reader {
     }
     /// An inherited checkpoint that learned a subsequently withdrawn label
     /// requires a new fit from an unaffected ancestor.
-    pub fn revises(&self, trained: u64, through: u64) -> bool {
+    pub fn first_revision(&self, trained: u64) -> Option<u64> {
         self.withdrawn
             .values()
-            .any(|w| w.usable <= trained && trained < w.at && w.at <= through)
+            .filter(|w| w.usable <= trained && trained < w.at)
+            .map(|w| w.at)
+            .min()
+    }
+
+    /// Whether a correction had arrived by the requested training cut.
+    pub fn revises(&self, trained: u64, through: u64) -> bool {
+        self.first_revision(trained).is_some_and(|at| at <= through)
     }
 
     /// Physical rows removed by recorded corrections.
@@ -2171,6 +2178,9 @@ mod tests {
         assert!(matches!(kept[0].example.target, Target::Fill { .. }));
         assert_eq!(kept[0].table, *reference);
         assert_eq!(after.segment(2).unwrap()[0].example.usable, 13);
+        assert_eq!(after.first_revision(11), Some(12));
+        assert_eq!(after.first_revision(12), Some(14));
+        assert_eq!(after.first_revision(14), None);
         assert!(after.revises(11, 12));
         assert!(!after.revises(8, 14));
         assert!(!after.revises(11, 11));

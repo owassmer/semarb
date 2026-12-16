@@ -267,8 +267,12 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
     }
     let boundary = set.boundary(train_segments - 1)?.clone();
     let through = boundary.through;
+    if set.origin().through.is_some_and(|cut| set.revises(cut, through)) {
+        return Err("example features depend on a withdrawn label, recode from the tape".into());
+    }
     let device = device(&options.device)?;
     let mut resumed = None;
+    let mut refit_after_withdrawal = false;
     let mut trainer = match &options.resume {
         Some(checkpoint) => {
             let (trainer, digest) = Trainer::resume(&options.reader, device.clone(), checkpoint)?;
@@ -281,6 +285,7 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
             if set.revises(cut, through) {
                 // No subtraction of a loss can undo all subsequent Adam steps.
                 // Retain the architecture and prior, relearn from the clean origin.
+                refit_after_withdrawal = true;
                 split["retrained_after_withdrawal"] = json!(cut);
                 let mut fresh = Trainer::new(&options.reader, device, lineage.architecture)?;
                 fresh.set_prior(lineage.prior);
@@ -314,11 +319,16 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
     let mut report = Report {
         rows: Some((segments, set.extent().rows)),
         withdrawn_rows: set.withdrawals()?,
+        refit_after_withdrawal,
+        model_invalidated_at: set.first_revision(through),
         ..Report::default()
     };
     // Every held-out row scored by the weights before any step, as the trained weights score
     // them after: what training is measured against, on the same rows.
-    let mut before = Report::default();
+    let mut before = Report {
+        model_invalidated_at: report.model_invalidated_at,
+        ..Report::default()
+    };
     score_held_out(&trainer, &set, &options, train_segments, through, &mut before)?;
     progress(&before)?;
     let started = Instant::now();
@@ -464,6 +474,13 @@ fn score_held_out(
             // took it.
             if issued <= through {
                 report.overlap_with_training += 1;
+                continue;
+            }
+            // A later settlement may still answer a question issued on
+            // supported weights. No new question can be issued after the
+            // model loses its training support, just as on the live spool.
+            if report.model_invalidated_at.is_some_and(|at| issued >= at) {
+                report.withheld_after_withdrawal += 1;
                 continue;
             }
             match target {
