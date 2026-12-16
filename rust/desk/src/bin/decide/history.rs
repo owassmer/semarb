@@ -51,7 +51,7 @@ struct History<'a> {
 
 impl History<'_> {
     fn apply(&mut self, row: &Published) -> Result<(), String> {
-        let mut applied = Applied {
+        let applied = Applied {
             receipt: row.step.receipt.clone(),
             outcome: self
                 .replica
@@ -59,12 +59,7 @@ impl History<'_> {
                 .map_err(|e| format!("replica diverged: {e:?}"))?,
             chain: row.chain,
         };
-        if self.tally.s1_deferred_mode {
-            self.tally.step_published(&mut applied, self.replica.folded())?;
-        } else {
-            self.tally
-                .step(&applied.receipt, self.replica.folded(), &applied.outcome)?;
-        }
+        self.tally.step_published(&applied, self.replica.folded())?;
         *self.chain = row.chain;
         Ok(())
     }

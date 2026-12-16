@@ -4,26 +4,10 @@
 //! `decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD]`
 //! `decide replay --tape TAPE`
 //!
-//! A decision is a pure function of the tape up to its cut: the view there, System One's fold of
-//! every event through it, the bus chain through it, and the desk's own decisions recorded before
-//! it. At the cut it lowers System One (`reading::semantic::live::SystemOne::lowered`): its
-//! certified factors are which joint resolutions claims admit (`Γ`) and which claims one scope
-//! holds, and its credal factors are laws of `K` at the counts they rest on. On those it builds
-//! every scope's menu of venue-legal acts on the funded pools (`desk::outcome::menu::Scoped`) and
-//! the joint factored problem (`desk::outcome::joint`), and decides against holding. Every decision is recorded, holding included, as an `EconomicDecision` on the decision
-//! lane; an act sends each of its orders on capture's submission socket, citing the decision by its
-//! menu, its column, the chain and the cut.
-//!
-//! `live` follows capture's ring with its own replica, rebuilding it from the tape after a gap,
-//! and decides at each cut it has caught up to. The path from the ring to its view applies each
-//! step and nothing else. Everything counted beside the view (System One's fold, the orders
-//! markout issues and labels, the fill and reward counts) runs on a thread of its own with its
-//! own follower and replica, and hands over evidence when a decision wants it; every decision
-//! records the cut its evidence was read at, the stretches the tally did not cover, and a digest
-//! of the counts, which `replay` recounts from the tape and holds to the record. `shadow` folds a recorded tape and decides as often
-//! as deciding takes, writing what it would have done to the report and sending nothing; with
-//! `--from` it decides at no record before that one, and with `--until` it stops there. `replay`
-//! re-runs the decision at every recorded decision's cut and holds its bytes to the record's.
+//! Live valuation reads the catalog publication paired with its receipt
+//! prefix, the current independent market read and the funded ledger. Only
+//! replay and tape-order shadow rebuild System One. Replay checks each issued
+//! decision in receipt and WAL order, including multiple reads at one cut.
 //!
 //! Keep the observed equity series out of valuation. Only binding resource
 //! constraints with checked prices can enter the opportunity cost of capital.
@@ -57,7 +41,7 @@ use reading::outcome::Compiler;
 use reading::semantic::{
     egraph::LoweredJointRelation,
     publication::{Delta, Publication, Totals},
-    live::{SystemOne, TermClock},
+    live::TermClock,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -89,6 +73,9 @@ mod handoff;
 mod market;
 #[path = "decide/reaction.rs"]
 mod reaction;
+#[path = "decide/semantics.rs"]
+mod semantics;
+use semantics::Meaning;
 
 /// Match `capture`'s multi-threaded allocator so `decide live`'s 3 threads (Ring-Tip, Decider,
 /// Tally) free across threads without glibc arena retention (~40% lower RSS on live tapes).
@@ -342,14 +329,6 @@ fn ratio(q: &Q) -> String {
     format_ratio(q)
 }
 
-/// Semantic receipts folded at their own cuts and exposed together at this frontier.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct S1Batch {
-    from: u64,
-    to: u64,
-    at_cut: u64,
-}
-
 /// Persisted empirical `fills` + `rewards` state carried across restarts and releases so a
 /// fresh tape starts warm with real observed arrival-fill and retention counts while keeping
 /// exact SHA-256 provenance (`evidence.seed`) for deterministic `decide replay`.
@@ -575,8 +554,7 @@ struct EvidenceRef<'a> {
     market: Option<market::Read>,
     cut: u64,
     gaps: &'a [(u64, u64)],
-    s1_deferred_mode: bool,
-    s1_deferred: &'a [S1Batch],
+    semantic_next: u64,
     seed_digest: Option<[u8; 32]>,
     lowered: &'a Arc<LoweredJointRelation>,
     semantic_delta: &'a Delta,
@@ -599,8 +577,7 @@ impl Evidence {
             market: None,
             cut: self.cut,
             gaps: &self.gaps,
-            s1_deferred_mode: self.s1_deferred_mode,
-            s1_deferred: &self.s1_deferred,
+            semantic_next: self.semantic_next,
             seed_digest: self.seed_digest,
             lowered: &self.lowered,
             semantic_delta: &self.semantic_delta,
@@ -845,8 +822,7 @@ fn prepare_at(
         "cut": evidence.cut,
         "gaps": evidence.gaps,
         "counts": hex(&evidence.digest),
-        "s1_mode": if evidence.s1_deferred_mode { "deferred" } else { "sync" },
-        "s1_deferred": evidence.s1_deferred,
+        "semantic_next": evidence.semantic_next,
         "seed": evidence.seed_digest.map(|d| hex(&d)),
     });
     if let Some(read) = evidence.market {
@@ -1662,8 +1638,7 @@ struct Evidence {
     cut: u64,
     /// Ring ranges recovered from durable history, without dropping their evidence.
     gaps: Vec<(u64, u64)>,
-    s1_deferred_mode: bool,
-    s1_deferred: Vec<S1Batch>,
+    semantic_next: u64,
     seed_digest: Option<[u8; 32]>,
     lowered: Arc<LoweredJointRelation>,
     semantic_delta: Arc<Delta>,
@@ -1695,26 +1670,19 @@ struct Checkpoint {
     full_observations: bool,
 }
 
-/// Everything that is counted beside the view: System One's incremental fold, the observation
-/// head over published fixing series, the markout fold (at measured arrival delays only), the
-/// size-octave marginal + settlement-conditioned fill counts, and resting-quote reward counts.
+/// The meaning fence, path-dependent observations and custody attribution
+/// paired with the local ledger. A market-only read reuses the same fence.
 struct Tally {
     reset_market: bool,
-    one: SystemOne,
-    kept: Option<Publication>,
+    meaning: Meaning,
+    semantic_next: u64,
     obs: ObservationHead,
     panel: Markout,
     fills: Fills,
     rewards: Rewards,
     sleeves: SleeveLedger,
     gaps: Vec<(u64, u64)>,
-    // Only publication is deferred. A live gap adds one range regardless
-    // of its length. Replay also splits at each recorded batch boundary.
-    s1_deferred_mode: bool,
-    semantic_ranges: VecDeque<(u64, u64)>,
-    replay_ends: std::collections::BTreeSet<u64>,
     term_clock: TermClock,
-    s1_deferred: Vec<S1Batch>,
     seed_digest: Option<[u8; 32]>,
     first_ns: u64,
     through_ns: u64,
@@ -1725,11 +1693,15 @@ struct Tally {
 }
 
 impl Tally {
-    fn with_s1_mode(s1_deferred_mode: bool, bodies: reading::corpus::Bodies) -> Result<Self, String> {
+    fn reconstruct(bodies: reading::corpus::Bodies) -> Result<Self, String> {
+        Self::new(Meaning::reconstruct(bodies)?)
+    }
+
+    fn new(meaning: Meaning) -> Result<Self, String> {
         Ok(Self {
             reset_market: true,
-            one: SystemOne::new(SYSTEM_ONE)?.with_bodies(bodies),
-            kept: None,
+            meaning,
+            semantic_next: 0,
             obs: ObservationHead::new(&source_risk(1)),
             // Only issue counterfactual orders on routes with a measured delay, at that arrival
             // horizon alone (zero wasted burst work before latency reports arrive).
@@ -1741,11 +1713,7 @@ impl Tally {
             rewards: Rewards::default(),
             sleeves: SleeveLedger::new(),
             gaps: Vec::new(),
-            s1_deferred_mode,
-            semantic_ranges: VecDeque::new(),
-            replay_ends: Default::default(),
             term_clock: TermClock::default(),
-            s1_deferred: Vec::new(),
             seed_digest: None,
             first_ns: 0,
             through_ns: 0,
@@ -1757,7 +1725,7 @@ impl Tally {
 
     /// A previous recording seeds the new one. On restart verify the original
     /// parent, recording span and publisher chain before accepting measurements.
-    fn step_published(&mut self, applied: &mut intake::bus::Applied, view: &Folded) -> Result<(), String> {
+    fn step_published(&mut self, applied: &intake::bus::Applied, view: &Folded) -> Result<(), String> {
         if self.cut == 0 {
             if let Some(checkpoint) = self.checkpoint.take() {
                 let Checkpoint { path, seed, .. } = &checkpoint;
@@ -1783,7 +1751,13 @@ impl Tally {
                 }
             }
         }
-        self.step_live(&applied.receipt, view, &mut applied.outcome)?;
+        self.step(&applied.receipt, view, &applied.outcome)?;
+        if let Meaning::Catalog(subscription) = &mut self.meaning {
+            if view.cut_u64() != self.cut {
+                return Err(format!("ledger at {}, evidence at {}", view.cut_u64(), self.cut));
+            }
+            subscription.observe(self.cut, applied.chain);
+        }
         if self.checkpoint.as_ref().is_some_and(|c| c.seed.source.cut <= self.cut) {
             let Checkpoint { seed, full_observations, .. } =
                 self.checkpoint.take().ok_or("missing checkpoint")?;
@@ -1814,46 +1788,29 @@ impl Tally {
         Ok(())
     }
 
-    /// Take one step synchronously (used by `shadow` and synchronous `replay`).
     fn step(
         &mut self,
         receipt: &intake::bus::Receipt,
         view: &Folded,
         step: &intake::FoldOutcome,
     ) -> Result<(), String> {
-        let crossed = self.term_clock.receipt(step.stamp.wall_ns, &step.events);
-        if crossed || step.events.iter().any(semantic_event) {
-            self.apply_semantics(view, &step.events)?;
-        }
-        self.step_fast_only(receipt, view, step)
-    }
-
-    fn apply_semantics(&mut self, view: &View, events: &[view::Event]) -> Result<(), String> {
-        self.one.apply_transition(view, events)
-    }
-
-    fn step_live(
-        &mut self,
-        receipt: &intake::bus::Receipt,
-        view: &Folded,
-        step: &mut intake::FoldOutcome,
-    ) -> Result<(), String> {
         self.step_fast_only(receipt, view, step)?;
         let crossed = self.term_clock.receipt(step.stamp.wall_ns, &step.events);
         if crossed || step.events.iter().any(semantic_event) {
-            // The replica has applied every op of this receipt and no later
-            // receipt. Consume its governing state before the next poll.
-            if view.cut_u64() != self.cut {
-                return Err(format!("semantic view at {}, evidence at {}", view.cut_u64(), self.cut));
-            }
-            step.events.retain(semantic_event);
-            self.apply_semantics(view, &step.events)?;
-            match self.semantic_ranges.back_mut() {
-                Some((_, end)) if !self.replay_ends.contains(end) => *end = step.cut,
-                _ => self.semantic_ranges.push_back((step.cut, step.cut)),
-            }
+            self.semantic_next = self.cut;
+        }
+        if let Meaning::Reconstruct { reader, .. } = &mut self.meaning {
+            // Independent cold authority, including empty-event clock crossings.
+            reader.apply_transition(view, &step.events)?;
         }
         Ok(())
+    }
+
+    fn semantics_ready(&mut self, covered: u64) -> Result<bool, String> {
+        match &mut self.meaning {
+            Meaning::Catalog(subscription) => subscription.ready(self.semantic_next, covered),
+            Meaning::Reconstruct { .. } => Ok(true),
+        }
     }
 
     fn step_fast_only(
@@ -1896,46 +1853,17 @@ impl Tally {
         Ok(())
     }
 
-    fn publish_semantics(&mut self, view: &View) -> Result<(), String> {
-        if let Some(&(from, to)) = self.semantic_ranges.front() {
-            self.replay_s1_batch(view, &S1Batch { from, to, at_cut: view.cut_u64() })?;
-        }
-        Ok(())
-    }
-
-    fn replay_s1_batch(&mut self, view: &View, batch: &S1Batch) -> Result<(), String> {
-        if batch.at_cut != view.cut_u64() || batch.to >= batch.at_cut
-            || self.semantic_ranges.front() != Some(&(batch.from, batch.to))
-        {
-            return Err("semantic batch differs from witnessed receipt range or frontier".into());
-        }
-        self.semantic_ranges.pop_front();
-        self.replay_ends.remove(&batch.to);
-        self.s1_deferred.push(batch.clone());
-        Ok(())
-    }
-
-    fn refresh_lowered(&mut self) -> Result<(), String> {
-        if let Some((seq, _)) = self.semantic_ranges.front() {
-            return Err(format!("semantic receipt {seq} still pending at valuation cut {}", self.cut));
-        }
-        match &mut self.kept {
-            Some(kept) => {
-                kept.update(&mut self.one)?;
-            }
-            None => self.kept = Some(Publication::start(&mut self.one)?),
-        }
-        Ok(())
-    }
-
-    fn evidence_metadata(&mut self) -> (Value, [u8; 32]) {
+    fn evidence_digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(self.obs.digest());
         h.update(self.fills.digest());
         h.update(self.rewards.digest());
         h.update(self.sleeves.digest());
-        let census = self.one.decision_census();
-        let census_json = json!({
+        h.finalize().into()
+    }
+
+    fn census(census: &reading::semantic::live::DecisionCensus) -> Value {
+        json!({
             "listings": census.listings,
             "unread": census.unread,
             "determinations": census.determinations,
@@ -1948,8 +1876,7 @@ impl Tally {
             "without_program": census.without_program,
             "unexplained": census.unexplained,
             "refuted_kinds": census.refuted_kinds,
-        });
-        (census_json, h.finalize().into())
+        })
     }
 
     /// Borrow the current evidence with zero cloning of `LoweredJointRelation`, `Fills`, or
@@ -1958,9 +1885,9 @@ impl Tally {
         &'a mut self,
         zstar_reads: &'a [JointRead],
     ) -> Result<EvidenceRef<'a>, String> {
-        self.refresh_lowered()?;
-        let (census, digest) = self.evidence_metadata();
-        let publication = self.kept.as_ref().ok_or("missing lowered relation")?;
+        let digest = self.evidence_digest();
+        let (publication, census) = self.meaning.read(self.semantic_next)?;
+        let census = Self::census(census);
         let lowered = publication.snapshot();
         Ok(EvidenceRef {
             selection_limit: None,
@@ -1969,8 +1896,7 @@ impl Tally {
             market: None,
             cut: self.cut,
             gaps: &self.gaps,
-            s1_deferred_mode: self.s1_deferred_mode,
-            s1_deferred: &self.s1_deferred,
+            semantic_next: self.semantic_next,
             seed_digest: self.seed_digest,
             lowered,
             semantic_delta: publication.delta(),
@@ -1987,15 +1913,14 @@ impl Tally {
 
     /// Owned snapshot of evidence (used by `replay()` when a recorded decision cites an earlier cut).
     fn evidence(&mut self) -> Result<Evidence, String> {
-        self.refresh_lowered()?;
-        let (census, digest) = self.evidence_metadata();
-        let publication = self.kept.as_ref().ok_or("missing lowered relation")?;
+        let digest = self.evidence_digest();
+        let (publication, census) = self.meaning.read(self.semantic_next)?;
+        let census = Self::census(census);
         let lowered = Arc::clone(publication.snapshot());
         Ok(Evidence {
             cut: self.cut,
             gaps: self.gaps.clone(),
-            s1_deferred_mode: self.s1_deferred_mode,
-            s1_deferred: self.s1_deferred.clone(),
+            semantic_next: self.semantic_next,
             seed_digest: self.seed_digest,
             lowered,
             semantic_delta: Arc::clone(publication.delta()),
@@ -2473,7 +2398,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut market: Option<market::Feed> = None;
     let mut follower = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
         .map_err(|e| format!("ring: {e}"))?;
-    let mut tally = Tally::with_s1_mode(true, desk::tape_bodies(blobs.clone()))?;
+    let mut tally = Tally::new(Meaning::subscribe(&tape)?)?;
     if state_path.exists() {
         let seed = load_seed_evidence(&state_path)?;
         if seed.source.cut == 0 || seed.source.first_ns > seed.source.through_ns {
@@ -2582,8 +2507,8 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 .poll()
                 .map_err(|s| format!("ring stopped: {s:?}"))?
             {
-                Followed::Step(mut applied) => {
-                    tally.step_published(&mut applied, follower.folded())?;
+                Followed::Step(applied) => {
+                    tally.step_published(&applied, follower.folded())?;
                     anchors.clear();
                     chain = applied.chain;
                     wake.pending = true;
@@ -2625,7 +2550,10 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             None => market.insert(market::Feed::open(&ring, previous_market == Some(tally.first_ns))?),
         };
         wake.pending |= market.drain(&mut follower, &mut tally)?;
-        if let Some(candidate) = standby.take() {
+        // Decode and lower off this thread. Market and custody changes
+        // continue to drain while the matching projection is in flight.
+        let paired = tally.cut != 0 && tally.semantics_ready(follower.covered())?;
+        if let Some(candidate) = standby.take_if(|_| paired) {
             candidate.activate(&tape, tally.first_ns, tally.cut)?;
             // The publisher may have advanced during the ownership change.
             // Refresh the frontier before scheduling any valuation.
@@ -2639,7 +2567,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             continue;
         }
         if terminal && !wake.pending {
-            if portfolio.last_decided_cut != tally.cut || !tally.semantic_ranges.is_empty() {
+            if portfolio.last_decided_cut != tally.cut {
                 return Err("terminal input not evaluated".into());
             }
             let mut state = lock.lock().map_err(|_| "submitter lock poisoned")?;
@@ -2661,8 +2589,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             );
             return Ok(());
         }
-        if submitter_idle && tally.cut != 0 && wake.due(tape::clock::now()) {
-            tally.publish_semantics(follower.view())?;
+        if paired && submitter_idle && wake.due(tape::clock::now()) {
             let started = Instant::now();
             let cut = follower.view().cut_u64();
             // classified(measured_machine): strategic search work quantum
@@ -2735,7 +2662,7 @@ fn learn(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         .map(|s| s.parse::<u64>().map_err(|_| "invalid final record"))
         .transpose()?;
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
-    let mut tally = Tally::with_s1_mode(true, desk::tape_bodies(reader.blob_store()))?;
+    let mut tally = Tally::reconstruct(desk::tape_bodies(reader.blob_store()))?;
     if let Some(path) = fields.remove("--state") {
         apply_seed_evidence(&mut tally, &load_seed_evidence(Path::new(&path))?)?;
     }
@@ -2801,7 +2728,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(reader.blob_store())));
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    let mut tally = Tally::with_s1_mode(false, desk::tape_bodies(reader.blob_store()))?;
+    let mut tally = Tally::reconstruct(desk::tape_bodies(reader.blob_store()))?;
     if let Some(p) = &state_path {
         if p.exists() {
             let seed = load_seed_evidence(p)?;
@@ -2924,7 +2851,7 @@ struct Cited {
     market: Option<Value>,
     at: u64,
     gaps: Vec<(u64, u64)>,
-    s1_deferred: Vec<S1Batch>,
+    semantic_next: u64,
     counts: String,
     replay_after: Option<usize>,
 }
@@ -2953,12 +2880,9 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
         }
     }
-    // The evidence each cites: the cut it was read at, the gaps and deferred S1 schedules of the
-    // tally that read it, and the digest of its counts. Each list only grows monotonically.
+    // The last affecting semantic receipt and the count digest are checked independently.
     let mut cited: BTreeMap<(u64, u64), Cited> = BTreeMap::new();
     let mut gaps: Vec<(u64, u64)> = Vec::new();
-    let mut s1_deferred_mode = false;
-    let mut all_s1_deferred: Vec<S1Batch> = Vec::new();
     let mut cited_seed: Option<Option<String>> = None;
     for (&key, bytes) in &recorded {
         let cut = &key.0;
@@ -3001,34 +2925,17 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             .get("counts")
             .and_then(Value::as_str)
             .ok_or("evidence without its counts")?;
-        let mode = match evidence.get("s1_mode").and_then(Value::as_str) {
-            Some("deferred") => true,
-            Some("sync") | None => false,
-            Some(other) => return Err(format!("unknown evidence s1_mode {other:?} at {cut}")),
-        };
-        if !cited.is_empty() && mode != s1_deferred_mode {
-            return Err(format!("the decision at {cut} changed s1_mode mid-tape"));
+        let semantic_next = evidence.get("semantic_next").and_then(Value::as_u64)
+            .ok_or_else(|| format!("decision at {cut} requires its original semantic replay protocol"))?;
+        if semantic_next > at {
+            return Err(format!("future semantic evidence at {cut}"));
         }
-        s1_deferred_mode = mode;
-        let stated_deferred: Vec<S1Batch> = match evidence.get("s1_deferred") {
-            Some(v) => serde_json::from_value(v.clone())
-                .map_err(|e| format!("evidence s1_deferred at {cut}: {e}"))?,
-            None => Vec::new(),
-        };
         if stated.len() < gaps.len() || stated[..gaps.len()] != gaps[..] {
             return Err(format!(
                 "the decision at {cut} states gaps its predecessors' do not begin"
             ));
         }
-        if stated_deferred.len() < all_s1_deferred.len()
-            || stated_deferred[..all_s1_deferred.len()] != all_s1_deferred[..]
-        {
-            return Err(format!(
-                "the decision at {cut} states s1_deferred its predecessors' do not begin"
-            ));
-        }
         gaps = stated.clone();
-        all_s1_deferred = stated_deferred.clone();
         let replay_after = match (
             evidence.get("search_budget_hit"),
             evidence.get("repricing_interrupted_after"),
@@ -3047,18 +2954,11 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 at,
                 market: evidence.get("market").cloned(),
                 gaps: stated,
-                s1_deferred: stated_deferred,
+                semantic_next,
                 counts: counts.to_owned(),
                 replay_after,
             },
         );
-    }
-    let mut defer_at_cut: BTreeMap<u64, Vec<S1Batch>> = BTreeMap::new();
-    for batch in &all_s1_deferred {
-        defer_at_cut
-            .entry(batch.at_cut)
-            .or_default()
-            .push(batch.clone());
     }
     let mut last_use = BTreeMap::new();
     for (&key, citation) in &cited {
@@ -3088,8 +2988,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(reader.blob_store())));
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    let mut tally = Tally::with_s1_mode(s1_deferred_mode, desk::tape_bodies(reader.blob_store()))?;
-    tally.replay_ends = all_s1_deferred.iter().map(|batch| batch.to).collect();
+    let mut tally = Tally::reconstruct(desk::tape_bodies(reader.blob_store()))?;
     if let Some(Some(expected_seed)) = &cited_seed {
         let seed_file = state_path
             .as_ref()
@@ -3109,7 +3008,6 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         if let Some(&gap) = gaps.iter().find(|(_, to)| *to == seq) {
             tally.gaps.push(gap);
         }
-        let mut batches = defer_at_cut.remove(&seq).into_iter().flatten();
         loop {
             let next = pending.peek().filter(|(key, _)| key.0 == seq);
             let citation = next.and_then(|(key, _)| cited.get(*key));
@@ -3123,10 +3021,6 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 Some(replay) => replay.folded(),
                 None => fold.folded(),
             };
-            while citation.is_none_or(|c| tally.s1_deferred.len() < c.s1_deferred.len()) {
-                let Some(batch) = batches.next() else { break };
-                tally.replay_s1_batch(&folded.view, &batch)?;
-            }
             if last_use.get(&seq).is_some_and(|key| key.0 > seq || next.is_some()) {
                 read.insert(seq, tally.evidence()?);
             }
@@ -3142,7 +3036,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 at,
                 market,
                 gaps: stated,
-                s1_deferred: stated_deferred,
+                semantic_next,
                 counts,
                 replay_after,
             } = citation.ok_or("a decision without its evidence")?;
@@ -3150,7 +3044,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 format!("the evidence the decision at {cut} cites was never read")
             })?;
             if evidence.gaps != *stated
-                || evidence.s1_deferred != *stated_deferred
+                || evidence.semantic_next != *semantic_next
                 || hex(&evidence.digest) != *counts
             {
                 return Err(format!(
@@ -3206,13 +3100,9 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             linked = replay.take(&env, &mut tally)?;
             continue;
         }
-        let mut step = fold.take(&env);
+        let step = fold.take(&env);
         let receipt = intake::bus::Receipt::of(&env.record);
-        if s1_deferred_mode {
-            tally.step_live(&receipt, fold.folded(), &mut step)?;
-        } else {
-            tally.step(&receipt, fold.folded(), &step)?;
-        }
+        tally.step(&receipt, fold.folded(), &step)?;
         linked = publisher
             .publish(receipt, step)
             .map_err(|e| format!("replay chain: {e}"))?
@@ -3287,7 +3177,7 @@ mod tests {
         dir: &Path,
         gap_mode: Option<bool>,
         tamper_digest: bool,
-        deferred_s1: bool,
+        use_catalog: bool,
     ) -> Result<u64, String> {
         let _ = std::fs::remove_dir_all(dir);
         let ring = dir.with_extension("ring");
@@ -3456,9 +3346,9 @@ mod tests {
             );
             chain = applied.chain;
         }
-        if deferred_s1 && gap_before.is_none() {
+        if use_catalog && gap_before.is_none() {
             let rebuild = |seed: Option<SeedEvidence>, full_observations| -> Result<SeedEvidence, String> {
-                let mut restored = Tally::with_s1_mode(true, desk::tape_bodies(blobs.clone()))?;
+                let mut restored = Tally::reconstruct(desk::tape_bodies(blobs.clone()))?;
                 restored.checkpoint = seed.map(|seed| Checkpoint {
                     path: dir.join("state.json"),
                     seed,
@@ -3541,7 +3431,7 @@ mod tests {
             append(true, &mut store)?;
             store.flush().map_err(|e| e.to_string())?;
             assert_eq!(first.digest, rebuild(None, true)?.digest);
-            let mut partial = Tally::with_s1_mode(true, desk::tape_bodies(blobs.clone()))?;
+            let mut partial = Tally::reconstruct(desk::tape_bodies(blobs.clone()))?;
             let mut held = [0; 32];
             let prefix = advance_replica_forward(
                 dir, Replica::new(Some(blobs.clone())), inc_seq, &mut partial, &mut held,
@@ -3554,8 +3444,12 @@ mod tests {
             wrong.source.chain[0] ^= 1;
             assert!(rebuild(Some(wrong), true).is_err());
         }
-        let mut tally = Tally::with_s1_mode(deferred_s1, desk::tape_bodies(blobs.clone()))?;
-        if let Some(target) = gap_before {
+        let mut tally = if use_catalog {
+            Tally::new(Meaning::subscribe(dir)?)?
+        } else {
+            Tally::reconstruct(desk::tape_bodies(blobs.clone()))?
+        };
+        let replica = if let Some(target) = gap_before {
             let mut repaired_chain = [0; 32];
             let replica = advance_replica_forward(
                 dir,
@@ -3568,48 +3462,25 @@ mod tests {
             if target == inc_seq + 1 {
                 assert_eq!(repaired_chain, chain);
             }
-            let mut f = Follower::attach(&ring, replica).map_err(|e| format!("attach gap: {e}"))?;
-            while let Followed::Step(mut applied) = f.poll().map_err(|s| format!("poll gap: {s:?}"))? {
-                if deferred_s1 {
-                    tally.step_live(&applied.receipt, f.folded(), &mut applied.outcome)?;
-                } else {
-                    tally.step(&applied.receipt, f.folded(), &applied.outcome)?;
-                }
-            }
-            if deferred_s1 {
-                assert_eq!(tally.semantic_ranges.len(), 1);
-                assert!(tally.borrow_evidence(&[]).is_err());
-                let (from, to) = tally.semantic_ranges[0];
-                let wrong = S1Batch { from: from + 1, to, at_cut: f.view().cut_u64() };
-                assert!(tally.replay_s1_batch(f.view(), &wrong).is_err());
-                tally.publish_semantics(f.view())?;
-            }
+            replica
         } else {
-            let mut f = Follower::attach(&ring, Replica::new(Some(blobs.clone())))
-                .map_err(|e| format!("attach straight: {e}"))?;
+            Replica::new(Some(blobs.clone()))
+        };
+        let mut f = Follower::attach(&ring, replica).map_err(|e| format!("attach: {e}"))?;
+        if gap_before.is_none() {
             assert_eq!(f.resumes_at(), 0, "straight test ring must not wrap");
-            while let Followed::Step(mut applied) =
-                f.poll().map_err(|s| format!("poll straight: {s:?}"))?
-            {
-                if deferred_s1 {
-                    tally.step_live(&applied.receipt, f.folded(), &mut applied.outcome)?;
-                } else {
-                    tally.step(&applied.receipt, f.folded(), &applied.outcome)?;
-                }
-            }
-            if deferred_s1 {
-                assert_eq!(tally.semantic_ranges.len(), 1);
-                assert!(tally.borrow_evidence(&[]).is_err());
-                let (from, to) = tally.semantic_ranges[0];
-                let wrong = S1Batch { from: from + 1, to, at_cut: f.view().cut_u64() };
-                assert!(tally.replay_s1_batch(f.view(), &wrong).is_err());
-                tally.publish_semantics(f.view())?;
-            }
+        }
+        while let Followed::Step(applied) = f.poll().map_err(|s| format!("poll: {s:?}"))? {
+            tally.step_published(&applied, f.folded())?;
+        }
+        if use_catalog {
+            assert!(tally.borrow_evidence(&[]).is_err());
+            semantics::verify_recorded_catalog(dir, &ring, &mut tally)?;
         }
 
         // Advance the market socket beyond the funded custody cut, as live does.
         let mut next_read = None;
-        let split_read = if gap_mode.is_none() && !deferred_s1 {
+        let split_read = if gap_mode.is_none() && !use_catalog {
             let cells = tape::shm::cells::Cells::create(&ring.with_extension("cells"), 1)
                 .map_err(|e| e.to_string())?;
             let mut sockets = intake::book_cells::Replay::new(
@@ -3783,7 +3654,7 @@ mod tests {
                 diag
             )
         })?;
-        if gap_mode == Some(false) && !tamper_digest && !deferred_s1 {
+        if gap_mode == Some(false) && !tamper_digest && !use_catalog {
             let mut retained = EconomicState::default();
             for (reset, stop) in [(true, None), (false, Some(0)), (false, None), (true, None)] {
                 let (books, _) = retained.freeze_books(follower.market_mut(), cut, reset);
@@ -3846,7 +3717,7 @@ mod tests {
             }).map_err(|e| e.to_string())?;
         }
         writer.flush().map_err(|e| format!("flush decision: {e}"))?;
-        if gap_mode.is_none() && !tamper_digest && !deferred_s1 {
+        if gap_mode.is_none() && !tamper_digest && !use_catalog {
             // Start a raw bridge at a nonzero cursor. Make the funded answer
             // available after replay starts, before it reaches the next step.
             let (tx, answers) = std::sync::mpsc::sync_channel(1);
@@ -3904,21 +3775,21 @@ mod tests {
 
         // Straight and recovered prefixes publish the same receipt-paired
         // semantic state without retaining the decoded event payloads.
-        let d_def = scratch("deferred-straight");
-        write_recorded_tape_and_decision(&d_def, None, false, true)
-            .expect("write deferred straight");
+        let d_catalog = scratch("catalog-straight");
+        write_recorded_tape_and_decision(&d_catalog, None, false, true)
+            .expect("write subscribed straight");
         let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_def.display().to_string());
-        replay(args).expect("deferred straight replay must pass");
-        let _ = std::fs::remove_dir_all(&d_def);
+        args.insert("--tape".into(), d_catalog.display().to_string());
+        replay(args).expect("subscribed straight replay must pass");
+        let _ = std::fs::remove_dir_all(&d_catalog);
 
-        let d_def_gap = scratch("deferred-gap");
-        write_recorded_tape_and_decision(&d_def_gap, Some(true), false, true)
-            .expect("write deferred gap");
+        let d_catalog_gap = scratch("catalog-gap");
+        write_recorded_tape_and_decision(&d_catalog_gap, Some(true), false, true)
+            .expect("write subscribed gap");
         let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_def_gap.display().to_string());
-        replay(args).expect("deferred gap replay must pass");
-        let _ = std::fs::remove_dir_all(&d_def_gap);
+        args.insert("--tape".into(), d_catalog_gap.display().to_string());
+        replay(args).expect("subscribed gap replay must pass");
+        let _ = std::fs::remove_dir_all(&d_catalog_gap);
 
         // Mid-tape gap through the declarations: the same ordered receipt fold recovers
         // RestingReward rules and step reads the PMUS fixture, matching the exact decision & digest.
@@ -4647,7 +4518,7 @@ mod tests {
         use desk::outcome::fills::{Count as FillCount, Kind as FillKind};
         use desk::outcome::reward::{Count as RewCount, Kind as RewKind};
 
-        let mut t1 = Tally::with_s1_mode(true, desk::tapes_bodies(Vec::new())).unwrap();
+        let mut t1 = Tally::reconstruct(desk::tapes_bodies(Vec::new())).unwrap();
         let fk = FillKind {
             origin: "polymarket-us".into(),
             buy: false,
@@ -4701,7 +4572,7 @@ mod tests {
         let loaded = load_seed_evidence(&path).expect("load seed");
         assert_eq!(loaded.digest, seed.digest);
 
-        let mut t2 = Tally::with_s1_mode(true, desk::tapes_bodies(Vec::new())).unwrap();
+        let mut t2 = Tally::reconstruct(desk::tapes_bodies(Vec::new())).unwrap();
         let d = apply_seed_evidence(&mut t2, &loaded).expect("apply seed");
         assert_eq!(hex(&d), seed.digest);
         assert_eq!(t2.fills.kinds.get(&fk).unwrap().labels, 80);
@@ -4821,7 +4692,7 @@ mod tests {
         };
 
         let run_trace = || -> Result<(Tally, [u8; 32]), String> {
-            let mut tally = Tally::with_s1_mode(false, desk::tapes_bodies(Vec::new()))?;
+            let mut tally = Tally::reconstruct(desk::tapes_bodies(Vec::new()))?;
             let mut folded = Folded::default();
             let usd = Asset::of(Name::of(b"asset", b"USD"));
             let receipt = intake::bus::Receipt::OrderOutcome;
@@ -4946,7 +4817,7 @@ mod tests {
         let seed = snapshot_seed_evidence(&t1, [1; 32]);
         save_seed_evidence(&path, &seed).expect("save seed");
         let loaded = load_seed_evidence(&path).expect("load seed");
-        let mut t3 = Tally::with_s1_mode(true, desk::tapes_bodies(Vec::new())).unwrap();
+        let mut t3 = Tally::reconstruct(desk::tapes_bodies(Vec::new())).unwrap();
         apply_seed_evidence(&mut t3, &loaded).expect("apply seed");
         assert!(!t3.sleeves.is_active(Sleeve::LipQuoting));
         assert_eq!(t3.sleeves.sleeves[&Sleeve::LipQuoting].trials, 38);
