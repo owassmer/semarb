@@ -241,3 +241,111 @@ fn joined_order_forecasts_equal_offline_through_repair() -> Test<()> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn native_score_uses_the_whole_mask_once() -> Test<()> {
+    let mut score = super::super::score::NativeScore::default();
+    let p = [0.125, 0.25, 0.5, 0.125];
+    score.observe(&p, &[false, true, true, false], 3)?;
+    assert_eq!(score.observations, 1);
+    assert_eq!(score.weight, 3);
+    assert_eq!(score.identified_weight, 0);
+    assert_eq!(score.finite_nll, -3.0 * 0.75_f64.ln());
+    assert_eq!(score.uniform_nll, 3.0 * 2.0_f64.ln());
+    score.observe(&p, &[false, false, true, false], 2)?;
+    assert_eq!(
+        score.brier_sum,
+        2.0 * (0.125_f64.powi(2) * 2.0 + 0.25_f64.powi(2) + 0.5_f64.powi(2))
+    );
+    assert_eq!(score.identified_weight, 2);
+    assert_eq!(score.uniform_brier_sum, 1.5);
+    score.observe(&[0.0, 1.0], &[true, false], 1)?;
+    assert_eq!(score.zero_mass, 1);
+    assert!(score.finite_nll.is_finite());
+    assert!(score.observe(&p, &[false; 4], 1).is_err());
+    assert!(score.observe(&p, &[true; 3], 1).is_err());
+    assert!(score.observe(&p, &[true; 4], 0).is_err());
+    assert_eq!(score.observations, 3);
+    Ok(())
+}
+
+#[test]
+fn held_out_repeats_the_joint_scoring_population() -> Test<()> {
+    use super::super::fit::{self, FitOptions, Split};
+    use latent::world::{dataset, device, Target, Trainer};
+
+    let root = std::env::temp_dir().join(format!("order-fit-{}", tape::clock::now().monotonic_ns));
+    fs::create_dir(&root)?;
+    let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+    let (through, end) = with_orders(&root)?;
+    let mut write = options(&root, &reader, "rows", 0);
+    write.end = Some(end);
+    write.reads = None;
+    let rows = root.join("set");
+    write.rows = Some((rows.clone(), 1));
+    let architecture = write.architecture;
+    let rates = write.rates;
+    replay::run(write)?;
+    let set = dataset::Reader::open(&rows)?;
+    let mut split = None;
+    let mut observations = 0;
+    let mut weight = 0u64;
+    let mut held_out = Vec::new();
+    for index in 0..set.extent().segments {
+        if set.boundary(index)?.through == through {
+            split = Some(index + 1);
+        }
+        for row in set.segment(index)? {
+            if let Target::Native { domain, compatible } = row.example.target {
+                if domain.cut()? <= through {
+                    continue;
+                }
+                assert_eq!(domain.outcomes.len(), 4);
+                assert_eq!(compatible.iter().filter(|&&hit| hit).count(), 1);
+                observations += 1;
+                weight += domain.scope[0].one_in;
+                held_out.push(domain);
+            }
+        }
+    }
+    assert!(observations > 0);
+    let checkpoint = root.join("trained.pack");
+    let report = root.join("score.json");
+    fit::run(FitOptions {
+        rows,
+        reader: reader.clone(),
+        checkpoint: checkpoint.clone(),
+        report: report.clone(),
+        device: "flex".into(),
+        train: Split::Segments(split.ok_or("no training boundary")?),
+        readings: None,
+        epochs: 1,
+        batch: 1024,
+        rates,
+        resume: None,
+        architecture,
+    })?;
+    let scores: Value = serde_json::from_slice(&fs::read(report)?)?;
+    let native = &scores["native"];
+    assert_eq!(scores["trained_through"], through);
+    assert_eq!(native["observations"], observations);
+    assert_eq!(native["identified_weight"], weight);
+    assert_eq!(native["weight"], weight);
+    assert_eq!(scores["targets"]["native"], observations);
+    // Same allocation permits reuse across siblings. A new observation
+    // with identical contents forces a cold read at the same evidence cut.
+    let (model, _) = Trainer::resume(&reader, device("flex")?, &checkpoint)?;
+    for domain in held_out {
+        let initial = model.distribution(&domain)?;
+        let warm = model.distribution(&domain)?;
+        assert_eq!(initial, warm);
+        let mut independent = domain.clone();
+        independent.scope[0] = std::sync::Arc::new((*domain.scope[0]).clone());
+        assert_eq!(warm, model.distribution(&independent)?);
+        let mut stale = domain;
+        std::sync::Arc::make_mut(&mut stale.scope[0]).cut = through;
+        assert!(model.distribution(&stale).is_err());
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

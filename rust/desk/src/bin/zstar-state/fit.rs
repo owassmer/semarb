@@ -418,8 +418,8 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
             "training_loss_last": report.training_loss_last,
             "grad_norm_max": report.grad_norm_max,
             "scored_rows": report.predictions,
-            "held_out_before_training": { "lesson_nll": before.lesson_nll, "lesson_uniform": before.lesson_uniform, "lesson_spread": before.lesson_spread, "scored_rows": before.predictions, "test": before.test },
-            "held_out_after_training": { "lesson_nll": report.lesson_nll, "lesson_uniform": report.lesson_uniform, "lesson_spread": report.lesson_spread, "scored_rows": report.predictions, "test": report.test },
+            "held_out_before_training": { "lesson_nll": before.lesson_nll, "lesson_uniform": before.lesson_uniform, "lesson_spread": before.lesson_spread, "scored_rows": before.predictions, "native": before.native, "test": before.test },
+            "held_out_after_training": { "lesson_nll": report.lesson_nll, "lesson_uniform": report.lesson_uniform, "lesson_spread": report.lesson_spread, "scored_rows": report.predictions, "native": report.native, "test": report.test },
             "observed_before_the_cut_and_labelled_after": report.overlap_with_training,
             "checkpoint_sha256": report.checkpoint_sha256,
             "fit": split,
@@ -483,11 +483,15 @@ fn score_held_out(
                     *report.lessons.entry(lesson.choice.task.clone()).or_default() += 1;
                     lessons.push(lesson);
                 }
-                Target::Native { .. } => {
-                    *report
-                        .support_errors
-                        .entry("a joint settlement row, which fit has no score for".into())
-                        .or_default() += 1;
+                Target::Native { domain, compatible } => {
+                    let first = domain.scope.first().ok_or("empty held-out scope")?;
+                    if domain.scope.iter().any(|o| o.one_in != first.one_in) {
+                        return Err("held-out joint scope lacks an inclusion probability".into());
+                    }
+                    let forecast = trainer.distribution(&domain)?;
+                    report.native.observe(&forecast, &compatible, first.one_in)?;
+                    report.predictions += 1;
+                    *report.targets.entry("native".to_owned()).or_default() += 1;
                 }
                 Target::Decision(_) => {
                     *report

@@ -344,6 +344,7 @@ pub struct Report {
     pub actions: u64,
     pub public_grade_labels: u64,
     pub joint_orders: super::joint::Scores,
+    pub native: NativeScore,
     pub retracted: u64,
     pub censored_paths: u64,
     /// Observed bid and ask labels at a partial fill, used for training only.
@@ -535,6 +536,58 @@ fn draw(d: &[u8; 32]) -> f64 {
     let word = f64::from(u32::MAX) + 1.;
     let top = f64::from(u32::from_le_bytes([0xff, 0xff, 0x1f, 0])) + 1.;
     (f64::from(high) * word + f64::from(low)) / (top * word)
+}
+
+/// A compatible set is one masked observation. Its log score uses the
+/// probability of the entire set. Only a singleton identifies a discrete
+/// outcome and therefore a multiclass Brier score.
+#[derive(Default, Serialize)]
+pub struct NativeScore {
+    pub observations: u64,
+    pub weight: u128,
+    pub finite_nll: f64,
+    pub zero_mass: u64,
+    pub uniform_nll: f64,
+    pub identified_weight: u128,
+    pub brier_sum: f64,
+    pub uniform_brier_sum: f64,
+}
+
+impl NativeScore {
+    pub fn observe(&mut self, probabilities: &[f32], compatible: &[bool], one_in: u64) -> Result<(), String> {
+        use desk::outcome::{forecast::normalized, observation::q_f64};
+        if one_in == 0 || probabilities.len() != compatible.len() || !compatible.contains(&true) {
+            return Err("invalid joint scoring observation".into());
+        }
+        let cells = normalized(probabilities)?;
+        let mut mass = Q::zero();
+        let mut hits = 0;
+        for (p, &included) in cells.iter().zip(compatible) {
+            if included {
+                mass = mass.add(p);
+                hits += 1;
+            }
+        }
+        let total = count(u64::try_from(cells.len()).map_err(|_| "joint support size")?);
+        let weight = count(one_in);
+        self.observations += 1;
+        self.weight += u128::from(one_in);
+        if mass == Q::zero() {
+            self.zero_mass += 1;
+        } else {
+            self.finite_nll -= weight * q_f64(&mass).ln();
+        }
+        self.uniform_nll += weight * (total / count(hits)).ln();
+        if hits == 1 {
+            self.identified_weight += u128::from(one_in);
+            let brier = cells.iter().zip(compatible)
+                .map(|(p, &yes)| (q_f64(p) - f64::from(yes)).powi(2))
+                .sum::<f64>();
+            self.brier_sum += weight * brier;
+            self.uniform_brier_sum += weight * (1.0 - 1.0 / total);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

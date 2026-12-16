@@ -185,7 +185,7 @@ pub fn domain(scope: &[Arc<Observation>], orders: &[Subject]) -> Result<Native, 
 /// Convert each IEEE binary32 softmax result to an integer in common
 /// units of 2^-149, then normalize *once*. No rounding residue is assigned
 /// to a distinguished cell and subnormal mass survives.
-fn normalized(probabilities: &[f32]) -> Result<Vec<Q>, String> {
+pub fn normalized(probabilities: &[f32]) -> Result<Vec<Q>, String> {
     let mut weights = Vec::with_capacity(probabilities.len());
     let mut total = Mag::from_u64(0);
     for &p in probabilities {
