@@ -43,6 +43,15 @@ impl Meaning {
         }
     }
 
+    /// The attachment belongs to the very edition selected for this
+    /// subscription. Never reopen a manifest between these two operations.
+    pub(super) fn catalog_epoch(&self) -> Result<[u8; 32], String> {
+        match self {
+            Self::Catalog(subscription) => Ok(subscription.epoch),
+            Self::Reconstruct { .. } => Err("live attachment requires a catalog subscription".into()),
+        }
+    }
+
     pub(super) fn subscribe(tape: &Path) -> Result<Self, String> {
         Ok(Self::Catalog(Box::new(Subscription::open(tape)?)))
     }
@@ -78,6 +87,7 @@ enum Stage {
 }
 
 pub(super) struct Subscription {
+    epoch: [u8; 32],
     document_pin: Option<[u8; 32]>,
     request: SyncSender<(u64, Option<Snapshot>)>,
     response: Receiver<Snapshot>,
@@ -126,7 +136,7 @@ impl Subscription {
                 }
             })
             .map_err(|e| format!("start semantic reader: {e}"))?;
-        Ok(Self { document_pin: documents.digest(), request, response, stage: Stage::Detached, links: VecDeque::new() })
+        Ok(Self { epoch, document_pin: documents.digest(), request, response, stage: Stage::Detached, links: VecDeque::new() })
     }
 
     pub(super) fn observe(&mut self, next: u64, chain: [u8; 32]) {

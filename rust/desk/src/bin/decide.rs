@@ -2626,7 +2626,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let previous_market = tally.checkpoint.as_ref()
         .filter(|c| !c.full_observations)
         .map(|c| c.seed.source.first_ns);
-    let mut attachment = attachment::Attachment::open(&tape)?;
+    let mut attachment = attachment::Attachment::open(&tape, tally.meaning.catalog_epoch()?)?;
     let (mut market, mut ledger) = match attachment.restore(&ring, &mut follower, &mut tally)? {
         Some((feed, ledger)) => {
             eprintln!("decide live: attached at {} market {}/{}",
