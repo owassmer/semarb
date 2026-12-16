@@ -492,16 +492,15 @@ fn verify_cancel_targets(
 ) -> Result<(), &'static str> {
     let mut seen = std::collections::BTreeSet::new();
     for &id in targets {
-        let mut clients = view.open_reserves().values().filter(|r| {
-            r.origin == origin
-                && r.account == account
-                && r.asset == *asset
-                && r.terminal_filled_cut.is_none()
-                && (r.client_order_id == id
-                    || view
-                        .exchange_order_id_for(origin, account, &r.client_order_id)
-                        .as_deref()
-                        == Some(id))
+        // At most two distinct client keys can name this obligation. A
+        // native alias is usable only if its reverse binding is unique.
+        let alias = view.client_order_id_for(origin, account, id).filter(|client| {
+            *client != id && view.exchange_order_id_for(origin, account, client).as_deref() == Some(id)
+        });
+        let mut clients = std::iter::once(id).chain(alias).filter_map(|client| {
+            let key = (origin.to_owned(), account.to_owned(), client.to_owned());
+            view.open_reserves().get(&key)
+                .filter(|r| r.asset == *asset && r.terminal_filled_cut.is_none())
         });
         let r = clients.next().ok_or("cancel_post_encumbrance_unproven")?;
         if clients.next().is_some() || specified.is_some_and(|v| v != r.client_order_id && v != id)

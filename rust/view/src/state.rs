@@ -6933,15 +6933,7 @@ impl View {
         if scoped_key(target_res.asset.id()) != asset_key {
             return None;
         }
-        let mut existing_enc = Q::zero();
-        for res in self.open_reserves.values() {
-            if res.origin == origin
-                && res.account == account
-                && scoped_key(res.asset.id()) == asset_key
-            {
-                existing_enc = existing_enc.add(&res.worst_debit);
-            }
-        }
+        let existing_enc = self.encumbrance(origin, account, &asset_key);
         Some(Q::zero().max(&existing_enc.sub(&target_res.worst_debit)))
     }
 
@@ -8047,15 +8039,7 @@ impl View {
         post_cancel_encumbrance: &Q,
     ) -> Verdict<Q> {
         let asset_key = scoped_key(asset.id());
-        let mut existing_enc = Q::zero();
-        for res in self.open_reserves.values() {
-            if res.origin == origin
-                && res.account == account
-                && scoped_key(res.asset.id()) == asset_key
-            {
-                existing_enc = existing_enc.add(&res.worst_debit);
-            }
-        }
+        let existing_enc = self.encumbrance(origin, account, &asset_key);
         let cash = match self
             .account(origin, account, asset)
             .and_then(|l| l.attested_available.as_ref())
