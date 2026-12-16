@@ -347,7 +347,7 @@ mod discovery;
 mod symbols;
 use discovery::Discovery;
 pub use symbols::SymbolBus;
-pub(crate) use symbols::Demand;
+pub(crate) use symbols::{Demand, DemandFeed};
 
 /// Deterministic symbol ownership assignment for a WebSocket worker connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1149,9 +1149,11 @@ pub(crate) fn run_rest_manifest_poller(
                             );
                         }
                         let kind = if whole_set { FRAME_KIND_HISTORY_COMPLETE } else { status };
-                        if (whole_set
-                            || !ep.dedup_unchanged
-                            || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body)) && !record_http_body(pool.arrived(), 
+                        // A page of a dedup endpoint is judged even when it is recorded anyway (a
+                        // whole set), so what the endpoint last recorded is what it recorded.
+                        let news = !ep.dedup_unchanged
+                            || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body);
+                        if (whole_set || news) && !record_http_body(pool.arrived(), 
                             &writer,
                             &stop,
                             stream_id,
@@ -1299,9 +1301,11 @@ pub(crate) fn run_rest_manifest_poller(
                             } else {
                                 status
                             };
-                            let must_record = record_walk
-                                || (!ep.dedup_unchanged
-                            || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body));
+                            // Judged even when the walk is recorded whole, so what the endpoint
+                            // last recorded is what it recorded.
+                            let news = !ep.dedup_unchanged
+                                || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body);
+                            let must_record = record_walk || news;
                             if must_record
                                 && !record_http_body(pool.arrived(), 
                                     &writer,
@@ -1430,9 +1434,9 @@ pub(crate) fn run_rest_manifest_poller(
                         } else {
                             status
                         };
-                        if (whole_set
-                            || !ep.dedup_unchanged
-                            || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body)) && !record_http_body(pool.arrived(), 
+                        let news = !ep.dedup_unchanged
+                            || writer.page_is_news(&origin, &ep.channel, &account, stream_id, &body);
+                        if (whole_set || news) && !record_http_body(pool.arrived(), 
                             &writer,
                             &stop,
                             stream_id,

@@ -998,7 +998,10 @@ impl Publisher {
             ));
         }
         let mut preamble = Vec::new();
-        (forms(), self.fold.full_observations()).encode(&mut preamble);
+        // The steps' forms, whether they carry every plane's observations, and the one plane
+        // they are of, where the fold reads one: a follower replicates that plane's state.
+        let plane = self.fold.plane().map(|plane| crate::ops::plane_name(plane).to_owned());
+        (forms(), self.fold.full_observations(), plane).encode(&mut preamble);
         self.ring = Some(RingWriter::create(path, capacity, writer, first, &preamble)?);
         Ok(())
     }
@@ -1314,6 +1317,18 @@ impl Replica {
         }
     }
 
+    /// An empty state of the one plane a publisher folds ([`crate::Fold::for_plane`]), as its
+    /// fold began: custody's keeps what custody keeps ([`Folded::custody`]); every other plane's
+    /// is a whole state that the plane's steps alone reach. A ring says which plane it publishes
+    /// ([`Follower::plane`]), and a follower of it holds this replica's kind.
+    pub fn new_for(plane: Option<codec::Plane>, blobs: Option<BlobStore>) -> Replica {
+        let folded = match plane {
+            Some(codec::Plane::Custody) => Folded::custody(),
+            Some(codec::Plane::Catalog | codec::Plane::Market) | None => Folded::default(),
+        };
+        Replica { folded, blobs, next: 0, chain: Some([0; 32]) }
+    }
+
     /// A world state someone else built that holds every step before `next`, to be continued by
     /// the steps from `next` on. No chain states its history ([`Self::chain`]).
     pub fn of(folded: Folded, blobs: Option<BlobStore>, next: u64) -> Replica {
@@ -1581,6 +1596,8 @@ fn gap_by_numbers(replica: &Replica, cut: u64) -> Option<(u64, u64)> {
 pub struct Follower {
     ring: RingReader,
     full_observations: bool,
+    /// The one plane the ring's publisher folds, where it folds one.
+    plane: Option<codec::Plane>,
     replica: Replica,
     bytes: Vec<u8>,
     /// The chain through the last ring record read, once one has been.
@@ -1599,12 +1616,34 @@ impl Follower {
     /// type whose form differs.
     pub fn attach(path: &Path, replica: Replica) -> io::Result<Follower> {
         let ring = RingReader::open_retained(path)?;
-        let (theirs, full_observations): (Forms, bool) = decode_all(&ring.preamble()).map_err(|malformed| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("the ring {} states no forms of its steps ({malformed:?})", path.display()),
-            )
-        })?;
+        let (theirs, full_observations, named): (Forms, bool, Option<String>) = decode_all(&ring.preamble())
+            .map_err(|malformed| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("the ring {} states no forms of its steps ({malformed:?})", path.display()),
+                )
+            })?;
+        let plane = match named.as_deref() {
+            None => None,
+            Some(name) => Some(crate::ops::plane_named(name).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("the ring {} publishes a plane this build does not know: {name:?}", path.display()),
+                )
+            })?),
+        };
+        // A replica keeps what its publisher's state keeps, or the same steps reach another state.
+        if replica.folded.view.is_custody_only() != matches!(plane, Some(codec::Plane::Custody)) {
+            let publishes = match &named {
+                Some(name) => format!("the {name} plane's"),
+                None => "the whole exact state's".to_owned(),
+            };
+            let keeps = if replica.folded.view.is_custody_only() { "custody's state" } else { "a whole state" };
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the ring {} publishes {publishes} steps, and this replica keeps {keeps}", path.display()),
+            ));
+        }
         forms().reads(&theirs).map_err(|why| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1615,6 +1654,7 @@ impl Follower {
         Ok(Follower {
             ring,
             full_observations,
+            plane,
             replica,
             bytes: Vec::new(),
             chain: None,
@@ -1644,6 +1684,12 @@ impl Follower {
     /// chain alone proves continuity only for the planes the publisher selected.
     pub fn full_observations(&self) -> bool {
         self.full_observations
+    }
+
+    /// The one plane the ring's publisher folds ([`crate::Fold::for_plane`]), where it folds one:
+    /// the custody plane's ring or the catalog plane's ([`crate::ops::plane_ring`]).
+    pub fn plane(&self) -> Option<codec::Plane> {
+        self.plane
     }
 
     /// The exclusive receipt frontier proved for this replica. Coverage past

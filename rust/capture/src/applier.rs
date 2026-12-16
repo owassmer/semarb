@@ -360,7 +360,7 @@ struct Started {
 /// The world state the fold holds, for a reader on another thread of this process.
 #[derive(Clone)]
 pub struct Ledger {
-    pub(crate) demand: Arc<OnceLock<mpsc::Sender<crate::feeds::Demand>>>,
+    pub(crate) demand: Arc<OnceLock<crate::feeds::DemandFeed>>,
     reads: mpsc::Sender<Read>,
     nudge: Nudge,
     writer: Arc<TapeWriter>,
@@ -579,10 +579,6 @@ impl Ledger {
         self.at(self.writer.committed_next(), read)
     }
 
-    pub(crate) fn restoring(&self) -> bool {
-        self.started.get().is_none()
-    }
-
     /// Where the fold started from its ops store, when it did: `None` for a fold that read the
     /// tape from its first record or while the store is still opening.
     pub fn restart(&self) -> Option<Restart> {
@@ -623,9 +619,9 @@ fn restored(
     plane: &Applier,
 ) -> Result<(Publisher, Store, Option<Restart>), String> {
     let fresh = || plane.fresh(blobs.clone());
-    let path = match plane {
-        Applier::Exact { .. } => ops::store_dir(dir, &ops.forms),
-        Applier::Custody => ops::plane_dir(dir, &ops.forms, codec::Plane::Custody),
+    let path = match plane.reads() {
+        Some(one) => ops::plane_dir(dir, &ops.forms, one),
+        None => ops::store_dir(dir, &ops.forms),
     };
     println!(
         "capture: ops store {} in forms {}",
@@ -668,7 +664,9 @@ fn restored(
             (fresh(), None)
         }
     };
-    if publisher.fold().view().is_custody_only() != matches!(plane, Applier::Custody) {
+    if publisher.fold().view().is_custody_only() != matches!(plane, Applier::Custody { .. })
+        || publisher.fold().plane() != plane.reads()
+    {
         return Err(format!("{} holds another plane's ledger", path.display()));
     }
     let store = Store::open_dir(&path, publisher.taken())
@@ -778,14 +776,19 @@ pub fn spawn(
     latency: Arc<LatencyRegistry>,
     stop: StopSignal,
 ) -> Result<(JoinHandle<()>, Ledger), String> {
-    spawn_exact(writer, tap, bus, ops, run_id, latency, stop, false)
+    let shared = Shared::create(&writer.dir(), bus, run_id)?;
+    spawn_exact(writer, tap, bus, ops, run_id, latency, stop, &shared, false)
 }
 
 /// Install every tap before Began. The order boundary has its own reader and
 /// progress, and shares the sockets' guard book and breach receiver.
 pub(crate) struct Running {
-    pub exact: (JoinHandle<()>, Ledger),
-    pub custody: Option<(JoinHandle<()>, Ledger)>,
+    /// The catalog plane's fold: listings, their terms, texts and lives, and the documents that
+    /// govern them, on its own ring and store.
+    pub catalog: (JoinHandle<()>, Ledger),
+    /// The custody plane's fold: the word, accounts, orders, pools, RFQs and the terms of what
+    /// is held, on its own ring and store.
+    pub custody: (JoinHandle<()>, Ledger),
 }
 
 pub(crate) fn spawn_run(
@@ -795,29 +798,89 @@ pub(crate) fn spawn_run(
     run_id: u64,
     latency: &Arc<LatencyRegistry>,
     stop: &StopSignal,
-    orders: bool,
 ) -> Result<Running, String> {
     let tap = || writer.tap(TAP_WINDOW).map_err(|err| format!("tap the sequencer: {err}"));
-    let exact = spawn_exact(Arc::clone(writer), tap()?, bus, ops, run_id, Arc::clone(latency), stop.clone(), orders)?;
-    let custody = if orders {
-        Some(spawn_custody(Arc::clone(writer), tap()?, ops, Some(&exact.1), Arc::clone(latency), stop.clone())?)
-    } else {
-        None
+    // The market's cells and the resting orders' guards belong to the run, not to a fold: the
+    // sockets write and check them, custody's fold marks origins in them and the boundary takes
+    // the guards' breaches.
+    // Each plane of the exact state is folded on its own, each publishing its own steps on its
+    // own ring and storing them in its own store ([`ops::plane_ring`], [`ops::plane_dir`]): no
+    // fold of the two together runs, so neither waits on the other's receipts.
+    let shared = Shared::create(&writer.dir(), bus, run_id)?;
+    let catalog = Applier::Exact {
+        bus: bus.cloned(),
+        run_id,
+        separate_custody: true,
+        cells: shared.cells.clone().ok_or_else(|| "the catalog fold marks the run's market cells".to_owned())?,
+        plane: Some(codec::Plane::Catalog),
     };
-    Ok(Running { exact, custody })
+    let catalog = launch(Arc::clone(writer), tap()?, ops, Arc::clone(latency), stop.clone(), catalog, &shared)?;
+    let custody = Applier::Custody { bus: bus.cloned(), run_id };
+    let custody = launch(Arc::clone(writer), tap()?, ops, Arc::clone(latency), stop.clone(), custody, &shared)?;
+    Ok(Running { catalog, custody })
+}
+
+/// What a run's folds share without either owning it.
+pub(crate) struct Shared {
+    cells: Option<Arc<Cells>>,
+    guards: Arc<GuardBook>,
+    breaches: Arc<Mutex<Option<mpsc::Receiver<GuardBreach>>>>,
+}
+
+impl Shared {
+    /// A run's: its market cells where `bus` puts them, and one guard book.
+    pub(crate) fn create(dir: &Path, bus: Option<&Bus>, run_id: u64) -> Result<Shared, String> {
+        let path = cells_path(dir, bus);
+        let cells = Cells::create(&path, run_id).map_err(|err| format!("create cells {}: {err}", path.display()))?;
+        let (guards, breaches) = GuardBook::new();
+        Ok(Shared { cells: Some(Arc::new(cells)), guards, breaches: Arc::new(Mutex::new(Some(breaches))) })
+    }
+
+    /// For a custody fold run alone, with no market cells.
+    #[cfg(test)]
+    pub(crate) fn detached() -> Shared {
+        let (guards, breaches) = GuardBook::new();
+        Shared { cells: None, guards, breaches: Arc::new(Mutex::new(Some(breaches))) }
+    }
 }
 
 enum Applier {
-    Exact { bus: Option<Bus>, run_id: u64, separate_custody: bool, cells: Arc<Cells> },
-    Custody,
+    /// The exact state's fold through the session stage, the decoders and the market lane: its two
+    /// planes together, or with `plane` the one.
+    Exact { bus: Option<Bus>, run_id: u64, separate_custody: bool, cells: Arc<Cells>, plane: Option<codec::Plane> },
+    /// The custody plane's fold, on the order boundary's thread of its own.
+    Custody { bus: Option<Bus>, run_id: u64 },
 }
 
 impl Applier {
     fn fresh(&self, blobs: BlobStore) -> Publisher {
         Publisher::new(match self {
-            Self::Exact { .. } => Fold::exact_with_blob_store(blobs),
-            Self::Custody => Fold::custody_with_blob_store(blobs).for_plane(codec::Plane::Custody),
+            Self::Exact { plane: None, .. } => Fold::exact_with_blob_store(blobs),
+            Self::Exact { plane: Some(plane), .. } => Fold::exact_with_blob_store(blobs).for_plane(*plane),
+            Self::Custody { .. } => Fold::custody_with_blob_store(blobs).for_plane(codec::Plane::Custody),
         })
+    }
+
+    /// The one plane this fold reads, where it reads one.
+    fn reads(&self) -> Option<codec::Plane> {
+        match self {
+            Self::Exact { plane, .. } => *plane,
+            Self::Custody { .. } => Some(codec::Plane::Custody),
+        }
+    }
+
+    /// The ring this fold publishes its steps on, where the run has a bus: the bus ring itself for
+    /// the fold of both planes, and each plane's own ring beside it ([`ops::plane_ring`]).
+    fn ring(&self) -> Option<(PathBuf, u64, u64)> {
+        let (bus, run_id) = match self {
+            Self::Exact { bus: Some(bus), run_id, .. } | Self::Custody { bus: Some(bus), run_id } => (bus, *run_id),
+            Self::Exact { bus: None, .. } | Self::Custody { bus: None, .. } => return None,
+        };
+        let path = match self.reads() {
+            Some(plane) => ops::plane_ring(&bus.ring, plane),
+            None => bus.ring.clone(),
+        };
+        Some((path, bus.bytes, run_id))
     }
 }
 
@@ -830,25 +893,26 @@ fn spawn_exact(
     run_id: u64,
     latency: Arc<LatencyRegistry>,
     stop: StopSignal,
+    shared: &Shared,
     separate_custody: bool,
 ) -> Result<(JoinHandle<()>, Ledger), String> {
-    let path = cells_path(&writer.dir(), bus);
-    let cells = Arc::new(Cells::create(&path, run_id)
-        .map_err(|err| format!("create cells {}: {err}", path.display()))?);
-    let exact = Applier::Exact { bus: bus.cloned(), run_id, separate_custody, cells };
-    launch(writer, tap, ops, latency, stop, exact, None)
+    let cells = shared.cells.clone().ok_or_else(|| "the exact fold writes the run's market cells".to_owned())?;
+    let exact = Applier::Exact { bus: bus.cloned(), run_id, separate_custody, cells, plane: None };
+    launch(writer, tap, ops, latency, stop, exact, shared)
 }
 
-/// Custody takes only its declared receipts and writes its own build-scoped store.
-pub fn spawn_custody(
+/// Custody takes only its declared receipts and writes its own build-scoped store, with no ring:
+/// a custody fold run alone, as the drills run one ([`spawn_run`] gives the run's its ring).
+#[cfg(test)]
+pub(crate) fn spawn_custody(
     writer: Arc<TapeWriter>,
     tap: Tap,
     ops: Option<&Ops>,
-    exact: Option<&Ledger>,
+    shared: &Shared,
     latency: Arc<LatencyRegistry>,
     stop: StopSignal,
 ) -> Result<(JoinHandle<()>, Ledger), String> {
-    launch(writer, tap, ops, latency, stop, Applier::Custody, exact)
+    launch(writer, tap, ops, latency, stop, Applier::Custody { bus: None, run_id: 0 }, shared)
 }
 
 fn launch(
@@ -858,19 +922,14 @@ fn launch(
     latency: Arc<LatencyRegistry>,
     stop: StopSignal,
     plane: Applier,
-    exact: Option<&Ledger>,
+    shared: &Shared,
 ) -> Result<(JoinHandle<()>, Ledger), String> {
     let (reads, asked) = mpsc::channel();
-    let (guards, breaches) = match exact {
-        Some(parent) => (Arc::clone(&parent.guards), Arc::clone(&parent.breaches)),
-        None => {
-            let (guards, receiver) = GuardBook::new();
-            (guards, Arc::new(Mutex::new(Some(receiver))))
-        }
-    };
-    let (name, cells) = match &plane {
-        Applier::Exact { cells, .. } => ("applier", Some(Arc::clone(cells))),
-        Applier::Custody => ("custody-applier", exact.and_then(|ledger| ledger.cells.clone())),
+    let (guards, breaches) = (Arc::clone(&shared.guards), Arc::clone(&shared.breaches));
+    let cells = shared.cells.clone();
+    let name = match &plane {
+        Applier::Exact { .. } => "applier",
+        Applier::Custody { .. } => "custody-applier",
     };
     let ledger = Ledger {
         demand: Arc::new(OnceLock::new()),
@@ -914,9 +973,9 @@ fn apply(
         }
         None => (plane.fresh(blobs), None, None),
     };
-    if let Applier::Exact { bus: Some(bus), run_id, .. } = &plane {
-        publisher.ring(&bus.ring, bus.bytes, *run_id, tap.first().0)
-            .map_err(|err| format!("create bus ring {}: {err}", bus.ring.display()))?;
+    if let Some((ring, bytes, run_id)) = plane.ring() {
+        publisher.ring(&ring, bytes, run_id, tap.first().0)
+            .map_err(|err| format!("create bus ring {}: {err}", ring.display()))?;
     }
     if !matches!(plane, Applier::Exact { separate_custody: true, .. }) {
         if let Some(cells) = ledger.cells() {
@@ -943,17 +1002,17 @@ fn apply(
     let _ = ledger.started.set(Started { restart, progress });
     let metric = match plane {
         Applier::Exact { .. } => STAMP_TO_VIEW,
-        Applier::Custody => "stamp_to_custody",
+        Applier::Custody { .. } => "stamp_to_custody",
     };
     let lag = Lag { metric, registry: latency, series: BTreeMap::new() };
     let outcome = match plane {
         Applier::Exact { separate_custody, cells, .. } => follow(
             &mut publisher, writer, tap, &asked, lag, &ledger.undecoded, steps, marks,
-            ledger.guards, cells, !separate_custody, &ledger.demand, stop,
+            ledger.guards, cells, !separate_custody, stop,
         ),
-        Applier::Custody => follow_custody(
+        Applier::Custody { .. } => follow_custody(
             &mut publisher, writer, tap, &asked, lag, &ledger.undecoded, steps, marks,
-            ledger.cells.map(CellMarks::custody), stop,
+            ledger.cells.map(CellMarks::custody), &ledger.demand, stop,
         ),
     };
     drop(asked);
@@ -974,9 +1033,14 @@ fn follow_custody(
     mut store: Option<StoreFeed>,
     mut marks: Option<Marks>,
     mut origins: Option<CellMarks>,
+    demand: &OnceLock<crate::feeds::DemandFeed>,
     stop: &StopSignal,
 ) -> Result<(), String> {
     let mut waiting: Vec<Read> = Vec::new();
+    // Custody's view holds every RFQ and every pool as they arrive, so what they ask of the
+    // sockets (an RFQ's leg books) and what is told of the pools follows the tape as custody does,
+    // never behind the exact fold.
+    let mut pools = crate::pools::PoolWatch::default();
     let answer_custody = |waiting: &mut Vec<Read>, publisher: &Publisher| {
         let taken = publisher.taken();
         if waiting.iter().all(|read| read.through > taken) {
@@ -1024,6 +1088,18 @@ fn follow_custody(
         if let Some(origins) = &mut origins {
             origins.apply_custody(publisher.view(), &published.step.transition);
         }
+        if live {
+            if let Some(feed) = demand.get() {
+                if let Err(reason) = feed.publish(publisher.view(), &published.step.transition) {
+                    if !stop.is_stopped() {
+                        return Err(reason.to_owned());
+                    }
+                }
+            }
+        }
+        for line in pools.after(publisher.view(), &published.step.transition, live) {
+            eprintln!("capture: pool {line}");
+        }
         undecoded
             .lock()
             .expect("undecoded poisoned")
@@ -1047,13 +1123,30 @@ fn follow_custody(
         Ok(())
     };
 
+    // At a stop the fold folds on through the sequencer's end, as the exact fold's stage does, so
+    // its ring and store hold every receipt the run took. Only a fold more than a publication
+    // queue ([`STEP_QUEUE`]) behind the sequencer stops short, and then it takes nothing more:
+    // what it leaves is on the tape, for the next run to catch up from, and no step it publishes
+    // ever follows a receipt it has not folded.
+    let drain = u64::try_from(STEP_QUEUE).expect("queue length fits u64");
+    let far_behind = |at: Seq| -> Result<bool, String> {
+        let behind = writer.next_seq().0.checked_sub(at.0)
+            .ok_or_else(|| "custody's reader is ahead of the sequencer".to_owned())?;
+        Ok(stop.is_stopped() && behind > drain)
+    };
+
     // 1. Catch up through all receipts already on disk before `tap.first()`, collecting pending
     //    `as_custody` reads on every step so reads never starve behind catch-up.
     let first = tap.first().0;
+    let mut abandoned = false;
     if publisher.taken() < first {
         let mut reader = TapeReader::open_at(&writer.dir(), Seq(publisher.taken()))
             .map_err(|err| format!("open tape for custody catch-up: {err}"))?;
-        while publisher.taken() < first && !stop.is_stopped() {
+        while publisher.taken() < first {
+            if far_behind(reader.next_seq())? {
+                abandoned = true;
+                break;
+            }
             let Some(env) = reader
                 .read_next()
                 .map_err(|err| format!("read custody catch-up: {err}"))?
@@ -1067,12 +1160,24 @@ fn follow_custody(
             waiting.extend(asked.try_iter());
             answer_custody(&mut waiting, publisher);
         }
+        if publisher.taken() < first && !abandoned {
+            return Err(format!(
+                "the tape ends at {}, before this run's first record {first}",
+                publisher.taken()
+            ));
+        }
     }
     waiting.extend(asked.try_iter());
     answer_custody(&mut waiting, publisher);
 
     // 2. Follow live receipts from `tap` (reading from disk on `Taken::Spilled` and rejoining).
-    while !stop.is_stopped() {
+    'follow: loop {
+        if abandoned {
+            break;
+        }
+        if far_behind(Seq(publisher.taken()))? {
+            break;
+        }
         match tap.take() {
             Taken::Receipt(env) => {
                 apply_one(&env, true, publisher)?;
@@ -1090,7 +1195,10 @@ fn follow_custody(
                 let mut reader = TapeReader::open_at(&writer.dir(), at)
                     .map_err(|err| format!("reopen custody tape after spill at {at:?}: {err}"))?;
                 let mut rejoin: Option<Seq> = None;
-                while !stop.is_stopped() {
+                loop {
+                    if far_behind(reader.next_seq())? {
+                        break 'follow;
+                    }
                     if let Some(until) = rejoin {
                         if reader.next_seq() >= until {
                             break;
@@ -1109,8 +1217,10 @@ fn follow_custody(
                             rejoin = Some(tap.rejoin());
                         }
                         None => {
+                            // The sequencer has ended with its last receipts not yet on the tape:
+                            // nothing after them is taken, so no step follows a hole.
                             if tap.ended() {
-                                break;
+                                break 'follow;
                             }
                             thread::sleep(ARCHIVE_WAIT);
                         }
@@ -1237,7 +1347,6 @@ fn follow(
     guards: Arc<GuardBook>,
     cells: Arc<Cells>,
     origins: bool,
-    demand: &OnceLock<mpsc::Sender<crate::feeds::Demand>>,
     stop: &StopSignal,
 ) -> Result<(), String> {
     let note = |env: &Envelope, refused: Option<&codec::DecodeError>| {
@@ -1323,7 +1432,6 @@ fn follow(
             })
             .map_err(|err| format!("start the publication: {err}"))?;
         let mut waiting = Vec::new();
-        let mut pools = crate::pools::PoolWatch::default();
         let ended = loop {
             match readings.recv() {
                 Ok(Staged::Receipt {
@@ -1356,18 +1464,8 @@ fn follow(
                     };
                     if live {
                         lag.record(&env);
-                        if let Some(tx) = demand.get() {
-                            if let Err(reason) = crate::feeds::Demand::publish(tx, publisher.view(), &outcome.transition) {
-                                if !stop.is_stopped() {
-                                    break Err(reason.to_owned());
-                                }
-                            }
-                        }
                     }
                     note(&env, outcome.decode_error.as_ref());
-                    for line in pools.after(publisher.view(), &outcome.transition, live) {
-                        eprintln!("capture: pool {line}");
-                    }
                     if to_publish
                         .send((env.seq.0 + 1, Some(ToPublish { receipt, outcome, counted, handed })))
                         .is_err()

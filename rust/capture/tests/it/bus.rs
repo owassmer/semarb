@@ -9,6 +9,7 @@ use std::sync::Arc;
 use capture::applier::{self, Bus, Ended, STAMP_TO_VIEW};
 use capture::latency::LatencyRegistry;
 use capture::{run, CaptureConfig, StopSignal};
+use codec::Plane;
 use intake::bus::{Applied, Followed, Follower, Publisher, Receipt, Replica};
 use intake::{Fold, LatencyRow, Route};
 use tape::clock;
@@ -77,13 +78,17 @@ fn count(steps: &[Applied]) -> u64 {
     u64::try_from(steps.len()).expect("a count")
 }
 
-/// A fold of the whole recording that takes every record as capture's exact fold does (the
-/// split's rule, [`Publisher::take`]: a frame of the market alone has no step, and no step
-/// keeps a market op), as an offline reader of the exact state makes one, and how many records
-/// it took.
-fn decoded(dir: &Path) -> (Publisher, u64) {
+/// A fold of the whole recording that takes every record as capture's fold of `plane` does (the
+/// split's rule, [`Publisher::take`]: a frame of the market alone has no step, and no step keeps a
+/// market op; a frame of another plane only advances the cut), as an offline reader of that plane
+/// makes one, and how many records it took.
+fn decoded(dir: &Path, plane: Plane) -> (Publisher, u64) {
     let mut reader = TapeReader::open(dir).expect("open the tape");
-    let mut publisher = Publisher::new(Fold::exact_with_blob_store(reader.blob_store()));
+    let fold = match plane {
+        Plane::Custody => Fold::custody_with_blob_store(reader.blob_store()).for_plane(Plane::Custody),
+        Plane::Catalog | Plane::Market => Fold::exact_with_blob_store(reader.blob_store()).for_plane(plane),
+    };
+    let mut publisher = Publisher::new(fold);
     let mut records = 0;
     while let Some(env) = reader.read_next().expect("read the tape") {
         let Some(published) = publisher.take(&env).expect("fold") else {
@@ -94,6 +99,21 @@ fn decoded(dir: &Path) -> (Publisher, u64) {
             "{:?}",
             published.step.decode_error
         );
+        records += 1;
+    }
+    (publisher, records)
+}
+
+/// [`decoded`] for a fold of the exact state's two planes together, as [`applier::spawn`] runs one.
+fn decoded_whole(dir: &Path) -> (Publisher, u64) {
+    let mut reader = TapeReader::open(dir).expect("open the tape");
+    let mut publisher = Publisher::new(Fold::exact_with_blob_store(reader.blob_store()));
+    let mut records = 0;
+    while let Some(env) = reader.read_next().expect("read the tape") {
+        let Some(published) = publisher.take(&env).expect("fold") else {
+            continue;
+        };
+        assert!(published.step.decode_error.is_none(), "{:?}", published.step.decode_error);
         records += 1;
     }
     (publisher, records)
@@ -110,72 +130,96 @@ fn same_state(follower: &Follower, cold: &Publisher) {
     assert_eq!(followed.listings().len(), decoded.listings().len());
     assert!(followed.accounts().keys().eq(decoded.accounts().keys()));
     assert!(followed.word().is_some() == decoded.word().is_some());
+    assert_eq!(followed.is_custody_only(), decoded.is_custody_only());
 }
 
 #[test]
-fn a_follower_of_captures_ring_holds_the_state_a_decoding_fold_of_the_tape_holds() {
+fn a_follower_of_each_planes_ring_holds_the_state_a_decoding_fold_of_that_plane_holds() {
     let dir = scratch("tape");
     let ring = scratch("ring");
     let stop_file = scratch("stop");
     fs::write(&stop_file, b"").expect("stop file");
 
-    // First run, on an empty tape. The follower attaches after capture has gone: the ring is
-    // read from the oldest step it holds, which here is the run's first.
+    // First run, on an empty tape. Each follower attaches after capture has gone: its plane's ring
+    // is read from the oldest step it holds, which here is the run's first.
     run_once(&dir, &ring, &stop_file);
+    // Capture folds the two planes apart and publishes each on its own ring: nothing publishes a
+    // fold of the two together at the run's bus ring, so a reader of it finds nothing to read
+    // rather than one plane's steps under another's name.
+    assert!(!ring.exists(), "no fold of both planes publishes at {}", ring.display());
     let blobs = TapeReader::open(&dir).expect("open the tape").blob_store();
-    let mut follower =
-        Follower::attach(&ring, Replica::new(Some(blobs.clone()))).expect("attach to the ring");
-    let steps = drain(&mut follower);
-    let first_run = count(&steps);
-    let (cold, records) = decoded(&dir);
-    assert_eq!(first_run, records, "one step for each record of the run");
-    assert!(first_run >= 3, "a run is at least its beginning, a declared source and its end");
-    same_state(&follower, &cold);
-    // The follower is told what each record was: the run's fences are facts of its steps.
+    let mut held = Vec::new();
+    for plane in [Plane::Catalog, Plane::Custody] {
+        let path = intake::ops::plane_ring(&ring, plane);
+        let mut follower = Follower::attach(&path, Replica::new_for(Some(plane), Some(blobs.clone())))
+            .expect("attach to the plane's ring");
+        assert_eq!(follower.plane(), Some(plane), "the ring says which plane it publishes");
+        let steps = drain(&mut follower);
+        let first_run = count(&steps);
+        let (cold, records) = decoded(&dir, plane);
+        assert_eq!(first_run, records, "one step for each record of the run the plane reads");
+        assert!(first_run >= 3, "a run is at least its beginning, a declared source and its end");
+        same_state(&follower, &cold);
+        // The follower is told what each record was: the run's fences are facts of its steps.
+        assert!(matches!(
+            steps.first().map(|step| &step.receipt),
+            Some(Receipt::Began { .. })
+        ));
+        assert!(matches!(
+            steps.last().map(|step| &step.receipt),
+            Some(Receipt::Stopped { reason }) if reason == "stop_file"
+        ));
+        // And which input it has seen: its chain through the last step is the chain an offline
+        // fold of the plane has there.
+        assert_eq!(steps.last().map(|step| step.chain), Some(cold.chain()));
+        let after_first = follower.published();
+        assert_eq!(after_first, cold.view().cut_u64());
+        held.push((plane, path, follower.folded().clone(), after_first, first_run));
+    }
+    // The custody ring's steps are the custody fold's, which keeps only what custody keeps: a
+    // replica of a whole state would reach another state from them, so it is refused.
+    let custody_ring = intake::ops::plane_ring(&ring, Plane::Custody);
     assert!(matches!(
-        steps.first().map(|step| &step.receipt),
-        Some(Receipt::Began { .. })
+        Follower::attach(&custody_ring, Replica::new(Some(blobs.clone()))),
+        Err(refused) if refused.kind() == std::io::ErrorKind::InvalidInput
     ));
+    // And a custody replica is refused the catalog's ring.
+    let catalog_ring = intake::ops::plane_ring(&ring, Plane::Catalog);
     assert!(matches!(
-        steps.last().map(|step| &step.receipt),
-        Some(Receipt::Stopped { reason }) if reason == "stop_file"
+        Follower::attach(&catalog_ring, Replica::new_for(Some(Plane::Custody), Some(blobs.clone()))),
+        Err(refused) if refused.kind() == std::io::ErrorKind::InvalidInput
     ));
-    // And which input it has seen: its chain through the last step is the chain an offline
-    // fold of the recording has there.
-    assert_eq!(steps.last().map(|step| step.chain), Some(cold.chain()));
-    let after_first = follower.published();
-    assert_eq!(after_first, cold.view().cut_u64());
 
-    // Second run, on the same tape. Capture's fold reads the first run back from the tape and
+    // Second run, on the same tape. Each plane's fold reads the first run back from the tape and
     // puts only the second on a new ring. A follower that holds the first run's state continues
     // from the new ring's first step with nothing missing between them.
-    let held = follower.folded().clone();
-    drop(follower);
     run_once(&dir, &ring, &stop_file);
-    let mut follower = Follower::attach(&ring, Replica::of(held, Some(blobs.clone()), after_first))
-        .expect("attach to the second run's ring");
-    assert_eq!(follower.resumes_at(), after_first);
-    let steps = drain(&mut follower);
-    let (cold, records) = decoded(&dir);
-    assert_eq!(first_run + count(&steps), records);
-    same_state(&follower, &cold);
-    // The chain runs from the tape's first record, across the two runs.
-    assert_eq!(steps.last().map(|step| step.chain), Some(cold.chain()));
+    for (plane, path, state, after_first, first_run) in held {
+        let mut follower = Follower::attach(&path, Replica::of(state, Some(blobs.clone()), after_first))
+            .expect("attach to the second run's ring");
+        assert_eq!(follower.resumes_at(), after_first);
+        let steps = drain(&mut follower);
+        let (cold, records) = decoded(&dir, plane);
+        assert_eq!(first_run + count(&steps), records);
+        same_state(&follower, &cold);
+        // The chain runs from the tape's first record, across the two runs.
+        assert_eq!(steps.last().map(|step| step.chain), Some(cold.chain()), "{plane:?} chain across two runs");
 
-    // A follower with nothing, attached to the second run's ring, is told what it lacks and is
-    // not handed a step to apply on top of a state it does not have.
-    let mut empty = Follower::attach(&ring, Replica::new(Some(blobs))).expect("attach");
-    assert!(matches!(
-        empty.poll(),
-        Ok(Followed::Gap { from: 0, to }) if to == after_first
-    ));
-    assert!(matches!(
-        empty.poll(),
-        Err(intake::bus::Stopped::Gapped { from: 0, to }) if to == after_first
-    ));
+        // A follower with nothing, attached to the second run's ring, is told what it lacks and
+        // is not handed a step to apply on top of a state it does not have.
+        let mut empty = Follower::attach(&path, Replica::new_for(Some(plane), Some(blobs.clone()))).expect("attach");
+        assert!(matches!(
+            empty.poll(),
+            Ok(Followed::Gap { from: 0, to }) if to == after_first
+        ));
+        assert!(matches!(
+            empty.poll(),
+            Err(intake::bus::Stopped::Gapped { from: 0, to }) if to == after_first
+        ));
+        let _ = fs::remove_file(&path);
+    }
 
     let _ = fs::remove_dir_all(&dir);
-    let _ = fs::remove_file(&ring);
     let _ = fs::remove_file(&stop_file);
 }
 
@@ -258,7 +302,7 @@ fn a_fold_that_falls_its_window_behind_reads_the_tape_and_publishes_every_step_o
     let mut follower =
         Follower::attach(&ring, Replica::new(Some(writer.blob_store()))).expect("attach");
     let steps = drain(&mut follower);
-    let (cold, records) = decoded(&dir);
+    let (cold, records) = decoded_whole(&dir);
     assert_eq!(records, last.0 + 1);
     assert_eq!(count(&steps), records);
     assert!(steps
@@ -362,7 +406,7 @@ fn a_fold_behind_passes_a_tape_of_market_frames_without_waiting_between_turns() 
     let mut follower =
         Follower::attach(&ring, Replica::new(Some(writer.blob_store()))).expect("attach");
     let steps = drain(&mut follower);
-    let (cold, records) = decoded(&dir);
+    let (cold, records) = decoded_whole(&dir);
     // The run's `Began`, the two declarations, the frames, the report and the `Stopped`.
     assert_eq!(last.0 + 1, frames + 5);
     assert_eq!(count(&steps), records);
