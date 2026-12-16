@@ -6,6 +6,19 @@ use exact::sparse::check_sparse_lp;
 
 mod frontier;
 
+use std::sync::Mutex;
+
+// Ties are path-dependent. Reuse only an exact prefix of the sequence of
+// effective local costs on an identical matrix, RHS and native dimension.
+struct PathPrices {
+    matrix: SparseMatrix,
+    rhs: Vec<Q>,
+    native: usize,
+    steps: Vec<(Vec<Q>, Vec<Q>)>,
+}
+
+static PATHS: Mutex<Vec<Mutex<Option<PathPrices>>>> = Mutex::new(Vec::new());
+
 struct Block {
     columns: Vec<usize>,
     rows: Vec<usize>,
@@ -14,6 +27,10 @@ struct Block {
     rhs: Vec<Q>,
     cost: Vec<Q>,
     basis: Dictionary,
+    history: Vec<(Vec<Q>, Vec<Q>)>,
+    cached: usize,
+    materialized: bool,
+    failed: bool,
     last: Option<(Vec<Q>, Vec<Q>)>,
 }
 
@@ -104,6 +121,10 @@ fn partition(a: &SparseMatrix, b: &[Q], c: &[Q], n: usize, resources: usize) -> 
                 rhs,
                 cost,
                 basis: Dictionary::default(),
+                history: Vec::new(),
+                cached: 0,
+                materialized: false,
+                failed: false,
                 last: None,
             }
         })
@@ -119,20 +140,51 @@ struct Proposal {
 }
 
 impl Block {
-    fn price(&mut self, prices: &[Q], pivots: &mut usize) -> Result<bool> {
+    fn restore_basis(&mut self, pivots: &mut usize) -> Result<()> {
+        if !self.materialized {
+            for (cost, expected) in &self.history {
+                check_deadline()?;
+                let Some((primal, count)) =
+                    self.basis.price_block(&self.matrix, &self.rhs, cost, self.columns.len())?
+                else { return Err(invalid("funding basis replay failed")) };
+                if primal != *expected {
+                    return Err(invalid("funding basis replay diverged"));
+                }
+                *pivots += count;
+            }
+            self.materialized = true;
+        }
+        Ok(())
+    }
+
+    fn price(&mut self, prices: &[Q], pivots: &mut usize, old: Option<&PathPrices>) -> Result<bool> {
         let mut cost = self.cost.clone();
         for link in &self.links {
             let change = prices[link.row].mul(&link.value);
             cost[link.column] = cost[link.column].sub(&change);
         }
         if self.last.as_ref().is_none_or(|(old, _)| *old != cost) {
+            if !self.materialized {
+                if let Some(step) = old.filter(|path| self.cached > 0 ||
+                    (path.native == self.columns.len() && path.rhs == self.rhs && path.matrix == self.matrix))
+                    .and_then(|path| path.steps.get(self.cached)).filter(|(old, _)| old == &cost)
+                {
+                    self.cached += 1;
+                    self.history.push(step.clone());
+                    self.last = Some(step.clone());
+                    return Ok(true);
+                }
+                self.restore_basis(pivots)?;
+            }
             let Some((primal, count)) =
                 self.basis
                     .price_block(&self.matrix, &self.rhs, &cost, self.columns.len())?
             else {
+                self.failed = true;
                 return Ok(false);
             };
             *pivots += count;
+            self.history.push((cost.clone(), primal.clone()));
             self.last = Some((cost, primal));
         }
         Ok(true)
@@ -157,6 +209,7 @@ pub(super) fn solve(
 ) -> Result<Option<DirectionPrice>> {
     let start = std::time::Instant::now();
     let Partition { shared, mut blocks } = partition(a, b, c, n, resources);
+    let paths = support::Previous::take(&PATHS, blocks.len());
     let m = shared.len();
     let mut prices = vec![Q::zero(); m + blocks.len()];
     let mut proposals = Vec::new();
@@ -176,7 +229,8 @@ pub(super) fn solve(
         let before = proposals.len();
         let price_one = |id: usize, block: &mut Block, prices: &[Q], local_pivots: &mut usize| -> Result<Option<Proposal>> {
             check_deadline()?;
-            if !block.price(prices, local_pivots)? {
+            let slot = paths.slots[id].lock().expect("exclusive funding block");
+            if !block.price(prices, local_pivots, slot.as_ref())? {
                 if profile {
                     eprintln!("funding: unresolved block {id} with {} rows in round {rounds}", block.rows.len());
                 }
@@ -300,7 +354,8 @@ pub(super) fn solve(
     if !objective.is_negative() {
         // Recover the supporting law only once, at the final resource
         // prices. Floating reduced costs can never certify a hold.
-        for block in &blocks {
+        for block in &mut blocks {
+            block.restore_basis(&mut pivots)?;
             let Some((cost, _)) = &block.last else {
                 return Ok(None);
             };
@@ -329,10 +384,63 @@ pub(super) fn solve(
     if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
         eprintln!("funding: {} blocks, {m} shared rows, {} proposals, {rounds} rounds, {pivots} local pivots, {master_pivots} master pivots, {:?}", blocks.len(), proposals.len(), start.elapsed());
     }
+    if profile || std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+        let reused = blocks.iter().map(|b| b.cached).sum::<usize>();
+        let count = blocks.iter().map(|b| b.history.len()).sum::<usize>();
+        eprintln!("funding_work blocks={} visited={} reused={reused} recomputed={} pivots={pivots}",
+            blocks.len(), blocks.len() * rounds, count - reused);
+    }
+    for (block, slot) in blocks.into_iter().zip(&paths.slots) {
+        if !block.failed && block.cached != block.history.len() {
+            *slot.lock().expect("exclusive funding block") = Some(PathPrices {
+                matrix: block.matrix, rhs: block.rhs, native: block.columns.len(), steps: block.history,
+            });
+        }
+    }
     Ok(Some(DirectionPrice {
         primal,
         dual,
         objective,
         pivots: pivots + master_pivots,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_price_prefix_matches_cold_after_shared_price_and_capacity_changes() {
+        let mut rows = Rows::default();
+        let shared = rows.push(Q::one());
+        for column in 0..2 {
+            rows.add(shared, column, Q::one());
+            let cap = rows.push(Q::one());
+            rows.add(cap, column, Q::one());
+        }
+        let (a, b, c) = rows.standard(vec![Q::one().neg(), Q::one().neg()]);
+        let local = |rhs: &[Q]| partition(&a, rhs, &c, 2, 1).blocks.remove(0);
+        let mut original = local(&b);
+        let mut pivots = 0;
+        assert!(original.price(&[Q::zero()], &mut pivots, None).unwrap());
+        let path = PathPrices {
+            matrix: original.matrix, rhs: original.rhs, native: original.columns.len(),
+            steps: original.history,
+        };
+        for changed in [false, true] {
+            let mut rhs = b.clone();
+            if changed {
+                rhs[1] = Q::zero();
+            }
+            let mut warm = local(&rhs);
+            let mut cold = local(&rhs);
+            for price in [Q::zero(), Q::from_u64(2).neg(), Q::zero()] {
+                let prices = [price];
+                assert!(warm.price(&prices, &mut pivots, Some(&path)).unwrap());
+                assert!(cold.price(&prices, &mut pivots, None).unwrap());
+                assert!(warm.last == cold.last);
+                assert_eq!(warm.cached, usize::from(!changed));
+            }
+        }
+    }
 }

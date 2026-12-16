@@ -5,6 +5,44 @@
 //! only. The optimizer and the checker retain the full joint ambiguity set.
 use super::*;
 use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+// A worker owns the previous comparison's local results exclusively for
+// this solve. An overlapping solve starts cold. Publish completed entries
+// even on expiry, so work already checked survives an interrupted search.
+// Slot numbers only propose matches. Each reader compares its full inputs.
+pub(super) struct Previous<T: 'static> {
+    home: &'static Mutex<Vec<Mutex<Option<T>>>>,
+    pub(super) slots: Vec<Mutex<Option<T>>>,
+}
+
+impl<T: 'static> Previous<T> {
+    pub(super) fn take(home: &'static Mutex<Vec<Mutex<Option<T>>>>, count: usize) -> Self {
+        let mut slots = match home.try_lock() {
+            Ok(mut old) => std::mem::take(&mut *old),
+            Err(_) => Vec::new(),
+        };
+        slots.resize_with(count, Mutex::default);
+        Self { home, slots }
+    }
+}
+
+impl<T: 'static> Drop for Previous<T> {
+    fn drop(&mut self) {
+        if let Ok(mut old) = self.home.try_lock() {
+            std::mem::swap(&mut *old, &mut self.slots);
+        }
+    }
+}
+
+struct Screen {
+    model: FactoredDomain,
+    hold: Vec<Q>,
+    upper: Vec<Q>,
+    scale: Q,
+    witness: Option<Support>,
+}
+static SCREENS: Mutex<Vec<Mutex<Option<Screen>>>> = Mutex::new(Vec::new());
 
 #[derive(Default)]
 struct Component {
@@ -354,6 +392,8 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
     let mut parts = Vec::new();
     let groups = components(d, Some(&p.portfolio_a));
     let count = groups.len();
+    let previous = Previous::take(&SCREENS, d.scopes.len());
+    let hits = std::sync::atomic::AtomicUsize::new(0);
     let screen_group = |group: Component| -> Result<(Vec<usize>, Option<Support>, bool)> {
         check_deadline()?;
         if group.scopes.is_empty() {
@@ -380,7 +420,19 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
             }
             local.columns = columns.len();
             let select = |values: &[Q]| columns.iter().map(|&j| values[j].clone()).collect::<Vec<_>>();
-            add_directions(&mut local, &select(hold), &select(upper), &scale)?;
+            let held = select(hold);
+            let caps = select(upper);
+            let mut slot = previous.slots[group.scopes[0]].lock().expect("exclusive screen");
+            if let Some(saved) = slot.as_ref().filter(|old| old.scale == scale && old.hold == held
+                && old.upper == caps && old.model == local)
+            {
+                if profile {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Ok((group.scopes, saved.witness.clone(), saved.witness.is_none()));
+            }
+            let model = local.clone();
+            add_directions(&mut local, &held, &caps, &scale)?;
             local.columns = 1;
             for leg in local.scopes.iter_mut().flat_map(|scope| &mut scope.legs) {
                 leg.column = 0;
@@ -395,6 +447,7 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
                 None => local.scopes.iter().map(|s| vec![false; s.legs.len()]).collect(),
             };
             let witness = linear(&local, &ends, true)?;
+            *slot = Some(Screen { model, hold: held, upper: caps, scale: scale.clone(), witness: witness.clone() });
             if let Some(support) = witness {
                 return Ok((group.scopes, Some(support), false));
             }
@@ -468,8 +521,8 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
     }
     if profile {
         let recomputed = rebuilt.load(std::sync::atomic::Ordering::Relaxed);
-        eprintln!("screen components_visited={count} residual_models={recomputed} active_scopes={} seconds={}",
-            active.iter().filter(|v| **v).count(), began.elapsed().as_secs_f64());
+        eprintln!("screen components_visited={count} recomputed={recomputed} unchanged={} active_scopes={} seconds={}",
+            hits.load(std::sync::atomic::Ordering::Relaxed), active.iter().filter(|v| **v).count(), began.elapsed().as_secs_f64());
     }
     if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
         eprintln!("direction components: {count}, active scopes {} of {}", active.iter().filter(|v| **v).count(), active.len());
@@ -644,7 +697,12 @@ fn linear(d: &FactoredDomain, suffix: &[Vec<bool>], screen: bool) -> Result<Opti
     let events = direction::price_worlds(&mut matrix, &mut cost, d, None)?;
     let native = cost.len();
     let (a, b, c) = matrix.standard(cost);
-    let lp = match crate::sparse_portfolio::numerical::checked_face(&a, &b, &c, native, true)? {
+    let candidate = if screen {
+        crate::sparse_portfolio::numerical::screen_candidate(&a, &b, &c, native)?
+    } else {
+        crate::sparse_portfolio::numerical::checked_face(&a, &b, &c, native, true)?
+    };
+    let lp = match candidate {
         Some(face) => face,
         None if screen => {
             // A failed numerical basis cannot justify elimination. Keep

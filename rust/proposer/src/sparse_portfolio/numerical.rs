@@ -492,6 +492,32 @@ fn dyadic(value: f64) -> Option<Q> {
     Some(Q::from_ratio(Sign::Pos, numerator, denominator))
 }
 
+/// Only for optional component elimination. A nonzero estimate merely
+/// declines to propose a witness, keeping the whole component in search.
+/// Neither feasibility solves nor portfolio pricing use this shortcut.
+pub(crate) fn screen_candidate(
+    matrix: &SparseMatrix,
+    b: &[Q],
+    c: &[Q],
+    native: usize,
+) -> Result<Option<SparseSolution>> {
+    let mut face = Dictionary::default();
+    if !face.select(matrix, b, c, native, PivotRule::Screen)? {
+        return Ok(None);
+    }
+    let mut objective = 0.0;
+    let mut scale = 1.0;
+    for (&column, &quantity) in face.basic.iter().zip(&face.rhs) {
+        let term = scalar(&c[column]) * quantity;
+        objective += term;
+        scale += term.abs();
+    }
+    if objective < -NOISE * scale {
+        return Ok(None);
+    }
+    face.recover(matrix, b, c, native)
+}
+
 pub(crate) fn checked_face(
     matrix: &SparseMatrix,
     b: &[Q],
