@@ -18,7 +18,7 @@ use exact::num::Q;
 use exact::schema::BookExtent;
 use exact::unit::UnitSpec;
 use tape::shm::cells::{BookName, CellRead, CellsReader, SeriesName, SeriesValue, NOT_INTEGER, NO_VALID_TIME};
-use tape::shm::changes::{Change, ChangesReader, Gap, Made, Print, Taken, Top, VisitError};
+use tape::shm::changes::{Change, ChangesReader, Gap, Journal, Made, Ordered, Print, Taken, Top, VisitError};
 
 /// The market of one capture run, read beside its ring.
 pub struct Markets {
@@ -27,6 +27,8 @@ pub struct Markets {
     changes: ChangesReader,
     run: u64,
     taken: Vec<Taken>,
+    ordered: Ordered,
+    journal: Option<Journal>,
     /// Whether [`Markets::overlay`] has read every cell into its market since this run's files
     /// were opened or the feed last gapped.
     whole: bool,
@@ -67,18 +69,32 @@ impl MarketCursor {
     }
 }
 
+/// One trade has one pair of exact economic quantities regardless of
+/// the representation the shared feed used for it.
+#[derive(Clone)]
+pub struct Trade {
+    pub price: Q,
+    pub quantity: Q,
+    pub side: Option<exact::schema::Side>,
+}
+
 /// A change of the market as [`Markets::overlay`] hands it over before it
 /// applies the books: in the feed's order, each with the receipt and both stamps that made it.
 #[derive(Clone)]
-pub enum Observed {
+pub enum Observed<'a> {
     /// A book's cell changed, to the top of book `top` (held, best bid, best ask) as the writer
     /// stated it with the change: every change in order, the book at each receipt's time, before
     /// the overlay applies each book once at its latest.
-    Book { slot: u32, origin: Arc<str>, listing: Arc<Agreement>, top: Top, made: Made },
+    Book {
+        slot: u32, origin: Arc<str>, listing: Arc<Agreement>, top: Top, made: Made,
+        /// Every level at this change, even if the live cell has moved. A
+        /// restored overlapping socket keeps its own receipt and timestamps.
+        depth: &'a CellRead,
+    },
     /// A series' new value, as its cell holds it: the quantity in the series' declared unit.
     Series(SeriesTick),
     /// A trade print on `listing`'s book.
-    Print { origin: String, listing: Agreement, print: Print, made: Made },
+    Print { origin: String, listing: Agreement, print: Trade, made: Made },
     /// `origin` entered maintenance (`halted`) or left it. While it is in maintenance no book of
     /// its is held.
     Origin { origin: String, halted: bool, made: Made },
@@ -210,6 +226,12 @@ fn series_digest(value: &SeriesValue) -> [u8; 32] {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Overlaid {
     pub reads: Vec<CellWitness>,
+    /// Entries restored from the recorded publication order, counted once.
+    pub repaired: u64,
+    /// Commits the individual economic observations in publication order,
+    /// independently of any later cell reread or archive repair.
+    pub change_digest: Option<[u8; 32]>,
+    pub depth_pages: u64,
     /// Whole receipts' changes taken from the feed.
     pub runs: Vec<PublicationRun>,
     /// Books applied to the market, each once, at its latest.
@@ -273,8 +295,36 @@ impl Markets {
     /// authenticated state. Reopen slot names from this same immutable run.
     /// Never copy current depth or introduce an artificial discontinuity.
     pub fn resume(ring: &Path, cursor: MarketCursor) -> Result<Self, VisitError<String>> {
+        Self::restore(ring, cursor, None)
+    }
+
+    /// Continue an authenticated statistical checkpoint even after either
+    /// the fixed feed or the depth pages have wrapped.
+    pub fn resume_recorded(ring: &Path, tape: &Path, cursor: MarketCursor) -> Result<Self, VisitError<String>> {
+        let journal = Journal::at(tape, cursor.run);
+        Self::restore(ring, cursor, Some(journal))
+    }
+
+    /// Start a statistical reader at its own bound. A mature reader restores
+    /// its full checkpoint through resume_recorded and requires no reread.
+    pub fn ordered(ring: &Path, tape: &Path, next: u64) -> Result<Self, VisitError<String>> {
         let mut source = Self::open(ring).map_err(|e| VisitError::Rejected(e.to_string()))?;
-        source.changes.seek(cursor.run, cursor.end)?;
+        source.journal = Some(Journal::at(tape, source.run));
+        source.seek(source.run, next)?;
+        Ok(source)
+    }
+
+    fn seek(&mut self, run: u64, next: u64) -> Result<(), VisitError<String>> {
+        match &mut self.journal {
+            Some(history) => history.seek(&mut self.changes, next),
+            None => self.changes.seek(run, next),
+        }
+    }
+
+    fn restore(ring: &Path, cursor: MarketCursor, journal: Option<Journal>) -> Result<Self, VisitError<String>> {
+        let mut source = Self::open(ring).map_err(|e| VisitError::Rejected(e.to_string()))?;
+        source.journal = journal;
+        source.seek(cursor.run, cursor.end)?;
         let mut previous = None;
         for entry in cursor.revisions {
             if previous.is_some_and(|last| last >= entry.slot) {
@@ -293,7 +343,7 @@ impl Markets {
         }
         // Name resolution can race an overwrite. Check the exact position
         // again before letting any caller reuse a retained read.
-        source.changes.seek(cursor.run, cursor.end)?;
+        source.seek(cursor.run, cursor.end)?;
         if !source.cells.current() {
             return Err(VisitError::Rejected("market cells replaced during attachment".into()));
         }
@@ -316,6 +366,8 @@ impl Markets {
             cells,
             changes,
             taken: Vec::new(),
+            ordered: Ordered::default(),
+            journal: None,
             whole: false,
             changed: BTreeSet::new(),
             read: CellRead::default(),
@@ -404,37 +456,57 @@ impl Markets {
         let mut done = Overlaid::default();
         let mut prefix = 0;
         if !self.cells.current() {
+            if self.journal.is_some() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "ordered reader requires a new capture run"));
+            }
             let ring = self.ring.clone();
             *self = Self::open_oldest(&ring)?;
         }
         if !self.whole {
-            each(Observed::Discontinuity { run: self.run, from: 0, to: self.changes.position() });
-            prefix = self.invalidate(market, false);
+            let to = self.changes.position();
+            // An authenticated compact seed covers observations before
+            // its cursor. Only a snapshot attachment lacks that prefix.
+            let from = if self.journal.is_some() { to } else { 0 };
+            each(Observed::Discontinuity { run: self.run, from, to });
+            prefix = self.invalidate(market);
             done.reread = true;
         }
+        let mut commitment = None;
         let bound = self.changes.reserved();
         while self.changes.position() < bound {
             let from = self.changes.position();
-            match self.changes.next(&mut self.taken) {
-                Ok(true) => {
-                    let made = self.taken.first().ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "empty market publication")
-                    })?.made;
-                    done.runs.push(PublicationRun(
-                        made.receipt,
-                        made.stream_id,
-                        self.changes.position() - from,
-                    ));
-                    self.take(market, &mut each);
-                }
-                Ok(false) => break,
-                Err(gap) => {
-                    each(Observed::Discontinuity { run: self.run, from: gap.from, to: gap.to });
-                    prefix = self.invalidate(market, done.reread);
-                    done.reread = true;
-                }
+            if !self.ordered.next(&mut self.changes, self.journal.as_mut())? {
+                break;
             }
+            let made = self.ordered.entries.first().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "empty market publication")
+            })?.made;
+            let count = self.changes.position() - from;
+            if self.ordered.repaired {
+                done.repaired += count;
+            }
+            done.runs.push(PublicationRun(made.receipt, made.stream_id, count));
+            let hash = commitment.get_or_insert_with(|| {
+                let mut hash = tape::sha256::Sha256::new();
+                hash.update(b"semarb:market:ordered-changes:v1");
+                hash.update(&self.run.to_le_bytes());
+                hash.update(&from.to_le_bytes());
+                hash
+            });
+            for word in [count, made.receipt, made.stream_id, made.wall_ns, made.monotonic_ns] {
+                hash.update(&word.to_le_bytes());
+            }
+            for book in self.ordered.books() {
+                done.depth_pages = done.depth_pages.checked_add(tape::shm::changes::Images::pages_for(book))
+                    .ok_or_else(|| io::Error::other("market image count overflow"))?;
+            }
+            for value in self.ordered.values() {
+                done.depth_pages = done.depth_pages.checked_add(tape::shm::changes::Images::value_pages(value))
+                    .ok_or_else(|| io::Error::other("market image count overflow"))?;
+            }
+            self.take(market, &mut each, hash)?;
         }
+        done.change_digest = commitment.map(|hash| hash.finalize());
         done.books = self.apply_changed(market, prefix, &mut done.reads);
         if !self.cells.current() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "capture restarted during overlay"));
@@ -442,12 +514,10 @@ impl Markets {
         Ok(done)
     }
 
-    /// Books enter the market only after the batch. The first gap retires the
-    /// prior image. Each later gap invalidates just the intervening changes.
-    fn invalidate(&mut self, market: &mut view::Market, retired: bool) -> u32 {
-        if !retired {
-            let _ = market.retire_all();
-        }
+    /// Only a new publication run retires the prior image. Repair of
+    /// missing changes within this run preserves every continuous trial.
+    fn invalidate(&mut self, market: &mut view::Market) -> u32 {
+        let _ = market.retire_all();
         self.changed.clear();
         self.revisions.clear();
         self.whole = true;
@@ -456,61 +526,102 @@ impl Markets {
 
     /// One receipt's changes: a book's is kept to apply at its latest, every other is applied
     /// and handed to `each`.
-    fn take(&mut self, market: &mut view::Market, each: &mut impl FnMut(Observed)) {
-        let taken = std::mem::take(&mut self.taken);
-        for change in &taken {
+    fn take(
+        &mut self, market: &mut view::Market, each: &mut impl FnMut(Observed),
+        hash: &mut tape::sha256::Sha256,
+    ) -> io::Result<()> {
+        let ordered = std::mem::take(&mut self.ordered);
+        let mut depths = ordered.books().iter();
+        let mut values = ordered.values().iter();
+        let run = self.run;
+        let identity = |origin: &str, listing: &Agreement| {
+            descriptor(run, &[b"book", origin.as_bytes(), listing.id().registry(), listing.id().code()])
+        };
+        for change in &ordered.entries {
+            change.change.commit_payload(hash);
+            let exact = if change.change.has_value() {
+                let bytes = values.next().ok_or_else(|| invalid_change(change, "missing exact value"))?;
+                hash.update(&u64::try_from(bytes.len()).expect("market value fits u64").to_le_bytes());
+                hash.update(bytes);
+                Some(bytes.as_slice())
+            } else {
+                None
+            };
             match change.change {
                 Change::Book { slot, top, .. } => {
                     self.changed.insert(slot);
-                    if let Some((origin, listing)) = self.named(slot) {
-                        each(Observed::Book { slot, origin, listing, top, made: change.made });
-                    }
+                    let (origin, listing) = self.named(slot).ok_or_else(|| invalid_change(change, "book name"))?;
+                    let depth = depths.next().ok_or_else(|| invalid_change(change, "missing depth"))?;
+                    hash.update(&identity(&origin, &listing));
+                    hash.update(&book_digest(depth, &mut self.ladders));
+                    // Late frames of an ended listing cannot create new trials.
+                    let top = Top { held: top.held && !market.is_retired(&listing), ..top };
+                    each(Observed::Book { slot, origin, listing, top, made: change.made, depth });
                 }
                 Change::Series { slot, cell_seq, .. } => {
-                    if let Some(tick) = self.tick(change) {
-                        self.revisions.insert(slot, (cell_seq, tick.made));
-                        each(Observed::Series(tick));
-                    } else {
-                        self.revisions.remove(&slot);
-                    }
+                    let tick = self.series_tick(change, exact).ok_or_else(|| invalid_change(change, "series value or unit"))?;
+                    let name = &tick.name;
+                    let unit = self.cells.series_unit(slot).ok_or_else(|| invalid_change(change, "series unit"))?;
+                    hash.update(&descriptor(run, &[b"series", &name.party.0, &name.party.1,
+                        &name.quantity.0, &name.quantity.1, &name.label, unit]));
+                    self.revisions.insert(slot, (cell_seq, tick.made));
+                    each(Observed::Series(tick));
                 }
                 Change::Print { slot, print } => {
+                    let name = self.cells.book_name(slot).ok_or_else(|| invalid_change(change, "print name"))?;
+                    let listing = listing_of(&name);
+                    hash.update(&identity(&name.origin, &listing));
+                    let (price, quantity, side) = match print {
+                        Print::Decimal { price, quantity, price_scale, quantity_scale, side } =>
+                            (view::q_at(price, price_scale), view::q_at(quantity, quantity_scale), side),
+                        Print::Exact { side } => {
+                            let bytes = exact.ok_or_else(|| invalid_change(change, "missing trade"))?;
+                            let (price, quantity) = view::encoding::decode_all::<(Q, Q)>(bytes)
+                                .map_err(|_| invalid_change(change, "trade rationals"))?;
+                            (price, quantity, side)
+                        }
+                    };
+                    let side = match side {
+                        tape::shm::changes::Side::Buy => Some(exact::schema::Side::Buy),
+                        tape::shm::changes::Side::Sell => Some(exact::schema::Side::Sell),
+                        tape::shm::changes::Side::Unstated => None,
+                    };
+                    let print = Trade { price, quantity, side };
                     market.print();
-                    if let Some(name) = self.cells.book_name(slot) {
-                        let listing = listing_of(&name);
-                        each(Observed::Print { origin: name.origin, listing, print, made: change.made });
-                    }
+                    each(Observed::Print { origin: name.origin, listing, print, made: change.made });
                 }
                 Change::Origin { slot, halted, .. } => {
-                    if let Some(name) = self.cells.book_name(slot) {
-                        if halted {
-                            self.revisions.retain(|key, _| {
-                                self.named.get(key).is_none_or(|(origin, _)| origin.as_ref() != name.origin)
-                            });
-                            market.retire_origin(&name.origin);
-                        }
-                        each(Observed::Origin { origin: name.origin, halted, made: change.made });
+                    let name = self.cells.book_name(slot).ok_or_else(|| invalid_change(change, "origin"))?;
+                    hash.update(&descriptor(run, &[b"origin", name.origin.as_bytes()]));
+                    if halted {
+                        self.revisions.retain(|key, _| {
+                            self.named.get(key).is_none_or(|(origin, _)| origin.as_ref() != name.origin)
+                        });
+                        market.retire_origin(&name.origin);
                     }
+                    each(Observed::Origin { origin: name.origin, halted, made: change.made });
                 }
                 Change::Lifecycle { slot, kind } => {
-                    // The tag of a kind this build's writer wrote; no other is written.
-                    if let (Some(name), Ok(kind)) = (self.cells.book_name(slot), view::encoding::decode_all::<view::LifecycleKind>(&[kind])) {
-                        let listing = listing_of(&name);
-                        each(Observed::Lifecycle { origin: name.origin, listing, kind, made: change.made });
-                    }
+                    let name = self.cells.book_name(slot).ok_or_else(|| invalid_change(change, "lifecycle name"))?;
+                    let kind = view::encoding::decode_all::<view::LifecycleKind>(&[kind])
+                        .map_err(|_| invalid_change(change, "lifecycle kind"))?;
+                    let listing = listing_of(&name);
+                    hash.update(&identity(&name.origin, &listing));
+                    each(Observed::Lifecycle { origin: name.origin, listing, kind, made: change.made });
                 }
                 Change::Ended { slot } => {
                     self.changed.remove(&slot);
                     self.revisions.remove(&slot);
-                    if let Some(name) = self.cells.book_name(slot) {
-                        let listing = listing_of(&name);
-                        market.retire_ended_listing(&listing);
-                        each(Observed::Ended { origin: name.origin, listing, made: change.made });
-                    }
+                    let name = self.cells.book_name(slot).ok_or_else(|| invalid_change(change, "ending name"))?;
+                    let listing = listing_of(&name);
+                    hash.update(&identity(&name.origin, &listing));
+                    market.retire_ended_listing(&listing);
+                    each(Observed::Ended { origin: name.origin, listing, made: change.made });
                 }
             }
         }
-        self.taken = taken;
+        self.ordered = ordered;
+        Ok(())
     }
 
     /// Apply each changed book to `market` once, as its cell holds it now. Say how many were held.
@@ -589,13 +700,29 @@ impl Markets {
         Ok(handed)
     }
 
-    /// The series value a change wrote, by its series' name, with its unit: `None` for a change of
-    /// no series, for a value no 64-bit decimal holds, which the change flags ([`NOT_INTEGER`]) and
-    /// whose exact figure is its socket's frame on the tape, and for a series whose writer stated
-    /// no unit it can read.
+    /// A complete tick with the name, quantity and unit at this change.
+    /// A low-level caller may already have lost a referenced value. The
+    /// ordered overlay stages it before the first effect of the receipt.
     pub fn tick(&mut self, taken: &Taken) -> Option<SeriesTick> {
+        if !taken.change.has_value() {
+            return self.series_tick(taken, None);
+        }
+        let mut bytes = Vec::new();
+        if self.changes.value_image(taken, &mut bytes).is_err() {
+            return None;
+        }
+        self.series_tick(taken, Some(&bytes))
+    }
+
+    fn series_tick(&mut self, taken: &Taken, exact: Option<&[u8]>) -> Option<SeriesTick> {
         let Change::Series { slot, value, .. } = taken.change else { return None };
-        let quantity = crate::book_cells::series_quantity(value.units, value.scale, value.flags)?;
+        let quantity = match exact {
+            Some(bytes) => {
+                let Ok(quantity) = view::encoding::decode_all::<Q>(bytes) else { return None };
+                quantity
+            }
+            None => crate::book_cells::series_quantity(value.units, value.scale, value.flags)?,
+        };
         let (name, unit) = match self.series_names.entry(slot) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -649,6 +776,11 @@ impl Markets {
             None => false,
         }
     }
+}
+
+fn invalid_change(taken: &Taken, why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData,
+        format!("invalid {why} at market position {}, receipt {}", taken.position, taken.made.receipt))
 }
 
 /// The listing a book's name names.
@@ -835,7 +967,10 @@ mod tests {
             asks,
         };
         let made = |receipt: u64| Made { receipt, stream_id: 9, wall_ns: receipt * 1_000, monotonic_ns: receipt };
-        let top = Top { epoch: 0, held: true, bid: None, ask: None };
+        let publish = |slot, image: CellBook<'_>| {
+            let seq = cells.write(slot, &image).expect("write");
+            cells.changes().publish_book(made(image.receipt), slot, seq, &image).expect("publish");
+        };
         // Written before the reader opens: the first overlay reads them from the cells.
         cells.write(sa, &book(10, &[(48, 10)], &[(50, 7)])).expect("write");
         cells.write(sb, &book(11, &[(30, 1)], &[(35, 2)])).expect("write");
@@ -856,8 +991,7 @@ mod tests {
         // A changes twice and is applied once, at its latest; a series' value and an origin's
         // maintenance are handed over in order; the halted origin's book is not held.
         for (receipt, bids) in [(12, &[(49, 3)][..]), (13, &[(49, 4)][..])] {
-            let cell_seq = cells.write(sa, &book(receipt, bids, &[(51, 1)])).expect("write");
-            cells.changes().publish(made(receipt), &[Change::Book { slot: sa, cell_seq, top }]).expect("publish");
+            publish(sa, book(receipt, bids, &[(51, 1)]));
         }
         let mut held = Vec::new();
         view::encoding::Encoded::encode(&exact::unit::UnitSpec::of(exact::unit::Dimension::Ratio, exact::unit::Denominator::One, exact::num::PosQ::one()), &mut held);
@@ -868,8 +1002,7 @@ mod tests {
         cells.changes().publish(made(14), &[Change::Series { slot: brti, cell_seq, value: stated }]).expect("publish");
         assert_eq!(markets.revision(sa), Some((2, made(10))), "the issued view still owns its price");
         let series_seq = cell_seq;
-        let cell_seq = cells.write(sc, &book(15, &[(60, 5)], &[(62, 5)])).expect("write");
-        cells.changes().publish(made(15), &[Change::Book { slot: sc, cell_seq, top }]).expect("publish");
+        publish(sc, book(15, &[(60, 5)], &[(62, 5)]));
         let (pmus, cell_seq) = cells.origin("polymarket-us", 1, true).expect("origin");
         cells.changes().publish(made(16), &[Change::Origin { slot: pmus, cell_seq, halted: true }]).expect("publish");
         seen.clear();
@@ -910,8 +1043,7 @@ mod tests {
         for ended in cells.end_listing(b"kalshi market", b"KXB") {
             cells.changes().publish(made(17), &[Change::Ended { slot: ended }]).expect("publish");
         }
-        let cell_seq = cells.write(sb, &book(18, &[(31, 1)], &[(36, 2)])).expect("write");
-        cells.changes().publish(made(18), &[Change::Book { slot: sb, cell_seq, top }]).expect("publish");
+        publish(sb, book(18, &[(31, 1)], &[(36, 2)]));
         seen.clear();
         let done = markets.overlay(&mut market, |observed| seen.push(kind(&observed))).expect("overlay");
         assert_eq!(seen, ["ended KXB", "book KXB"].map(str::to_owned).to_vec());
@@ -923,7 +1055,14 @@ mod tests {
         // Replay four consecutive BRTI prints through a two-entry ring. The
         // fourth arrives during recovery, overwriting the next unread tick.
         let writer = tape::shm::changes::ChangesWriter::create(&ring.with_extension("changes"), 2, 5).unwrap();
-        let mut markets = Markets::open(&ring).unwrap();
+        let tape = ring.with_extension("tape");
+        writer.record(&tape, |e| panic!("{e}")).unwrap();
+        let mut markets = Markets::ordered(&ring, &tape, 0).unwrap();
+        let mut unattached = Markets::open(&ring).unwrap();
+        let mut comparison = view::Market::default();
+        markets.overlay(&mut comparison, |_| {}).unwrap();
+        let cursor = markets.checkpoint().unwrap();
+        let expected = std::cell::RefCell::new(Vec::new());
         let csv = include_str!("../../../rows/evidence/fixtures/kalshi/cfbenchmarks_brti_0436Z.csv");
         let mut ticks = csv.lines().filter(|line| line.as_bytes().first().is_some_and(u8::is_ascii_digit));
         let mut publish = |receipt| {
@@ -939,29 +1078,53 @@ mod tests {
             let cell_seq = cells.write_series(brti, &state);
             let value = Value { units, valid_ns, ..stated };
             writer.publish(stamp, &[Change::Series { slot: brti, cell_seq, value }]).unwrap();
+            writer.checkpoint_history().unwrap();
+            expected.borrow_mut().push((receipt, valid_ns, units));
             cell_seq
         };
         publish(19);
         publish(20);
         let retained = publish(21);
-        let mut gaps = Vec::new();
+        let mut restarted = Markets::resume_recorded(&ring, &tape, cursor).unwrap();
+        let mut seen_ticks = Vec::new();
         let mut latest = 0;
         let done = markets.overlay(&mut market, |observed| {
-            if let Observed::Discontinuity { from, to, .. } = observed {
-                gaps.push((from, to));
-                if to == 1 {
-                    latest = publish(22);
-                }
+            let Observed::Series(tick) = observed else { panic!("spurious gap or change") };
+            if tick.made.receipt == 19 {
+                latest = publish(22);
             }
+            seen_ticks.push(tick);
         }).unwrap();
-        assert_eq!(gaps, [(0, 0), (0, 1), (1, 2)]);
-        assert_eq!(done.books, 1);
-        assert_eq!(done.runs, [PublicationRun(21, 9, 1)]);
+        assert_eq!(done.repaired, 2);
+        assert_eq!(done.runs, [PublicationRun(19, 9, 1), PublicationRun(20, 9, 1), PublicationRun(21, 9, 1)]);
         assert_eq!(markets.revision(brti), Some((retained, made(21))));
         assert!(same_book(&market, &mut markets, "kalshi", &a));
         assert!(market.is_retired(&b) && market.book("kalshi", &b).is_none());
-        markets.overlay(&mut market, |_| {}).unwrap();
+        markets.overlay(&mut market, |change| {
+            let Observed::Series(tick) = change else { panic!("expected a tick") };
+            seen_ticks.push(tick);
+        }).unwrap();
         assert_eq!(markets.revision(brti), Some((latest, made(22))));
+        let mut restored = Vec::new();
+        let after = restarted.overlay(&mut comparison, |change| {
+            let Observed::Series(tick) = change else { panic!("unexpected reset") };
+            restored.push(tick);
+        }).unwrap();
+        assert_eq!(after.repaired, 2);
+        assert!(seen_ticks == restored);
+        assert_eq!(seen_ticks.len(), 4);
+        for (tick, &(receipt, valid_ns, units)) in seen_ticks.iter().zip(expected.borrow().iter()) {
+            assert_eq!(tick.made, made(receipt));
+            assert_eq!(tick.valid_ns, Some(valid_ns));
+            let entry = Taken {
+                made: tick.made, change: Change::Series { slot: brti,
+                    cell_seq: 0, value: Value { units, valid_ns, ..stated } },
+                position: 0, image: None,
+            };
+            assert!(markets.tick(&entry).as_ref() == Some(tick));
+        }
+        assert!(unattached.overlay(&mut view::Market::default(), |_| {}).is_err());
+        assert_eq!(unattached.position(), 0);
 
         // Overwrite the publication during the consumer callback, as
         // happens when the writer laps a busy pricing reader.
@@ -984,10 +1147,14 @@ mod tests {
         copied.valid_ns += 1;
         assert_ne!(witness.digest, series_digest(&copied));
 
-        // Capture begins a new run: the reader opens its files, says so, and reads them whole.
+        // A previous run's archive cannot be applied to a new mapping.
+        drop(writer);
+        let mut markets = Markets::open(&ring).unwrap();
         drop(cells);
         let cells = Cells::create(&ring.with_extension("cells"), 6).expect("a new run's cells");
         let slot = cells.slot("kalshi", a.id().registry(), a.id().code()).expect("slot");
+        assert!(restarted.overlay(&mut comparison, |_| {}).is_err());
+        std::fs::remove_dir_all(tape).unwrap();
         cells.write(slot, &book(3, &[(20, 1)], &[(25, 1)])).expect("write");
         seen.clear();
         let done = markets.overlay(&mut market, |observed| seen.push(kind(&observed))).expect("overlay");
@@ -1012,3 +1179,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod recorded;

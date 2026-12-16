@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use tape::{
     shm::{
         cells::{CellBook, Cells, SeriesValue},
-        changes::{Change, Level, Made, Top},
+        changes::{Change, Made},
     },
     submission::{Incoming, PendingSubmission, Progress, Submissions, Submitter},
 };
@@ -201,36 +201,15 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
             ..image
         };
         let cell_seq = writer.write(slot, &update).unwrap();
-        let level = |(price, quantity), (price_scale, quantity_scale)| {
-            Some(Level {
-                price,
-                quantity,
-                price_scale,
-                quantity_scale,
-            })
-        };
-        let top = Top {
-            held: true,
-            epoch: image.epoch,
-            bid: level(bids[0], image.bid_scales),
-            ask: level(asks[0], image.ask_scales),
-        };
-        writer
-            .changes()
-            .publish(
-                Made {
-                    receipt,
-                    stream_id: image.stream_id,
-                    wall_ns: update.wall_ns,
-                    monotonic_ns,
-                },
-                &[Change::Book {
-                    slot,
-                    cell_seq,
-                    top,
-                }],
-            )
-            .unwrap();
+        writer.changes().publish_book(
+            Made {
+                receipt,
+                stream_id: image.stream_id,
+                wall_ns: update.wall_ns,
+                monotonic_ns,
+            },
+            slot, cell_seq, &update,
+        ).unwrap();
     };
     let top = book.asks.first().unwrap();
     let (limit, size) = if passive {

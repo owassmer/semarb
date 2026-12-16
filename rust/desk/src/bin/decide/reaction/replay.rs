@@ -14,7 +14,7 @@ use tape::{
     record::{Envelope, Record},
     shm::{
         cells::Cells,
-        changes::{Change, ChangesReader, ChangesWriter, Made, Taken},
+        changes::{Change, ChangesReader, ChangesWriter, Images, Made, Taken},
     },
 };
 
@@ -28,7 +28,7 @@ impl Drop for Scratch {
     }
 }
 
-type Publication = (Made, Vec<Change>);
+type Publication = (Made, Vec<Change>, Images);
 
 struct Overlay {
     decoded: ChangesReader,
@@ -60,7 +60,7 @@ impl Overlay {
         let ordered = ChangesWriter::create(&changes, entries, run).map_err(|e| e.to_string())?;
         let sockets = Replay::new(Arc::clone(&cells), Arc::clone(publisher.codecs()));
         lane.publish_cells(cells);
-        let feed = market::Feed::open(&ring, false)?;
+        let feed = market::Feed::open(&ring)?;
         Ok(Self {
             decoded, ordered, sockets, feed, slots: market::ReplaySlots::default(), _scratch: scratch,
         })
@@ -132,14 +132,17 @@ impl Split {
                 if cursor != drain.end {
                     return Err(format!("uncited market changes at {cursor}"));
                 }
-                largest = largest.max(cursor - begin);
+                if drain.change_digest.is_some() == drain.runs.is_empty() {
+                    return Err(format!("market changes and digest disagree at {cursor}"));
+                }
+                largest = largest.max(cursor - begin).max(drain.depth_pages);
                 previous = drain.cut;
 
             }
             if cited["end"] != cursor {
                 return Err(format!("incomplete market schedule at {cursor}"));
             }
-            schedule.push_back(read.schedule.into());
+            schedule.push_back(read.schedule.into_iter().map(Arc::unwrap_or_clone).collect());
             previous = cut;
         }
         let entries = usize::try_from(largest)
@@ -253,11 +256,25 @@ impl Split {
             if *left == 0 {
                 self.remaining.remove(&key);
             }
+            // A later socket write can precede the strategic drain. Keep the
+            // decoder's own ladder for each occurrence through reordering.
+            let mut images = Images::default();
+            let mut depth = tape::shm::cells::CellRead::default();
+            let mut exact = Vec::new();
+            for (i, entry) in self.scratch.iter().enumerate() {
+                if let Change::Book { slot, cell_seq, .. } = entry.change {
+                    self.overlay.decoded.book_image(entry, &mut depth).map_err(|e| e.to_string())?;
+                    images.push(i, slot, cell_seq, &depth.as_book());
+                } else if entry.change.has_value() {
+                    self.overlay.decoded.value_image(entry, &mut exact).map_err(|e| e.to_string())?;
+                    images.push_value(i, &entry.change, &exact);
+                }
+            }
             let changes = self.scratch.iter().map(|entry| entry.change).collect();
             self.pending
                 .entry(key)
                 .or_default()
-                .push_back((made, changes));
+                .push_back((made, changes, images));
         }
         Ok(())
     }
@@ -335,7 +352,7 @@ impl Split {
             self.decode()?;
         }
         let runs = self.pending.get_mut(&key).ok_or("missing market run")?;
-        let (made, changes) = runs.pop_front().ok_or("consumed market run")?;
+        let (made, changes, mut images) = runs.pop_front().ok_or("consumed market run")?;
         if runs.is_empty() {
             self.pending.remove(&key);
         }
@@ -345,7 +362,7 @@ impl Split {
             ));
         }
         self.overlay.ordered
-            .publish(made, &changes)
+            .publish_images(made, &changes, &mut images)
             .map_err(|e| e.to_string())
     }
 

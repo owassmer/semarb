@@ -567,7 +567,7 @@ impl Codecs {
             return None;
         }
         match self.reader(origin, channel) {
-            Ok((Reader::Declared(message), _)) => BookReader::declared(message, origin, channel),
+            Ok((Reader::Declared(message), _)) => BookReader::declared(Arc::clone(self), message, origin, channel, account, stream_id),
             Ok((Reader::Kalshi(kalshi::Reader::Ws), _)) => {
                 Some(BookReader::decoded(Arc::clone(self), origin, channel, account, stream_id, Some(Binary::KalshiPredictions)))
             }

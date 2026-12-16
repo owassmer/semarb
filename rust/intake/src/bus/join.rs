@@ -629,13 +629,14 @@ impl Follower {
     }
 
     pub fn market_mut(&mut self) -> &mut view::Market {
-        &mut self
-            .replica
-            .as_mut()
-            .expect("outside repair")
-            .state
-            .folded
-            .market
+        self.market_parts().1
+    }
+
+    /// Score the path at the current verified terms while installing just
+    /// the latest displayed books. No snapshot of either ledger is needed.
+    pub fn market_parts(&mut self) -> (&View, &mut view::Market) {
+        let folded = &mut self.replica.as_mut().expect("outside repair").state.folded;
+        (&folded.view, &mut folded.market)
     }
 
     pub fn resumes_at(&self) -> u64 {

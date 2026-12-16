@@ -179,9 +179,13 @@ impl BookWriters {
     /// Select the published book by source receipt, even when two sockets finish
     /// decoding in the opposite order. Withdrawing a non-current book is silent.
     pub fn update(&mut self, stream: u64, epoch: u64, held: bool, fill: impl FnOnce(&mut CellRead)) -> Option<&CellRead> {
-        let previous = self.books.iter().max_by_key(|b| b.receipt).map(|b| b.stream_id);
         if !held {
-            self.books.retain(|b| b.stream_id != stream);
+            // A previously published withdrawal is the cell's state, never
+            // another live socket. Closing an unsubscribed socket has no
+            // second economic effect.
+            let previous = self.books.iter().filter(|b| b.flags & NO_BOOK == 0)
+                .max_by_key(|b| (b.epoch, b.receipt)).map(|b| b.stream_id);
+            self.books.retain(|b| b.stream_id != stream && b.flags & NO_BOOK == 0);
             if previous != Some(stream) {
                 return None;
             }
@@ -368,7 +372,13 @@ impl Cells {
     /// them (the same name with the extension `changes`). Every file is sparse: a slot, a name, a
     /// level or an entry takes memory once it is written.
     pub fn create(path: &Path, run: u64) -> io::Result<Self> {
-        let changes = ChangesWriter::create(&path.with_extension("changes"), CHANGES, run)?;
+        Self::with_change_capacity(path, run, CHANGES)
+    }
+
+    /// Size a recording or a replay by the number of simultaneously
+    /// retained changes. Whole receipts must fit even on a small feed.
+    pub fn with_change_capacity(path: &Path, run: u64, entries: usize) -> io::Result<Self> {
+        let changes = ChangesWriter::create(&path.with_extension("changes"), entries, run)?;
         let (staged, file, header) = fresh_mapping(path, B_HEADER)?;
         header.atomic_u64(B_RUN).store(run, Ordering::Relaxed);
         header.atomic_u64(B_SLOTS).store(0, Ordering::Relaxed);

@@ -665,7 +665,7 @@ fn each_spot_publication_updates_the_lead_from_the_benchmark_instant() {
     use intake::markets::Markets;
     use tape::shm::{
         cells::{CellBook, Cells, SeriesValue},
-        changes::{Change, Level, Made, Top, Value},
+        changes::{Change, Level, Made, Value},
     };
     let ring = std::env::temp_dir().join(format!("semarb-anchor-{}.ring", std::process::id()));
     let cells = Cells::create(&ring.with_extension("cells"), 7).unwrap();
@@ -736,23 +736,7 @@ fn each_spot_publication_updates_the_lead_from_the_benchmark_instant() {
             asks: &[(ask.price, ask.quantity)],
         };
         let cell_seq = cells.write(slot, &book).unwrap();
-        let top = Top {
-            epoch: book.epoch,
-            held: true,
-            bid: Some(bid),
-            ask: Some(ask),
-        };
-        cells
-            .changes()
-            .publish(
-                made(receipt),
-                &[Change::Book {
-                    slot,
-                    cell_seq,
-                    top,
-                }],
-            )
-            .unwrap();
+        cells.changes().publish_book(made(receipt), slot, cell_seq, &book).unwrap();
     };
     let mut head = Head::new(&risk());
     declare_brti_alias(&mut head);
@@ -863,6 +847,13 @@ fn real_market_overlay_values_each_benchmark_publication_on_arrival() {
                 seq: 0,
             },
         );
+        if seq == 0 {
+            let empty = head.overlay(&mut view, &mut observed, |_| {}).unwrap();
+            assert!(empty.reread && empty.runs.is_empty());
+            assert!(view.stream_ticks().is_empty());
+            assert!(!head.paths.contains_key(&brti()));
+            assert_eq!(observed.position(), 0);
+        }
         cells
             .changes()
             .publish(

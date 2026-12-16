@@ -117,6 +117,7 @@ impl Frozen {
                 through_ns: tally.through_ns,
                 cut,
                 chain: follower.chain().ok_or("unverified ledger prefix")?,
+                market: Some(retained.position()),
                 parent: tally.seed_digest,
             },
             semantic_next: tally.semantic_next,
@@ -284,7 +285,9 @@ impl Storage {
         )).map_err(invalid)?;
         let ledger = control.ledger()?;
         let prediction = prediction::State::read_checkpoint(Reader::new(&self.store, &root.prediction))?;
-        if prediction.next() != source.cut || prediction.market_cursor() != Some(control.feed.position()) {
+        if prediction.next() != source.cut || prediction.market_cursor() != source.market
+            || source.market != Some(control.feed.position())
+        {
             return Err(invalid("prediction does not pair with market and ledger"));
         }
         let (market, outcomes) = {
@@ -294,7 +297,7 @@ impl Storage {
                 .map_err(|e| invalid(format!("{e:?}")))?
         };
         let view = view::View::from_planes(catalog, custody, outcomes).map_err(invalid)?;
-        let feed = control.feed.attach(ring, source.cut)?;
+        let feed = control.feed.attach(ring, &self.tape, source.cut)?;
         let term_clock = TermClock::at(&view);
         // No partially decoded state reaches a consumer. The follower will
         // check the first unseen step's predecessor against this chain.

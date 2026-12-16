@@ -395,6 +395,7 @@ pub struct BookFrame {
     records: Vec<BookRecord>,
     /// Whether a statement of another kind was read since the last book record.
     barrier: bool,
+    other: bool,
 }
 
 impl BookFrame {
@@ -403,12 +404,14 @@ impl BookFrame {
         self.pairs.clear();
         self.sided.clear();
         self.records.clear();
+        self.other = false;
         self.barrier = false;
     }
 
     /// A record of another kind was read: it ends a batch of updates, as its event does.
     pub fn barrier(&mut self) {
         self.barrier = true;
+        self.other = true;
     }
 
     fn push(&mut self, registry: &'static str, code: &str, sequence: Option<u64>, stated: Stated) {
@@ -441,6 +444,9 @@ impl BookFrame {
 /// A channel's declared message, read for its books alone, straight to integers, with the
 /// buffers its reading keeps from frame to frame.
 struct Declared {
+    codecs: Arc<Codecs>,
+    account: String,
+    stream_id: u64,
     message: Message,
     statement: BookStatement,
     frame: BookFrame,
@@ -506,8 +512,6 @@ enum Source {
         decoder: Box<crate::SessionDecoder>,
         account: String,
         stream_id: u64,
-        pairs: Vec<(Figure, Figure)>,
-        updates: Vec<(Side, LevelOp, Figure, Figure)>,
         /// The binary schema the channel's binary frames are written in, where it has one, and
         /// what the last of them stated.
         binary: Option<Box<(Binary, BinaryBook)>>,
@@ -524,12 +528,30 @@ pub struct BookReader {
     channel: String,
     source: Source,
     books: StreamBooks,
-    events: Option<Vec<Event>>,
+    pairs: Vec<(Figure, Figure)>,
+    updates: Vec<(Side, LevelOp, Figure, Figure)>,
     changed: Vec<usize>,
     /// The listings the last frame stated a full book of, or changes to: registry and code, in
     /// `names`.
     stated: Vec<(Range<usize>, Range<usize>)>,
     names: String,
+}
+
+/// One observation at the instant the socket applied it. An update of
+/// several levels at one venue sequence remains indivisible. Successive
+/// records can name the same listing on either side of a print.
+pub enum Observation<'a> {
+    Book {
+        place: usize,
+        listing: &'a exact::name::Agreement,
+        book: &'a view::StreamBook,
+    },
+    Event(&'a Event),
+}
+
+fn observe_book(books: &StreamBooks, place: usize, emit: &mut impl FnMut(Observation<'_>)) {
+    let (listing, book) = books.get(place).expect("changed book has a place");
+    emit(Observation::Book { place, listing, book });
 }
 
 /// Note a listing the frame states a book of.
@@ -577,7 +599,7 @@ fn retire_listing(
 impl BookReader {
     /// A reader of the books `message` states, for one socket of `origin` on `channel`; none
     /// where the message states no book.
-    pub(crate) fn declared(message: Message, origin: &str, channel: &str) -> Option<Self> {
+    pub(crate) fn declared(codecs: Arc<Codecs>, message: Message, origin: &str, channel: &str, account: &str, stream_id: u64) -> Option<Self> {
         if !generated::states_books(message) {
             return None;
         }
@@ -585,7 +607,7 @@ impl BookReader {
             origin,
             channel,
             Source::Declared(Box::new(Declared {
-                message,
+                codecs, account: account.to_owned(), stream_id, message,
                 statement: BookStatement::new(origin, channel),
                 frame: BookFrame::default(),
                 buffers: Buffers::default(),
@@ -600,8 +622,6 @@ impl BookReader {
             decoder: Box::new(crate::SessionDecoder::with_codecs(codecs)),
             account: account.to_owned(),
             stream_id,
-            pairs: Vec::new(),
-            updates: Vec::new(),
             binary: binary.map(|binary| Box::new((binary, BinaryBook::default()))),
         };
         Self::with(origin, channel, source)
@@ -613,7 +633,8 @@ impl BookReader {
             channel: channel.to_owned(),
             source,
             books: StreamBooks::default(),
-            events: None,
+            pairs: Vec::new(),
+            updates: Vec::new(),
             changed: Vec::new(),
             stated: Vec::new(),
             names: String::new(),
@@ -624,14 +645,24 @@ impl BookReader {
     /// fold holds it for the frame. The books it changed, by their place in [`Self::books`]; a
     /// refused frame changes none.
     pub fn read(&mut self, payload: &[u8], at: OriginState) -> Result<&[usize], DecodeError> {
+        self.read_ordered(payload, at, |_| {})
+    }
+
+    /// Read the same frame as read(), exposing borrowed revisions before
+    /// a later record in the same delivery can replace them.
+    pub fn read_ordered(
+        &mut self,
+        payload: &[u8],
+        at: OriginState,
+        mut emit: impl FnMut(Observation<'_>),
+    ) -> Result<&[usize], DecodeError> {
         self.changed.clear();
         self.stated.clear();
         self.names.clear();
-        self.events = None;
-        let Self { origin, channel, source, books, changed, stated, names, events: decoded } = self;
-        match source {
+        let Self { origin, channel, source, books, changed, stated, names, pairs, updates } = self;
+        let events = match source {
             Source::Declared(declared) => {
-                let Declared { message, statement, frame, buffers } = &mut **declared;
+                let Declared { message, statement, frame, buffers, codecs, account, stream_id } = &mut **declared;
                 if generated::literal(*message, payload) {
                     return Ok(changed);
                 }
@@ -646,30 +677,37 @@ impl BookReader {
                 let read = generated::read_books(*message, doc.root(), statement, frame);
                 *buffers = doc.into_buffers();
                 read?;
-                for record in &frame.records {
-                    let code = frame.codes[record.code.clone()].as_bytes();
-                    let registry = record.registry.as_bytes();
-                    let taken = match &record.stated {
-                        Stated::Top => continue,
-                        Stated::Snapshot { bids, asks } => {
-                            let at_book = books.enter(registry, code);
-                            books
-                                .book_mut(at_book)
-                                .is_some_and(|book| book.snapshot(&frame.pairs[bids.clone()], &frame.pairs[asks.clone()], record.sequence, at))
-                                .then_some(at_book)
+                if !frame.other && !frame.records.is_empty() {
+                    for record in &frame.records {
+                        let code = frame.codes[record.code.clone()].as_bytes();
+                        let registry = record.registry.as_bytes();
+                        let taken = match &record.stated {
+                            Stated::Top => continue,
+                            Stated::Snapshot { bids, asks } => {
+                                let at_book = books.enter(registry, code);
+                                books
+                                    .book_mut(at_book)
+                                    .is_some_and(|book| book.snapshot(&frame.pairs[bids.clone()], &frame.pairs[asks.clone()], record.sequence, at))
+                                    .then_some(at_book)
+                            }
+                            Stated::Update { levels } => books.find(registry, code).filter(|at_book| {
+                                let levels = frame.sided[levels.clone()].iter().map(|(side, price, qty)| (*side, LevelOp::SetLevel, *price, *qty));
+                                books.book_mut(*at_book).is_some_and(|book| book.updates(levels, record.sequence, at))
+                            }),
+                        };
+                        note(stated, names, registry, code);
+                        if let Some(at_book) = taken {
+                            observe_book(books, at_book, &mut emit);
+                            changed_book(changed, at_book);
                         }
-                        Stated::Update { levels } => books.find(registry, code).filter(|at_book| {
-                            let levels = frame.sided[levels.clone()].iter().map(|(side, price, qty)| (*side, LevelOp::SetLevel, *price, *qty));
-                            books.book_mut(*at_book).is_some_and(|book| book.updates(levels, record.sequence, at))
-                        }),
-                    };
-                    note(stated, names, registry, code);
-                    if let Some(at_book) = taken {
-                        changed_book(changed, at_book);
                     }
+                    return Ok(changed);
                 }
+                // A declaration may mix records. Bind prints, ticks and books
+                // from the same ordered reading before changing any ladder.
+                codecs.decode(origin, channel, account, *stream_id, payload)?
             }
-            Source::Decoded { decoder, account, stream_id, pairs, updates, binary } => {
+            Source::Decoded { decoder, account, stream_id, binary } => {
                 // A binary frame of a channel whose reader reads a binary schema: its book straight
                 // from the schema's integers, as the reader reads the same frame.
                 let binary_frame = payload.first().is_some_and(|byte| *byte != b'{');
@@ -682,12 +720,21 @@ impl BookReader {
                             let delivery = decoder.book_delivery(origin, channel, *stream_id, payload, book.stated.is_some())?;
                             if delivery.retire {
                                 retire_stream(books, changed);
+                                for &place in changed.iter() {
+                                    observe_book(books, place, &mut emit);
+                                }
                             }
                             if decoder.kalshi_removed.get(stream_id).is_some_and(|removed| removed.contains(&book.code)) {
                                 return Ok(changed);
                             }
                         }
                         Binary::KalshiMargin => crate::kalshi_margin_sbe::read_books(channel, payload, book)?,
+                    }
+                    if book.stated.is_none() {
+                        for event in &decoder.codecs().decode(origin, channel, account, *stream_id, payload)? {
+                            emit(Observation::Event(event));
+                        }
+                        return Ok(changed);
                     }
                     let (registry, code) = (book.registry.as_bytes(), book.code.as_bytes());
                     let taken = match book.stated {
@@ -710,6 +757,7 @@ impl BookReader {
                         }
                     };
                     if let Some(at_book) = taken {
+                        observe_book(books, at_book, &mut emit);
                         changed_book(changed, at_book);
                     }
                     return Ok(changed);
@@ -723,43 +771,41 @@ impl BookReader {
                     retire_listing(books, changed, &listing, extent);
                 }
                 decoder.retain_subscribed(*stream_id, &mut events);
-                for event in &events {
-                    let taken = if let Event::BookSnapshot { listing, extent: BookExtent::Full, bids, asks, sequence, .. } = event {
-                        pairs.clear();
-                        pairs.extend(bids.iter().chain(asks).map(|level| (Figure::of(&level.price), Figure::of(&level.qty))));
-                        let id = listing.id();
-                        let at_book = books.enter(id.registry(), id.code());
-                        note(stated, names, id.registry(), id.code());
-                        books
-                            .book_mut(at_book)
-                            .is_some_and(|book| book.snapshot(&pairs[..bids.len()], &pairs[bids.len()..], *sequence, at))
-                            .then_some(at_book)
-                    } else if let Event::BookUpdates { listing, updates: stated_updates, sequence, .. } = event {
-                        updates.clear();
-                        updates.extend(stated_updates.iter().map(|u| (u.side, u.op, Figure::of(&u.price), Figure::of(&u.qty))));
-                        let id = listing.id();
-                        note(stated, names, id.registry(), id.code());
-                        books.find(id.registry(), id.code()).filter(|at_book| {
-                            books.book_mut(*at_book).is_some_and(|book| book.updates(updates.iter().copied(), *sequence, at))
-                        })
-                    } else {
-                        // A top of book, or anything else the frame states: no socket's full book.
-                        None
-                    };
-                    if let Some(at_book) = taken {
-                        changed_book(changed, at_book);
-                    }
+                for &place in changed.iter() {
+                    observe_book(books, place, &mut emit);
                 }
-                *decoded = Some(events);
+                events
+            }
+        };
+        for event in &events {
+            let taken = if let Event::BookSnapshot { listing, extent: BookExtent::Full, bids, asks, sequence, .. } = event {
+                pairs.clear();
+                pairs.extend(bids.iter().chain(asks).map(|level| (Figure::of(&level.price), Figure::of(&level.qty))));
+                let id = listing.id();
+                let at_book = books.enter(id.registry(), id.code());
+                note(stated, names, id.registry(), id.code());
+                books
+                    .book_mut(at_book)
+                    .is_some_and(|book| book.snapshot(&pairs[..bids.len()], &pairs[bids.len()..], *sequence, at))
+                    .then_some(at_book)
+            } else if let Event::BookUpdates { listing, updates: stated_updates, sequence, .. } = event {
+                updates.clear();
+                updates.extend(stated_updates.iter().map(|u| (u.side, u.op, Figure::of(&u.price), Figure::of(&u.qty))));
+                let id = listing.id();
+                note(stated, names, id.registry(), id.code());
+                books.find(id.registry(), id.code()).filter(|at_book| {
+                    books.book_mut(*at_book).is_some_and(|book| book.updates(updates.iter().copied(), *sequence, at))
+                })
+            } else {
+                emit(Observation::Event(event));
+                None
+            };
+            if let Some(at_book) = taken {
+                observe_book(books, at_book, &mut emit);
+                changed_book(changed, at_book);
             }
         }
         Ok(changed)
-    }
-
-    /// Any events already read while applying the last book. A socket can
-    /// publish a frame's other values without decoding its body a second time.
-    pub fn take_events(&mut self) -> Option<Vec<Event>> {
-        self.events.take()
     }
 
     /// Bind the stream's native requests and immediately withdraw cancelled

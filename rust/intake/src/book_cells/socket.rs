@@ -18,11 +18,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use codec::message::books::BookReader;
+use codec::message::books::{BookReader, Observation};
 use codec::{Codecs, Plane};
 use crate::guards::GuardBook;
 use tape::shm::cells::{BookWriters, Cells, NOT_INTEGER, NO_BOOK};
-use tape::shm::changes::{Change, Level, Made, Top, Value};
+use tape::shm::changes::{Change, Images, Made, Top, Value};
 use view::encoding::Encoded;
 use view::{Event, OriginState};
 
@@ -58,6 +58,7 @@ pub struct SocketCells {
     refused: bool,
     /// The cells written for the receipt being read, published to the change feed as one run.
     run: Vec<Change>,
+    images: Images,
     /// Contract terms and lifecycle repeated inside market snapshots, by listing.
     catalog: Option<Restatements>,
     /// Material changes awaiting sequencing, with their source receipt.
@@ -82,7 +83,7 @@ impl SocketCells {
         let origin_slot = match cells.origin_slot(origin) {
             Ok(slot) => slot,
             Err(error) => {
-                eprintln!("capture: no origin cell for {origin}: {error}");
+                cells.changes().discontinue(format!("no origin cell for {origin}: {error}"));
                 return None;
             }
         };
@@ -90,7 +91,7 @@ impl SocketCells {
         let restates = match codecs.restates_catalog(origin, channel) {
             Ok(restates) => restates,
             Err(error) => {
-                eprintln!("capture: cannot route {origin}/{channel}: {error}");
+                cells.changes().discontinue(format!("cannot route {origin}/{channel}: {error}"));
                 return None;
             }
         };
@@ -109,6 +110,7 @@ impl SocketCells {
             last: (0, tape::clock::Stamp { wall_ns: 0, monotonic_ns: 0 }),
             refused: false,
             run: Vec::new(),
+            images: Images::default(),
             catalog: restates.then(Restatements::default),
             stated: Vec::new(),
         })
@@ -129,36 +131,22 @@ impl SocketCells {
                 return;
             }
         }
-        self.changed.clear();
         let (epoch, in_maintenance) = self.cells.origin_state(self.origin_slot);
         let state = OriginState { epoch, in_maintenance };
-        let decoded = if let Some(reader) = &mut self.reader {
-            match reader.read(payload, state) {
-                Ok(changed) => self.changed.extend_from_slice(changed),
-                Err(why) => {
-                    self.rejected(&why);
-                    return;
-                }
-            }
-            reader.take_events()
+        let result = if let Some(mut reader) = self.reader.take() {
+            let result = reader.read_ordered(payload, state, |observation| match observation {
+                Observation::Book { place, listing, book } => self.publish_at(place, listing, book),
+                Observation::Event(event) => self.events(std::slice::from_ref(event)),
+            }).map(|_| ());
+            self.reader = Some(reader);
+            result
         } else {
-            None
+            self.codecs.decode(&self.origin, &self.channel, &self.account, self.stream_id, payload)
+                .map(|events| self.events(&events))
         };
-        let events = match decoded {
-            None if self.changed.is_empty() || self.catalog.is_some() => {
-                match self.codecs.decode(&self.origin, &self.channel, &self.account, self.stream_id, payload) {
-                    Ok(events) => Some(events),
-                    Err(why) => {
-                        self.rejected(&why);
-                        return;
-                    }
-                }
-            }
-            events => events,
-        };
-        self.publish_changed();
-        if let Some(events) = events {
-            self.events(&events);
+        if let Err(why) = result {
+            self.rejected(&why);
+            return;
         }
         self.publish_run();
     }
@@ -217,7 +205,11 @@ impl SocketCells {
                 let states = &mut catalog.lifecycle;
                 let mut tag = Vec::new();
                 kind.encode(&mut tag);
-                let Some(&kind_tag) = tag.first() else { continue };
+                let [kind_tag] = tag.as_slice() else {
+                    self.cells.changes().discontinue("invalid lifecycle kind encoding".into());
+                    return;
+                };
+                let kind_tag = *kind_tag;
                 let id = target.id();
                 let key = view::scoped_key(id);
                 if states.get(&key).is_some_and(|(stated, said)| *stated == kind_tag && said == detail) {
@@ -227,10 +219,7 @@ impl SocketCells {
                 match self.cells.slot(&self.origin, id.registry(), id.code()) {
                     Ok(slot) => self.run.push(Change::Lifecycle { slot, kind: kind_tag }),
                     Err(why) => {
-                        if !self.refused {
-                            eprintln!("capture: market cells: {} {:?} has no cell for its lifecycle: {why}", self.origin, String::from_utf8_lossy(id.code()));
-                            self.refused = true;
-                        }
+                        self.cells.changes().discontinue(format!("capture: market cells: {} {:?} has no cell for its lifecycle: {why}", self.origin, String::from_utf8_lossy(id.code())));
                     }
                 }
                 self.stated.push((receipt, event.clone()));
@@ -245,31 +234,42 @@ impl SocketCells {
                 let slot = match self.cells.series((p.registry(), p.code()), (q.registry(), q.code()), stream_label.as_bytes(), &held) {
                     Ok(slot) => slot,
                     Err(why) => {
-                        if !self.refused {
-                            eprintln!("capture: series cells: {:?} has no cell: {why}", String::from_utf8_lossy(q.code()));
-                            self.refused = true;
-                        }
+                        self.cells.changes().discontinue(format!("capture: series cells: {:?} has no cell: {why}", String::from_utf8_lossy(q.code())));
                         continue;
                     }
                 };
                 let value_cell = crate::book_cells::series_value(value, unit, valid_at.as_ref(), receipt, stamp, self.stream_id);
                 let cell_seq = self.cells.write_series(slot, &value_cell);
                 let written = Value { units: value_cell.value, scale: value_cell.scale, flags: value_cell.flags, valid_ns: value_cell.valid_ns };
-                self.run.push(Change::Series { slot, cell_seq, value: written });
+                let change = Change::Series { slot, cell_seq, value: written };
+                if change.has_value() {
+                    let mut bytes = Vec::new();
+                    unit.quantity(value).encode(&mut bytes);
+                    self.images.push_value(self.run.len(), &change, &bytes);
+                }
+                self.run.push(change);
                 // A stream's guards are stated in the series' declared unit, as its cell holds it.
                 if self.guards.guarded() > 0 {
                     self.guards.check_stream(party, quantity, &unit.quantity(value), receipt);
                 }
             } else if let Event::TradePrint { listing, side, price, qty, .. } = event {
                 let id = listing.id();
-                let (Some(print), Ok(slot)) = (crate::book_cells::print_of(price, qty, side.as_ref()), self.cells.slot(&self.origin, id.registry(), id.code())) else {
-                    if !self.refused {
-                        eprintln!("capture: market cells: a print of {} {:?} at {receipt} is no 64-bit decimal or has no cell", self.origin, String::from_utf8_lossy(id.code()));
-                        self.refused = true;
+                let slot = match self.cells.slot(&self.origin, id.registry(), id.code()) {
+                    Ok(slot) => slot,
+                    Err(why) => {
+                        self.cells.changes().discontinue(format!("trade at {receipt} has no cell: {why}"));
+                        return;
                     }
-                    continue;
                 };
-                self.run.push(Change::Print { slot, print });
+                let print = crate::book_cells::print_of(price, qty, side.as_ref());
+                let change = Change::Print { slot, print };
+                if change.has_value() {
+                    let mut bytes = Vec::new();
+                    price.encode(&mut bytes);
+                    qty.encode(&mut bytes);
+                    self.images.push_value(self.run.len(), &change, &bytes);
+                }
+                self.run.push(change);
             }
         }
     }
@@ -278,19 +278,24 @@ impl SocketCells {
     fn publish_run(&mut self) {
         let (receipt, stamp) = self.last;
         let made = Made { receipt, stream_id: self.stream_id, wall_ns: stamp.wall_ns, monotonic_ns: stamp.monotonic_ns };
-        if let Err(why) = self.cells.changes().publish(made, &self.run) {
-            if !self.refused {
-                eprintln!("capture: change feed: {}'s changes at {receipt} were not published: {why}", self.origin);
-                self.refused = true;
-            }
+        if let Err(why) = self.cells.changes().publish_images(made, &self.run, &mut self.images) {
+            self.cells.changes().discontinue(format!("capture: change feed: {}'s changes at {receipt} were not published: {why}", self.origin));
         }
         self.run.clear();
+        self.images.clear();
     }
 
     /// Publish the newest live socket's state, retaining each overlapping
     /// socket's ladder in reusable buffers for the lifetime of the overlap.
     fn publish(&mut self, place: usize) {
-        let Some((listing, book)) = self.reader.as_ref().and_then(|reader| reader.books().get(place)) else { return };
+        let Some(reader) = self.reader.take() else { return };
+        if let Some((listing, book)) = reader.books().get(place) {
+            self.publish_at(place, listing, book);
+        }
+        self.reader = Some(reader);
+    }
+
+    fn publish_at(&mut self, place: usize, listing: &exact::name::Agreement, book: &view::StreamBook) {
         if self.slots.len() <= place {
             self.slots.resize_with(place + 1, || None);
         }
@@ -300,7 +305,7 @@ impl SocketCells {
             match self.cells.slot(&self.origin, id.registry(), id.code()) {
                 Ok(slot) => *handle = Some(Slot { id: slot, writers: self.cells.writers(slot) }),
                 Err(why) => {
-                    eprintln!("capture: book cells: {} {:?} has no cell: {why}", self.origin, String::from_utf8_lossy(id.code()));
+                    self.cells.changes().discontinue(format!("book cells: {} {:?} has no cell: {why}", self.origin, String::from_utf8_lossy(id.code())));
                     return;
                 }
             }
@@ -324,21 +329,14 @@ impl SocketCells {
         }) else { return };
         let cell = current.as_book();
         let (flags, bid_scales, ask_scales) = (cell.flags, cell.bid_scales, cell.ask_scales);
-        // The change and the depth descriptor carry the same epoch and price units.
-        let level = |side: Option<&(i64, i64)>, scales: (u8, u8)| side.map(|(price, quantity)| Level { price: *price, quantity: *quantity, price_scale: scales.0, quantity_scale: scales.1 });
-        let top = Top {
-            epoch: cell.epoch,
-            held: cell.flags & (NO_BOOK | NOT_INTEGER) == 0,
-            bid: level(cell.bids.first(), cell.bid_scales),
-            ask: level(cell.asks.first(), cell.ask_scales),
-        };
+        let top = Top::of(&cell);
         match self.cells.write(slot, &cell) {
-            Ok(cell_seq) => self.run.push(Change::Book { slot, cell_seq, top }),
+            Ok(cell_seq) => {
+                self.images.push(self.run.len(), slot, cell_seq, &cell);
+                self.run.push(Change::Book { slot, cell_seq, top });
+            }
             Err(why) => {
-                if !self.refused {
-                    eprintln!("capture: book cells: {} {:?} was not written: {why}", self.origin, String::from_utf8_lossy(listing.id().code()));
-                    self.refused = true;
-                }
+                self.cells.changes().discontinue(format!("capture: book cells: {} {:?} was not written: {why}", self.origin, String::from_utf8_lossy(listing.id().code())));
             }
         }
         // A book whose figures are no 64-bit decimals is checked by the lane on the fold's exact
@@ -472,6 +470,160 @@ mod tests {
     use tape::shm::changes::ChangesReader;
 
     #[test]
+    fn wide_trade_and_tick_recover_the_exact_rationals_in_order() {
+        use crate::markets::{Markets, Observed};
+        use exact::{
+            name::{Party, Quantity, Scoped},
+            num::{PosQ, Q},
+            unit::{Denominator, Dimension, UnitSpec},
+        };
+        let wire: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../rows/evidence/fixtures/coinbase/ws_market_trades_update.json"
+        )).unwrap();
+        let codecs = codec::declared().unwrap();
+        let mut events = codecs.decode("coinbase", "ws/advanced", "", 31,
+            &serde_json::to_vec(&wire["payload"]).unwrap()).unwrap();
+        events.truncate(1);
+        // The trade, name and side are recorded. The widened size and the
+        // associated observation exercise the exact-value representation.
+        let wide = Q::from_u64(u64::MAX);
+        let Event::TradePrint { qty, price, side, .. } = &mut events[0] else { panic!("recorded trade") };
+        *qty = wide.clone();
+        let (original_price, original_side) = (price.clone(), *side);
+        events.push(Event::StreamTick {
+            party: Party::of(Scoped::of(b"publisher", b"fixture")),
+            quantity: Quantity::of(Scoped::of(b"quantity", b"traded")),
+            stream_label: "size".into(),
+            value: wide.clone(),
+            unit: UnitSpec::of(Dimension::Ratio, Denominator::One, PosQ::one()),
+            valid_at: None,
+        });
+        let dir = std::env::temp_dir().join(format!("semarb-exact-tick-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let ring = dir.join("run.ring");
+        let cells = Arc::new(Cells::with_change_capacity(&ring.with_extension("cells"), 47, 2).unwrap());
+        cells.changes().record(&dir, |e| panic!("{e}")).unwrap();
+        let (guards, _) = GuardBook::new();
+        let mut socket = SocketCells::of(cells.clone(), codecs, guards, "coinbase", "ws/advanced", "", 31).unwrap();
+        let mut current = Markets::ordered(&ring, &dir, 0).unwrap();
+        let mut market = view::Market::default();
+        let mut seen = Vec::new();
+        let validate = |event: Observed<'_>, out: &mut Vec<_>| match event {
+            Observed::Print {print, made, ..} => {
+                assert!(print.quantity == wide && print.price == original_price && print.side == original_side);
+                out.push((made.receipt,'p'));
+            }
+            Observed::Series(tick) => {
+                assert!(tick.value == wide);
+                out.push((tick.made.receipt,'s'));
+            }
+            Observed::Discontinuity {from,to,..} => assert_eq!(from,to),
+            Observed::Book { .. } | Observed::Origin { .. }
+            | Observed::Ended { .. } | Observed::Lifecycle { .. } => panic!("unexpected market event"),
+        };
+        for receipt in [11,12] {
+            socket.last = (receipt, tape::clock::Stamp {wall_ns:receipt,monotonic_ns:receipt});
+            socket.events(&events);
+            assert!(socket.run.iter().all(Change::has_value));
+            socket.publish_run();
+            cells.changes().checkpoint_history().unwrap();
+            let now = current.overlay(&mut market, |event| validate(event, &mut seen)).unwrap();
+            assert_eq!(now.repaired,0);
+            assert!(now.depth_pages >= 2);
+        }
+        let mut late = Markets::ordered(&ring, &dir, 0).unwrap();
+        let mut restored = Vec::new();
+        let saved = late.overlay(&mut view::Market::default(), |event| validate(event, &mut restored)).unwrap();
+        assert_eq!(saved.repaired,2);
+        assert_eq!(seen,[(11,'p'),(11,'s'),(12,'p'),(12,'s')]);
+        assert_eq!(restored,seen);
+        drop(socket);
+        drop(cells);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_snapshot_precedes_the_next_but_a_nine_level_update_stays_atomic() {
+        use crate::markets::{Markets, Observed, PublicationRun};
+        use tape::shm::cells::CellRead;
+        let fixture = |name: &str| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../rows/evidence/fixtures/coinbase").join(name);
+            let mut wire: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            wire["payload"].take()
+        };
+        let run = |changed: bool| {
+            let mut wire = fixture("ws_l2_snapshot_cde.json");
+            let final_book = wire["events"][0].clone();
+            // Two snapshots in one envelope. Perturb only the size one
+            // level below the touch of the first. The last cell is identical.
+            if changed {
+                assert_eq!(wire["events"][0]["updates"][1]["new_quantity"], "131");
+                wire["events"][0]["updates"][1]["new_quantity"] = "130".into();
+            }
+            wire["events"].as_array_mut().unwrap().push(final_book);
+            let dir = std::env::temp_dir().join(format!("semarb-depth-path-{}-{changed}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let ring = dir.join("run.ring");
+            let cells = Arc::new(Cells::with_change_capacity(&ring.with_extension("cells"), 7, 2).unwrap());
+            cells.changes().record(&dir, |why| panic!("{why}")).unwrap();
+            let (guards, _) = GuardBook::new();
+            let mut socket = SocketCells::of(Arc::clone(&cells), codec::declared().unwrap(),
+                guards, "coinbase", "ws/advanced", "", 89).unwrap();
+            let mut live = Markets::ordered(&ring, &dir, 0).unwrap();
+            let mut market = view::Market::default();
+            let stamp = |wall_ns| tape::clock::Stamp { wall_ns, monotonic_ns: wall_ns };
+            socket.frame(&serde_json::to_vec(&wire).unwrap(), 301, stamp(500));
+            cells.changes().checkpoint_history().unwrap();
+            let mut levels = Vec::new();
+            let snapshots = live.overlay(&mut market, |event| {
+                if let Observed::Book { depth, .. } = event {
+                    levels.push(depth.clone());
+                }
+            }).unwrap();
+            assert_eq!(snapshots.runs, [PublicationRun(301, 89, 2)]);
+            assert_eq!(snapshots.reads.len(), 1);
+            assert_eq!(levels.len(), 2);
+            assert_eq!(levels[0].bids[0], levels[1].bids[0]);
+            assert_eq!(levels[0].bids[1] != levels[1].bids[1], changed);
+            assert_eq!((levels[0].seq, levels[1].seq), (2, 4));
+            assert_eq!(levels[0].bids.len() + levels[0].asks.len(), 1624);
+            let update = fixture("ws_l2_update_cde.json");
+            assert_eq!(update["events"][0]["updates"].as_array().unwrap().len(), 9);
+            socket.frame(&serde_json::to_vec(&update).unwrap(), 302, stamp(501));
+            let batch = live.overlay(&mut market, |event| {
+                if let Observed::Book { depth, .. } = event {
+                    levels.push(depth.clone());
+                }
+            }).unwrap();
+            assert_eq!(batch.runs, [PublicationRun(302, 89, 1)]);
+            assert_eq!(levels.len(), 3);
+            assert_eq!(levels[2].seq, 6);
+            let mut late = Markets::ordered(&ring, &dir, 0).unwrap();
+            let mut replayed = Vec::<CellRead>::new();
+            let history = late.overlay(&mut view::Market::default(), |event| {
+                if let Observed::Book { depth, .. } = event {
+                    replayed.push(depth.clone());
+                }
+            }).unwrap();
+            assert_eq!(history.repaired, 2);
+            assert_eq!(levels, replayed);
+            cells.changes().checkpoint_history().unwrap();
+            drop(socket);
+            drop(cells);
+            std::fs::remove_dir_all(&dir).unwrap();
+            (snapshots, batch, history)
+        };
+        let (original, update, repaired) = run(false);
+        let (perturbed, same_update, corrected) = run(true);
+        assert_eq!(original.reads, perturbed.reads);
+        assert_ne!(original.change_digest, perturbed.change_digest);
+        assert_eq!(update, same_update);
+        assert_eq!(repaired.reads, corrected.reads);
+        assert_ne!(repaired.change_digest, corrected.change_digest);
+    }
+
+    #[test]
     fn overlapping_sockets_publish_the_freshest_live_ladder() {
         let payload = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json")).expect("recorded Coinbase snapshot");
@@ -509,10 +661,20 @@ mod tests {
         assert_eq!(current(), Some((87, 88_843)));
         second.close();
         assert_eq!(current(), Some((81, 87_126)));
-        first.frame(&payload[..payload.len() / 2], 88_844, stamp(88_844));
+        let changes = ChangesReader::open(&ring.with_extension("changes")).unwrap();
+        let before = changes.reserved();
+        first.unsubscribed(&BTreeSet::from(["BTC-USD".into()]));
+        assert_eq!(current(), None);
+        assert_eq!(changes.reserved(), before + 1);
+        first.close();
+        assert_eq!(changes.reserved(), before + 1, "closing after removal cannot withdraw it twice");
+        first.frame(&payload, 88_844, stamp(88_844));
+        assert_eq!(current(), Some((81, 88_844)));
+        first.frame(&payload[..payload.len() / 2], 88_845, stamp(88_845));
         assert_eq!(current(), None, "an unreadable envelope retires the last base");
         first.close();
         assert_eq!(current(), None);
+        assert_eq!(changes.reserved(), before + 3, "a replacement can be withdrawn independently");
         std::fs::remove_dir_all(dir).expect("remove scratch");
     }
 

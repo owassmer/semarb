@@ -231,9 +231,12 @@ impl Fills {
                 listing,
                 top,
                 made,
+                depth,
                 ..
             } => {
-                if top.held {
+                // Closing the selected socket can restore an older ladder.
+                // A closure is no observation from the restored socket.
+                if top.held && depth.stream_id == made.stream_id {
                     self.activity.publish(origin, listing, top.epoch, *made);
                 } else {
                     self.activity.retire(origin, listing);

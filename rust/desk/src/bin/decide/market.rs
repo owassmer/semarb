@@ -6,7 +6,7 @@ use intake::{
     markets::{MarketCursor, Markets, Observed},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 use tape::shm::changes::Made;
 use view::{scoped_key, Stamp};
 
@@ -21,6 +21,25 @@ pub(super) struct Drain {
     // the contributing tape frames independently of physical slot numbers.
     pub reads: Vec<Coordinate>,
     pub read_digest: String,
+    pub change_digest: Option<String>,
+    pub depth_pages: u64,
+}
+
+// Retaining a read only takes a reference to each immutable drain. The
+// consumer and checkpoint writer see precisely the ordinary sequence of
+// Drain records on the wire.
+mod schedule {
+    use super::{Arc, Deserialize, Drain};
+    pub fn serialize<S: serde::Serializer>(
+        drains: &[Arc<Drain>], serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(drains.iter().map(Arc::as_ref))
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        input: D,
+    ) -> Result<Vec<Arc<Drain>>, D::Error> {
+        Ok(Vec::<Drain>::deserialize(input)?.into_iter().map(Arc::new).collect())
+    }
 }
 
 /// Physical slot, source receipt and stream. The digest commits the
@@ -60,7 +79,8 @@ pub(super) struct Read {
     monotonic_ns: u64,
     observations: String,
     last_receipt: Option<u64>,
-    pub schedule: Vec<Drain>,
+    #[serde(with = "schedule")]
+    pub schedule: Vec<Arc<Drain>>,
     gaps: Vec<(u64, u64, u64)>,
 }
 
@@ -83,7 +103,7 @@ pub(super) struct Feed {
     latest: Option<u64>,
     last_ns: u64,
     pending: Option<(u64, usize, usize)>,
-    schedule: Vec<Drain>,
+    schedule: Vec<Arc<Drain>>,
     gaps: Vec<(u64, u64, u64)>,
 }
 
@@ -95,7 +115,8 @@ pub(super) struct Retained {
     begin: u64,
     latest: Option<u64>,
     last_ns: u64,
-    schedule: Vec<Drain>,
+    #[serde(with = "schedule")]
+    schedule: Vec<Arc<Drain>>,
     gaps: Vec<(u64, u64, u64)>,
 }
 
@@ -104,7 +125,7 @@ impl Retained {
         self.cursor.position()
     }
 
-    pub(super) fn attach(self, ring: &Path, next: u64) -> Result<Feed, String> {
+    pub(super) fn attach(self, ring: &Path, tape: &Path, next: u64) -> Result<Feed, String> {
         let (run, end) = self.position();
         let mut previous = self.begin;
         let mut cut = 0;
@@ -120,7 +141,7 @@ impl Retained {
         }) {
             return Err("checkpoint market schedule differs from its cursor".into());
         }
-        let source = Markets::resume(ring, self.cursor)
+        let source = Markets::resume_recorded(ring, tape, self.cursor)
             .map_err(|why| format!("retained market at {run}/{end}: {why:?}"))?;
         Ok(Feed {
             source,
@@ -145,11 +166,15 @@ pub(super) struct ReplaySlots {
 }
 
 impl ReplaySlots {
-    fn align(&mut self, actual: &mut [Drain], cited: &[Drain]) -> Result<(), String> {
+    fn align(&mut self, actual: &mut [Arc<Drain>], cited: &[Arc<Drain>]) -> Result<(), String> {
         for (drain, expected) in actual.iter_mut().zip(cited) {
+            if drain.change_digest != expected.change_digest {
+                return Err(format!("market event history differs at {}", drain.end));
+            }
             if drain.read_digest != expected.read_digest {
                 return Err(format!("market cell revisions differ at {}", drain.end));
             }
+            let drain = Arc::make_mut(drain);
             for (Coordinate(local, ..), Coordinate(recorded, ..)) in drain.reads.iter_mut().zip(&expected.reads) {
                 if *self.recorded.entry(*recorded).or_insert(*local) != *local
                     || *self.local.entry(*local).or_insert(*recorded) != *recorded
@@ -175,14 +200,18 @@ impl Feed {
         })
     }
 
-    pub(super) fn open(ring: &Path, resume: bool) -> Result<Self, String> {
-        let source = if resume {
-            Markets::open(ring)
-        } else {
-            Markets::open_oldest(ring)
-        }
-        .map_err(|e| format!("market changes: {e}"))?;
-        Ok(Self {
+    pub(super) fn open(ring: &Path) -> Result<Self, String> {
+        let source = Markets::open_oldest(ring).map_err(|e| format!("market changes: {e}"))?;
+        Ok(Self::from_source(source))
+    }
+
+    pub(super) fn follow(ring: &Path, tape: &Path, start: u64) -> Result<Self, String> {
+        let source = Markets::ordered(ring, tape, start).map_err(|e| format!("ordered market changes: {e:?}"))?;
+        Ok(Self::from_source(source))
+    }
+
+    fn from_source(source: Markets) -> Self {
+        Self {
             schedule: Vec::new(),
             pending: None,
             begin: source.position(),
@@ -191,7 +220,7 @@ impl Feed {
             latest: None,
             last_ns: 0,
             gaps: Vec::new(),
-        })
+        }
     }
 
     pub(super) fn drain(
@@ -200,7 +229,7 @@ impl Feed {
         tally: &mut Tally,
     ) -> Result<bool, String> {
         let previous_gaps = self.gaps.len();
-        let mut changed = Some(BTreeMap::new());
+        let (view, market) = follower.market_parts();
         let mut latest = self.latest;
         let mut last_ns = self.last_ns;
         let mut record = |made: Made| {
@@ -209,23 +238,13 @@ impl Feed {
         };
         let overlaid =
             tally.prediction.obs.overlay(
-                follower.market_mut(),
+                market,
                 &mut self.source,
                 |change| {
                     tally.prediction.fills.market_change(&change);
+                    tally.prediction.rewards.market_change(view, &change);
                     match change {
-                        Observed::Book {
-                            slot,
-                            origin,
-                            listing,
-                            made,
-                            ..
-                        } => {
-                            record(made);
-                            if let Some(changed) = &mut changed {
-                                changed.insert(slot, (origin, listing));
-                            }
-                        }
+                        Observed::Book { made, .. } => record(made),
                         Observed::Print {
                             origin,
                             listing,
@@ -233,36 +252,19 @@ impl Feed {
                             made,
                         } => {
                             record(made);
-                            use tape::shm::changes::Side;
-                            let taker = match print.side {
-                                Side::Buy => Some(super::Side::Buy),
-                                Side::Sell => Some(super::Side::Sell),
-                                Side::Unstated => None,
-                            };
-                            let price = view::q_at(print.price, print.price_scale);
-                            let size = view::q_at(print.quantity, print.quantity_scale);
                             tally.prediction.fills.start_flow(made.monotonic_ns);
                             tally.prediction
                                 .fills
-                                .print(&origin, scoped_key(listing.id()), taker, &price, &size);
-                            tally.prediction.rewards.print(
-                                &origin,
-                                &scoped_key(listing.id()),
-                                &price,
-                                &size,
-                                made.monotonic_ns,
-                            );
+                                .print(&origin, scoped_key(listing.id()), print.side, &print.price, &print.quantity);
                         }
                         Observed::Series(tick) => record(tick.made),
                         Observed::Origin { made, .. }
                         | Observed::Ended { made, .. }
                         | Observed::Lifecycle { made, .. } => record(made),
                         Observed::Discontinuity { run, from, to } => {
-                            self.gaps.push((run, from, to));
-                            // A reread scores the final cells directly, including
-                            // publications arriving after this discontinuity.
-                            changed = None;
-                            tally.prediction.rewards.interrupt();
+                            if from < to {
+                                self.gaps.push((run, from, to));
+                            }
                         }
                     }
                 },
@@ -272,28 +274,9 @@ impl Feed {
         }
         self.latest = latest;
         self.last_ns = last_ns;
-        let folded = follower.folded();
         let end = self.source.position();
         if overlaid.reread {
             tally.reset_market = true;
-            // A discontinuity cleared all trials. Only publications since
-            // the first retained print can start one, even on a full reread.
-            for cell in folded.market.cells() {
-                let Some(book) = &cell.book else { continue };
-                if !tally.prediction
-                    .rewards
-                    .can_score(&cell.origin, book.updated_at.monotonic_ns)
-                {
-                    continue;
-                }
-                tally.prediction
-                    .rewards
-                    .observe_book(folded, &cell.origin, &cell.listing);
-            }
-        } else if let Some(changed) = changed {
-            for (origin, listing) in changed.into_values() {
-                tally.prediction.rewards.observe_book(folded, &origin, &listing);
-            }
         }
         // The writer can lap the reader while books are scored. The
         // publication boundaries belong to the same read as the prices.
@@ -305,13 +288,15 @@ impl Feed {
             }
             let (reads, read_digest) = commit_reads(&overlaid.reads);
             tally.prediction.market(self.run, end)?;
-            self.schedule.push(Drain {
+            self.schedule.push(Arc::new(Drain {
                 cut: follower.view().cut_u64(),
                 end,
                 runs,
                 reads,
                 read_digest,
-            });
+                change_digest: overlaid.change_digest.map(|digest| hex(&digest)),
+                depth_pages: overlaid.depth_pages,
+            }));
         }
         Ok(changed)
     }
@@ -374,3 +359,7 @@ impl Feed {
         self.recorded()
     }
 }
+
+#[cfg(test)]
+#[path = "market/recorded.rs"]
+mod recorded;

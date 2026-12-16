@@ -805,11 +805,15 @@ pub(crate) fn spawn_run(
     // own ring and storing them in its own store ([`ops::plane_ring`], [`ops::plane_dir`]): no
     // fold of the two together runs, so neither waits on the other's receipts.
     let shared = Shared::create(&writer.dir(), bus, run_id)?;
+    let recording = stop.clone();
+    let cells = shared.cells.clone().ok_or_else(|| "capture requires market cells".to_owned())?;
+    cells.changes().record(&writer.dir(), move |failure| recording.trigger(&failure))
+        .map_err(|err| format!("record market publications: {err}"))?;
     let catalog = Applier::Exact {
         bus: bus.cloned(),
         run_id,
         separate_custody: true,
-        cells: shared.cells.clone().ok_or_else(|| "the catalog fold marks the run's market cells".to_owned())?,
+        cells,
         plane: Some(codec::Plane::Catalog),
     };
     let catalog = launch(Arc::clone(writer), tap()?, ops, Arc::clone(latency), stop.clone(), catalog, &shared)?;

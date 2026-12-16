@@ -1312,7 +1312,9 @@ impl Rewards {
                 );
                 continue;
             };
-            self.rescore(view, &origin, &market, listing, book, now_ns, &now);
+            self.rescore(view, &origin, &market, listing, |program| {
+                (walk_levels(program, book.bids.iter()), walk_levels(program, book.asks.iter()))
+            }, now_ns, &now);
         }
     }
 
@@ -1350,36 +1352,75 @@ impl Rewards {
         self.first_print_ns.get(origin).is_some_and(|&start| start <= book_ns)
     }
 
-    /// Score an actual cell publication at its own receipt time. A later
-    /// clock or an unrelated update cannot extend a resting trial.
-    pub fn observe_book(&mut self, view: &Folded, origin: &str, listing: &exact::name::Agreement) {
-        let key = scoped_key(listing.id());
-        let Some(programs) = self.of_market.get(&key) else {
-            return;
-        };
-        let Some(book) = view.market.book(origin, listing) else {
+    fn withdraw(&mut self, origin: &str, market: &Key) {
+        if let Some(programs) = self.of_market.get(market) {
             for id in programs {
                 if let Some(seats) = self.open.get_mut(id) {
                     seats.retain(|(venue, _), _| venue != origin);
                 }
             }
-            return;
-        };
-        let at = book.updated_at;
-        if self.can_score(origin, at.monotonic_ns) {
-            let utc = view::terms::utc_from_wall_ns(at.wall_ns);
-            self.rescore(view, origin, &key, listing, book, at.monotonic_ns, &utc);
+        }
+    }
+
+    /// Feed a change before coalescing any displayed depth. A print between
+    /// books can hit the first quote. A withdrawal between identical books
+    /// ends the trial even if the price returns before the next decision.
+    pub fn market_change(&mut self, view: &View, change: &intake::markets::Observed<'_>) {
+        use intake::markets::Observed;
+        match change {
+            Observed::Book {origin, listing, top, made, depth, ..} => {
+                if self.of_market.is_empty() {
+                    return;
+                }
+                let key = scoped_key(listing.id());
+                if !self.of_market.contains_key(&key) {
+                    return;
+                }
+                if !top.held || depth.stream_id != made.stream_id {
+                    self.withdraw(origin, &key);
+                    return;
+                }
+                if !self.can_score(origin, made.monotonic_ns) {
+                    return;
+                }
+                let utc = view::terms::utc_from_wall_ns(made.wall_ns);
+                self.rescore(view, origin, &key, listing, |program| {
+                    let side = |levels: &[(i64, i64)], (p, q)| {
+                        walk_levels(program, levels.iter().map(|&(price, qty)| BookLevel {
+                            price: view::q_at(price, p), qty: view::q_at(qty, q),
+                        }))
+                    };
+                    (side(&depth.bids, depth.bid_scales), side(&depth.asks, depth.ask_scales))
+                }, made.monotonic_ns, &utc);
+            }
+            Observed::Print { origin, listing, print, made } => self.print(
+                origin, &scoped_key(listing.id()),
+                &print.price, &print.quantity,
+                made.monotonic_ns,
+            ),
+            Observed::Ended {origin, listing, ..} | Observed::Lifecycle {origin, listing, ..} =>
+                self.withdraw(origin, &scoped_key(listing.id())),
+            Observed::Origin {origin, halted, ..} => {
+                if *halted {
+                    self.first_print_ns.remove(origin);
+                    for seats in self.open.values_mut() {
+                        seats.retain(|(venue, _), _| venue != origin);
+                    }
+                }
+            }
+            Observed::Series(_) => {}
+            Observed::Discontinuity {..} => self.interrupt(),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn rescore(
         &mut self,
-        view: &Folded,
+        view: &View,
         origin: &str,
         market: &Key,
         listing: &exact::name::Agreement,
-        book: &view::SocketBook,
+        walks: impl Fn(&Program) -> (Walk, Walk),
         now_ns: u64,
         at: &UtcInstant,
     ) {
@@ -1405,6 +1446,7 @@ impl Rewards {
                 }
                 continue;
             };
+            let (bids, asks) = walks(program);
             Self::advance(
                 &mut self.open,
                 &mut self.kinds,
@@ -1413,8 +1455,8 @@ impl Rewards {
                 id,
                 program,
                 &tick,
-                walk_levels(program, book.bids.iter()),
-                walk_levels(program, book.asks.iter()),
+                bids,
+                asks,
                 now_ns,
                 end.sub(&start),
             );
@@ -2317,6 +2359,102 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The Coinbase snapshots and trade prints are recorded. Their interleaving,
+    /// the seconds on the test clock and the incentive are controlled inputs.
+    #[test]
+    fn booked_then_traded_then_withdrawn_survives_a_single_drain_and_restart() {
+        use intake::{book_cells::SocketCells, guards::GuardBook, markets::{Markets, Observed}};
+        use std::sync::Arc;
+        use tape::shm::cells::Cells;
+        let (fold, source) = crate::markout::tests::coinbase_book();
+        let origin = "coinbase";
+        let listing = fold.view().resolved_listing_by_code(origin, "BTC-USD").unwrap().agreement;
+        let mut incentive = program(1, q(3,10), Q::zero(), false, None);
+        incentive.market = scoped_key(listing.id());
+        incentive.target = q(1, 1000);
+        let start = source.stamp.wall_ns;
+        incentive.period = Period::Fixed {
+            start: view::terms::utc_from_wall_ns(start),
+            end: view::terms::utc_from_wall_ns(start + 300 * NS_PER_SECOND),
+        };
+        let id = scoped_key(Agreement::of(Name::of(b"program", b"depth")).id());
+        let mut ordered = Rewards::default();
+        ordered.state(id.clone(), incentive);
+        let mut batched = ordered.clone();
+        let dir = std::env::temp_dir().join(format!("semarb-reward-path-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let ring = dir.join("sample.ring");
+        let cells = Arc::new(Cells::create(&ring.with_extension("cells"), 5).unwrap());
+        let (guards, _) = GuardBook::new();
+        let socket = |stream| SocketCells::of(
+            Arc::clone(&cells), intake::declared_codecs().unwrap(), Arc::clone(&guards),
+            origin, "ws/advanced", "", stream,
+        ).unwrap();
+        let mut bids = socket(81);
+        let mut prints = socket(82);
+        let snapshot = include_bytes!("../../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json");
+        let trades: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../rows/evidence/fixtures/coinbase/ws_market_trades_update.json"
+        )).unwrap();
+        let tape = serde_json::to_vec(&trades["payload"]).unwrap();
+        let stamp = |s| tape::clock::Stamp {wall_ns: start + s * NS_PER_SECOND, monotonic_ns: s * NS_PER_SECOND};
+        let mut early = Markets::open_oldest(&ring).unwrap();
+        let mut later = Markets::open_oldest(&ring).unwrap();
+        let mut one_market = view::Market::default();
+        let mut all_market = view::Market::default();
+        let drain = |reader: &mut Markets, market: &mut view::Market, stats: &mut Rewards| {
+            let mut seen = Vec::new();
+            reader.overlay(market, |event| {
+                stats.market_change(fold.view(), &event);
+                match event {
+                    Observed::Print { made, .. } => seen.push((made.receipt, 'p')),
+                    Observed::Book { made, top, depth, .. } => {
+                        assert_eq!(depth.receipt, made.receipt);
+                        seen.push((made.receipt, if top.held { 'b' } else { 'x' }));
+                    }
+                    Observed::Discontinuity { from:0, to:0, .. } => {}
+                    Observed::Series(_) | Observed::Origin { .. } | Observed::Ended { .. }
+                    | Observed::Lifecycle { .. } | Observed::Discontinuity { .. } =>
+                        panic!("unexpected publication"),
+                }
+            }).unwrap();
+            seen
+        };
+        // Establish a print before opening the experimental quote.
+        prints.frame(&tape, 10, stamp(1));
+        let mut expected = drain(&mut early, &mut one_market, &mut ordered);
+        assert_eq!(expected, [(10,'p'),(10,'p')]);
+        bids.frame(snapshot, 11, stamp(2));
+        expected.extend(drain(&mut early, &mut one_market, &mut ordered));
+        assert!(ordered.open[&id].values().any(|slots| slots.iter().any(Option::is_some)));
+        let checkpoint = early.checkpoint().unwrap();
+        let mut resumed = ordered.clone();
+        let mut restored = one_market.clone();
+        prints.frame(&tape, 12, stamp(3));
+        expected.extend(drain(&mut early, &mut one_market, &mut ordered));
+        bids.frame(snapshot, 13, stamp(4));
+        expected.extend(drain(&mut early, &mut one_market, &mut ordered));
+        assert!(ordered.kinds.values().any(|count| count.filled > 0));
+        bids.close();
+        expected.extend(drain(&mut early, &mut one_market, &mut ordered));
+        assert!(ordered.open[&id].is_empty(), "withdrawal ends outstanding trials");
+        let mut replacement = socket(83);
+        replacement.frame(snapshot, 14, stamp(5));
+        expected.extend(drain(&mut early, &mut one_market, &mut ordered));
+        assert_eq!(expected, [(10,'p'),(10,'p'),(11,'b'),(12,'p'),(12,'p'),(13,'b'),(13,'x'),(14,'b')]);
+        assert_eq!(drain(&mut later, &mut all_market, &mut batched), expected);
+        let mut from_cut = Markets::resume(&ring, checkpoint).unwrap();
+        assert_eq!(drain(&mut from_cut, &mut restored, &mut resumed), expected[3..]);
+        for (stats, image) in [(&batched, &all_market), (&resumed, &restored)] {
+            assert_eq!(stats.digest(), ordered.digest());
+            assert_eq!(image.book(origin, &listing).unwrap().stream_id, 83);
+            for windows in stats.open[&id].values() {
+                assert!(windows.iter().flatten().all(|w| w.start_ns == stamp(5).monotonic_ns));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

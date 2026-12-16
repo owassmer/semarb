@@ -33,7 +33,6 @@ pub struct CellMarks {
     origins: bool,
     listings: bool,
     books: Arc<BookCells>,
-    refused: bool,
     /// What the step being published changed, published to the change feed as one run.
     run: Vec<Change>,
 }
@@ -41,7 +40,7 @@ pub struct CellMarks {
 impl CellMarks {
     /// Publish maintenance from the custody view as each step is admitted.
     pub fn custody(books: Arc<BookCells>) -> Self {
-        Self { books, origins: true, listings: false, refused: false, run: Vec::new() }
+        Self { books, origins: true, listings: false, run: Vec::new() }
     }
 
     pub fn apply_custody(&mut self, view: &View, transition: &Transition) {
@@ -59,10 +58,7 @@ impl CellMarks {
                 match self.books.origin(origin, epoch(origin), *active) {
                     Ok((slot, cell_seq)) => self.run.push(Change::Origin { slot, cell_seq, halted: *active }),
                     Err(why) => {
-                        if !self.refused {
-                            eprintln!("capture: book cells: {origin}'s halt has no mark: {why}");
-                            self.refused = true;
-                        }
+                        self.books.changes().discontinue(format!("capture: book cells: {origin}'s halt has no mark: {why}"));
                     }
                 }
             }
@@ -82,10 +78,7 @@ impl CellMarks {
         // What this step changed, as one run: no socket read it, so no stream is stated.
         let made = Made { receipt: cut, stream_id: 0, wall_ns: stamp.wall_ns, monotonic_ns: stamp.monotonic_ns };
         if let Err(why) = self.books.changes().publish(made, &self.run) {
-            if !self.refused {
-                eprintln!("capture: change feed: the changes of step {cut} were not published: {why}");
-                self.refused = true;
-            }
+            self.books.changes().discontinue(format!("capture: change feed: the changes of step {cut} were not published: {why}"));
         }
         self.run.clear();
     }
@@ -124,7 +117,7 @@ impl MarketLane {
 
     /// A dedicated custody fold publishes origins when the lane publishes only listings.
     pub fn publish_market_marks(&self, books: Arc<BookCells>, origins: bool) {
-        let cells = CellMarks { books, origins, listings: true, refused: false, run: Vec::new() };
+        let cells = CellMarks { books, origins, listings: true, run: Vec::new() };
         // A second writer is refused; the first stands, and capture gives one.
         let _ = self.cells.set(Mutex::new(cells));
     }

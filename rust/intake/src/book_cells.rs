@@ -95,18 +95,19 @@ pub fn series_value(value: &Q, unit: &exact::unit::UnitSpec, valid_at: Option<&U
     }
 }
 
-/// A print as the change feed states it: its price and quantity as whole units of their own
-/// decimal scales, and its taker's side. `None` where a figure is no 64-bit decimal: such a print
-/// is the socket's frame on the tape.
-pub fn print_of(price: &Q, quantity: &Q, side: Option<&exact::schema::Side>) -> Option<Print> {
-    let (price, price_scale) = view::decimal_units(price)?;
-    let (quantity, quantity_scale) = view::decimal_units(quantity)?;
+/// Carry a common decimal trade inline. A price or size outside that
+/// representation binds the full pair of rationals on this same receipt.
+pub fn print_of(price: &Q, quantity: &Q, side: Option<&exact::schema::Side>) -> Print {
     let side = match side {
         Some(exact::schema::Side::Buy) => Side::Buy,
         Some(exact::schema::Side::Sell) => Side::Sell,
         None => Side::Unstated,
     };
-    Some(Print { price, quantity, price_scale, quantity_scale, side })
+    match (view::decimal_units(price), view::decimal_units(quantity)) {
+        (Some((price, price_scale)), Some((quantity, quantity_scale))) =>
+            Print::Decimal { price, quantity, price_scale, quantity_scale, side },
+        (None, _) | (_, None) => Print::Exact { side },
+    }
 }
 
 /// `book`, as a socket's reader holds it after the receipt `receipt` stamped `stamp`, as its cell

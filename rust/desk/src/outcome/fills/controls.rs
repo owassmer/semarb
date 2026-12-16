@@ -185,7 +185,9 @@ fn market_change_feed_and_tape_order_share_coverage_until_a_gap() {
     let (stream_id, epoch) = (book.stream_id, book.epoch);
     let ask = book.asks.first().unwrap();
     let bid = book.bids.first().unwrap();
+    let depth = tape::shm::cells::CellRead {stream_id, epoch, ..Default::default()};
     let change = |step: &Transition| Observed::Book {
+        depth: &depth,
         slot: 0,
         listing: Arc::new(listing.clone()),
         origin: "coinbase".into(),

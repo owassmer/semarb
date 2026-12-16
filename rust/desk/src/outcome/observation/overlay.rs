@@ -70,6 +70,11 @@ impl Head {
     ) -> Result<Overlaid, String> {
         // Keep the preceding publication across calls. The depth snapshot in
         // Market may already include a later write from another socket.
+        // An ordered attachment sees every publication from zero. A
+        // series cell can already contain the next record before the run
+        // that publishes it is visible. Only a snapshot with a prior
+        // prefix needs to initialize its observation basis from cells.
+        let start = source.position();
         let mut anchors = std::mem::take(&mut self.anchors);
         let mut batch = Vec::new();
         let overlaid = source
@@ -79,10 +84,16 @@ impl Head {
                         origin,
                         listing,
                         top,
-                        made,
+                        depth,
                         ..
                     } => {
-                        anchors.book(origin, listing, *top, *made);
+                        // A close can select an earlier live socket. Its quote
+                        // retains the original observation time and receipt.
+                        let selected = Made {
+                            receipt: depth.receipt, stream_id: depth.stream_id,
+                            wall_ns: depth.wall_ns, monotonic_ns: depth.monotonic_ns,
+                        };
+                        anchors.book(origin, listing, *top, selected);
                         self.public.index_book(origin, &view::scoped_key(listing.id()));
                     }
                     Observed::Series(tick) => batch.push(self.consume(tick.clone(), &anchors)),
@@ -114,7 +125,7 @@ impl Head {
         for tick in batch {
             Self::apply(market, tick?)?;
         }
-        if overlaid.reread {
+        if overlaid.reread && start != 0 {
             self.refresh(market, source, &mut overlaid.reads)?;
         }
         Ok(overlaid)

@@ -346,6 +346,7 @@ struct SeedSource {
     through_ns: u64,
     cut: u64,
     chain: [u8; 32],
+    market: Option<(u64, u64)>,
     parent: Option<[u8; 32]>,
 }
 
@@ -366,11 +367,16 @@ fn seed_digest(
     sleeves: &SleeveLedger,
 ) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"semarb:seed-evidence:v3");
+    h.update(b"semarb:seed-evidence:v4");
     h.update(source.first_ns.to_le_bytes());
     h.update(source.through_ns.to_le_bytes());
     h.update(source.cut.to_le_bytes());
     h.update(source.chain);
+    h.update([u8::from(source.market.is_some())]);
+    if let Some((run, end)) = source.market {
+        h.update(run.to_le_bytes());
+        h.update(end.to_le_bytes());
+    }
     h.update([u8::from(source.parent.is_some())]);
     if let Some(parent) = source.parent {
         h.update(parent);
@@ -413,6 +419,7 @@ impl FrozenSeed {
                 through_ns: tally.through_ns,
                 cut: tally.cut,
                 chain,
+                market: tally.prediction.market_cursor(),
                 parent: tally.seed_digest,
             },
             fills: tally.prediction.fills.kinds().clone(),
@@ -426,7 +433,7 @@ impl FrozenSeed {
         let fills: Vec<_> = fills.iter().map(|(k, c)| (k.clone(), c.clone())).collect();
         let rewards: Vec<_> = rewards.iter().map(|(k, c)| (k.clone(), c.clone())).collect();
         let digest = hex(&seed_digest(&source, &fills, &rewards, &sleeves));
-        SeedEvidence { schema: 3, source, fills, rewards, sleeves, digest }
+        SeedEvidence { schema: 4, source, fills, rewards, sleeves, digest }
     }
 }
 
@@ -438,7 +445,7 @@ fn load_seed_evidence(path: &Path) -> Result<SeedEvidence, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read seed {}: {e}", path.display()))?;
     let seed: SeedEvidence = serde_json::from_slice(&bytes)
         .map_err(|e| format!("parse seed {}: {e}", path.display()))?;
-    if seed.schema != 3 {
+    if seed.schema != 4 {
         return Err(format!("unsupported seed schema {}", seed.schema));
     }
     let expected = hex(&seed_digest(
@@ -866,9 +873,9 @@ fn prepare_at(
         ev_obj["catalog"] = json!({"next": heads.catalog.next, "chain": hex(&heads.catalog.chain)});
         ev_obj["custody"] = json!({"next": heads.custody.next, "chain": hex(&heads.custody.chain)});
     }
-    if let Some(read) = evidence.market {
-        ev_obj["market"] = serde_json::to_value(read).map_err(|e| e.to_string())?;
-    }
+    // Carry the immutable schedule through the search. Materialization
+    // belongs to the single result selected for recording.
+    let market_read = evidence.market;
     let semantic_revision = evidence.semantic_delta.revision;
     let semantic_revision_claims = evidence.semantic_delta.changed_claims.len();
     let semantic_lowered_claims = evidence.semantic_delta.lowered_claims;
@@ -948,7 +955,7 @@ fn prepare_at(
                 let Priced { joint, decision, rates: priced, searches } = priced;
                 let t2 = Instant::now();
                 let t3 = t2;
-                let timing = json!({
+                let mut timing = json!({
                     "menus": (t1 - t0).as_secs_f64(),
                     // The live index freezes before borrowing the evidence.
                     // Charge that work to the same stage as replay reconstruction.
@@ -1011,6 +1018,11 @@ fn prepare_at(
                     && Sleeve::ALL.iter().all(|&s| sleeves.is_active(s))
                 {
                     record["retain_grant"] = json!(true);
+                }
+                if let Some(read) = market_read {
+                    let encoding = Instant::now();
+                    ev_obj["market"] = serde_json::to_value(read).map_err(|e| e.to_string())?;
+                    timing["market_evidence"] = json!(encoding.elapsed().as_secs_f64());
                 }
                 record["evidence"] = ev_obj;
                 // Only shadow prices from binding portfolio rows price the capital here.
@@ -1830,6 +1842,9 @@ impl Tally {
                 install_measurements(self, &seed)?;
                 self.prediction.fills.interrupt();
                 self.prediction.rewards.interrupt();
+                if let Some((run, end)) = seed.source.market {
+                    self.prediction.market(run, end)?;
+                }
             }
             if snapshot_seed_evidence(self, applied.chain).digest != seed.digest {
                 return Err("replayed counts differ from empirical checkpoint".into());
@@ -2573,9 +2588,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         &state_path,
         tally.checkpoint.as_ref().map(|c| &c.seed),
     )?;
-    let previous_market = tally.checkpoint.as_ref()
-        .filter(|c| !c.full_observations)
-        .map(|c| c.seed.source.first_ns);
     let mut attachment = attachment::Attachment::open(&tape)?;
     let (mut market, mut ledger) = match attachment.restore(&ring, &mut follower, &mut tally)? {
         Some((feed, ledger)) => {
@@ -2705,12 +2717,22 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             std::thread::yield_now();
             continue;
         }
-        // The saved counts have no cursor into the independent market ring.
-        // On the same recording start with a declared gap and a cell reread,
-        // so retained prints cannot contribute a second time.
+        // The seed covers an exclusive position in one recording. Continue
+        // at that receipt even if the publisher has wrapped since the save.
         let market = match &mut market {
             Some(feed) => feed,
-            None => market.insert(market::Feed::open(&ring, previous_market == Some(tally.first_ns))?),
+            None => {
+                let run = follower.writer();
+                let start = match tally.prediction.market_cursor() {
+                    Some((old, end)) if old == run => end,
+                    previous @ Some(_) => {
+                        tally.prediction.replace_market(previous, run)?;
+                        0
+                    }
+                    None => 0,
+                };
+                market.insert(market::Feed::follow(&ring, &tape, start)?)
+            }
         };
         if market.source.run() != follower.writer() {
             return Err("market and ledger publications belong to different runs".into());
@@ -3778,11 +3800,23 @@ mod tests {
                 payload: include_bytes!("../../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json").to_vec(),
             }).map_err(|e| e.to_string())?;
             let receipt = publish(Direction::In, fixture["payload"].clone())?;
-            let mut feed = market::Feed::open(&ring, false)?;
+            let mut feed = market::Feed::open(&ring)?;
             // Discard an unrecorded valuation. Its drain must still be
             // cited by the next decision that reaches custody.
             let skipped = feed.read(&mut follower, &mut tally)?;
             assert_eq!(skipped.schedule.len(), 1);
+            let original_market = tally.prediction.market_cursor();
+            let (answer, answers) = std::sync::mpsc::sync_channel(1);
+            let mut pending = Portfolio {
+                answers,
+                searching: Some(Search {
+                    cut: follower.view().cut_u64(),
+                    started: Instant::now(),
+                    change: Arc::default(),
+                    seed: FrozenSeed::capture(&tally, chain),
+                }),
+                last_decided_cut: 0,
+            };
             let (mut after, mut continued, mut resumed_feed) =
                 attachment::verify_recorded_attachment(dir, &ring, &follower, &tally, &feed)?;
             let mut wake = ValuationWake::default();
@@ -3794,6 +3828,18 @@ mod tests {
             wake.pending |= feed.drain(&mut follower, &mut tally)?;
             assert!(wake.due(now));
             assert_eq!(follower.covered(), custody_cut);
+            // The second socket advanced while the valuation was outstanding.
+            // Even an interrupted answer carries precisely the issued read.
+            assert_ne!(tally.prediction.market_cursor(), original_market);
+            answer.send(Err("interrupted".into())).map_err(|_| "missing search receiver")?;
+            let result = pending.ready(&tally, false, |_| Ok(()))?.ok_or("missing interrupted answer")?;
+            assert!(result.made.is_err());
+            let seed = result.seed.ok_or("missing interrupted seed")?.finish();
+            assert_eq!(seed.source.market, original_market);
+            assert_eq!(seed.source.chain, chain);
+            let mut forged = seed.clone();
+            forged.source.market = tally.prediction.market_cursor();
+            assert!(install_measurements(&mut continued, &forged).is_err());
             // Delivery still needs a valuation even after a quiet poll.
             wake.pending |= feed.drain(&mut follower, &mut tally)?;
             assert!(wake.due(now));
@@ -3811,11 +3857,16 @@ mod tests {
             assert_eq!(read.schedule[0].runs, [market::Run(receipt, 7, 1)]);
             assert_eq!(read.schedule[1].runs, [market::Run(delayed.seq.0, 81, 1)]);
             let mut slots = market::ReplaySlots::default();
+            assert!(Arc::ptr_eq(&read.schedule[0], &skipped.schedule[0]));
+            assert!(read.schedule[0].change_digest.is_some());
             let mut altered = read.clone();
-            altered.schedule[0].read_digest.clear();
+            Arc::make_mut(&mut altered.schedule[0]).change_digest = None;
             assert!(feed.verify(&tally, &altered, &mut slots).is_err());
             altered = read.clone();
-            altered.schedule[1].reads[0].0 = altered.schedule[0].reads[0].0;
+            Arc::make_mut(&mut altered.schedule[0]).read_digest.clear();
+            assert!(feed.verify(&tally, &altered, &mut slots).is_err());
+            altered = read.clone();
+            Arc::make_mut(&mut altered.schedule[1]).reads[0].0 = altered.schedule[0].reads[0].0;
             assert!(feed.verify(&tally, &altered, &mut slots).is_err());
             feed.verify(&tally, &read, &mut slots)?;
             let expiry = now.monotonic_ns + validity_ns(true);
@@ -3833,7 +3884,7 @@ mod tests {
             assert!(later.schedule.is_empty());
             next_read = Some(later);
             let mut bad = read.clone();
-            bad.schedule[1].runs[0].2 += 1;
+            Arc::make_mut(&mut bad.schedule[1]).runs[0].2 += 1;
             let forged = json!(bad);
             let cut = follower.view().cut_u64();
             assert!(reaction::replay::Split::open(dir, 1, [(cut, &forged)].into_iter()).is_err());
