@@ -369,3 +369,134 @@ fn interleaved_series_keep_the_write_sequence_of_each_socket() {
     data.write_all_at(&byte, 0).unwrap();
     assert_eq!(replay().unwrap_err(), "market series evidence at 0: market publication digest mismatch");
 }
+
+// Two socket writers can cross the initial scan before either one has
+// reached the publication ring. The two overlapping rosters have no
+// unique assignment until the archived slot identities are checked.
+#[test]
+fn initial_scan_binds_partial_rosters_without_delivering_their_changes() {
+    use market::{Coordinate, Drain, Run};
+    let path = Scratch(std::env::temp_dir().join(format!(
+        "decide-partial-roster-{}-{}", std::process::id(), tape::clock::now().monotonic_ns,
+    )));
+    let writer = TapeWriter::open(&path.0, TapeConfig::unbounded()).unwrap();
+    writer.append(Record::Began {
+        run_id: 1, monotonic_clock: "test".into(), binary_sha256: [0; 32],
+    }).unwrap();
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    for frame in intake::provenance::load_source_bundle(&sources).unwrap().frames {
+        writer.append(Record::Frame {
+            origin: frame.origin, channel: frame.channel, stream_id: 0,
+            account: String::new(), direction: Direction::In, kind: 200, payload: frame.payload,
+        }).unwrap();
+    }
+    // A controlled interleaving of two batches using the recorded
+    // Coinbase L2 snapshot. Only product membership and sequence change.
+    let fixture: Value = serde_json::from_slice(include_bytes!(
+        "../../../../../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json",
+    )).unwrap();
+    let append = |stream_id, products: &[&str]| {
+        let mut payload = fixture.clone();
+        payload["sequence_num"] = 0.into();
+        payload["events"] = Value::Array(products.iter().map(|&name| {
+            let mut event = fixture["events"][0].clone();
+            event["product_id"] = name.into();
+            event
+        }).collect());
+        writer.append(Record::Frame {
+            origin: "coinbase".into(), channel: "ws/advanced".into(), stream_id,
+            account: String::new(), direction: Direction::In, kind: 1,
+            payload: serde_json::to_vec(&payload).unwrap(),
+        }).unwrap().seq.0
+    };
+    let products = ["BTC-USD", "ETH-USD", "SOL-USD", "XLM-USD"];
+    let first = append(62, &products);
+    let second = append(65, &products[1..]);
+    writer.flush().unwrap();
+    let initial = Drain {
+        cut: second, end: 0, runs: vec![], depth_pages: 0, change_digest: None, read_digest: String::new(),
+        reads: vec![
+            Coordinate(11, first, 62), Coordinate(12, first, 62),
+            Coordinate(13, second, 65), Coordinate(14, second, 65),
+        ],
+    };
+    let mut delivered = Drain {
+        end: 7, runs: vec![Run(first, 62, 4), Run(second, 65, 3)],
+        change_digest: Some(String::new()), depth_pages: 7, ..initial.clone()
+    };
+    delivered.reads[1] = Coordinate(12, second, 65);
+    let cited = serde_json::json!({
+        "run":1, "begin":0, "end":7, "wall_ns":1, "monotonic_ns":1,
+        "schedule":[initial,delivered], "observations":"", "gaps":[]
+    });
+    let open = || Split::open(&path.0, 1, std::iter::once((second, &cited))).unwrap();
+    let mut reference = open();
+    let ring = reference.overlay._scratch.0.join("publisher.ring");
+    let scan = || intake::markets::Markets::open_oldest(&ring).unwrap()
+        .overlay(&mut view::Market::default(), |_| {}).unwrap().reads;
+    let (made_a, mut a, depth_a) = reference.regenerate(delivered.runs[0].clone()).unwrap();
+    let before = scan();
+    let (made_b, mut b, depth_b) = reference.regenerate(delivered.runs[1].clone()).unwrap();
+    let after = scan();
+    assert_eq!((before.len(), after.len()), (4, 4));
+    assert_eq!(before[1].receipt, first);
+    assert_eq!(after[1].receipt, second);
+    // The replay decoder names different slots. Only authenticated
+    // evidence can force ownership of the overlapping pair.
+    let local: Vec<_> = before.iter().map(|read| read.slot).collect();
+    for change in a.iter_mut().chain(&mut b) {
+        let Change::Book { slot, .. } = change else { panic!("expected book") };
+        *slot = 11 + u32::try_from(local.iter().position(|s| *s == *slot).unwrap()).unwrap();
+    }
+    drop(reference);
+    let missing = open().replay_drain(&initial).unwrap_err();
+    let archive = ChangesWriter::create(&path.0.join("archive.changes"), 16, 1).unwrap();
+    archive.record(&path.0, |e| panic!("{e}")).unwrap();
+    depth_a.publish(&archive, made_a, &a).unwrap();
+    depth_b.publish(&archive, made_b, &b).unwrap();
+    archive.checkpoint_history().unwrap();
+    let mut split = open();
+    split.replay_drain(&initial).unwrap();
+    let source = &mut split.overlay.feed.source;
+    let early = source.overlay(split.follower.market_mut(), |_| {}).unwrap();
+    assert_eq!(source.position(), 0);
+    assert!(early.runs.is_empty() && early.change_digest.is_none());
+    assert_eq!(early.reads[..2], before[..2]);
+    assert_eq!(early.reads[2..], after[2..]);
+    split.replay_drain(&delivered).unwrap();
+    let source = &mut split.overlay.feed.source;
+    let actual = source.overlay(split.follower.market_mut(), |_| {}).unwrap();
+    assert_eq!(source.position(), 7);
+    assert_eq!(actual.runs, delivered.runs);
+    assert_eq!(actual.reads, after);
+    let ring = split.overlay._scratch.0.join("publisher.ring");
+    let independent = intake::markets::Markets::open_oldest(&ring).unwrap()
+        .overlay(&mut view::Market::default(), |_| {}).unwrap();
+    assert!(actual.change_digest.is_some());
+    assert_eq!(actual.change_digest, independent.change_digest);
+    assert_eq!(actual.depth_pages, independent.depth_pages);
+    assert_eq!(actual.reads, independent.reads);
+    drop(split);
+    assert!(missing.starts_with("market book evidence at 0:"), "{missing}");
+    // Seeing a book early cannot excuse its omission after publication.
+    let mut incomplete = open();
+    incomplete.replay_drain(&initial).unwrap();
+    incomplete.overlay.feed.source.overlay(incomplete.follower.market_mut(), |_| {}).unwrap();
+    let mut short = delivered.clone();
+    short.reads.remove(1);
+    assert_eq!(incomplete.replay_drain(&short).unwrap_err(), "1 unmatched market slots");
+    assert_eq!(incomplete.overlay.feed.source.position(), 0);
+    drop(incomplete);
+    drop(archive);
+    use std::os::unix::fs::FileExt;
+    let file = path.0.join("market-publications").join(format!("{:016x}", 1)).join("data");
+    let data = std::fs::OpenOptions::new().read(true).write(true).open(file).unwrap();
+    let mut byte = [0u8];
+    data.read_exact_at(&mut byte, 0).unwrap();
+    byte[0] ^= 1;
+    data.write_all_at(&byte, 0).unwrap();
+    let mut damaged = open();
+    assert_eq!(damaged.replay_drain(&initial).unwrap_err(),
+        "market book evidence at 0: market publication digest mismatch");
+    assert_eq!(damaged.overlay.feed.source.position(), 0);
+}
