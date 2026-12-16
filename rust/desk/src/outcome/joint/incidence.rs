@@ -183,7 +183,7 @@ mod tests {
         let first = bind(&cache, menus);
         use super::super::adverse::{Witness, Witnesses};
         let mut proofs = Witnesses::default();
-        proofs.push(0, Witness { world: 0, columns: 1 });
+        proofs.push(0, Witness { world: Some(0), columns: 1 });
         let original = proofs.bind(&first);
         assert!(Arc::ptr_eq(&first, &bind(&cache, menus)));
         menus.extend(one_take(5).0.menus);
@@ -205,8 +205,8 @@ mod tests {
             if count == 2 {
                 let mut left = Witnesses::default();
                 let mut right = Witnesses::default();
-                left.push(0, Witness { world: 0, columns: 1 });
-                right.push(1, Witness { world: 1, columns: 1 });
+                left.push(0, Witness { world: Some(0), columns: 1 });
+                right.push(1, Witness { world: Some(1), columns: 1 });
                 left.append(right);
                 let combined = left.bind(&warm);
                 assert_eq!(combined.columns(), 2);
