@@ -65,6 +65,14 @@ fn an_order_the_venue_states_open_at_the_tape_start_is_held_and_its_cancel_admit
     let order_id = view
         .exchange_order_id_for("ibkr", &key.1, HELD)
         .expect("its venue identity");
+    let others = view.open_reserves().iter()
+        .filter(|(k, r)| *k != &key && r.origin == key.0 && r.account == key.1 && r.asset == reserve.asset)
+        .fold(exact::num::Q::zero(), |sum, (_, r)| sum.add(&r.worst_debit));
+    for target in [HELD, order_id.as_str()] {
+        let after = view.derived_post_cancel_encumbrance(&key.0, &key.1, &reserve.asset, target);
+        assert!(after.as_ref() == Some(&others));
+    }
+    assert!(view.derived_post_cancel_encumbrance(&key.0, &key.1, &reserve.asset, "").is_none());
     assert!(!view.desk_submitted(ledger, &order_id));
     // It rests, so it takes none of the displayed depth: the uses every decision binds
     // against the inventory hold without a reservation recorded for it.

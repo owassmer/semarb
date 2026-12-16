@@ -3176,6 +3176,7 @@ impl View {
                                     } else if let Some(saved) =
                                         self.released_zero_fill_reserves.remove(&rkey)
                                     {
+                                        self.recoveries.close_changed(&rkey, true);
                                         self.committed_filled_loss.entry(rkey).or_insert(saved);
                                     }
                                 }
@@ -3553,8 +3554,8 @@ impl View {
                     && !self.committed_filled_loss.contains_key(&rkey)
                     && !self.released_zero_fill_reserves.contains_key(&rkey)
                 {
-                    self.put_reserve(
-                        rkey.clone(),
+                    self.track_submission(
+                        rkey,
                         Reserve {
                             client_order_id: client_order_id.clone(),
                             origin: origin.clone(),
@@ -3571,8 +3572,8 @@ impl View {
                             dispatch_status: None,
                             terminal_filled_cut: None,
                         },
+                        cut,
                     );
-                    self.track_submission(&rkey, cut);
                 }
             }
             Event::OrderDispatched {
@@ -3752,12 +3753,18 @@ impl View {
         &self,
         listing: &Listing,
     ) -> Result<Option<(&VenueTermRecord, &ContractSpecRule)>, String> {
+        let at = self.current_utc().ok_or("public payout has no recorded time")?;
+        self.public_spec_at(listing, &at)
+    }
+
+    pub fn public_spec_at(
+        &self,
+        listing: &Listing,
+        at: &UtcInstant,
+    ) -> Result<Option<(&VenueTermRecord, &ContractSpecRule)>, String> {
         let code = String::from_utf8_lossy(listing.agreement.id().code());
         let context = build_term_context(&code, Some(listing), &[]);
-        let at = self
-            .current_utc()
-            .ok_or("public payout has no recorded time")?;
-        self.select_contract(listing, &context, &at)
+        self.select_contract(listing, &context, at)
             .map_err(str::to_owned)
     }
 
@@ -3841,12 +3848,11 @@ impl View {
     /// Resolve the contract's published fields at read time. A source
     /// withdrawal or specification correction therefore reaches existing
     /// listings without waiting for a second catalogue download.
-    fn bind_contract_fields(&self, listing: &mut Listing) {
-        let Some(at) = self.current_utc() else { return };
+    fn bind_contract_fields(&self, listing: &mut Listing, at: &UtcInstant) {
         let code = String::from_utf8_lossy(listing.agreement.id().code());
         let context = build_term_context(&code, Some(listing), &[]);
-        self.bind_product_clocks(listing, &context, &at);
-        let Ok(Some((term, spec))) = self.select_contract(listing, &context, &at) else {
+        self.bind_product_clocks(listing, &context, at);
+        let Ok(Some((term, spec))) = self.select_contract(listing, &context, at) else {
             return;
         };
         if spec.settlement_currency.is_none()
@@ -4047,10 +4053,10 @@ impl View {
     /// stated parents by FIFO BFS. Same-agreement disagreements remain visible; only parent
     /// inheritance follows listing -> direct parent -> grandparent precedence.
     fn resolved_listing(&self, raw: &stored::StoredListing) -> Listing {
-        self.resolve_with_lineage(raw).0
+        self.resolve_with_lineage(raw, self.current_utc().as_ref()).0
     }
 
-    fn resolve_with_lineage(&self, raw: &stored::StoredListing) -> (Listing, Vec<Key>) {
+    fn resolve_with_lineage(&self, raw: &stored::StoredListing, at: Option<&UtcInstant>) -> (Listing, Vec<Key>) {
         let (params, records, mut obligations, lineage) = self.inherit(
             self.names.key(raw.agreement),
             raw.params.clone(),
@@ -4065,7 +4071,9 @@ impl View {
             obligations: Vec::new(),
         };
 
-        self.bind_contract_fields(&mut out);
+        if let Some(at) = at {
+            self.bind_contract_fields(&mut out, at);
+        }
         // Identify every referenced external governing source whose version or body is missing.
         for p in &out.params {
             if let ParamValue::Source { source } = &p.value {
@@ -4189,7 +4197,15 @@ impl View {
     /// Resolve the listing and its exact read set in one traversal. Includes
     /// absent parents and references whose fields nearer terms supersede.
     pub fn listing_with_lineage(&self, agreement: &Agreement) -> Option<(Listing, Vec<Key>)> {
-        self.listings.get(&scoped_key(agreement.id())).map(|raw| self.resolve_with_lineage(raw))
+        self.listings.get(&scoped_key(agreement.id())).map(|raw| self.resolve_with_lineage(raw, self.current_utc().as_ref()))
+    }
+
+    pub fn listing_with_lineage_at(&self, agreement: &Agreement, at: &UtcInstant) -> Option<(Listing, Vec<Key>)> {
+        self.listings.get(&scoped_key(agreement.id())).map(|raw| self.resolve_with_lineage(raw, Some(at)))
+    }
+
+    pub fn listing_at(&self, agreement: &Agreement, at: &UtcInstant) -> Option<Listing> {
+        self.listing_with_lineage_at(agreement, at).map(|(listing, _)| listing)
     }
 
     pub fn listing(&self, agreement: &Agreement) -> Option<Listing> {
@@ -5419,6 +5435,7 @@ impl View {
             }
             if due.is_zero() && !committed {
                 self.remove_reserve(&rkey);
+                self.recoveries.close_changed(&rkey, true);
                 self.committed_filled_loss.insert(rkey, (reserve.asset, reserve.worst_loss));
                 self.note_capital_change(cut);
             } else if !due.is_zero() && (committed || due != reserve.worst_debit) {
@@ -6931,15 +6948,7 @@ impl View {
         if scoped_key(target_res.asset.id()) != asset_key {
             return None;
         }
-        let mut existing_enc = Q::zero();
-        for res in self.open_reserves.values() {
-            if res.origin == origin
-                && res.account == account
-                && scoped_key(res.asset.id()) == asset_key
-            {
-                existing_enc = existing_enc.add(&res.worst_debit);
-            }
-        }
+        let existing_enc = self.encumbrance(origin, account, &asset_key);
         Some(Q::zero().max(&existing_enc.sub(&target_res.worst_debit)))
     }
 
@@ -8045,15 +8054,7 @@ impl View {
         post_cancel_encumbrance: &Q,
     ) -> Verdict<Q> {
         let asset_key = scoped_key(asset.id());
-        let mut existing_enc = Q::zero();
-        for res in self.open_reserves.values() {
-            if res.origin == origin
-                && res.account == account
-                && scoped_key(res.asset.id()) == asset_key
-            {
-                existing_enc = existing_enc.add(&res.worst_debit);
-            }
-        }
+        let existing_enc = self.encumbrance(origin, account, &asset_key);
         let cash = match self
             .account(origin, account, asset)
             .and_then(|l| l.attested_available.as_ref())
@@ -8968,13 +8969,15 @@ mod tests {
                 worst_debit: Q::from_u64(10),
                 worst_loss: Q::from_u64(10),
                 order_intent: None,
-                listing: None,
+                listing: Some(mkt("KX-LATE")),
                 body_sha256: None,
                 body_bytes: 0,
                 governing_term_sources: Vec::new(),
             },
         );
         let key = ("kalshi".to_owned(), "a".to_owned(), "cid-late-fill".to_owned());
+        let target = (key.0.clone(), key.1.clone(), Some(scoped_key(mkt("KX-LATE").id())));
+        assert!(view.view.close_index()[&target].contains(&key));
         let mut cursor = ReserveCursor::default();
         let live = || std::iter::once((&key, 10));
         assert!(cursor.closed(&view.view, live()).is_empty());
@@ -8985,7 +8988,10 @@ mod tests {
         // Corrected evidence can reinstate a reservation before the next
         // admission. The final state decides and the watch must be renewed.
         let saved = view.view.remove_reserve(&key).expect("submitted reserve");
+        assert!(!view.view.close_index().contains_key(&target));
         view.view.put_reserve(key.clone(), saved);
+        assert!(view.view.close_index()[&target].contains(&key));
+        assert!(!fork.view.close_index().contains_key(&target));
         assert!(cursor.closed(&view.view, untouched()).is_empty());
         view.apply(
             11,
@@ -9037,6 +9043,7 @@ mod tests {
         let reserve = view.open_reserves().get(&key).expect("reserve still held");
         assert!(reserve.worst_debit == Q::from_u64(10));
         assert!(reserve.terminal_filled_cut.is_some());
+        assert!(view.view.close_index()[&target].contains(&key));
     }
 
     #[test]

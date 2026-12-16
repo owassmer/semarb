@@ -371,7 +371,15 @@ impl crate::View {
     /// A caller can carry a projected listing across cuts. Re-read every
     /// governing coordinate before applying it to current depth and cash.
     pub fn check_contract_listing(&self, listing: &Listing) -> Result<(), &'static str> {
-        let current = self.listing(&listing.agreement).ok_or("retired_contract")?;
+        Self::compare_contract(listing, self.listing(&listing.agreement))
+    }
+
+    pub fn check_contract_listing_at(&self, listing: &Listing, at: &UtcInstant) -> Result<(), &'static str> {
+        Self::compare_contract(listing, self.listing_at(&listing.agreement, at))
+    }
+
+    fn compare_contract(listing: &Listing, resolved: Option<Listing>) -> Result<(), &'static str> {
+        let current = resolved.ok_or("retired_contract")?;
         if !current.obligations.is_empty()
             || current.obligations != listing.obligations
             || current.params != listing.params

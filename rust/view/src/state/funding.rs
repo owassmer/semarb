@@ -22,6 +22,15 @@ impl View {
         }
     }
 
+    /// Cancellation certificates use the signed sum, including malformed
+    /// negative holds that funding checks must still reject independently.
+    pub(super) fn encumbrance(&self, origin: &str, account: &str, asset: &Key) -> Q {
+        self.exposure().0.get(&(origin.to_owned(), account.to_owned()))
+            .and_then(|wallets| wallets.get(asset))
+            .into_iter().flat_map(|amounts| amounts.values())
+            .fold(Q::zero(), |sum, value| sum.add(value))
+    }
+
     fn exposure(&self) -> &Exposure {
         self.funding_index.exposure.get_or_init(|| {
             let mut totals = Exposure::default();
@@ -813,6 +822,7 @@ impl View {
         if let Some(old) = self.open_reserves.insert(key.clone(), reserve) {
             self.update_exposure(&old, false);
         } else {
+            self.recoveries.close_changed(&key, true);
             self.refresh_reservation(&key);
         }
     }
@@ -821,6 +831,7 @@ impl View {
         self.reserve_notices.changed(key);
         let removed = self.open_reserves.remove(key)?;
         self.update_exposure(&removed, false);
+        self.recoveries.close_changed(key, self.committed_filled_loss.contains_key(key));
         self.refresh_reservation(key);
         Some(removed)
     }

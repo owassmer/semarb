@@ -712,7 +712,7 @@ fn prepare_at(
     };
     let now = view::terms::utc_from_wall_ns(issued.wall_ns);
     let at_ns = now.ticks_ns().to_q();
-    let bankroll = state.bankroll.freeze(view, compiler, numeraire(), &now)?;
+    let bankroll = state.bankroll.freeze(view, compiler, numeraire(), issued, &books.clocks)?;
     let ledgers = ledger_report(&view.view, &bankroll)?;
     if bankroll.pools.is_empty() {
         if !ledgers.is_empty() {
