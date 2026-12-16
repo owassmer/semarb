@@ -1,13 +1,13 @@
 {
   "locked_document": "docs/ACCEPTANCE.md",
-  "frozen_from_commit": "owen-lock-2026-12-14-d4-certified-on-declarations",
-  "full_document_sha256": "976f8275421fa26b0689dc18496d4b68ab075059e86c633b02f9de38700358df",
+  "frozen_from_commit": "owen-lock-2026-12-16-d065da6f-independent-context-aware-review",
+  "full_document_sha256": "6233609cc9f91e4ac23502bdf7ee9a9a2483c36888d108846e7d7be0e8768aca",
   "locked_sections": [
     {
       "id": "HEADER",
       "section_marker": "# SemArb Acceptance Outcomes",
       "title": "Scope & Governance",
-      "body_sha256": "26a19fde2898ba456e532f1a5f4c3939ce3c205eebe365b3a2cf96d380b54bb3"
+      "body_sha256": "633f9b07793b0bc51d345fa0b5a34e87247d54190233adddfd4cce6b0ea60043"
     },
     {
       "id": "META_LAW",
