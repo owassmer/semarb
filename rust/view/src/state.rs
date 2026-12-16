@@ -3163,6 +3163,7 @@ impl View {
                                     } else if let Some(saved) =
                                         self.released_zero_fill_reserves.remove(&rkey)
                                     {
+                                        self.recoveries.close_changed(&rkey, true);
                                         self.committed_filled_loss.entry(rkey).or_insert(saved);
                                     }
                                 }
@@ -3540,8 +3541,8 @@ impl View {
                     && !self.committed_filled_loss.contains_key(&rkey)
                     && !self.released_zero_fill_reserves.contains_key(&rkey)
                 {
-                    self.put_reserve(
-                        rkey.clone(),
+                    self.track_submission(
+                        rkey,
                         Reserve {
                             client_order_id: client_order_id.clone(),
                             origin: origin.clone(),
@@ -3558,8 +3559,8 @@ impl View {
                             dispatch_status: None,
                             terminal_filled_cut: None,
                         },
+                        cut,
                     );
-                    self.track_submission(&rkey, cut);
                 }
             }
             Event::OrderDispatched {
@@ -5421,6 +5422,7 @@ impl View {
             }
             if due.is_zero() && !committed {
                 self.remove_reserve(&rkey);
+                self.recoveries.close_changed(&rkey, true);
                 self.committed_filled_loss.insert(rkey, (reserve.asset, reserve.worst_loss));
                 self.note_capital_change(cut);
             } else if !due.is_zero() && (committed || due != reserve.worst_debit) {
@@ -8954,13 +8956,15 @@ mod tests {
                 worst_debit: Q::from_u64(10),
                 worst_loss: Q::from_u64(10),
                 order_intent: None,
-                listing: None,
+                listing: Some(mkt("KX-LATE")),
                 body_sha256: None,
                 body_bytes: 0,
                 governing_term_sources: Vec::new(),
             },
         );
         let key = ("kalshi".to_owned(), "a".to_owned(), "cid-late-fill".to_owned());
+        let target = (key.0.clone(), key.1.clone(), Some(scoped_key(mkt("KX-LATE").id())));
+        assert!(view.view.close_index()[&target].contains(&key));
         let mut cursor = ReserveCursor::default();
         let live = || std::iter::once((&key, 10));
         assert!(cursor.closed(&view.view, live()).is_empty());
@@ -8971,7 +8975,10 @@ mod tests {
         // Corrected evidence can reinstate a reservation before the next
         // admission. The final state decides and the watch must be renewed.
         let saved = view.view.remove_reserve(&key).expect("submitted reserve");
+        assert!(!view.view.close_index().contains_key(&target));
         view.view.put_reserve(key.clone(), saved);
+        assert!(view.view.close_index()[&target].contains(&key));
+        assert!(!fork.view.close_index().contains_key(&target));
         assert!(cursor.closed(&view.view, untouched()).is_empty());
         view.apply(
             11,
@@ -9023,6 +9030,7 @@ mod tests {
         let reserve = view.open_reserves().get(&key).expect("reserve still held");
         assert!(reserve.worst_debit == Q::from_u64(10));
         assert!(reserve.terminal_filled_cut.is_some());
+        assert!(view.view.close_index()[&target].contains(&key));
     }
 
     #[test]
