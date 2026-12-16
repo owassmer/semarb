@@ -33,6 +33,7 @@ pub struct Markets {
     /// The books changed since the overlay last applied them, each applied once, at its latest.
     changed: BTreeSet<u32>,
     read: CellRead,
+    ladders: LadderHashes,
     /// Revisions that produced the overlay, independent of subsequent cell writes.
     revisions: HashMap<u32, (u64, Made)>,
     /// Each book slot's origin and listing, read once: a slot's name never changes.
@@ -100,18 +101,72 @@ fn descriptor(run: u64, parts: &[&[u8]]) -> [u8; 32] {
     hash.finalize()
 }
 
-fn book_digest(book: &CellRead) -> [u8; 32] {
+// classified(wire_fact): v4 commitments split each side at 128-level boundaries from the tail.
+const LEVELS: usize = 128;
+type Level = (i64, i64);
+
+struct Block {
+    levels: [Level; LEVELS],
+    digest: [u8; 32],
+}
+
+/// A direct-mapped memo of canonical full blocks. The candidate address
+/// can collide. Only byte-for-byte equal logical levels reuse the digest.
+#[derive(Default)]
+struct LadderHashes {
+    entries: Vec<Option<Box<Block>>>,
+}
+
+impl LadderHashes {
+    fn append(&mut self, root: &mut tape::sha256::Sha256, side: &[Level]) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let (head, blocks) = side.as_rchunks::<LEVELS>();
+        for &(price, quantity) in head {
+            root.update(&price.to_le_bytes());
+            root.update(&quantity.to_le_bytes());
+        }
+        for block in blocks {
+            // classified(measured_machine): 32 MiB of full levels; eviction changes cost only.
+            const ENTRIES: usize = 16_384;
+            if self.entries.is_empty() {
+                self.entries.resize_with(ENTRIES, || None);
+            }
+            let mut index = DefaultHasher::new();
+            block[0].hash(&mut index);
+            block[LEVELS - 1].hash(&mut index);
+            let address = usize::try_from(index.finish() % u64::try_from(ENTRIES).expect("table size")).expect("bounded index");
+            let entry = &mut self.entries[address];
+            if let Some(hit) = entry.as_ref().filter(|hit| hit.levels == *block) {
+                root.update(&hit.digest);
+                continue;
+            }
+            let mut leaf = tape::sha256::Sha256::new();
+            leaf.update(b"semarb:cell:levels:v4");
+            for &(price, quantity) in block {
+                leaf.update(&price.to_le_bytes());
+                leaf.update(&quantity.to_le_bytes());
+            }
+            let digest = leaf.finalize();
+            root.update(&digest);
+            let fresh = Block { levels: *block, digest };
+            match entry {
+                Some(old) => **old = fresh,
+                None => *entry = Some(Box::new(fresh)),
+            }
+        }
+    }
+}
+
+fn book_digest(book: &CellRead, hashes: &mut LadderHashes) -> [u8; 32] {
     let mut hash = tape::sha256::Sha256::new();
-    hash.update(b"semarb:cell:book:v3");
+    hash.update(b"semarb:cell:book:v4");
     for word in [book.book_sequence, book.receipt, book.epoch, book.wall_ns,
         book.monotonic_ns, book.stream_id, u64::try_from(book.bids.len()).expect("length fits u64"), u64::try_from(book.asks.len()).expect("length fits u64")] {
         hash.update(&word.to_le_bytes());
     }
     hash.update(&[book.bid_scales.0, book.bid_scales.1, book.ask_scales.0, book.ask_scales.1, book.flags]);
-    for (price, quantity) in book.bids.iter().chain(&book.asks) {
-        hash.update(&price.to_le_bytes());
-        hash.update(&quantity.to_le_bytes());
-    }
+    hashes.append(&mut hash, &book.bids);
+    hashes.append(&mut hash, &book.asks);
     hash.finalize()
 }
 
@@ -191,6 +246,7 @@ impl Markets {
             whole: false,
             changed: BTreeSet::new(),
             read: CellRead::default(),
+            ladders: LadderHashes::default(),
             revisions: HashMap::new(),
             named: HashMap::new(),
             series_names: HashMap::new(),
@@ -400,7 +456,7 @@ impl Markets {
                 slot, stream_id: self.read.stream_id, epoch: Some(self.read.epoch), identity: descriptor(self.run,
                     &[b"book", origin.as_bytes(), listing.id().registry(), listing.id().code()]),
                 sequence: self.read.seq, receipt: self.read.receipt, monotonic_ns: self.read.monotonic_ns,
-                digest: book_digest(&self.read),
+                digest: book_digest(&self.read, &mut self.ladders),
             });
             if market.is_retired(&listing) {
                 continue;
@@ -533,6 +589,39 @@ mod tests {
     use exact::name::Scoped;
     use tape::shm::cells::{CellBook, Cells};
     use tape::shm::changes::{Change, Made, Top, Value};
+
+    #[test]
+    fn recorded_ladder_hash_reuses_only_whole_equal_blocks() {
+        let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../rows/evidence/fixtures/deribit/ws_book_snapshot.json"
+        )).unwrap();
+        let dir = std::env::temp_dir().join(format!("ladder-proof-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ring = dir.join("publisher.ring");
+        let cells = Arc::new(Cells::create(&ring.with_extension("cells"), 1).unwrap());
+        let (guards, _) = crate::guards::GuardBook::new();
+        let mut socket = crate::book_cells::SocketCells::of(
+            cells, codec::declared().unwrap(), guards,
+            fixture["origin"].as_str().unwrap(), fixture["channel"].as_str().unwrap(), "", 1,
+        ).unwrap();
+        let mut reader = Markets::open_oldest(&ring).unwrap();
+        socket.frame(&serde_json::to_vec(&fixture["payload"]).unwrap(), 1,
+            tape::clock::Stamp { wall_ns: 1, monotonic_ns: 1 });
+        let overlay = reader.overlay(&mut view::Market::default(), |_| {}).unwrap();
+        let original = overlay.reads[0].digest;
+        let mut book = reader.read.clone();
+        assert!(book.bids.len() > LEVELS);
+        assert_eq!(original, book_digest(&book, &mut reader.ladders));
+        // Force identical cache addresses and changed internal bytes.
+        let middle = book.bids.len() - LEVELS / 2;
+        book.bids[middle].1 += 1;
+        let changed = book_digest(&book, &mut reader.ladders);
+        assert_ne!(original, changed);
+        assert_eq!(changed, book_digest(&book, &mut LadderHashes::default()));
+        book.bids.remove(0);
+        assert_eq!(book_digest(&book, &mut reader.ladders), book_digest(&book, &mut LadderHashes::default()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// A reader in another mapping takes each receipt's changes whole, in order, with what each
     /// changed to, reads the books and series they name, and projects a book as a market.
@@ -816,9 +905,9 @@ mod tests {
         assert_ne!(done.reads[0].identity, first.identity);
         let mut replacement = CellRead::default();
         assert!(markets.book("kalshi", &a, &mut replacement));
-        assert_eq!(done.reads[0].digest, book_digest(&replacement));
+        assert_eq!(done.reads[0].digest, book_digest(&replacement, &mut LadderHashes::default()));
         replacement.asks[0].1 += 1;
-        assert_ne!(done.reads[0].digest, book_digest(&replacement));
+        assert_ne!(done.reads[0].digest, book_digest(&replacement, &mut LadderHashes::default()));
         assert_eq!(markets.revision(brti), None);
         assert_eq!(markets.revision(slot), Some((2, made(3))));
         assert_eq!(seen, vec!["discontinuity 6 0".to_owned()]);
