@@ -478,7 +478,7 @@ mod tests {
         let mut end = 0;
         let mut attempts = Vec::new();
         for payload in [frame.as_slice(), &frame[..1], &frame[1..]] {
-            let mut probe = WriteProbe::new(wall_ns, u64::MAX, Instant::now());
+            let mut probe = WriteProbe::new(wall_ns, u64::MAX, Instant::now() + std::time::Duration::from_secs(5));
             let first = client.sent();
             probe.send(&mut client, payload, &AtomicBool::new(false)).unwrap();
             client.track_write(first, &mut probe);

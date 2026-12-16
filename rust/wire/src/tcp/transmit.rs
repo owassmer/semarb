@@ -28,10 +28,21 @@ impl Cursor {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        let flags = libc::SOF_TIMESTAMPING_OPT_ID | libc::SOF_TIMESTAMPING_OPT_ID_TCP
+        let flags = libc::SOF_TIMESTAMPING_OPT_ID
             | libc::SOF_TIMESTAMPING_OPT_TSONLY | libc::SOF_TIMESTAMPING_OPT_TX_SWHW
             | libc::SOF_TIMESTAMPING_TX_SOFTWARE | libc::SOF_TIMESTAMPING_SOFTWARE
             | libc::SOF_TIMESTAMPING_TX_HARDWARE | libc::SOF_TIMESTAMPING_RAW_HARDWARE;
+        // Legacy OPT_ID starts at snd_una. It identifies exactly the same
+        // bytes as OPT_ID_TCP only if all preceding data is acknowledged.
+        // This stream is exclusively borrowed throughout setup.
+        let mut queued: libc::c_int = 0;
+        // SAFETY: TIOCOUTQ writes one int to the supplied location.
+        let rc = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &mut queued) };
+        let flags = if rc == 0 && queued == 0 {
+            flags
+        } else {
+            flags | libc::SOF_TIMESTAMPING_OPT_ID_TCP
+        };
         // SAFETY: flags has the kernel's unsigned int representation.
         let rc = unsafe {
             libc::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_TIMESTAMPING,
