@@ -330,11 +330,20 @@ fn upper_tangent(
             terms: Vec::new(),
         }).collect(),
     };
+    // A single support point gives every tangent coefficient the same
+    // positive divisor. Solve in cash units and restore that divisor once
+    // to each price and the bound, preserving the entire feasible face.
+    let mut divisor = None;
     let mut prefix = vec![Q::zero()];
     for (i, (point, mass)) in law.points.iter().zip(&law.masses).enumerate() {
         check_deadline()?;
         let wealth = evaluate(&held, hold, point)?.0;
-        prefix.push(prefix[i].add(&q_div(mass, &wealth)?));
+        if law.points.len() == 1 && wealth.is_positive() {
+            divisor = Some(wealth);
+            prefix.push(mass.clone());
+        } else {
+            prefix.push(prefix[i].add(&q_div(mass, &wealth)?));
+        }
     }
     for (s, scope) in d.scopes.iter().enumerate() {
         check_deadline()?;
@@ -354,7 +363,11 @@ fn upper_tangent(
                 if filled && !leg.cash[world].is_zero() {
                     let weight = prefix[end].sub(&prefix[start]);
                     let g = &mut slope[leg.column];
-                    *g = g.add(&leg.cash[world].mul(&weight));
+                    *g = if weight == Q::one() {
+                        g.add(&leg.cash[world])
+                    } else {
+                        g.add(&leg.cash[world].mul(&weight))
+                    };
                 }
                 start = end;
             }
@@ -365,8 +378,17 @@ fn upper_tangent(
     }) {
         return Ok((vec![Q::zero(); p.portfolio_b.len()], Q::zero()));
     }
-    let (_, prices, ceiling) = maximize(p, &slope, upper)?;
-    Ok((prices, ceiling.sub(&q_dot(&slope, hold)?)))
+    let (_, mut prices, ceiling) = maximize(p, &slope, upper)?;
+    let mut bound = ceiling.sub(&q_dot(&slope, hold)?);
+    if let Some(wealth) = divisor {
+        for price in &mut prices {
+            if !price.is_zero() {
+                *price = q_div(price, &wealth)?;
+            }
+        }
+        bound = q_div(&bound, &wealth)?;
+    }
+    Ok((prices, bound))
 }
 
 fn baseline(d: &FactoredDomain, hold: &[Q], terms: u64, law: Support) -> Result<WorstCase> {
@@ -861,6 +883,43 @@ fn certify(
 mod tests {
     use super::*;
     use exact::factored::{FactoredLeg, FactoredScope, FactoredTerm};
+
+    #[test]
+    fn tangent_cash_units_preserve_prices_and_bound_on_fractional_draw() {
+        let two = Q::from_u64(2);
+        let three = Q::from_u64(3);
+        let scope = FactoredScope {
+            worlds: 1,
+            base: vec![Q::one()],
+            continuation: vec![Q::zero()],
+            legs: vec![
+                FactoredLeg { column: 0, cash: vec![three.clone()] },
+                FactoredLeg { column: 1, cash: vec![two.clone()] },
+            ],
+            terms: vec![],
+        };
+        let mut p = super::super::tests::problem(vec![scope], Vec::new(), 2);
+        let mut rows = Rows::default();
+        let r = rows.push(three);
+        rows.add(r, 0, Q::one());
+        rows.add(r, 1, two.clone());
+        let (a, b, _) = rows.standard(vec![Q::zero(); 2]);
+        p.portfolio_a = a.into();
+        p.portfolio_b = b.into();
+        let point = contact(&p.domain);
+        let held = [Q::one(), Q::zero()];
+        let caps = [two.clone(), two.clone()];
+        let one = Support { points: vec![point.clone()], masses: vec![Q::one()] };
+        let checked = upper_tangent(&p, &held, &caps, &one).unwrap();
+        // Splitting the mass repeats the original per-world division.
+        let split = Support {
+            points: vec![point.clone(), point],
+            masses: vec![q_div(&Q::one(), &two).unwrap(); 2],
+        };
+        assert!(checked == upper_tangent(&p, &held, &caps, &split).unwrap());
+        assert!(checked.0[r] == q_div(&Q::one(), &Q::from_u64(14)).unwrap());
+        assert!(checked.1 == q_div(&two, &Q::from_u64(7)).unwrap());
+    }
 
     #[test]
     fn trial_preserves_held_risk_and_untraded_bits_of_priced_products() {

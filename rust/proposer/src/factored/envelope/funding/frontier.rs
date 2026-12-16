@@ -42,12 +42,20 @@ fn hull(mut vertices: Vec<Vertex>) -> Result<(Vertex, Vec<Edge>)> {
     Ok((chain.swap_remove(0), edges))
 }
 
-pub(super) fn solve(
-    a: &SparseMatrix,
+// Both masters need the selected weights and resource prices. Only
+// the original LP needs its local duals and exact gap certificate.
+struct Selection<'a> {
+    draw: Vec<Option<(usize, &'a Q)>>,
+    primal: Vec<Q>,
+    dual: Vec<Q>,
+}
+
+fn select<'a>(
+    a: &'a SparseMatrix,
     b: &[Q],
     c: &[Q],
     resources: usize,
-) -> Result<Option<SparseSolution>> {
+) -> Result<Option<Selection<'a>>> {
     let native = a.columns - a.rows;
     let mut draw = vec![None; native];
     let mut groups = BTreeMap::<usize, (Option<usize>, Vec<Vertex>)>::new();
@@ -111,6 +119,19 @@ pub(super) fn solve(
         }
     }
     primal[native..native + resources].clone_from_slice(&remaining);
+    Ok(Some(Selection { draw, primal, dual }))
+}
+
+pub(super) fn solve(
+    a: &SparseMatrix,
+    b: &[Q],
+    c: &[Q],
+    resources: usize,
+) -> Result<Option<SparseSolution>> {
+    let Some(Selection { draw, primal, mut dual }) = select(a, b, c, resources)? else {
+        return Ok(None);
+    };
+    let native = a.columns - a.rows;
     for entry in &a.coefficients {
         let j = entry.column;
         if entry.row >= resources && j < native {
@@ -186,7 +207,7 @@ pub(in crate::factored::envelope) fn bounded(
         cost.push(c[j].mul(limit));
     }
     let (matrix, rhs, cost) = master.standard(cost);
-    let Some(face) = solve(&matrix, &rhs, &cost, resources)? else {
+    let Some(face) = select(&matrix, &rhs, &cost, resources)? else {
         return Ok(None);
     };
     let mut primal = vec![Q::zero(); a.columns];
@@ -215,7 +236,7 @@ pub(in crate::factored::envelope) fn bounded(
         }
     }
     let checked = verdict_to_result(check_sparse_lp(a, b, c, &primal, &dual))?;
-    if !checked.gap.is_zero() || checked.primal_objective != face.objective {
+    if !checked.gap.is_zero() {
         return Err(invalid("bounded tangent certificate disagrees with frontier"));
     }
     Ok(Some(SparseSolution { primal, dual, objective: checked.primal_objective, pivots: 0 }))
