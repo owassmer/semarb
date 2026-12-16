@@ -115,7 +115,9 @@ impl Snapshot {
                 ready.push(Arc::clone(bound));
                 bound.until
             };
-            next = Some(next.map_or(crossing, |known| known.min(crossing)));
+            if next.is_none_or(|known| crossing < known) {
+                next = Some(crossing);
+            }
         }
         (ready, next)
     }
