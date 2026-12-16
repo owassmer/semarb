@@ -404,7 +404,7 @@ impl ChangesWriter {
 
     /// Publish what one receipt changed, as one run. Nothing for no change.
     pub fn publish(&self, made: Made, changes: &[Change]) -> io::Result<()> {
-        self.publish_stepped(made, changes, &[], |_| {})
+        self.publish_stepped(made, changes, None, |_| {})
     }
 
     /// Publish a receipt with the depth versions used by path statistics.
@@ -413,14 +413,14 @@ impl ChangesWriter {
         images.check(changes)?;
         // Depth cannot be reused before its fixed entry is visible.
         let pages = images.stage(self)?;
-        let result = self.publish_stepped(made, changes, &images.locations, |_| {});
+        let result = self.publish_stepped(made, changes, Some(images), |_| {});
         drop(pages);
         result
     }
 
     /// [`ChangesWriter::publish`], telling `stored` each position whose words are in place and
     /// which is not yet published.
-    fn publish_stepped(&self, made: Made, changes: &[Change], mut images: &[(usize, Image)], mut stored: impl FnMut(u64)) -> io::Result<()> {
+    fn publish_stepped(&self, made: Made, changes: &[Change], depth: Option<&Images>, mut stored: impl FnMut(u64)) -> io::Result<()> {
         if changes.is_empty() {
             return Ok(());
         }
@@ -432,7 +432,11 @@ impl ChangesWriter {
         if map.atomic_u64(H_MAGIC).load(Ordering::Acquire) != MAGIC {
             return Err(invalid("market publication on a retired feed"));
         }
-        let first = map.atomic_u64(H_RESERVED).fetch_add(u64::from(count), Ordering::AcqRel);
+        let first = match self.recorder.get() {
+            Some(recorder) => recorder.reserve(map, made, changes, depth)?,
+            None => map.atomic_u64(H_RESERVED).fetch_add(u64::from(count), Ordering::AcqRel),
+        };
+        let mut images = match depth { Some(batch) => batch.locations.as_slice(), None => &[] };
         // The run's entries last held the positions a ring before its own. Their writers have
         // finished once the runs are whole past the last of those.
         if let Some(held) = (first + u64::from(count) - 1).checked_sub(self.mask + 1) {
@@ -912,7 +916,7 @@ mod tests {
             std::thread::spawn(move || {
                 let mut held = Some(held);
                 writer
-                    .publish_stepped(made(100, 1), &changes, &[], |_| {
+                    .publish_stepped(made(100, 1), &changes, None, |_| {
                         if let Some(held) = held.take() {
                             inside.send(()).expect("say the writer is inside an entry");
                             held.recv().expect("the writer's release");

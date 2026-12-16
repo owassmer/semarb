@@ -259,3 +259,57 @@ fn a_damaged_inline_reference_rejects_the_whole_receipt_before_any_delivery() {
     assert_eq!(e.to_string(), "market value digest mismatch");
     assert_eq!(input.position(), 0);
 }
+
+#[test]
+fn recorder_keeps_uncommitted_depth_even_when_its_arena_wraps_first() {
+    let tape = Scratch::new("depth-wrap");
+    let ring = tape.ring();
+    let entries = 1 << 18;
+    let writer = ChangesWriter::create(&ring, entries, 83).unwrap();
+    let (fail, errors) = mpsc::channel();
+    writer.record(&tape.0, move |e| fail.send(e).unwrap()).unwrap();
+    let mut reader = ChangesReader::open_oldest(&ring).unwrap();
+    let (mut made, changes, depth) = receipt(4);
+    let mut images = Images::default();
+    images.push(1, 2, depth.seq, &depth.as_book());
+    let count = to_u64(entries) / Images::pages_for(&depth) + 1;
+    assert!(1 + count * to_u64(changes.len()) < to_u64(entries));
+    // Hold an earlier socket inside publication. Later sockets can use
+    // the depth arena more than once before any run can be committed.
+    thread::scope(|scope| {
+        let (started, inside) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let shared = &writer;
+        scope.spawn(move || {
+            shared.publish_stepped(receipt(0).0, &[Change::Ended { slot: 3 }], None, |_| {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+            }).unwrap();
+        });
+        inside.recv().unwrap();
+        for _ in 0..count {
+            writer.publish_images(made, &changes, &mut images).unwrap();
+            made.receipt += 1;
+        }
+        assert_eq!(writer.checkpoint_history().unwrap(), 0);
+        release.send(()).unwrap();
+    });
+    let end = 1 + count * to_u64(changes.len());
+    assert_eq!(writer.checkpoint_history().unwrap(), end);
+    drop(writer);
+    assert!(errors.into_iter().next().is_none());
+    let mut journal = Journal::at(&tape.0, 83);
+    let mut ordered = Ordered::default();
+    assert!(ordered.next(&mut reader, Some(&mut journal)).unwrap());
+    let first = receipt(4).0.receipt;
+    for i in 0..count {
+        assert!(ordered.next(&mut reader, Some(&mut journal)).unwrap());
+        if i == 0 {
+            assert!(ordered.repaired);
+        }
+        assert_eq!(ordered.entries[0].made.receipt, first + i);
+        assert_eq!(ordered.entries[1].change, changes[1]);
+        assert_eq!(ordered.books(), std::slice::from_ref(&depth));
+    }
+    assert_eq!(reader.position(), end);
+}

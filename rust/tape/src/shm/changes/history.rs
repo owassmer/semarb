@@ -1,5 +1,5 @@
-//! Ordered observations beside the raw tape. A recorder owns an ordinary
-//! reader of the shared change feed. It retains complete publications, with
+//! Ordered observations beside the raw tape. Each reserved run hands the recorder
+//! its immutable words before becoming visible. It retains complete publications, with
 //! the selected ladder, in individually compressed and verified blocks.
 //! A late statistical reader starts at its exact next position. The execution
 //! reader uses the fixed feed directly and never reads or waits on a file.
@@ -13,11 +13,13 @@ use crate::{
     shm::{cells::CellRead, sleep_until_changed, wake_all},
 };
 use std::{
+    collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{self, Write},
+    mem::size_of_val,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc, OnceLock},
+    sync::{atomic::Ordering, Arc, Mutex, OnceLock},
     thread::{self, JoinHandle},
 };
 
@@ -189,9 +191,78 @@ impl Ordered {
     }
 }
 
+// The live entry ring and the depth arena wrap independently. Neither
+// retains a page for a filesystem writer. Keep the canonical words from
+// the publication itself until they have entered an archival block.
+struct Run {
+    first: u64,
+    made: Made,
+    changes: Box<[Change]>,
+    lengths: Box<[u64]>,
+    words: Box<[u64]>,
+}
+
+impl Run {
+    fn bytes(&self) -> usize {
+        size_of::<Self>() + size_of_val(&*self.changes)
+            + size_of_val(&*self.lengths) + size_of_val(&*self.words)
+    }
+}
+
+#[derive(Default)]
+struct Backlog {
+    runs: VecDeque<Run>,
+    bytes: usize,
+    waiting: bool,
+}
+
 pub(super) struct Recorder {
+    backlog: Arc<Mutex<Backlog>>,
     thread: JoinHandle<()>,
     failure: Arc<OnceLock<String>>,
+}
+
+impl Recorder {
+    // Allocate and copy outside the sequencing lock. Reservation and
+    // ownership transfer have a single order, even for concurrent sockets.
+    // Backpressure precedes reservation: a parked writer can never own a
+    // missing position that a later queued run needs in order to drain.
+    pub(super) fn reserve(
+        &self, map: &Map, made: Made, changes: &[Change], depth: Option<&Images>,
+    ) -> io::Result<u64> {
+        let (lengths, words) = match depth {
+            Some(images) => (
+                images.locations.iter().map(|(_, image)| image.words).collect(),
+                images.words.as_slice().into(),
+            ),
+            None => (Box::<[u64]>::default(), Box::<[u64]>::default()),
+        };
+        let mut run = Run { first: 0, made, changes: changes.into(), lengths, words };
+        let bytes = run.bytes();
+        let event = map.atomic_u32(H_EVENT);
+        loop {
+            let seen = event.load(Ordering::Acquire);
+            let mut queue = self.backlog.lock().map_err(|_| invalid("lost market recorder"))?;
+            if map.atomic_u64(H_MAGIC).load(Ordering::Acquire) != MAGIC
+                || map.atomic_u32(H_STATE).load(Ordering::Acquire) != RUNNING
+            {
+                return Err(invalid("retired market recorder"));
+            }
+            // At most one mapped feed of pending payloads, or a single
+            // indivisible run whose in-memory metadata needs more room.
+            if queue.runs.is_empty() || queue.bytes.checked_add(bytes).is_some_and(|total| total <= map.len) {
+                let first = map.atomic_u64(super::H_RESERVED)
+                    .fetch_add(to_u64(changes.len()), Ordering::AcqRel);
+                run.first = first;
+                queue.bytes += bytes;
+                queue.runs.push_back(run);
+                return Ok(first);
+            }
+            queue.waiting = true;
+            drop(queue);
+            sleep_until_changed(event, seen);
+        }
+    }
 }
 
 impl ChangesWriter {
@@ -223,7 +294,7 @@ impl ChangesWriter {
     }
 
     /// Install once, before the first publication. The recorder's only
-    /// coupling to publishers is the existing change notification.
+    /// input is the reserved run, independent of every market reader.
     pub fn record(
         &self,
         tape: &Path,
@@ -250,10 +321,12 @@ impl ChangesWriter {
         map.atomic_u32(H_STATE).store(RUNNING, Ordering::Release);
         let failure = Arc::new(OnceLock::<String>::new());
         let reason = Arc::clone(&failure);
+        let backlog = Arc::new(Mutex::new(Backlog::default()));
+        let pending = Arc::clone(&backlog);
         let thread = thread::Builder::new()
             .name("market-record".into())
             .spawn(move || {
-                let result = blocks.run(&mut input);
+                let result = blocks.run(&mut input, &pending);
                 if result.is_err() {
                     input.map.atomic_u64(H_MAGIC).store(0, Ordering::Release);
                     notify(&input.map, H_WAKE);
@@ -272,7 +345,7 @@ impl ChangesWriter {
                 }
             })?;
         self.recorder
-            .set(Recorder { thread, failure })
+            .set(Recorder { thread, failure, backlog })
             .map_err(|_| invalid("second market recorder"))
     }
 }
@@ -312,7 +385,9 @@ struct Blocks {
     start: u64,
     offset: u64,
     bytes: Vec<u8>,
-    images: Images,
+    compressor: zstd::bulk::Compressor<'static>,
+    depth: CellRead,
+    value: Vec<u8>,
 }
 
 impl Blocks {
@@ -331,64 +406,57 @@ impl Blocks {
             start: 0,
             offset: 0,
             bytes: Vec::new(),
-            images: Images::default(),
+            compressor: zstd::bulk::Compressor::new(1)?,
+            depth: CellRead::default(),
+            value: Vec::new(),
         })
     }
 
-    fn append(&mut self, batch: &Ordered) -> io::Result<()> {
-        let made = batch
-            .entries
-            .first()
-            .ok_or_else(|| invalid("empty recorded publication"))?
-            .made;
-        let mut book = batch.books().iter();
-        let mut values = batch.values().iter();
+    fn append(&mut self, run: &Run) -> io::Result<()> {
+        let made = run.made;
+        let mut lengths = run.lengths.iter();
+        let mut images = &run.words[..];
         let mut word = |value: u64| self.bytes.extend_from_slice(&value.to_le_bytes());
         for value in [
-            to_u64(batch.entries.len()),
-            made.receipt,
-            made.stream_id,
-            made.wall_ns,
-            made.monotonic_ns,
+            to_u64(run.changes.len()), made.receipt, made.stream_id, made.wall_ns, made.monotonic_ns,
         ] {
             word(value);
         }
-        for entry in &batch.entries {
-            let words = words_of(&entry.change);
+        for (i, change) in run.changes.iter().enumerate() {
+            let words = words_of(change);
             word(shape_word(0, words.head));
             word(slot_word(words.slot, words.extra));
             word(words.cell_seq);
             for value in words.values {
                 word(value);
             }
-            if let Change::Book {
-                slot,
-                cell_seq,
-                top,
-            } = entry.change
-            {
-                let depth = book
-                    .next()
-                    .ok_or_else(|| invalid("missing historical depth"))?;
-                self.images.clear();
-                self.images.push(0, slot, cell_seq, &depth.as_book());
-                word(top.epoch);
-            } else if entry.change.has_value() {
-                let value = values
-                    .next()
-                    .ok_or_else(|| invalid("missing historical value"))?;
-                self.images.clear();
-                self.images.push_value(0, &entry.change, value);
-                word(0);
+            let epoch = if let Change::Book { top, .. } = change {
+                top.epoch
+            } else if change.has_value() {
+                0
             } else {
                 word(0);
                 word(0);
                 continue;
+            };
+            let length = *lengths.next().ok_or_else(|| invalid("missing historical image"))?;
+            let n = usize::try_from(length).map_err(|_| invalid("bad image size"))?;
+            let (data, rest) = images.split_at_checked(n).ok_or_else(|| invalid("short historical image"))?;
+            images = rest;
+            let taken = Taken { position: run.first + to_u64(i), made, change: *change, image: None };
+            if change.has_value() {
+                ChangesReader::unpack_value(&taken, n, |j| data[j], &mut self.value)?;
+            } else {
+                ChangesReader::unpack_depth(&taken, n, |j| data[j], &mut self.depth)?;
             }
-            word(to_u64(self.images.words.len()));
-            for &value in &self.images.words {
+            word(epoch);
+            word(length);
+            for &value in data {
                 word(value);
             }
+        }
+        if !images.is_empty() || lengths.next().is_some() {
+            return Err(invalid("excess historical images"));
         }
         Ok(())
     }
@@ -397,7 +465,7 @@ impl Blocks {
         if self.bytes.is_empty() {
             return Ok(());
         }
-        let compressed = zstd::bulk::compress(&self.bytes, 1)?;
+        let compressed = self.compressor.compress(&self.bytes)?;
         let end = reader.next;
         let mut header = Vec::with_capacity(INDEX);
         for value in [
@@ -423,12 +491,14 @@ impl Blocks {
         Ok(())
     }
 
-    fn run(&mut self, reader: &mut ChangesReader) -> io::Result<()> {
-        let mut ordered = Ordered::default();
+    fn run(&mut self, reader: &mut ChangesReader, pending: &Mutex<Backlog>) -> io::Result<()> {
         loop {
             let seen = reader.map.atomic_u32(H_WAKE).load(Ordering::Acquire);
             let closing = reader.map.atomic_u32(H_STATE).load(Ordering::Acquire) == FINISHING;
-            // Flush before either the entry ring or the image arena could wrap.
+            if reader.map.atomic_u64(H_MAGIC).load(Ordering::Acquire) != MAGIC {
+                return Err(invalid("market writer changed"));
+            }
+            // Keep the repair frontier current for both full and sparse feeds.
             let requested = reader.map.atomic_u64(H_FLUSH).load(Ordering::Acquire);
             if self.bytes.len() >= BLOCK_BYTES
                 || reader.next - self.start > reader.mask / 2
@@ -436,8 +506,22 @@ impl Blocks {
             {
                 self.flush(reader)?;
             }
-            if ordered.take(reader)? {
-                self.append(&ordered)?;
+            let through = reader.map.atomic_u64(H_COMMITTED).load(Ordering::Acquire);
+            if reader.next < through {
+                let mut queue = pending.lock().map_err(|_| invalid("lost market recorder"))?;
+                let run = queue.runs.pop_front().ok_or_else(|| invalid("missing reserved publication"))?;
+                queue.bytes -= run.bytes();
+                let waiting = std::mem::take(&mut queue.waiting);
+                drop(queue);
+                if waiting {
+                    notify(&reader.map, H_EVENT);
+                }
+                let end = run.first + to_u64(run.changes.len());
+                if reader.next != run.first || end > through {
+                    return Err(invalid("out of order market publication"));
+                }
+                self.append(&run)?;
+                reader.next = end;
                 continue;
             }
             if closing {
