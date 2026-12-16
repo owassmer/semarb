@@ -194,6 +194,42 @@ impl Candidates {
     }
 }
 
+/// A group compares as the exact concatenated label. Keep its construction
+/// shared across a ladder, including any embedded separators in either part.
+#[derive(Clone, Debug)]
+struct GroupKey(Arc<String>, Arc<str>);
+
+impl Ord for GroupKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return self.1.cmp(&other.1);
+        }
+        let a = self.0.as_bytes();
+        let b = other.0.as_bytes();
+        let n = a.len().min(b.len());
+        a[..n].cmp(&b[..n]).then_with(|| {
+            if a.len() == b.len() {
+                return self.1.cmp(&other.1);
+            }
+            a[n..].iter().chain(self.1.as_bytes()).cmp(b[n..].iter().chain(other.1.as_bytes()))
+        })
+    }
+}
+
+impl PartialOrd for GroupKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for GroupKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for GroupKey {}
+
 /// What a listing states that a term can bind.
 struct Stated {
     pool: String,
@@ -206,7 +242,7 @@ struct Stated {
     /// Each distinct token shares the allocation in the reverse index.
     tokens: Box<[Arc<str>]>,
     /// The group defined by the words alone survives a later rival publisher.
-    word_group: Arc<str>,
+    word_group: GroupKey,
     attribution: Attribution,
 }
 
@@ -215,16 +251,12 @@ struct Stated {
 /// restore uniqueness until a new declaration changes the mentioned tokens.
 enum Attribution {
     NoMatch,
-    Unique(Box<(Series, Arc<str>)>),
+    Unique(Box<(Series, GroupKey)>),
     Multiple,
 }
 
 impl Stated {
-    fn group_key(&self) -> &str {
-        self.shared_key()
-    }
-
-    fn shared_key(&self) -> &Arc<str> {
+    fn group_key(&self) -> &GroupKey {
         match &self.attribution {
             Attribution::Unique(named) => &named.1,
             Attribution::NoMatch | Attribution::Multiple => &self.word_group,
@@ -240,11 +272,11 @@ impl Stated {
 }
 
 impl Attribution {
-    fn add(&mut self, construction: &str, id: &str, publisher: &[u8]) {
+    fn add(&mut self, construction: &Arc<String>, id: &str, publisher: &[u8]) {
         *self = match self {
             Self::NoMatch => {
                 let series = Series { publisher: publisher.to_vec(), id: id.to_owned() };
-                Self::Unique(Box::new((series, Arc::from(format!("{construction}\u{0}series {id}")))))
+                Self::Unique(Box::new((series, GroupKey(Arc::clone(construction), Arc::from(format!("\u{0}series {id}"))))))
             }
             Self::Unique(_) | Self::Multiple => Self::Multiple,
         };
@@ -467,36 +499,36 @@ pub struct Observed {
     /// The publishers of each series identifier tracked.
     ids: BTreeMap<String, BTreeSet<Vec<u8>>>,
     listings: BTreeMap<ClaimKey, Stated>,
-    groups: BTreeMap<String, Group>,
+    groups: BTreeMap<GroupKey, Group>,
     /// For each issuer, each term its groups read and how many of them read it.
     pool_terms: BTreeMap<String, BTreeMap<Term, usize>>,
     forecasts: BTreeMap<ClaimKey, Option<Forecast>>,
     tick_zero: BTreeMap<String, (u64, u64)>,
     /// The group each listing's determination is counted in.
-    trialed: BTreeMap<ClaimKey, String>,
+    trialed: BTreeMap<ClaimKey, GroupKey>,
     /// The listings of each group, determined or not: those whose fixing its term states.
-    members: BTreeMap<Arc<str>, BTreeSet<ClaimKey>>,
+    members: BTreeMap<GroupKey, BTreeSet<ClaimKey>>,
     /// For each issuer, each window its groups' trials identified alone, and how many such groups
     /// read it: what a group left with several windows is read by.
     identified: BTreeMap<String, BTreeMap<Shape, usize>>,
     /// Groups left with several windows, to read again once an issuer's identified windows
     /// change.
-    revisit: BTreeSet<String>,
-    stale: BTreeSet<String>,
+    revisit: BTreeSet<GroupKey>,
+    stale: BTreeSet<GroupKey>,
     // A new publisher can affect only declarations mentioning its
     // identifier and searches that explicitly range over every series.
     mentions: Mentions,
     pub(super) mention_work: Work,
-    unrestricted: BTreeSet<String>,
+    unrestricted: BTreeSet<GroupKey>,
     // Every possible final second of an unrestricted determination. A
     // newly encountered series cannot affect a trial without this tick.
-    by_endpoint: BTreeMap<i64, BTreeSet<String>>,
-    ambiguous: BTreeMap<String, BTreeSet<String>>,
-    changed_groups: BTreeSet<String>,
+    by_endpoint: BTreeMap<i64, BTreeSet<GroupKey>>,
+    ambiguous: BTreeMap<String, BTreeSet<GroupKey>>,
+    changed_groups: BTreeSet<GroupKey>,
     changed_pools: BTreeSet<String>,
     by_pool: BTreeMap<String, BTreeSet<ClaimKey>>,
     // A window cannot complete until this particular missing tick arrives.
-    waiting: BTreeMap<Series, BTreeMap<i64, BTreeSet<String>>>,
+    waiting: BTreeMap<Series, BTreeMap<i64, BTreeSet<GroupKey>>>,
 }
 
 // classified(wire_fact): nanoseconds in a millisecond
@@ -697,7 +729,7 @@ impl Observed {
             stated.attribution.add(&stated.construction, id, publisher);
             let next = stated.group_key().to_owned();
             self.leave(&old, claim);
-            self.members.entry(Arc::from(next.as_str())).or_default().insert(claim.clone());
+            self.members.entry(next.clone()).or_default().insert(claim.clone());
             if let Some(trial) = self.groups.get_mut(&old).and_then(|g| g.tried.remove(claim)) {
                 self.trialed.insert(claim.clone(), next.clone());
                 self.groups.entry(next.clone()).or_default().tried.insert(claim.clone(), trial);
@@ -757,7 +789,7 @@ impl Observed {
             }
         }
         instants.retain(|(name, _, _)| !conflicting.iter().any(|c| c == name));
-        let mut word_group = format!("{construction}\u{0}words ");
+        let mut word_group = String::from("\u{0}words ");
         let mut at = 0;
         for (_, span) in numerals {
             if span.start < at {
@@ -802,14 +834,14 @@ impl Observed {
                 .chain(documents.iter().flat_map(|d| &d.candidates.percentages).copied())
                 .collect(),
             tokens,
-            word_group: Arc::from(word_group),
+            word_group: GroupKey(Arc::clone(construction), Arc::from(word_group)),
             attribution,
         };
         // A listing read into another group takes its trial with it: out of the one it was
         // counted in here, and in again when its determination is next folded.
-        let key = Arc::clone(stated.shared_key());
+        let key = stated.group_key().clone();
         if let Some(previous) = self.listings.get(claim) {
-            let old = Arc::clone(previous.shared_key());
+            let old = previous.group_key().clone();
             if previous.pool != pool {
                 if let Some(members) = self.by_pool.get_mut(&previous.pool) {
                     members.remove(claim);
@@ -821,7 +853,7 @@ impl Observed {
         }
         self.by_pool.entry(pool.to_owned()).or_default().insert(claim.clone());
         self.members.entry(key.clone()).or_default().insert(claim.clone());
-        let moved = self.trialed.get(claim).is_some_and(|k| k != key.as_ref());
+        let moved = self.trialed.get(claim).is_some_and(|k| k != &key);
         let before: &[Arc<str>] = match self.listings.get(claim) {
             Some(previous) => &previous.tokens,
             None => &[],
@@ -845,7 +877,7 @@ impl Observed {
         self.retract(claim);
     }
 
-    fn leave(&mut self, key: &str, claim: &ClaimKey) {
+    fn leave(&mut self, key: &GroupKey, claim: &ClaimKey) {
         if let Some(set) = self.members.get_mut(key) {
             set.remove(claim);
             if set.is_empty() {
@@ -1051,7 +1083,7 @@ impl Observed {
 
     /// Search a stale group's windows again from the trials it still counts; a group with none
     /// left is gone.
-    fn search_again(&mut self, key: &str) {
+    fn search_again(&mut self, key: &GroupKey) {
         if !self.stale.remove(key) {
             return;
         }
@@ -1094,7 +1126,7 @@ impl Observed {
             self.search_again(&key);
             let after = self.groups.get(&key).and_then(|g| g.reads.clone());
             if before != after {
-                out.extend(self.members.get(key.as_str()).into_iter().flatten().cloned());
+                out.extend(self.members.get(&key).into_iter().flatten().cloned());
             }
         }
         // Groups left with several windows, read again by their issuer's identified windows:
@@ -1104,11 +1136,11 @@ impl Observed {
             self.refresh(&key);
             let after = self.groups.get(&key).and_then(|g| g.reads.clone());
             if before != after {
-                out.extend(self.members.get(key.as_str()).into_iter().flatten().cloned());
+                out.extend(self.members.get(&key).into_iter().flatten().cloned());
             }
         }
         for key in std::mem::take(&mut self.changed_groups) {
-            out.extend(self.members.get(key.as_str()).into_iter().flatten().cloned());
+            out.extend(self.members.get(&key).into_iter().flatten().cloned());
         }
         for pool in std::mem::take(&mut self.changed_pools) {
             for claim in self.by_pool.get(&pool).into_iter().flatten() {
@@ -1124,7 +1156,7 @@ impl Observed {
     /// stated at its first trial: each series its listing names (every tracked series where it
     /// names none), ended at each instant it declares, as long as each whole number its text
     /// writes, at either closure.
-    fn trial(&mut self, key: &str, claim: &ClaimKey, value: &Q, decimals: u32) -> bool {
+    fn trial(&mut self, key: &GroupKey, claim: &ClaimKey, value: &Q, decimals: u32) -> bool {
         if self.stale.contains(key) {
             self.search_again(key);
         }
@@ -1278,7 +1310,7 @@ impl Observed {
     /// reads the one whose window its issuer's identified groups read, where exactly one is, since
     /// an issuer that writes one sentence form computes it one way. Only groups whose own trials
     /// identified their window count, so groups left with several never vouch for each other.
-    fn refresh(&mut self, key: &str) {
+    fn refresh(&mut self, key: &GroupKey) {
         let Some(group) = self.groups.get(key) else {
             return;
         };
@@ -1539,6 +1571,25 @@ mod tests {
     }
 
     #[test]
+    fn split_labels_compare_as_their_exact_bytes_at_every_boundary() {
+        let rows: Vec<(String, i64, String)> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/kalshi_relayed_cf_benchmarks_values.json"
+        )).unwrap();
+        let mut keys = Vec::new();
+        for (name, _, value) in rows.iter().take(8) {
+            let word = format!("{name}\0words {value}");
+            for (i, _) in word.char_indices() {
+                keys.push((word.clone(), GroupKey(Arc::new(word[..i].into()), Arc::from(&word[i..]))));
+            }
+        }
+        for (a, x) in &keys {
+            for (b, y) in &keys {
+                assert_eq!(x.cmp(y), a.cmp(b));
+            }
+        }
+    }
+
+    #[test]
     fn sparse_trials_match_every_relayed_series_and_reopen_on_a_missing_endpoint() {
         let rows: Vec<(String, i64, String)> = serde_json::from_str(include_str!(
             "../../tests/fixtures/kalshi_relayed_cf_benchmarks_values.json"
@@ -1555,9 +1606,9 @@ mod tests {
         let brti = Series { publisher: b"cf benchmarks".to_vec(), id: "BRTI".into() };
         let value = crate::quantity::quantity("47432.19").expect("reported settlement");
         let claim = ClaimKey { registry: "kalshi".into(), code: "KXBTCD".into() };
-        let key = "relayed indices";
+        let key = &GroupKey(Arc::new("relayed indices".into()), Arc::from(""));
         let stated = Stated {
-            pool: "kalshi".into(), construction: Arc::new(key.into()), word_group: Arc::from(key),
+            pool: "kalshi".into(), construction: key.0.clone(), word_group: key.clone(),
             instants: vec![("close".into(), view::terms::utc_from_wall_ns(
                 u64::try_from(close).unwrap() * 1_000_000,
             ), close)],

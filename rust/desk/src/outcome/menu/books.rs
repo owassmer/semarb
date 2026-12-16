@@ -164,7 +164,7 @@ impl BookChanges {
         } else {
             self.index = Some(Arc::new(BookIndex::build(market, clocks)));
         }
-        menus.pending.extend(slots);
+        menus.pending_books.extend(slots);
         Arc::clone(self.index.as_ref().expect("frozen market"))
     }
 }
@@ -204,6 +204,10 @@ pub(super) struct Courses(OnceLock<Binding>);
 impl Courses {
     pub fn compiled(&self) -> bool {
         self.0.get().is_some()
+    }
+
+    pub fn reusable(&self) -> bool {
+        self.0.get().is_some_and(|binding| !binding.retry_body)
     }
 
     /// Each cell has one worker. Invalidations run before workers start.
@@ -296,6 +300,29 @@ impl Courses {
     }
 }
 
+/// An invitation without a public book has no market slot. Retain its
+/// listing's course only while solicited. Each new quote still reads the
+/// actual invitation, child touches, account headroom and active clocks.
+#[derive(Default)]
+pub(super) struct Solicited {
+    pub rows: BTreeMap<Name, Box<Courses>>,
+    changed: BTreeSet<Key>,
+    origins: BTreeSet<String>,
+}
+
+impl Solicited {
+    pub fn take(&mut self, key: &Name) -> Option<Box<Courses>> {
+        let row = self.rows.remove(key)?;
+        let binding = row.0.get()?;
+        if binding.retry_body || self.origins.contains(&key.0)
+            || (!self.changed.is_empty() && binding.readers.iter().any(|r| self.changed.contains(r)))
+        {
+            return None;
+        }
+        Some(row)
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct ApplicableTerm {
     term: view::VenueTermRecord,
@@ -310,6 +337,9 @@ pub struct MenuState {
     pub(super) directory: super::directory::Directory,
     pub(super) worlds: super::super::world::WorldCache,
     pub(super) depth: view::liquidity::DepthIndex,
+    // Directory work is consumed on each warm step. Depth and prediction
+    // retain the union of all publications until a successful menu cut.
+    pending_books: BTreeSet<usize>,
     pending: BTreeSet<usize>,
     pending_series: BTreeSet<(Key, Key)>,
     pending_listings: BTreeSet<Key>,
@@ -320,6 +350,7 @@ pub struct MenuState {
     delta: MenuDelta,
     pub(super) admitted: super::admission::History,
     pub(super) courses: Vec<Courses>,
+    pub(super) solicited: Solicited,
     readers: BTreeMap<Key, BTreeSet<usize>>,
     by_account: BTreeMap<(String, String), BTreeSet<usize>>,
     recourse: BTreeSet<(String, String, view::state::AccountKey)>,
@@ -624,7 +655,13 @@ impl MenuState {
         index: &BookIndex,
         at: view::Stamp,
     ) -> BTreeSet<usize> {
-        self.directory.advance(view, index, &self.pending, at)
+        let dirty = self.directory.advance(view, index, &self.pending_books, at);
+        if self.pending.is_empty() {
+            self.pending = std::mem::take(&mut self.pending_books);
+        } else {
+            self.pending.extend(std::mem::take(&mut self.pending_books));
+        }
+        dirty
     }
 
     pub(super) fn register(&mut self, market: &Market, slots: Vec<usize>) {
@@ -738,6 +775,9 @@ impl MenuState {
                 .chain(&changes.agreements)
                 .chain(&changes.sources)
             {
+                if !self.solicited.rows.is_empty() {
+                    self.solicited.changed.insert(key.clone());
+                }
                 if let Some(slots) = self.readers.get(key) {
                     invalid.extend(slots);
                 }
@@ -767,6 +807,9 @@ impl MenuState {
                     }
                 }
             }
+            if !self.solicited.rows.is_empty() {
+                self.solicited.origins.extend(origins.iter().cloned());
+            }
             for origin in origins {
                 if let Some(slots) = self.directory.by_origin.get(&origin) {
                     invalid.extend(slots);
@@ -779,6 +822,7 @@ impl MenuState {
             self.directory = super::directory::Directory::default();
             self.lost_parent = true;
             self.courses.clear();
+            self.solicited = Solicited::default();
             self.readers.clear();
             self.by_account.clear();
         }
@@ -796,7 +840,7 @@ impl MenuState {
         self.courses
             .resize_with(view.market.cells().len(), Courses::default);
         let removed: Vec<_> = self
-            .pending
+            .pending_books
             .iter()
             .copied()
             .filter(|&slot| {
@@ -917,6 +961,71 @@ mod tests {
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].0, "account");
         assert!(accounts[0].1.is_ok());
+    }
+
+    #[test]
+    fn solicited_course_follows_listing_readers_and_eligibility_without_a_public_slot() {
+        use crate::outcome::world::{BankrollState, PoolAccount};
+        let (mut fold, _) = crate::markout::tests::coinbase_book();
+        let listing = fold.view().resolved_listing_by_code("coinbase", "BTC-USD").unwrap();
+        let key = ("coinbase".to_owned(), scoped_key(listing.agreement.id()));
+        let delivery = intake::forecast::delivery(fold.view(), &listing).unwrap().unwrap();
+        let asset = scoped_key(delivery.exchange.quote.id());
+        let mut funds = BankrollState::new(asset.clone(), vec![], vec![], vec![]).unwrap();
+        let mut state = MenuState::default();
+        let advance = |state: &mut MenuState, fold: &intake::Fold, funds: &BankrollState| {
+            let view = fold.folded();
+            state.advance(view, funds, &view.current_utc().unwrap(), &BookIndex::at(view)).unwrap();
+        };
+        let compile = |fold: &intake::Fold, funds: &BankrollState| {
+            let courses = Box::<Courses>::default();
+            courses.bind(
+                &mut fold.view().listing_resolver(), "coinbase", &listing.agreement, funds,
+                &fold.view().current_utc().unwrap(), &mut reading::outcome::Compiler::default(),
+            ).unwrap();
+            assert!(courses.reusable());
+            courses
+        };
+        advance(&mut state, &fold, &funds);
+        state.solicited.rows.insert(key.clone(), compile(&fold, &funds));
+        advance(&mut state, &fold, &funds);
+        let retained = state.solicited.take(&key).unwrap();
+        assert!(retained.0.get().unwrap().accounts.is_err());
+        state.solicited.rows.insert(key.clone(), retained);
+        funds.pools.push(PoolAccount {
+            origin: key.0.clone(), account: "account".into(), asset,
+            available_cash: Q::one(), maintenance_floor: Q::zero(), numeraire_rate: Q::one(),
+        });
+        advance(&mut state, &fold, &funds);
+        assert!(state.solicited.take(&key).is_none());
+        state.solicited = Solicited::default();
+        let rebound = compile(&fold, &funds);
+        assert!(rebound.0.get().unwrap().accounts.is_ok());
+        state.solicited.rows.insert(key.clone(), rebound);
+        let cut = fold.view().cut_u64();
+        let at = fold.view().last_stamp().unwrap();
+        fold.folded_mut().apply(cut, at, &Event::ListingDeclared {
+            listing: listing.agreement.clone(),
+            constituting_source: listing.constituting_source.clone(),
+            params: Vec::new(),
+            legs: Vec::new(),
+        });
+        // Restating the same source with no new terms is a no-op.
+        advance(&mut state, &fold, &funds);
+        assert!(!fold.view().menu_changes_since(cut).unwrap().listings.contains(&key.1));
+        let same = state.solicited.take(&key).unwrap();
+        state.solicited.rows.insert(key.clone(), same);
+        let edited = fold.view().cut_u64();
+        fold.folded_mut().apply(edited, at, &Event::ListingDeclared {
+            listing: listing.agreement.clone(),
+            constituting_source: exact::name::Source::of(Scoped::of(b"source", b"revised product terms")),
+            params: Vec::new(),
+            legs: Vec::new(),
+        });
+        assert!(fold.view().menu_changes_since(edited).unwrap().listings.contains(&key.1));
+        advance(&mut state, &fold, &funds);
+        advance(&mut state, &fold, &funds);
+        assert!(state.solicited.take(&key).is_none());
     }
 
     #[test]

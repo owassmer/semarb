@@ -29,6 +29,10 @@ pub struct Markets {
     taken: Vec<Taken>,
     ordered: Ordered,
     journal: Option<Journal>,
+    replay: Option<Vec<(u32, CellRead)>>,
+    // The socket decoder can be several drains ahead. Advance this copy of
+    // the origin marks only when their publications actually reach replay.
+    replay_origins: Option<Box<view::Lane>>,
     /// Whether [`Markets::overlay`] has read every cell into its market since this run's files
     /// were opened or the feed last gapped.
     whole: bool,
@@ -408,6 +412,8 @@ impl Markets {
             taken: Vec::new(),
             ordered: Ordered::default(),
             journal: None,
+            replay: None,
+            replay_origins: None,
             whole: false,
             changed: BTreeSet::new(),
             read: CellRead::default(),
@@ -476,6 +482,29 @@ impl Markets {
         Ok(true)
     }
 
+    /// Install the exclusive predecessor's origin states before replay.
+    /// Descriptor-only ends and marks are checked when each image is pinned.
+    pub fn seed_replay(&mut self, custody: &view::View) -> io::Result<()> {
+        if self.journal.is_some() || self.whole || self.replay_origins.is_some()
+            || self.replay.is_some() || self.changes.position() != 0 || !self.cells.current()
+        {
+            return Err(io::Error::other("replay seed requires a fresh market reader"));
+        }
+        self.replay_origins = Some(Box::new(view::Lane::of(view::Market::default(), custody)));
+        Ok(())
+    }
+
+    /// Replay only: pin one exact image for each book in the next
+    /// overlay. The decoder may already be ahead of an earlier cell read.
+    /// Ordered live readers always take their own cell reads.
+    pub fn replay_books(&mut self, images: Vec<(u32, CellRead)>) -> io::Result<()> {
+        if self.journal.is_some() || self.replay_origins.is_none() || self.replay.is_some() || !self.cells.current() {
+            return Err(io::Error::other("not a fresh replay overlay"));
+        }
+        self.replay = Some(images);
+        Ok(())
+    }
+
     /// Keep `market` as the cells hold it, and first hand `each` every other change, in order.
     ///
     /// It takes the feed up to the last change reserved when it is called (so a writer that keeps
@@ -493,10 +522,11 @@ impl Markets {
     /// Capture's exact fold publishes no step of the market's ([`crate::split`]), so a follower's
     /// market ([`crate::bus::Follower::market_mut`]) has this as its one writer.
     pub fn overlay(&mut self, market: &mut view::Market, mut each: impl FnMut(Observed)) -> io::Result<Overlaid> {
+        let replay = self.replay.take();
         let mut done = Overlaid::default();
         let mut prefix = 0;
         if !self.cells.current() {
-            if self.journal.is_some() {
+            if self.journal.is_some() || replay.is_some() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "ordered reader requires a new capture run"));
             }
             let ring = self.ring.clone();
@@ -544,10 +574,35 @@ impl Markets {
                 done.depth_pages = done.depth_pages.checked_add(tape::shm::changes::Images::value_pages(value))
                     .ok_or_else(|| io::Error::other("market image count overflow"))?;
             }
-            self.take(market, &mut each, hash)?;
+            self.take(market, &mut each, hash, prefix)?;
         }
         done.change_digest = commitment.map(|hash| hash.finalize());
-        done.books = self.apply_changed(market, prefix, &mut done.reads);
+        done.books = match replay {
+            None => self.apply_changed(market, prefix, &mut done.reads),
+            Some(images) => {
+                let mut applied = 0;
+                let mut changed = std::mem::take(&mut self.changed);
+                for (slot, image) in images {
+                    if !changed.remove(&slot) || image.seq == 0 || image.seq & 1 != 0 {
+                        return Err(io::Error::other(format!("unexpected replay book {slot} at {}", image.receipt)));
+                    }
+                    let (origin, listing) = self.named(slot).ok_or_else(|| io::Error::other("unnamed replay book"))?;
+                    self.revisions.remove(&slot);
+                    self.read = image;
+                    let state = self.replay_origins.as_ref().ok_or_else(|| io::Error::other("missing replay seed"))?.origin(&origin);
+                    if market.is_retired(&listing) || state.in_maintenance || self.read.epoch != state.epoch {
+                        self.read.flags |= tape::shm::cells::NO_BOOK;
+                        self.read.bids.clear();
+                        self.read.asks.clear();
+                    }
+                    applied += self.apply_read(market, slot, origin, listing, &mut done.reads);
+                }
+                if !changed.is_empty() {
+                    return Err(io::Error::other(format!("missing {} replay books", changed.len())));
+                }
+                applied
+            }
+        };
         if !self.cells.current() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "capture restarted during overlay"));
         }
@@ -568,7 +623,7 @@ impl Markets {
     /// and handed to `each`.
     fn take(
         &mut self, market: &mut view::Market, each: &mut impl FnMut(Observed),
-        hash: &mut tape::sha256::Sha256,
+        hash: &mut tape::sha256::Sha256, prefix: u32,
     ) -> io::Result<()> {
         let ordered = std::mem::take(&mut self.ordered);
         let mut depths = ordered.books().iter();
@@ -633,6 +688,16 @@ impl Markets {
                 Change::Origin { slot, halted, .. } => {
                     let name = self.cells.book_name(slot).ok_or_else(|| invalid_change(change, "origin"))?;
                     hash.update(&descriptor(run, &[b"origin", name.origin.as_bytes()]));
+                    if let Some(origins) = &mut self.replay_origins {
+                        origins.apply_op(change.made.receipt, view::Stamp {
+                            wall_ns: change.made.wall_ns,
+                            monotonic_ns: change.made.monotonic_ns,
+                        }, &view::Op::Apply {
+                            event: view::Event::Maintenance { origin: name.origin.clone(), active: halted },
+                            sequenced: false,
+                            sending_wall_ns: None,
+                        });
+                    }
                     if halted {
                         self.revisions.retain(|key, _| {
                             self.named.get(key).is_none_or(|(origin, _)| origin.as_ref() != name.origin)
@@ -650,7 +715,9 @@ impl Markets {
                     each(Observed::Lifecycle { origin: name.origin, listing, kind, made: change.made });
                 }
                 Change::Ended { slot } => {
-                    self.changed.remove(&slot);
+                    // First attachment visits all initialized book cells, including
+                    // withdrawals in the named prefix.
+                    if slot >= prefix { self.changed.remove(&slot); }
                     self.revisions.remove(&slot);
                     let name = self.cells.book_name(slot).ok_or_else(|| invalid_change(change, "ending name"))?;
                     let listing = listing_of(&name);
@@ -676,38 +743,45 @@ impl Markets {
             if !self.cells.read(slot, &mut self.read) {
                 continue;
             }
-            reads.push(CellWitness {
-                slot, stream_id: self.read.stream_id, epoch: Some(self.read.epoch), identity: descriptor(self.run,
-                    &[b"book", origin.as_bytes(), listing.id().registry(), listing.id().code()]),
-                sequence: self.read.seq, receipt: self.read.receipt, monotonic_ns: self.read.monotonic_ns,
-                digest: book_digest(&self.read, &mut self.ladders),
-            });
-            if market.is_retired(&listing) {
-                continue;
+            applied += self.apply_read(market, slot, origin, listing, reads);
+        }
+        applied
+    }
+
+    fn apply_read(&mut self, market: &mut view::Market, slot: u32, origin: Arc<str>,
+        listing: Arc<Agreement>, reads: &mut Vec<CellWitness>) -> usize {
+        let mut applied = 0;
+        reads.push(CellWitness {
+            slot, stream_id: self.read.stream_id, epoch: Some(self.read.epoch), identity: descriptor(self.run,
+                &[b"book", origin.as_bytes(), listing.id().registry(), listing.id().code()]),
+            sequence: self.read.seq, receipt: self.read.receipt, monotonic_ns: self.read.monotonic_ns,
+            digest: book_digest(&self.read, &mut self.ladders),
+        });
+        if market.is_retired(&listing) {
+            return 0;
+        }
+        // The cell has already selected among its live sockets. Retaining
+        // a superseded socket here would resurrect it on a later close.
+        if let Some(old) = market.book(&origin, &listing) {
+            if old.stream_id != self.read.stream_id {
+                market.retire_subscription(&origin, old.stream_id, &listing, BookExtent::Full, self.read.epoch);
             }
-            // The cell has already selected among its live sockets. Retaining
-            // a superseded socket here would resurrect it on a later close.
-            if let Some(old) = market.book(&origin, &listing) {
-                if old.stream_id != self.read.stream_id {
-                    market.retire_subscription(&origin, old.stream_id, &listing, BookExtent::Full, self.read.epoch);
-                }
+        }
+        match crate::liquidity::apply_cell(market, &origin, &listing, &self.read) {
+            Ok(()) => {
+                let made = Made {
+                    receipt: self.read.receipt,
+                    stream_id: self.read.stream_id,
+                    wall_ns: self.read.wall_ns,
+                    monotonic_ns: self.read.monotonic_ns,
+                };
+                self.revisions.insert(slot, (self.read.seq, made));
+                applied += 1;
             }
-            match crate::liquidity::apply_cell(market, &origin, &listing, &self.read) {
-                Ok(()) => {
-                    let made = Made {
-                        receipt: self.read.receipt,
-                        stream_id: self.read.stream_id,
-                        wall_ns: self.read.wall_ns,
-                        monotonic_ns: self.read.monotonic_ns,
-                    };
-                    self.revisions.insert(slot, (self.read.seq, made));
-                    applied += 1;
-                }
-                // No book the market can hold: the socket closed or retired it, the origin is in
-                // maintenance, or its figures are no 64-bit decimal (their exact form is the
-                // socket's frame on the tape). Whatever the market held of it goes.
-                Err(_) => market.retire_subscription(&origin, self.read.stream_id, &listing, BookExtent::Full, self.read.epoch),
-            }
+            // No book the market can hold: the socket closed or retired it, the origin is in
+            // maintenance, or its figures are no 64-bit decimal (their exact form is the
+            // socket's frame on the tape). Whatever the market held of it goes.
+            Err(_) => market.retire_subscription(&origin, self.read.stream_id, &listing, BookExtent::Full, self.read.epoch),
         }
         applied
     }
@@ -1269,3 +1343,5 @@ mod tests {
 
 #[cfg(test)]
 mod recorded;
+#[cfg(test)]
+mod replay_visibility;

@@ -173,12 +173,7 @@ pub(super) struct ReplaySlots {
 impl ReplaySlots {
     fn align(&mut self, actual: &mut [Arc<Drain>], cited: &[Arc<Drain>]) -> Result<(), String> {
         for (drain, expected) in actual.iter_mut().zip(cited) {
-            if drain.change_digest != expected.change_digest {
-                return Err(format!("market event history differs at {}", drain.end));
-            }
-            if drain.read_digest != expected.read_digest {
-                return Err(format!("market cell revisions differ at {}", drain.end));
-            }
+            drain.verify_images(expected)?;
             let drain = Arc::make_mut(drain);
             for (Coordinate(local, ..), Coordinate(recorded, ..)) in drain.reads.iter_mut().zip(&expected.reads) {
                 if *self.recorded.entry(*recorded).or_insert(*local) != *local
@@ -193,7 +188,23 @@ impl ReplaySlots {
     }
 }
 
+impl Drain {
+    fn verify_images(&self, expected: &Self) -> Result<(), String> {
+        if self.change_digest != expected.change_digest {
+            return Err(format!("market event history differs at {}", self.end));
+        }
+        if self.read_digest != expected.read_digest {
+            return Err(format!("market cell revisions differ at {}", self.end));
+        }
+        Ok(())
+    }
+}
+
 impl Feed {
+    pub(super) fn verify_overlay(&self, cited: &Drain) -> Result<(), String> {
+        self.schedule.last().ok_or("missing replay overlay")?.verify_images(cited)
+    }
+
     pub(super) fn retain(&self) -> Result<Retained, String> {
         Ok(Retained {
             cursor: self.source.checkpoint()?,

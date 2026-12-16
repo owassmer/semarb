@@ -181,3 +181,166 @@ fn only_finality_survives_a_relisted_socket_after_restart() {
         }
     }
 }
+
+// On the 075603 tape the reader saw 19911/62 before consuming the
+// 17070/65 publication on the same instrument. Retain that interleaving
+// with the public snapshot, without copying account data into fixtures.
+#[test]
+fn overlapping_sockets_keep_the_intervening_run_and_the_read_ahead_book() {
+    use market::{Coordinate, Drain, Run};
+    let path = Scratch(std::env::temp_dir().join(format!(
+        "decide-interleave-{}-{}", std::process::id(), tape::clock::now().monotonic_ns,
+    )));
+    let writer = TapeWriter::open(&path.0, TapeConfig::unbounded()).unwrap();
+    let mut rows = vec![writer.append(Record::Began {
+        run_id: 1, monotonic_clock: "test".into(), binary_sha256: [0; 32],
+    }).unwrap()];
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    for frame in intake::provenance::load_source_bundle(&sources).unwrap().frames {
+        rows.push(writer.append(Record::Frame {
+            origin: frame.origin, channel: frame.channel, stream_id: 0,
+            account: String::new(), direction: Direction::In, kind: 200, payload: frame.payload,
+        }).unwrap());
+    }
+    let fixture = include_bytes!("../../../../../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json");
+    let mut payload: Value = serde_json::from_slice(fixture).unwrap();
+    let mut append = |stream_id, seq: u64| {
+        payload["sequence_num"] = seq.into();
+        let env = writer.append(Record::Frame {
+            origin: "coinbase".into(), channel: "ws/advanced".into(),
+            stream_id, account: String::new(), direction: Direction::In, kind: 1,
+            payload: serde_json::to_vec(&payload).unwrap(),
+        }).unwrap();
+        let receipt = env.seq.0;
+        rows.push(env);
+        receipt
+    };
+    let first = append(62, 0);
+    let intervening = append(65, 0);
+    let ahead = append(62, 1);
+    writer.flush().unwrap();
+    let start = Drain {
+        cut: first, end: 1, runs: vec![Run(first, 62, 1)],
+        reads: vec![Coordinate(7, ahead, 62)], read_digest: String::new(),
+        change_digest: Some(String::new()), depth_pages: 1,
+    };
+    let finish = Drain {
+        end: 3, runs: vec![Run(intervening, 65, 1), Run(ahead, 62, 1)],
+        depth_pages: 2, ..start.clone()
+    };
+    let cited = serde_json::json!({
+        "run":1, "begin":0, "end":3, "wall_ns":1, "monotonic_ns":1,
+        "schedule":[start,finish], "observations":"", "gaps":[]
+    });
+    let mut tally = Tally::reconstruct(desk::tape_bodies(writer.blob_store())).unwrap();
+    let mut split = Split::open(&path.0, 1, std::iter::once((first, &cited))).unwrap();
+    for row in rows.iter().take_while(|row| row.seq.0 < first) {
+        split.take(row, &mut tally).unwrap();
+    }
+    split.replay_drain(&start).unwrap();
+    let source = &mut split.overlay.feed.source;
+    assert!(source.replay_books(Vec::new()).is_err());
+    let first_read = source.overlay(split.follower.market_mut(), |_| {}).unwrap();
+    assert_eq!(first_read.runs, start.runs);
+    assert_eq!(first_read.reads.len(), 1);
+    assert_eq!(first_read.reads[0].receipt, ahead);
+    let slot = first_read.reads[0].slot;
+    let mut image = CellRead::default();
+    assert!(source.cells().read(slot, &mut image));
+    let ring = split.overlay._scratch.0.join("publisher.ring");
+    for invalid in [Vec::new(), vec![(slot, image.clone()), (slot, image.clone())]] {
+        let mut invalid_reader = intake::markets::Markets::open_oldest(&ring).unwrap();
+        assert!(invalid_reader.replay_books(Vec::new()).is_err());
+        invalid_reader.seed_replay(split.publisher.custody.view()).unwrap();
+        assert!(invalid_reader.seed_replay(split.publisher.custody.view()).is_err());
+        invalid_reader.replay_books(invalid).unwrap();
+        assert!(invalid_reader.overlay(&mut view::Market::default(), |_| {}).is_err());
+        // Failed overlays consume their image, too.
+        invalid_reader.replay_books(Vec::new()).unwrap();
+    }
+    split.replay_drain(&finish).unwrap();
+    let source = &mut split.overlay.feed.source;
+    let second_read = source.overlay(split.follower.market_mut(), |_| {}).unwrap();
+    assert_eq!(second_read.runs, finish.runs);
+    assert_eq!(second_read.reads, first_read.reads);
+    source.replay_books(vec![(7, CellRead::default())]).unwrap();
+    assert!(source.overlay(split.follower.market_mut(), |_| {}).is_err());
+    source.replay_books(Vec::new()).unwrap();
+    assert!(source.overlay(split.follower.market_mut(), |_| {}).is_ok());
+}
+
+// On tape 075603 a large batch at 686670/20 wrote shared series
+// before 687637/18, but its publication followed the smaller batch.
+#[test]
+fn interleaved_series_keep_the_write_sequence_of_each_socket() {
+    use market::{Drain, Run};
+    let path = Scratch(std::env::temp_dir().join(format!(
+        "decide-series-{}-{}", std::process::id(), tape::clock::now().monotonic_ns,
+    )));
+    let writer = TapeWriter::open(&path.0, TapeConfig::unbounded()).unwrap();
+    writer.append(Record::Began {
+        run_id: 1, monotonic_clock: "test".into(), binary_sha256: [0; 32],
+    }).unwrap();
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    for frame in intake::provenance::load_source_bundle(&sources).unwrap().frames {
+        writer.append(Record::Frame {
+            origin: frame.origin, channel: frame.channel, stream_id: 0,
+            account: String::new(), direction: Direction::In, kind: 200, payload: frame.payload,
+        }).unwrap();
+    }
+    let fixture: Value = serde_json::from_slice(include_bytes!(
+        "../../../../../../../rows/evidence/fixtures/deribit/ws_price_index.json"
+    )).unwrap();
+    let append = |stream_id| writer.append(Record::Frame {
+        origin: "deribit".into(), channel: "ws/api/v2".into(), stream_id,
+        account: String::new(), direction: Direction::In, kind: 1,
+        payload: serde_json::to_vec(&fixture["payload"]).unwrap(),
+    }).unwrap().seq.0;
+    let earlier = append(20);
+    let later = append(18);
+    writer.flush().unwrap();
+    let drain = Drain {
+        cut: later, end: 2, runs: vec![Run(later, 18, 1), Run(earlier, 20, 1)],
+        reads: Vec::new(), read_digest: String::new(), change_digest: Some(String::new()), depth_pages: 0,
+    };
+    let cited = serde_json::json!({
+        "run":1,"begin":0,"end":2,"wall_ns":1,"monotonic_ns":1,
+        "schedule":[drain],"observations":"","gaps":[]
+    });
+    let mut split = Split::open(&path.0, 1, std::iter::once((later, &cited))).unwrap();
+    let (newer, mut second, _) = split.regenerate(Run(later, 18, 1)).unwrap();
+    let (older, mut first, _) = split.regenerate(Run(earlier, 20, 1)).unwrap();
+    let [Change::Series { slot, cell_seq: newest, .. }] = second.as_mut_slice() else { panic!("missing index") };
+    let [Change::Series { slot: other, cell_seq: oldest, .. }] = first.as_mut_slice() else { panic!("missing index") };
+    assert_eq!(slot, other);
+    assert_eq!((*newest, *oldest), (4, 2));
+    let slot = *slot;
+    let replay = || {
+        let mut split = Split::open(&path.0, 1, std::iter::once((later, &cited)))?;
+        split.replay_drain(&drain)?;
+        let source = &mut split.overlay.feed.source;
+        let seen = source.overlay(split.follower.market_mut(), |_| {}).unwrap();
+        assert_eq!(seen.runs, drain.runs);
+        Ok::<_, String>(source.revision(slot).unwrap())
+    };
+    let absent = std::fs::File::open(path.0.join("market-publications")).unwrap_err();
+    assert_eq!(replay().unwrap_err(), format!("market series evidence at 0: {absent}"));
+    // The other physically possible write order must be decided by
+    // history. Neither the source receipts nor publication order proves it.
+    std::mem::swap(newest, oldest);
+    let archive = ChangesWriter::create(&path.0.join("archive.changes"), 8, 1).unwrap();
+    archive.record(&path.0, |error| panic!("{error}")).unwrap();
+    archive.publish(newer, &second).unwrap();
+    archive.publish(older, &first).unwrap();
+    archive.checkpoint_history().unwrap();
+    assert_eq!(replay().unwrap(), (4, older));
+    drop(archive);
+    use std::os::unix::fs::FileExt;
+    let file = path.0.join("market-publications").join(format!("{:016x}", 1)).join("data");
+    let data = std::fs::OpenOptions::new().read(true).write(true).open(file).unwrap();
+    let mut byte = [0u8];
+    data.read_exact_at(&mut byte, 0).unwrap();
+    byte[0] ^= 1;
+    data.write_all_at(&byte, 0).unwrap();
+    assert_eq!(replay().unwrap_err(), "market series evidence at 0: market publication digest mismatch");
+}

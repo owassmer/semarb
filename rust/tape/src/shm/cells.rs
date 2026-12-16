@@ -104,7 +104,7 @@ const FIRST_DEPTH: usize = 8;
 // classified(measured_machine): segment files a kind may have: 16 TiB of levels and 2^32 slots (the slot number's width), past any machine's memory, so the machine is the bound
 const SEGMENTS: usize = 1 << 16;
 // classified(estimated_band): entries the change feed holds: about 20 s of the 50,000 changes a second a live tape's opening walk makes, 128 MiB of shared memory
-const CHANGES: usize = 1 << 20;
+pub(super) const CHANGES: usize = 1 << 20;
 
 // classified(wire_fact): flag bit, the book is retired, halted or ended
 /// There is no book: the socket no longer holds it, its listing ended, or its venue halted it.
@@ -1181,6 +1181,40 @@ impl CellsReader {
         sequence == 0 || (!halted && epoch == book_epoch)
     }
 
+    /// Apply the descriptor's visibility at the moment a replay decoder
+    /// pins a book. Never copy a newer ladder or replace the pin's stamps.
+    /// A terminal mark may predate the slot and have no change of its own.
+    pub fn mask_book(&mut self, slot: u32, image: &mut CellRead) -> io::Result<()> {
+        if !self.current() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "market writer changed before pin"));
+        }
+        if u64::from(slot) >= self.known {
+            self.refresh();
+        }
+        if u64::from(slot) >= self.known || image.seq == 0 || image.seq & 1 != 0 {
+            return Err(invalid("invalid replay book pin"));
+        }
+        let index = usize::try_from(slot).expect("u32 fits usize");
+        let at = (index % SLOTS_PER_SEGMENT) * DESC;
+        let desc = segment_of(&mut self.slots, &self.base, 'd', index / SLOTS_PER_SEGMENT)
+            .ok_or_else(|| invalid("missing replay book descriptor"))?;
+        let owner = desc.atomic_u64(at + D_ORIGIN).load(Ordering::Relaxed)
+            .checked_sub(1).ok_or_else(|| invalid("not a book descriptor"))?;
+        if owner >= u64::from(slot) || image.seq > desc.atomic_u64(at + D_SEQ).load(Ordering::Acquire) {
+            return Err(invalid("unpublished replay book or origin"));
+        }
+        let ended = desc.atomic_u64(at + D_ENDED).load(Ordering::Acquire) != 0;
+        if ended || !self.origin_permits(usize::try_from(owner).expect("u32 fits usize"), image.epoch) {
+            image.flags |= NO_BOOK;
+            image.bids.clear();
+            image.asks.clear();
+        }
+        if !self.current() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "market writer changed during pin"));
+        }
+        Ok(())
+    }
+
     /// Copy `slot`'s state into `out`, consistent as of one publication, with every level of
     /// it. A book that has ended, or whose origin is halted, reads as no book. `false` when no
     /// writer has published the slot yet.
@@ -1517,6 +1551,42 @@ mod tests {
         let cells = Cells::create(&late.0, 2).unwrap();
         cells.origin_slot("kalshi").unwrap();
         assert!(cells.seed_ended(std::iter::once(&a)).is_err());
+    }
+
+    #[test]
+    fn mask_book_preserves_the_pin_and_refuses_a_different_writer_or_scope() -> io::Result<()> {
+        let files = Files::new("mask-book");
+        let cells = Cells::create(&files.0, 1)?;
+        let origin = cells.origin_slot("coinbase")?;
+        let slot = cells.slot("coinbase", b"spot", b"XLM-USD")?;
+        cells.write(slot, &book(&[(48, 3)], &[(49, 4)], 7))?;
+        let mut reader = CellsReader::open(&files.0)?;
+        let mut pin = CellRead::default();
+        assert!(reader.read(slot, &mut pin));
+        let original = pin.clone();
+        cells.write(slot, &book(&[(47, 3)], &[(53, 2)], 12))?;
+        reader.mask_book(slot, &mut pin)?;
+        assert_eq!(pin, original);
+        cells.origin("another", 4, true)?;
+        reader.mask_book(slot, &mut pin)?;
+        assert_eq!(pin, original);
+        assert!(reader.mask_book(origin, &mut pin).is_err());
+        assert!(reader.mask_book(slot + 100, &mut pin).is_err());
+        for bad in [0, 3, 6] {
+            let mut image = CellRead { seq: bad, ..original.clone() };
+            assert!(reader.mask_book(slot, &mut image).is_err());
+        }
+        cells.origin("coinbase", 4, true)?;
+        reader.mask_book(slot, &mut pin)?;
+        let masked = CellRead { flags: NO_BOOK, bids: vec![], asks: vec![], ..original.clone() };
+        assert_eq!(pin, masked);
+        cells.origin("coinbase", 4, false)?;
+        let mut stale = original.clone();
+        reader.mask_book(slot, &mut stale)?;
+        assert_eq!(stale, masked);
+        let _replacement = Cells::create(&files.0, 2)?;
+        assert!(reader.mask_book(slot, &mut pin).is_err());
+        Ok(())
     }
 
     #[test]

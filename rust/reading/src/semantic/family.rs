@@ -30,8 +30,9 @@
 //! set of members, so the same members make the same family in any order of arrival
 //! (`ACCEPTANCE.md` D1). An arrival aligns one text, unless it becomes the representative, which
 //! one of n members does with probability 1/n, and then every member is aligned again. A field one
-//! member has paired against the one-to-one stays ruled out while members only arrive, so a family
-//! keeps no pairs for it; a departure, or a change of the slots, pairs every member again. A member
+//! member has paired against the one-to-one stays ruled out while members only arrive. On departure,
+//! surviving incompatible pairs witness exclusion. Only a change of slots, representative or the
+//! loss of an exclusion witness can require checking other members' declarations. A member
 //! whose alignment table would exceed the bound its families were made with is held unaligned: it
 //! fills no slot, pairs with no field, and is counted.
 
@@ -129,6 +130,20 @@ impl<V: Ord + Clone> Pairing<V> {
         self.by_fill.insert(fill.to_vec(), (value.clone(), 1));
         self.by_value.insert(value.clone(), fill.to_vec());
         true
+    }
+
+    /// Remove one declaration, retaining the pair until its last witness leaves.
+    fn retract(&mut self, fill: &[u8], value: &V) -> Result<(), String> {
+        let (held, count) = self.by_fill.get_mut(fill).ok_or("missing paired fill")?;
+        if *held != *value {
+            return Err("inconsistent paired value".into());
+        }
+        *count = count.checked_sub(1).ok_or("missing pair support")?;
+        if *count == 0 {
+            self.by_fill.remove(fill);
+            self.by_value.remove(value);
+        }
+        Ok(())
     }
 
     /// How many distinct pairs it rests on.
@@ -352,6 +367,7 @@ struct Held<F, V> {
     /// How many tokens its text has.
     length: usize,
     fields: Arc<BTreeMap<F, V>>,
+    shared: Option<Arc<BTreeMap<F, V>>>,
     /// Its alignment to the representative; none while it is held unaligned.
     aligned: Option<Alignment>,
     /// Its fill of each slot, a byte range of its own text, while it is aligned.
@@ -370,7 +386,7 @@ fn pair_member<F: Ord + Clone, V: Ord + Clone>(
             .get(range.clone())
             .ok_or("a fill outside its member's text")?;
         let slot = pairings.get_mut(k).ok_or("a slot the family does not have")?;
-        for (field, value) in held.fields.iter() {
+        for (field, value) in held.fields.iter().chain(held.shared.iter().flat_map(|m| m.iter())) {
             pair(slot, field, bytes, value);
         }
     }
@@ -389,6 +405,9 @@ pub struct Family<M, F, V> {
     slots: Vec<(usize, usize)>,
     /// For each slot, its pairing with each declared field.
     pairings: Vec<Pairings<F, V>>,
+    /// After a withdrawal, two surviving members can certify a disagreement.
+    /// Their fills and fields are immutable until they leave or the template moves.
+    conflicts: BTreeMap<usize, BTreeMap<F, (M, M)>>,
     /// For each slot, how many aligned fills lack a numeric token. This
     /// statistic never participates in alignment or field compatibility.
     nonnumeric: Vec<usize>,
@@ -402,6 +421,7 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
             differences: BTreeMap::new(),
             slots: Vec::new(),
             pairings: Vec::new(),
+            conflicts: BTreeMap::new(),
             nonnumeric: Vec::new(),
         }
     }
@@ -538,7 +558,7 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
     }
 
     /// Hold `member`, which the family does not hold yet.
-    fn arrive(&mut self, member: Member<M, F, V>, cells: usize) -> Result<FamilyDelta<M, F>, String> {
+    fn arrive(&mut self, member: Member<M, F, V>, shared: Option<Arc<BTreeMap<F, V>>>, cells: usize) -> Result<FamilyDelta<M, F>, String> {
         let Member { id, text, fields } = member;
         let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
         let length = spans(&text).len();
@@ -550,6 +570,7 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
                 digest,
                 length,
                 fields,
+                shared,
                 aligned: None,
                 fills: Vec::new(),
             },
@@ -600,6 +621,7 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
             self.differences.clear();
             self.slots.clear();
             self.pairings.clear();
+            self.conflicts.clear();
             self.nonnumeric.clear();
             return Ok(Some(FamilyDelta {
                 template: TemplateChange::Gone,
@@ -625,15 +647,15 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
             delta.fills.insert(id.clone(), None);
             return Ok(Some(delta));
         }
-        // The slots stand, and so does every other member's fill of them; only the pairings are
-        // derived again without it, since a field it alone ruled out is compatible again.
+        // The slots and every surviving member's fills stand. Only the
+        // departing member's fields can lose support or regain compatibility.
         let before = self.choices();
         for (n, range) in self.nonnumeric.iter_mut().zip(&held.fills) {
             if !tokens(&held.text[range.clone()]).iter().any(|t| t.numeric) {
                 *n = n.checked_sub(1).ok_or("missing nonnumeric fill")?;
             }
         }
-        self.repair()?;
+        self.retract(id, &held)?;
         Ok(Some(FamilyDelta {
             template: TemplateChange::Same,
             fills: gone,
@@ -666,12 +688,46 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
         Ok(Some(held.fills.clone()))
     }
 
-    /// Every slot's pairings, derived again from every aligned member's fills.
-    fn repair(&mut self) -> Result<(), String> {
-        self.pairings = self.slots.iter().map(|_| BTreeMap::new()).collect();
-        for held in self.members.values() {
-            if held.aligned.is_some() {
-                pair_member(&mut self.pairings, held)?;
+    fn retract(&mut self, id: &M, held: &Held<F, V>) -> Result<(), String> {
+        for (k, range) in held.fills.iter().enumerate() {
+            let fill = held.text.as_bytes().get(range.clone()).ok_or("a fill outside its text")?;
+            let slot = self.pairings.get_mut(k).ok_or("missing slot")?;
+            for (field, value) in held.fields.iter().chain(held.shared.iter().flat_map(|m| m.iter())) {
+                if let Some(pairing) = slot.get_mut(field).ok_or("missing paired field")? {
+                    pairing.retract(fill, value)?;
+                    if pairing.support() == 0 {
+                        slot.remove(field);
+                    }
+                    continue;
+                }
+                let excluded = self.conflicts.entry(k).or_default();
+                if excluded.get(field).is_some_and(|(a, b)| a != id && b != id) {
+                    continue;
+                }
+                excluded.remove(field);
+                // First withdrawal since exclusion, or a witness itself left.
+                // Stop at the first surviving counterexample in this column.
+                let mut remaining = Pairing::new();
+                let statements = self.members.iter().rev().filter_map(|(other, member)| {
+                    let span = member.fills.get(k)?;
+                    Some((other, &member.text.as_bytes()[span.clone()], member.fields.get(field).or_else(|| member.shared.as_ref()?.get(field))?))
+                });
+                for (other, bytes, stated) in statements.clone() {
+                    if !remaining.add(bytes, stated) {
+                        let (rival, _, _) = statements.clone().find(|(_, b, v)| {
+                            (*b == bytes) != (*v == stated)
+                        }).ok_or("a conflict without a witness")?;
+                        excluded.insert(field.clone(), (other.clone(), rival.clone()));
+                        break;
+                    }
+                }
+                if !excluded.contains_key(field) {
+                    if remaining.support() == 0 {
+                        slot.remove(field);
+                    } else {
+                        slot.insert(field.clone(), Some(Box::new(remaining)));
+                    }
+                }
             }
         }
         Ok(())
@@ -680,6 +736,7 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
     /// Every member's fills and every slot's pairs, derived again from the alignments held; the
     /// whole family is stated.
     fn refill(&mut self) -> Result<FamilyDelta<M, F>, String> {
+        self.conflicts.clear();
         self.pairings = self.slots.iter().map(|_| BTreeMap::new()).collect();
         self.nonnumeric = vec![0; self.slots.len()];
         let ids: Vec<M> = self.members.keys().cloned().collect();
@@ -739,16 +796,24 @@ impl<K: Ord + Clone, M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Families<K,
     /// File `member` under `key`. A member the family already holds under that id is stated again:
     /// it leaves, and arrives as it is now stated.
     pub fn add(&mut self, key: K, member: Member<M, F, V>) -> Result<FamilyDelta<M, F>, String> {
+        self.add_shared(key, member, None)
+    }
+
+    /// Additional fields are disjoint from the local ones. Each field still
+    /// contributes independently on arrival, realignment and departure.
+    pub(super) fn add_shared(
+        &mut self, key: K, member: Member<M, F, V>, shared: Option<Arc<BTreeMap<F, V>>>,
+    ) -> Result<FamilyDelta<M, F>, String> {
         let cells = self.cells;
         let family = self.families.entry(key).or_insert_with(Family::new);
         if !family.members.contains_key(&member.id) {
-            return family.arrive(member, cells);
+            return family.arrive(member, shared, cells);
         }
         let template = family.template();
         let before = family.choices();
         let id = member.id.clone();
         family.depart(&id, cells)?.ok_or("the family does not hold this member")?;
-        family.arrive(member, cells)?;
+        family.arrive(member, shared, cells)?;
         if family.template() != template {
             return family.whole();
         }
@@ -917,6 +982,45 @@ mod tests {
             }
         }
         assert!(saw_stable && saw_reshape);
+    }
+
+    #[test]
+    fn recorded_departures_recheck_lost_witnesses_and_keep_duplicate_support() {
+        let reply: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/kalshi_kxhighny_markets_reply.json"
+        )).unwrap();
+        let mut members: Vec<_> = reply["markets"].as_array().unwrap().iter().map(|row| {
+            let label = row["yes_sub_title"].as_str().unwrap();
+            let event = row["event_ticker"].as_str().unwrap();
+            member(row["ticker"].as_str().unwrap(), label, &[("label", label), ("event", event)])
+        }).collect();
+        let mut held = Families::new(ALIGNMENT_CELLS);
+        for member in members.clone() {
+            let mut fields = member.fields.as_ref().clone();
+            let shared = fields.split_off("label");
+            held.add_shared(key(), Member { fields: Arc::new(fields), ..member }, Some(Arc::new(shared))).unwrap();
+        }
+        assert_eq!(whole(&held), whole(&built(&members, ALIGNMENT_CELLS)));
+        let mut saw_conflict = false;
+        let mut lost_witness = false;
+        while members.len() > 1 {
+            let family = held.family(&key()).unwrap();
+            let witness = family.conflicts.values().flat_map(|fields| fields.values()).next();
+            let index = match witness {
+                Some((a, b)) => {
+                    saw_conflict = true;
+                    let id = if family.representative() == Some(a) { b } else { a };
+                    members.iter().position(|m| &m.id == id).unwrap()
+                }
+                None => members.iter().position(|m| Some(&m.id) != family.representative()).unwrap(),
+            };
+            let removed_witness = witness.is_some();
+            let departing = members.remove(index);
+            let delta = held.remove(&key(), &departing.id).unwrap();
+            lost_witness |= removed_witness && delta.template == TemplateChange::Same;
+            assert_eq!(whole(&held), whole(&built(&members, ALIGNMENT_CELLS)));
+        }
+        assert!(saw_conflict && lost_witness);
     }
 
     #[test]

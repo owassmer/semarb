@@ -1623,30 +1623,54 @@ pub fn build_term_context(
     listing: Option<&Listing>,
     extra_tags: &[(String, String)],
 ) -> BTreeMap<String, String> {
+    matching_term_context(listing_code, listing, extra_tags, |_| true)
+}
+
+/// Project the symbolic context onto the names actually used by a set of
+/// predicates, retaining all occurrences in the original override order.
+pub(crate) fn matching_term_context(
+    listing_code: &str,
+    listing: Option<&Listing>,
+    extra_tags: &[(String, String)],
+    accept: impl Fn(&str) -> bool,
+) -> BTreeMap<String, String> {
     let mut ctx = BTreeMap::new();
-    ctx.insert("listing_code".to_owned(), listing_code.to_owned());
+    if accept("listing_code") {
+        ctx.insert("listing_code".to_owned(), listing_code.to_owned());
+    }
     if let Some(l) = listing {
         for p in &l.params {
             // A listing's symbolic values are the ones a term's scope can name: a quantity by its
             // code, and a flag as true or false.
-            let value = match &p.value {
+            let symbol = || {
+                let key = String::from_utf8_lossy(p.quantity.id().code());
+                accept(&key).then(|| key.into_owned())
+            };
+            match &p.value {
                 ParamValue::Quantity { quantity } => {
-                    String::from_utf8_lossy(quantity.id().code()).into_owned()
+                    if let Some(key) = symbol() {
+                        ctx.insert(key, String::from_utf8_lossy(quantity.id().code()).into_owned());
+                    }
                 }
-                ParamValue::Flag { value } => value.to_string(),
+                ParamValue::Flag { value } => {
+                    if let Some(key) = symbol() {
+                        ctx.insert(key, value.to_string());
+                    }
+                }
                 ParamValue::Scalar { .. }
                 | ParamValue::Instant { .. }
                 | ParamValue::Asset { .. }
                 | ParamValue::Legs { .. }
                 | ParamValue::Agreement { .. }
                 | ParamValue::Source { .. }
-                | ParamValue::Inline { .. } => continue,
-            };
-            ctx.insert(String::from_utf8_lossy(p.quantity.id().code()).into_owned(), value);
+                | ParamValue::Inline { .. } => {}
+            }
         }
     }
     for (k, v) in extra_tags {
-        ctx.insert(k.clone(), v.clone());
+        if accept(k) {
+            ctx.insert(k.clone(), v.clone());
+        }
     }
     ctx
 }

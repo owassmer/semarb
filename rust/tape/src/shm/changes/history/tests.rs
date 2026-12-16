@@ -171,6 +171,11 @@ fn repair_wraps_at_receipt_boundaries_without_charging_a_print_twice() {
         reader.map.atomic_u64(H_RECORDED).load(Ordering::Acquire),
         13
     );
+    journal.recorded(0, &mut ordered).unwrap();
+    assert_eq!(ordered.books(), &[receipt(0).2]);
+    assert!(journal.recorded(1, &mut ordered).is_err());
+    assert!(journal.recorded(13, &mut ordered).is_err());
+    assert!(Journal::at(&tape.0, 48).recorded(0, &mut ordered).is_err());
     journal.recover(&reader, 12, &mut ordered).unwrap();
     assert_eq!(ordered.entries[0].change, last);
     assert_eq!(ordered.books(), &[]);
@@ -184,6 +189,8 @@ fn repair_wraps_at_receipt_boundaries_without_charging_a_print_twice() {
     byte[0] ^= 1;
     data.write_all_at(&byte, 0).unwrap();
     let mut corrupt = Journal::at(&tape.0, 47);
+    assert_eq!(corrupt.recorded(0, &mut ordered).unwrap_err().to_string(),
+        "market publication digest mismatch");
     let e = ordered.next(&mut stalled, Some(&mut corrupt)).unwrap_err();
     assert_eq!(e.to_string(), "market publication digest mismatch");
     assert_eq!(stalled.position(), 0);

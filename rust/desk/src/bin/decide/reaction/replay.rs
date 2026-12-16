@@ -18,6 +18,8 @@ use tape::{
     },
 };
 
+#[path = "replay/witness.rs"]
+mod witness;
 #[path = "replay/marks.rs"]
 mod marks;
 #[path = "replay/recover.rs"]
@@ -109,7 +111,31 @@ impl Drop for Scratch {
     }
 }
 
-type Publication = (Made, Vec<Change>, Images);
+// Hold decoded bytes rather than sequence-bound image headers until
+// independently recorded concurrent series writes have been reconciled.
+#[derive(Default)]
+struct Payloads {
+    books: Vec<tape::shm::cells::CellRead>,
+    values: Vec<Vec<u8>>,
+}
+
+type Publication = (Made, Vec<Change>, Payloads);
+
+impl Payloads {
+    fn publish(self, writer: &ChangesWriter, made: Made, changes: &[Change]) -> Result<(), String> {
+        let mut images = Images::default();
+        let mut books = self.books.iter();
+        let mut values = self.values.iter();
+        for (i, change) in changes.iter().enumerate() {
+            if let Change::Book { slot, cell_seq, .. } = change {
+                images.push(i, *slot, *cell_seq, &books.next().ok_or("missing replay depth")?.as_book());
+            } else if change.has_value() {
+                images.push_value(i, change, values.next().ok_or("missing replay value")?);
+            }
+        }
+        writer.publish_images(made, changes, &mut images).map_err(|e| e.to_string())
+    }
+}
 
 struct Overlay {
     decoded: ChangesReader,
@@ -151,7 +177,8 @@ impl Overlay {
         let ordered = ChangesWriter::create(&changes, entries, run).map_err(|e| e.to_string())?;
         let sockets = Replay::new(Arc::clone(&cells), Arc::clone(publisher.catalog.codecs()));
         let marks = marks::Marks::new(publisher, cells);
-        let feed = market::Feed::open(&ring)?;
+        let mut feed = market::Feed::open(&ring)?;
+        feed.source.seed_replay(publisher.custody.view()).map_err(|e| e.to_string())?;
         Ok(Self {
             decoded, ordered, sockets, marks, feed, slots: market::ReplaySlots::default(), _scratch: scratch,
         })
@@ -160,13 +187,9 @@ impl Overlay {
 
 pub(crate) struct Split {
     schedule: VecDeque<VecDeque<market::Drain>>,
-    // A lower tape sequence on another socket can be delivered later.
-    // Never let that frame mutate a depth cell before its recorded drain.
-    scheduled: BTreeSet<(u64, u64)>,
-    deferred: BTreeMap<u64, Envelope>,
-    // A later frame with no changes can still advance a socket decoder.
-    // Keep it behind every earlier frame waiting on that same socket.
-    blocked: BTreeMap<(String, u64, String), VecDeque<u64>>,
+    // Cell writes, publication delivery and stable reads have distinct
+    // orders. Keep the original images until their readers consume them.
+    witness: witness::Witnesses,
     overlay: Overlay,
     entries: usize,
     began: Option<(u64, u64)>,
@@ -186,8 +209,8 @@ impl Split {
         run: u64,
         reads: impl Iterator<Item = (u64, &'a Value)>,
     ) -> Result<Self, String> {
+        let mut witness = witness::Witnesses::new(tape);
         let mut schedule = VecDeque::new();
-        let mut scheduled = BTreeSet::new();
         let mut remaining = BTreeMap::new();
         let mut largest = 1u64;
         let mut cursor = 0u64;
@@ -205,15 +228,12 @@ impl Split {
                 return Err(format!("market cursor mismatch at {cursor}"));
             }
             for drain in &read.schedule {
+                witness.plan(drain);
                 if drain.cut < previous || drain.cut > cut {
                     return Err(format!("market drain outside custody interval at {cut}"));
                 }
-                // A stable read can precede the publication of its change.
-                // Defer that socket even if its run arrives after the last decision.
-                scheduled.extend(drain.reads.iter().map(|&market::Coordinate(_, receipt, stream)| (receipt, stream)));
                 let begin = cursor;
                 for market::Run(receipt, stream, count) in &drain.runs {
-                    scheduled.insert((*receipt, *stream));
                     *remaining.entry((*receipt, *stream)).or_insert(0) += 1;
                     if *count == 0 {
                         return Err("empty scheduled publication".into());
@@ -263,9 +283,7 @@ impl Split {
             .map_err(|e| e.to_string())?;
         Ok(Self {
             schedule,
-            scheduled,
-            deferred: BTreeMap::new(),
-            blocked: BTreeMap::new(),
+            witness,
             overlay,
             entries,
             began: None,
@@ -303,9 +321,8 @@ impl Split {
                 self.overlay = Overlay::open(&self.publisher, *run_id, self.entries)?;
                 let _ = self.follower.market_mut().retire_all();
                 tally.reset_market = true;
+                self.witness.reset()?;
                 self.pending.clear();
-                self.blocked.clear();
-                self.deferred.clear();
                 while self.reader.next_seq() < env.seq {
                     self.reader.read_next().map_err(|e| e.to_string())?
                         .ok_or("missing market run boundary")?;
@@ -324,6 +341,13 @@ impl Split {
                 return Err(format!("missing exact publication at {}", env.seq.0));
             };
             tally.step_published(&applied, self.folded(), self.follower.heads())?;
+            // Match catalog::follow_slice, even for an empty transition
+            // that advances the catalog clock past a term boundary.
+            if let (crate::Meaning::Reconstruct { reader, .. }, Some(row)) =
+                (&mut tally.meaning, step.catalog.as_ref())
+            {
+                reader.apply_transition(self.publisher.catalog.view(), row.step.transition.events())?;
+            }
         }
         Ok(self.publisher.chain())
     }
@@ -346,24 +370,29 @@ impl Split {
             // publication can be drained by the independent strategic read.
             // An uncited frame may still establish a later read's depth.
             let key = (made.receipt, made.stream_id);
-            let Some(left) = self.remaining.get_mut(&key) else { continue };
+            let cited = self.remaining.contains_key(&key);
+            // A later socket write can precede the strategic drain. Keep the
+            // decoder's own ladder for each occurrence through reordering.
+            let mut images = Payloads::default();
+            let mut depth = tape::shm::cells::CellRead::default();
+            let mut exact = Vec::new();
+            for entry in &self.scratch {
+                if let Change::Book { slot, .. } = entry.change {
+                    self.overlay.decoded.book_image(entry, &mut depth).map_err(|e| e.to_string())?;
+                    self.witness.pin(self.overlay.feed.source.cells(), slot, &depth)?;
+                    images.books.push(std::mem::take(&mut depth));
+                } else if entry.change.has_value() {
+                    self.overlay.decoded.value_image(entry, &mut exact).map_err(|e| e.to_string())?;
+                    images.values.push(std::mem::take(&mut exact));
+                }
+            }
+            if !cited {
+                continue;
+            }
+            let left = self.remaining.get_mut(&key).ok_or("missing planned publication")?;
             *left -= 1;
             if *left == 0 {
                 self.remaining.remove(&key);
-            }
-            // A later socket write can precede the strategic drain. Keep the
-            // decoder's own ladder for each occurrence through reordering.
-            let mut images = Images::default();
-            let mut depth = tape::shm::cells::CellRead::default();
-            let mut exact = Vec::new();
-            for (i, entry) in self.scratch.iter().enumerate() {
-                if let Change::Book { slot, cell_seq, .. } = entry.change {
-                    self.overlay.decoded.book_image(entry, &mut depth).map_err(|e| e.to_string())?;
-                    images.push(i, slot, cell_seq, &depth.as_book());
-                } else if entry.change.has_value() {
-                    self.overlay.decoded.value_image(entry, &mut exact).map_err(|e| e.to_string())?;
-                    images.push_value(i, &entry.change, &exact);
-                }
             }
             let changes = self.scratch.iter().map(|entry| entry.change).collect();
             self.pending
@@ -387,21 +416,10 @@ impl Split {
         }
         self.overlay.marks.decode(&env, self.remaining.contains_key(&(env.seq.0, 0)))?;
         self.stage()?;
-        if let Record::Frame {
-            stream_id,
-            origin,
-            channel,
-            ..
-        } = &env.record
-        {
-            let socket = (origin.clone(), *stream_id, channel.clone());
-            if self.scheduled.remove(&(env.seq.0, *stream_id)) || self.blocked.contains_key(&socket)
-            {
-                self.blocked.entry(socket).or_default().push_back(env.seq.0);
-                self.deferred.insert(env.seq.0, env);
-                return Ok(());
-            }
-        }
+        // Socket receipts update cells before the run is published.
+        // One large frame can write several shared series before a
+        // smaller frame from a later receipt publishes first. Preserve
+        // receipt order here and publication order at the ordered ring.
         self.overlay.sockets.take(&env)?;
         self.stage()
     }
@@ -417,36 +435,10 @@ impl Split {
             self.overlay.marks.release(receipt)?;
             self.stage()?;
         }
-        let Some(env) = self.deferred.get(&receipt) else {
-            return Ok(());
-        };
-        let Record::Frame {
-            origin,
-            stream_id,
-            channel,
-            ..
-        } = &env.record
-        else {
-            return Err("non-frame in socket queue".into());
-        };
-        let socket = (origin.clone(), *stream_id, channel.clone());
-        let mut pending = self.blocked.remove(&socket).ok_or("missing socket queue")?;
-        while pending.front().is_some_and(|seq| *seq <= receipt) {
-            let seq = pending.pop_front().ok_or("empty socket queue")?;
-            let env = self
-                .deferred
-                .remove(&seq)
-                .ok_or("missing deferred socket frame")?;
-            self.overlay.sockets.take(&env)?;
-            self.stage()?;
-        }
-        if !pending.is_empty() {
-            self.blocked.insert(socket, pending);
-        }
         Ok(())
     }
 
-    fn deliver(&mut self, run: market::Run) -> Result<(), String> {
+    fn regenerate(&mut self, run: market::Run) -> Result<Publication, String> {
         let market::Run(receipt, stream, count) = run;
         let key = (receipt, stream);
         self.release(receipt, stream)?;
@@ -462,7 +454,7 @@ impl Split {
             })?;
         }
         let runs = self.pending.get_mut(&key).ok_or("missing market run")?;
-        let (made, changes, mut images) = runs.pop_front().ok_or("consumed market run")?;
+        let (made, changes, images) = runs.pop_front().ok_or("consumed market run")?;
         if runs.is_empty() {
             self.pending.remove(&key);
         }
@@ -471,9 +463,13 @@ impl Split {
                 "market width differs at receipt {receipt} stream {stream}"
             ));
         }
-        self.overlay.ordered
-            .publish_images(made, &changes, &mut images)
-            .map_err(|e| e.to_string())
+        Ok((made, changes, images))
+    }
+
+    #[cfg(test)]
+    fn deliver(&mut self, run: market::Run) -> Result<(), String> {
+        let (made, changes, images) = self.regenerate(run)?;
+        images.publish(&self.overlay.ordered, made, &changes)
     }
 
     pub(crate) fn drain_at(&mut self, cut: u64, tally: &mut Tally) -> Result<(), String> {
@@ -485,13 +481,9 @@ impl Split {
             if drain.cut != cut {
                 return Err(format!("missed market drain at {}", drain.cut));
             }
-            for run in drain.runs {
-                self.deliver(run)?;
-            }
-            for market::Coordinate(_, receipt, stream) in drain.reads {
-                self.release(receipt, stream)?;
-            }
+            self.replay_drain(&drain).map_err(|why| format!("market drain {}: {why}", drain.end))?;
             self.overlay.feed.drain(&mut self.follower, tally)?;
+            self.overlay.feed.verify_overlay(&drain)?;
             if self.overlay.feed.source.position() != drain.end {
                 return Err(format!("market drain diverged at {cut}"));
             }

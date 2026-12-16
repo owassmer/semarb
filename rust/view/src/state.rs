@@ -3760,6 +3760,32 @@ impl View {
         }
     }
 
+    fn structural_terms_of<'a, 'b>(
+        &'a self, listing: &'b Listing,
+    ) -> impl Iterator<Item = &'a VenueTermRecord> + 'b where 'a: 'b {
+        self.structural_venue_terms.iter()
+            .filter(move |(origin, _)| listing.belongs_to(origin))
+            .flat_map(|(_, keys)| keys.iter().filter_map(|key| self.venue_terms.get(key)))
+    }
+
+    /// Only these symbolic parameters can affect structural scope matches.
+    /// Keep the original listing intact for award fields and source checks.
+    fn structural_context(&self, listing: &Listing) -> BTreeMap<String, String> {
+        let mut names = BTreeSet::new();
+        for term in self.structural_terms_of(listing) {
+            if let VenueTermRule::ContractSpec(spec) = &term.rule {
+                for (scope, _) in spec.answer_side.iter().chain(&spec.trading_close) {
+                    names.extend(scope.when.iter().map(|condition| condition.term.as_str()));
+                }
+            } else if !matches!(term.rule, VenueTermRule::TradingClose { .. }) {
+                continue;
+            }
+            names.extend(term.scope.when.iter().map(|condition| condition.term.as_str()));
+        }
+        let code = String::from_utf8_lossy(listing.agreement.id().code());
+        crate::terms::matching_term_context(&code, Some(listing), &[], |name| names.contains(name))
+    }
+
     fn select_contract(
         &self,
         listing: &Listing,
@@ -3768,11 +3794,11 @@ impl View {
     ) -> Result<Option<(&VenueTermRecord, &ContractSpecRule)>, &'static str> {
         let mut best = None;
         let mut tied = false;
-        for term in self.all_structural_venue_terms() {
+        for term in self.structural_terms_of(listing) {
             let VenueTermRule::ContractSpec(spec) = &term.rule else {
                 continue;
             };
-            if !listing.belongs_to(&term.origin) || !is_term_active_at(term, at) {
+            if !is_term_active_at(term, at) {
                 continue;
             }
             let Some(score) = scope_specificity(&term.scope, None, context) else {
@@ -3824,8 +3850,7 @@ impl View {
         listing: &Listing,
         at: &UtcInstant,
     ) -> Result<Option<(&VenueTermRecord, &ContractSpecRule)>, String> {
-        let code = String::from_utf8_lossy(listing.agreement.id().code());
-        let context = build_term_context(&code, Some(listing), &[]);
+        let context = self.structural_context(listing);
         self.select_contract(listing, &context, at)
             .map_err(str::to_owned)
     }
@@ -3836,10 +3861,9 @@ impl View {
         context: &BTreeMap<String, String>,
         at: &UtcInstant,
     ) -> Vec<&VenueTermRecord> {
-        self.all_structural_venue_terms()
+        self.structural_terms_of(listing)
             .filter(|term| {
                 matches!(term.rule, VenueTermRule::TradingClose { .. })
-                    && listing.belongs_to(&term.origin)
                     && is_term_active_at(term, at)
                     && scope_specificity(&term.scope, None, context).is_some()
             })
@@ -3852,8 +3876,7 @@ impl View {
         let Some(at) = self.current_utc() else {
             return Vec::new();
         };
-        let code = String::from_utf8_lossy(listing.agreement.id().code());
-        let context = build_term_context(&code, Some(listing), &[]);
+        let context = self.structural_context(listing);
         let mut terms = self.product_schedules(listing, &context, &at);
         if let Ok(Some((term, _))) = self.select_contract(listing, &context, &at) {
             terms.push(term);
@@ -3911,8 +3934,7 @@ impl View {
     /// withdrawal or specification correction therefore reaches existing
     /// listings without waiting for a second catalogue download.
     fn bind_contract_fields(&self, listing: &mut Listing, at: &UtcInstant) {
-        let code = String::from_utf8_lossy(listing.agreement.id().code());
-        let context = build_term_context(&code, Some(listing), &[]);
+        let context = self.structural_context(listing);
         self.bind_product_clocks(listing, &context, at);
         let Ok(Some((term, spec))) = self.select_contract(listing, &context, at) else {
             return;
@@ -10655,6 +10677,61 @@ mod tests {
         assert_eq!(view.check_account_fills("coinbase", "a"), Ok(()));
         // The statement over every account is refuted by the one.
         assert_eq!(view.check_own_fills(), contradiction);
+    }
+
+    #[test]
+    fn structural_predicates_match_the_complete_context_and_restatements() {
+        use crate::terms::{TermCondition, TermScope};
+        let scope = |name: &str, value: &str| TermScope {
+            role: None,
+            when: vec![TermCondition { term: name.into(), values: vec![value.into()] }],
+        };
+        let mut view = crate::Folded::default();
+        let spec = ContractSpecRule {
+            is_binary: true,
+            full_payout: Some(Q::one()),
+            settlement_currency: Some(usd()),
+            trading_close: vec![(scope("condition", "true"), "closes".into())],
+            answer_side: vec![(scope("answer", "buy"), "yes".into()), (scope("absent", "false"), "no".into())],
+            contract_size: None,
+            short_unbounded: false,
+            admits_sell: true,
+            measured: None,
+            exchange: None,
+        };
+        let mut term = VenueTermRecord {
+            id: "contract".into(), origin: "kalshi".into(),
+            effective_from: None, effective_until: None, provenance: Vec::new(), why: String::new(),
+            scope: scope("listing_code", "native"),
+            rule: VenueTermRule::ContractSpec(spec.clone()),
+        };
+        let symbol = |name: &str, value: &str| Param {
+            quantity: Quantity::of(Scoped::of(b"term", name.as_bytes())),
+            value: ParamValue::Quantity { quantity: Quantity::of(Scoped::of(b"symbol", value.as_bytes())) },
+        };
+        let listing = Listing {
+            agreement: Agreement::of(Scoped::of(b"kalshi market", b"alias")),
+            constituting_source: Source::of(Scoped::of(b"source", b"rules")),
+            params: vec![
+                symbol("listing_code", "native"), symbol("answer", "sell"),
+                symbol("unrelated", "yes"), symbol("answer", "buy"),
+                Param { quantity: Quantity::of(Scoped::of(b"term", b"condition")), value: ParamValue::Flag { value: true } },
+            ],
+            legs: Vec::new(), records: Vec::new(), obligations: Vec::new(),
+        };
+        let full = build_term_context("alias", Some(&listing), &[]);
+        for (seq, name) in [(1, "listing_code"), (2, "unrelated")] {
+            term.scope = scope(name, &full[name]);
+            view.apply(seq, stamp(seq), &Event::VenueTermDeclared(term.clone()));
+            let projected = view.structural_context(&listing);
+            assert_eq!(projected.len(), 3);
+            for check in std::iter::once(&term.scope)
+                .chain(spec.answer_side.iter().chain(&spec.trading_close).map(|(condition, _)| condition))
+            {
+                assert_eq!(scope_specificity(check, None, &full), scope_specificity(check, None, &projected));
+            }
+            assert!(view.public_spec(&listing).expect("unambiguous contract").is_some());
+        }
     }
 
     #[test]
