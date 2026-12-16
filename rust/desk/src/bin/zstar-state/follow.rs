@@ -192,7 +192,7 @@ impl BusTracker {
         )?;
         let mut decoder = Intake::with_blob_store(blobs.clone()).for_plane(Plane::Market);
         decoder.folded_mut().market = view::Market::apart();
-        let follower = Follower::attach(ring, Replica::new(&tape, blobs))
+        let follower = Follower::attach(ring, Replica::new(blobs))
             .map_err(|e| format!("split ring: {e}"))?;
         let mut tracker = Self {
             tape, reader, pending: None, decoder, follower, repair: None, history,

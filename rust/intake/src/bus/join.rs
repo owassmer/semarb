@@ -5,9 +5,8 @@
 use super::{Applied, Followed, Published, Step, Stopped};
 use crate::{ops, Fold, Plane};
 use std::borrow::Cow;
-use std::collections::VecDeque;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tape::blob::BlobStore;
 use tape::record::Envelope;
 use tape::sha256::Sha256;
@@ -268,85 +267,44 @@ impl Publishers {
     }
 }
 
-/// Catalog statements often arrive on the tape after newer public receipts. The cache is only
-/// an acceleration. A statement outside it must still prove its prefix from recorded steps.
+/// Every link of one plane's history since this reader started: the receipt after each actual
+/// step and the chain through it, in two parallel tables searched by receipt. The other plane
+/// refers to it (a custody pin names a catalog cut, a retirement certificate a custody cut), and
+/// each reference is read here and nowhere else. Nothing is re-derived from the tape: a reference
+/// before this reader's start is refused by name.
 struct Witnesses {
     plane: Plane,
-    tape: PathBuf,
-    links: VecDeque<Head>,
+    /// The exclusive receipt after each step, ascending.
+    nexts: Vec<u64>,
+    /// The publisher's chain through that step.
+    chains: Vec<[u8; 32]>,
 }
 
 impl Witnesses {
-    fn new(tape: &Path, plane: Plane, last: Head) -> Self {
+    fn new(plane: Plane, last: Head) -> Self {
         Self {
             plane,
-            tape: tape.to_owned(),
-            links: VecDeque::from([last]),
+            nexts: vec![last.next],
+            chains: vec![last.chain],
         }
     }
 
     fn note(&mut self, head: Head) {
-        // classified(estimated_band): a 2.5 MiB recent suffix per plane, independent of tape length
-        const RECENT: usize = 65_536;
-        if self.links.len() == RECENT {
-            self.links.pop_front();
-        }
-        self.links.push_back(head);
+        self.nexts.push(head.next);
+        self.chains.push(head.chain);
     }
 
+    /// The chain through this plane's last step before `at`.
     fn chain_at(&self, at: u64) -> io::Result<[u8; 32]> {
-        let after = self.links.partition_point(|head| head.next <= at);
-        if after > 0 {
-            return Ok(self.links[after - 1].chain);
-        }
-        // A late pin after reattachment can precede the in-memory suffix. Replay the one
-        // catalog prefix from its own checkpoint (or inception) and link to the oldest
-        // known successor. A missing receipt, early end or foreign history cannot certify it.
-        let anchor = self
-            .links
-            .front()
-            .ok_or_else(|| invalid("no publisher anchor"))?;
-        let dir = ops::plane_dir(&self.tape, &ops::identity(), self.plane);
-        let mut tape = tape::store::TapeReader::open(&self.tape)?;
-        let checkpoint = if dir.is_dir() && at != 0 {
-            ops::resume_at(&dir, Some(tape.blob_store()), at - 1)
-                .map_err(|e| invalid(format!("pin checkpoint: {e:?}")))?
-        } else {
-            None
+        let after = self.nexts.partition_point(|next| *next <= at);
+        let Some(index) = after.checked_sub(1) else {
+            let start = self.nexts.first().ok_or_else(|| invalid("no publisher anchor"))?;
+            return Err(invalid(format!(
+                "a reference to {:?} at {at} precedes this reader's start at {start}",
+                self.plane
+            )));
         };
-        let mut publisher = if let Some(resumed) = checkpoint {
-            let publisher = resumed.publisher;
-            if publisher.fold().plane() != Some(self.plane) || publisher.taken() > at {
-                return Err(invalid("checkpoint covers another publication prefix"));
-            }
-            tape =
-                tape::store::TapeReader::open_at(&self.tape, tape::record::Seq(publisher.taken()))?;
-            publisher
-        } else {
-            let fold = match self.plane {
-                Plane::Catalog => Fold::exact_with_blob_store(tape.blob_store()),
-                Plane::Custody => Fold::custody_with_blob_store(tape.blob_store()),
-                Plane::Market => return Err(invalid("market has a distinct cursor")),
-            };
-            super::Publisher::new(fold.for_plane(self.plane))
-        };
-        let mut chain = publisher.chain();
-        for cut in publisher.taken()..anchor.next {
-            let env = tape
-                .read_next()?
-                .ok_or_else(|| invalid(format!("missing publication receipt {cut}")))?;
-            if env.seq.0 != cut {
-                return Err(invalid(format!("publication history gap at {cut}")));
-            }
-            publisher.take(&env)?;
-            if cut + 1 == at {
-                chain = publisher.chain();
-            }
-        }
-        if publisher.chain() != anchor.chain {
-            return Err(invalid("archive differs at publication witness"));
-        }
-        Ok(chain)
+        self.chains.get(index).copied().ok_or_else(|| invalid("unpaired publisher link"))
     }
 }
 
@@ -364,9 +322,8 @@ pub struct Replica {
 }
 
 impl Replica {
-    pub fn new(tape: &Path, blobs: BlobStore) -> Self {
+    pub fn new(blobs: BlobStore) -> Self {
         Self::at(
-            tape,
             Folded {
                 view: View::catalog(),
                 market: view::Market::default(),
@@ -376,12 +333,12 @@ impl Replica {
         )
     }
 
-    pub fn at(tape: &Path, folded: Folded, blobs: BlobStore, heads: Heads) -> Self {
+    pub fn at(folded: Folded, blobs: BlobStore, heads: Heads) -> Self {
         Self {
             state: super::Replica::at(folded, Some(blobs), heads.next(), heads.chain()),
             heads,
-            catalog: Witnesses::new(tape, Plane::Catalog, heads.catalog),
-            custody: Witnesses::new(tape, Plane::Custody, heads.custody),
+            catalog: Witnesses::new(Plane::Catalog, heads.catalog),
+            custody: Witnesses::new(Plane::Custody, heads.custody),
             observed: None,
             joined_stamp: None,
         }

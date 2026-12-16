@@ -336,7 +336,7 @@ impl Storage {
         let term_clock = TermClock::at(&view);
         // No partially decoded state reaches a consumer. The follower will
         // check the first unseen step's predecessor against this chain.
-        let joined = Replica::at(&self.tape, view::Folded { view, market }, blobs, root.heads);
+        let joined = Replica::at(view::Folded { view, market }, blobs, root.heads);
         follower.resume(joined, source.cut).map_err(|e| invalid(format!("ring join: {e:?}")))?;
         tally.heads = Some(root.heads);
         if let Meaning::Catalog(subscription) = &mut tally.meaning {
@@ -464,7 +464,7 @@ pub(super) fn verify_recorded_attachment(
     let save = |state| storage.write(state, follower.full_observations(), seed.digest.clone(), None);
     let pin = || Frozen::pin(follower, tally, feed, &ledger);
     let restore = |from: &Storage| {
-        let mut next = Follower::attach(ring, Replica::new(tape, blobs.clone())).map_err(invalid)?;
+        let mut next = Follower::attach(ring, Replica::new(blobs.clone())).map_err(invalid)?;
         let mut state = Tally::new(Meaning::subscribe(tape)?)?;
         let (attached, opening) = from.restore(ring, &mut next, &mut state, Some(&seed), None)?
             .ok_or_else(|| invalid("no test attachment"))?;
@@ -517,7 +517,7 @@ pub(super) fn verify_recorded_attachment(
             let mut frozen = pin()?;
             frozen.control.sleeves = sleeves.clone();
             save(frozen)?;
-            let mut next = Follower::attach(ring, Replica::new(tape, blobs.clone())).map_err(invalid)?;
+            let mut next = Follower::attach(ring, Replica::new(blobs.clone())).map_err(invalid)?;
             let mut state = Tally::new(Meaning::subscribe(tape)?)?;
             storage.restore(ring, &mut next, &mut state, Some(&seed), None)?.ok_or("missing attachment")?;
             assert_eq!(state.sleeves.digest(), sleeves.digest());

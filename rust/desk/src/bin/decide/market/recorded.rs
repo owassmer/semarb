@@ -24,7 +24,7 @@ fn publication_schedule_is_shared_until_the_decision_is_recorded() {
     let ring = scratch.join("publisher.ring");
     let capacity = u64::try_from(tape::record::MAX_ENVELOPE_BYTES).unwrap() * 2;
     publishers.ring(&ring, capacity, feed.run, 0).unwrap();
-    let mut follower = Follower::attach(&ring, Replica::new(&tape, reader.blob_store())).unwrap();
+    let mut follower = Follower::attach(&ring, Replica::new(reader.blob_store())).unwrap();
 
     let start = Instant::now();
     assert!(feed.drain(&mut follower, &mut tally).unwrap());

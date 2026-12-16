@@ -2679,7 +2679,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         .blob_store();
     // Start following publications before a potentially long checkpoint
     // restore. Authority still comes exclusively from recorded decisions.
-    let mut follower = Follower::attach(&ring, Replica::new(&tape, blobs.clone()))
+    let mut follower = Follower::attach(&ring, Replica::new(blobs.clone()))
         .map_err(|e| format!("ring: {e}"))?;
     let reactor = reaction::Handle::start(&tape, &ring, follower.writer())?;
     let mut snapshot = reactor.snapshot(&ring)?;
@@ -3852,7 +3852,7 @@ mod tests {
             gap_mode.map(|include_inc| if include_inc { inc_seq + 1 } else { inc_seq });
 
         // Build live view + tally (either straight from 0, or resuming past a gap skipping declarations).
-        let mut follower = Follower::attach(&ring, Replica::new(dir, blobs.clone()))
+        let mut follower = Follower::attach(&ring, Replica::new(blobs.clone()))
             .map_err(|e| format!("attach: {e}"))?;
         let mut chain = [0u8; 32];
         while let Followed::Step(applied) = follower.poll().map_err(|s| format!("poll: {s:?}"))? {
@@ -3875,7 +3875,7 @@ mod tests {
                 let mut replay_chain = [0; 32];
                 advance_replica_forward(
                     dir,
-                    Replica::new(dir, blobs.clone()),
+                    Replica::new(blobs.clone()),
                     inc_seq + 1,
                     &mut restored,
                     &mut replay_chain,
@@ -3953,13 +3953,13 @@ mod tests {
             let mut partial = Tally::for_tape(dir, desk::tape_bodies(blobs.clone()))?;
             let mut held = [0; 32];
             let prefix = advance_replica_forward(
-                dir, Replica::new(dir, blobs.clone()), inc_seq, &mut partial, &mut held,
+                dir, Replica::new(blobs.clone()), inc_seq, &mut partial, &mut held,
                 |_, _| Ok(()),
             )?;
             held[0] ^= 1;
             let mut foreign = prefix.heads();
             foreign.catalog.chain[0] ^= 1;
-            let forged = Replica::at(dir, prefix.into_folded(), blobs.clone(), foreign);
+            let forged = Replica::at(prefix.into_folded(), blobs.clone(), foreign);
             assert!(advance_replica_forward(dir, forged, inc_seq + 1, &mut partial, &mut held, |_, _| Ok(())).is_err());
             let mut wrong = first;
             wrong.source.chain[0] ^= 1;
@@ -3974,7 +3974,7 @@ mod tests {
             let mut repaired_chain = [0; 32];
             let replica = advance_replica_forward(
                 dir,
-                Replica::new(dir, blobs.clone()),
+                Replica::new(blobs.clone()),
                 target,
                 &mut tally,
                 &mut repaired_chain,
@@ -3985,7 +3985,7 @@ mod tests {
             }
             replica
         } else {
-            Replica::new(dir, blobs.clone())
+            Replica::new(blobs.clone())
         };
         let mut f = Follower::attach(&ring, replica).map_err(|e| format!("attach: {e}"))?;
         if gap_before.is_none() {
@@ -4340,7 +4340,7 @@ mod tests {
             // Restore both issued reads at the same cut, including the one
             // that retained its predecessor, without re-running a solve.
             let state_path = dir.join("compact.json");
-            let mut next = Follower::attach(&ring, Replica::new(dir, blobs.clone()))
+            let mut next = Follower::attach(&ring, Replica::new(blobs.clone()))
                 .map_err(|e| e.to_string())?;
             let mut resumed = Tally::new(Meaning::subscribe(dir)?)?;
             resumed.checkpoint = Some(Checkpoint {
@@ -4351,7 +4351,7 @@ mod tests {
             {
                 // Custody issued after this root. The restart still attaches,
                 // reads current books from the cells and replays nothing.
-                let mut live = Follower::attach(&ring, Replica::new(dir, blobs.clone()))
+                let mut live = Follower::attach(&ring, Replica::new(blobs.clone()))
                     .map_err(|e| e.to_string())?;
                 let mut restarted = Tally::new(Meaning::subscribe(dir)?)?;
                 restarted.checkpoint = Some(Checkpoint {

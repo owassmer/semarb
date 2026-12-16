@@ -43,7 +43,7 @@ fn replacement_inherits_origin_revision_without_publishing_a_historical_change()
     // ledger through the new writer before opening its first market.
     let mut joined = Tally::reconstruct(desk::tape_bodies(writer.blob_store())).unwrap();
     let mut publisher = Publishers::new(writer.blob_store());
-    let mut replica = Replica::new(&path.0, writer.blob_store());
+    let mut replica = Replica::new(writer.blob_store());
     let mut previous = None;
     for (run, batch) in [1, 2, 3].into_iter().zip(rows.chunks_exact(rows.len() / 3)) {
         let (stop, live) = batch.split_last().unwrap();

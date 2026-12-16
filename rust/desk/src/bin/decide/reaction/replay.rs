@@ -279,7 +279,7 @@ impl Split {
         publisher
             .ring(&ring, capacity, run, 0)
             .map_err(|e| e.to_string())?;
-        let follower = Follower::attach(&ring, Replica::new(tape, reader.blob_store()))
+        let follower = Follower::attach(&ring, Replica::new(reader.blob_store()))
             .map_err(|e| e.to_string())?;
         Ok(Self {
             schedule,

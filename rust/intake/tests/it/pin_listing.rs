@@ -848,7 +848,7 @@ fn sparse_publications_join_at_the_same_receipts_and_reject_unlinked_pins() {
     let blobs = tape::blob::BlobStore::for_tape_dir(&dir);
     let mut source = Publishers::new(blobs.clone());
     let mut reference = Publishers::new(blobs.clone());
-    let mut cold = Replica::new(&dir, blobs.clone());
+    let mut cold = Replica::new(blobs.clone());
     let records = load_records(KALSHI_FIRST_FILL);
     let mut events = Vec::new();
     let mut stamp = records.first().expect("recorded extract").stamp;
@@ -871,9 +871,9 @@ fn sparse_publications_join_at_the_same_receipts_and_reject_unlinked_pins() {
         let mut publisher = Publishers::new(blobs.clone());
         publisher.catalog.ring(&plane_ring(&gap_ring, Plane::Catalog), 16 << 20, 7, 0).unwrap();
         publisher.custody.ring(&plane_ring(&gap_ring, Plane::Custody), 16 << 20, 7, 4).unwrap();
-        let mut lagged = Follower::attach(&gap_ring, Replica::new(&dir, blobs.clone())).unwrap();
-        let mut repaired = Replica::new(&dir, blobs.clone());
-        let mut foreign = Replica::new(&dir, blobs.clone());
+        let mut lagged = Follower::attach(&gap_ring, Replica::new(blobs.clone())).unwrap();
+        let mut repaired = Replica::new(blobs.clone());
+        let mut foreign = Replica::new(blobs.clone());
         for (seq, (when, record)) in (0..4).zip(&events) {
             let env = Envelope { seq: Seq(seq), stamp: *when, record: record.clone() };
             let mut row = publisher.take(&env).unwrap().unwrap();
@@ -903,7 +903,7 @@ fn sparse_publications_join_at_the_same_receipts_and_reject_unlinked_pins() {
         assert_eq!(lagged.heads(), publisher.heads());
     }
     source.ring(&ring, 64 << 20, 71, 0).unwrap();
-    let mut live = Follower::attach(&ring, Replica::new(&dir, blobs.clone())).unwrap();
+    let mut live = Follower::attach(&ring, Replica::new(blobs.clone())).unwrap();
     let mut receipts = Chains::attach(&ring, 71).unwrap();
     assert!(Chains::attach(&ring, 72).is_err());
     let mut heads = Heads::default();

@@ -971,7 +971,7 @@ fn follow_options_and_bus_gap_resync_parity() -> Result<(), Box<dyn std::error::
     feed.ring(&full, capacity, 1, 0)?;
     let mut live = follow::BusTracker::attach(tape_dir.clone(), &full, learned.clone(), None)?;
     let mut expected = Vec::new();
-    let mut exact = Replica::new(&tape_dir, tr.blob_store());
+    let mut exact = Replica::new(tr.blob_store());
     // The same fixture supplies exact, sparse, and shared channel steps.
     let mut sparse = 0;
     let mut retained = None;
