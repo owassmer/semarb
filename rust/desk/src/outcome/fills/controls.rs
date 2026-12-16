@@ -618,6 +618,14 @@ mod coverage {
         // The venue restates the same lifecycle with every book message.
         full.transition_books(socket.fold.folded(), &opened);
         assert_eq!(full.activity.span(&socket.btc, &books), observed);
+        // The cells path never holds these statements: neither may a checkpoint.
+        let mut unstated = full.clone();
+        unstated.activity.stated.clear();
+        let (mut held, mut bare) = (Vec::new(), Vec::new());
+        full.save(&mut held).unwrap();
+        unstated.save(&mut bare).unwrap();
+        assert_eq!(held, bare);
+        assert!(Fills::load(&mut held.as_slice()).unwrap().activity.stated.is_empty());
         // A different statement is a change: the window's history ends.
         full.transition_books(socket.fold.folded(), &state(socket.first.cut + 3, LifecycleKind::Halted, "halted", &listing));
         assert_eq!(full.activity.span(&socket.btc, &books), None);

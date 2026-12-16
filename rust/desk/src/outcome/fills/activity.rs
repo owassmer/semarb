@@ -124,9 +124,11 @@ pub(super) struct Activity {
     banked: BTreeMap<(String, Key), Exposure>,
     /// The capture run whose stream identifiers the windows name.
     run: Option<u64>,
-    /// The lifecycle each listing last stated, as encoded kind and detail.
-    /// In tape order a venue restates an unchanged lifecycle with its books;
-    /// as in the market cells, only a different statement is a change.
+    /// The lifecycle each listing last stated in tape order, as encoded kind
+    /// and detail. A venue restates an unchanged lifecycle with its books; as
+    /// in the market cells, only a different statement is a change. Never
+    /// persisted: the cells path does not hold it, and after a restore the
+    /// first statement retires the window, as a fresh socket's does.
     stated: BTreeMap<(String, Key), (Vec<u8>, String)>,
     evidence: Sha256,
 }
@@ -144,8 +146,8 @@ record!(Activity {
     books,
     banked,
     run,
-    stated,
-    evidence
+    evidence;
+    derive stated
 });
 
 impl Activity {
