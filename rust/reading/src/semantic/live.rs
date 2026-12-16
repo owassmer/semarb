@@ -2377,7 +2377,10 @@ impl SystemOne {
             }
         };
         // The listing as the view holds it, made once: read here, and restated with it below.
-        let held = view.listing(agreement);
+        let (held, lineage) = match view.listing_with_lineage(agreement) {
+            Some((listing, lineage)) => (Some(listing), lineage),
+            None => (None, Vec::new()),
+        };
         if let Some(listing) = &held {
             self.scope_index.entry(claim.registry.clone()).or_default().record(&claim, listing);
         }
@@ -2403,13 +2406,13 @@ impl SystemOne {
             }
         };
         let mut hidden = BTreeSet::new();
-        for ancestor in view.agreement_lineage(agreement).into_iter().skip(1) {
+        for ancestor in lineage.into_iter().skip(1) {
             if fresh.as_ref().is_some_and(|read| read.parents.iter().any(|(registry, code)| {
-                registry.as_bytes() == ancestor.id().registry() && code.as_bytes() == ancestor.id().code()
+                registry.as_bytes() == ancestor.0 && code.as_bytes() == ancestor.1
             })) {
                 continue;
             }
-            hidden.insert(name_bytes(ancestor.id()));
+            hidden.insert(ancestor);
         }
         if let Some(old) = self.hidden.remove(&claim) {
             for parent in old {
