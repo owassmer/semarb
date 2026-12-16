@@ -65,6 +65,8 @@ pub(super) struct Index {
     pub(super) proposed: usize,
     pub(super) spans: usize,
     pub(super) windows: usize,
+    /// The edition's witness bytes, verified against the manifest's pin, until folded.
+    witness: Option<Vec<u8>>,
 }
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
@@ -146,6 +148,15 @@ impl Index {
         }
         if index.roles.is_empty() || index.shards.is_empty() {
             return Err("empty native document index".into());
+        }
+        // A witness is pinned by its digest, as a shard is; the manifest's digest pins both.
+        if !data["witness"].is_null() {
+            let expected = hash(&data["witness"])?;
+            let bytes = file(&root.join(expected))?;
+            if hex(&digest(&bytes)) != expected {
+                return Err("native witness digest".into());
+            }
+            index.witness = Some(bytes);
         }
         Ok(index)
     }
@@ -287,6 +298,9 @@ pub fn open(version: &str, bodies: Bodies, pinned: Option<&Path>) -> Result<Syst
     let mut one = SystemOne::new(version)?.with_bodies(bodies);
     if let Some(path) = pinned {
         one.documents = Index::load(path)?;
+        if let Some(bytes) = one.documents.witness.take() {
+            one.witness(&super::witness::Witness::read(&bytes)?)?;
+        }
     }
     Ok(one)
 }

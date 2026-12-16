@@ -2408,6 +2408,39 @@ impl SystemOne {
         Ok(changed)
     }
 
+    /// Publishers' values recorded before this tape, held before its first receipt as its own
+    /// ticks are held: a determination is then tried against every window they complete.
+    /// Carried evidence comes first or not at all.
+    pub fn carry(&mut self, carried: &crate::semantic::observed::Carried) -> Result<(), String> {
+        if !self.listings.is_empty() {
+            return Err("carried ticks come before the tape's first listing".into());
+        }
+        self.observed.carry(carried)
+    }
+
+    /// Fold a reader edition's witness before the tape's first receipt: its publisher values and
+    /// settled markets, read by a fold of their own, of which this one keeps the observation
+    /// search alone. Their determinations are trials of their families' fixings from the tape's
+    /// first receipt; this fold never reads them as listings, so nothing it lowers or publishes
+    /// names them, and the tape's view never holds them.
+    pub fn witness(&mut self, witness: &crate::semantic::witness::Witness) -> Result<(), String> {
+        if !self.listings.is_empty() {
+            return Err("a witness comes before the tape's first listing".into());
+        }
+        let mut read = SystemOne::new(&self.version)?;
+        read.carry(&witness.carried)?;
+        let mut view = view::Folded::default();
+        for (stamp, events) in &witness.frames {
+            let cut = view.cut_u64();
+            for event in events {
+                view.apply(cut, *stamp, event);
+            }
+            read.apply_transition(&view, events)?;
+        }
+        self.observed = std::mem::take(&mut read.observed);
+        Ok(())
+    }
+
     /// The fixing a listing pays on, where the fold reads one, whether or not it is read as a
     /// program: what [`Self::lowered`] states on its claim.
     pub fn observation_term(&self, claim: &ClaimKey) -> Option<crate::semantic::observed::ReadFixing> {

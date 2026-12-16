@@ -90,6 +90,17 @@ pub(super) struct LifecycleTarget {
     pub key: String,
     // A symbol-only announcement needs the market reply to identify its parent.
     pub follow: Option<String>,
+    pub need: Need,
+}
+
+/// What a reply must state to discharge a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Need {
+    /// The listing's declaration.
+    Declaration,
+    /// The underlying value the listing's determination rests on, which the live determination
+    /// did not state.
+    StatedUnderlying,
 }
 
 /// Each walk and each invitation owns its own references to the shared
@@ -333,6 +344,7 @@ impl SymbolBus {
             channel: channel.to_owned(),
             key: key.to_owned(),
             follow: None,
+            need: Need::Declaration,
         })
     }
 
@@ -381,9 +393,34 @@ impl SymbolBus {
                         channel: channel.clone(),
                         key: symbol.to_owned(),
                         follow: parent.cloned(),
+                        need: Need::Declaration,
                     })
                 })
             });
+        if let Some(target) = target {
+            self.nominations
+                .lock()
+                .expect("lifecycle requests")
+                .insert(symbol.to_owned(), target);
+            self.nominated.notify_one();
+        }
+    }
+
+    /// A live determination that states no underlying value: ask the venue's declared symbol
+    /// lookup for the listing, whose reply states the value the determination rests on. It is
+    /// asked whether or not the listing is still live, since a determination ends its book.
+    pub(super) fn nominate_stated(&self, symbol: &str) {
+        if symbol.is_empty() || symbol.as_bytes().contains(&b',') {
+            return;
+        }
+        let target = self.lookups.iter().find_map(|(channel, query)| {
+            matches!(query, view::terms::LifecycleQuery::Symbol { .. }).then(|| LifecycleTarget {
+                channel: channel.clone(),
+                key: symbol.to_owned(),
+                follow: None,
+                need: Need::StatedUnderlying,
+            })
+        });
         if let Some(target) = target {
             self.nominations
                 .lock()
@@ -430,6 +467,7 @@ impl SymbolBus {
                 channel: channel.clone(),
                 key: symbol.to_owned(),
                 follow: None,
+                need: Need::Declaration,
             })
         });
         if let Some(target) = target {
@@ -466,7 +504,7 @@ impl SymbolBus {
         let catalog = self.catalog.read().expect("catalog");
         let rfq_counts = self.rfq_declaration_counts.read().expect("rfq declaration counts");
         pending.retain(|symbol, target| {
-            if rfq_counts.contains_key(symbol) {
+            if target.need == Need::StatedUnderlying || rfq_counts.contains_key(symbol) {
                 return true;
             }
             let unlisted_only = matches!(

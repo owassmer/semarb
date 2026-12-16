@@ -32,6 +32,7 @@ pub mod intervention;
 pub mod live;
 pub mod native;
 pub mod observed;
+pub mod witness;
 #[cfg(feature = "encoder")]
 pub mod model;
 pub mod publication;
