@@ -332,6 +332,37 @@ fn lifecycle_declaration_supplies_the_same_economic_inputs_as_the_catalogue() {
 }
 
 #[test]
+fn status_increments_do_not_replace_product_cash_or_lot_terms() {
+    // USDT-USD, 0735Z receipt 4870 (product fields) and 18283 (status row).
+    let product = serde_json::json!({"product_id":"USDT-USD","product_type":"SPOT","base_currency_id":"USDT","quote_currency_id":"USD","price_increment":"0.00001","base_increment":"0.01","quote_increment":"0.00001","status":"online"});
+    let mut status = payload("coinbase/ws_status.json");
+    status["events"][0]["products"] = serde_json::json!([{"base_currency":"USDT","base_increment":"0.01","display_name":"USDT/USD","id":"USDT-USD","min_market_funds":"1","product_type":"SPOT","quote_currency":"USD","quote_increment":"0.01","status":"online","status_message":""}]);
+    let rest = serde_json::to_vec(&serde_json::json!({"products":[product]})).unwrap();
+    let ws = serde_json::to_vec(&status).unwrap();
+    let decimal = |text| codec::num::parse_q_str("coinbase", "rest/products", "increment", text).unwrap();
+    for status_first in [false, true] {
+        let mut view = view::Folded::default();
+        let value = |v: &View, name: &[u8]| v.listing_param_scalar("coinbase", "USDT-USD", name);
+        if status_first {
+            ingest(&mut view, "coinbase", "ws/advanced", &ws);
+            assert!(value(&view, b"quote_increment").is_none());
+            assert!(value(&view, b"least_fill").is_none());
+        }
+        ingest(&mut view, "coinbase", "rest/products", &rest);
+        ingest(&mut view, "coinbase", "ws/advanced", &ws);
+        assert!(value(&view, b"quote_increment") == Some(decimal("0.00001")));
+        assert!(value(&view, b"price_tick") == Some(decimal("0.00001")));
+        assert!(value(&view, b"status_quote_increment") == Some(decimal("0.01")));
+        assert!(value(&view, b"min_market_funds") == Some(decimal("1")));
+        let mut changed = status.clone();
+        changed["events"][0]["products"][0]["base_increment"] = "0.1".into();
+        ingest(&mut view, "coinbase", "ws/advanced", &serde_json::to_vec(&changed).unwrap());
+        assert!(value(&view, b"least_fill") == Some(decimal("0.01")));
+        assert!(value(&view, b"status_base_increment") == Some(decimal("0.1")));
+    }
+}
+
+#[test]
 fn product_session_is_distinct_from_expiry_and_spot_uses_its_own_quote_grid() {
     let mut view = view::Folded::default();
     publish(&mut view, "coinbase");
