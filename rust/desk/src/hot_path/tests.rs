@@ -754,11 +754,17 @@ fn activation_tracks_reversals_and_clock_boundaries_without_a_new_tick() {
                 )
                 .unwrap();
         }
+        // An in-band refresh after a crossing must not hide time spent
+        // waiting for publication. A reversal must still suppress dispatch.
+        reactor.apply(&[Change {
+            key: 2, cut: 3, observed_ns: 12, ..first
+        }], 12, |_| panic!()).unwrap();
         reactor.authorize(12, |_| panic!()).unwrap();
         reactor.apply(&[], 14, |_| panic!()).unwrap();
         let mut offered = false;
         reactor
             .apply(&[], 15, |trigger| {
+                assert_eq!(trigger.crossing_ns, 10);
                 assert_eq!(trigger.deadline_monotonic_ns, 22);
                 offered = true;
             })

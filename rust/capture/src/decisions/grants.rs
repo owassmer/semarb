@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use intake::execution::{ExerciseId, PolicyBinding, PolicyOwner};
 use serde::Deserialize;
 use tape::blob::{digest_hex, sha256_bytes};
 use tape::record::{Record, Seq, ECONOMIC_INLINE_SCHEMA};
@@ -56,20 +57,37 @@ pub(crate) struct Grants {
 
 #[derive(Default)]
 pub(crate) struct Bindings {
+    binding: Option<PolicyBinding>,
     entries: BTreeMap<String, (usize, Authorization)>,
 }
 
 pub(crate) type Shared = Arc<Mutex<Grants>>;
 
-impl Grants {
+pub(crate) enum PublicationChange {
+    Replace(Grants),
+    Retain { cut: u64, chain: String },
+}
+
+impl PublicationChange {
     pub(crate) fn read(record: &Record) -> Result<Self, String> {
         let Record::EconomicDecision { cut, schema: ECONOMIC_INLINE_SCHEMA, payload } = record else {
             // Archived witnesses cannot issue live orders.
-            return Ok(Self::default());
+            return Ok(Self::Replace(Grants::default()));
         };
         let value: serde_json::Value = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
-        if value.get("authorizations").is_none() {
-            return Ok(Self::default());
+        let retain = value.get("retain_grant") == Some(&serde_json::Value::Bool(true));
+        if retain {
+            let empty = serde_json::json!([]);
+            let null = serde_json::Value::Null;
+            if value.get("search_interrupted") != Some(&serde_json::Value::Bool(true))
+                || value.pointer("/evidence/search_budget_hit") != Some(&serde_json::Value::Bool(true))
+                || value.pointer("/sleeves/halted") != Some(&empty)
+                || ["chosen", "holding", "tier"].iter().any(|key| value.get(key) != Some(&null))
+            {
+                return Err("invalid_grant_retention".into());
+            }
+        } else if value.get("authorizations").is_none() {
+            return Ok(Self::Replace(Grants::default()));
         }
         let decision: Decision = serde_json::from_value(value).map_err(|e| e.to_string())?;
         let mut orders: BTreeMap<_, _> = decision.orders.iter().enumerate().map(|(i, id)| (id, i)).collect();
@@ -78,6 +96,12 @@ impl Grants {
             || columns.len() != decision.acts.len() || orders.len() != decision.authorizations.len()
         {
             return Err("inconsistent_decision_membership".into());
+        }
+        if retain {
+            if !orders.is_empty() || !columns.is_empty() {
+                return Err("nonempty_grant_retention".into());
+            }
+            return Ok(Self::Retain { cut: decision.cut, chain: decision.chain });
         }
         let mut grants = BTreeMap::new();
 
@@ -95,11 +119,20 @@ impl Grants {
             let i = orders.remove(&grant.client_order_id).ok_or("unbound_order_authorization")?;
             grants.insert(grant.client_order_id.clone(), (i, grant));
         }
-        Ok(Self {
+        Ok(Self::Replace(Grants {
             spent: vec![false; grants.len()],
-            bindings: Arc::new(Bindings { entries: grants }),
-            ..Self::default()
-        })
+            bindings: Arc::new(Bindings { entries: grants, binding: None }),
+            ..Grants::default()
+        }))
+    }
+}
+
+impl Grants {
+    pub(crate) fn bind(&mut self, owner: &PolicyOwner, previous: &Self, payload: [u8; 32]) -> Result<(), &'static str> {
+        let parent = previous.bindings.binding.as_ref().map(|binding| binding.policy);
+        let binding = PolicyBinding::successor(owner, parent, payload)?;
+        Arc::get_mut(&mut self.bindings).ok_or("already_shared_grant")?.binding = Some(binding);
+        Ok(())
     }
 
     pub(crate) fn unprepared(&self, seq: u64) -> Result<Arc<Bindings>, &'static str> {
@@ -177,16 +210,25 @@ impl Grants {
 }
 
 impl Bindings {
+    pub(crate) fn policy(&self) -> Result<&PolicyBinding, &'static str> {
+        self.binding.as_ref().ok_or("unbound_policy")
+    }
+
+    pub(crate) fn exercise_id(&self, client_id: &str) -> Result<ExerciseId, &'static str> {
+        let (index, grant) = self.entries.get(client_id).ok_or("unrecorded_decision_order")?;
+        self.policy()?.one_shot(grant.alternative, *index)
+    }
+
     pub(crate) fn verify(&self, templates: &[Exercise]) -> Result<Vec<u64>, &'static str> {
         if templates.is_empty() || templates.len() != self.entries.len() {
             return Err("grant_membership_mismatch");
         }
         templates.iter().enumerate().map(|(i, exercise)| {
-            let (index, grant) = self.entries.get(&exercise.request.client_order_id)
-                .ok_or("unrecorded_decision_order")?;
-            if *index != i {
+            let id = self.exercise_id(&exercise.request.client_order_id)?;
+            if usize::try_from(id.slot) != Ok(i) {
                 return Err("grant_membership_mismatch");
             }
+            let (_, grant) = &self.entries[&exercise.request.client_order_id];
             grant.check(exercise)?;
             Ok(grant.expires_monotonic_ns)
         }).collect()
@@ -265,6 +307,7 @@ impl TapeChain {
 /// The exact publisher, not the projected custody chain, authenticates the
 /// decision's exclusive evidence cut. Only the decision recorder reads this.
 pub(crate) struct Publication {
+    owner: PolicyOwner,
     pub(crate) grants: Shared,
     ring: Option<(PathBuf, u64)>,
     reader: Option<RingReader>,
@@ -273,8 +316,9 @@ pub(crate) struct Publication {
 }
 
 impl Publication {
-    pub(crate) fn new(ring: Option<(PathBuf, u64)>) -> Self {
-        Self { grants: Shared::default(), ring, reader: None, standalone: TapeChain::default(), last: None }
+    pub(crate) fn new(path: Option<PathBuf>, owner: PolicyOwner) -> Self {
+        let ring = path.map(|path| (path, owner.run));
+        Self { owner, grants: Shared::default(), ring, reader: None, standalone: TapeChain::default(), last: None }
     }
 
     pub(crate) fn chain(&mut self, writer: &TapeWriter, cut: u64) -> Result<[u8; 32], String> {
@@ -324,13 +368,30 @@ impl Publication {
     }
 
     pub(crate) fn record(&mut self, writer: &TapeWriter, record: Record, evidence: &[Seq]) -> Result<Seq, String> {
-        let mut grants = Grants::read(&record)?;
+        let mut grants = match PublicationChange::read(&record)? {
+            PublicationChange::Replace(grants) => grants,
+            PublicationChange::Retain { cut, chain } => {
+                if digest_hex(&self.chain(writer, cut)?) != chain {
+                    return Err("decision_chain_mismatch".into());
+                }
+                // No change to slot ownership. A concurrent exercise can
+                // reserve and spend its slot while the interruption is logged.
+                return writer.append_durable_with_deps(record, evidence)
+                    .map(|env| env.seq)
+                    .map_err(|e| format!("decision_wal_failed:{:?}", e.kind()));
+            }
+        };
         if let Some((_, first)) = grants.bindings.entries.values().next() {
             if self.chain(writer, first.cut)? != first.chain {
                 return Err("decision_chain_mismatch".into());
             }
         }
+        let Record::EconomicDecision { ref payload, .. } = record else {
+            return Err("invalid_policy_record".into());
+        };
+        let payload_hash = sha256_bytes(payload);
         let mut current = self.grants.lock().map_err(|_| "decision_publication_lost")?;
+        grants.bind(&self.owner, &current, payload_hash)?;
         let env = writer.append_durable_with_deps(record, evidence)
             .map_err(|e| format!("decision_wal_failed:{:?}", e.kind()))?;
         grants.seq = Some(env.seq.0);
@@ -356,12 +417,13 @@ mod tests {
         let path = dir.join("publisher.ring");
         let mut publisher = Publisher::new(Fold::exact_with_blob_store(writer.blob_store()));
         publisher.ring(&path, 65536, run, 0).expect("ring");
-        let mut publication = Publication::new(Some((path.clone(), run)));
         let began = writer.append_durable(Record::Began {
             run_id: run,
             monotonic_clock: tape::clock::MONOTONIC_CLOCK.into(),
             binary_sha256: [0; 32],
         }).expect("begin");
+        let owner = PolicyOwner { epoch: began.seq.0, run, tape: crate::orders::tape_identity(&writer).unwrap().1 };
+        let mut publication = Publication::new(Some(path.clone()), owner.clone());
         let through = began.seq.0 + 1;
         assert!(publication.chain(&writer, through).is_err());
         let published = publisher.take(&began).expect("published").expect("run boundary");
@@ -387,7 +449,7 @@ mod tests {
         assert_eq!(cursor, Some(std::ptr::from_ref(retained.as_ref())));
         assert!(tape.at(&dir, None, &blobs, next.seq.0 + 2).is_err());
         assert_eq!(tape.at(&dir, None, &blobs, next.seq.0 + 1), Ok(last));
-        let mut foreign = Publication::new(Some((path, run ^ 1)));
+        let mut foreign = Publication::new(Some(path), PolicyOwner { run: run ^ 1, ..owner });
         assert_eq!(foreign.chain(&writer, through), Err("foreign_decision_ring".into()));
         let pending = publication.grants.lock().expect("active grant").validity();
         let hold = |orders: Vec<&str>| Record::EconomicDecision {

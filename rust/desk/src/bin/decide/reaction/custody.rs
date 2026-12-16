@@ -87,7 +87,7 @@ impl Prepared {
         while !partial.is_empty() {
             partial.retain(|&index| {
                 let cancel = &mut self.cancels[index];
-                !advance_write(&mut cancel.write, &orders[cancel.slot], &handle.current)
+                !advance_write(&mut cancel.write, &orders[cancel.slot], self.ack.seq, &handle.current)
             });
         }
         let pending: Vec<_> = self
@@ -97,7 +97,7 @@ impl Prepared {
                 let order = &orders[cancel.slot];
                 let reply = cancel
                     .write
-                    .and_then(|frame| frame.finish(|| authorized(order, &handle.current)));
+                    .and_then(|frame| frame.finish(|| authorized(order, self.ack.seq, &handle.current)));
                 (order, cancel.started, reply)
             })
             .collect();
@@ -123,18 +123,14 @@ impl Prepared {
 impl Handle {
     pub(crate) fn prepare_grant(
         &self,
-        recorded: &str,
+        publication: super::Publication,
         requests: &[OrderRequest],
         plan: Option<&Plan>,
         decisions: &Submitter,
         orders: &Submitter,
         timeout: Duration,
     ) -> Result<Prepared, String> {
-        let (kind, value) = recorded.split_once(':').ok_or("missing decision receipt")?;
-        if kind != "recorded" {
-            return Err("unexpected decision receipt".into());
-        }
-        let seq = value.parse().map_err(|_| "invalid decision sequence")?;
+        let seq = publication.seq;
         let cancels;
         let templates = match plan {
             Some(plan) => &plan.templates,
@@ -160,18 +156,25 @@ impl Handle {
             .map_err(|e| e.to_string())?;
         let ack =
             serde_json::from_str(&receipt).map_err(|e| format!("invalid grant receipt: {e}"))?;
-        self.arm(seq, requests, plan, ack, orders)
+        self.arm(publication, requests, plan, ack, orders)
     }
 
     pub(super) fn arm(
         &self,
-        seq: u64,
+        publication: super::Publication,
         requests: &[OrderRequest],
         plan: Option<&Plan>,
         ack: GrantReady,
         orders: &Submitter,
     ) -> Result<Prepared, String> {
-        let cut = self.current.load(Ordering::Acquire);
+        let super::Publication { cut, seq, payload } = publication;
+        if ack.binding.owner.run != self.feed.run() {
+            return Err("foreign policy writer".into());
+        }
+        ack.binding.verify(payload)?;
+        if self.current.load(Ordering::Acquire) != seq {
+            return Err("superseded custody sequence".into());
+        }
         let columns = membership(cut, seq, requests, &ack)?;
         if plan.is_some_and(|plan| plan.cut != cut) {
             return Err("superseded conditional grant".into());
@@ -218,7 +221,7 @@ impl Handle {
                     let mut bytes = Vec::new();
                     GrantTrigger::write(&mut bytes, seq, slot, order.deadline_monotonic_ns, &[]);
                     let started = clock::now().monotonic_ns;
-                    let write = socket.start(bytes, || authorized(order, &self.current));
+                    let write = socket.start(bytes, || authorized(order, seq, &self.current));
                     prepared.cancels.push(Cancel {
                         slot,
                         started,

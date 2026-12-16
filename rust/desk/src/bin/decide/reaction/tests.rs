@@ -490,9 +490,13 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     } else {
         publish(1);
     }
-    handle.recorded(2).unwrap();
-    assert!(handle.recorded(2).is_err());
+    assert!(handle.recorded(2, "recorded:1", [1; 32]).is_err());
+    let publication = handle.recorded(2, "recorded:8", [8; 32]).unwrap();
+    assert!(handle.recorded(2, "recorded:8", [8; 32]).is_err());
+    let owner = intake::execution::PolicyOwner { tape: [1; 32], epoch: 0, run: start };
+    let binding = intake::execution::PolicyBinding::successor(&owner, None, [8; 32]).unwrap();
     let mut ack = intake::execution::GrantReady {
+        binding,
         seq: 8,
         through: 9,
         orders: u64::try_from(orders.len()).unwrap(),
@@ -502,6 +506,14 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
             .collect(),
         failed: BTreeMap::new(),
     };
+    let mut wrong = ack.clone();
+    wrong.binding.policy.digest[0] ^= 1;
+    assert!(handle.arm(publication, &orders, Some(&plan), wrong, &Submitter::new(&tape)).is_err());
+    let mut foreign = owner.clone();
+    foreign.run ^= 1;
+    let mut other = ack.clone();
+    other.binding = intake::execution::PolicyBinding::successor(&foreign, None, [8; 32]).unwrap();
+    assert!(handle.arm(publication, &orders, Some(&plan), other, &Submitter::new(&tape)).is_err());
     assert!(custody::membership(2, 9, &orders, &ack).is_err());
     let mut stale = ack.clone();
     stale.through = stale.seq;
@@ -543,7 +555,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         assert!(socket.try_begin().unwrap().is_none());
         let prepared = handle
             .prepare_grant(
-                "recorded:8",
+                publication,
                 &orders,
                 Some(&plan),
                 &Submitter::decisions(&tape),
@@ -621,7 +633,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         let free = submitter.prepare().unwrap();
         let ready = prewarmed(&socket);
         let (tx, packets) = sync_channel(orders.len());
-        let current = AtomicU64::new(orders[0].decision.as_ref().unwrap().cut);
+        let current = AtomicU64::new(8);
         let mut wide = Vec::new();
         // Exercise the actual length-prefixed grant wire with enough
         // witnesses to exceed the Unix socket send buffer.
@@ -632,13 +644,14 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
             orders[0].deadline_monotonic_ns,
             &exercise.reads.iter().cycle().take(65_536).cloned().collect::<Vec<_>>(),
         );
-        let stalled = blocked.start(wide, || authorized(&orders[0], &current)).unwrap();
+        let stalled = blocked.start(wide, || authorized(&orders[0], 8, &current)).unwrap();
         assert!(!stalled.complete());
         let mut sibling = Vec::new();
         GrantTrigger::write(&mut sibling, 8, 1, orders[1].deadline_monotonic_ns, &exercise.reads);
-        let peer = free.start(sibling, || authorized(&orders[1], &current)).unwrap();
+        let peer = free.start(sibling, || authorized(&orders[1], 8, &current)).unwrap();
         for (slot, frame) in [stalled, peer].into_iter().enumerate() {
             let packet = Dispatch {
+                seq: 8,
                 request: orders[slot].clone(),
                 timing: Timing::default(),
                 slot,
@@ -668,11 +681,15 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
             order.guards.clear();
         }
         let mut receipt = ack.clone();
+        receipt.binding = intake::execution::PolicyBinding::successor(&owner, Some(ack.binding.policy), [9; 32]).unwrap();
         receipt.seq += 1;
         receipt.through += 1;
         receipt.ready = cancels.iter().map(|r| r.client_order_id.clone()).collect();
+        let replacement = handle.recorded(2, "recorded:9", [9; 32]).unwrap();
+        assert!(!authorized(&orders[0], publication.seq, &handle.current));
+        assert!(handle.arm(publication, &orders, Some(&plan), ack.clone(), &Submitter::new(&tape)).is_err());
         let mut prepared = handle
-            .arm(receipt.seq, &cancels, None, receipt, &Submitter::new(&tape))
+            .arm(replacement, &cancels, None, receipt, &Submitter::new(&tape))
             .unwrap();
         let packets: Vec<_> = cancels
             .iter()
@@ -701,7 +718,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
             .iter()
             .all(|row| row["reply"]["Ok"] == "cancel recorded"));
     }
-    handle.recorded(4).unwrap();
+    handle.recorded(4, "recorded:10", [10; 32]).unwrap();
     drop(handle);
     assert!(socket.try_begin().unwrap().is_none());
     drop(socket);

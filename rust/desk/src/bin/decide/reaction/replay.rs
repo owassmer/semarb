@@ -31,7 +31,7 @@ impl Drop for Scratch {
 type Publication = (Made, Vec<Change>);
 
 pub(crate) struct Split {
-    schedule: VecDeque<market::Drain>,
+    schedule: VecDeque<VecDeque<market::Drain>>,
     // A lower tape sequence on another socket can be delivered later.
     // Never let that frame mutate a depth cell before its recorded drain.
     scheduled: BTreeSet<(u64, u64)>,
@@ -69,7 +69,7 @@ impl Split {
             if cited["run"] != run || cited["begin"] != cursor {
                 return Err(format!("market cursor mismatch at {cursor}"));
             }
-            for drain in read.schedule {
+            for drain in &read.schedule {
                 if drain.cut < previous || drain.cut > cut {
                     return Err(format!("market drain outside custody interval at {cut}"));
                 }
@@ -86,11 +86,12 @@ impl Split {
                 }
                 largest = largest.max(cursor - begin);
                 previous = drain.cut;
-                schedule.push_back(drain);
+
             }
             if cited["end"] != cursor {
                 return Err(format!("incomplete market schedule at {cursor}"));
             }
+            schedule.push_back(read.schedule.into());
             previous = cut;
         }
         let entries = usize::try_from(largest)
@@ -281,8 +282,11 @@ impl Split {
     }
 
     pub(crate) fn drain_at(&mut self, cut: u64, tally: &mut Tally) -> Result<(), String> {
-        while self.schedule.front().is_some_and(|drain| drain.cut <= cut) {
-            let drain = self.schedule.pop_front().ok_or("missing market drain")?;
+        // Each recorded read owns its drains, even when a later read
+        // advances the market at exactly the same custody prefix.
+        while self.schedule.front().and_then(|read| read.front()).is_some_and(|drain| drain.cut <= cut) {
+            let drain = self.schedule.front_mut().and_then(VecDeque::pop_front)
+                .ok_or("missing market drain")?;
             if drain.cut != cut {
                 return Err(format!("missed market drain at {}", drain.cut));
             }
@@ -302,6 +306,9 @@ impl Split {
 
     pub(crate) fn advance(&mut self, cited: &Value, tally: &mut Tally) -> Result<(), String> {
         let read = market::Read::deserialize(cited).map_err(|e| format!("market read: {e}"))?;
+        if self.schedule.pop_front().is_none_or(|drains| !drains.is_empty()) {
+            return Err("incomplete decision publication".into());
+        }
         self.feed.verify(tally, &read)
     }
 }

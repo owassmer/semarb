@@ -3851,7 +3851,7 @@ mod plane1_custody_drills {
         )
         .expect("spawn custody applier");
 
-        writer
+        let began = writer
             .append_durable(Record::Began {
                 run_id,
                 monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
@@ -4043,7 +4043,9 @@ mod plane1_custody_drills {
         // tape scan is independent of the lifetime of a venue connection.
         let cut = snap_env.seq.0;
         let menu = [17; 32];
-        let mut publication = crate::decisions::grants::Publication::new(None);
+        let mut publication = crate::decisions::grants::Publication::new(None, intake::execution::PolicyOwner {
+            tape: crate::orders::tape_identity(&writer).unwrap().1, epoch: began.seq.0, run: run_id,
+        });
         let chain = publication.chain(&writer, cut).expect("decision cut");
 
         // Loopback TLS venue server accepting enters + DELETE guard cancels.
@@ -4266,6 +4268,24 @@ mod plane1_custody_drills {
         requests.swap(1, 2);
         let ready = preparation.prepare(&writer, &publication.grants, prepare(requests)).unwrap();
         assert_eq!(ready.orders, 3);
+        let digest = tape::blob::sha256_bytes(&serde_json::to_vec(&grant).unwrap());
+        ready.binding.verify(digest).unwrap();
+        let first = ready.binding.policy;
+        assert_eq!((first.owner_epoch, first.generation), (began.seq.0, 1));
+        assert!(ready.binding.predecessors.is_empty());
+        let owner = &ready.binding.owner;
+        let next = intake::execution::PolicyBinding::successor(owner, Some(first), digest).unwrap();
+        assert_ne!(next.policy.digest, first.digest);
+        assert_eq!(next.predecessors, [first]);
+        let mut forged = next.clone();
+        forged.predecessors.clear();
+        assert!(forged.verify(digest).is_err());
+        let mut foreign = owner.clone();
+        foreign.tape[0] ^= 1;
+        assert!(intake::execution::PolicyBinding::successor(&foreign, Some(first), digest).is_err());
+        let mut restarted = owner.clone();
+        restarted.epoch += 1;
+        assert!(intake::execution::PolicyBinding::successor(&restarted, Some(first), digest).is_err());
         // All three authenticated templates start warming before pin checks.
         // Even a failed sibling cannot consume the separate cancellation reserve.
         for _ in 0..2 {
@@ -4278,6 +4298,35 @@ mod plane1_custody_drills {
         }
         assert_eq!(ready.ready, vec![order.client_order_id.clone()]);
         assert!(ready.through > seq.0);
+        // A valuation interruption must neither replace the prepared slot
+        // nor change the sequence used for the following compact exercise.
+        let interrupted_cut = writer.next_seq();
+        let interrupted_chain = publication.chain(&writer, interrupted_cut.0).unwrap();
+        let mut interrupted = json!({
+            "cut": interrupted_cut.0, "menu": tape::blob::digest_hex(&menu),
+            "chain": tape::blob::digest_hex(&interrupted_chain),
+            "acts": [], "orders": [], "authorizations": [], "retain_grant": true,
+            "search_interrupted": true, "evidence": {"search_budget_hit": true},
+            "sleeves": {"halted": []}, "tier": null, "chosen": null, "holding": null,
+        });
+        let interruption = |value: &serde_json::Value| Record::EconomicDecision {
+            cut: interrupted_cut, schema: tape::record::ECONOMIC_INLINE_SCHEMA,
+            payload: serde_json::to_vec(value).unwrap(),
+        };
+        for (field, invalid) in [
+            ("search_interrupted", json!(false)),
+            ("holding", json!({"lower": "0"})),
+            ("sleeves", json!({"halted": ["entry"]})),
+            ("chain", json!("unbound")),
+            ("acts", json!([{"column": 0}])),
+        ] {
+            let original = interrupted[field].take();
+            interrupted[field] = invalid;
+            assert!(publication.record(&writer, interruption(&interrupted), &[seq]).is_err());
+            interrupted[field] = original;
+        }
+        publication.record(&writer, interruption(&interrupted), &[seq]).unwrap();
+        assert_eq!(publication.grants.lock().unwrap().seq, Some(seq.0));
         let key = view::scoped_key(kxka.id());
         assert!(ledger.view_as_folded(move |v| v.held_pin(&key).is_some()).unwrap());
         let mut forged = exercise.clone();

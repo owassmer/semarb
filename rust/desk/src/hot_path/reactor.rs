@@ -41,6 +41,9 @@ pub struct Region {
 /// Only an instruction for admission, never evidence of a reservation, fill or release.
 /// The borrowed read set is in predicate order. Revalidate at custody immediately pre-write.
 pub struct Trigger<'a> {
+    /// Arrival of the evidence that opened the current uninterrupted interval
+    /// of eligibility. A later in-band refresh must not reset this clock.
+    pub crossing_ns: u64,
     pub region: usize,
     pub certificate: [u8; 32],
     pub orders: &'a [(OrderRequest, Authorization)],
@@ -87,6 +90,7 @@ struct Plan {
     expiry: u64,
     reads: Vec<Change>,
     dirty: bool,
+    crossing_ns: u64,
     last_cut: Option<u64>,
     state: State,
 }
@@ -123,6 +127,7 @@ impl Plan {
         }
         emit(Trigger {
             region: self.index,
+            crossing_ns: self.crossing_ns,
             certificate: self.region.certificate,
             orders: &self.region.orders,
             reads: &self.reads,
@@ -209,6 +214,7 @@ impl Reactor {
                 expiry,
                 reads,
                 dirty: false,
+                crossing_ns: 0,
                 last_cut: None,
                 state: State::Armed,
             });
@@ -373,6 +379,12 @@ impl Reactor {
                 } else {
                     0
                 };
+                // Evaluate the previous conjunction once per atomic publication.
+                // A gap in freshness starts a new interval even if the price
+                // itself stayed inside the band throughout the gap.
+                if !plan.dirty && plan.deadlines.first() <= change.observed_ns {
+                    plan.crossing_ns = change.observed_ns;
+                }
                 plan.deadlines.set(pos, deadline);
                 if !plan.dirty {
                     plan.dirty = true;
