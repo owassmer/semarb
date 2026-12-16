@@ -200,6 +200,26 @@ def dumped_since(root, pid, seconds, now=time.time):
     return any(now() - path.stat().st_mtime < seconds for path in folder.glob(f"*-{pid}-*.txt"))
 
 
+def latest_heartbeat(path, tail_bytes=1 << 20):
+    """The newest heartbeat decide wrote to its stderr, or None: its position (`cut`)
+    advances while it follows publications, whether or not it records decisions."""
+    try:
+        with Path(path).open("rb") as err:
+            err.seek(0, 2)
+            err.seek(max(0, err.tell() - tail_bytes))
+            lines = err.read().decode(errors="replace").splitlines()
+    except FileNotFoundError:
+        return None
+    for line in reversed(lines):
+        if line.startswith('{"heartbeat"'):
+            # A line still being written is skipped for the one before it.
+            try:
+                return json.loads(line)["heartbeat"]
+            except (ValueError, KeyError):
+                continue
+    return None
+
+
 def publication_rings_present(stem):
     """Match intake::ops::plane_ring for every ledger the decision reader follows."""
     return all(stem.with_suffix(suffix).is_file() for suffix in (".catalog.ring", ".custody.ring"))
@@ -243,10 +263,14 @@ def inspect_desk(root, tape, max_age_ns, recover):
     # The evidence clock can be stale while a slow solver still writes new
     # decisions. Require an unchanged report for a full observation interval
     # before restarting. Use boot time for elapsed time, never file wall time.
+    # A decide that is still taking publications is catching up, not stalled:
+    # its heartbeat's position is part of what must stay unchanged. A restart
+    # would only put it further behind.
     progress = root / "desk-progress.json"
+    beat = latest_heartbeat(root / "desk.err")
     identity = [Path("/proc/sys/kernel/random/boot_id").read_text().strip(), str(tape),
                 desk["ExecMainStartTimestampMonotonic"], before.st_size if before else None,
-                before.st_mtime_ns if before else None]
+                before.st_mtime_ns if before else None, beat.get("cut") if beat else None]
     prior = json.loads(progress.read_bytes()) if progress.exists() else {}
     if prior.get("identity") != identity:
         staged = progress.with_suffix(".tmp")

@@ -43,3 +43,24 @@ def test_every_restart_dumps_stacks_first():
     source = Path(desk_health.__file__).read_text()
     restart = source.index('subprocess.run(["systemctl", "try-restart", "semarb-desk"]')
     assert source.rindex('dump_stacks(root, desk["MainPID"], "restart")', 0, restart) > 0
+
+
+def test_the_newest_heartbeat_is_read_from_decides_stderr(tmp_path):
+    err = tmp_path / "desk.err"
+    assert desk_health.latest_heartbeat(err) is None
+    err.write_text('decide live: attached\n{"heartbeat": {"cut": 5, "published": 9}}\n'
+                   'menu_books {"cut": 5}\n{"heartbeat": {"cut": 7, "published": 9}}\nother\n')
+    assert desk_health.latest_heartbeat(err)["cut"] == 7
+    err.write_text('{"heartbeat": {"cut": 3}}\n{"heartbeat": torn')
+    assert desk_health.latest_heartbeat(err)["cut"] == 3
+    err.write_text('{"heartbeat": torn')
+    assert desk_health.latest_heartbeat(err) is None
+
+
+def test_a_decide_still_taking_publications_is_never_restarted():
+    # Its heartbeat position is part of the identity that must stay unchanged for a whole
+    # interval before a restart, so every advance starts the observation over.
+    source = Path(desk_health.__file__).read_text()
+    observed = source.index('identity = [Path("/proc/sys/kernel/random/boot_id")')
+    assert 'beat.get("cut") if beat else None]' in source[observed:observed + 400]
+    assert source.index('beat = latest_heartbeat(root / "desk.err")') < observed
