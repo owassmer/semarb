@@ -1479,6 +1479,7 @@ pub struct PricingCut<'a> {
 /// rate, authorization or decision is inherited with it.
 #[derive(Default)]
 pub struct FundingState {
+    screening: std::sync::Mutex<Option<Arc<adverse::Basis>>>,
     geometry: std::sync::Mutex<Option<Arc<Geometry>>>,
     incidence: incidence::Cache,
 }
@@ -1496,7 +1497,9 @@ struct Comparison {
 struct NativeSpan {
     range: std::ops::Range<usize>,
     orders: super::menu::BatchId,
-    fixed_accounts: bool,
+    // Deliveries may settle only when their assets have current marks.
+    grid: std::sync::Weak<super::world::WorldGrid>,
+    working: bool,
 }
 
 struct Geometry {
@@ -1604,9 +1607,9 @@ impl Geometry {
         }))
     }
 
-    /// Only claim orders with a fixed account can skip debit binding.
-    /// Delivery marks, missing columns and live working orders require a
-    /// fresh binding. Structural screening is handled before this lookup.
+    /// Account inference reads the ordered pool identities. Delivery legs
+    /// also read mark membership. Both must survive before reusing a complete
+    /// native batch. Working orders are rebound to custody on every cut.
     fn prior_scope(&self, scope: usize, menu: &Menu) -> Option<usize> {
         if !menu.working.is_empty() || menu.alternatives.len() <= 1 {
             return None;
@@ -1617,7 +1620,8 @@ impl Geometry {
             _ => *self.by_batch.get(&orders.as_ptr().addr())?,
         };
         let span = &self.spans[&prior];
-        (span.fixed_accounts && span.orders.ptr_eq(&orders)
+        (!span.working && span.orders.ptr_eq(&orders)
+            && span.grid.ptr_eq(&menu.domain.grid_identity())
             && menu.alternatives.len() == span.range.len() + 1).then_some(prior)
     }
 
@@ -1748,7 +1752,16 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
     };
     // classified(measured_machine): parallel thread dispatch threshold avoids spawning overhead on small cuts
     let parallel_threshold = 64usize;
-    let pools = Arc::from(bankroll.pools.as_slice());
+    let basis = adverse::Basis::new(bankroll);
+    let basis = if let Some(cache) = state {
+        let mut prior = cache.screening.lock().map_err(|_| "screening history poisoned")?;
+        if prior.as_deref() != Some(&basis) {
+            *prior = Some(Arc::new(basis));
+        }
+        prior.as_ref().expect("screening basis installed").clone()
+    } else {
+        Arc::new(basis)
+    };
     let (claims, held) = match state {
         Some(history) => history.incidence.bind(&scoped.menus, budget)?,
         None => incidence::Cache::default().bind(&scoped.menus, budget)?,
@@ -1771,7 +1784,7 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
             let menu = &scoped.menus[s];
             let required = restrictions.as_ref()
                 .and_then(|rules| adverse::requirements(menu, rules));
-            let screen = required.and_then(|row| adverse::reuse(menu, row, bankroll, &scale));
+            let screen = required.and_then(|row| adverse::reuse(menu, row, &basis));
             if let Some(adverse::ResultKind::Project(proof, precision)) = screen {
                 if let Some(value) = precision {
                     tick = Some(match tick { Some(old) => old.min(&value), None => value });
@@ -1817,9 +1830,8 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
                 if let Some(proof) = adverse::witness(menu, added, bankroll, row, budget)? {
                     let precision = added.iter()
                         .filter_map(|column| tick_value(bankroll, &column.unit[0]))
-                        .reduce(|a, b| a.min(&b))
-                        .map(|tick| tick.over(Sign::Pos, &scale));
-                    adverse::remember(menu, row, &pools, &bankroll.numeraire, &scale,
+                        .reduce(|a, b| a.min(&b));
+                    adverse::remember(menu, row, &basis,
                         adverse::ResultKind::Project(proof.clone(), precision.clone()));
                     if let Some(value) = precision {
                         tick = Some(match tick { Some(old) => old.min(&value), None => value });
@@ -1827,7 +1839,7 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
                     projected.push(s, proof);
                     local_cols.truncate(start);
                 } else if !added.is_empty() && added.len() + 1 == menu.alternatives.len() {
-                    adverse::remember(menu, row, &pools, &bankroll.numeraire, &scale,
+                    adverse::remember(menu, row, &basis,
                         adverse::ResultKind::Retain);
                 }
             }
@@ -1938,11 +1950,10 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
         }
     }
     if let Some(tick) = &geometry.tick {
-        let value = tick.over(Sign::Pos, &scale);
-        precision = Some(match precision { Some(old) => old.min(&value), None => value });
+        precision = Some(match precision { Some(old) => old.min(tick), None => tick.clone() });
     }
     let precision = match precision {
-        Some(value) => value,
+        Some(value) => value.over(Sign::Pos, &scale),
         None => Q::one(),
     };
     let classifications = match cut.classifier {
@@ -2137,13 +2148,11 @@ fn compile_geometry(
         let span = spans.entry(scope).or_insert_with(|| NativeSpan {
             range: index..index,
             orders: alternatives.identity(),
-            fixed_accounts: true,
+            grid: scoped.menus[scope].domain.grid_identity(),
+            working: false,
         });
         span.range.end = index + 1;
-        span.fixed_accounts &= match column.source {
-            Source::Menu { alternative, .. } => alternatives[alternative].compiled().is_some(),
-            Source::Working { .. } => false,
-        };
+        span.working |= matches!(column.source, Source::Working { .. });
         budget.check()?;
         for leg in &column.unit {
             if let Some(v) = tick_value(bankroll, leg) {

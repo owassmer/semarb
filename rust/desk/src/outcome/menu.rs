@@ -2323,6 +2323,15 @@ mod tests {
         let first = build(&mut state, &funds);
         assert_eq!(first.menus.len(), 1, "{:?}", first.refusals);
         assert!(first.menus[0].alternatives.len() > 1);
+        use crate::outcome::joint::{FundingState, LawBook, PricingCut};
+        let history = FundingState::default();
+        let bind = |menus: &Scoped, bankroll: &BankrollState| {
+            PricingCut::new(menus, bankroll).maintain(&history)
+                .assemble_bounded(&LawBook::new(&[], &[]), &BTreeMap::new(), None)
+                .unwrap().unwrap()
+        };
+        let initial = bind(&first, &funds);
+        assert!(!initial.columns.is_empty());
         let account_version = state.funding.account(&book.origin, "account").unwrap().clone();
         let outside_version = state.funding.account(&funds.pools[1].origin, "account").unwrap().clone();
         funds.pools[1].available_cash = Q::zero();
@@ -2341,6 +2350,14 @@ mod tests {
         assert!(first.menus[0].alternatives.identity().ptr_eq(&adjusted.menus[0].alternatives.identity()));
         assert!(Arc::ptr_eq(&first.menus[0].inventory, &adjusted.menus[0].inventory));
         let cold = build(&mut MenuState::default(), &funds);
+        let repriced = bind(&adjusted, &funds);
+        assert!(Arc::ptr_eq(&initial.columns, &repriced.columns));
+        assert!(!initial.shares_exposure(&repriced));
+        let rebuilt = PricingCut::new(&cold, &funds)
+            .assemble_bounded(&LawBook::new(&[], &[]), &BTreeMap::new(), None).unwrap().unwrap();
+        assert!(repriced.problem.portfolio_a == rebuilt.problem.portfolio_a);
+        assert!(repriced.problem.portfolio_b == rebuilt.problem.portfolio_b);
+        assert!(repriced.problem.domain == rebuilt.problem.domain);
         assert_eq!(adjusted.menus[0].id, cold.menus[0].id);
         assert_eq!(adjusted.refusals, cold.refusals);
         funds.pools[0].maintenance_floor = Q::zero();
