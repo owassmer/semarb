@@ -514,7 +514,8 @@ impl ChangesReader {
             return Err(VisitError::WriterChanged { expected: run, actual: self.run });
         }
         let reserved = self.reserved();
-        let oldest = reserved.saturating_sub(self.mask + 1);
+        let capacity = self.mask + 1;
+        let oldest = reserved.max(capacity) - capacity;
         if next < oldest {
             return Err(VisitError::Gap(Gap { from: next, to: oldest }));
         }
