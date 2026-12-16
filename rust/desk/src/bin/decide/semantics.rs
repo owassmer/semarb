@@ -2,7 +2,7 @@
 //! the receipt stream. A socket reply is provisional until its exact prefix
 //! matches the independently applied evidence, including sparse tails.
 
-use desk::catalog::{read_frame, write_frame};
+use desk::catalog::{read_frame, write_frame, Documents};
 use reading::semantic::{
     live::{DecisionCensus, SystemOne},
     publication::Publication,
@@ -29,11 +29,18 @@ pub(super) enum Meaning {
 }
 
 impl Meaning {
-    pub(super) fn reconstruct(bodies: reading::corpus::Bodies) -> Result<Self, String> {
+    pub(super) fn reconstruct(documents: &Documents, bodies: reading::corpus::Bodies) -> Result<Self, String> {
         Ok(Self::Reconstruct {
-            reader: Box::new(SystemOne::new(super::SYSTEM_ONE)?.with_bodies(bodies)),
+            reader: Box::new(documents.reader(bodies)?),
             projection: None,
         })
+    }
+
+    pub(super) fn document_pin(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Reconstruct { reader, .. } => reader.document_pin(),
+            Self::Catalog(subscription) => subscription.document_pin,
+        }
     }
 
     pub(super) fn subscribe(tape: &Path) -> Result<Self, String> {
@@ -71,6 +78,7 @@ enum Stage {
 }
 
 pub(super) struct Subscription {
+    document_pin: Option<[u8; 32]>,
     request: SyncSender<(u64, Option<Snapshot>)>,
     response: Receiver<Snapshot>,
     stage: Stage,
@@ -81,7 +89,8 @@ pub(super) struct Subscription {
 
 impl Subscription {
     fn open(tape: &Path) -> Result<Self, String> {
-        let epoch = desk::source_epoch(tape)?;
+        let documents = Documents::at(tape)?;
+        let epoch = documents.epoch(tape)?;
         let path = tape.join("catalog");
         let (request, work) = mpsc::sync_channel::<(u64, Option<Snapshot>)>(1);
         let (result, response) = mpsc::sync_channel(1);
@@ -117,7 +126,7 @@ impl Subscription {
                 }
             })
             .map_err(|e| format!("start semantic reader: {e}"))?;
-        Ok(Self { request, response, stage: Stage::Detached, links: VecDeque::new() })
+        Ok(Self { document_pin: documents.digest(), request, response, stage: Stage::Detached, links: VecDeque::new() })
     }
 
     pub(super) fn observe(&mut self, next: u64, chain: [u8; 32]) {
@@ -267,7 +276,7 @@ pub(super) fn verify_recorded_catalog(
     let socket = UnixListener::bind(tape.join("catalog")).map_err(|e| e.to_string())?;
     let blobs = tape::store::TapeReader::open(tape).map_err(|e| e.to_string())?.blob_store();
     let mut prefix = Follower::attach(ring, Replica::new(Some(blobs.clone()))).map_err(|e| e.to_string())?;
-    let mut book = Book::new(desk::tape_bodies(blobs), desk::source_epoch(tape)?)?;
+    let mut book = Book::open(tape, desk::tape_bodies(blobs))?;
     let final_cut = tally.cut;
     assert!(tally.semantic_next > 1);
     // Ask at the opening receipt. The rest of the recorded evidence

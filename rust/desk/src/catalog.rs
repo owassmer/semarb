@@ -38,6 +38,9 @@ pub fn read_frame(stream: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+mod documents;
+pub use documents::Documents;
+
 pub type Reply = Box<dyn FnOnce() -> CatalogReply + Send>;
 
 pub struct Book {
@@ -56,13 +59,15 @@ pub struct Book {
 }
 
 impl Book {
-    pub fn new(bodies: reading::corpus::Bodies, epoch: [u8; 32]) -> Result<Self, String> {
+    pub fn open(tape: &std::path::Path, bodies: reading::corpus::Bodies) -> Result<Self, String> {
+        let documents = Documents::at(tape)?;
+        let epoch = documents.epoch(tape)?;
         use std::io::Read;
         let mut generation = [0; 32];
         std::fs::File::open("/dev/urandom")
             .and_then(|mut file| file.read_exact(&mut generation))
             .map_err(|error| format!("semantic publisher generation: {error}"))?;
-        let mut one = SystemOne::new("decide")?.with_bodies(bodies);
+        let mut one = documents.reader(bodies)?;
         let kept = Publication::start(&mut one)?;
         Ok(Self {
             epoch,
@@ -75,6 +80,10 @@ impl Book {
             latest: BTreeMap::new(),
             by_cut: BTreeMap::new(),
         })
+    }
+
+    pub fn epoch(&self) -> [u8; 32] {
+        self.epoch
     }
 
     /// Coverage already served, including any verified sparse tail.
@@ -260,7 +269,7 @@ mod tests {
         let mut reader = TapeReader::open(&tape)?;
         let mut fold = intake::bus::Publisher::new(Fold::exact_with_blob_store(reader.blob_store()));
         let epoch = crate::source_epoch(&tape)?;
-        let mut book = Book::new(crate::tape_bodies(reader.blob_store()), epoch)?;
+        let mut book = Book::open(&tape, crate::tape_bodies(reader.blob_store()))?;
         let all = CatalogRequest::Factors { claims: Vec::new(), at_least: 1 };
         assert!(book.answer(&all, 0, fold.chain()).is_err());
         let mut attached = None;
@@ -281,7 +290,7 @@ mod tests {
         let mut subscriber = attached.ok_or("empty recording")?;
         assert_eq!(subscriber.publication().delta().revision, subscriber.cursor().revision);
         assert_eq!(subscriber.cursor().revision, 0);
-        let mut restarted = Book::new(crate::tape_bodies(reader.blob_store()), epoch)?;
+        let mut restarted = Book::open(&tape, crate::tape_bodies(reader.blob_store()))?;
         let stale = CatalogRequest::FactorsSince { from: subscriber.cursor(), at_least: fold.taken() };
         assert!(restarted.answer(&stale, fold.taken(), fold.chain()).is_err());
         let cut = fold.taken();
@@ -356,6 +365,21 @@ mod tests {
         assert_eq!(cursor.next, cut);
         let component = relation_of(&relation, &form)?;
         assert_eq!(component.claims.len(), 6);
+        // The exact same receipt chain must not accept a projection
+        // generated with a different native document edition.
+        let root = tape.join("system-one");
+        std::fs::create_dir(&root)?;
+        assert!(Documents::at(&tape).is_err());
+        let manifest = root.join("manifest.json");
+        std::fs::write(&manifest, b"{}")?;
+        let other = Documents::at(&tape)?;
+        assert_ne!(other.epoch(&tape)?, epoch);
+        let full = book.answer(&all, cut, chain)?;
+        assert!(Subscriber::attach(&full, other.epoch(&tape)?, cut, chain).is_err());
+        assert!(other.reader(crate::tape_bodies(reader.blob_store())).is_err());
+        std::fs::write(&manifest, b"not a document index")?;
+        assert_ne!(Documents::at(&tape)?.epoch(&tape)?, other.epoch(&tape)?);
+        assert!(Book::open(&tape, crate::tape_bodies(reader.blob_store())).is_err());
         std::fs::remove_dir_all(tape)?;
         Ok(())
     }

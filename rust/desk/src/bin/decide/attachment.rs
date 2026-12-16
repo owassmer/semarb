@@ -147,7 +147,7 @@ impl Storage {
         Ok(Self {
             tape: tape.to_owned(),
             store: BlobStore::new(directory),
-            epoch: desk::source_epoch(tape)?,
+            epoch: desk::catalog::Documents::at(tape)?.epoch(tape)?,
             code,
         })
     }

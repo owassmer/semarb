@@ -1773,8 +1773,17 @@ struct Tally {
 }
 
 impl Tally {
+    fn for_tape(tape: &Path, bodies: reading::corpus::Bodies) -> Result<Self, String> {
+        let documents = desk::catalog::Documents::at(tape)?;
+        Self::new(Meaning::reconstruct(&documents, bodies)?)
+    }
+
+    #[cfg(test)]
     fn reconstruct(bodies: reading::corpus::Bodies) -> Result<Self, String> {
-        Self::new(Meaning::reconstruct(bodies)?)
+        Self::new(Meaning::Reconstruct {
+            reader: Box::new(reading::semantic::native::open("decide", bodies, None)?),
+            projection: None,
+        })
     }
 
     fn new(meaning: Meaning) -> Result<Self, String> {
@@ -1914,11 +1923,16 @@ impl Tally {
         h.update(self.prediction.fills.digest());
         h.update(self.prediction.rewards.digest());
         h.update(self.sleeves.digest());
+        if let Some(pin) = self.meaning.document_pin() {
+            h.update(b"semarb/system-one/documents/v1");
+            h.update(pin);
+        }
         h.finalize().into()
     }
 
-    fn census(census: &reading::semantic::live::DecisionCensus) -> Value {
+    fn census(census: &reading::semantic::live::DecisionCensus, pin: Option<[u8; 32]>) -> Value {
         json!({
+            "document_manifest_sha256": pin.map(|id| hex(&id)),
             "listings": census.listings,
             "unread": census.unread,
             "determinations": census.determinations,
@@ -1942,13 +1956,14 @@ impl Tally {
     ) -> Result<EvidenceRef<'a>, String> {
         let digest = self.evidence_digest();
         let before = Instant::now();
+        let pin = self.meaning.document_pin();
         let (publication, census) = self.meaning.read(self.semantic_next)?;
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
             eprintln!("meaning {}", json!({
                 "cut": self.cut, "seconds": before.elapsed().as_secs_f64(), "work": publication.profile(),
             }));
         }
-        let census = Self::census(census);
+        let census = Self::census(census, pin);
         let lowered = publication.snapshot();
         Ok(EvidenceRef {
             cursor: None,
@@ -1977,8 +1992,9 @@ impl Tally {
     /// Owned snapshot of evidence (used by `replay()` when a recorded decision cites an earlier cut).
     fn evidence(&mut self) -> Result<Evidence, String> {
         let digest = self.evidence_digest();
+        let pin = self.meaning.document_pin();
         let (publication, census) = self.meaning.read(self.semantic_next)?;
-        let census = Self::census(census);
+        let census = Self::census(census, pin);
         let lowered = Arc::clone(publication.snapshot());
         Ok(Evidence {
             cut: self.cut,
@@ -1997,9 +2013,6 @@ impl Tally {
         })
     }
 }
-
-/// The version System One's statements name in the decider.
-const SYSTEM_ONE: &str = "decide";
 
 /// Serialize the priced record by reference directly into the lane buffer.
 /// Keep canonical map order for byte-identical decision receipts.
@@ -2879,7 +2892,7 @@ fn learn(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         .map(|s| s.parse::<u64>().map_err(|_| "invalid final record"))
         .transpose()?;
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
-    let mut tally = Tally::reconstruct(desk::tape_bodies(reader.blob_store()))?;
+    let mut tally = Tally::for_tape(&tape, desk::tape_bodies(reader.blob_store()))?;
     if let Some(path) = fields.remove("--state") {
         apply_seed_evidence(&mut tally, &load_seed_evidence(Path::new(&path))?)?;
     }
@@ -2957,7 +2970,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(reader.blob_store())));
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    let mut tally = Tally::reconstruct(desk::tape_bodies(reader.blob_store()))?;
+    let mut tally = Tally::for_tape(&tape, desk::tape_bodies(reader.blob_store()))?;
     if let Some(p) = &state_path {
         if p.exists() {
             let seed = load_seed_evidence(p)?;
@@ -3273,7 +3286,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(reader.blob_store())));
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
-    let mut tally = Tally::reconstruct(desk::tape_bodies(reader.blob_store()))?;
+    let mut tally = Tally::for_tape(&tape, desk::tape_bodies(reader.blob_store()))?;
     if let Some(Some(expected_seed)) = &cited_seed {
         let seed_file = state_path
             .as_ref()
@@ -3642,7 +3655,7 @@ mod tests {
         }
         if use_catalog && gap_before.is_none() {
             let rebuild = |seed: Option<SeedEvidence>, full_observations| -> Result<SeedEvidence, String> {
-                let mut restored = Tally::reconstruct(desk::tape_bodies(blobs.clone()))?;
+                let mut restored = Tally::for_tape(dir, desk::tape_bodies(blobs.clone()))?;
                 restored.checkpoint = seed.map(|seed| Checkpoint {
                     path: dir.join("state.json"),
                     seed,
@@ -3725,7 +3738,7 @@ mod tests {
             append(true, &mut store)?;
             store.flush().map_err(|e| e.to_string())?;
             assert_eq!(first.digest, rebuild(None, true)?.digest);
-            let mut partial = Tally::reconstruct(desk::tape_bodies(blobs.clone()))?;
+            let mut partial = Tally::for_tape(dir, desk::tape_bodies(blobs.clone()))?;
             let mut held = [0; 32];
             let prefix = advance_replica_forward(
                 dir, Replica::new(Some(blobs.clone())), inc_seq, &mut partial, &mut held,
@@ -3741,7 +3754,7 @@ mod tests {
         let mut tally = if use_catalog {
             Tally::new(Meaning::subscribe(dir)?)?
         } else {
-            Tally::reconstruct(desk::tape_bodies(blobs.clone()))?
+            Tally::for_tape(dir, desk::tape_bodies(blobs.clone()))?
         };
         let replica = if let Some(target) = gap_before {
             let mut repaired_chain = [0; 32];
