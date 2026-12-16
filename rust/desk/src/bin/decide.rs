@@ -1053,9 +1053,14 @@ fn prepare_at(
                 }
                 // No replacement was certified. Leave the existing policy on
                 // its original custody sequence, witnesses and absolute expiry.
-                if decision.timed_out && requests.is_empty() && record["acts"] == json!([])
-                    && Sleeve::ALL.iter().all(|&s| sleeves.is_active(s))
-                {
+                let halted = Sleeve::ALL.into_iter().filter(|&s| !sleeves.is_active(s)).collect::<Vec<_>>();
+                let interrupted = decision.timed_out && requests.is_empty() && record["acts"] == json!([]);
+                let retained_policy = if interrupted && !halted.is_empty() {
+                    sleeves.retained_policy()
+                } else {
+                    None
+                };
+                if interrupted && (halted.is_empty() || retained_policy.is_some()) {
                     record["retain_grant"] = json!(true);
                 }
                 record["evidence"] = ev_obj;
@@ -1098,12 +1103,11 @@ fn prepare_at(
                     "realized_cash_changes": realized_cash,
                     "open_lots": sleeves.open_lots.values().map(VecDeque::len).sum::<usize>(),
                     "pending_orders": sleeves.pending_orders.len(),
-                    "halted": Sleeve::ALL
-                        .iter()
-                        .filter(|&&s| !sleeves.is_active(s))
-                        .map(|s| s.name())
-                        .collect::<Vec<_>>(),
+                    "halted": halted,
                 });
+                if let Some((seq, clients)) = retained_policy {
+                    record["sleeves"]["retained_policy"] = json!({"seq": seq, "clients": clients});
+                }
                 record["zstar"] = json!({
                     "laws": zstar_law_count,
                 });
@@ -1759,6 +1763,7 @@ struct Checkpoint {
 /// paired with the local ledger. A market-only read reuses the same fence.
 struct Tally {
     reset_market: bool,
+    policy_run: Option<(u64, u64)>,
     meaning: Meaning,
     semantic_next: u64,
     prediction: prediction::State,
@@ -1791,6 +1796,7 @@ impl Tally {
     fn new(meaning: Meaning) -> Result<Self, String> {
         Ok(Self {
             reset_market: true,
+            policy_run: None,
             meaning,
             semantic_next: 0,
             prediction: prediction::State::new()?,
@@ -1912,8 +1918,13 @@ impl Tally {
             self.first_ns = step.stamp.wall_ns;
         }
         self.through_ns = self.through_ns.max(step.stamp.wall_ns);
+        if let intake::bus::Receipt::Began { run_id, .. } = receipt {
+            self.policy_run = Some((step.cut, *run_id));
+        } else if matches!(receipt, intake::bus::Receipt::Stopped { .. }) {
+            self.policy_run = None;
+        }
+        self.sleeves.observe_receipt(receipt, step.cut, self.policy_run)?;
         self.prediction.apply(receipt, view, step)?;
-        self.sleeves.observe_receipt(receipt)?;
         self.sleeves.observe_step(&view.view, step);
         self.cut = self.prediction.next();
         Ok(())
@@ -5148,6 +5159,14 @@ mod tests {
             let mut folded = Folded::default();
             let usd = Asset::of(Name::of(b"asset", b"USD"));
             let receipt = intake::bus::Receipt::OrderOutcome;
+            let owner = intake::execution::PolicyOwner { tape: [1; 32], epoch: 0, run: 1 };
+            let mut cursor = intake::execution::PolicyCursor::new(owner.clone());
+            let began = intake::bus::Receipt::Began {
+                run_id: owner.run, monotonic_clock: "test".into(), binary_sha256: [1; 32],
+            };
+            let first = make_outcome(0, vec![]);
+            folded.view.advance(first.cut, first.stamp);
+            tally.step(&began, &folded, &first)?;
             // Feed 38 LipQuoting orders that each get filled at $0.50 and settle at $0
             // (`-0.50` unit-notional return each), halting LipQuoting via the mixture test.
             for i in 0..38u64 {
@@ -5170,16 +5189,32 @@ mod tests {
                     limit: 0.50,
                     predicted_return: 0.05,
                 };
-                let cut = i * 4;
+                let cut = 1 + i * 5;
+                let payload = json!({
+                    "cut": cut, "orders": [cid], "order_attribution": [order],
+                    "issuance": Issuance { cursor: cursor.clone(), content: [1; 32] },
+                    "acts": [{"column": 0, "kind":"PassiveQuote"}],
+                    "authorizations": [{"alternative":0, "client_order_id":cid, "pin":[order.origin, order.listing]}]
+                }).to_string().into_bytes();
+                let digest = tape::blob::sha256_bytes(&payload);
                 let policy = intake::bus::Receipt::of(&Record::EconomicDecision {
                     cut: tape::record::Seq(cut),
                     schema: ECONOMIC_INLINE_SCHEMA,
-                    payload: json!({"cut": cut, "order_attribution": [order]}).to_string().into_bytes(),
+                    payload,
                 });
                 let publication = make_outcome(cut, vec![]);
                 folded.view.record_decision_receipt(cut, cut);
                 folded.view.advance(cut, publication.stamp);
                 tally.step(&policy, &folded, &publication)?;
+                let grant = intake::execution::GrantReady {
+                    binding: intake::execution::PolicyBinding::successor(&owner, cursor.policy(), digest)?,
+                    seq: cut, through: cut + 1, orders: 1,
+                    ready: vec![cid.clone()], failed: BTreeMap::new(),
+                };
+                cursor.commit(cut, digest, false)?;
+                let activation = make_outcome(cut + 1, vec![]);
+                folded.view.advance(activation.cut, activation.stamp);
+                tally.step(&intake::bus::Receipt::of(&grant.activation()?), &folded, &activation)?;
                 assert!(tally.sleeves.pending_orders.is_empty());
                 let submitted = Event::OrderSubmitted {
                     origin: "polymarket-us".into(),
@@ -5194,11 +5229,11 @@ mod tests {
                     body_bytes: 0,
                     governing_term_sources: Vec::new(),
                 };
-                let intent = make_outcome(cut + 1, vec![submitted]);
+                let intent = make_outcome(cut + 2, vec![submitted]);
                 folded.apply(intent.cut, intent.stamp, &intent.events[0]);
                 tally.step(&intake::bus::Receipt::OrderIntent, &folded, &intent)?;
                 assert_eq!(tally.sleeves.pending_orders.len(), 1);
-                let buy_cut = cut + 2;
+                let buy_cut = cut + 3;
                 let buy_events = vec![
                     Event::OrderState {
                         origin: "polymarket-us".into(),
@@ -5235,7 +5270,7 @@ mod tests {
                 }
                 tally.step(&receipt, &folded, &buy_step)?;
 
-                let settle_cut = cut + 3;
+                let settle_cut = cut + 4;
                 let settle_ev = Event::Determination {
                     listing,
                     value: Q::zero(),

@@ -36,6 +36,7 @@ use view::release::Bulletin;
 use view::{Folded, Op, Transition, View};
 
 use crate::book_lane::Prepared;
+use crate::execution::{Issuance, PolicyCursor, ACTIVATION_KIND, VERIFIER_CHANNEL, VERIFIER_ORIGIN};
 use crate::fold::{apply_recorded, Fold, FoldOutcome, LatencyRow, RequestWitness, Route};
 use crate::{ReportablePrint, TradeDelivery};
 
@@ -61,10 +62,14 @@ pub enum Receipt {
     OrderIntent,
     OrderOutcome,
     Forecast,
+    /// Explicit withdrawal, including archived (non-trading) witnesses.
     EconomicDecision,
-    /// Attribution of the current publication. Only the desk interprets it.
-    /// A decision with no attributed orders supersedes it just as a new quote does.
-    AttributedDecision { orders: String },
+    /// Nonempty replacement pending a matching custody activation.
+    StagedDecision { digest: [u8; 32], clients: Vec<String>, orders: String, cursor: Box<PolicyCursor> },
+    RetainedDecision,
+    GrantActivation { payload: Vec<u8> },
+    /// Propagate malformed bytes to the terminal verifier without changing authority.
+    RejectedDecision { payload: Vec<u8> },
     Word,
     Stopped {
         reason: String,
@@ -83,6 +88,14 @@ impl Receipt {
                 monotonic_clock: monotonic_clock.clone(),
                 binary_sha256: *binary_sha256,
             },
+            Record::Frame { origin, channel, stream_id, account, direction, kind: ACTIVATION_KIND, payload }
+                if origin == VERIFIER_ORIGIN && channel == VERIFIER_CHANNEL => {
+                if *stream_id == 0 && account.is_empty() && *direction == Direction::In {
+                    Receipt::GrantActivation { payload: payload.clone() }
+                } else {
+                    Receipt::RejectedDecision { payload: payload.clone() }
+                }
+            }
             Record::Frame {
                 stream_id,
                 origin,
@@ -105,17 +118,45 @@ impl Receipt {
             Record::EconomicDecision { schema: tape::record::ECONOMIC_INLINE_SCHEMA, payload, .. } => {
                 #[derive(serde::Deserialize)]
                 struct Policy<'a> {
+                    #[serde(default)]
+                    retain_grant: bool,
+                    orders: Option<Vec<String>>,
+                    issuance: Option<Issuance>,
                     #[serde(borrow)]
                     order_attribution: Option<&'a serde_json::value::RawValue>,
+                    #[serde(borrow)]
+                    acts: Option<&'a serde_json::value::RawValue>,
+                    #[serde(borrow)]
+                    authorizations: Option<&'a serde_json::value::RawValue>,
                 }
-                match serde_json::from_slice::<Policy<'_>>(payload) {
-                    Ok(Policy { order_attribution: Some(orders) }) => Receipt::AttributedDecision {
-                        orders: orders.get().to_owned(),
-                    },
-                    Ok(Policy { order_attribution: None }) | Err(_) => Receipt::EconomicDecision,
+                let rejected = || Receipt::RejectedDecision { payload: payload.clone() };
+                let Ok(policy) = serde_json::from_slice::<Policy<'_>>(payload) else { return rejected() };
+                let Policy { retain_grant, orders, issuance, order_attribution, acts, authorizations } = policy;
+                match (orders, issuance, acts, authorizations) {
+                    (None, None, None, None) if !retain_grant && order_attribution.is_none() => Receipt::EconomicDecision,
+                    (Some(clients), Some(issuance), Some(acts), Some(grants)) => {
+                        if clients.is_empty() {
+                            let empty = |rows: &serde_json::value::RawValue|
+                                matches!(serde_json::from_str::<Vec<serde::de::IgnoredAny>>(rows.get()), Ok(v) if v.is_empty());
+                            if !empty(grants) || !empty(acts) || order_attribution.is_some_and(|a| !empty(a)) {
+                                return rejected();
+                            }
+                            return if retain_grant { Receipt::RetainedDecision } else { Receipt::EconomicDecision };
+                        }
+                        if retain_grant { return rejected(); }
+                        // Preserve the exact attribution and the map from native IDs
+                        // to act kinds. No desk estimates enter intake's fold.
+                        let Ok(orders) = serde_json::to_string(&(order_attribution, acts, grants)) else { return rejected() };
+                        Receipt::StagedDecision {
+                            digest: tape::blob::sha256_bytes(payload), clients,
+                            cursor: Box::new(issuance.cursor), orders,
+                        }
+                    }
+                    _ => rejected(),
                 }
             }
-            Record::EconomicDecision { .. } => Receipt::EconomicDecision,
+            Record::EconomicDecision { schema: tape::record::ECONOMIC_BLOB_SCHEMA, .. } => Receipt::EconomicDecision,
+            Record::EconomicDecision { payload, .. } => Receipt::RejectedDecision { payload: payload.clone() },
             Record::Word { .. } => Receipt::Word,
             Record::Stopped { reason } => Receipt::Stopped {
                 reason: reason.clone(),
@@ -271,9 +312,23 @@ impl Encoded for Receipt {
                 out.push(7);
                 reason.encode(out);
             }
-            Receipt::AttributedDecision { orders } => {
+            Receipt::StagedDecision { digest, clients, orders, cursor } => {
                 out.push(8);
+                digest.encode(out);
+                clients.encode(out);
                 orders.encode(out);
+                cursor.encode(out);
+            }
+            Receipt::RetainedDecision => {
+                out.push(9);
+            }
+            Receipt::GrantActivation { payload } => {
+                out.push(10);
+                payload.encode(out);
+            }
+            Receipt::RejectedDecision { payload } => {
+                out.push(11);
+                payload.encode(out);
             }
         }
     }
@@ -309,8 +364,18 @@ impl Encoded for Receipt {
             7 => Receipt::Stopped {
                 reason: Encoded::decode(input)?,
             },
-            8 => Receipt::AttributedDecision {
+            8 => Receipt::StagedDecision {
+                digest: Encoded::decode(input)?,
+                clients: Encoded::decode(input)?,
                 orders: Encoded::decode(input)?,
+                cursor: Encoded::decode(input)?,
+            },
+            9 => Receipt::RetainedDecision,
+            10 => Receipt::GrantActivation {
+                payload: Encoded::decode(input)?,
+            },
+            11 => Receipt::RejectedDecision {
+                payload: Encoded::decode(input)?,
             },
             _ => return Err(Malformed { reading: "Receipt" }),
         })
@@ -325,7 +390,10 @@ impl Encoded for Receipt {
             | Receipt::OrderOutcome
             | Receipt::Forecast
             | Receipt::EconomicDecision
-            | Receipt::AttributedDecision { .. }
+            | Receipt::StagedDecision { .. }
+            | Receipt::RetainedDecision
+            | Receipt::GrantActivation { .. }
+            | Receipt::RejectedDecision { .. }
             | Receipt::Word
             | Receipt::Stopped { .. } => {}
         };
@@ -353,8 +421,18 @@ impl Encoded for Receipt {
                 (7, "Stopped", vec![
                     ("reason", variant_field(|r: Receipt| if let Receipt::Stopped { reason } = r { Some(reason) } else { None })),
                 ]),
-                (8, "AttributedDecision", vec![
-                    ("orders", variant_field(|r: Receipt| if let Receipt::AttributedDecision { orders } = r { Some(orders) } else { None })),
+                (8, "StagedDecision", vec![
+                    ("digest", variant_field(|r: Receipt| if let Receipt::StagedDecision { digest, .. } = r { Some(digest) } else { None })),
+                    ("clients", variant_field(|r: Receipt| if let Receipt::StagedDecision { clients, .. } = r { Some(clients) } else { None })),
+                    ("orders", variant_field(|r: Receipt| if let Receipt::StagedDecision { orders, .. } = r { Some(orders) } else { None })),
+                    ("cursor", variant_field(|r: Receipt| if let Receipt::StagedDecision { cursor, .. } = r { Some(cursor) } else { None })),
+                ]),
+                (9, "RetainedDecision", Vec::new()),
+                (10, "GrantActivation", vec![
+                    ("payload", variant_field(|r: Receipt| if let Receipt::GrantActivation { payload } = r { Some(payload) } else { None })),
+                ]),
+                (11, "RejectedDecision", vec![
+                    ("payload", variant_field(|r: Receipt| if let Receipt::RejectedDecision { payload } = r { Some(payload) } else { None })),
                 ]),
             ],
         );
@@ -1199,6 +1277,9 @@ fn publish_step(
     receipt: Receipt,
     outcome: FoldOutcome,
 ) -> io::Result<Arc<Published>> {
+    if matches!(receipt, Receipt::RejectedDecision { .. }) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed decision receipt"));
+    }
     let step = Step::of(receipt, outcome);
     // The chain runs over every step from the tape's first, on the ring or not.
     bytes.clear();
@@ -1379,6 +1460,9 @@ impl Replica {
     /// follower that holds the state and reads nothing else of a step (a checkpoints' replica).
     pub fn advance(&mut self, step: &Step) -> Result<(), Diverged> {
         let Transition { cut, stamp, ops } = &step.transition;
+        if matches!(step.receipt, Receipt::RejectedDecision { .. }) {
+            return Err(Diverged::Source { cut: *cut, reason: "malformed decision receipt".into() });
+        }
         if *cut < self.next {
             return Err(Diverged::OutOfOrder {
                 held: self.next,
@@ -1405,6 +1489,9 @@ impl Replica {
 
     pub fn apply(&mut self, step: &Step) -> Result<FoldOutcome, Diverged> {
         let Transition { cut, stamp, ops } = &step.transition;
+        if matches!(step.receipt, Receipt::RejectedDecision { .. }) {
+            return Err(Diverged::Source { cut: *cut, reason: "malformed decision receipt".into() });
+        }
         // A tape whose market segments were pruned has holes, and the publisher's fold steps
         // over them; a replica follows it across. What it cannot do is go back.
         if *cut < self.next {

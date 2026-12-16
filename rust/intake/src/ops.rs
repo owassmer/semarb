@@ -242,6 +242,10 @@ impl Counted {
             channels,
         } = count;
         let channel = match receipt {
+            Receipt::GrantActivation { .. } => {
+                let key = (crate::execution::VERIFIER_ORIGIN.to_owned(), crate::execution::VERIFIER_CHANNEL.to_owned());
+                channels.get(&key).map(|stats| (key, stats.clone()))
+            }
             Receipt::Frame { origin, channel, .. } => {
                 let key = (origin.clone(), channel.clone());
                 channels.get(&key).map(|stats| (key, stats.clone()))
@@ -251,7 +255,9 @@ impl Counted {
             | Receipt::OrderOutcome
             | Receipt::Forecast
             | Receipt::EconomicDecision
-            | Receipt::AttributedDecision { .. }
+            | Receipt::StagedDecision { .. }
+            | Receipt::RetainedDecision
+            | Receipt::RejectedDecision { .. }
             | Receipt::Word
             | Receipt::Stopped { .. } => None,
         };
