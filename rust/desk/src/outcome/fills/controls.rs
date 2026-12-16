@@ -335,9 +335,10 @@ fn only_selected_stream_coverage_survives_attach_and_shadow_retirement() {
             extent: BookExtent::Full,
         }],
     };
-    let initial = model.digest();
+    // The step is an observation of the print flow; the windows are untouched.
+    let initial = model.activity.digest();
     model.transition_books(&view, &retire(31));
-    assert_eq!(model.digest(), initial);
+    assert_eq!(model.activity.digest(), initial);
     assert_eq!(model.activity.span(&name, &index), span);
 
     let next = |receipt, monotonic_ns| Made {
