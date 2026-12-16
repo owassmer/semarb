@@ -378,9 +378,6 @@ impl std::io::Read for Stamped {
         use std::mem::{size_of_val, MaybeUninit};
         use std::os::fd::AsRawFd;
 
-        if let Some(cursor) = &mut self.tx {
-            cursor.collect(&self.stream)?;
-        }
         let mut part = libc::iovec {
             iov_base: into.as_mut_ptr().cast(),
             iov_len: into.len(),
@@ -397,6 +394,18 @@ impl std::io::Read for Stamped {
         // SAFETY: `message` names one writable buffer of `into.len()` bytes and one writable
         // control buffer of the length stated, both alive for the call.
         let got = unsafe { libc::recvmsg(self.stream.as_raw_fd(), &mut message, 0) };
+        // Drain after recvmsg. A reply can race the initial read syscall,
+        // but its causative transmission must precede the received bytes.
+        // Missing timing evidence cannot revoke an actual response.
+        let read_error = (got < 0).then(io::Error::last_os_error);
+        if let Some(cursor) = &mut self.tx {
+            if let Err(error) = cursor.collect(&self.stream) {
+                eprintln!("order TCP timestamp unavailable: {error}");
+            }
+        }
+        if let Some(error) = read_error {
+            return Err(error);
+        }
         let Ok(count) = usize::try_from(got) else {
             return Err(io::Error::last_os_error());
         };

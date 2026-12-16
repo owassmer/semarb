@@ -12,6 +12,7 @@ use std::{
 
 pub(super) struct Cursor {
     cookie: u64,
+    base: u64,
     pub sent: u64,
     pending: BTreeMap<u32, Weak<Times>>,
 }
@@ -32,27 +33,38 @@ impl Cursor {
             | libc::SOF_TIMESTAMPING_OPT_TSONLY | libc::SOF_TIMESTAMPING_OPT_TX_SWHW
             | libc::SOF_TIMESTAMPING_TX_SOFTWARE | libc::SOF_TIMESTAMPING_SOFTWARE
             | libc::SOF_TIMESTAMPING_TX_HARDWARE | libc::SOF_TIMESTAMPING_RAW_HARDWARE;
-        // Legacy OPT_ID starts at snd_una. It identifies exactly the same
-        // bytes as OPT_ID_TCP only if all preceding data is acknowledged.
-        // This stream is exclusively borrowed throughout setup.
-        let mut queued: libc::c_int = 0;
-        // SAFETY: TIOCOUTQ writes one int to the supplied location.
-        let rc = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &mut queued) };
-        let flags = if rc == 0 && queued == 0 {
-            flags
-        } else {
-            flags | libc::SOF_TIMESTAMPING_OPT_ID_TCP
+        // OPT_ID starts at snd_una. The socket has one writer. During
+        // setup only acknowledgements can change the outstanding prefix.
+        // Bracket the opt-in so even a final TLS flight is counted exactly.
+        let outstanding = || -> io::Result<u64> {
+            let mut queued: libc::c_int = 0;
+            // SAFETY: TIOCOUTQ writes one int to the supplied location.
+            if unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &mut queued) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            u64::try_from(queued).map_err(|_| io::Error::other("invalid TCP write queue"))
         };
-        // SAFETY: flags has the kernel's unsigned int representation.
-        let rc = unsafe {
-            libc::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_TIMESTAMPING,
-                std::ptr::from_ref(&flags).cast(),
-                libc::socklen_t::try_from(size_of_val(&flags)).expect("timestamp flags size"))
+        let configure = |mask: libc::c_uint| -> io::Result<()> {
+            // SAFETY: mask has the kernel's unsigned int representation.
+            let rc = unsafe {
+                libc::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_TIMESTAMPING,
+                    std::ptr::from_ref(&mask).cast(),
+                    libc::socklen_t::try_from(size_of_val(&mask)).expect("timestamp flags size"))
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
         };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self { cookie, sent: 0, pending: BTreeMap::new() })
+        let base = loop {
+            let before = outstanding()?;
+            configure(flags)?;
+            if outstanding()? == before {
+                break before;
+            }
+            configure(0)?;
+        };
+        Ok(Self { cookie, base, sent: 0, pending: BTreeMap::new() })
     }
 
     pub(super) fn bind(&mut self, first: u64, probe: &mut WriteProbe) {
@@ -64,7 +76,7 @@ impl Cursor {
             software_wall_ns: None, hardware_raw_ns: None };
         let times = Arc::new(Times::default());
         // Never alias an old kernel ID after rollover.
-        if let Ok(id) = u32::try_from(last) {
+        if let Ok(id) = u32::try_from(self.base.saturating_add(last)) {
             self.pending.insert(id, Arc::downgrade(&times));
         } else {
             self.pending.clear();
