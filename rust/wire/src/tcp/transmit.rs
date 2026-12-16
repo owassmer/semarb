@@ -76,7 +76,7 @@ impl Cursor {
             software_wall_ns: None, hardware_raw_ns: None };
         let times = Arc::new(Times::default());
         // Never alias an old kernel ID after rollover.
-        if let Ok(id) = u32::try_from(self.base.saturating_add(last)) {
+        if let Ok(id) = u32::try_from(u128::from(self.base) + u128::from(last)) {
             self.pending.insert(id, Arc::downgrade(&times));
         } else {
             self.pending.clear();
