@@ -3482,26 +3482,13 @@ impl SystemOne {
                 .collect(),
             None => BTreeSet::new(),
         };
-        // Only a slot whose fields are all strikes can restate one, and only there are the
-        // siblings' fills read for digits: a family no strike explains costs one look per slot.
-        let mut restates: Vec<bool> = family
-            .choices()
-            .iter()
-            .map(|fields| !fields.is_empty() && fields.keys().all(|f| strikes.contains(f)))
-            .collect();
-        if restates.iter().any(|r| *r) {
-            for id in family.ids() {
-                let (Some(fills), Some(text)) = (family.fills(id), family.text(id)) else {
-                    continue;
-                };
-                for (writes, fill) in restates.iter_mut().zip(fills) {
-                    if *writes && !tokens(&text[fill.clone()]).iter().any(|t| t.numeric) {
-                        *writes = false;
-                    }
-                }
-            }
-        }
-        restates.iter().map(|r| !r).collect()
+        // A strike slot must have only strike fields and a numeric token
+        // in every aligned fill, including those added before it was a strike.
+        family.choices().iter().zip(family.nonnumeric())
+            .map(|(fields, missing)| {
+                *missing != 0 || fields.is_empty() || fields.keys().any(|f| !strikes.contains(f))
+            })
+            .collect()
     }
 
     /// The clauses of those of `members` whose verbatim observation the text family under `key`

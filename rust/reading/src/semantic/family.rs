@@ -389,6 +389,9 @@ pub struct Family<M, F, V> {
     slots: Vec<(usize, usize)>,
     /// For each slot, its pairing with each declared field.
     pairings: Vec<Pairings<F, V>>,
+    /// For each slot, how many aligned fills lack a numeric token. This
+    /// statistic never participates in alignment or field compatibility.
+    nonnumeric: Vec<usize>,
 }
 
 impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
@@ -399,6 +402,7 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
             differences: BTreeMap::new(),
             slots: Vec::new(),
             pairings: Vec::new(),
+            nonnumeric: Vec::new(),
         }
     }
 
@@ -451,6 +455,10 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
     /// candidate and is not listed.
     pub fn choices(&self) -> Vec<BTreeMap<F, usize>> {
         self.pairings.iter().map(choice).collect()
+    }
+
+    pub(super) fn nonnumeric(&self) -> &[usize] {
+        &self.nonnumeric
     }
 
     /// How many members the family holds.
@@ -592,6 +600,7 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
             self.differences.clear();
             self.slots.clear();
             self.pairings.clear();
+            self.nonnumeric.clear();
             return Ok(Some(FamilyDelta {
                 template: TemplateChange::Gone,
                 fills: gone,
@@ -619,6 +628,11 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
         // The slots stand, and so does every other member's fill of them; only the pairings are
         // derived again without it, since a field it alone ruled out is compatible again.
         let before = self.choices();
+        for (n, range) in self.nonnumeric.iter_mut().zip(&held.fills) {
+            if !tokens(&held.text[range.clone()]).iter().any(|t| t.numeric) {
+                *n = n.checked_sub(1).ok_or("missing nonnumeric fill")?;
+            }
+        }
         self.repair()?;
         Ok(Some(FamilyDelta {
             template: TemplateChange::Same,
@@ -645,6 +659,9 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
             .iter()
             .map(|&slot| fill(&matches, &own, slot))
             .collect();
+        for (n, range) in self.nonnumeric.iter_mut().zip(&held.fills) {
+            *n += usize::from(!tokens(&held.text[range.clone()]).iter().any(|t| t.numeric));
+        }
         pair_member(&mut self.pairings, held)?;
         Ok(Some(held.fills.clone()))
     }
@@ -664,6 +681,7 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
     /// whole family is stated.
     fn refill(&mut self) -> Result<FamilyDelta<M, F>, String> {
         self.pairings = self.slots.iter().map(|_| BTreeMap::new()).collect();
+        self.nonnumeric = vec![0; self.slots.len()];
         let ids: Vec<M> = self.members.keys().cloned().collect();
         for id in &ids {
             self.fill_one(id)?;
@@ -723,14 +741,14 @@ impl<K: Ord + Clone, M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Families<K,
     pub fn add(&mut self, key: K, member: Member<M, F, V>) -> Result<FamilyDelta<M, F>, String> {
         let cells = self.cells;
         let family = self.families.entry(key).or_insert_with(Family::new);
+        if !family.members.contains_key(&member.id) {
+            return family.arrive(member, cells);
+        }
         let template = family.template();
         let before = family.choices();
         let id = member.id.clone();
-        let left = family.depart(&id, cells)?;
-        let arrived = family.arrive(member, cells)?;
-        if left.is_none() {
-            return Ok(arrived);
-        }
+        family.depart(&id, cells)?.ok_or("the family does not hold this member")?;
+        family.arrive(member, cells)?;
         if family.template() != template {
             return family.whole();
         }
@@ -836,11 +854,18 @@ mod tests {
     }
 
     fn whole(families: &Families<String, String, String, String>) -> FamilyDelta<String, String> {
-        families
-            .family(&key())
-            .expect("the family holds members")
-            .whole()
-            .expect("the family is stated whole")
+        let family = families.family(&key()).expect("the family holds members");
+        let mut cold = vec![0usize; family.choices().len()];
+        for id in family.ids() {
+            if let Some(fills) = family.fills(id) {
+                let text = family.text(id).expect("a held text");
+                for (count, fill) in cold.iter_mut().zip(fills) {
+                    *count += usize::from(!crate::align::tokens(&text[fill.clone()]).iter().any(|t| t.numeric));
+                }
+            }
+        }
+        assert_eq!(cold, family.nonnumeric());
+        family.whole().expect("the family is stated whole")
     }
 
     /// Every order of `n` indices.
@@ -857,6 +882,41 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn recorded_ladder_keeps_numeric_evidence_across_reshapes_and_departures() {
+        let reply: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/kalshi_kxhighny_markets_reply.json"
+        )).unwrap();
+        let mut members = Vec::new();
+        let mut families = Families::new(ALIGNMENT_CELLS);
+        for row in reply["markets"].as_array().unwrap() {
+            let next = member(
+                row["ticker"].as_str().unwrap(),
+                row["title"].as_str().unwrap(),
+                &[("label", row["yes_sub_title"].as_str().unwrap())],
+            );
+            families.add(key(), next.clone()).unwrap();
+            members.push(next);
+            whole(&families);
+        }
+        let mut saw_stable = false;
+        let mut saw_reshape = false;
+        while members.len() > 1 {
+            let departing = members.pop().unwrap();
+            let delta = families.remove(&key(), &departing.id).unwrap();
+            saw_stable |= delta.template == TemplateChange::Same;
+            saw_reshape |= matches!(delta.template, TemplateChange::Now(_));
+            let current = whole(&families);
+            if saw_reshape && saw_stable || members.len() == 1 {
+                assert_eq!(current, whole(&built(&members, ALIGNMENT_CELLS)));
+                if saw_reshape && saw_stable {
+                    break;
+                }
+            }
+        }
+        assert!(saw_stable && saw_reshape);
     }
 
     #[test]

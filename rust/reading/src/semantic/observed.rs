@@ -383,7 +383,9 @@ struct Forecast {
     disagreement: Option<bool>,
 }
 
-type Mentions = BTreeMap<Arc<str>, BTreeSet<Arc<ClaimKey>>>;
+// Each common word can name thousands of siblings. Keep the exact keys
+// for collision checks and order only the members of a newly named series.
+type Mentions = std::collections::HashMap<Arc<str>, std::collections::HashSet<Arc<ClaimKey>>>;
 
 /// Both slices are the distinct tokens collected in lexical order by
 /// listed. Walk them once, leaving every surviving reverse edge in place.
@@ -656,7 +658,8 @@ impl Observed {
     }
 
     fn register_series(&mut self, id: &str, publisher: &[u8]) {
-        let affected: Vec<_> = self.mentions.get(id).into_iter().flatten().cloned().collect();
+        let mut affected: Vec<_> = self.mentions.get(id).into_iter().flatten().cloned().collect();
+        affected.sort_unstable();
         self.ids.entry(id.to_owned()).or_default().insert(publisher.to_vec());
         for claim in affected {
             let stated = self.listings.get_mut(claim.as_ref()).expect("a mention names a listing");
