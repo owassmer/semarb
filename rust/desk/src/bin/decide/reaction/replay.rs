@@ -507,11 +507,31 @@ fn a_new_writer_retires_the_old_book_and_restarts_the_market_cursor() {
     }
     writer.flush().unwrap();
     let mut tally = Tally::reconstruct(desk::tape_bodies(writer.blob_store())).unwrap();
+    // With no prior decision, the first citation names the second writer.
+    // Its socket cannot supply a drain during the first ledger prefix.
+    {
+        let mut early = Split::open(&path.0, 2, std::iter::empty()).unwrap();
+        let mut previous = Tally::reconstruct(desk::tape_bodies(writer.blob_store())).unwrap();
+        for env in &rows[..rows.len() / 2] {
+            early.take(env, &mut previous).unwrap();
+        }
+        assert_eq!(
+            early.release(rows.last().unwrap().seq.0).unwrap_err(),
+            "market run differs from recording"
+        );
+    }
     let mut split = Split::open(&path.0, 1, std::iter::empty()).unwrap();
     for (run_id, pair) in [1, 2].into_iter().zip(rows.chunks_exact(rows.len() / 2)) {
         let began = &pair[0];
         let frame = pair.last().unwrap();
+        let mut owner = intake::execution::PolicyOwner {
+            tape: [0; 32], epoch: began.seq.0, run: run_id,
+        };
+        assert!(!tally.market_owner_ready(&owner).unwrap());
         split.take(began, &mut tally).unwrap();
+        assert!(tally.market_owner_ready(&owner).unwrap());
+        owner.run ^= 1;
+        assert!(tally.market_owner_ready(&owner).is_err());
         assert!(split.folded().market.cells().iter().all(|cell| cell.book.is_none()));
         assert_eq!(split.overlay.feed.source.position(), 0);
         for env in &pair[1..] {

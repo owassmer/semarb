@@ -1945,6 +1945,19 @@ impl Tally {
         self.heads = Some(heads);
     }
 
+    // The cells can lead the joined ledger, including across a restart.
+    // A drain cited at or before the writer's Began receipt would replay
+    // against the preceding writer. Wait for the exclusive cut after it.
+    fn market_owner_ready(&self, owner: &intake::execution::PolicyOwner) -> Result<bool, String> {
+        if self.cut <= owner.epoch {
+            return Ok(false);
+        }
+        if self.policy_run != Some((owner.epoch, owner.run)) {
+            return Err("market owner differs from folded ledger".into());
+        }
+        Ok(true)
+    }
+
     fn catalog_observed(&self) -> bool {
         self.heads.is_none_or(|heads| heads.catalog.next >= self.semantic_next)
     }
@@ -2707,6 +2720,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     )?;
     let mut attachment = attachment::Attachment::open(&tape, tally.meaning.catalog_epoch()?)?;
     let initial = policy_cursor(&Submitter::decisions(&tape))?;
+    let owner = initial.owner.clone();
     let restored = match attachment.restore(&ring, &mut follower, &mut tally, initial.prior.as_ref())? {
         Some(pair) => Some(pair),
         None => reaction::replay::recover(&tape, &ring, &state_path, &initial, &mut follower, &mut tally)?,
@@ -2783,7 +2797,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         // Otherwise arrivals during every decode can overtake every proof.
         // Neither publication, the market feed, the reaction lane nor an
         // in-flight search waits on this consumer's choice of prefix.
-        let through = if portfolio.searching.is_none() && tally.catalog_observed() {
+        let through = if tally.market_owner_ready(&owner)?
+            && portfolio.searching.is_none() && tally.catalog_observed()
+        {
             tally.meaning.valuation_limit(tally.cut, published)
         } else {
             published
@@ -2843,6 +2859,13 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
             (guard.idle && guard.pending.is_none(), guard.cursor.clone())
         };
+        if !tally.market_owner_ready(&owner)? {
+            if terminal {
+                return Err("recording ended before the market owner began".into());
+            }
+            std::thread::yield_now();
+            continue;
+        }
         if tally.checkpoint.is_some() {
             if terminal {
                 return Err("recording ended before empirical checkpoint".into());
