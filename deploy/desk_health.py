@@ -29,6 +29,8 @@ def decision_outcome(row):
         return "search_interrupted"
     if decision.get("chosen") is None or decision.get("holding") is None:
         return "no_comparison"
+    if not decision.get("columns_total"):
+        return "empty_menu"
     published = row.get("published_ns")
     if published is None:
         return "publication_unverified"
@@ -44,9 +46,29 @@ def decision_outcome(row):
     return "compared"
 
 
+def follows(previous, previous_receipt, decision, receipt):
+    """A new market or clock read can legitimately reuse a custody prefix."""
+    before = previous["evidence"]["market"]
+    after = decision["evidence"]["market"]
+    if (after["run"] != before["run"] or receipt <= previous_receipt
+            or decision["cut"] < previous["cut"]):
+        return False
+    if "end" in before and after.get("begin") != before["end"]:
+        return False
+    if after.get("end", 0) < after.get("begin", 0):
+        return False
+    if "monotonic_ns" in before:
+        if after.get("monotonic_ns", -1) < before["monotonic_ns"]:
+            return False
+    return (decision["cut"] > previous["cut"]
+            or after.get("end", 0) > before.get("end", 0)
+            or after.get("monotonic_ns", 0) > before.get("monotonic_ns", 0))
+
+
 def assess(rows, started_ns, now_ns, max_age_ns):
     """A recorded hold counts. A rejected decision or a receipt from a prior process cannot."""
     progress = []
+    previous = None
     for row in rows:
         decision = row.get("decision", {})
         market = decision.get("evidence", {}).get("market")
@@ -65,11 +87,9 @@ def assess(rows, started_ns, now_ns, max_age_ns):
         cut = decision["cut"]
         if receipt < cut:
             return "invalid_receipt", None
-        if progress:
-            prior = progress[-1]
-            if (market["run"] != prior["run"] or cut <= prior["cut"]
-                    or receipt <= prior["receipt"] or when < prior["read_ns"]):
-                return "discontinuous", None
+        if progress and not follows(previous, progress[-1]["receipt"], decision, receipt):
+            return "discontinuous", None
+        previous = decision
         # fast::unchanged also records a row on timeout or without an
         # executable comparison. Only funded() supplies both valuations.
         progress.append(dict(run=market["run"], cut=cut, receipt=receipt, read_ns=when,
@@ -85,6 +105,9 @@ def assess(rows, started_ns, now_ns, max_age_ns):
         return last["outcome"], last
     if now_ns - last["read_ns"] >= 1_000_000_000:
         return "stale_comparison", last
+    if (progress[-2]["outcome"] != "compared"
+            or now_ns - progress[-2]["read_ns"] > max_age_ns):
+        return "awaiting_confirmation", last
     return "advancing", last
 
 

@@ -376,6 +376,11 @@ impl AccountReach {
 }
 
 impl MenuState {
+    /// The first unprocessed monotonic book boundary and UTC lifecycle change.
+    pub fn next_deadline(&self) -> (Option<u64>, Option<u64>) {
+        self.directory.next_deadline()
+    }
+
     pub(super) fn inventory(
         &mut self,
         view: &view::Folded,

@@ -58,6 +58,13 @@ pub(super) struct Directory {
 }
 
 impl Directory {
+    pub(super) fn next_deadline(&self) -> (Option<u64>, Option<u64>) {
+        (
+            self.deadlines.first().map(|(ns, _)| *ns),
+            self.lifecycle.first().map(|(ns, _)| *ns),
+        )
+    }
+
     pub fn take_changes(&mut self) -> BTreeSet<Name> {
         std::mem::take(&mut self.changed)
     }

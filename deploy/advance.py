@@ -12,7 +12,7 @@ import sys
 import time
 
 import release
-from desk_health import decision_outcome
+from desk_health import decision_outcome, follows
 from execution import attach_execution
 
 
@@ -38,8 +38,8 @@ def summarize(rows, start_ns, reactions=(), *, journal=None):
             failures.append(decision["cut"])
             continue
         receipt = int(recorded.split(":")[1])
-        if receipt < decision["cut"] or (cuts and (
-            decision["cut"] <= cuts[-1]["cut"] or receipt <= cuts[-1]["receipt"]
+        if receipt < decision["cut"] or (cuts and not follows(
+            latest, cuts[-1]["receipt"], decision, receipt
         )):
             raise ValueError("decision or recording sequence regressed")
         timing = row["timing"]
@@ -124,7 +124,7 @@ def summarize(rows, start_ns, reactions=(), *, journal=None):
         "completed_comparisons": sum(cut["comparison"] for cut in cuts),
         "interrupted_searches": sum(cut["interrupted"] for cut in cuts),
         "submission_results": calls, "successful_replies": successful,
-        "multiple_recorded_cuts": len(cuts) >= 2 and not failures,
+        "multiple_recorded_decisions": len(cuts) >= 2 and not failures,
     }
     if latest:
         report.update(
@@ -271,7 +271,7 @@ def verify(host, sha, wait, deadline):
         print(json.dumps(report), flush=True)
         if report["recording_failures"] or not report["mandate_pinned"]:
             return False
-        if report["multiple_recorded_cuts"] and report["availability"]["health"] == "advancing":
+        if report["multiple_recorded_decisions"] and report["availability"]["health"] == "advancing":
             return True
         if not wait or time.monotonic() >= until:
             return False

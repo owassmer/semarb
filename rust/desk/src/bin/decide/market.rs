@@ -82,7 +82,8 @@ impl Feed {
         &mut self,
         follower: &mut Follower,
         tally: &mut Tally,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        let previous_gaps = self.gaps.len();
         let mut changed = Some(BTreeMap::new());
         let mut latest = self.latest;
         let mut last_ns = self.last_ns;
@@ -185,7 +186,8 @@ impl Feed {
         // The writer can lap the reader while books are scored. The
         // publication boundaries belong to the same read as the prices.
         let runs = overlaid.runs;
-        if overlaid.reread || !runs.is_empty() {
+        let changed = overlaid.reread || !runs.is_empty() || previous_gaps != self.gaps.len();
+        if changed {
             if overlaid.reread {
                 let delivered: std::collections::BTreeSet<_> =
                     runs.iter().map(|run| run.0).collect();
@@ -210,7 +212,7 @@ impl Feed {
                 advanced,
             });
         }
-        Ok(())
+        Ok(changed)
     }
 
     pub(super) fn read(

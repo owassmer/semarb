@@ -345,7 +345,7 @@ def test_release_score_uses_the_current_run_and_requires_recorded_progress(monke
 
     first, second = row(1988, 21299, 20), row(11499, 45835, 30)
     report = advance.summarize([row(5103018, 13644102, 10, 0), first, second], 20)
-    assert report["multiple_recorded_cuts"]
+    assert report["multiple_recorded_decisions"]
     assert len(report["cuts"]) == 2
     assert report["liquid_usd"] == 20.4919
     first["decision"]["evidence"]["market"]["monotonic_ns"] = 1_000
@@ -365,7 +365,7 @@ def test_release_score_uses_the_current_run_and_requires_recorded_progress(monke
     with pytest.raises(ValueError, match="restarted"):
         advance.summarize([first, row(11499, 45835, 30, 2)], 20)
     second["recorded"] = {"Err": "closed"}
-    assert not advance.summarize([first, second], 20)["multiple_recorded_cuts"]
+    assert not advance.summarize([first, second], 20)["multiple_recorded_decisions"]
 
 
 def test_both_activations_replace_running_and_dormant_recorders_with_one_service(tmp_path):
@@ -431,11 +431,17 @@ def test_recorded_holds_must_advance_and_belong_to_this_process(tmp_path):
     rows[-1]["decision"]["search_interrupted"] = False
     assert health.assess(rows, started, now, limit)[0] == "no_comparison"
     value = {"lower": "1", "upper": "1"}
-    rows[-1]["decision"].update(chosen=value, holding=value, rounds=1)
+    rows[-1]["decision"].update(chosen=value, holding=value, rounds=1, columns_total=0)
+    assert health.assess(rows, started, now, limit)[0] == "empty_menu"
+    rows[-1]["decision"]["columns_total"] = 25206
     assert health.assess(rows, started, now, limit)[0] == "publication_unverified"
     rows[-1]["decision"]["authorizations"] = []
     rows[-1]["decision"]["orders"] = []
     rows[-1]["published_ns"] = now
+    assert health.assess(rows, started, now, limit)[0] == "awaiting_confirmation"
+    rows[0]["decision"].update(chosen=value, holding=value, rounds=1, columns_total=25206,
+                               search_interrupted=False, orders=[], authorizations=[])
+    rows[0]["published_ns"] = 2467374400940
     assert health.assess(rows, started, now, limit)[0] == "advancing"
     assert health.assess(rows, started, now + 999_999_999, limit)[0] == "stale_comparison"
     rows[-1]["published_ns"] = now + 999_999_999
@@ -445,6 +451,20 @@ def test_recorded_holds_must_advance_and_belong_to_this_process(tmp_path):
     assert health.assess(rows, now, now, limit)[0] == "starting"
     assert health.assess(rows, now, now + limit + 1, limit)[0] == "stalled"
     assert health.assess([second, first], started, now, limit)[0] == "discontinuous"
+    # A market-only decision and a subsequent clock crossing both have
+    # new durable identities at the same underlying ledger frontier.
+    rows[-1]["decision"]["cut"] = rows[0]["decision"]["cut"]
+    earlier = rows[0]["decision"]["evidence"]["market"]
+    later = rows[1]["decision"]["evidence"]["market"]
+    earlier.update(begin=0, end=79445)
+    later.update(begin=79445, end=85075)
+    assert health.assess(rows, started, now, limit)[0] == "advancing"
+    later.update(end=79445)
+    assert health.assess(rows, started, now, limit)[0] == "advancing"
+    later.update(begin=79446)
+    assert health.assess(rows, started, now, limit)[0] == "discontinuous"
+    later.update(begin=79445, monotonic_ns=earlier["monotonic_ns"])
+    assert health.assess(rows, started, now, limit)[0] == "discontinuous"
     rows[-1]["recorded"] = {"Err": "closed"}
     assert health.assess(rows, started, now, limit)[0] == "recording_failed"
 

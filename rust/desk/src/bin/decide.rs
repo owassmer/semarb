@@ -2381,11 +2381,30 @@ fn authorize_requests(
     Ok(witnesses)
 }
 
-/// Live desk decision loop: holds strictly ONE `Folded` replica (1× memory instead of 3×),
-/// drains capture's ring purely in RAM with ZERO disk I/O (reading `Routes` straight from
-/// `Applied.outcome.routes`), time-slices `SystemOne` in `50 ms` slices off the ring drain,
-/// recovers mid-run gaps incrementally forward (`cur..target`), and offloads decision/order IPC
-/// + JSONL flushing to a lightweight async submitter thread.
+/// Keep valuation work pending through an outstanding search and its durable
+/// acknowledgment. A read freezes every change observed up to that point.
+/// Crossings between two ledger receipts are first-class inputs.
+#[derive(Default)]
+struct ValuationWake {
+    pending: bool,
+    monotonic: Option<u64>,
+    wall: Option<u64>,
+}
+
+impl ValuationWake {
+    fn due(&self, now: tape::clock::Stamp) -> bool {
+        self.pending
+            || self.monotonic.is_some_and(|ns| now.monotonic_ns >= ns)
+            || self.wall.is_some_and(|ns| now.wall_ns >= ns)
+    }
+
+    fn priced(&mut self, (monotonic, wall): (Option<u64>, Option<u64>)) {
+        self.pending = false;
+        self.monotonic = monotonic;
+        self.wall = wall;
+    }
+}
+
 fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let ring = path(&mut fields, "--ring")?;
     let standby_socket = fields.remove("--standby").map(PathBuf::from);
@@ -2495,7 +2514,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
         })
         .map_err(|e| format!("portfolio thread: {e}"))?;
-    let mut moved = false;
+    let mut wake = ValuationWake { pending: tally.cut != 0, ..Default::default() };
     loop {
         // Freeze this prefix. New arrivals belong to the next valuation.
         let published = follower.published();
@@ -2534,11 +2553,11 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     tally.step_published(&mut applied, follower.folded())?;
                     anchors.clear();
                     chain = applied.chain;
-                    moved = true;
+                    wake.pending = true;
                 }
                 Followed::Gap { .. } => {
                     recover_live_gap(&tape, &mut anchors, &mut follower, &mut tally, &mut chain, &mut deliver)?;
-                    moved = true;
+                    wake.pending = true;
                 }
                 Followed::Level => {
                     anchors.clear();
@@ -2572,12 +2591,12 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             Some(feed) => feed,
             None => market.insert(market::Feed::open(&ring, previous_market == Some(tally.first_ns))?),
         };
-        market.drain(&mut follower, &mut tally)?;
+        wake.pending |= market.drain(&mut follower, &mut tally)?;
         if let Some(candidate) = standby.take() {
             candidate.activate(&tape, tally.first_ns, tally.cut)?;
             // The publisher may have advanced during the ownership change.
             // Refresh the frontier before scheduling any valuation.
-            moved = true;
+            wake.pending = true;
             continue;
         }
         if portfolio.searching.is_some() {
@@ -2586,7 +2605,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
             continue;
         }
-        if terminal && !moved {
+        if terminal && !wake.pending {
             if portfolio.last_decided_cut != tally.cut || !tally.semantic_ranges.is_empty() {
                 return Err("terminal input not evaluated".into());
             }
@@ -2609,7 +2628,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             );
             return Ok(());
         }
-        if submitter_idle && moved {
+        if submitter_idle && tally.cut != 0 && wake.due(tape::clock::now()) {
             tally.publish_semantics(follower.view())?;
             let started = Instant::now();
             let cut = follower.view().cut_u64();
@@ -2649,8 +2668,12 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     Some((&mut snapshot, refresh)),
                 )
             });
+            // A failed or unfunded read cannot rearm a spent timer. Only
+            // deadlines computed for the new menu describe future work.
+            wake = ValuationWake::default();
             match prepared {
                 Ok(Some(work)) => {
+                    wake.priced(economic.menus.next_deadline());
                     schedule
                         .send(work)
                         .map_err(|_| "portfolio worker stopped")?;
@@ -2668,33 +2691,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     cvar.notify_one();
                 }
             }
-            moved = false;
             continue;
         }
-        if terminal || moved {
-            continue;
-        }
-        // A market-only publication can arrive without another custody
-        // step. Keep advancing the ordered feed even on a quiet ledger.
-        match follower
-            .poll()
-            .map_err(|s| format!("ring stopped: {s:?}"))?
-        {
-            Followed::Step(mut applied) => {
-                tally.step_published(&mut applied, follower.folded())?;
-                anchors.clear();
-                chain = applied.chain;
-                moved = true;
-            }
-            Followed::Gap { .. } => {
-                recover_live_gap(&tape, &mut anchors, &mut follower, &mut tally, &mut chain, |_, _| Ok(()))?;
-                moved = true;
-            }
-            Followed::Level => {
-                anchors.clear();
-                std::thread::yield_now();
-            }
-        }
+        std::thread::yield_now();
     }
 }
 
@@ -3609,13 +3608,30 @@ mod tests {
             // cited by the next decision that reaches custody.
             let skipped = feed.read(&mut follower, &mut tally)?;
             assert_eq!(skipped.schedule.len(), 1);
+            let mut wake = ValuationWake::default();
+            let custody_cut = follower.covered();
+            let now = clock::now();
+            wake.pending |= feed.drain(&mut follower, &mut tally)?;
+            assert!(!wake.due(now));
             sockets.take(&delayed)?;
+            wake.pending |= feed.drain(&mut follower, &mut tally)?;
+            assert!(wake.due(now));
+            assert_eq!(follower.covered(), custody_cut);
+            // Delivery still needs a valuation even after a quiet poll.
+            wake.pending |= feed.drain(&mut follower, &mut tally)?;
+            assert!(wake.due(now));
             let read = feed.read(&mut follower, &mut tally)?;
             assert_eq!(json!(&read)["last_receipt"], receipt);
             assert_eq!(read.schedule.len(), 2);
             assert_eq!(read.schedule[0].runs, [market::Run(receipt, 7, 1)]);
             assert_eq!(read.schedule[1].runs, [market::Run(delayed.seq.0, 81, 1)]);
             feed.recorded()?;
+            let expiry = now.monotonic_ns + validity_ns(true);
+            let lifecycle = now.wall_ns + validity_ns(false);
+            wake.priced((Some(expiry), Some(lifecycle)));
+            assert!(!wake.due(now));
+            assert!(wake.due(clock::Stamp { monotonic_ns: expiry, ..now }));
+            assert!(wake.due(clock::Stamp { wall_ns: lifecycle, ..now }));
             assert!(feed.read(&mut follower, &mut tally)?.schedule.is_empty());
             let mut bad = read.clone();
             bad.schedule[1].runs[0].2 += 1;
