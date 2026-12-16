@@ -102,6 +102,7 @@ pub(super) fn land(
     let (catalog_dir, custody_dir) = stores(tape);
     let from = carried.heads.next();
     let asked = Instant::now();
+    let landing = Instant::now();
     // Each try reads the stores afresh: a checkpointer that keeps only its newest checkpoint can
     // replace the one a frontier was chosen by before it is opened.
     let (frontier, catalog, custody) = loop {
@@ -194,8 +195,9 @@ pub(super) fn land(
         tally.reset_market = true;
         tally.semantic_next = tally.semantic_next.max(to);
         eprintln!(
-            "decide live: crossed receipts {from}..{to} to the stores' frontier {frontier} \
-             ({unordered} held outcomes whose last statement the planes did not order)"
+            "decide live: crossed receipts {from}..{to} to the stores' frontier {frontier} in {:.1}s \
+             ({unordered} held outcomes whose last statement the planes did not order)",
+            landing.elapsed().as_secs_f64()
         );
     }
     tally.cut = to;
