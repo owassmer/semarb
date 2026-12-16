@@ -64,6 +64,28 @@ impl Carried {
     }
 }
 
+/// The last landing: how long it took, and when and where decide has followed from since.
+pub(super) struct Landed {
+    pub took: Duration,
+    pub at: Instant,
+    pub cut: u64,
+}
+
+impl Landed {
+    /// Whether standing at `frontier` from `cut` beats following to it: decide has followed for
+    /// at least as long as its last landing took, and the frontier leads it by more receipts than
+    /// it took in that much time. A landing never chases one before it, and one that would land
+    /// no nearer than following would get decide is not made.
+    pub fn beaten_by(&self, frontier: u64, cut: u64) -> bool {
+        let followed_for = self.at.elapsed();
+        let (Some(lead), Some(followed)) = (frontier.checked_sub(cut), cut.checked_sub(self.cut)) else {
+            return false;
+        };
+        followed_for >= self.took
+            && u128::from(lead) * followed_for.as_nanos() > u128::from(followed) * self.took.as_nanos()
+    }
+}
+
 /// Stand at the newest frontier the stores prove, from `carried`: the follower there, and the
 /// receipts crossed without taking them, none where the stores' frontier was decide's own. A
 /// reader the rings lapped (`lapped`) waits for the stores to prove a frontier past it rather
@@ -260,4 +282,25 @@ fn moved(opened: Result<Option<ops::Opened>, ops::RestoreError>) -> Result<Optio
 fn head(opened: &ops::Opened) -> Result<Head, String> {
     let chain = opened.replica.chain().ok_or("an opened plane without its chain")?;
     Ok(Head { next: opened.replica.next(), chain })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A landing is made only where it lands nearer than following would: never sooner after the
+    /// last one than that one took, never short of what following covers in a landing's time,
+    /// and never at a frontier behind decide.
+    #[test]
+    fn a_landing_is_made_only_where_it_beats_following() {
+        let ago = |seconds| Instant::now().checked_sub(Duration::from_secs(seconds)).expect("a past instant");
+        // The last landing took 60 s; since, decide followed 1,000 receipts in 120 s, so following
+        // covers 500 in a landing's time.
+        let landed = Landed { took: Duration::from_secs(60), at: ago(120), cut: 10_000 };
+        assert!(landed.beaten_by(11_600, 11_000), "a lead of 600 beats the 500 following covers");
+        assert!(!landed.beaten_by(11_400, 11_000), "a lead of 400 lands no nearer than following");
+        assert!(!landed.beaten_by(10_500, 11_000), "a frontier behind decide");
+        let fresh = Landed { took: Duration::from_secs(60), at: ago(30), cut: 10_000 };
+        assert!(!fresh.beaten_by(1_000_000, 10_100), "a landing chased another before it had followed");
+    }
 }

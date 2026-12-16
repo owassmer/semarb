@@ -2734,12 +2734,15 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     // The planes come from their stores at the newest frontier either way: nothing recorded is
     // replayed to reach the present.
     pulse.stage(pulse::Stage::Repairing);
+    let landing = Instant::now();
     let (carried, mut market, mut ledger) =
         match attachment.restore(&ring, &follower, &mut tally, initial.prior.as_ref())? {
             Some((feed, ledger, carried)) => (carried, Some(feed), ledger),
             None => (jump::Carried::genesis(seed_prior(&tape, &mut tally)?), None, Ledger::default()),
         };
     (follower, _) = jump::land(&tape, &ring, &blobs, &mut tally, carried, &owner, false)?;
+    // What the last landing took, and where decide has followed from since.
+    let mut landed = jump::Landed { took: landing.elapsed(), at: Instant::now(), cut: tally.cut };
     eprintln!("decide live: attached at {}{}", tally.cut, match &market {
         Some(feed) => format!(" market {}/{}", feed.source.run(), feed.source.position()),
         None => String::new(),
@@ -2848,8 +2851,10 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     // The rings overwrote steps decide had not taken. Stand at the stores'
                     // newest frontier instead of reading the history between.
                     pulse.stage(pulse::Stage::Repairing);
+                    let landing = Instant::now();
                     let carried = jump::Carried::taken(&mut follower)?;
                     (follower, _) = jump::land(&tape, &ring, &blobs, &mut tally, carried, &owner, true)?;
+                    landed = jump::Landed { took: landing.elapsed(), at: Instant::now(), cut: tally.cut };
                     chain = follower.chain().ok_or("a landed follower without its chain")?;
                     through = through.max(tally.cut);
                     pulse.stage(pulse::Stage::Following);
@@ -2874,18 +2879,21 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         };
         // A decide the publishers have left behind stands at the stores' newest frontier rather
         // than taking every step to it: a valuation at a trailing ledger clock judges live books
-        // by a stale one. Only between valuations, with nothing in flight.
+        // by a stale one. Only between valuations, with nothing in flight, and only where the
+        // landing beats following ([`jump::Landed::beaten_by`]).
         if submitter_idle && portfolio.searching.is_none() && asked_stores.elapsed() >= jump::ASK_EVERY {
             asked_stores = Instant::now();
             let trailing = follower.view().last_stamp().and_then(|stamp| {
                 tape::clock::now().wall_ns.checked_sub(stamp.wall_ns)
             });
             if trailing.is_some_and(|ns| u128::from(ns) > jump::BEHIND.as_nanos())
-                && jump::frontier(&tape)?.is_some_and(|frontier| frontier > tally.cut)
+                && jump::frontier(&tape)?.is_some_and(|frontier| landed.beaten_by(frontier, tally.cut))
             {
                 pulse.stage(pulse::Stage::Repairing);
+                let landing = Instant::now();
                 let carried = jump::Carried::taken(&mut follower)?;
                 (follower, _) = jump::land(&tape, &ring, &blobs, &mut tally, carried, &owner, false)?;
+                landed = jump::Landed { took: landing.elapsed(), at: Instant::now(), cut: tally.cut };
                 chain = follower.chain().ok_or("a landed follower without its chain")?;
                 wake.pending = true;
                 continue;
