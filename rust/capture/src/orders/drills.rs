@@ -4376,6 +4376,12 @@ mod plane1_custody_drills {
             assert!(matches!(slot.exercise(&shortened), Err("grant_witness_changed")));
             assert!(std::sync::Arc::ptr_eq(&bound, &slot.exercise(&trigger).unwrap()));
             slot.bind_full(&bound).expect("same full exercise");
+            let receipt = tape::record::Seq(bound.reads[0].cut - 1);
+            let mut evidence = vec![began.seq];
+            slot.pin_receipts(&bound.reads, &mut evidence).unwrap();
+            assert_eq!(evidence, [began.seq, receipt]);
+            slot.pin_receipts(&bound.reads, &mut evidence).unwrap();
+            assert_eq!(evidence, [began.seq, receipt]);
             let mut full = exercise.clone();
             full.request.deadline_monotonic_ns -= 1;
             other.clear();
@@ -4569,7 +4575,7 @@ mod plane1_custody_drills {
                     let mut meta: serde_json::Value = serde_json::from_slice(payload).unwrap();
                     assert_eq!(meta["exercise_id"], json!(ready.binding.one_shot(0, 0).unwrap()));
                     let grants = publication.grants.lock().unwrap();
-                    let verify = |row| crate::orders::audit::check_intent_identity(&grants, client_order_id, row);
+                    let verify = |row: &serde_json::Value| crate::orders::audit::check_intent_identity(&grants, client_order_id, row);
                     assert_eq!(verify(&meta), Ok(()));
                     meta["exercise_id"]["occurrence"] = json!(1);
                     assert_eq!(verify(&meta), Err("decision_exercise_id_changed"));
