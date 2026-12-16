@@ -3672,10 +3672,10 @@ mod tests {
             assert_eq!(read.schedule[1].runs, [market::Run(delayed.seq.0, 81, 1)]);
             let mut slots = market::ReplaySlots::default();
             let mut altered = read.clone();
-            altered.schedule[0].reads[0].digest[0] ^= 1;
+            altered.schedule[0].read_digest.clear();
             assert!(feed.verify(&tally, &altered, &mut slots).is_err());
             altered = read.clone();
-            altered.schedule[1].reads[0].slot = altered.schedule[0].reads[0].slot;
+            altered.schedule[1].reads[0].0 = altered.schedule[0].reads[0].0;
             assert!(feed.verify(&tally, &altered, &mut slots).is_err());
             feed.verify(&tally, &read, &mut slots)?;
             let expiry = now.monotonic_ns + validity_ns(true);
