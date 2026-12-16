@@ -18,6 +18,7 @@ use std::{
 use tape::blob::BlobStore;
 use view::encoding::{decode_all, Encoded};
 
+#[path = "attachment/pages.rs"]
 mod pages;
 use pages::{Digest, Reader, Writer};
 
