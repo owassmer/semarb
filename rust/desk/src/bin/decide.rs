@@ -414,7 +414,7 @@ impl FrozenSeed {
                 parent: tally.seed_digest,
             },
             fills: tally.prediction.fills.kinds().clone(),
-            rewards: tally.prediction.rewards.kinds.clone(),
+            rewards: tally.prediction.rewards.kinds().clone(),
             sleeves: tally.sleeves.clone(),
         }
     }
@@ -510,7 +510,7 @@ fn install_measurements(tally: &mut Tally, seed: &SeedEvidence) -> Result<[u8; 3
         }
     }
     tally.prediction.fills.replace_counts(Arc::new(measured))?;
-    tally.prediction.rewards.kinds = Arc::new(rewards);
+    tally.prediction.rewards.replace_counts(Arc::new(rewards))?;
     tally.sleeves = seed.sleeves.clone();
     Ok(computed)
 }
@@ -840,7 +840,7 @@ fn prepare_at(
     let fill_kinds = fills.kinds().len();
     let unmeasured = fills.unmeasured;
     let programs = rewards.programs();
-    let reward_kinds = rewards.kinds.len();
+    let reward_kinds = rewards.kinds().len();
     let t1b = Instant::now();
     if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
         eprintln!(
@@ -4550,7 +4550,8 @@ mod tests {
             tail_price: true,
             spread_tier: Some(0),
         };
-        Arc::make_mut(&mut t1.prediction.rewards.kinds).insert(
+        let mut rewards = BTreeMap::new();
+        rewards.insert(
             rk.clone(),
             RewCount {
                 first: 0,
@@ -4559,16 +4560,17 @@ mod tests {
                 retained: 65_000 * 119,
             },
         );
+        t1.prediction.rewards.replace_counts(Arc::new(rewards)).unwrap();
         t1.cut = 42_000;
 
         let path = scratch("seed").with_extension("state.json");
         let expected = snapshot_seed_evidence(&t1, [1; 32]);
         let frozen = FrozenSeed::capture(&t1, [1; 32]);
         assert!(Arc::ptr_eq(&frozen.fills, t1.prediction.fills.kinds()));
-        assert!(Arc::ptr_eq(&frozen.rewards, &t1.prediction.rewards.kinds));
+        assert!(Arc::ptr_eq(&frozen.rewards, t1.prediction.rewards.kinds()));
         t1.cut += 1;
         t1.prediction.fills.replace_counts(Arc::default()).unwrap();
-        Arc::make_mut(&mut t1.prediction.rewards.kinds).clear();
+        t1.prediction.rewards.replace_counts(Arc::default()).unwrap();
         let seed = frozen.finish();
         assert_eq!(serde_json::to_vec(&seed).unwrap(), serde_json::to_vec(&expected).unwrap());
         save_seed_evidence(&path, &seed).expect("save seed");
@@ -4580,7 +4582,7 @@ mod tests {
         assert_eq!(hex(&d), seed.digest);
         assert_eq!(t2.prediction.fills.kinds().get(&fk).unwrap().labels, 80);
         assert_eq!(t2.prediction.fills.kinds().keys().next().unwrap().quantity, "25/2");
-        assert_eq!(t2.prediction.rewards.kinds.get(&rk).unwrap().windows, 120);
+        assert_eq!(t2.prediction.rewards.kinds().get(&rk).unwrap().windows, 120);
 
         // Adversarial control: tampering with persisted counts must fail digest verification.
         let mut tampered = loaded;

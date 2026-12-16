@@ -195,7 +195,9 @@ impl Fold {
         panel.prediction_mode()?;
         let mut fills = Fills::load(input)?;
         fills.replace_counts(fills.kinds().clone()).map_err(|_| malformed())?;
-        Ok((panel, fills, Rewards::load(input)?))
+        let mut rewards = Rewards::load(input)?;
+        rewards.replace_counts(rewards.kinds().clone()).map_err(|_| malformed())?;
+        Ok((panel, fills, rewards))
     }
 }
 

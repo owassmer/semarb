@@ -938,6 +938,35 @@ struct Window {
 
 type Windows = BTreeMap<(String, bool), Vec<Option<Window>>>;
 
+type Cohort = (String, bool, u32, bool);
+
+impl Kind {
+    fn cohort(&self) -> Cohort {
+        (self.origin.clone(), self.buy, self.octave, self.tail_price)
+    }
+}
+
+// The original estimator sums spreads in Kind order. Replace the one
+// changed spread and reduce only its siblings, preserving that order.
+#[derive(Clone, Default)]
+struct Retention {
+    spreads: BTreeMap<Option<u8>, Trials>,
+    total: Trials,
+}
+
+impl Retention {
+    fn replace(&mut self, spread: Option<u8>, local: Trials) {
+        self.spreads.insert(spread, local);
+        self.total = Trials::default();
+        for sample in self.spreads.values() {
+            self.total.include(*sample);
+        }
+    }
+}
+
+type RetentionIndex = std::sync::Arc<BTreeMap<Cohort, Retention>>;
+
+
 /// The programs the tape has stated and the counts of what a quote joining the touch retained.
 #[derive(Clone, Default)]
 pub struct Rewards {
@@ -952,7 +981,8 @@ pub struct Rewards {
     of_market: std::sync::Arc<BTreeMap<Key, Vec<Key>>>,
     // Per origin, program and side: the open window of each octave.
     open: BTreeMap<Key, Windows>,
-    pub kinds: std::sync::Arc<BTreeMap<Kind, Count>>,
+    kinds: std::sync::Arc<BTreeMap<Kind, Count>>,
+    retention: RetentionIndex,
     // Origins whose prints have been observed since the last interruption.
     first_print_ns: BTreeMap<String, u64>,
     // Current refusal reason per program agreement key (idempotent across re-deliveries and
@@ -971,6 +1001,20 @@ fn on_grid(q: &Q) -> u64 {
 }
 
 impl Rewards {
+    pub fn kinds(&self) -> &std::sync::Arc<BTreeMap<Kind, Count>> {
+        &self.kinds
+    }
+
+    pub fn replace_counts(&mut self, kinds: std::sync::Arc<BTreeMap<Kind, Count>>) -> Result<(), String> {
+        let mut retention = BTreeMap::<Cohort, Retention>::new();
+        for (kind, count) in kinds.iter() {
+            retention.entry(kind.cohort()).or_default().replace(kind.spread_tier, count.retained()?);
+        }
+        self.retention = std::sync::Arc::new(retention);
+        self.kinds = kinds;
+        Ok(())
+    }
+
     pub fn programs(&self) -> usize {
         self.programs.len()
     }
@@ -1102,6 +1146,7 @@ impl Rewards {
             of_market: self.of_market.clone(),
             open: BTreeMap::new(),
             kinds: self.kinds.clone(),
+            retention: self.retention.clone(),
             first_print_ns: BTreeMap::new(),
             refused: self.refused.clone(),
         }
@@ -1300,6 +1345,7 @@ impl Rewards {
             Self::advance(
                 &mut self.open,
                 &mut self.kinds,
+                &mut self.retention,
                 origin,
                 id,
                 program,
@@ -1399,6 +1445,7 @@ impl Rewards {
         Self::advance(
             &mut self.open,
             &mut self.kinds,
+            &mut self.retention,
             origin,
             id,
             program,
@@ -1414,6 +1461,7 @@ impl Rewards {
     fn advance(
         open: &mut BTreeMap<Key, Windows>,
         kinds: &mut std::sync::Arc<BTreeMap<Kind, Count>>,
+        retention: &mut RetentionIndex,
         origin: &str,
         id: &Key,
         program: &Program,
@@ -1519,14 +1567,9 @@ impl Rewards {
             }
             for (octave, tail_price, filled, retained, spread_tier) in closed {
                 let next = u64::try_from(kinds.len()).expect("a count of kinds");
+                let kind = Kind { origin: origin.to_owned(), buy, octave, tail_price, spread_tier };
                 let count = std::sync::Arc::make_mut(kinds)
-                    .entry(Kind {
-                        origin: origin.to_owned(),
-                        buy,
-                        octave,
-                        tail_price,
-                        spread_tier,
-                    })
+                    .entry(kind.clone())
                     .or_insert(Count {
                         first: next,
                         windows: 0,
@@ -1539,6 +1582,9 @@ impl Rewards {
                 } else {
                     count.retained += retained;
                 }
+                let local = count.retained().expect("closed window retention is on the unit grid");
+                std::sync::Arc::make_mut(retention).entry(kind.cohort()).or_default()
+                    .replace(spread_tier, local);
             }
         }
     }
@@ -1674,11 +1720,6 @@ impl Rewards {
             let hours = q_f64(&seconds) / 3600.0;
             horizons.push((octave, seconds, hours));
             octave += 1;
-        }
-        let mut cohorts: BTreeMap<_, Trials> = BTreeMap::new();
-        let group = |k: &Kind| (k.origin.clone(), k.buy, k.octave, k.tail_price);
-        for (kind, count) in self.kinds.iter() {
-            cohorts.entry(group(kind)).or_default().include(count.retained()?);
         }
         // Scope-local lifetime bounds depth storage. One walk serves
         // all quote prices and sizes on this book, program and tick grid.
@@ -1844,12 +1885,17 @@ impl Rewards {
                             std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
                             std::collections::btree_map::Entry::Vacant(entry) => {
                                 let kind = entry.key();
-                                let cohort = match cohorts.get(&group(kind)) {
-                                    Some(trials) => *trials,
+                                let group = self.retention.get(&kind.cohort());
+                                let cohort = match group {
+                                    Some(group) => group.total,
                                     None => Trials::default(),
                                 };
                                 let (local, windows, fills) = match self.kinds.get(kind) {
-                                    Some(count) => (count.retained()?, count.windows, count.filled),
+                                    Some(count) => {
+                                        let local = group.and_then(|g| g.spreads.get(&kind.spread_tier))
+                                            .ok_or("reward window absent from retention index")?;
+                                        (*local, count.windows, count.filled)
+                                    }
                                     None => (Trials::default(), 0, 0),
                                 };
                                 let adverse = up(adverse_contact(kind.tail_price, *hours, windows, fills));
@@ -2197,6 +2243,31 @@ mod tests {
         }
         assert!(fresh.kinds.values().any(|count| count.windows != 0));
         assert_eq!(rewards.digest(), fresh.digest());
+        let pinned = fresh.counts();
+        let digest = pinned.digest();
+        score(&mut fresh, 8);
+        assert_ne!(fresh.digest(), digest);
+        assert_eq!(pinned.digest(), digest);
+        for state in [&fresh, &pinned] {
+            let mut cold = BTreeMap::<Cohort, Trials>::new();
+            for (kind, count) in state.kinds().iter() {
+                cold.entry(kind.cohort()).or_default().include(count.retained().unwrap());
+            }
+            assert_eq!(cold.len(), state.retention.len());
+            for (key, expected) in cold {
+                let actual = state.retention[&key].total;
+                assert_eq!((actual.hits, actual.n), (expected.hits, expected.n));
+            }
+        }
+        let mut invalid = pinned.kinds().clone();
+        std::sync::Arc::make_mut(&mut invalid).values_mut().next().unwrap().retained = u128::MAX;
+        let before = fresh.digest();
+        assert!(fresh.replace_counts(invalid).is_err());
+        assert_eq!(fresh.digest(), before);
+        fresh.replace_counts(pinned.kinds().clone()).unwrap();
+        assert_eq!(fresh.digest(), digest);
+        fresh.replace_counts(Default::default()).unwrap();
+        assert!(fresh.retention.is_empty());
     }
 
     #[test]
@@ -2659,7 +2730,7 @@ mod checkpoint {
     record!(Window { start_ns, price, tail_price, scores, spread_tier, last_ns, factor, integral, filled });
     record!(Program { market, reward, asset, period, target, discount, max_spread, snapshot_seconds,
         anchor_share, both_sides, side_share, whole_level, minimum_payout, payout_business_days });
-    record!(Rewards { rules, waiting, programs, of_market, open, kinds, first_print_ns, refused; derive program_prefix });
+    record!(Rewards { rules, waiting, programs, of_market, open, kinds, first_print_ns, refused; derive program_prefix, retention });
 
     impl Store for Period {
         fn save(&self, out: &mut impl Write) -> io::Result<()> {
