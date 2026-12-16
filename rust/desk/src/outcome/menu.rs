@@ -1371,6 +1371,13 @@ impl Scoped {
                 (updates, fresh)
             })
         };
+        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            eprintln!("menu_books {}", serde_json::json!({
+                "cut": cut, "visited": cells.len(), "invalidated_slots": dirty.len(),
+                "recomputed": updates.len(), "unchanged": index.books.len() - cells.len(),
+                "new_bindings": fresh.len(),
+            }));
+        }
         state.register(&view.market, fresh);
         for (name, entry) in updates {
             state.directory.insert(name, entry);

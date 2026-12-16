@@ -59,7 +59,7 @@ pub(super) struct Engine(Arc<Mutex<State>>);
 
 #[derive(Default)]
 struct State {
-    #[cfg(test)]
+    visited: usize,
     evaluated: usize,
     previous: Option<Revision>,
     wall_ms: Option<i64>,
@@ -144,6 +144,7 @@ impl Engine {
             || head.signals.revision < state.signals
             || head.public.aliases.revision < state.alias_revision
             || head.public.leads.revision < state.lead_revision;
+        let previous_prices = state.prices.len();
         if reset {
             state.publisher.reset();
             let publisher = std::mem::take(&mut state.publisher);
@@ -160,6 +161,14 @@ impl Engine {
             reset,
         )?;
         let forecast = state.update(head, &cut, snapshot, at_ms, reset, kinds)?;
+        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            let unchanged = state.prices.len() - state.evaluated;
+            eprintln!("forecast_marginals {}", serde_json::json!({
+                "cut": cut.scoped.cut, "reset": reset, "visited": state.visited,
+                "invalidated": previous_prices - unchanged, "recomputed": state.evaluated,
+                "unchanged": unchanged,
+            }));
+        }
         state.previous = cut.changes.map(|c| c.current);
         state.wall_ms = Some(at_ms);
         Ok(forecast)
@@ -331,9 +340,9 @@ impl State {
         let mut triggers = groups.clone();
         let mut strata = BTreeMap::new();
         let at = view::terms::utc_from_wall_ns(cut.issued.wall_ns);
-        #[cfg(test)]
-        {
-            self.evaluated = dirty.len();
+        self.evaluated = dirty.len();
+        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            self.visited = snapshot.touched.union(&dirty).count();
         }
         for name in &dirty {
             let price = self.prices.get_mut(name).ok_or("orphan forecast timer")?;

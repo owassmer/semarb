@@ -448,24 +448,32 @@ impl Fills {
         // Toggle the visit mark once per complete pass. Unchanged segments
         // stay in place, and only departures require a retirement sweep.
         index.seen = !index.seen;
-        let mut unvisited = index.segments.len();
+        let previous = index.segments.len();
+        let mut unvisited = previous;
+        let mut replaced = 0;
+        let mut visited = 0;
+        let mut unchanged = 0;
         let mut totals = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for menu in &scoped.menus {
             if menu.alternatives.len() <= 1 {
                 continue;
             }
+            visited += 1;
             let inputs = segments::Inputs::of(menu, &self.flow, view, books, &priced, &index.segments);
             if let Some(key) = &inputs {
                 if let Some(reused) = index.segments.get_mut(&key.name) {
-                    if reused.seen != index.seen {
+                    let prior = reused.seen != index.seen;
+                    if prior {
                         reused.seen = index.seen;
                         unvisited -= 1;
                     }
                     if reused.matches(menu, key, statistics) {
+                        unchanged += 1;
                         output.push(&reused.segment, &mut totals);
                         continue;
                     }
+                    replaced += usize::from(prior);
                 }
             }
             let mut depth_reads = Vec::new();
@@ -613,6 +621,13 @@ impl Fills {
         }
         if unvisited != 0 {
             index.segments.retain(|_, cached| cached.seen == index.seen);
+        }
+        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            eprintln!("fill_segments {}", serde_json::json!({
+                "cut": scoped.cut, "visited": visited, "withdrawn": unvisited,
+                "invalidated": replaced + unvisited,
+                "recomputed": visited - unchanged, "unchanged": unchanged,
+            }));
         }
         output.publish(index);
         index.bands = bands;

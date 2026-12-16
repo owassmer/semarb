@@ -458,7 +458,7 @@ pub(super) mod decision {
     }
 
     /// The market's menu with one more act: resting a bid of `lots` least fills at its yes bid.
-    fn one_quote(lots: u64) -> (Scoped, BankrollState, Leg) {
+    pub(in crate::outcome) fn one_quote(lots: u64) -> (Scoped, BankrollState, Leg) {
         let (mut scoped, bankroll, take) = one_take(lots);
         let (_, _, venue, settlement, lot, _, bid) = eth_market();
         let leg = Leg::claim(
@@ -554,6 +554,42 @@ pub(super) mod decision {
                     lower: accrued,
                 })),
             ],
+        }
+    }
+
+    #[test]
+    fn maintained_quote_credit_matches_cold_on_amount_size_and_capital_clock_changes() {
+        use crate::outcome::joint::{FundingState, LawBook, PricingCut};
+        let (scoped, bankroll, leg) = one_quote(10);
+        let state = FundingState::default();
+        let asset = &bankroll.numeraire;
+        for (amount, size, rate) in [
+            (q(2, 3), Q::one(), Q::zero()),
+            (q(2, 3), Q::one(), Q::zero()),
+            (q(2, 3), Q::one(), q(1, 100)),
+            (q(2, 3), q(2, 1), Q::zero()),
+            (q(3, 7), q(2, 1), Q::zero()),
+        ] {
+            let mut quote = leg.clone();
+            quote.quantity = leg.quantity.mul(&size);
+            let mut laws = rested(&quote, q(1, 100), amount.clone(), q(9, 10), asset);
+            let Law::Accrual(credit) = &mut laws.laws[1] else { panic!("missing reward") };
+            credit.release = Some(q(3, 1));
+            let rates = if rate.is_zero() { BTreeMap::new() } else {
+                BTreeMap::from([(bankroll.pools[0].key(), rate.clone())])
+            };
+            let book = LawBook::new(&laws.laws, &[]);
+            let warm = PricingCut::new(&scoped, &bankroll).maintain(&state)
+                .assemble_bounded(&book, &rates, None).unwrap().unwrap();
+            let cold = assemble(&scoped, &bankroll, &laws, &rates).unwrap();
+            assert!(warm.problem.domain == cold.problem.domain);
+            if rate.is_zero() {
+                let lot = &warm.columns[0].unit[0].quantity;
+                let expected = proposer::qmath::q_div(&amount.mul(lot), &quote.quantity).unwrap()
+                    .over(Sign::Pos, &warm.wealth_scale);
+                let rewards = &warm.problem.domain.scopes[0].legs[1].cash;
+                assert!(!rewards.is_empty() && rewards.iter().all(|q| q == &expected));
+            }
         }
     }
 

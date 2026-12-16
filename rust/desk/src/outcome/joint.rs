@@ -427,6 +427,41 @@ struct SpotProfile {
     scale: PosQ,
     claims: Vec<Option<usize>>,
     cash: Vec<Vec<Q>>,
+    credit: std::sync::Mutex<Option<LotCredit>>,
+}
+
+// The normalized payment for one lot is independent of settlement, the
+// quote's contact probability, the current clock and capital scarcity.
+// Those inputs are reapplied even when the payment itself is unchanged.
+struct LotCredit {
+    scale: PosQ,
+    lot: Q,
+    quoted: PosQ,
+    amount: Q,
+    normalized: Q,
+}
+
+fn lot_credit(
+    profile: Option<&SpotProfile>,
+    amount: &Q,
+    lot: &Q,
+    quoted: &PosQ,
+    scale: &PosQ,
+) -> Result<(Q, bool), String> {
+    let mut saved = profile.map(|p| p.credit.lock().map_err(|_| "credit memo poisoned")).transpose()?;
+    if let Some(row) = saved.as_ref().and_then(|slot| slot.as_ref()) {
+        if row.quoted == *quoted && row.lot == *lot && row.scale == *scale && row.amount == *amount {
+            return Ok((row.normalized.clone(), true));
+        }
+    }
+    let normalized = amount.mul(&lot.over(Sign::Pos, &quoted.times(scale)));
+    if let Some(slot) = saved.as_mut() {
+        **slot = Some(LotCredit {
+            scale: scale.clone(), lot: lot.clone(), quoted: quoted.clone(),
+            amount: amount.clone(), normalized: normalized.clone(),
+        });
+    }
+    Ok((normalized, false))
 }
 
 impl SpotProfile {
@@ -1790,6 +1825,8 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
     };
     let compatible = previous.as_ref().filter(|prior| prior.capital.same_funding_structure(bankroll));
     type ScopeBuiltCols = Result<(Vec<Column>, Vec<(usize, usize)>, BTreeMap<String, u64>, adverse::Witnesses, Option<Q>), BuildError>;
+    let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
+    let reused_projections = std::sync::atomic::AtomicUsize::default();
     let build_scope_cols = |range: std::ops::Range<usize>| -> ScopeBuiltCols {
         let mut local_cols = Vec::new();
         let mut retained = Vec::new();
@@ -1803,6 +1840,9 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
                 .and_then(|rules| adverse::requirements(menu, rules));
             let screen = required.and_then(|row| adverse::reuse(menu, row, &basis));
             if let Some(adverse::ResultKind::Project(proof, precision)) = screen {
+                if profile {
+                    reused_projections.fetch_add(1, Ordering::Relaxed);
+                }
                 if let Some(value) = precision {
                     tick = Some(match tick { Some(old) => old.min(&value), None => value });
                 }
@@ -1926,6 +1966,15 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
         && retained.len() == prior.spans.len()
         && retained.iter().all(|(scope, old)| scope == old)
         && prior.depth.current(scoped));
+    if profile && !scoped.menus.is_empty() {
+        let kept = retained.len() + reused_projections.load(Ordering::Relaxed);
+        eprintln!("funding_scopes {}", serde_json::json!({
+            "cut": scoped.cut, "visited": scoped.menus.len(), "unchanged": kept,
+            "recomputed": scoped.menus.len() - kept, "matrix_reused": unchanged.is_some(),
+            "fresh_native_columns": fresh.iter().map(Vec::len).sum::<usize>(),
+        }));
+    }
+    let geometry_start = Instant::now();
     let geometry = if let Some(prior) = unchanged {
         prior.bind_cash(bankroll, &scale)?
     } else {
@@ -1963,6 +2012,12 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
             _ => Arc::new(compile_geometry(scoped, bankroll, columns, &scale, budget)?),
         }
     };
+    if profile {
+        eprintln!("geometry {}", serde_json::json!({
+            "cut": scoped.cut, "seconds": geometry_start.elapsed().as_secs_f64(),
+            "same_matrix": previous.as_ref().is_some_and(|old| Arc::ptr_eq(old, &geometry)),
+        }));
+    }
     if let Some(cache) = state {
         if !previous.as_ref().is_some_and(|old| Arc::ptr_eq(old, &geometry)) {
             *cache.geometry.lock().map_err(|_| "funding history poisoned")? = Some(geometry.clone());
@@ -2272,8 +2327,10 @@ fn assemble_until(
         bounds: Vec::new(),
         terms: BTreeMap::new(),
     };
+    let events_start = Instant::now();
     let (mut atoms, needed) = world_events(scoped, settlement, &funding, &mut credal_rows, budget)?;
     let kept = needed.ordered();
+    let events_end = Instant::now();
     struct LocalScopeBuilt {
         scope_idx: usize,
         scope: FactoredScope,
@@ -2281,6 +2338,10 @@ fn assemble_until(
         local_bounds: Vec<Q>,
         local_terms: Vec<FactoredTerm>,
     }
+    let work = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
+    let credit_ns = std::sync::atomic::AtomicU64::default();
+    let credits = std::sync::atomic::AtomicUsize::default();
+    let reused = std::sync::atomic::AtomicUsize::default();
     let build_one_scope = |s: usize| -> Result<LocalScopeBuilt, BuildError> {
         budget.check()?;
         let menu = &scoped.menus[s];
@@ -2362,6 +2423,7 @@ fn assemble_until(
             if let Some(slot) = slot {
                 slot.get_or_init(|| Box::new(SpotProfile {
                     grid: menu.domain.grid_identity(),
+                    credit: Default::default(),
                     scale: scale.clone(),
                     claims: column.unit.iter()
                         .map(|leg| menu.domain.claim_index(&leg.origin, &leg.listing))
@@ -2469,7 +2531,16 @@ fn assemble_until(
                         let Some(whole) = positive_or_none(&order.quantity) else {
                             continue;
                         };
-                        let part = amount.mul(lot_sizes[l]).over(Sign::Pos, &whole);
+                        let credit_start = work.then(Instant::now);
+                        let (part, current) = lot_credit(
+                            columns[*c].spot.get().map(Box::as_ref), amount, lot_sizes[l], &whole, scale,
+                        )?;
+                        if work {
+                            credits.fetch_add(1, Ordering::Relaxed);
+                            if current {
+                                reused.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         let rate = rate_of(
                             clock.rates,
                             &leg.origin,
@@ -2477,20 +2548,23 @@ fn assemble_until(
                             asset,
                             &clock.zero,
                         );
-                        let mut cash = Vec::with_capacity(worlds);
-                        for world in &menu.domain.worlds {
-                            let value = in_numeraire(
-                                bankroll,
-                                world,
-                                &leg.origin,
-                                leg.account.as_deref(),
-                                asset,
-                                &part,
-                            )?;
-                            cash.push(
-                                discounted(&value, release.as_ref(), rate, &clock.precision)?
-                                    .over(Sign::Pos, scale),
-                            );
+                        // Conversion and discount are homogeneous in the
+                        // payment under positive wealth normalization.
+                        let cash = if *asset == bankroll.numeraire {
+                            vec![discounted(&part, release.as_ref(), rate, &clock.precision)?; worlds]
+                        } else {
+                            let mut cash = Vec::with_capacity(worlds);
+                            for world in &menu.domain.worlds {
+                                let value = in_numeraire(
+                                    bankroll, world, &leg.origin, leg.account.as_deref(), asset, &part,
+                                )?;
+                                cash.push(discounted(&value, release.as_ref(), rate, &clock.precision)?);
+                            }
+                            cash
+                        };
+                        if let Some(start) = credit_start {
+                            let ns = u64::try_from(start.elapsed().as_nanos()).expect("credit elapsed ns");
+                            credit_ns.fetch_add(ns, Ordering::Relaxed);
                         }
                         accruals.push((l, FactoredLeg { column: *c, cash }, lower.clone()));
                     }
@@ -2620,6 +2694,7 @@ fn assemble_until(
             }
             flat
         };
+    let scopes_end = Instant::now();
     let mut scopes = Vec::with_capacity(kept.len());
     let mut release: Vec<Option<Q>> = vec![None; columns.len()];
     for built in built_scopes {
@@ -2659,6 +2734,19 @@ fn assemble_until(
         }
     }
     let native = columns.len();
+    if work && !scoped.menus.is_empty() {
+        let visited = credits.load(Ordering::Relaxed);
+        let unchanged = reused.load(Ordering::Relaxed);
+        eprintln!("assembly {}", serde_json::json!({
+            "cut": scoped.cut, "columns": native, "funding": (t_funded - t_start).as_secs_f64(),
+            "world_events": (events_end - events_start).as_secs_f64(),
+            "scope_build": (scopes_end - events_end).as_secs_f64(),
+            "pricing": t_funded.elapsed().as_secs_f64(), "credits": {
+                "summed_worker_ns": credit_ns.load(Ordering::Relaxed),
+                "visited": visited, "unchanged": unchanged, "recomputed": visited - unchanged,
+            },
+        }));
+    }
     if profile {
         eprintln!("assemble: {native} cols, {} scopes, funding={:?} pricing={:?}",
                   scopes.len(), t_funded - t_start, t_funded.elapsed());
@@ -3103,6 +3191,11 @@ impl PricingCut<'_> {
                     saved.goal == goal && saved.precision == joint.precision
                         && saved.eligible == eligible && saved.domain == joint.problem.domain
                 });
+                if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+                    eprintln!("comparison {}", serde_json::json!({
+                        "cut": scoped.cut, "columns": joint.columns.len(), "reused": matched.is_some(),
+                    }));
+                }
                 if let Some(saved) = matched {
                     let mut decision = saved.decision.clone();
                     decision.refusals.clone_from(&joint.refusals);

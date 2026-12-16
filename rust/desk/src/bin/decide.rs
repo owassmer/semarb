@@ -1,7 +1,7 @@
 //! `decide`: the desk's decision process.
 //!
 //! `decide live --ring RING --tape TAPE --report FILE`
-//! `decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD]`
+//! `decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD] [--cuts CUT,...]`
 //! `decide replay --tape TAPE`
 //!
 //! Live valuation reads the catalog publication paired with its receipt
@@ -87,7 +87,7 @@ use semantics::Meaning;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "decide live --ring RING --tape TAPE --report FILE [--standby SOCKET] [--state FILE] [--zstar-reads FILE]\n\
-                     decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD] [--state FILE] [--zstar-reads FILE]\n\
+                     decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD] [--cuts CUT,...] [--state FILE] [--zstar-reads FILE]\n\
                      decide learn --tape TAPE --state-out FILE [--state FILE] [--until RECORD]\n\
                      decide replay --tape TAPE [--state FILE]";
 
@@ -730,7 +730,9 @@ fn prepare_at(
     // Opportunity costs come from marginal constraints on today's actions.
     let rates = BTreeMap::new();
     let t0 = Instant::now();
-    let anchors = rewards.anchors(view, &books, &now, issued.monotonic_ns);
+    let t_anchors = Instant::now();
+    let anchors = rewards.anchors(view, &books, &now, issued.monotonic_ns, &mut state.rewards);
+    let t_menu = Instant::now();
     let mut scoped = Scoped::from_view_cached(view, compiler, lowered, chain, &bankroll, &anchors, issued, &mut state.menus, &books)?;
     let t1 = Instant::now();
     // `K`: the observation head over published fixing series (CF Benchmarks, etc.), the second
@@ -745,6 +747,7 @@ fn prepare_at(
     } = evidence.obs.laws_incremental(
         lowered, &scoped, issued, kinds, view, state.menus.delta(), evidence.semantic_delta,
     )?;
+    let t_observed = Instant::now();
     state.forecast_deadline = forecast_delta.next_deadline();
     for (reason, n) in obs_refused {
         *scoped.refusals.entry(reason).or_default() += n;
@@ -798,6 +801,7 @@ fn prepare_at(
         snapshot.freeze(&scoped, menu, Arc::clone(&books.clocks))?;
     }
     // `K`: System One's credal factors at their counts, the third source (`source_risk(2)`).
+    let t_inputs = Instant::now();
     let system = state.system_laws.at(lowered, kinds)?;
     let credal = system.credal.clone();
     for (reason, n) in &system.refusals {
@@ -805,6 +809,7 @@ fn prepare_at(
     }
     // Pricing and arrival share the same contingent settlement coordinates.
     let mut active_only = CredalSet::vacuous();
+    let t_fills = Instant::now();
     let (fill_laws, refused) = fills.laws_indexed(view, &scoped, &forecast_delta, &books, &mut state.fills)?;
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
@@ -824,6 +829,7 @@ fn prepare_at(
         active_only = active_only.with(z_laws);
     }
     // Retained reward and adverse fills refer to the same exposure horizon.
+    let t_rewards = Instant::now();
     let (reward_laws, refused) = rewards.laws(
         view, &scoped, fills, &at_ns, state.menus.admission(), &mut state.rewards,
     )?;
@@ -879,6 +885,33 @@ fn prepare_at(
     let funding = state.funding.clone();
     let cancel = scoped.menus.iter().any(|menu| !menu.working.is_empty());
     let expiry = times.search_expiry(read_at, issued.monotonic_ns, cancel, deadline_monotonic_ns)?;
+    if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+        let edits = state.menus.admission();
+        let window = |immediate| {
+            let cap = deadline_monotonic_ns;
+            let remaining = |end: u64| {
+                let end = if cap == 0 { end } else { end.min(cap) };
+                end.checked_sub(issued.monotonic_ns)
+            };
+            json!({
+                "validity_ns": validity_ns(immediate),
+                "remaining_ns": times.horizons[usize::from(immediate)]
+                    .map(|(low, high)| (remaining(low), remaining(high))),
+            })
+        };
+        eprintln!("desk {}", json!({
+            "cut":cut, "authority":expiry.zip(read_at).map(|(end, start)| end.duration_since(start).as_secs_f64()),
+            "immediate":window(true), "resting":window(false),
+            "elapsed":read_at.map(|start| start.elapsed().as_secs_f64()),
+            "anchors":(t_menu - t_anchors).as_secs_f64(), "menu":scoped.timing,
+            "forecast":(t_observed - t1).as_secs_f64(), "inputs":(t_inputs - t_observed).as_secs_f64(),
+            "system":(t_fills - t_inputs).as_secs_f64(), "fills":(t_rewards - t_fills).as_secs_f64(),
+            "rewards":(t1b - t_rewards).as_secs_f64(),
+            "admitted_batches":{"visited":edits.len, "replaced":edits.changed.len(), "unchanged":edits.len-edits.changed.len()},
+            "forecast_segments":{"current":forecast_delta.segments().len(), "replaced":forecast_delta.replacements.len(),
+                "withdrawn":forecast_delta.removed.len()},
+        }));
+    }
     let concurrent = change.is_some() && (!conditional.is_empty() || expiry.is_some());
     Ok(Some(conditional::valuation(concurrent, move |ready| {
         let covered = desk::outcome::credal::OrderRef::coverage(&predicted_orders);
@@ -938,6 +971,10 @@ fn prepare_at(
                 let t2 = Instant::now();
                 let t3 = t2;
                 let timing = json!({
+                    // Compare each grant with the issue clock plus elapsed
+                    // shadow time. Contingent requests follow active ones.
+                    "issued_monotonic_ns": issued_at,
+                    "active_requests": active,
                     "menus": (t1 - t0).as_secs_f64(),
                     // The live index freezes before borrowing the evidence.
                     // Charge that work to the same stage as replay reconstruction.
@@ -1897,7 +1934,13 @@ impl Tally {
         zstar_reads: &'a [JointRead],
     ) -> Result<EvidenceRef<'a>, String> {
         let digest = self.evidence_digest();
+        let before = Instant::now();
         let (publication, census) = self.meaning.read(self.semantic_next)?;
+        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            eprintln!("meaning {}", json!({
+                "cut": self.cut, "seconds": before.elapsed().as_secs_f64(), "work": publication.profile(),
+            }));
+        }
         let census = Self::census(census);
         let lowered = publication.snapshot();
         Ok(EvidenceRef {
@@ -2251,6 +2294,7 @@ struct InputTimes {
     // A fresh native order can still lack a current observation branch.
     // Only a replacement covering that claim may make it executable.
     latest: Option<u64>,
+    horizons: [Option<(u64, u64)>; 2],
     conditional_only: std::collections::BTreeSet<(String, Key, bool)>,
     clocks: Arc<view::market::MarketClocks>,
     makers: BTreeMap<(String, Key), MakerTouch>,
@@ -2263,7 +2307,7 @@ impl InputTimes {
     }
 
     fn from_clocks(clocks: Arc<view::market::MarketClocks>) -> Self {
-        Self { latest: None, clocks, makers: BTreeMap::new(), conditional_only: Default::default() }
+        Self { latest: None, horizons: [None; 2], clocks, makers: BTreeMap::new(), conditional_only: Default::default() }
     }
 
     fn book(&self, origin: &str, listing: &Agreement) -> Result<u64, String> {
@@ -2386,6 +2430,11 @@ impl InputTimes {
             }
         };
         self.latest = self.latest.max(latest);
+        if let Some(end) = latest {
+            let (earliest, latest) = self.horizons[usize::from(immediate)].get_or_insert((end, end));
+            *earliest = (*earliest).min(end);
+            *latest = (*latest).max(end);
+        }
         Ok(())
     }
 }
@@ -2851,6 +2900,18 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     };
     let from = record_bound("--from")?;
     let until = record_bound("--until")?;
+    // Fixed exclusive cuts provide repeatable warm vs cold diagnostics.
+    // Only the choice of inputs changes. Authority still starts at the read.
+    let mut cuts = fields.remove("--cuts").map(|list| {
+        let values = list.split(',').map(|item| item.parse::<u64>().map_err(|_| "invalid shadow cut"))
+            .collect::<Result<VecDeque<_>, _>>()?;
+        if values.front() == Some(&0) || !values.iter().is_sorted_by(|a, b| a < b)
+            || from.is_some() || until.is_some()
+        {
+            return Err("--cuts requires strictly increasing positive cuts without --from or --until");
+        }
+        Ok(values)
+    }).transpose()?;
     let state_path = fields.remove("--state").map(PathBuf::from);
     let mut zstar_tailer = fields
         .remove("--zstar-reads")
@@ -2916,7 +2977,12 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             continue;
         };
         let at = now.ticks_ns().to_q();
-        if at.compare(&due_ns) == exact::num::Cmp::Less {
+        if let Some(targets) = &mut cuts {
+            if targets.front() != Some(&view.cut_u64()) {
+                continue;
+            }
+            targets.pop_front();
+        } else if at.compare(&due_ns) == exact::num::Cmp::Less {
             continue;
         }
         let started = Instant::now();
@@ -2974,10 +3040,16 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             writeln!(out, "{line}").map_err(|e| e.to_string())?;
             out.flush().map_err(|e| e.to_string())?;
         }
+        if cuts.as_ref().is_some_and(VecDeque::is_empty) {
+            break;
+        }
         let took = Q::from_u64(
             u64::try_from(started.elapsed().as_nanos()).map_err(|_| "decision time overflow")?,
         );
         due_ns = at.add(&took);
+    }
+    if let Some(missing) = cuts.and_then(|targets| targets.front().copied()) {
+        return Err(format!("tape lacks timed shadow cut {missing}"));
     }
     eprintln!("decide shadow: {decided} decisions, {unfunded} cuts with no funded pool");
     Ok(())

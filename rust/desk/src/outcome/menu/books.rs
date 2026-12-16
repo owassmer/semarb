@@ -390,6 +390,10 @@ impl MenuState {
         now: &UtcInstant,
         bankroll: &super::BankrollState,
     ) -> Arc<super::PortfolioInventory> {
+        let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some().then(std::time::Instant::now);
+        let mut reached = 0;
+        let mut reused = 0;
+        let mut principal_time = std::time::Duration::ZERO;
         let exposed: BTreeSet<_> = bankroll
             .holdings
             .iter()
@@ -427,9 +431,20 @@ impl MenuState {
                     .filter(|a| a.matches(m) && a.funding.as_ref().zip(funding)
                         .is_some_and(|(a, b)| Arc::ptr_eq(a, b)));
                 let principal = match existing {
-                    Some(old) => old.principal.clone(),
+                    Some(old) => {
+                        reused += 1;
+                        old.principal.clone()
+                    }
                     None if held => None,
-                    None => super::principal_reach(m, bankroll),
+                    None => {
+                        let begin = profile.map(|_| std::time::Instant::now());
+                        let result = super::principal_reach(m, bankroll);
+                        if let Some(begin) = begin {
+                            principal_time += begin.elapsed();
+                        }
+                        reached += 1;
+                        result
+                    }
                 };
                 AccountReach {
                     funding: funding.cloned(),
@@ -460,7 +475,15 @@ impl MenuState {
                 },
             );
         }
+        let snapshot = std::time::Instant::now();
         let inventory = self.depth.snapshot(&view.view, &view.market, now, &self.pending, changes);
+        if let Some(begin) = profile {
+            eprintln!("reach {}", serde_json::json!({
+                "cut": view.cut_u64(), "visited": reused + reached, "unchanged": reused,
+                "recomputed": reached, "principal": principal_time.as_secs_f64(),
+                "roster": (snapshot - begin).as_secs_f64(), "snapshot": snapshot.elapsed().as_secs_f64(),
+            }));
+        }
         // A mirror, standing reservation or authority change can replace a
         // native route even if this listing received no price update.
         for name in self.depth.changed_books() {
