@@ -1648,7 +1648,7 @@ fn open_visiting(
                     Some(why) => why.to_owned(),
                     None => "its end".to_owned(),
                 };
-                return Err(RestoreError::Diverged(format!(
+                return Err(RestoreError::Short(format!(
                     "{} holds no step at receipt {wanted}, short of {at}: {why}",
                     dir.display()
                 )));
@@ -2244,6 +2244,9 @@ pub enum RestoreError {
     Malformed(Malformed),
     /// A stored record that does not continue from the state before it.
     Diverged(String),
+    /// The store's steps end before the receipt asked for: past its end, or pruned while read,
+    /// where a store that keeps only its newest checkpoint replaced the one opened from.
+    Short(String),
 }
 
 impl std::fmt::Display for RestoreError {
@@ -2252,6 +2255,7 @@ impl std::fmt::Display for RestoreError {
             RestoreError::Io(err) => write!(f, "reading the store: {err}"),
             RestoreError::Malformed(err) => write!(f, "a checkpoint: {err}"),
             RestoreError::Diverged(why) => write!(f, "the store does not continue its checkpoint: {why}"),
+            RestoreError::Short(why) => write!(f, "the store's steps end short: {why}"),
         }
     }
 }

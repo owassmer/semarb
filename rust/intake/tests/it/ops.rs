@@ -1199,7 +1199,7 @@ fn a_consumer_opens_the_publishers_history_at_its_own_receipt_paired_by_chain() 
     );
     // A receipt past the store's end is refused, and before its first checkpoint there is none.
     let last = records[total - 1].seq.0;
-    let Err(RestoreError::Diverged(why)) = open_at(&dir, None, last + 5, None) else {
+    let Err(RestoreError::Short(why)) = open_at(&dir, None, last + 5, None) else {
         panic!("a receipt past the store's end was opened");
     };
     assert_eq!(why, format!("{} holds no step at receipt {}, short of {}: its end", dir.display(), last + 1, last + 5));

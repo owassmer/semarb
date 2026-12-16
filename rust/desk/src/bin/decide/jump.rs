@@ -224,21 +224,37 @@ fn open(
         let asked = Instant::now();
         loop {
             match ops::open_at(dir, Some(blobs.clone()), at, Some(&carried.chain)) {
-                Ok(opened) => break opened,
-                Err(why) if asked.elapsed() > STORE_WRITING => {
-                    return Err(format!("{} through the carried head at {at}: {why:?}", dir.display()))
-                }
-                Err(_) => thread::sleep(ASK_AGAIN),
+                Err(why) if asked.elapsed() <= STORE_WRITING && moved_on(&why) => thread::sleep(ASK_AGAIN),
+                opened => break moved(opened)?,
             }
         }
     } else {
-        ops::open_through(dir, Some(blobs.clone()), frontier, visit).map_err(|why| format!("{why:?}"))?
+        moved(ops::open_through(dir, Some(blobs.clone()), frontier, visit))?
     };
     let Some(opened) = opened else { return Ok(None) };
     if opened.links.iter().any(|&(next, chain)| next == carried.next && chain != carried.chain) {
         return Err(format!("{} and decide's state are two histories at {}", dir.display(), carried.next));
     }
     Ok(Some(opened))
+}
+
+/// Whether an opening failed only because the store moved on from what it read: a checkpoint
+/// replaced and the steps after it pruned, or the last step not yet written.
+fn moved_on(why: &ops::RestoreError) -> bool {
+    match why {
+        ops::RestoreError::Short(_) => true,
+        ops::RestoreError::Io(err) => err.kind() == std::io::ErrorKind::NotFound,
+        ops::RestoreError::Malformed(_) | ops::RestoreError::Diverged(_) => false,
+    }
+}
+
+/// An opening, with one the store moved on from counted as nothing to open now.
+fn moved(opened: Result<Option<ops::Opened>, ops::RestoreError>) -> Result<Option<ops::Opened>, String> {
+    match opened {
+        Ok(opened) => Ok(opened),
+        Err(why) if moved_on(&why) => Ok(None),
+        Err(why) => Err(format!("{why}")),
+    }
 }
 
 fn head(opened: &ops::Opened) -> Result<Head, String> {
