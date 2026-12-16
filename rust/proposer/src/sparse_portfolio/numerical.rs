@@ -42,13 +42,14 @@ fn scalar(value: &Q) -> f64 {
 
 // Each nonzero owns a slot in its column. The reverse link lets both
 // vectors swap-remove a cancelled coefficient without tree lookups.
+#[derive(Clone)]
 struct Entry {
     column: usize,
     value: f64,
     slot: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Dictionary {
     rows: Vec<Vec<Entry>>,
     rhs: Vec<f64>,

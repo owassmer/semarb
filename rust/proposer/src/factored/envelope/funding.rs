@@ -6,7 +6,7 @@ use exact::sparse::check_sparse_lp;
 
 mod frontier;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 // Ties are path-dependent. Reuse only an exact prefix of the sequence of
 // effective local costs on an identical matrix, RHS and native dimension.
@@ -15,6 +15,10 @@ struct PathPrices {
     rhs: Vec<Q>,
     native: usize,
     steps: Vec<(Vec<Q>, Vec<Q>)>,
+    // The first basis predates shared repricing. The terminal basis
+    // covers complete price-path hits and further master iterations.
+    initial: Arc<Dictionary>,
+    terminal: Arc<Dictionary>,
 }
 
 static PATHS: Mutex<Vec<Mutex<Option<PathPrices>>>> = Mutex::new(Vec::new());
@@ -26,7 +30,9 @@ struct Block {
     matrix: SparseMatrix,
     rhs: Vec<Q>,
     cost: Vec<Q>,
-    basis: Dictionary,
+    basis: Arc<Dictionary>,
+    initial: Option<Arc<Dictionary>>,
+    prefix: usize,
     history: Vec<(Vec<Q>, Vec<Q>)>,
     cached: usize,
     materialized: bool,
@@ -120,7 +126,9 @@ fn partition(a: &SparseMatrix, b: &[Q], c: &[Q], n: usize, resources: usize) -> 
                 matrix,
                 rhs,
                 cost,
-                basis: Dictionary::default(),
+                basis: Arc::default(),
+                initial: None,
+                prefix: 0,
                 history: Vec::new(),
                 cached: 0,
                 materialized: false,
@@ -142,10 +150,10 @@ struct Proposal {
 impl Block {
     fn restore_basis(&mut self, pivots: &mut usize) -> Result<()> {
         if !self.materialized {
-            for (cost, expected) in &self.history {
+            for (cost, expected) in &self.history[self.prefix..] {
                 check_deadline()?;
                 let Some((primal, count)) =
-                    self.basis.price_block(&self.matrix, &self.rhs, cost, self.columns.len())?
+                    Arc::make_mut(&mut self.basis).price_block(&self.matrix, &self.rhs, cost, self.columns.len())?
                 else { return Err(invalid("funding basis replay failed")) };
                 if primal != *expected {
                     return Err(invalid("funding basis replay diverged"));
@@ -165,11 +173,21 @@ impl Block {
         }
         if self.last.as_ref().is_none_or(|(old, _)| *old != cost) {
             if !self.materialized {
-                if let Some(step) = old.filter(|path| self.cached > 0 ||
+                if let Some(path) = old.filter(|path| (self.cached > 0 ||
                     (path.native == self.columns.len() && path.rhs == self.rhs && path.matrix == self.matrix))
-                    .and_then(|path| path.steps.get(self.cached)).filter(|(old, _)| old == &cost)
+                    && path.steps.get(self.cached).is_some_and(|(old, _)| old == &cost))
                 {
+                    let step = &path.steps[self.cached];
                     self.cached += 1;
+                    if self.cached == 1 {
+                        self.initial = Some(path.initial.clone());
+                        self.basis = path.initial.clone();
+                        self.prefix = 1;
+                    }
+                    if self.cached == path.steps.len() {
+                        self.basis = path.terminal.clone();
+                        self.prefix = self.cached;
+                    }
                     self.history.push(step.clone());
                     self.last = Some(step.clone());
                     return Ok(true);
@@ -177,13 +195,16 @@ impl Block {
                 self.restore_basis(pivots)?;
             }
             let Some((primal, count)) =
-                self.basis
+                Arc::make_mut(&mut self.basis)
                     .price_block(&self.matrix, &self.rhs, &cost, self.columns.len())?
             else {
                 self.failed = true;
                 return Ok(false);
             };
             *pivots += count;
+            if self.history.is_empty() {
+                self.initial = Some(self.basis.clone());
+            }
             self.history.push((cost.clone(), primal.clone()));
             self.last = Some((cost, primal));
         }
@@ -414,12 +435,14 @@ pub(super) fn solve(
     if profile || std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
         let reused = blocks.iter().map(|b| b.cached).sum::<usize>();
         let count = blocks.iter().map(|b| b.history.len()).sum::<usize>();
-        eprintln!("funding_work blocks={} visited={} reused={reused} recomputed={} pivots={pivots}",
+        let bases = blocks.iter().filter(|b| b.prefix != 0).count();
+        eprintln!("funding_work bases_reused={bases} blocks={} visited={} reused={reused} recomputed={} pivots={pivots}",
             blocks.len(), blocks.len() * rounds, count - reused);
     }
     for (block, slot) in blocks.into_iter().zip(&paths.slots) {
         if !block.failed && block.cached != block.history.len() {
             *slot.lock().expect("exclusive funding block") = Some(PathPrices {
+                initial: block.initial.expect("priced first basis"), terminal: block.basis,
                 matrix: block.matrix, rhs: block.rhs, native: block.columns.len(), steps: block.history,
             });
         }
@@ -456,6 +479,7 @@ mod tests {
         let path = PathPrices {
             matrix: original.matrix, rhs: original.rhs, native: original.columns.len(),
             steps: original.history,
+            initial: original.initial.unwrap(), terminal: original.basis,
         };
         for changed in [false, true] {
             let mut rhs = b.clone();
@@ -470,6 +494,7 @@ mod tests {
                 assert!(cold.price(&prices, &mut pivots, None).unwrap());
                 assert!(warm.last == cold.last);
                 assert_eq!(warm.cached, usize::from(!changed));
+                assert_eq!(warm.prefix, usize::from(!changed));
             }
         }
     }
