@@ -561,6 +561,38 @@ fn conjunction_is_settled_once_across_scopes_and_contradictions_are_reported() {
     // The conjunction is allowed to restrict K, never Gamma.
     assert!(best.worst.lower.wealth_min == Q::from_u64(8));
     assert!(best.worst.support.iter().all(|p| p.worlds == vec![1, 1]));
+    // Interleave an independent copy whose terms use the first row.
+    // Its adverse world is unconstrained by the conjunction of 0 and 2.
+    // The cash floor also checks the unscaled oracle under cfg(test).
+    let mut mixed = (*p.domain).clone();
+    mixed.scopes.insert(1, mixed.scopes[0].clone());
+    mixed.atoms[0].tests[1].scope = 2;
+    let mut marked = best.worst.clone();
+    marked.dual.rows = vec![Q::one(); 3];
+    let compare = |domain: &FactoredDomain| {
+        cash_difference_floor(domain, &best.units, &[Q::zero(), Q::zero()], &marked).unwrap()
+    };
+    let linked = compare(&mixed);
+    let mut fractional = mixed.clone();
+    mixed.atoms.clear();
+    assert!(q_lt(&linked, &compare(&mixed)));
+
+    let q = |n, d| crate::qmath::q_ratio_u64(n, d).unwrap();
+    fractional.bounds = vec![q(2, 3), q(5, 7).neg(), q(3, 8)];
+    fractional.atoms[0].coefficient = q(7, 13);
+    let one = &mut fractional.scopes[0];
+    one.legs.push(one.legs[0].clone());
+    one.legs[1].cash[1] = q(3, 17).neg();
+    one.terms[1].legs.push(1);
+    one.terms[1].coefficient = q(1, 6);
+    marked.dual.rows = vec![q(9, 10), q(1, 25), q(3, 5)];
+    marked.lower.wealth_min = q(1, 19);
+    marked.lower.wealth_max = q(89, 23);
+    let floor = cash_difference_floor(
+        &fractional, &[q(1, 2), q(2, 11)], &[q(3, 4), Q::zero()], &marked,
+    ).unwrap();
+    assert!(floor.is_negative());
+
     std::sync::Arc::make_mut(&mut p.domain).bounds.push(Q::zero());
     std::sync::Arc::make_mut(&mut p.domain).atoms.push(JointAtom {
         row: 3,
