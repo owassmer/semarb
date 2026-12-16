@@ -1097,6 +1097,7 @@ impl Context {
         }
         let activation = result.activation()?;
         let receipt = Arc::new(result.clone());
+        let _switch = grants.switch.lock().map_err(|_| "decision_publication_lost")?;
         let mut current = grants.lock().map_err(|_| "decision_publication_lost")?;
         current.verify_switch(&bindings, &result, clock::now().monotonic_ns)?;
         for slot in prepared.iter().flatten() {

@@ -277,9 +277,12 @@ impl Auditor {
                             grants.bind(cursor, digest)?;
                             drop(self.grants.stage(grants, seq));
                         }
-                        PublicationChange::Retain { cut, chain } => {
+                        PublicationChange::Retain { cut, chain, witness } => {
                             if cut > env.seq.0 || hex(&self.chain_at(cut)?) != chain {
                                 return Err("invalid retained decision chain".into());
+                            }
+                            if let Some(witness) = witness {
+                                witness.verify(self.grants.retention()?)?;
                             }
                         }
                     }
