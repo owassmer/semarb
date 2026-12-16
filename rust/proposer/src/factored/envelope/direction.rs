@@ -519,6 +519,7 @@ struct Checkpoint {
     scale: Q,
     units: Vec<Q>,
     prices: Vec<Q>,
+    rounded: bool,
     candidate: usize,
     knots: Option<Vec<Q>>,
 }
@@ -587,6 +588,7 @@ fn certify(
     let proofs = TrialProofs::get(domain, held, &units, &multipliers, &marginal, terms);
     let marginal_at = marginal_columns(domain);
     let mut trial_index = 0;
+    let mut rounded = false;
     let mut next_candidate = 0;
     let mut next_knots = None;
     let mut can_resume = true;
@@ -598,6 +600,7 @@ fn certify(
         scale = resume.scale;
         units = resume.units;
         multipliers = resume.prices;
+        rounded = resume.rounded;
         next_candidate = resume.candidate;
         next_knots = resume.knots;
         if profile { eprintln!("direction_resume unchanged={trial_index}"); }
@@ -657,7 +660,11 @@ fn certify(
                 breakpoints: knots,
                 log_terms: terms,
             };
-            let subset = support::profitable_subset(domain, held, &units, &dual, &lo, &hi)?;
+            let subset = if rounded || scale == Q::one() {
+                support::profitable_subset(domain, held, &units, &dual, &lo, &hi)?
+            } else {
+                None
+            };
             if profile && subset.is_some() {
                 eprintln!("direction_subset full_columns={} trial={trial_index}", domain.columns);
             }
@@ -665,17 +672,19 @@ fn certify(
             for ((price, bound), value) in common.rows.iter_mut().zip(&domain.bounds).zip(&multipliers) {
                 *price = q_div(&value.mul(&scale), if bound.is_negative() { &lo } else { &hi })?;
             }
-            let repriced = (common.rows != dual.rows).then(|| (units.clone(), dual));
-            // A profitable subset has already cleared the conservative
-            // endpoint screen. Try it before spending further knots
-            // refining a full direction that failed this screen.
-            let candidates = subset.into_iter().chain(std::iter::once((units.clone(), common))).chain(repriced);
+            // Test the screened initial direction first. Preserve the
+            // complete joint line search before dropping any more legs
+            // on a rounded step. Price rounded alternatives only after
+            // that line fails, in the same descending scale order.
+            let repriced = (rounded && common.rows != dual.rows).then(|| (units.clone(), dual));
+            let full = (!rounded).then(|| (units.clone(), common));
+            let candidates = subset.into_iter().chain(full).chain(repriced);
             let checkpoint = |index, candidate, knots| {
                 let mut saved = proofs.checkpoint.lock().expect("trial state");
                 if saved.as_ref().is_none_or(|prev| prev.index < index) {
                     *saved = Some(Checkpoint {
                         index, scale: scale.clone(), units: units.clone(), prices: multipliers.clone(),
-                        candidate, knots,
+                        rounded, candidate, knots,
                     });
                 }
             };
@@ -764,22 +773,31 @@ fn certify(
                 }
             }
         }
-        // Scale the entire joint proposal, including its evidence prices.
-        scale = q_div(&scale, &two)?;
-        for (v, h) in units.iter_mut().zip(held) {
-            let half = q_div(&v.sub(h).abs(), &two)?.floored().floor.to_q();
-            *v = if q_lt(v, h) {
-                h.sub(&half)
-            } else {
-                h.add(&half)
-            };
+        // A second pass starts strictly below the initial scale.
+        loop {
+            scale = q_div(&scale, &two)?;
+            for (v, h) in units.iter_mut().zip(held) {
+                let half = q_div(&v.sub(h).abs(), &two)?.floored().floor.to_q();
+                *v = if q_lt(v, h) {
+                    h.sub(&half)
+                } else {
+                    h.add(&half)
+                };
+            }
+            if units != held || rounded {
+                break;
+            }
+            rounded = true;
+            units.clone_from(&proofs.units);
+            multipliers.clone_from(&proofs.multipliers);
+            scale = Q::one();
         }
         if can_resume {
             let mut checkpoint = proofs.checkpoint.lock().expect("trial state");
             if checkpoint.as_ref().is_none_or(|prev| prev.index <= trial_index) {
                 *checkpoint = Some(Checkpoint {
                     index: trial_index, scale: scale.clone(), units: units.clone(), prices: multipliers.clone(),
-                    candidate: 0, knots: None,
+                    rounded, candidate: 0, knots: None,
                 });
             }
         }
