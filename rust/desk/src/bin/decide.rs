@@ -71,6 +71,8 @@ mod attachment;
 mod conditional;
 #[path = "decide/handoff.rs"]
 mod handoff;
+#[path = "decide/inputs.rs"]
+mod inputs;
 #[path = "decide/market.rs"]
 mod market;
 #[path = "decide/prediction.rs"]
@@ -646,6 +648,7 @@ type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
 struct EconomicState {
     forecast_deadline: (Option<u64>, Option<u64>),
     books: desk::outcome::menu::BookChanges,
+    inputs: inputs::Index,
     clocks: view::market::MarketClockIndex,
     bankroll: desk::outcome::world::BankrollIndex,
     system_laws: desk::outcome::credal::SystemLaws,
@@ -769,24 +772,26 @@ fn prepare_at(
     // Limit-dependent guard values are built from the actual selected leg.
     // RFQs carry their own evidence even on the same agreement.
     let mut listings = conditional::Listings::new();
-    let mut checked = std::collections::HashMap::<_, Result<usize, String>>::new();
+    let context = InputContext {
+        market: &view.market, books: &books, fixings: &fixings, dependencies: &dependencies, issued,
+        replacements: &replacements,
+    };
+    times.makers = state.inputs.begin(&view.market, state.menus.delta());
     let mut next_slot = 0;
     state.menus.require_inputs(
         &mut scoped,
         |leg| {
-            let mut check = || {
-                times.require_current(&view.market, leg, &fixings, &dependencies, issued, &replacements)?;
+            let key = (leg.origin.clone(), leg.listing.clone());
+            let mut check = |observed| {
+                times.require_current(&context, &key, observed, leg)?;
                 let slot = next_slot;
                 next_slot += 1;
                 Ok(slot)
             };
             if leg.quote.is_some() {
-                return check();
+                return check(None);
             }
-            let immediate = leg.mode.immediate();
-            let needs_bid = !immediate && leg.side == Side::Buy;
-            let key = (leg.origin.clone(), leg.listing.clone(), immediate, needs_bid);
-            checked.entry(key).or_insert_with(check).clone()
+            state.inputs.check(&key, &books, leg.mode.immediate(), leg.side == Side::Buy, check)
         },
         |leg| {
             if !conditional.is_empty() {
@@ -794,7 +799,7 @@ fn prepare_at(
             }
         },
     );
-    drop(checked);
+    state.inputs.finish(&times.makers);
     let menu = menu_digest(&scoped);
     let obs_law_count = forecast_delta.law_count();
     if let Some((snapshot, _)) = reaction {
@@ -907,6 +912,8 @@ fn prepare_at(
             "forecast":(t_observed - t1).as_secs_f64(), "inputs":(t_inputs - t_observed).as_secs_f64(),
             "system":(t_fills - t_inputs).as_secs_f64(), "fills":(t_rewards - t_fills).as_secs_f64(),
             "rewards":(t1b - t_rewards).as_secs_f64(),
+            "input_checks":{"visited":state.inputs.visited, "evaluated":state.inputs.checked,
+                "clock_reads":state.inputs.reads, "invalidated_books":state.inputs.changed},
             "admitted_batches":{"visited":edits.len, "replaced":edits.changed.len(), "unchanged":edits.len-edits.changed.len()},
             "forecast_segments":{"current":forecast_delta.segments().len(), "replaced":forecast_delta.replacements.len(),
                 "withdrawn":forecast_delta.removed.len()},
@@ -2249,6 +2256,7 @@ struct MakerTouch {
 }
 
 impl MakerTouch {
+    #[cfg(test)]
     fn at(market: &view::Market, origin: &str, listing: &Agreement) -> Result<Self, String> {
         let cell = market.cell_of(origin, listing).ok_or("maker lacks market")?;
         let (bids, asks) = match (&cell.book, &cell.top) {
@@ -2300,7 +2308,16 @@ struct InputTimes {
     horizons: [Option<(u64, u64)>; 2],
     conditional_only: std::collections::BTreeSet<(String, Key, bool)>,
     clocks: Arc<view::market::MarketClocks>,
-    makers: BTreeMap<(String, Key), MakerTouch>,
+    makers: inputs::Touches,
+}
+
+struct InputContext<'a> {
+    market: &'a view::Market,
+    books: &'a BookIndex,
+    fixings: &'a Fixings,
+    dependencies: &'a BTreeMap<(String, Key), Vec<QuoteGuard>>,
+    issued: view::Stamp,
+    replacements: &'a BTreeMap<(String, Key), Vec<&'a desk::outcome::observation::ConditionalLaw>>,
 }
 
 impl InputTimes {
@@ -2310,7 +2327,7 @@ impl InputTimes {
     }
 
     fn from_clocks(clocks: Arc<view::market::MarketClocks>) -> Self {
-        Self { latest: None, horizons: [None; 2], clocks, makers: BTreeMap::new(), conditional_only: Default::default() }
+        Self { latest: None, horizons: [None; 2], clocks, makers: Arc::default(), conditional_only: Default::default() }
     }
 
     fn book(&self, origin: &str, listing: &Agreement) -> Result<u64, String> {
@@ -2372,39 +2389,34 @@ impl InputTimes {
 
     fn require_current(
         &mut self,
-        market: &view::Market,
+        context: &InputContext<'_>,
+        key: &(String, Key),
+        observed: Option<u64>,
         leg: &desk::outcome::Leg,
-        fixings: &Fixings,
-        dependencies: &BTreeMap<(String, Key), Vec<QuoteGuard>>,
-        issued: view::Stamp,
-        replacements: &BTreeMap<(String, Key), Vec<&desk::outcome::observation::ConditionalLaw>>,
     ) -> Result<(), String> {
-        let key = (leg.origin.clone(), leg.listing.clone());
+        let InputContext { market, books, fixings, dependencies, issued, replacements } = *context;
         let at = issued.monotonic_ns;
         let native = match &leg.quote {
             Some(quote) => self.oldest(quote.oldest_input_ns, &quote.guards, at)?,
-            None => self.clocks.observed(&key).ok_or("order lacks a book")?,
+            None => observed.ok_or("order lacks a book")?,
         };
         let immediate = leg.quote.is_some() || leg.mode.immediate();
         current_at(native, at, immediate)?;
         if leg.quote.is_none() && !leg.mode.immediate() {
-            use std::collections::btree_map::Entry;
-            let touch = match self.makers.entry(key.clone()) {
-                Entry::Occupied(slot) => slot.into_mut(),
-                Entry::Vacant(slot) => {
-                    let listing = Agreement::of(Name::of(&leg.listing.0, &leg.listing.1));
-                    slot.insert(MakerTouch::at(market, &leg.origin, &listing)?)
-                }
-            };
-            touch.own(leg.side)?;
+            if !self.makers.contains_key(key) {
+                let (bid, ask) = books.touch(market, key).ok_or("maker lacks priced book")?;
+                Arc::get_mut(&mut self.makers).ok_or("maker snapshot already issued")?
+                    .insert(key.clone(), MakerTouch { bid: bid.clone(), ask: ask.clone() });
+            }
+            self.makers[key].own(leg.side)?;
         }
         let current = || -> Result<u64, String> {
             let mut first = native;
             let mut cap = u64::MAX;
-            if let Some(inputs) = dependencies.get(&key) {
+            if let Some(inputs) = dependencies.get(key) {
                 first = self.oldest(first, inputs, at)?;
             }
-            if let Some(regions) = fixings.get(&key) {
+            if let Some(regions) = fixings.get(key) {
                 let (guards, deadline) = order_guards(leg, self, Some(regions), issued, 0)?;
                 first = self.oldest(first, &guards, at)?;
                 if deadline <= at {
@@ -2415,7 +2427,7 @@ impl InputTimes {
             current_at(first, at, immediate)?;
             Ok(cap.min(first.checked_add(validity_ns(immediate)).ok_or("input expiry overflow")?))
         };
-        let replacement = replacements.get(&key).into_iter().flatten()
+        let replacement = replacements.get(key).into_iter().flatten()
             .filter(|law| law.valid_until_ns > at && !law.guards.is_empty())
             .filter_map(|law| {
                 // The auction reports each invalid guard separately. It
@@ -2428,7 +2440,7 @@ impl InputTimes {
             Ok(until) => Some(until).max(replacement),
             Err(reason) => {
                 let Some(until) = replacement else { return Err(reason) };
-                self.conditional_only.insert((key.0, key.1, immediate));
+                self.conditional_only.insert((key.0.clone(), key.1.clone(), immediate));
                 Some(until)
             }
         };
@@ -4391,7 +4403,7 @@ mod tests {
             region(Some(q(4_999_970, 100)), None),
         ])]);
         let mut times = InputTimes::at(&Folded::default());
-        times.makers.insert(key.clone(), MakerTouch { bid: Some(q(45, 100)), ask: None });
+        Arc::get_mut(&mut times.makers).unwrap().insert(key.clone(), MakerTouch { bid: Some(q(45, 100)), ask: None });
         let (taking, deadline) = order_guards(&ioc, &times, fixings.get(&key).map(Vec::as_slice), issued, 0).unwrap();
         assert_eq!(deadline, 1_000_000_016);
         assert!(matches!(

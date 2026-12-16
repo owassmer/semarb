@@ -72,7 +72,7 @@ impl BookIndex {
         self.by_key.get(listing).into_iter().flatten().copied()
     }
 
-    pub(in crate::outcome) fn touch(
+    pub fn touch(
         &self,
         market: &Market,
         key: &Name,
