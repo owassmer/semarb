@@ -666,7 +666,10 @@ fn certify(
                 *price = q_div(&value.mul(&scale), if bound.is_negative() { &lo } else { &hi })?;
             }
             let repriced = (common.rows != dual.rows).then(|| (units.clone(), dual));
-            let candidates = std::iter::once((units.clone(), common)).chain(subset).chain(repriced);
+            // A profitable subset has already cleared the conservative
+            // endpoint screen. Try it before spending further knots
+            // refining a full direction that failed this screen.
+            let candidates = subset.into_iter().chain(std::iter::once((units.clone(), common))).chain(repriced);
             let checkpoint = |index, candidate, knots| {
                 let mut saved = proofs.checkpoint.lock().expect("trial state");
                 if saved.as_ref().is_none_or(|prev| prev.index < index) {
