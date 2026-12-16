@@ -52,6 +52,14 @@ fn publication(tick: SeriesTick) -> Result<(Event, u64, Stamp), String> {
 }
 
 impl Head {
+    /// A replacement mapping has no continuous quote history with the old
+    /// ring. Keep actual fixing samples, corrections and spent risk.
+    pub fn interrupt_market(&mut self) {
+        self.anchors = Anchors::new(None);
+        self.public.reset_basis();
+    }
+
+
     /// `source` is advanced once. The same receipt order is visible to
     /// the market, the observation head and the other tally consumers.
     pub fn overlay(
