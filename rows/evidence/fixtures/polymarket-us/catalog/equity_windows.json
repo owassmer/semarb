@@ -1,0 +1,560 @@
+{
+  "coordinate_basis": "Market members projected from PMUS rest/events_open in 200850Z, ledger_00000004.zst. USA30, USA500 and USA100 from receipt 174386 and JAPAN225 from receipt 191391.",
+  "payload": {
+    "markets": [
+      {
+        "active": true,
+        "archived": false,
+        "assetPriceTerms": {
+          "asset": {
+            "assetClass": "ASSET_CLASS_EQUITY",
+            "symbol": "usa30"
+          },
+          "assetName": "",
+          "chart": {
+            "axis": {
+              "contractRate": 0.03,
+              "expandRate": 0.22,
+              "headroom": 0.15,
+              "minSpan": null,
+              "snap": 0.001,
+              "tickCount": 5
+            },
+            "color": {
+              "dark": "#F50030",
+              "light": "#D6002A"
+            },
+            "ranges": [
+              {
+                "bucket": "ASSET_PRICE_BUCKET_1S",
+                "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+                "span": "60s"
+              },
+              {
+                "bucket": "ASSET_PRICE_BUCKET_1M",
+                "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+                "span": "86400s"
+              },
+              {
+                "bucket": "ASSET_PRICE_BUCKET_15M",
+                "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+                "span": "604800s"
+              }
+            ],
+            "resolved": {
+              "bucket": "ASSET_PRICE_BUCKET_1M",
+              "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+              "span": "86400s"
+            }
+          },
+          "contractMonth": "",
+          "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+          "horizon": "1d",
+          "indexSymbol": "",
+          "marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
+          "nextWindowStart": "2026-12-15T21:00:00Z",
+          "pendingPriceToBeat": null,
+          "priceDecimals": 2,
+          "priceToBeat": {
+            "currency": "",
+            "value": "48511.96"
+          },
+          "priceUnit": "",
+          "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+          "rangeLower": null,
+          "rangeUpper": null,
+          "settlementPrice": null,
+          "strike": null,
+          "windowEnd": "2026-12-15T21:00:00Z",
+          "windowStart": "2026-12-14T21:00:00Z"
+        },
+        "category": "finance",
+        "closed": false,
+        "comboEnabled": false,
+        "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/IVCUSTMH.pdf",
+        "createdAt": "2026-12-13T21:34:04Z",
+        "description": "This market will settle to Up if the value of the USA30 index at 4:00PM ET on Dec 15, 2026 is greater than or equal to the value of the USA30 index at 4:00PM ET on Dec 14, 2026. Otherwise, this market will settle to Down. Outcome sourced from Chainlink.\n\nThe value of the USA30 index at each of those times is the value published in the mid field of the Chainlink US30/USD regular-hours index price data stream (US30/USD-Streams-RegularHoursEquityPrice) for that exact second, rounded to two decimal places (0.005 rounds up to 0.01). The value is in index points; the currency in the stream's name does not convert it. Chainlink's data provider calculates this value from the prices of the stocks in the index during the regular trading session. It is not the official level published by the index's administrator, including its official opening or closing level. Only values published while the stream marks the market as open count. For the full contract terms, including what happens if a value is missing or wrong, see the product terms at https://polymarketexchange.com/files/product-terms/IVCUSTMH.pdf.\n\nQCX LLC d/b/a Polymarket US is not affiliated with, and has no ownership interest in or control over, any of the Sources referenced herein. Polymarket US is not affiliated with S&P Dow Jones Indices LLC and neither S&P Dow Jones Indices LLC nor any of its affiliates sponsor or endorse Polymarket US or its products in any way. Neither this Contract, nor any other Contract on Polymarket US, is sponsored, endorsed, sold or promoted by S&P Dow Jones Indices LLC.",
+        "endDate": "2026-12-15T21:30:00Z",
+        "ep3Status": "OPEN",
+        "ep3SyncedAt": "2026-12-14T21:00:21Z",
+        "eventSubcategory": "INDICES",
+        "feeCoefficient": 0.11,
+        "gameStartTime": "2026-12-14T21:00:00Z",
+        "hidden": false,
+        "id": "3494288",
+        "manualActivation": false,
+        "marketSides": [
+          {
+            "createdAt": "2026-12-13T21:34:04Z",
+            "description": "Yes",
+            "id": "6987810",
+            "identifier": "ivcustmh-usa30-updown-1d-2026-12-14-2100z",
+            "long": true,
+            "marketId": 3494288,
+            "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+            "price": "0.1700",
+            "tradable": true,
+            "updatedAt": "2026-12-13T21:34:04Z"
+          },
+          {
+            "createdAt": "2026-12-13T21:34:04Z",
+            "description": "No",
+            "id": "6987811",
+            "identifier": "ivcustmh-usa30-updown-1d-2026-12-14-2100z",
+            "long": false,
+            "marketId": 3494288,
+            "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+            "tradable": true,
+            "updatedAt": "2026-12-13T21:34:04Z"
+          }
+        ],
+        "marketType": "",
+        "minimumTradeQty": 0.01,
+        "orderPriceMinTickSize": 0.01,
+        "outcomePrices": "[\"0.1700\"]",
+        "outcomes": "[\"Yes\",\"No\"]",
+        "politics": null,
+        "protectedMarketAvailable": false,
+        "question": "USA30 Up or Down Daily",
+        "singlesRfqConfig": {
+          "enabled": true,
+          "maxQuoteAgeSeconds": 30,
+          "midpointDeviation": 0.2,
+          "minOrderValueUsd": 500,
+          "quoteWindows": [
+            {
+              "windowMs": "400"
+            }
+          ],
+          "ruleName": "singles-rfq-half-markets",
+          "version": "singles-half-markets-v3"
+        },
+        "slug": "ivcustmh-usa30-updown-1d-2026-12-14-2100z",
+        "sportsMarketType": "",
+        "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+        "startDate": "2026-12-13T21:00:26Z",
+        "status": "MARKET_STATUS_OPEN",
+        "subtitle": "Dec 14, 4:00PM - Dec 15, 4:00PM",
+        "tags": [],
+        "title": "USA30 Up or Down Daily",
+        "titleShort": "USA30 Up or Down Daily",
+        "updatedAt": "2026-12-15T05:39:54Z"
+      },
+      {
+        "active": true,
+        "archived": false,
+        "assetPriceTerms": {
+          "asset": {
+            "assetClass": "ASSET_CLASS_EQUITY",
+            "symbol": "usa500"
+          },
+          "assetName": "",
+          "chart": {
+            "axis": {
+              "contractRate": 0.03,
+              "expandRate": 0.22,
+              "headroom": 0.15,
+              "minSpan": null,
+              "snap": 0.001,
+              "tickCount": 5
+            },
+            "color": {
+              "dark": "#E0404E",
+              "light": "#C8202F"
+            },
+            "ranges": [
+              {
+                "bucket": "ASSET_PRICE_BUCKET_1S",
+                "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+                "span": "60s"
+              },
+              {
+                "bucket": "ASSET_PRICE_BUCKET_1M",
+                "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+                "span": "86400s"
+              },
+              {
+                "bucket": "ASSET_PRICE_BUCKET_15M",
+                "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+                "span": "604800s"
+              }
+            ],
+            "resolved": {
+              "bucket": "ASSET_PRICE_BUCKET_1M",
+              "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+              "span": "86400s"
+            }
+          },
+          "contractMonth": "",
+          "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+          "horizon": "1d",
+          "indexSymbol": "",
+          "marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
+          "nextWindowStart": "2026-12-15T21:00:00Z",
+          "pendingPriceToBeat": null,
+          "priceDecimals": 2,
+          "priceToBeat": {
+            "currency": "",
+            "value": "6984.49"
+          },
+          "priceUnit": "",
+          "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+          "rangeLower": null,
+          "rangeUpper": null,
+          "settlementPrice": null,
+          "strike": null,
+          "windowEnd": "2026-12-15T21:00:00Z",
+          "windowStart": "2026-12-14T21:00:00Z"
+        },
+        "category": "finance",
+        "closed": false,
+        "comboEnabled": false,
+        "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/IVCUSFHMH.pdf",
+        "createdAt": "2026-12-13T21:34:04Z",
+        "description": "This market will settle to Up if the value of the USA500 index at 4:00PM ET on Dec 15, 2026 is greater than or equal to the value of the USA500 index at 4:00PM ET on Dec 14, 2026. Otherwise, this market will settle to Down. Outcome sourced from Chainlink.\n\nThe value of the USA500 index at each of those times is the value published in the mid field of the Chainlink US500/USD regular-hours index price data stream (US500/USD-Streams-RegularHoursEquityPrice) for that exact second, rounded to two decimal places (0.005 rounds up to 0.01). The value is in index points; the currency in the stream's name does not convert it. Chainlink's data provider calculates this value from the prices of the stocks in the index during the regular trading session. It is not the official level published by the index's administrator, including its official opening or closing level. Only values published while the stream marks the market as open count. For the full contract terms, including what happens if a value is missing or wrong, see the product terms at https://polymarketexchange.com/files/product-terms/IVCUSFHMH.pdf.\n\nQCX LLC d/b/a Polymarket US is not affiliated with, and has no ownership interest in or control over, any of the Sources referenced herein. Polymarket US is not affiliated with S&P Dow Jones Indices LLC and neither S&P Dow Jones Indices LLC nor any of its affiliates sponsor or endorse Polymarket US or its products in any way. Neither this Contract, nor any other Contract on Polymarket US, is sponsored, endorsed, sold or promoted by S&P Dow Jones Indices LLC.",
+        "endDate": "2026-12-15T21:30:00Z",
+        "ep3Status": "OPEN",
+        "ep3SyncedAt": "2026-12-14T21:00:21Z",
+        "eventSubcategory": "INDICES",
+        "feeCoefficient": 0.11,
+        "gameStartTime": "2026-12-14T21:00:00Z",
+        "hidden": false,
+        "id": "3494289",
+        "manualActivation": false,
+        "marketSides": [
+          {
+            "createdAt": "2026-12-13T21:34:04Z",
+            "description": "Yes",
+            "id": "6987812",
+            "identifier": "ivcusfhmh-usa500-updown-1d-2026-12-14-2100z",
+            "long": true,
+            "marketId": 3494289,
+            "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+            "price": "0.4000",
+            "tradable": true,
+            "updatedAt": "2026-12-13T21:34:04Z"
+          },
+          {
+            "createdAt": "2026-12-13T21:34:04Z",
+            "description": "No",
+            "id": "6987813",
+            "identifier": "ivcusfhmh-usa500-updown-1d-2026-12-14-2100z",
+            "long": false,
+            "marketId": 3494289,
+            "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+            "price": "0.9900",
+            "tradable": true,
+            "updatedAt": "2026-12-13T21:34:04Z"
+          }
+        ],
+        "marketType": "",
+        "minimumTradeQty": 0.01,
+        "orderPriceMinTickSize": 0.01,
+        "outcomePrices": "[\"0.4000\",\"0.9900\"]",
+        "outcomes": "[\"Yes\",\"No\"]",
+        "politics": null,
+        "protectedMarketAvailable": false,
+        "question": "USA500 Up or Down Daily",
+        "singlesRfqConfig": {
+          "enabled": true,
+          "maxQuoteAgeSeconds": 30,
+          "midpointDeviation": 0.2,
+          "minOrderValueUsd": 500,
+          "quoteWindows": [
+            {
+              "windowMs": "400"
+            }
+          ],
+          "ruleName": "singles-rfq-half-markets",
+          "version": "singles-half-markets-v3"
+        },
+        "slug": "ivcusfhmh-usa500-updown-1d-2026-12-14-2100z",
+        "sportsMarketType": "",
+        "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+        "startDate": "2026-12-13T21:00:24Z",
+        "status": "MARKET_STATUS_OPEN",
+        "subtitle": "Dec 14, 4:00PM - Dec 15, 4:00PM",
+        "tags": [],
+        "title": "USA500 Up or Down Daily",
+        "titleShort": "USA500 Up or Down Daily",
+        "updatedAt": "2026-12-15T18:56:11Z"
+      },
+      {
+        "active": true,
+        "archived": false,
+        "assetPriceTerms": {
+          "asset": {
+            "assetClass": "ASSET_CLASS_EQUITY",
+            "symbol": "usa100"
+          },
+          "assetName": "",
+          "chart": {
+            "axis": {
+              "contractRate": 0.03,
+              "expandRate": 0.22,
+              "headroom": 0.15,
+              "minSpan": null,
+              "snap": 0.001,
+              "tickCount": 5
+            },
+            "color": {
+              "dark": "#0996C7",
+              "light": "#0996C7"
+            },
+            "ranges": [
+              {
+                "bucket": "ASSET_PRICE_BUCKET_1S",
+                "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+                "span": "60s"
+              },
+              {
+                "bucket": "ASSET_PRICE_BUCKET_1M",
+                "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+                "span": "86400s"
+              },
+              {
+                "bucket": "ASSET_PRICE_BUCKET_15M",
+                "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+                "span": "604800s"
+              }
+            ],
+            "resolved": {
+              "bucket": "ASSET_PRICE_BUCKET_1M",
+              "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+              "span": "86400s"
+            }
+          },
+          "contractMonth": "",
+          "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+          "horizon": "1d",
+          "indexSymbol": "",
+          "marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
+          "nextWindowStart": "2026-12-15T21:00:00Z",
+          "pendingPriceToBeat": null,
+          "priceDecimals": 2,
+          "priceToBeat": {
+            "currency": "",
+            "value": "25953.17"
+          },
+          "priceUnit": "",
+          "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+          "rangeLower": null,
+          "rangeUpper": null,
+          "settlementPrice": null,
+          "strike": null,
+          "windowEnd": "2026-12-15T21:00:00Z",
+          "windowStart": "2026-12-14T21:00:00Z"
+        },
+        "category": "finance",
+        "closed": false,
+        "comboEnabled": false,
+        "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/IVCUSOHMH.pdf",
+        "createdAt": "2026-12-13T21:34:04Z",
+        "description": "This market will settle to Up if the value of the USA100 index at 4:00PM ET on Dec 15, 2026 is greater than or equal to the value of the USA100 index at 4:00PM ET on Dec 14, 2026. Otherwise, this market will settle to Down. Outcome sourced from Chainlink.\n\nThe value of the USA100 index at each of those times is the value published in the mid field of the Chainlink US100/USD regular-hours index price data stream (US100/USD-Streams-RegularHoursEquityPrice) for that exact second, rounded to two decimal places (0.005 rounds up to 0.01). The value is in index points; the currency in the stream's name does not convert it. Chainlink's data provider calculates this value from the prices of the stocks in the index during the regular trading session. It is not the official level published by the index's administrator, including its official opening or closing level. Only values published while the stream marks the market as open count. For the full contract terms, including what happens if a value is missing or wrong, see the product terms at https://polymarketexchange.com/files/product-terms/IVCUSOHMH.pdf.\n\nQCX LLC d/b/a Polymarket US is not affiliated with, and has no ownership interest in or control over, any of the Sources referenced herein. Polymarket US is not affiliated with Nasdaq and neither Nasdaq nor any of its affiliates sponsor or endorse Polymarket US or its products in any way. Neither this Contract, nor any other Contract on Polymarket US, is sponsored, endorsed, sold or promoted by Nasdaq.",
+        "endDate": "2026-12-15T21:30:00Z",
+        "ep3Status": "OPEN",
+        "ep3SyncedAt": "2026-12-14T21:00:21Z",
+        "eventSubcategory": "INDICES",
+        "feeCoefficient": 0.11,
+        "gameStartTime": "2026-12-14T21:00:00Z",
+        "hidden": false,
+        "id": "3494319",
+        "manualActivation": false,
+        "marketSides": [
+          {
+            "createdAt": "2026-12-13T21:34:04Z",
+            "description": "Yes",
+            "id": "6987872",
+            "identifier": "ivcusohmh-usa100-updown-1d-2026-12-14-2100z",
+            "long": true,
+            "marketId": 3494319,
+            "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+            "price": "0.9800",
+            "tradable": true,
+            "updatedAt": "2026-12-13T21:34:04Z"
+          },
+          {
+            "createdAt": "2026-12-13T21:34:04Z",
+            "description": "No",
+            "id": "6987873",
+            "identifier": "ivcusohmh-usa100-updown-1d-2026-12-14-2100z",
+            "long": false,
+            "marketId": 3494319,
+            "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+            "tradable": true,
+            "updatedAt": "2026-12-13T21:34:04Z"
+          }
+        ],
+        "marketType": "",
+        "minimumTradeQty": 0.01,
+        "orderPriceMinTickSize": 0.01,
+        "outcomePrices": "[\"0.9800\"]",
+        "outcomes": "[\"Yes\",\"No\"]",
+        "politics": null,
+        "protectedMarketAvailable": false,
+        "question": "USA100 Up or Down Daily",
+        "singlesRfqConfig": {
+          "enabled": true,
+          "maxQuoteAgeSeconds": 30,
+          "midpointDeviation": 0.2,
+          "minOrderValueUsd": 500,
+          "quoteWindows": [
+            {
+              "windowMs": "400"
+            }
+          ],
+          "ruleName": "singles-rfq-half-markets",
+          "version": "singles-half-markets-v3"
+        },
+        "slug": "ivcusohmh-usa100-updown-1d-2026-12-14-2100z",
+        "sportsMarketType": "",
+        "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+        "startDate": "2026-12-13T21:00:26Z",
+        "status": "MARKET_STATUS_OPEN",
+        "subtitle": "Dec 14, 4:00PM - Dec 15, 4:00PM",
+        "tags": [],
+        "title": "USA100 Up or Down Daily",
+        "titleShort": "USA100 Up or Down Daily",
+        "updatedAt": "2026-12-15T17:25:59Z"
+      },
+      {
+        "active": true,
+        "archived": false,
+        "assetPriceTerms": {
+          "asset": {
+            "assetClass": "ASSET_CLASS_EQUITY",
+            "symbol": "japan225"
+          },
+          "assetName": "",
+          "chart": {
+            "axis": {
+              "contractRate": 0.03,
+              "expandRate": 0.22,
+              "headroom": 0.15,
+              "minSpan": null,
+              "snap": 0.001,
+              "tickCount": 5
+            },
+            "color": {
+              "dark": "#147DDF",
+              "light": "#0A3E6F"
+            },
+            "ranges": [
+              {
+                "bucket": "ASSET_PRICE_BUCKET_1S",
+                "kind": "ASSET_PRICE_CHART_KIND_LIVE",
+                "span": "60s"
+              },
+              {
+                "bucket": "ASSET_PRICE_BUCKET_1M",
+                "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+                "span": "86400s"
+              },
+              {
+                "bucket": "ASSET_PRICE_BUCKET_15M",
+                "kind": "ASSET_PRICE_CHART_KIND_LOOKBACK",
+                "span": "604800s"
+              }
+            ],
+            "resolved": {
+              "bucket": "ASSET_PRICE_BUCKET_1M",
+              "kind": "ASSET_PRICE_CHART_KIND_WINDOW",
+              "span": "86400s"
+            }
+          },
+          "contractMonth": "",
+          "direction": "ASSET_PRICE_DIRECTION_UNSPECIFIED",
+          "horizon": "1d",
+          "indexSymbol": "",
+          "marketType": "ASSET_PRICE_MARKET_TYPE_UP_DOWN",
+          "nextWindowStart": "2026-12-16T06:25:00Z",
+          "pendingPriceToBeat": null,
+          "priceDecimals": 2,
+          "priceToBeat": {
+            "currency": "",
+            "value": "58209.40"
+          },
+          "priceUnit": "",
+          "rangeKind": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED",
+          "rangeLower": null,
+          "rangeUpper": null,
+          "settlementPrice": null,
+          "strike": null,
+          "windowEnd": "2026-12-16T06:25:00Z",
+          "windowStart": "2026-12-15T06:25:00Z"
+        },
+        "category": "finance",
+        "closed": false,
+        "comboEnabled": false,
+        "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/IVCNKMH.pdf",
+        "createdAt": "2026-12-14T06:56:10Z",
+        "description": "This market will settle to Up if the value of the JAPAN225 index at 3:25PM JST on Dec 16, 2026 is greater than or equal to the value of the JAPAN225 index at 3:25PM JST on Dec 15, 2026. Otherwise, this market will settle to Down. Outcome sourced from Chainlink.\n\nThe value of the JAPAN225 index at each of those times is the value published in the mid field of the Chainlink 225.JP/JPY index price data stream (225.JP/JPY-Streams-JP-EquityPrice) for that exact second, rounded to two decimal places (0.005 rounds up to 0.01). The value is in index points; the currency in the stream's name does not convert it. Chainlink's data provider calculates this value from the prices of the stocks in the index during Tokyo Stock Exchange trading hours. All times are Tokyo time (JST). It is not the official level published by the index's administrator, including its official opening or closing level. Only values published while the stream marks the market as open count. For the full contract terms, including what happens if a value is missing or wrong, see the product terms at https://polymarketexchange.com/files/product-terms/IVCNKMH.pdf.",
+        "endDate": "2026-12-16T06:55:00Z",
+        "ep3Status": "OPEN",
+        "ep3SyncedAt": "2026-12-15T06:25:20Z",
+        "eventSubcategory": "INDICES",
+        "feeCoefficient": 0.11,
+        "gameStartTime": "2026-12-15T06:25:00Z",
+        "hidden": false,
+        "id": "3505430",
+        "manualActivation": false,
+        "marketSides": [
+          {
+            "createdAt": "2026-12-14T06:56:10Z",
+            "description": "Yes",
+            "id": "7010094",
+            "identifier": "ivcnkmh-japan225-updown-1d-2026-12-15-0625z",
+            "long": true,
+            "marketId": 3505430,
+            "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+            "price": "0.9900",
+            "tradable": true,
+            "updatedAt": "2026-12-14T06:56:10Z"
+          },
+          {
+            "createdAt": "2026-12-14T06:56:10Z",
+            "description": "No",
+            "id": "7010095",
+            "identifier": "ivcnkmh-japan225-updown-1d-2026-12-15-0625z",
+            "long": false,
+            "marketId": 3505430,
+            "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+            "tradable": true,
+            "updatedAt": "2026-12-14T06:56:10Z"
+          }
+        ],
+        "marketType": "",
+        "minimumTradeQty": 0.01,
+        "orderPriceMinTickSize": 0.01,
+        "outcomePrices": "[\"0.9900\"]",
+        "outcomes": "[\"Yes\",\"No\"]",
+        "politics": null,
+        "protectedMarketAvailable": false,
+        "question": "JAPAN225 Up or Down Daily",
+        "singlesRfqConfig": {
+          "enabled": true,
+          "maxQuoteAgeSeconds": 30,
+          "midpointDeviation": 0.2,
+          "minOrderValueUsd": 500,
+          "quoteWindows": [
+            {
+              "windowMs": "400"
+            }
+          ],
+          "ruleName": "singles-rfq-half-markets",
+          "version": "singles-half-markets-v3"
+        },
+        "slug": "ivcnkmh-japan225-updown-1d-2026-12-15-0625z",
+        "sportsMarketType": "",
+        "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_UNSPECIFIED",
+        "startDate": "2026-12-14T06:30:21Z",
+        "status": "MARKET_STATUS_OPEN",
+        "subtitle": "Dec 15, 3:25PM - Dec 16, 3:25PM JST",
+        "tags": [],
+        "title": "JAPAN225 Up or Down Daily",
+        "titleShort": "JAPAN225 Up or Down Daily",
+        "updatedAt": "2026-12-15T06:40:02Z"
+      }
+    ]
+  }
+}

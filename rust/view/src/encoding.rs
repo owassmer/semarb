@@ -1738,6 +1738,8 @@ record!(DeclaredOperator { op, params, provenance });
 choice!(Bound {
     0 => Value(f0),
     1 => FromListing(f0),
+    2 => Checked { parameter, expected },
+    3 => Cited { parameter, source },
 });
 choice!(OrderTransport {
     0 => Http1Tls,

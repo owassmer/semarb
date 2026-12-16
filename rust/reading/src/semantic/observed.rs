@@ -118,7 +118,7 @@ impl Shape {
 
 /// A listing's fixing as System One reads it, and what establishes it: `None` where it is read
 /// among its issuer's terms and no listing so read has settled yet.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ReadFixing {
     pub fixing: Fixing,
     pub basis: Option<WallAuthority>,

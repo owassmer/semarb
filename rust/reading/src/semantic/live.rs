@@ -891,6 +891,9 @@ struct Listed {
 /// A changed governing edition can replace these without moving the listing's
 /// text coordinates, settlement history or observation group.
 struct Binding {
+    /// A named observation can be authoritative even when the exchange
+    /// retains discretion over the eventual cash award.
+    fixing: Option<Box<crate::semantic::observed::ReadFixing>>,
     /// The program its declared terms compile, with the term as its authority.
     declared: Option<(Program, WallAuthority)>,
     /// Every page of each governing document it names that the view holds: layer and text.
@@ -1856,7 +1859,7 @@ impl SystemOne {
             }
         }
         for claim in &mut lowered.claims {
-            claim.observation_term = self.observed.term(&claim.claim, &self.version);
+            claim.observation_term = self.observation_term(&claim.claim);
         }
     }
 
@@ -1983,7 +1986,8 @@ impl SystemOne {
     /// The fixing a listing pays on, where the fold reads one, whether or not it is read as a
     /// program: what [`Self::lowered`] states on its claim.
     pub fn observation_term(&self, claim: &ClaimKey) -> Option<crate::semantic::observed::ReadFixing> {
-        self.observed.term(claim, &self.version)
+        self.listings.get(claim).and_then(|listed| listed.binding.fixing.as_deref()).cloned()
+            .or_else(|| self.observed.term(claim, &self.version))
     }
 
     /// Fold every event of one transition, already applied to `view`, and restate each clause
@@ -2390,7 +2394,10 @@ impl SystemOne {
             }
         };
         // The listing as the view holds it, made once: read here, and restated with it below.
-        let held = view.listing(agreement);
+        let (held, lineage) = match view.listing_with_lineage(agreement) {
+            Some((listing, lineage)) => (Some(listing), lineage),
+            None => (None, Vec::new()),
+        };
         if let Some(listing) = &held {
             self.scope_index.entry(claim.registry.clone()).or_default().record(&claim, listing);
         }
@@ -2416,13 +2423,13 @@ impl SystemOne {
             }
         };
         let mut hidden = BTreeSet::new();
-        for ancestor in view.agreement_lineage(agreement).into_iter().skip(1) {
+        for ancestor in lineage.into_iter().skip(1) {
             if fresh.as_ref().is_some_and(|read| read.parents.iter().any(|(registry, code)| {
-                registry.as_bytes() == ancestor.id().registry() && code.as_bytes() == ancestor.id().code()
+                registry.as_bytes() == ancestor.0 && code.as_bytes() == ancestor.1
             })) {
                 continue;
             }
-            hidden.insert(name_bytes(ancestor.id()));
+            hidden.insert(ancestor);
         }
         if let Some(old) = self.hidden.remove(&claim) {
             for parent in old {
@@ -2564,13 +2571,32 @@ impl SystemOne {
             }
         };
         let combination = combination.map(|g| self.programs.intern(g));
-        Ok(Binding { declared, combination, governing, evidence })
+        let fixing = match &settlement {
+            Ok(law) => law.measurement().and_then(|award| {
+                let view::terms::PaysOn::Observation(fixing) = &award.pays_on else {
+                    return None;
+                };
+                Some(Box::new(crate::semantic::observed::ReadFixing {
+                    fixing: fixing.clone(),
+                    basis: Some(WallAuthority::VenueEnforced {
+                        source: format!("{} {}", law.origin, law.term_id),
+                    }),
+                }))
+            }),
+            Err(_) => None,
+        };
+        Ok(Binding { declared, fixing, combination, governing, evidence })
     }
 
     fn rebind(&mut self, claim: &ClaimKey, binding: Binding) -> Result<(), String> {
         let listed = self.listings.get_mut(claim).ok_or("missing publication reader")?;
         let previous = std::mem::replace(&mut listed.binding, binding);
         let changed = previous.declared != listed.binding.declared;
+        // A source can change the named observation while leaving every
+        // payout program intact. Publish that coordinate on its own.
+        if previous.fixing != listed.binding.fixing {
+            self.graph.restore_changed(BTreeSet::from([listed.read.clause()?]));
+        }
         if !changed && previous.combination == listed.binding.combination
             && (self.reader.is_none() || previous.governing == listed.binding.governing)
         {

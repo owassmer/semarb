@@ -325,6 +325,24 @@ fn stated_text(value: Value<'_>) -> Option<std::borrow::Cow<'_, str>> {
     value.text().filter(|text| !text.is_empty())
 }
 
+struct DimensionRule {
+    when: &'static str,
+    equals: &'static str,
+    symbol: &'static str,
+    registry: &'static str,
+    states: &'static str,
+    amount: &'static str,
+    number: &'static str,
+    unit: &'static str,
+    present: &'static str,
+}
+
+struct UnitAssertion {
+    asset: Option<Asset>,
+    dimension: Option<&'static DimensionRule>,
+    span: Span,
+}
+
 /// What one record states, as it is read: of its subject, or as the slots of a typed event.
 pub struct Statement<'f> {
     frame: Frame<'f>,
@@ -347,7 +365,7 @@ pub struct Statement<'f> {
     /// The values each reduced parameter is the coarsest of, with their tokens.
     reductions: Vec<(&'static str, Vec<(Q, Span)>)>,
     /// The assets each parameter reduced to one asset is stated as, with their tokens.
-    ones: Vec<(&'static str, Vec<(Asset, Span)>)>,
+    ones: Vec<(&'static str, Vec<UnitAssertion>)>,
     /// Each mapped name slot's token in the venue's own words, as the record states it.
     words: Vec<(&'static str, String)>,
     /// The record states nothing but parameters reduced across arrays: where nothing reduces, it
@@ -435,21 +453,72 @@ impl<'f> Statement<'f> {
         self.reduced_alone = true;
     }
 
-    /// A token of a parameter reduced to the one asset every token states. A null states none,
-    /// and a token that names no asset is refused.
-    pub fn reduce_one(&mut self, name: &'static str, value: Value<'_>) -> Result<(), DecodeError> {
-        if value.is_null() {
+    /// Read all denominations before consulting the record's other fields.
+    fn reduce_one(
+        &mut self,
+        name: &'static str,
+        value: Value<'_>,
+        dimension: Option<&'static DimensionRule>,
+    ) -> Result<(), DecodeError> {
+        let value = if let Some(rule) = dimension {
+            // A publisher can retract a stamped amount with explicit null.
+            // Retain that assertion separately from a pending display price.
+            self.push(rule.present, ParamValue::Flag { value: !value.is_null() }, value);
+            if value.is_null() {
+                return Ok(());
+            }
+            let mut denomination = None;
+            let mut number = None;
+            for member in value.members() {
+                match member.name().as_deref() {
+                    Some(key) if key == rule.unit || key == rule.number => {
+                        let slot = if key == rule.unit { &mut denomination } else { &mut number };
+                        if slot.replace(member).is_some() {
+                            return Err(self.refused(format!("duplicate {}.{key}", rule.amount)));
+                        }
+                    }
+                    Some(key) => self.unlisted(&format!("{}.{key}", rule.amount), member),
+                    None => return Err(self.refused(format!("invalid {}", rule.amount))),
+                }
+            }
+            let missing = || self.refused(format!("incomplete {}", rule.amount));
+            let token = number.ok_or_else(missing)?;
+            let scalar = decimal(token).ok_or_else(missing)?;
+            let unit = denomination.ok_or_else(missing)?;
+            self.push(rule.amount, ParamValue::Scalar { value: scalar }, token);
+            unit
+        } else if value.is_null() {
             return Ok(());
-        }
-        let Some(code) = stated_text(value) else {
-            return Err(self.refused(format!("states {name} as {}", value.written())));
+        } else {
+            value
         };
-        let asset = num::asset(&code);
+        let asset = match value.text() {
+            Some(code) if !code.is_empty() => Some(num::asset(&code)),
+            Some(_) if dimension.is_some() => None,
+            _ => return Err(self.refused(format!("states {name} as {}", value.written()))),
+        };
+        let assertion = UnitAssertion { asset, dimension, span: value.span() };
         match self.ones.iter_mut().find(|(reduced, _)| *reduced == name) {
-            Some((_, assets)) => assets.push((asset, value.span())),
-            None => self.ones.push((name, vec![(asset, value.span())])),
+            Some((_, units)) => units.push(assertion),
+            None => self.ones.push((name, vec![assertion])),
         }
         Ok(())
+    }
+
+    fn symbolic_field(&self, name: &str) -> Result<Option<(&Quantity, &[Span])>, DecodeError> {
+        let parameter = term(name);
+        let mut fields = self.params.iter().zip(&self.spans)
+            .filter(|(param, _)| param.quantity == parameter);
+        let Some((first, spans)) = fields.next() else {
+            return Ok(None);
+        };
+        if fields.any(|(other, _)| other.value != first.value) {
+            return Err(self.refused(format!("conflicting {name}")));
+        }
+        let ParamValue::Quantity { quantity } = &first.value else {
+            return Err(self.refused(format!("nonsymbolic {name}")));
+        };
+        Ok(Some((quantity, spans)))
     }
 
     /// Each reduction as the parameter it states: the coarsest of its values, which every one of
@@ -483,17 +552,38 @@ impl<'f> Statement<'f> {
             self.params.push(Param { quantity: term(name), value: ParamValue::Scalar { value: coarsest } });
             self.spans.push(values.iter().map(|(_, at)| *at).collect());
         }
-        // A parameter reduced to one asset states it where every token states the same asset.
-        for (name, assets) in std::mem::take(&mut self.ones) {
-            let Some((first, _)) = assets.first() else {
-                continue;
-            };
-            if assets.iter().any(|(asset, _)| asset != first) {
-                return Err(self.refused(format!("states two values of {name}")));
+        for (name, units) in std::mem::take(&mut self.ones) {
+            let mut spans = Vec::new();
+            let mut resolved = None;
+            for unit in units {
+                spans.push(unit.span);
+                let mut dimension = None;
+                if let Some(rule) = unit.dimension {
+                    if let Some((class, evidence)) = self.symbolic_field(rule.when)? {
+                        if class.id().code() == rule.equals.as_bytes() {
+                            let (symbol, source) = self.symbolic_field(rule.symbol)?
+                                .ok_or_else(|| self.refused(format!("missing {}", rule.symbol)))?;
+                            spans.extend_from_slice(evidence);
+                            spans.extend_from_slice(source);
+                            let quantity = Quantity::of(Scoped::of(rule.registry.as_bytes(), symbol.id().code()));
+                            dimension = Some((rule.states, ParamValue::Quantity { quantity }));
+                        }
+                    }
+                }
+                let asserted = match (unit.asset, dimension) {
+                    (Some(asset), None) => (name, ParamValue::Asset { asset }),
+                    (None, Some(binding)) => binding,
+                    _ => return Err(self.refused(format!("inconsistent {name} dimension"))),
+                };
+                if resolved.as_ref().is_some_and(|first| first != &asserted) {
+                    return Err(self.refused(format!("states two values of {name}")));
+                }
+                resolved = Some(asserted);
             }
-            let asset = first.clone();
-            self.params.push(Param { quantity: term(name), value: ParamValue::Asset { asset } });
-            self.spans.push(assets.iter().map(|(_, at)| *at).collect());
+            if let Some((field, value)) = resolved {
+                self.params.push(Param { quantity: term(field), value });
+                self.spans.push(spans);
+            }
         }
         Ok(())
     }

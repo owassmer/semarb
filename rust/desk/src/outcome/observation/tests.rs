@@ -3008,3 +3008,69 @@ fn independent_publisher_lead_is_guarded_window_specific_and_revocable() {
     }
     panic!("the controlled lead never reached pricing")
 }
+
+#[test]
+fn index_pricing_tracks_the_issued_pdf_even_with_an_unchanged_quote() -> Result<(), String> {
+    use exact::name::Source;
+    use reading::outcome::Compiler;
+    use view::{Event, RetainedSourceDocument};
+
+    let mut view = view::Folded::default();
+    let apply = |view: &mut view::Folded, event: &Event| {
+        let cut = view.cut_u64();
+        let stamp = view::Stamp { monotonic_ns: cut, wall_ns: 1_797_134_400_000_000_000 };
+        view.apply(cut, stamp, event);
+    };
+    let codecs = intake::declared_codecs().unwrap();
+    let dir = intake::terms::locate_sources_dir().unwrap();
+    for frame in intake::provenance::load_scoped_bundle(&dir, |_| false).unwrap().frames {
+        if frame.origin == "polymarket-us" || frame.origin == intake::provenance::DOCUMENT_ORIGIN {
+            for event in codecs.decode(&frame.origin, &frame.channel, "", 1, &frame.payload).unwrap() {
+                apply(&mut view, &event);
+            }
+        }
+    }
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../rows/evidence/fixtures/polymarket-us/catalog/equity_windows.json"
+    )).unwrap();
+    let payload = serde_json::to_vec(&fixture["payload"]).unwrap();
+    for event in codecs.decode("polymarket-us", "rest/markets", "", 1, &payload).unwrap() {
+        apply(&mut view, &event);
+    }
+    let market = &fixture["payload"]["markets"][0];
+    let url = market["contractTermsUrl"].as_str().unwrap();
+    let slug = market["slug"].as_str().unwrap();
+    let source = Source::of(Scoped::of(b"url", url.as_bytes()));
+    let issued = RetainedSourceDocument::from_bytes(source.clone(), include_bytes!(
+        "../../../../../rows/evidence/sources/e64e28d630bcfa0a87b766ed275ade18b6542f16f77b48814690d590340f64d6.pdf"
+    ).to_vec());
+    let other = RetainedSourceDocument::from_bytes(source, include_bytes!(
+        "../../../../../rows/evidence/sources/710608ce3ce35b339267bb4a666066744c7635f99322f12cb74dff82984f2236.pdf"
+    ).to_vec());
+    let mut restored = issued.clone().into_event();
+    let Event::SourceServed { supersedes, .. } = &mut restored else { unreachable!() };
+    *supersedes = Some(other.version().digest.clone());
+    let mut compiler = Compiler::default();
+    for (event, eligible) in [(issued.into_event(), true), (other.into_event(), false), (restored, true)] {
+        apply(&mut view, &event);
+        let listing = view.resolved_listing_by_code("polymarket-us", slug).unwrap();
+        let key = view::scoped_key(listing.agreement.id());
+        let law = compiler.compile(&view, &listing)?;
+        let price = pricing::bind(&key, law.measurement(), &[]);
+        if !eligible {
+            assert!(price.is_err());
+            continue;
+        }
+        let price = price.unwrap();
+        assert_eq!(price.fixing.series.id, "US30/USD-Streams-RegularHoursEquityPrice");
+        let instant = view::terms::utc_from_wall_ns(1_797_368_400_000_000_000);
+        assert!(price.fixing.operators[0].params.values().any(|p| matches!(
+            p, ParamValue::Instant { value } if value.ticks_ns() == instant.ticks_ns()
+        )));
+        assert!(price.regions.knots == [intake::forecast::number("48511.96").unwrap()]);
+        for (cell, normal) in price.regions.cells.iter().zip([Q::zero(), Q::one(), Q::one()]) {
+            assert!(*cell == [Some(Resolution::Determined(normal)), None]);
+        }
+    }
+    Ok(())
+}

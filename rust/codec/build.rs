@@ -219,12 +219,27 @@ struct Shape {
 }
 
 /// How the tokens at a place under arrays reduce into one parameter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Reduce {
     /// The coarsest of decimals: the step every one of them divides.
     Coarsest,
     /// The one asset every token states; tokens that state two are refused.
     One,
+    /// An empty currency names a dimension only under this declared class.
+    Dimension(Box<DimensionFields>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DimensionFields {
+    when: String,
+    equals: String,
+    symbol: String,
+    registry: String,
+    states: String,
+    amount: String,
+    number: String,
+    unit: String,
+    present: String,
 }
 
 /// How a token fills a slot of an event attached to a record.
@@ -999,9 +1014,26 @@ fn record(venue: &str, origin: &str, name: &str, stated: &Value) -> Result<Recor
             let how = match (reduce.as_str(), stated.get("as").and_then(Value::as_str)) {
                 (Some("coarsest"), Some("decimal")) if under_array => Reduce::Coarsest,
                 (Some("one"), Some("asset")) => Reduce::One,
+                (None, Some("asset")) if reduce.as_object().is_some_and(|map| map.len() == 9) => {
+                    let field = |key: &str| {
+                        reduce.get(key).and_then(Value::as_str).filter(|v| !v.trim().is_empty())
+                            .map(str::to_owned).ok_or_else(|| within(&format!("invalid dimension {key}")))
+                    };
+                    Reduce::Dimension(Box::new(DimensionFields {
+                        when: field("when")?,
+                        equals: field("equals")?,
+                        symbol: field("symbol")?,
+                        registry: field("registry")?,
+                        states: field("states")?,
+                        amount: field("amount")?,
+                        number: field("number")?,
+                        unit: field("unit")?,
+                        present: field("present")?,
+                    }))
+                }
                 _ => {
                     return Err(within(
-                        "a reduction is \"coarsest\" of decimals under an array or \"one\" of assets",
+                        "a reduction is \"coarsest\" of decimals under an array or \"one\" of assets or a conditional dimension",
                     ))
                 }
             };
@@ -1491,11 +1523,22 @@ fn read_shape(
         let _ = writeln!(out, "{pad}st.{read}({}, {index}, {var})?;", lit(slot));
     }
     for (states, how) in &shape.reductions {
-        let read = match how {
-            Reduce::Coarsest => "reduce_coarsest",
-            Reduce::One => "reduce_one",
+        let name = lit(states);
+        let _ = match how {
+            Reduce::Coarsest => writeln!(out, "{pad}st.reduce_coarsest({name}, {var})?;"),
+            Reduce::One => writeln!(out, "{pad}st.reduce_one({name}, {var}, None)?;"),
+            Reduce::Dimension(fields) => {
+                let DimensionFields { when, equals, symbol, registry, states, amount, number, unit, present } = fields.as_ref();
+                writeln!(
+                    out,
+                "{pad}st.reduce_one({name}, {var}, Some(&super::DimensionRule {{
+                    when: {when:?}, equals: {equals:?}, symbol: {symbol:?},
+                    registry: {registry:?}, states: {states:?}, amount: {amount:?},
+                    number: {number:?}, unit: {unit:?}, present: {present:?},
+                }}))?;"
+                )
+            }
         };
-        let _ = writeln!(out, "{pad}st.{read}({}, {var})?;", lit(states));
     }
     for (event, slot, how) in &shape.attached {
         let (event, slot) = (lit(event), lit(slot));

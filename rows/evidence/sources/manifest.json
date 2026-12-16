@@ -1,9 +1,9 @@
 {
   "schema_version": 2,
-  "generated_utc": "2026-12-07T22:15:55+00:00",
+  "generated_utc": "2026-12-16T00:20:06.565151+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 411,
-  "total_bytes": 34606467,
+  "document_count": 415,
+  "total_bytes": 34892074,
   "documents": [
     {
       "doc_key": "forecastex_cfbtc",
@@ -7679,6 +7679,54 @@
       "http_or_ftp_status": 200,
       "content_type": "application/yaml",
       "bytes": 94579
+    },
+    {
+      "doc_key": "pmus_ivcustmh",
+      "sha256": "e64e28d630bcfa0a87b766ed275ade18b6542f16f77b48814690d590340f64d6",
+      "file": "e64e28d630bcfa0a87b766ed275ade18b6542f16f77b48814690d590340f64d6.pdf",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US / QCX",
+      "url": "https://www.polymarketexchange.com/files/product-terms/IVCUSTMH.pdf",
+      "fetched_utc": "2026-12-16T00:20:06.536586+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/pdf",
+      "bytes": 71303
+    },
+    {
+      "doc_key": "pmus_ivcusfhmh",
+      "sha256": "710608ce3ce35b339267bb4a666066744c7635f99322f12cb74dff82984f2236",
+      "file": "710608ce3ce35b339267bb4a666066744c7635f99322f12cb74dff82984f2236.pdf",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US / QCX",
+      "url": "https://www.polymarketexchange.com/files/product-terms/IVCUSFHMH.pdf",
+      "fetched_utc": "2026-12-16T00:20:06.565151+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/pdf",
+      "bytes": 71331
+    },
+    {
+      "doc_key": "pmus_ivcusohmh",
+      "sha256": "bc553d9438d715f0b0437cf5c3335b027207cc6bb162663bd31bb2cab2250711",
+      "file": "bc553d9438d715f0b0437cf5c3335b027207cc6bb162663bd31bb2cab2250711.pdf",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US / QCX",
+      "url": "https://www.polymarketexchange.com/files/product-terms/IVCUSOHMH.pdf",
+      "fetched_utc": "2026-12-16T00:20:06.555678+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/pdf",
+      "bytes": 71175
+    },
+    {
+      "doc_key": "pmus_ivcnkmh",
+      "sha256": "5463527b5ef90a8bc4c0668d5d0eb78cdd11a6c42b323266ed5ca22ed5bb4144",
+      "file": "5463527b5ef90a8bc4c0668d5d0eb78cdd11a6c42b323266ed5ca22ed5bb4144.pdf",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US / QCX",
+      "url": "https://www.polymarketexchange.com/files/product-terms/IVCNKMH.pdf",
+      "fetched_utc": "2026-12-16T00:20:06.535918+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/pdf",
+      "bytes": 71798
     }
   ]
 }

@@ -472,7 +472,7 @@ impl Corpus {
         let read = |address: &[u8; 32]| load_blob(address).map_err(|err| format!("blob load failed: {err}"));
         let mut corpus = Self::default();
         for lineage in view.source_lineages().values() {
-            let Some(active) = lineage.revisions.get(lineage.active_index) else {
+            let Some(active) = lineage.active() else {
                 continue;
             };
             let doc = if let Some(ref retained) = active.body {

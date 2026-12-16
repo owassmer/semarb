@@ -511,7 +511,7 @@ const GOVERNING: [(&str, &[u8]); 2] = [
 
 /// The record capture writes of one governing fetch (`issuer`, `http/governing`), carrying the
 /// document's bytes as a permanent record does.
-fn governing_record(url: &str, body: &[u8]) -> Vec<u8> {
+pub(super) fn governing_record(url: &str, body: &[u8]) -> Vec<u8> {
     use base64::Engine;
     use sha2::{Digest, Sha256};
     let digest: [u8; 32] = Sha256::digest(body).into();
@@ -2316,4 +2316,70 @@ fn declared_contract_boundaries_invalidate_on_the_first_crossing_in_either_direc
     assert!(!clock.receipt(end - 1, &[view::Event::VenueTermDeclared(term)]));
     assert!(!clock.receipt(end, &[]));
     assert!(clock.receipt(start - 1, &[]));
+}
+
+#[test]
+fn governing_conflict_and_late_authority_change_the_fixing_without_a_quote() -> Result<(), String> {
+    use reading::semantic::publication::Publication;
+    use view::terms::PaysOn;
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../rows/evidence/fixtures/polymarket-us/catalog/equity_windows.json"
+    )).unwrap();
+    let market = &fixture["payload"]["markets"][0];
+    let payload = serde_json::to_vec(&fixture["payload"]).unwrap();
+    let url = market["contractTermsUrl"].as_str().unwrap();
+    let slug = market["slug"].as_str().unwrap();
+    let body = include_bytes!("../../../../rows/evidence/sources/e64e28d630bcfa0a87b766ed275ade18b6542f16f77b48814690d590340f64d6.pdf");
+    let rival = include_bytes!("../../../../rows/evidence/sources/710608ce3ce35b339267bb4a666066744c7635f99322f12cb74dff82984f2236.pdf");
+    let issued = governing_record(url, body);
+    // Counterfactual republication at the same URL, followed by the issuer
+    // identifying which edition supersedes which without changing the PDF.
+    let other = governing_record(url, rival);
+    let mut corrected: Value = serde_json::from_slice(&issued).unwrap();
+    corrected["supersedes_sha256_hex"] = serde_json::from_slice::<Value>(&other).unwrap()["sha256_hex"].clone();
+    let restored = serde_json::to_vec(&corrected).unwrap();
+    let start = || {
+        let (mut view, mut one) = folded_on(&[]);
+        frame(&mut view, &mut one, "polymarket-us", "rest/markets", &payload);
+        (view, one)
+    };
+    let (mut view, mut one) = start();
+    let (mut replay, mut cold) = start();
+    let mut publication = Publication::start(&mut one)?;
+    let mut subscriber = Publication::attach(view.cut_u64(), publication.snapshot().as_ref().clone());
+    let mut compiler = reading::outcome::Compiler::default();
+    let listing = view.resolved_listing_by_code("polymarket-us", slug).unwrap();
+    let key = view::scoped_key(listing.agreement.id());
+    let claim = ClaimKey {
+        registry: String::from_utf8(key.0.clone()).unwrap(),
+        code: slug.to_owned(),
+    };
+    for (record, bound) in [(&issued, true), (&other, false), (&issued, false), (&restored, true)] {
+        let previous = view.cut_u64();
+        frame(&mut view, &mut one, "issuer", "http/governing", record);
+        frame(&mut replay, &mut cold, "issuer", "http/governing", record);
+        let mut scope = publication.update(&mut one)?;
+        one.expand_scope(&mut scope);
+        subscriber.advance(previous, view.cut_u64(), &scope, publication.project(&scope))?;
+        same_relation(subscriber.snapshot(), &cold.lowered()?)?;
+        let listing = view.listing(&listing.agreement).unwrap();
+        let law = compiler.compile(&view, &listing)?;
+        let replayed = reading::outcome::Compiler::default().compile(
+            &replay, &replay.listing(&listing.agreement).unwrap()
+        )?;
+        assert!(law.law == replayed.law);
+        assert!(law.pay(exact::schema::Side::Sell, &Q::one(), &Q::zero())? == Q::one());
+        assert_eq!(law.measurement().is_some(), bound);
+        let observed = one.observation_term(&claim);
+        assert_eq!(observed.is_some(), bound);
+        assert!(observed == cold.observation_term(&claim));
+        if let Some(fixing) = &observed {
+            assert!(law.measurement().unwrap().pays_on == PaysOn::Observation(fixing.fixing.clone()));
+        }
+        for reading in subscriber.delta().readings(&key) {
+            assert!(reading.observation_term == observed);
+        }
+    }
+    Ok(())
 }
