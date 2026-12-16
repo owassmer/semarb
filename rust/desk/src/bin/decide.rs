@@ -2765,6 +2765,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     };
     let mut chain = follower.chain().ok_or("attachment missing ledger chain")?;
     let mut anchors = Vec::new();
+    let mut anchored = Instant::now();
     if follower.resumes_at() > tally.cut {
         recover_live_gap(&tape, &mut anchors, &mut follower, &mut tally, &mut chain, |_, _| Ok(()))?;
     }
@@ -2866,7 +2867,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     if tally.catalog_observed() && tally.meaning.needs_update(tally.semantic_next) {
                         through = tally.cut;
                     }
-                    anchors.clear();
                     chain = applied.chain;
                     wake.pending = true;
                 }
@@ -2874,11 +2874,16 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     recover_live_gap(&tape, &mut anchors, &mut follower, &mut tally, &mut chain, &mut deliver)?;
                     wake.pending = true;
                 }
-                Followed::Level => {
-                    anchors.clear();
-                    break;
-                }
+                Followed::Level => break,
             }
+        }
+        // A market drain or a catalog reply can outlive the ring. Retain
+        // both current predecessors before leaving the ledger, so recovery
+        // can consume the stored transitions instead of decoding the tape.
+        if anchored.elapsed() >= Duration::from_secs(1) {
+            anchors = history::hold(&tape, &follower.heads())
+                .map_err(|e| format!("retain decision history: {e}"))?;
+            anchored = Instant::now();
         }
         let terminal = until == Some(tally.cut);
         let (submitter_idle, cursor) = {

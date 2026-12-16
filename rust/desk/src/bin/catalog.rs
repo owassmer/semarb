@@ -660,10 +660,15 @@ fn follow_slice(
         }
         match follower.poll_transition().map_err(|e| format!("follow exact ring: {e:?}"))? {
             Followed::Step((transition, chain)) => {
-                history.anchor = None;
+                // Keep the last readable store link while the next transition
+                // is interpreted. Waiting until a ring gap to claim that
+                // link lets a newer checkpoint prune it in the meantime.
                 semantics.one.apply_transition(follower.view(), transition.events())?;
                 repins.after(follower.view(), chain, Repins::named(&transition))?;
                 if reported.elapsed() >= Duration::from_secs(1) {
+                    let next = follower.view().cut_u64();
+                    history.anchor = ops::ReadAnchor::hold(&history.dir, next)
+                        .map_err(|e| format!("anchor catalog at {next}: {e}"))?;
                     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?;
                     println!("catalog: read through receipt {}, whose record is stamped {} ns, at {} ns",
                         transition.cut, transition.stamp.wall_ns, now.as_nanos());
@@ -671,7 +676,6 @@ fn follow_slice(
                 }
             }
             Followed::Level if follower.covered() >= follower.resumes_at() => {
-                history.anchor = None;
                 return Ok(true);
             }
             // A restarted publisher can be idle at a nonzero initial cut
