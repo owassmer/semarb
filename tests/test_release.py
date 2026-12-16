@@ -98,13 +98,8 @@ def test_the_desk_follows_the_ring_by_its_path_not_by_captures_bus_argument():
     assert "'SEMARB_RING': ring," in release.START and "'SEMARB_BUS': bus," in release.START
 
 
-def test_capture_keeps_its_ops_store_and_a_oneshot_checkpoints_it_at_the_spacing_the_host_states():
-    """The host file states how many receipts apart a full checkpoint is and how many apart a
-    carried one. Capture keeps the store with carried checkpoints alone (`--ops-carry`), and the
-    checkpoint oneshot, run by its timer, builds the full ones at the host's spacing from the
-    store. Both are stated in capture's environment by the start script, and an upgrade keeps them."""
-    import json
-
+def test_checkpoint_units_cover_the_two_operating_stores_at_their_host_spacing():
+    """Each timer must run exactly one command targeting its own split store."""
     repo = Path(__file__).resolve().parent.parent
     host = json.loads((repo / "deploy/hosts/ashburn.json").read_text())
     assert host["ops"]["receipts"] > 0 and host["ops"]["states"]
@@ -112,14 +107,16 @@ def test_capture_keeps_its_ops_store_and_a_oneshot_checkpoints_it_at_the_spacing
     assert "--ops ${SEMARB_OPS}" not in unit
     batch = next(plane["units"] for plane in host["cores"]["planes"] if plane.get("batch"))
     for name, args in (
-        ("semarb-checkpoint", "--ops ${SEMARB_OPS}"),
+        ("semarb-checkpoint", "--plane catalog --ops ${SEMARB_OPS} --keep newest"),
         ("semarb-custody-checkpoint", "--plane custody --ops ${SEMARB_OPS_CARRY} --keep newest"),
     ):
         oneshot = (repo / f"deploy/systemd/{name}.service").read_text().splitlines()
         timer = (repo / f"deploy/systemd/{name}.timer").read_text().splitlines()
         assert f"{name}.service" in batch
         assert "EnvironmentFile=/data/operating/config/capture.env" in oneshot
-        assert "ExecStart=/opt/semarb/current/capture checkpoint ${SEMARB_TAPE} " + args in oneshot
+        assert [line for line in oneshot if line.startswith("ExecStart=")] == [
+            "ExecStart=/opt/semarb/current/capture checkpoint ${SEMARB_TAPE} " + args
+        ]
         assert "Type=oneshot" in oneshot and "OOMScoreAdjust=1000" in oneshot and "MemoryMax=25%" in oneshot
         assert "OnUnitInactiveSec=1min" in timer and "WantedBy=timers.target" in timer
     assert "'SEMARB_OPS': host['ops']['receipts']," in release.START
