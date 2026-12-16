@@ -1691,15 +1691,12 @@ pub fn covered(dir: &Path) -> Result<Option<u64>, RestoreError> {
     Ok(Some(checkpoint.mark.through))
 }
 
-/// The newest frontier the store `dir` can open a replica through ([`open_through`]): the one it
-/// proves complete ([`covered`]), where a full checkpoint precedes it to open from. `None` before
-/// the store's first full checkpoint, however far it carries: a checkpointer builds that one from
-/// the carried mark ([`advance`]), and until then there is nothing to open.
-pub fn openable(dir: &Path) -> Result<Option<u64>, RestoreError> {
-    let Some(frontier) = covered(dir)? else {
-        return Ok(None);
-    };
-    Ok(checkpoints(dir)?.iter().any(|(cut, _)| *cut < frontier).then_some(frontier))
+/// Whether the store `dir` holds a full checkpoint before `frontier` to open a replica from
+/// ([`open_through`], [`open_at`]). A store that carries a frontier may hold none before it: at a
+/// recording's start, before a checkpointer has built one from the carried mark ([`advance`]),
+/// and in a store that keeps only its newest ([`Keep::Newest`]), whenever that one is past it.
+pub fn opens_through(dir: &Path, frontier: u64) -> Result<bool, RestoreError> {
+    Ok(checkpoints(dir)?.iter().any(|(cut, _)| *cut < frontier))
 }
 
 /// The publisher's history through every receipt before `frontier`, from the store `dir`: its

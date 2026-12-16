@@ -10,7 +10,7 @@ use intake::{
     ops, Plane,
 };
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -77,52 +77,66 @@ pub(super) fn land(
     owner: &PolicyOwner,
     lapped: bool,
 ) -> Result<(Follower, Option<(u64, u64)>), String> {
-    let identity = ops::identity();
-    let catalog_dir = ops::plane_dir(tape, &identity, Plane::Catalog);
-    let custody_dir = ops::plane_dir(tape, &identity, Plane::Custody);
+    let (catalog_dir, custody_dir) = stores(tape);
     let from = carried.heads.next();
     let asked = Instant::now();
-    let frontier = loop {
-        let past = frontier(tape)?.filter(|covered| *covered > from);
-        match past {
-            Some(covered) => break covered,
-            None if !lapped => break from,
-            None if asked.elapsed() > STORES_STALLED => {
-                return Err(format!(
-                    "the rings lapped decide at {from} and the stores prove nothing past it after {STORES_STALLED:?}"
-                ));
+    // Each try reads the stores afresh: a checkpointer that keeps only its newest checkpoint can
+    // replace the one a frontier was chosen by before it is opened.
+    let (frontier, catalog, custody) = loop {
+        let target = match frontier(tape)?.filter(|covered| *covered > from) {
+            Some(covered) => Some(covered),
+            // decide's own frontier opens where each store holds a checkpoint before its head.
+            None if !lapped
+                && (from == 0
+                    || opens(&catalog_dir, carried.heads.catalog.next)?
+                        && opens(&custody_dir, carried.heads.custody.next)?) =>
+            {
+                Some(from)
             }
-            None => thread::sleep(ASK_AGAIN),
+            None => None,
+        };
+        if target == Some(0) {
+            // Nothing is published yet: the follower takes every step from the first.
+            let follower = Follower::attach(ring, Replica::new(blobs.clone())).map_err(|e| format!("ring: {e}"))?;
+            return Ok((follower, None));
         }
+        if let Some(frontier) = target {
+            if let Some(catalog) = open(&catalog_dir, blobs, carried.heads.catalog, from, frontier, |_, _| Ok(()))? {
+                let mut policy_run = tally.policy_run;
+                let sleeves = &mut tally.sleeves;
+                let custody = open(&custody_dir, blobs, carried.heads.custody, from, frontier, |replica, applied| {
+                    let cut = applied.outcome.cut;
+                    if cut < carried.attributed {
+                        return Ok(());
+                    }
+                    if let Receipt::Began { run_id, .. } = &applied.receipt {
+                        policy_run = Some((cut, *run_id));
+                    } else if matches!(applied.receipt, Receipt::Stopped { .. }) {
+                        policy_run = None;
+                    }
+                    sleeves.observe_receipt(&applied.receipt, cut, policy_run)?;
+                    sleeves.observe_step(replica.view(), &applied.outcome);
+                    Ok(())
+                })?;
+                if let Some(custody) = custody {
+                    tally.policy_run = policy_run;
+                    break (frontier, catalog, custody);
+                }
+            }
+        }
+        if asked.elapsed() > STORES_STALLED {
+            return Err(format!(
+                "the stores hold no checkpoint to stand decide at {from} or past it after {STORES_STALLED:?}"
+            ));
+        }
+        thread::sleep(ASK_AGAIN);
     };
-    if frontier == 0 {
-        // Nothing is published yet: the follower takes every step from the first.
-        let follower = Follower::attach(ring, Replica::new(blobs.clone())).map_err(|e| format!("ring: {e}"))?;
-        return Ok((follower, None));
-    }
-    let catalog = open(&catalog_dir, blobs, carried.heads.catalog, from, frontier, |_, _| Ok(()))?;
-    let mut policy_run = tally.policy_run;
-    let sleeves = &mut tally.sleeves;
-    let custody = open(&custody_dir, blobs, carried.heads.custody, from, frontier, |replica, applied| {
-        let cut = applied.outcome.cut;
-        if cut < carried.attributed {
-            return Ok(());
-        }
-        if let Receipt::Began { run_id, .. } = &applied.receipt {
-            policy_run = Some((cut, *run_id));
-        } else if matches!(applied.receipt, Receipt::Stopped { .. }) {
-            policy_run = None;
-        }
-        sleeves.observe_receipt(&applied.receipt, cut, policy_run)?;
-        sleeves.observe_step(replica.view(), &applied.outcome);
-        Ok(())
-    })?;
     let heads = Heads { catalog: head(&catalog)?, custody: head(&custody)? };
     let to = heads.next();
     let crossed = (heads != carried.heads).then_some((from, to));
     // A Began in the span custody's checkpoint covers was not seen; the WAL's owner is it.
     if crossed.is_some() && (from..to).contains(&owner.epoch) {
-        policy_run = Some((owner.epoch, owner.run));
+        tally.policy_run = Some((owner.epoch, owner.run));
     }
     let ops::Opened { replica: catalog, links: catalog_links, .. } = catalog;
     let ops::Opened { replica: custody, links: custody_links, .. } = custody;
@@ -142,7 +156,6 @@ pub(super) fn land(
     )
     .map_err(|e| format!("join the opened planes: {e}"))?;
     let follower = Follower::attach(ring, joined).map_err(|e| format!("ring: {e}"))?;
-    tally.policy_run = policy_run;
     tally.heads = Some(heads);
     if let Some((from, to)) = crossed {
         tally.prediction.jump(to, follower.folded())?;
@@ -161,28 +174,34 @@ pub(super) fn land(
     Ok((follower, crossed))
 }
 
-/// The newest frontier both stores can open decide's state through. Before both hold a
-/// checkpoint to open, neither proves one.
-pub(super) fn frontier(tape: &Path) -> Result<Option<u64>, String> {
+/// The two plane stores of `tape`.
+fn stores(tape: &Path) -> (PathBuf, PathBuf) {
     let identity = ops::identity();
-    let catalog = openable(&ops::plane_dir(tape, &identity, Plane::Catalog))?;
-    let custody = openable(&ops::plane_dir(tape, &identity, Plane::Custody))?;
-    Ok(match (catalog, custody) {
-        (Some(catalog), Some(custody)) => Some(catalog.min(custody)),
-        (None, _) | (_, None) => None,
-    })
+    (ops::plane_dir(tape, &identity, Plane::Catalog), ops::plane_dir(tape, &identity, Plane::Custody))
 }
 
-/// The newest frontier the store `dir` proves complete and holds a checkpoint to open before.
-fn openable(dir: &Path) -> Result<Option<u64>, String> {
-    ops::openable(dir).map_err(|e| format!("{}: {e:?}", dir.display()))
+/// The newest frontier decide's state can stand at from the stores: the one both prove complete,
+/// where each holds a full checkpoint before it to open from. None until both do.
+pub(super) fn frontier(tape: &Path) -> Result<Option<u64>, String> {
+    let (catalog, custody) = stores(tape);
+    let proven = |dir: &Path| ops::covered(dir).map_err(|e| format!("{}: {e:?}", dir.display()));
+    let (Some(catalog_covered), Some(custody_covered)) = (proven(&catalog)?, proven(&custody)?) else {
+        return Ok(None);
+    };
+    let joint = catalog_covered.min(custody_covered);
+    Ok((opens(&catalog, joint)? && opens(&custody, joint)?).then_some(joint))
 }
 
-/// One plane's history through `frontier`. Where that is the carried state's own frontier
-/// (`from`), the store's chain through the carried head must be the carried one: the store holds
-/// what decide followed, though it may take a moment to write the last of it, and early in a
-/// recording a while to hold its first checkpoint. Past it, every stored step before the frontier
-/// is read, and a carried head the opening passes through must be the one the store links.
+/// Whether the store `dir` holds a full checkpoint before `frontier`.
+fn opens(dir: &Path, frontier: u64) -> Result<bool, String> {
+    ops::opens_through(dir, frontier).map_err(|e| format!("{}: {e:?}", dir.display()))
+}
+
+/// One plane's history through `frontier`, or None where the store holds no checkpoint before it
+/// now. Where that is the carried state's own frontier (`from`), the store's chain through the
+/// carried head must be the carried one: the store holds what decide followed, though it may take
+/// a moment to write the last of it. Past it, every stored step before the frontier is read, and a
+/// carried head the opening passes through must be the one the store links.
 fn open(
     dir: &Path,
     blobs: &BlobStore,
@@ -190,15 +209,13 @@ fn open(
     from: u64,
     frontier: u64,
     visit: impl FnMut(&intake::bus::Replica, &intake::bus::Applied) -> Result<(), String>,
-) -> Result<ops::Opened, String> {
+) -> Result<Option<ops::Opened>, String> {
     let opened = if frontier == from {
         let at = carried.next.checked_sub(1).ok_or_else(|| format!("{} has no carried head", dir.display()))?;
         let asked = Instant::now();
         loop {
             match ops::open_at(dir, Some(blobs.clone()), at, Some(&carried.chain)) {
-                Ok(Some(opened)) => break Some(opened),
-                Ok(None) if asked.elapsed() > STORES_STALLED => break None,
-                Ok(None) => thread::sleep(ASK_AGAIN),
+                Ok(opened) => break opened,
                 Err(why) if asked.elapsed() > STORE_WRITING => {
                     return Err(format!("{} through the carried head at {at}: {why:?}", dir.display()))
                 }
@@ -208,11 +225,11 @@ fn open(
     } else {
         ops::open_through(dir, Some(blobs.clone()), frontier, visit).map_err(|why| format!("{why:?}"))?
     };
-    let opened = opened.ok_or_else(|| format!("{} holds no checkpoint before {frontier}", dir.display()))?;
+    let Some(opened) = opened else { return Ok(None) };
     if opened.links.iter().any(|&(next, chain)| next == carried.next && chain != carried.chain) {
         return Err(format!("{} and decide's state are two histories at {}", dir.display(), carried.next));
     }
-    Ok(opened)
+    Ok(Some(opened))
 }
 
 fn head(opened: &ops::Opened) -> Result<Head, String> {

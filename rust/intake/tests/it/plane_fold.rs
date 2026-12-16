@@ -341,11 +341,15 @@ fn a_sparse_plane_opens_through_the_frontier_its_store_proves() {
                 // Carried before any full checkpoint: proven, and nothing to open from yet.
                 if publisher.taken() == every.get() {
                     assert_eq!(ops::covered(&dir).unwrap(), Some(publisher.taken()));
-                    assert_eq!(ops::openable(&dir).unwrap(), None);
+                    assert!(!ops::opens_through(&dir, publisher.taken()).unwrap());
                 }
                 ops::advance(&dir, None, every, keep, &mut |_| {}).unwrap();
                 assert_eq!(ops::covered(&dir).unwrap(), Some(publisher.taken()));
-                assert_eq!(ops::openable(&dir).unwrap(), Some(publisher.taken()));
+                assert!(ops::opens_through(&dir, publisher.taken()).unwrap());
+                // Keeping only the newest, the store opens no frontier its checkpoint is past.
+                if matches!(keep, ops::Keep::Newest) {
+                    assert!(!ops::opens_through(&dir, publisher.taken() - every.get()).unwrap());
+                }
             }
         }
         // Proved through 20, last step 11: opened through 11, linked to its chain.
