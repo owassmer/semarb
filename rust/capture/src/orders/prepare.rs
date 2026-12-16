@@ -27,6 +27,7 @@ pub(crate) struct Context {
 }
 
 pub(crate) struct Slot {
+    identity: intake::execution::ExerciseId,
     template: std::sync::Mutex<Arc<Exercise>>,
     pub(super) cancel: bool,
     pub(super) local: Local,
@@ -35,6 +36,128 @@ pub(crate) struct Slot {
     pub(super) wire: PreparedSubmission,
     pub(super) account: String,
     group: Arc<Group>,
+}
+
+struct Right {
+    key: view::ReserveKey,
+    column: u64,
+    group: Arc<Group>,
+    intent: PendingIntent,
+}
+
+/// All independently reachable alternatives share the same residual rights.
+/// Each right is replaced by its own WAL intent, then by the folded ledger.
+/// A venue rejection releases the intent and cannot rearm the spent right.
+#[derive(Default)]
+pub(super) struct Rights(BTreeMap<(String, String), Vec<Right>>);
+
+impl Rights {
+    pub(super) fn remaining<'a>(
+        &'a self,
+        view: &'a View,
+        origin: &str,
+        account: &str,
+        client: &'a str,
+        overlay: &'a [PendingIntent],
+        now: u64,
+    ) -> impl Iterator<Item = &'a PendingIntent> + Clone {
+        view.funding_owners(origin, account)
+            .flat_map(|owner| self.0.get(owner).into_iter().flatten())
+            .filter(move |right| {
+                right.key.2 != client && right.group.valid.current() && now < right.group.expires
+                    && view.submission_cut(&right.key).is_none()
+                    && !overlay.iter().any(|wal| {
+                        wal.origin == right.key.0 && wal.account == right.key.1
+                            && wal.client_order_id == right.key.2
+                    })
+            })
+            .map(|right| &right.intent)
+    }
+
+    fn check(&self, view: &View, slot: &Slot, now: clock::Stamp) -> Result<(), Refusal> {
+        let wire = &slot.wire;
+        let Some((decoded, debit, loss)) = &wire.decoded else { return Ok(()) };
+        if wire.prepared.debit.compare(debit) == Cmp::Less || wire.prepared.loss.compare(loss) == Cmp::Less {
+            return Err(Refusal::recorded(&slot.account, "declared_bound_below_wire_body"));
+        }
+        let account = &slot.account;
+        let origin = &wire.origin;
+        let asset = Asset::of(Scoped::of(b"asset", wire.asset.as_bytes()));
+        let pending = self.remaining(view, origin, account, &wire.client_order_id, &[], now.monotonic_ns);
+        check_pending_funding(view, origin, account, &asset, &wire.prepared.debit, pending.clone())?;
+        check_order_account(view, origin, account, decoded, &utc_from_wall_ns(now.wall_ns), pending.clone())?;
+        check_shard(view, origin, account, decoded, &asset, &wire.prepared.debit, pending)
+    }
+
+    fn bind(
+        view: &View,
+        mut prepared: Vec<Option<Arc<Slot>>>,
+        mut result: GrantReady,
+    ) -> (Vec<Option<Arc<Slot>>>, GrantReady) {
+        result.through = view.cut_u64();
+        let mut rights = Self::default();
+        let mut failed = BTreeMap::new();
+        let mut checked = BTreeSet::new();
+        let column = |slot: &Slot| slot.identity.branch;
+        for slot in prepared.iter().flatten() {
+            let branch = column(slot);
+            if checked.insert(branch) {
+                if let Err(reason) = slot.check() {
+                    failed.insert(branch, reason.to_owned());
+                }
+            }
+            if failed.contains_key(&branch) {
+                continue;
+            }
+            let wire = &slot.wire;
+            let Some((decoded, _, _)) = &wire.decoded else { continue };
+            let key = (wire.origin.clone(), slot.account.clone(), wire.client_order_id.clone());
+            if view.submission_cut(&key).is_some() || view.has_client_order_id(&key.0, &key.1, &key.2) {
+                failed.insert(column(slot), "duplicate_client_order_id".to_owned());
+                continue;
+            }
+            rights.0.entry((key.0.clone(), key.1.clone())).or_default().push(Right {
+                column: column(slot),
+                group: slot.group.clone(),
+                intent: PendingIntent {
+                    seq: result.through, origin: key.0.clone(), account: key.1.clone(),
+                    client_order_id: key.2.clone(),
+                    asset: Asset::of(Scoped::of(b"asset", wire.asset.as_bytes())),
+                    worst_debit: wire.prepared.debit.clone(),
+                    listing_code: Some(decoded.listing_code.clone()),
+                    position: decoded.position_commitment(), liquidity: None, released: false, acted: false,
+                },
+                key,
+            });
+        }
+        for rows in rights.0.values_mut() {
+            rows.retain(|right| !failed.contains_key(&right.column));
+        }
+        let now = clock::now();
+        for slot in prepared.iter().flatten() {
+            if failed.contains_key(&column(slot)) {
+                continue;
+            }
+            if let Err(err) = rights.check(view, slot, now) {
+                failed.insert(column(slot), err.reason);
+            }
+        }
+        for rows in rights.0.values_mut() {
+            rows.retain(|right| !failed.contains_key(&right.column));
+        }
+        let rights = Arc::new(rights);
+        for member in &mut prepared {
+            let Some(slot) = member else { continue };
+            if let Some(reason) = failed.get(&column(slot)) {
+                result.failed.insert(slot.wire.client_order_id.clone(), reason.clone());
+                *member = None;
+            } else {
+                Arc::get_mut(slot).expect("unpublished slot").wire.rights = Some(rights.clone());
+            }
+        }
+        result.ready.retain(|id| !result.failed.contains_key(id));
+        (prepared, result)
+    }
 }
 
 struct Evidence {
@@ -158,7 +281,6 @@ fn bind(
     local: &mut Local,
     failures: &BTreeMap<(String, view::Key), String>,
     venues: &mut BTreeMap<String, (Arc<CustodyBinding>, Option<UtcInstant>)>,
-    pending: &[PendingIntent],
 ) -> Result<(PreparedSubmission, String, Evidence), String> {
     let view = &folded.view;
     let mut request = exercise.request.clone();
@@ -203,12 +325,6 @@ fn bind(
         }
     }
     let wire = prepare_request_bytes(folded, &request, local).map_err(|err| err.reason)?;
-    if let Some((decoded, debit, _)) = &wire.decoded {
-        let asset = Asset::of(Scoped::of(b"asset", wire.asset.as_bytes()));
-        check_pending_funding(view, origin, &account, &asset, debit, pending.iter()).map_err(|err| err.reason)?;
-        check_order_account(view, origin, &account, decoded, &at, pending.iter()).map_err(|err| err.reason)?;
-        check_shard(view, origin, &account, decoded, &asset, debit, pending.iter()).map_err(|err| err.reason)?;
-    }
     let tender = match &request.act {
         Act::RfqQuote { rfq_id, .. } => Some(rfq_id.as_str()),
         Act::Enter { .. } | Act::Cancel { .. } => None,
@@ -283,29 +399,17 @@ impl Context {
         let (through, split, bound) = self.ledger.now(move |folded| {
             folded.view.prune_custody_bindings();
             let mut venues = BTreeMap::new();
-            let mut alternatives = BTreeMap::<u64, Vec<PendingIntent>>::new();
             let mut invitations = Invitations::default();
             let rows = work.iter().zip(expires).zip(locals).map(|((exercise, expiry), mut local)| {
                 let column = exercise.request.decision.as_ref().ok_or("missing_decision_reference")?.alternative;
                 invitations.claim(&folded.view, column, &exercise.request)?;
-                let pending = alternatives.entry(column).or_default();
-                let row = bind(folded, exercise, expiry, &mut local, &failures, &mut venues, pending)?;
-                let (wire, account, _) = &row;
-                if let Some((decoded, debit, _)) = &wire.decoded {
-                    pending.push(PendingIntent {
-                        seq: folded.view.cut_u64(),
-                        origin: wire.origin.clone(), account: account.clone(),
-                        client_order_id: wire.client_order_id.clone(),
-                        asset: Asset::of(Scoped::of(b"asset", wire.asset.as_bytes())),
-                        worst_debit: debit.clone(), listing_code: Some(decoded.listing_code.clone()),
-                        position: decoded.position_commitment(), liquidity: None, released: false, acted: false,
-                    });
-                }
+                let row = bind(folded, exercise, expiry, &mut local, &failures, &mut venues)?;
                 Ok::<_, String>((row, local))
             }).collect::<Vec<_>>();
             (folded.view.cut_u64(), folded.market.is_apart(), rows)
         }).map_err(|_| "custody_ledger_ended")?;
         let mut result = GrantReady {
+            binding: bindings.policy()?.clone(),
             seq, through, orders: u64::try_from(templates.len()).map_err(|_| "grant_count_overflow")?, ready: Vec::new(), failed: BTreeMap::new(),
         };
         let mut groups = BTreeMap::<u64, Vec<_>>::new();
@@ -337,8 +441,7 @@ impl Context {
                 }
             }
             let group = if members.len() == required {
-                let group = Group::bind(&evidence);
-                group.check().map(|_| Arc::new(group))
+                Ok(Arc::new(Group::bind(&evidence)))
             } else {
                 Err("alternative_incomplete")
             };
@@ -354,6 +457,7 @@ impl Context {
                 };
                 wire.grant = Some(Arc::new(GrantBytes::prepare(&template)));
                 let slot = Arc::new(Slot {
+                    identity: bindings.exercise_id(&id)?,
                     local,
                     pin: template.request.pin_target(),
                     cancel: matches!(template.request.act, Act::Cancel { .. }),
@@ -367,6 +471,11 @@ impl Context {
                 prepared[i] = Some(slot);
             }
         }
+        // Only complete, market-bound alternatives enter the joint funding
+        // check. The closure reads every predecessor intent durable at entry.
+        let (prepared, result) = self.ledger.now(move |folded| {
+            Rights::bind(&folded.view, prepared, result)
+        }).map_err(|_| "custody_ledger_ended")?;
         let mut current = grants.lock().map_err(|_| "decision_publication_lost")?;
         if !Arc::ptr_eq(&current.unprepared(seq)?, &bindings) {
             return Err("decision_superseded_or_consumed".into());
@@ -375,4 +484,43 @@ impl Context {
 
         Ok(result)
     }
+}
+
+
+#[cfg(test)]
+pub(super) fn check_residual_handoff(view: &View, overlay: &[PendingIntent], now: u64) {
+    let first = &overlay[0];
+    let binding = view.bind_custody(&first.origin, &first.account, &[], None);
+    let mut rights = Rights::default();
+    for (i, intent) in overlay.iter().enumerate() {
+        let key = (intent.origin.clone(), intent.account.clone(), intent.client_order_id.clone());
+        let group = Arc::new(Group {
+            valid: CustodyBinding::subscribe(std::iter::once(&binding)),
+            expires: now + 1,
+            prepared_at: 0,
+            until: None,
+        });
+        rights.0.entry((key.0.clone(), key.1.clone())).or_default().push(Right {
+            key, column: u64::try_from(i).unwrap(), group, intent: intent.clone(),
+        });
+    }
+    let remaining = |client, pending, at| {
+        rights.remaining(view, &first.origin, &first.account, client, pending, at)
+    };
+    for prefix in 0..=overlay.len() {
+        let pending = &overlay[..prefix];
+        let obligations = || pending.iter().chain(remaining("next", pending, now));
+        assert_eq!(obligations().count(), overlay.len());
+        let charge = |amount| check_pending_funding(
+            view, &first.origin, &first.account, &first.asset, &Q::from_u64(amount), obligations(),
+        );
+        // 52 + 11 + 30 of 100, independent of the WAL watermark.
+        assert!(charge(7).is_ok());
+        assert!(matches!(charge(8), Err(err) if err.reason == "insufficient_buying_power"));
+    }
+    assert_eq!(remaining(&first.client_order_id, &[], now).count(), overlay.len() - 1);
+    assert_eq!(remaining("next", &[], now + 1).count(), 0);
+    let mut rejected = overlay.to_vec();
+    rejected[0].released = true;
+    assert_eq!(remaining("next", &rejected, now).count(), 0);
 }

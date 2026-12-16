@@ -322,7 +322,7 @@ mod tests {
     use tape::store::{TapeConfig, TapeReader};
 
     fn persist_request(bytes: &[u8], writer: &TapeWriter) -> Result<Seq, String> {
-        record_request(bytes, writer, &mut Publication::new(None))
+        record_request(bytes, writer, &mut Publication::new(None, intake::execution::PolicyOwner { tape: [0; 32], epoch: 0, run: 0 }))
     }
 
     fn blob_request(reference: EconomicBlobRef, cut: u64) -> Value {
