@@ -186,7 +186,7 @@ fn serve(options: &Serve) -> Result<(), String> {
     let bodies = desk::tape_bodies(blobs.clone());
     let mut identity = ring_identity(&options.ring)?;
     let mut follower = attach(&options.ring, &blobs)?;
-    let epoch = factors::source_epoch(tape)?;
+    let epoch = desk::source_epoch(tape)?;
     let mut semantics = factors::Book::new(bodies.clone(), epoch)?;
     let mut history = History { dir, tape: tape.clone(), blobs, anchor: None };
     let listener = bind(tape)?;
@@ -214,7 +214,7 @@ fn serve(options: &Serve) -> Result<(), String> {
     loop {
         let current = ring_identity(&options.ring)?;
         if current != identity {
-            if factors::source_epoch(tape)? != epoch {
+            if desk::source_epoch(tape)? != epoch {
                 return Err("catalog source epoch changed".into());
             }
             follower = reattach(&options.ring, follower.take_replica())?;
@@ -960,7 +960,7 @@ mod tests {
             publisher.ring(&ring, 64 << 20, 1, 0)?;
             let follower = attach(&ring, &blobs)?;
             let history = History { tape: tape.to_owned(), dir, blobs, anchor: None };
-            let book = factors::Book::new(desk::tape_bodies(history.blobs.clone()), factors::source_epoch(tape)?)?;
+            let book = factors::Book::new(desk::tape_bodies(history.blobs.clone()), desk::source_epoch(tape)?)?;
             Ok(Self { publisher, follower, store, history, ring, book })
         }
 
@@ -998,7 +998,7 @@ mod tests {
             writer.pass(self.publisher.taken());
             assert!(matches!(lapped.poll_transition(), Ok(Followed::Gap { .. })));
             let mut recovered = factors::Book::new(
-                desk::tape_bodies(self.history.blobs.clone()), factors::source_epoch(&self.history.tape)?,
+                desk::tape_bodies(self.history.blobs.clone()), desk::source_epoch(&self.history.tape)?,
             )?;
             self.history.recover(&mut lapped, &mut recovered.one)?;
             assert!(matches!(lapped.poll_transition(), Ok(Followed::Level)));

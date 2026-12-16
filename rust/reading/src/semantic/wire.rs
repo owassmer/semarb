@@ -21,7 +21,7 @@ use crate::semantic::egraph::{
     LoweredJointRelation, LoweredReading, LoweredWall, NormativeOutcome, Unlowered, WallAuthority,
 };
 use crate::semantic::graph::ByteSpan;
-use crate::semantic::live::SystemOne;
+use crate::semantic::live::{DecisionCensus, SystemOne};
 use crate::semantic::observed::ReadFixing;
 
 encoded_record!(ClaimKey { registry, code });
@@ -282,10 +282,26 @@ impl Encoded for ReadFixing {
     }
 }
 
+encoded_record!(DecisionCensus {
+    listings, unread, determinations, trials, untried, constructions,
+    explained_constructions, unexplained_constructions, readings,
+    without_program, unexplained, refuted_kinds
+});
+
+pub fn census_bytes(census: &DecisionCensus) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    census.encode(&mut bytes);
+    bytes
+}
+
+fn census_of(bytes: &[u8]) -> Result<DecisionCensus, String> {
+    decode_all(bytes).map_err(|why| format!("semantic decision census: {why}"))
+}
+
 /// The forms a lowering and a change scope are written in: the catalog's `Lowered.relation` and
 /// `Changes.replaced` are a [`LoweredJointRelation`], `Changes.removed` a set of [`ClauseId`].
 pub fn forms() -> Forms {
-    Forms::of(&[LoweredJointRelation::form, BTreeSet::<ClauseId>::form])
+    Forms::of(&[LoweredJointRelation::form, BTreeSet::<ClauseId>::form, DecisionCensus::form])
 }
 
 /// The digest of [`forms`]: what the catalog states as `form` beside the bytes.
@@ -335,6 +351,7 @@ pub fn publication_digest(
     to: &SemanticCursor,
     complete: bool,
     schema: &[u8; 32],
+    census: &[u8],
     removed: &[u8],
     relation: &[u8],
 ) -> [u8; 32] {
@@ -347,6 +364,8 @@ pub fn publication_digest(
     hash.update(b"semarb/semantic/1");
     hash.update(header);
     hash.update(schema);
+    hash.update(u64::try_from(census.len()).expect("a length").to_le_bytes());
+    hash.update(census);
     hash.update(u64::try_from(removed.len()).expect("a length").to_le_bytes());
     hash.update(removed);
     hash.update(relation);
@@ -356,12 +375,17 @@ pub fn publication_digest(
 /// An indexed valuation projection paired with the verified evidence prefix.
 pub struct Subscriber {
     cursor: SemanticCursor,
+    census: DecisionCensus,
     publication: super::publication::Publication,
 }
 
 impl Subscriber {
     pub fn cursor(&self) -> SemanticCursor {
         self.cursor
+    }
+
+    pub fn decision_census(&self) -> &DecisionCensus {
+        &self.census
     }
 
     pub fn publication(&self) -> &super::publication::Publication {
@@ -374,16 +398,17 @@ impl Subscriber {
         next: u64,
         chain: [u8; 32],
     ) -> Result<Self, String> {
-        let CatalogReply::Lowered { cursor, complete: true, digest, form, relation } = reply else {
+        let CatalogReply::Lowered { cursor, complete: true, digest, form, census, relation } = reply else {
             return Err("expected complete semantic snapshot".into());
         };
         if next == 0 || (cursor.epoch, cursor.next, cursor.chain) != (epoch, next, chain)
-            || publication_digest(None, cursor, true, form, &[], relation) != *digest
+            || publication_digest(None, cursor, true, form, census, &[], relation) != *digest
         {
             return Err("semantic snapshot disagrees with evidence or digest".into());
         }
         Ok(Self {
             cursor: *cursor,
+            census: census_of(census)?,
             publication: super::publication::Publication::attach(next, relation_of(relation, form)?),
         })
     }
@@ -394,12 +419,12 @@ impl Subscriber {
         next: u64,
         chain: [u8; 32],
     ) -> Result<(), String> {
-        let CatalogReply::Changes { from, to, digest, form, removed, replaced } = reply else {
+        let CatalogReply::Changes { from, to, digest, form, census, removed, replaced } = reply else {
             return Err("expected semantic change".into());
         };
         if *from != self.cursor || to.epoch != from.epoch || to.next != next || to.chain != chain
             || (from.next == next && from.chain != chain)
-            || publication_digest(Some(from), to, false, form, removed, replaced) != *digest
+            || publication_digest(Some(from), to, false, form, census, removed, replaced) != *digest
         {
             return Err("semantic continuation disagrees with evidence or digest".into());
         }
@@ -407,7 +432,12 @@ impl Subscriber {
         if to.revision < from.revision || (to.revision == from.revision) != scope.is_empty() {
             return Err("semantic revision disagrees with withdrawals".into());
         }
+        let census = census_of(census)?;
+        if next == from.next && census != self.census {
+            return Err("conflicting census at the same receipt".into());
+        }
         self.publication.advance(from.next, next, &scope, relation_of(replaced, form)?)?;
+        self.census = census;
         self.cursor = *to;
         Ok(())
     }

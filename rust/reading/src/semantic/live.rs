@@ -1098,7 +1098,7 @@ struct Taught {
 
 /// The counts carried on a decision. Construction contributions move once
 /// per changed construction in each transition, regardless of its member count.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct DecisionCensus {
     pub listings: usize,
     pub unread: BTreeMap<String, usize>,

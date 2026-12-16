@@ -39,6 +39,17 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Digest of the first recorded envelope, shared by catalog and strategy.
+pub fn source_epoch(tape: &Path) -> Result<[u8; 32], String> {
+    let first = tape::store::TapeReader::open(tape)
+        .and_then(|mut reader| reader.read_next())
+        .map_err(|error| error.to_string())?
+        .ok_or("semantic tape has no genesis")?;
+    let bytes = tape::record::encode_envelope(&first).map_err(|error| error.to_string())?;
+    Ok(tape::blob::sha256_bytes(&bytes))
+}
+
+
 use exact::num::Mag;
 use intake::Fold;
 use serde_json::Value;
