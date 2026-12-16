@@ -1534,6 +1534,7 @@ const WAL_OVERHEAD_BYTES: usize = 384;
 struct PreparedSubmission {
     prepared: Arc<PreparedWire>,
     grant: Option<Arc<GrantBytes>>,
+    rights: Option<Arc<prepare::Rights>>,
     deadline_monotonic_ns: u64,
     authorized: Option<Arc<view::Exercise>>,
 }
@@ -1610,6 +1611,7 @@ impl NativeWire {
         }
         Ok(PreparedSubmission {
             grant: None,
+            rights: None,
             prepared: Arc::new(PreparedWire { wire: self, wal: out, liquidity_at, debit, loss }),
             deadline_monotonic_ns,
             authorized: None,
@@ -2174,6 +2176,9 @@ fn admit_prepared_with_overlay_and_cell(
     let (ep_cfg_opt, resolved_host, account_owned) =
         destination(view, origin, named, local, &now_utc)?;
     let account = account_owned.as_str();
+    let commitments = || active_overlay().chain(prep.rights.iter().flat_map(|rights| {
+        rights.remaining(view, origin, account, client_order_id, overlay, local.monotonic_ns)
+    }));
     let identity = (
         origin.to_owned(),
         account.to_owned(),
@@ -2284,7 +2289,7 @@ fn admit_prepared_with_overlay_and_cell(
         {
             return Err(Refusal::recorded(account, "origin_not_permitted_by_word"));
         }
-        check_pending_funding(view, origin, account, &asset, &effective_debit, active_overlay())?;
+        check_pending_funding(view, origin, account, &asset, &effective_debit, commitments())?;
     }
 
     let mut position = None;
@@ -2295,9 +2300,9 @@ fn admit_prepared_with_overlay_and_cell(
         let Some((ref wire, _, _)) = prep.decoded else {
             return Err(Refusal::recorded(account, "missing_order_body"));
         };
-        check_order_account(view, origin, account, wire, &now_utc, active_overlay())?;
+        check_order_account(view, origin, account, wire, &now_utc, commitments())?;
         position = wire.position_commitment();
-        check_shard(view, origin, account, wire, &asset, &effective_debit, active_overlay())?;
+        check_shard(view, origin, account, wire, &asset, &effective_debit, commitments())?;
         listing_code = Some(wire.listing_code.clone());
         let listing = view
             .resolved_listing_by_code(origin, &wire.listing_code)

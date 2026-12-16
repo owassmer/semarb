@@ -32,6 +32,13 @@ impl View {
         })
     }
 
+    /// Current collateral component, including the root and recourse-only
+    /// coordinates. A missing root has no component and fails check_funded.
+    pub fn funding_owners(&self, origin: &str, account: &str) -> impl Iterator<Item = &(String, String)> + Clone {
+        let pools = self.funding_pools();
+        pools.group(origin, account).into_iter().flat_map(|i| pools.groups[i].owners.iter())
+    }
+
     /// Accounts that may consume a common resource, including two
     /// dependents of a single backer. No transfer rights follow from
     /// membership. An unmarked intermediate account still joins a group.
