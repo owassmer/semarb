@@ -41,7 +41,7 @@ use mimalloc::MiMalloc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Read, Write},
+    io,
     os::unix::{
         fs::{MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
@@ -81,8 +81,7 @@ const IDLE: Duration = Duration::from_millis(5);
 // classified(estimated_band): how long a re-pin capture did not answer waits before it goes again
 const RETRY: Duration = Duration::from_secs(1);
 
-#[path = "catalog/factors.rs"]
-mod factors;
+use desk::catalog::{self as factors, read_frame, write_frame};
 
 /// Why a search naming an open instant is refused.
 const NO_OPEN: &str = "a listing's open instant is not among what the view states of a listing; search by issuer, kind, parent and expiring_before";
@@ -769,29 +768,6 @@ fn converse(mut stream: UnixStream, asks: &mpsc::Sender<Asked>) -> Result<(), St
     Ok(())
 }
 
-/// A frame: its byte count as a u32, little-endian, then its bytes.
-fn write_frame(stream: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
-    let count = u32::try_from(bytes.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a frame longer than a u32 counts"))?;
-    stream.write_all(&count.to_le_bytes())?;
-    stream.write_all(bytes)
-}
-
-/// The next frame, or none where the client closed the connection between frames.
-fn read_frame(stream: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
-    let mut count = [0u8; std::mem::size_of::<u32>()];
-    match stream.read_exact(&mut count) {
-        Ok(()) => (),
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let count = usize::try_from(u32::from_le_bytes(count))
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a frame longer than this machine addresses"))?;
-    let mut bytes = vec![0u8; count];
-    stream.read_exact(&mut bytes)?;
-    Ok(Some(bytes))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{attach, bind, factors, follow_slice, listen, reattach, read_frame, repin_lane, write_frame, Asked, History, Repins, NO_OPEN};
@@ -1006,7 +982,7 @@ mod tests {
             assert_eq!(lapped.chain(), Some(self.publisher.chain()));
             let all = CatalogRequest::Factors { claims: Vec::new() };
             let snapshot = |book: &mut factors::Book| -> Result<Vec<u8>, String> {
-                let reply = book.answer(&all, self.publisher.taken(), self.publisher.chain())?;
+                let reply = book.prepare(&all, self.publisher.taken(), self.publisher.chain())?();
                 let CatalogReply::Lowered { relation, .. } = reply else {
                     return Err("missing semantic snapshot".into());
                 };
@@ -1033,14 +1009,14 @@ mod tests {
             self.store.flush()?;
             let next = self.publisher.taken();
             let all = CatalogRequest::Factors { claims: Vec::new() };
-            let before = self.book.answer(&all, next, self.publisher.chain())?;
+            let before = self.book.prepare(&all, next, self.publisher.chain())?();
             self.publisher.ring(&self.ring, 64 << 20, 2, next)?;
             self.follower = reattach(&self.ring, self.follower.take_replica())?;
             let mut reported = std::time::Instant::now();
             while !follow_slice(&mut self.follower, &mut self.history, &mut self.book, repins, &mut reported)? {}
             assert_eq!(self.follower.chain(), Some(self.publisher.chain()));
             assert_eq!(self.follower.covered(), next);
-            let after = self.book.answer(&all, next, self.publisher.chain())?;
+            let after = self.book.prepare(&all, next, self.publisher.chain())?();
             assert!(before == after, "reattachment changed semantic bytes or their prefix");
             Ok(())
         }
