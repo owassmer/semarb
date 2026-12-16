@@ -2,7 +2,9 @@
 //! Advance the market decoder in tape order through the proved frontier.
 //! The same causal history consumes live and repaired receipts exactly once.
 
-use super::{score::label, PriorOptions};
+use super::{joint, observed::{self, Emitted}, score::label, PriorOptions};
+use desk::outcome::forecast::{self, Model, Publication};
+use exact::name::Scoped;
 use exact::name::Agreement;
 use intake::{
     bus::{join::{Follower, Replica, Rows}, Applied, Followed, Receipt},
@@ -41,6 +43,7 @@ pub(super) struct FollowOptions {
     pub device: String,
     pub prior: Option<PriorOptions>,
     pub until: Option<u64>,
+    pub horizons: Vec<u64>,
 }
 
 impl FollowOptions {
@@ -55,6 +58,7 @@ impl FollowOptions {
             }
         }
         let prior = super::parse_prior(&mut fields)?;
+        let horizons = super::horizons(&mut fields)?;
         let device = match fields.remove("--device") {
             Some(x) => x,
             None => "flex".into(),
@@ -79,6 +83,7 @@ impl FollowOptions {
             device,
             prior,
             until,
+            horizons,
         };
         if !fields.is_empty() {
             return Err(format!("unknown arguments: {:?}", fields.keys()));
@@ -106,6 +111,8 @@ pub(super) struct FollowReport {
     pub stale_book_updates: u64,
     pub predictions: u64,
     pub issued_to_file: u64,
+    pub joint_orders: joint::Scores,
+    pub horizons: Vec<u64>,
     pub support_errors: BTreeMap<String, u64>,
     pub learned_timescales_s: Vec<f32>,
     pub learned_tail_df: Vec<f32>,
@@ -402,6 +409,10 @@ fn project(
 struct FollowState {
     tracker: BusTracker,
     trainer: Trainer,
+    model: Model,
+    panel: observed::Fold,
+    table: observed::Table,
+    joint: joint::Panel,
     processor: Processor,
     compiler: Compiler,
     writer: BufWriter<File>,
@@ -465,6 +476,57 @@ impl FollowState {
         Ok(obs)
     }
 
+    // Use the same order interventions, execution evidence and settlement
+    // notices as training. Past observations update the panel and counts
+    // without issuing a prediction for a receipt the weights already saw.
+    fn orders(&mut self, t: &view::Transition, serving: bool) -> Result<(), String> {
+        let before = self.report.issued_to_file;
+        let publish = |writer: &mut BufWriter<File>, report: &mut FollowReport, row: &Publication| {
+            forecast::append(writer, row)?;
+            report.issued_to_file += 1;
+            report.predictions += u64::from(matches!(row, Publication::Issue(_)));
+            Ok(())
+        };
+        for item in self.panel.step(self.tracker.folded(), t)? {
+            self.table.observe(&item);
+            match item {
+                Emitted::Action(action, baseline) => {
+                    if !serving { continue; }
+                    let listing = Agreement::of(Scoped::of(&action.listing.0, &action.listing.1));
+                    if self.tracker.view().payout_fix(&listing).is_some() { continue; }
+                    let observation = self.observe(t.stamp, &action.origin, &listing, Some(action.book_seq))?;
+                    if baseline.bid.as_ref().map(value).transpose()? != observation.bid
+                        || baseline.ask.as_ref().map(value).transpose()? != observation.ask
+                    {
+                        return Err("action baseline changed".into());
+                    }
+                    self.joint.register(joint::AtIssue {
+                        action: &action,
+                        observation: &observation,
+                        baseline: &baseline,
+                        table: &self.table,
+                        model: Some((&self.trainer, self.model.clone())),
+                        // The split heads alone do not identify intervening market frames.
+                        chain: self.tracker.market_chain,
+                        training: false,
+                    }, |row| publish(&mut self.writer, &mut self.report, row))?;
+                }
+                Emitted::Label(label) => {
+                    if !label.change {
+                        let examples = self.joint.observe(&label, |row| publish(&mut self.writer, &mut self.report, row))?;
+                        if !examples.is_empty() {
+                            return Err("training label in a frozen live prediction".into());
+                        }
+                    }
+                }
+            }
+        }
+        if self.report.issued_to_file != before {
+            self.writer.flush().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     fn handle_step(&mut self, applied: Applied) -> Result<u64, String> {
         let t = &applied.outcome.transition;
         let cut = t.cut;
@@ -479,10 +541,13 @@ impl FollowState {
             super::replay::unreadable_declaration(cut, &error.channel, error)?;
         }
         self.grids.note(t);
-        if !self.tracker.current || cut <= self.report.trained_through {
+        self.snapshots.clear();
+        let serving = self.tracker.current && cut > self.report.trained_through;
+        self.panel.routes_mut().observe(&applied.receipt, &applied.outcome)?;
+        self.orders(t, serving)?;
+        if !serving {
             return Ok(cut);
         }
-        self.snapshots.clear();
         let (frame_origin, frame_stream) = match &applied.receipt {
             Receipt::Frame {
                 origin, stream_id, ..
@@ -729,6 +794,17 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
             .map_err(|e| format!("open tape: {e}"))?
             .blob_store(),
     );
+    let mut panel = observed::Fold::new(options.horizons.clone(), observed::latency::Routes::default())?
+        .with_bodies(Arc::clone(&bodies));
+    if let Some(prior) = &prior {
+        panel.use_prior(Arc::clone(prior));
+    }
+    let model = Model {
+        tape: desk::source_epoch(&options.tape)?,
+        trained_through,
+        weights_sha256: checkpoint_sha256,
+        prior_sha256: prior_digest,
+    };
     let compiler = match &prior {
         Some(p) => Compiler::historical(Arc::clone(p)),
         None => Compiler::default(),
@@ -738,6 +814,7 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
     let writer = BufWriter::new(create_file(&options.reads)?);
     let report = FollowReport {
         writer: tracker.writer(),
+        horizons: options.horizons,
         trained_through,
         checkpoint_sha256,
         prior_sha256: prior_digest,
@@ -748,6 +825,10 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
     let mut state = FollowState {
         tracker,
         trainer,
+        model,
+        panel,
+        table: observed::Table::default(),
+        joint: joint::Panel::default(),
         processor,
         compiler,
         writer,
@@ -771,6 +852,7 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
         }
     }
 
+    state.report.joint_orders = state.joint.scores;
     state.report.gaps = state.tracker.gaps;
     state.report.resyncs = state.tracker.resyncs;
     state.report.restarts = state.tracker.restarts.clone();

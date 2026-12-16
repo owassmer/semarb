@@ -59,6 +59,17 @@ fn parse_prior(fields: &mut BTreeMap<String, String>) -> Result<Option<PriorOpti
         _ => Err("--prior requires --prior-sha256 and --prior-before-ns together".into()),
     }
 }
+// Experimental observation times, independent of the eventual settlement.
+fn horizons(fields: &mut BTreeMap<String, String>) -> Result<Vec<u64>, String> {
+    let clocks = match fields.remove("--horizons-ns") {
+        Some(value) => value,
+        None => "1000000000,60000000000,3600000000000".to_owned(),
+    };
+    clocks.split(',')
+        .map(|s| s.parse::<u64>().map_err(|_| "invalid markout horizon".to_owned()))
+        .collect()
+}
+
 struct Options {
     inspect: bool,
     /// Rank recall exhaustively too at observations 1, 2, 4, 8, … and report how near it came
@@ -192,16 +203,7 @@ impl Options {
             "false" => false,
             other => return Err(format!("--audit-recall takes true or false, not {other}")),
         };
-        // Experimental markout clocks (one second through one hour), not
-        // a guessed latency or a cutoff for eventual settlement.
-        let horizons = optional(
-            &mut fields,
-            "--horizons-ns",
-            "1000000000,60000000000,3600000000000",
-        )
-        .split(',')
-        .map(|s| s.parse::<u64>().map_err(|_| "invalid markout horizon"))
-        .collect::<Result<Vec<_>, _>>()?;
+        let horizons = horizons(&mut fields)?;
         let mut path = |name: &str| {
             fields
                 .remove(name)

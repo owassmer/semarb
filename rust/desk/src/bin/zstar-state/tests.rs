@@ -1,3 +1,5 @@
+#[path = "tests/order_evidence.rs"]
+mod order_evidence;
 use super::{follow, replay, Options};
 use intake::{bus::Publisher, Fold as Intake};
 use view::encoding::Encoded as _;
@@ -1159,6 +1161,7 @@ fn follow_live_bus_matches_offline_serve() -> Result<(), Box<dyn std::error::Err
             device: "flex".into(),
             prior: None,
             until: Some(offset + 3),
+            horizons: vec![1_000_000_000],
         })?;
     }
     let follow_bytes = fs::read(root.join("follow.reads"))?;
