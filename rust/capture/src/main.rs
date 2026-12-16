@@ -7,7 +7,7 @@
 //!         [--stop-file PATH] [--floor BYTES] [--blob-dir PATH] [--word PATH]
 //!         [--bus RING_PATH=BYTES] [--ops-carry RECEIPTS]
 //! capture checkpoint TAPE_DIR --ops RECEIPTS [--plane custody|market|catalog]
-//!         [--keep newest|every] [--blob-dir PATH]
+//!         [--keep newest|every|N] [--blob-dir PATH]
 //! capture verify TAPE_DIR [--plane custody] [--blob-dir PATH]
 //! ```
 //!
@@ -49,7 +49,7 @@ const USAGE: &str = "capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR
                      [--host ORIGIN=HOST]... [--server CHANNEL=HOST]... \
                      [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH] [--tws-exclude-publisher NAME] [--stop-file PATH] \
                      [--floor BYTES] [--blob-dir PATH] [--word PATH]\n                     [--bus RING_PATH=BYTES] [--ops-carry RECEIPTS] [--thread-cpus ROLE=CPUS;...]\n\
-                     capture checkpoint TAPE_DIR --ops RECEIPTS [--plane custody|market|catalog] [--keep newest|every] [--blob-dir PATH]\n\
+                     capture checkpoint TAPE_DIR --ops RECEIPTS [--plane custody|market|catalog] [--keep newest|every|N] [--blob-dir PATH]\n\
                      capture verify TAPE_DIR [--plane custody] [--blob-dir PATH]";
 
 const DEFAULT_FLOOR: u64 = 1_000_000_000;
@@ -222,7 +222,7 @@ fn receipts(flag: &str, val: &str) -> Result<NonZeroU64, String> {
     NonZeroU64::new(count).ok_or_else(|| format!("{flag} takes one or more receipts"))
 }
 
-/// `capture checkpoint TAPE_DIR --ops RECEIPTS [--plane custody|market|catalog] [--keep newest|every]
+/// `capture checkpoint TAPE_DIR --ops RECEIPTS [--plane custody|market|catalog] [--keep newest|every|N]
 /// [--blob-dir PATH]`.
 /// `capture verify`: whether a restart from the tape's store holds what this binary holds
 /// folding the tape itself ([`capture::verify_store`]), said in one line either way.
@@ -288,7 +288,10 @@ fn checkpoint(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                 keep = match val.as_str() {
                     "newest" => Keep::Newest,
                     "every" => Keep::Every,
-                    other => return Err(format!("--keep {other:?} is neither newest nor every")),
+                    count => match count.parse::<std::num::NonZeroU16>() {
+                        Ok(n) => Keep::Last(n),
+                        Err(_) => return Err(format!("--keep {count:?} is neither newest, every nor a count of checkpoints")),
+                    },
                 }
             }
             "--blob-dir" => blob_dir = Some(PathBuf::from(val)),

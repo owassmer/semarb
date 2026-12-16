@@ -311,7 +311,8 @@ fn a_sparse_plane_opens_through_the_frontier_its_store_proves() {
     let (payload, _) = open_book();
     let event = codec::declared_frame("polymarket-us", "ws/markets", "", 303, &payload).unwrap()
         .into_iter().find(|event| matches!(event, view::Event::LifecycleSignal { .. })).unwrap();
-    for keep in [ops::Keep::Every, ops::Keep::Newest] {
+    let two = ops::Keep::Last(std::num::NonZeroU16::new(2).unwrap());
+    for keep in [ops::Keep::Every, ops::Keep::Newest, two] {
         let dir = std::env::temp_dir().join(format!("sparse-frontier-{}-{}", std::process::id(), tape::clock::now().monotonic_ns));
         let mut store = ops::Store::open_dir(&dir, 0).unwrap();
         store.keep(keep);
@@ -359,9 +360,10 @@ fn a_sparse_plane_opens_through_the_frontier_its_store_proves() {
         // A frontier just past a step opens through that step and no further.
         let opened = ops::open_through(&dir, None, 12, |_, _| Ok(())).unwrap().expect("a checkpoint before 12");
         assert_eq!((opened.replica.next(), opened.replica.chain()), (12, Some(chains[&11])));
-        // Between the two steps: only a store that kept the older checkpoint can open there.
+        // Between the two steps: only a store that kept the older checkpoint, and the steps
+        // after it, can open there.
         match keep {
-            ops::Keep::Every => {
+            ops::Keep::Every | ops::Keep::Last(_) => {
                 let opened = ops::open_through(&dir, None, 11, |_, _| Ok(())).unwrap().expect("the checkpoint at 2");
                 assert_eq!((opened.replica.next(), opened.replica.chain()), (3, Some(chains[&2])));
             }

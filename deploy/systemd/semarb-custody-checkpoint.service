@@ -10,6 +10,6 @@ CPUWeight=20
 Nice=10
 UMask=0077
 EnvironmentFile=/data/operating/config/capture.env
-ExecStart=/opt/semarb/current/capture checkpoint ${SEMARB_TAPE} --plane custody --ops ${SEMARB_OPS_CARRY} --keep newest
+ExecStart=/opt/semarb/current/capture checkpoint ${SEMARB_TAPE} --plane custody --ops ${SEMARB_OPS_CARRY} --keep 5
 StandardOutput=append:/data/operating/custody-checkpoint.log
 StandardError=append:/data/operating/custody-checkpoint.err

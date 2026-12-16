@@ -1106,11 +1106,35 @@ impl Store {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keep {
     /// The newest of each, and of the store's segments those a restart reads, from the one
-    /// holding the newest checkpoint on: a live tape's store.
+    /// holding the newest checkpoint on.
     Newest,
+    /// The newest `n` of each, and of the store's segments those from the one holding the oldest
+    /// of those checkpoints on: a live tape's store, whose readers open a frontier another,
+    /// slower store bounds, and take a minute to open it while newer checkpoints are written.
+    Last(std::num::NonZeroU16),
     /// Every one, so a reader starts at any of them ([`resume_at`]): an archived tape's store,
     /// read in shards.
     Every,
+}
+
+impl Keep {
+    /// How many of each the store keeps, where it keeps a number of them.
+    fn kept(self) -> Option<usize> {
+        match self {
+            Keep::Newest => Some(1),
+            Keep::Last(n) => Some(usize::from(n.get())),
+            Keep::Every => None,
+        }
+    }
+}
+
+/// The oldest checkpoint a store keeping a number of them ([`Keep::kept`]) still holds once the
+/// one at `cut` is written: its segments from the one holding that checkpoint on are kept.
+fn oldest_kept(dir: &Path, keep: Keep, cut: u64) -> io::Result<Option<u64>> {
+    let Some(kept) = keep.kept() else { return Ok(None) };
+    let held = checkpoints(dir)?;
+    let oldest = held.iter().rev().take(kept).next_back().map(|(at, _)| (*at).min(cut));
+    oldest.map(Some).ok_or_else(|| invalid(format!("{} holds no checkpoint after writing one at {cut}", dir.display())))
 }
 
 // classified(estimated_band): 0536Z's store held 30,088,726 receipts in 11 GB, about 370 bytes a step stored, so 4,096 steps queued are megabytes beside a state of gigabytes, and let the ledger replica run ahead of the lane across a burst of book frames
@@ -1317,8 +1341,8 @@ fn cross_gap(dir: &Path, blobs: Option<BlobStore>, keep: Keep) -> Result<Option<
     let mut head = Vec::new();
     stands.encode(&mut head);
     write_whole(dir, &format!("checkpoint_{cut:020}.snap"), &[&head, &snapshot], checkpoints, cut, keep)?;
-    if keep == Keep::Newest {
-        prune_before(dir, cut)?;
+    if let Some(oldest) = oldest_kept(dir, keep, cut)? {
+        prune_before(dir, oldest)?;
     }
     Ok(Some(Advanced {
         cut,
@@ -1348,7 +1372,7 @@ fn due_read(dir: &Path, from: Option<&Mark>, every: u64, keep: Keep) -> Result<O
     };
     for attempt in 0..2 {
         let mut carried = carried_checkpoints(dir)?;
-        if keep == Keep::Newest {
+        if keep.kept().is_some() {
             carried = carried.pop().into_iter().collect();
         }
         let mut retry = false;
@@ -1448,8 +1472,8 @@ fn advance_to(
         let mut head = Vec::new();
         stands.encode(&mut head);
         write_whole(dir, &format!("checkpoint_{cut:020}.snap"), &[&head, &snapshot], checkpoints, cut, keep)?;
-        if keep == Keep::Newest {
-            prune_before(dir, cut)?;
+        if let Some(oldest) = oldest_kept(dir, keep, cut)? {
+            prune_before(dir, oldest)?;
         }
         let built = Advanced { cut, applied };
         each(&built);
@@ -2177,8 +2201,8 @@ fn marked(dir: &Path, kind: &str, extension: &str) -> io::Result<Vec<(u64, PathB
 }
 
 /// Write `parts` as the file `name` in the store `dir`, whole or not at all: written aside,
-/// synced, renamed into place. Then, where the store keeps only the newest ([`Keep::Newest`]),
-/// every file of `older` before `cut` is removed, since a restart reads only the newest.
+/// synced, renamed into place. Then, where the store keeps a number of them ([`Keep::Newest`],
+/// [`Keep::Last`]), every file of `older` before the newest that many is removed.
 fn write_whole(
     dir: &Path,
     name: &str,
@@ -2200,10 +2224,10 @@ fn write_whole(
     let path = dir.join(name);
     fs::rename(&tmp, &path)?;
     sync_parent_dir(&path)?;
-    if keep == Keep::Newest {
-        for (before, before_path) in older(dir)? {
-            if before < cut {
-                fs::remove_file(&before_path)?;
+    if let Some(kept) = keep.kept() {
+        for (before, before_path) in older(dir)?.iter().rev().skip(kept) {
+            if *before < cut {
+                fs::remove_file(before_path)?;
             }
         }
     }
