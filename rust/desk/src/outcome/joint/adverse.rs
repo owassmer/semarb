@@ -8,9 +8,7 @@ use super::{
     BankrollState, Budget, BuildError, Column, Key, Law, LawBook, Menu, Q,
 };
 use crate::outcome::{credal::OrderRef, menu::least_role_course, observation::ConditionalLaw, Due};
-use crate::outcome::{
-    world::{PoolAccount, WorldGrid},
-};
+use crate::outcome::world::WorldGrid;
 use exact::schema::Side;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
@@ -208,12 +206,31 @@ impl Screening {
     }
 }
 
+/// The adverse proof uses the funding coordinate, conversion rate and
+/// sign of slack at hold. The magnitude of positive slack can enlarge the
+/// feasible set, but the proof covers every quantity in the immutable batch.
+/// A revised batch or changed pool membership still requires new witnesses.
+#[derive(PartialEq, Eq)]
+pub(super) struct Basis {
+    numeraire: Key,
+    pools: Vec<(view::state::AccountKey, Q, exact::num::Cmp)>,
+}
+
+impl Basis {
+    pub fn new(bankroll: &BankrollState) -> Self {
+        Self {
+            numeraire: bankroll.numeraire.clone(),
+            pools: bankroll.pools.iter().map(|pool| {
+                (pool.key(), pool.numeraire_rate.clone(), pool.available_cash.compare(&pool.maintenance_floor))
+            }).collect(),
+        }
+    }
+}
+
 struct Cached {
     grid: Weak<WorldGrid>,
-    pools: Arc<[PoolAccount]>,
-    numeraire: Key,
+    basis: Arc<Basis>,
     requirements: Requirements,
-    scale: super::PosQ,
     result: ResultKind,
 }
 
@@ -234,8 +251,7 @@ pub(super) fn requirements(menu: &Menu, rules: &Rules<'_>) -> Option<Requirement
 pub(super) fn reuse(
     menu: &Menu,
     required: Requirements,
-    bankroll: &BankrollState,
-    scale: &super::PosQ,
+    basis: &Arc<Basis>,
 ) -> Option<ResultKind> {
     let first = menu.alternatives.get(1)?;
     first.compiled()?;
@@ -246,10 +262,8 @@ pub(super) fn reuse(
     if required != cached.requirements
         || claim.origin != leg.origin
         || claim.listing != leg.listing
-        || cached.numeraire != bankroll.numeraire
         || !cached.grid.ptr_eq(&menu.domain.grid_identity())
-        || &cached.scale != scale
-        || cached.pools.as_ref() != bankroll.pools.as_slice()
+        || (!Arc::ptr_eq(&cached.basis, basis) && cached.basis != *basis)
     {
         return None;
     }
@@ -259,9 +273,7 @@ pub(super) fn reuse(
 pub(super) fn remember(
     menu: &Menu,
     required: Requirements,
-    pools: &Arc<[PoolAccount]>,
-    numeraire: &Key,
-    scale: &super::PosQ,
+    basis: &Arc<Basis>,
     result: ResultKind,
 ) {
     if menu.alternatives[1].compiled().is_none() {
@@ -269,10 +281,8 @@ pub(super) fn remember(
     }
     *menu.alternatives.screening().slot() = Some(Box::new(Cached {
         grid: menu.domain.grid_identity(),
-        pools: pools.clone(),
-        numeraire: numeraire.clone(),
+        basis: basis.clone(),
         requirements: required,
-        scale: scale.clone(),
         result,
     }));
 }
@@ -449,13 +459,14 @@ mod tests {
             conditional: BTreeSet::new(),
         };
         let required = requirements(&scoped.menus[0], &rules).unwrap();
+        let basis = Arc::new(Basis::new(&funds));
         assert!(matches!(
-            reuse(&scoped.menus[0], required, &funds, &first.wealth_scale),
+            reuse(&scoped.menus[0], required, &basis),
             Some(ResultKind::Retain)
         ));
         assert!(first.shares_exposure(&price(&scoped)));
         scoped.menus[0].domain = original;
-        assert!(reuse(&scoped.menus[0], required, &funds, &first.wealth_scale).is_none());
+        assert!(reuse(&scoped.menus[0], required, &basis).is_none());
         let revised = price(&scoped);
         assert_eq!(revised.projected_columns(), 1);
         assert!(revised.columns.is_empty());
@@ -481,18 +492,26 @@ mod tests {
         let scale = &joint.wealth_scale;
         let menu = &scoped.menus[0];
         let required = requirements(menu, &rules).unwrap();
-        let Some(ResultKind::Project(proof, tick)) = reuse(menu, required, &funds, scale) else {
+        let Some(ResultKind::Project(proof, tick)) = reuse(menu, required, &Arc::new(Basis::new(&funds))) else {
             panic!("missing adverse projection");
         };
         assert_eq!(Some(proof.world), joint.adverse_world(&leg.listing));
-        assert!(tick == Some(joint.precision.clone()));
+        assert!(tick.map(|v| v.over(exact::num::Sign::Pos, scale)) == Some(joint.precision.clone()));
         let coupled = Rules { conditional: BTreeSet::from([&leg.listing]), ..rules };
         assert!(requirements(menu, &coupled).is_none());
         let prior = funds.pools[0].available_cash.clone();
+        funds.pools[0].available_cash = Q::one();
+        let basis = Arc::new(Basis::new(&funds));
+        assert!(matches!(reuse(menu, required, &basis), Some(ResultKind::Project(..))));
+        let revised = PricingCut::for_family(&scoped, &funds, &base, &[])
+            .assemble_bounded(&base, &BTreeMap::new(), None).unwrap().unwrap();
+        assert_eq!(revised.projected_columns(), joint.projected_columns());
+        assert!(revised.precision.mul(&revised.wealth_scale.to_q())
+            == joint.precision.mul(&joint.wealth_scale.to_q()));
         funds.pools[0].available_cash = Q::zero();
-        assert!(reuse(menu, required, &funds, scale).is_none());
+        assert!(reuse(menu, required, &Arc::new(Basis::new(&funds))).is_none());
         funds.pools[0].available_cash = prior;
         scoped.menus[0].alternatives[1].legs[0].limit = Q::zero();
-        assert!(reuse(&scoped.menus[0], required, &funds, scale).is_none());
+        assert!(reuse(&scoped.menus[0], required, &Arc::new(Basis::new(&funds))).is_none());
     }
 }
