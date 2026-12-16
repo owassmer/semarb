@@ -676,6 +676,23 @@ struct EconomicState {
 }
 
 impl EconomicState {
+    /// Warm the reusable book directory at a provisional clock. Nothing
+    /// here authorizes a trade. prepare_at binds fresh time, funding and
+    /// every intervening publication after the final market drain.
+    fn warm(
+        &mut self,
+        view: &Folded,
+        compiler: &mut Compiler,
+        at: view::Stamp,
+        books: &BookIndex,
+    ) -> Result<(), String> {
+        let bankroll = self.bankroll.freeze(view, compiler, numeraire(), at, &books.clocks)?;
+        if !bankroll.pools.is_empty() {
+            self.menus.warm_books(view, compiler, &bankroll, at, books)?;
+        }
+        Ok(())
+    }
+
     /// Drain each publication batch once. Each consumer keeps its own
     /// pending changes through in-flight solves and unfunded cuts.
     fn freeze_books(
@@ -2810,8 +2827,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         // Otherwise arrivals during every decode can overtake every proof.
         // Neither publication, the market feed, the reaction lane nor an
         // in-flight search waits on this consumer's choice of prefix.
-        let through = if tally.market_owner_ready(&owner)?
-            && portfolio.searching.is_none() && tally.catalog_observed()
+        let mut through = if tally.market_owner_ready(&owner)? && tally.catalog_observed()
         {
             tally.meaning.valuation_limit(tally.cut, published)
         } else {
@@ -2844,6 +2860,12 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             {
                 Followed::Step(applied) => {
                     tally.step_published(&applied, follower.folded(), follower.heads())?;
+                    // A market burst can carry the raw publisher minutes
+                    // ahead of interpretation. Ask immediately for the first
+                    // missing witness, then join through the reply itself.
+                    if tally.catalog_observed() && tally.meaning.needs_update(tally.semantic_next) {
+                        through = tally.cut;
+                    }
                     anchors.clear();
                     chain = applied.chain;
                     wake.pending = true;
@@ -2906,6 +2928,8 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         if market.source.run() != follower.writer() {
             return Err("market and ledger publications belong to different runs".into());
         }
+        // Let the independent catalog reader decode during market repair.
+        let paired = tally.cut != 0 && tally.semantics_ready(follower.covered())?;
         let changed_market = market.drain(&mut follower, &mut tally)?;
         wake.pending |= changed_market;
         wake.pending |= economic.funding.take_improvement();
@@ -2925,7 +2949,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         // Decode and lower off this thread. The market read remains
         // independently current and the capture owner rechecks custody.
-        let paired = tally.cut != 0 && tally.semantics_ready(follower.covered())?;
         if let Some(candidate) = standby.take_if(|_| paired) {
             candidate.activate(&tape, tally.first_ns, tally.cut)?;
             // The publisher may have advanced during the ownership change.
@@ -2972,6 +2995,16 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 Some(t) => t.poll(cut),
                 None => &[],
             };
+            {
+                let (provisional, changed) = economic.freeze_books(
+                    follower.market_mut(), cut, std::mem::take(&mut tally.reset_market),
+                );
+                snapshot.refresh(&follower.folded().market, &mut market.source, &provisional.clocks, &changed)?;
+                let clock = tape::clock::now();
+                economic.warm(follower.folded(), &mut compiler, view::Stamp {
+                    wall_ns: clock.wall_ns, monotonic_ns: clock.monotonic_ns,
+                }, &provisional)?;
+            }
             let read = market.read(&mut follower, &mut tally)?;
             let refreshing = Instant::now();
             let (frozen_books, changed) = economic.freeze_books(
@@ -4241,7 +4274,11 @@ mod tests {
         if gap_mode == Some(false) && !tamper_digest && !use_catalog {
             let mut retained = EconomicState::default();
             for (reset, stop) in [(true, None), (false, Some(0)), (false, None), (true, None)] {
-                let (books, _) = retained.freeze_books(follower.market_mut(), cut, reset);
+                let (provisional, _) = retained.freeze_books(follower.market_mut(), cut, reset);
+                let stamp = follower.folded().last_stamp().ok_or("missing provisional clock")?;
+                retained.warm(follower.folded(), &mut compiler, stamp, &provisional)?;
+                drop(provisional);
+                let (books, _) = retained.freeze_books(follower.market_mut(), cut, false);
                 let warm = prepare_at(
                     follower.folded(),
                     &mut compiler,

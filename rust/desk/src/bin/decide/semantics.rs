@@ -41,6 +41,13 @@ impl Meaning {
         }
     }
 
+    /// Stop at the first real dependency not covered by the last answer.
+    /// Outstanding replies carry their own bound in valuation_limit.
+    pub(super) fn needs_update(&self, required: u64) -> bool {
+        matches!(self, Self::Catalog(subscription)
+            if matches!(&subscription.stage, Stage::Verified(root) if root.cursor().next < required))
+    }
+
     pub(super) fn reconstruct(documents: &Documents, bodies: reading::corpus::Bodies) -> Result<Self, String> {
         Ok(Self::Reconstruct {
             reader: Box::new(documents.reader(bodies)?),
