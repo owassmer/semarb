@@ -20,7 +20,8 @@ use std::thread::{self, JoinHandle};
 use tape::live::Tap;
 use tape::record::Envelope;
 use tape::shm::cells::Cells;
-use tape::shm::changes::{Change, Made};
+use tape::shm::changes::Made;
+use intake::lane::{publish_marks, Mark};
 use tape::store::TapeWriter;
 use view::{Event, Op, Transition, View};
 
@@ -67,12 +68,6 @@ enum Control {
         monotonic_ns: u64,
         items: Vec<Mark>,
     },
-}
-
-#[derive(Serialize, Deserialize)]
-enum Mark {
-    Origin(String, u64, bool),
-    End(view::Key),
 }
 
 impl Control {
@@ -319,38 +314,8 @@ impl Recovery {
                 monotonic_ns,
                 items,
             }) => {
-                let mut changes = Vec::new();
-                for mark in items {
-                    match mark {
-                        Mark::Origin(name, epoch, halted) => {
-                            let (slot, cell_seq) = self.cells.origin(&name, epoch, halted)?;
-                            changes.push(Change::Origin {
-                                slot,
-                                cell_seq,
-                                halted,
-                            });
-                        }
-                        Mark::End((registry, code)) => {
-                            changes.extend(
-                                self.cells
-                                    .end_listing(&registry, &code)
-                                    .into_iter()
-                                    .map(|slot| Change::Ended { slot }),
-                            );
-                        }
-                    }
-                }
-                if !changes.is_empty() {
-                    self.cells.changes().publish(
-                        Made {
-                            receipt: cut,
-                            stream_id: 0,
-                            wall_ns,
-                            monotonic_ns,
-                        },
-                        &changes,
-                    )?;
-                }
+                let made = Made { receipt: cut, stream_id: 0, wall_ns, monotonic_ns };
+                publish_marks(&self.cells, made, items)?;
             }
         }
         Ok(())

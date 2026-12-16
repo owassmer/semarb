@@ -16,6 +16,37 @@ use view::{Event, Folded, Lane, Market, Op, Transition, View};
 
 use crate::guards::GuardBook;
 
+/// A cell fact at the authority's original receipt, retained across a delayed delivery.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum Mark {
+    Origin(String, u64, bool),
+    End(view::Key),
+}
+
+/// Publish a complete mark batch in delivery order. An ending whose slot is
+/// not allocated yet is still terminal, but does not invent a publication.
+pub fn publish_marks(books: &BookCells, made: Made, items: Vec<Mark>) -> std::io::Result<()> {
+    if made.stream_id != 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "socket cannot issue authority marks"));
+    }
+    let mut changes = Vec::new();
+    for item in items {
+        match item {
+            Mark::Origin(name, epoch, halted) => {
+                let (slot, cell_seq) = books.origin(&name, epoch, halted)?;
+                changes.push(Change::Origin { slot, cell_seq, halted });
+            }
+            Mark::End((registry, code)) => {
+                changes.extend(books.end_listing(&registry, &code).into_iter().map(|slot| Change::Ended { slot }));
+            }
+        }
+    }
+    if !changes.is_empty() {
+        books.changes().publish(made, &changes)?;
+    }
+    Ok(())
+}
+
 /// The lane's market and how far it has applied, shared by the thread that applies it and the
 /// fold that borrows it.
 pub struct MarketLane {
