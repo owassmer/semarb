@@ -2,11 +2,11 @@
 # release starts the timer. A run with no checkpoint due exits at once, so the spacing between
 # checkpoints is the store's (SEMARB_OPS receipts), and no run overlaps the one before.
 [Unit]
-Description=SemArb catalog store checkpoint, a minute after the last one ended
+Description=SemArb catalog store checkpoint, 30 s after the tape starts and after the last one ended
 
 [Timer]
-OnActiveSec=1min
-OnUnitInactiveSec=1min
+OnActiveSec=30s
+OnUnitInactiveSec=30s
 AccuracySec=5s
 
 [Install]

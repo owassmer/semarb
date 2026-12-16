@@ -84,6 +84,15 @@ impl State {
         Ok(())
     }
 
+    /// A restart attaches to the books as they are now. Every observation
+    /// that spanned the interval is interrupted, never carried across it.
+    pub fn interrupt(&mut self) {
+        self.obs.interrupt_market();
+        self.panel.interrupt(self.next);
+        self.fills.interrupt();
+        self.rewards.interrupt();
+    }
+
     pub(super) fn market(&mut self, run: u64, end: u64) -> Result<(), String> {
         if self
             .market

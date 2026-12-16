@@ -130,7 +130,11 @@ impl Retained {
         self.cursor.position()
     }
 
-    pub(super) fn attach(self, ring: &Path, tape: &Path, next: u64) -> Result<Feed, String> {
+    /// Resume at the books the cells hold now. The first overlay states the
+    /// discontinuity and reads every cell again. Market history after this
+    /// checkpoint is never reconstructed on a restart; it remains on the
+    /// tape for offline replay and audit.
+    pub(super) fn attach(self, ring: &Path, next: u64) -> Result<Feed, String> {
         let (run, end) = self.position();
         let mut previous = self.begin;
         let mut cut = 0;
@@ -146,16 +150,20 @@ impl Retained {
         }) {
             return Err("checkpoint market schedule differs from its cursor".into());
         }
-        let source = Markets::resume_recorded(ring, tape, self.cursor)
-            .map_err(|why| format!("retained market at {run}/{end}: {why:?}"))?;
+        let source = Markets::open(ring).map_err(|e| format!("live market after {run}/{end}: {e}"))?;
+        if source.run() != run {
+            return Err(format!("capture began run {} after the checkpoint's {run}", source.run()));
+        }
         Ok(Feed {
+            begin: source.position(),
             source,
-            begin: self.begin,
             run,
             latest: self.latest,
             last_ns: self.last_ns,
             pending: None,
-            schedule: self.schedule,
+            // Every retained drain was acknowledged with this checkpoint.
+            // The first overlay supersedes them with what the cells hold now.
+            schedule: Vec::new(),
             gaps: self.gaps,
         })
     }

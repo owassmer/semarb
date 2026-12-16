@@ -203,7 +203,6 @@ impl Storage {
         let mut control = Writer::new(&self.store);
         serde_json::to_writer(&mut control, &frozen.control).map_err(invalid)?;
         let control = control.finish().map_err(invalid)?;
-        let (run, resume) = frozen.control.feed.position();
         drop(frozen.control);
         let mut market = Writer::new(&self.store);
         {
@@ -239,9 +238,6 @@ impl Storage {
         let old = self.head()?;
         fs::rename(staging, dir.join("current")).map_err(invalid)?;
         fence.sync_all().map_err(invalid)?;
-        // A restart resumes the market where this root does. Keep that
-        // history; until now the previous root's earlier position held it.
-        tape::shm::changes::hold(&self.tape, run, "decide", resume).map_err(invalid)?;
         if let Some((old_id, old_root)) = old {
             let keep: BTreeSet<_> = root.pages().copied().chain([id]).collect();
             let obsolete: BTreeSet<_> = old_root.pages().copied().chain([old_id]).collect();
@@ -280,16 +276,15 @@ impl Storage {
         if source.market.is_some_and(|(run, _)| run != follower.writer()) {
             return Ok(None);
         }
-        if root.issued.as_ref() != current {
-            if current.is_some_and(|head| root.issued.as_ref().is_none_or(|prior| prior.seq < head.seq)) {
-                return Ok(None);
-            }
+        // Custody may have issued decisions after this root. Their custody
+        // facts reach the restored state through the catalog and custody
+        // steps after the root; their market reads are not replayed. The
+        // statistical observations that spanned them are interrupted.
+        let later = root.issued.as_ref() != current;
+        if later && !current.is_some_and(|head| root.issued.as_ref().is_none_or(|prior| prior.seq < head.seq)) {
             return Err(invalid("custody issuance conflicts with the saved decision"));
         }
-        if Some(&root.empirical) != seed.map(|s| &s.digest) {
-            if current.is_some() {
-                return Ok(None);
-            }
+        if Some(&root.empirical) != seed.map(|s| &s.digest) && !later {
             return Err(invalid("empirical checkpoint differs from its attachment"));
         }
         let _anchors = super::history::hold(&self.tape, &root.heads).map_err(invalid)?;
@@ -332,7 +327,9 @@ impl Storage {
                 .map_err(|e| invalid(format!("{e:?}")))?
         };
         let view = view::View::from_planes(catalog, custody, outcomes).map_err(invalid)?;
-        let feed = control.feed.attach(ring, &self.tape, source.cut)?;
+        // The books are read as the cells hold them now. Recorded market
+        // history serves offline replay and audit, never this restart.
+        let feed = control.feed.attach(ring, source.cut)?;
         let term_clock = TermClock::at(&view);
         // No partially decoded state reaches a consumer. The follower will
         // check the first unseen step's predecessor against this chain.
@@ -345,6 +342,7 @@ impl Storage {
         tally.reset_market = true;
         tally.semantic_next = root.semantic_next;
         tally.prediction = prediction;
+        tally.prediction.interrupt();
         tally.policy_run = Some(control.policy_run);
         tally.sleeves = control.sleeves;
         tally.gaps = control.gaps;
@@ -485,11 +483,8 @@ pub(super) fn verify_recorded_attachment(
     let mut wrong = pin()?;
     wrong.source.chain[0] ^= 1;
     save(wrong)?;
-    // Every installed root holds the market history its restart resumes from.
-    let (run, resume) = (feed.source.run(), feed.source.position());
-    let held = std::fs::read(tape.join("market-publications").join(format!("{run:016x}")).join("holds").join("decide"))
-        .map_err(invalid)?;
-    assert_eq!(held, resume.to_le_bytes());
+    // A restart needs no recorded market history, so no root holds any.
+    assert!(!tape.join("market-publications").join(format!("{:016x}", feed.source.run())).join("holds").exists());
     assert!(restore(&storage).is_err());
     let mut foreign = pin()?;
     foreign.control.policy_run.1 ^= 1;

@@ -50,6 +50,9 @@ publish = false
 [profile.release]
 overflow-checks = true
 codegen-units = 16
+# Line tables and symbols in every shipped binary, so a live stack dump, a panic backtrace and a
+# profile name the function, file and line. Machine code is unchanged; only the files grow.
+debug = "line-tables-only"
 
 [profile.release.build-override]
 overflow-checks = true
@@ -58,6 +61,8 @@ codegen-units = 16
 [profile.release.package.exact]
 overflow-checks = true
 codegen-units = 1
+# The extracted kernel's unit stays exactly as Charon and Aeneas read it.
+debug = false
 
 # Third-party numeric/tensor and transport crates (e.g. `burn-flex`, `gemm`, `aws-lc-rs`) carry no
 # formal extraction contract; building them with `codegen-units = 16` avoids multi-GB single-core
@@ -65,6 +70,7 @@ codegen-units = 1
 # `overflow-checks = true, codegen-units = 1` (enforced by `xtask::release_units`).
 [profile.release.package."*"]
 codegen-units = 16
+debug = false
 
 # What the tests build in. Every crate of the workspace keeps its line tables, so a panic's
 # backtrace names the file and line, and no dependency keeps any debug information: nothing here

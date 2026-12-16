@@ -107,7 +107,9 @@ def test_checkpoint_units_cover_the_two_operating_stores_at_their_host_spacing()
     assert "--ops ${SEMARB_OPS}" not in unit
     batch = next(plane["units"] for plane in host["cores"]["planes"] if plane.get("batch"))
     for name, args in (
-        ("semarb-checkpoint", "--plane catalog --ops ${SEMARB_OPS} --keep newest"),
+        # Both stores promote every carried snapshot: a reader that falls behind or restarts
+        # resumes from a checkpoint seconds old, never from receipt 0 of a fresh tape.
+        ("semarb-checkpoint", "--plane catalog --ops ${SEMARB_OPS_CARRY} --keep newest"),
         ("semarb-custody-checkpoint", "--plane custody --ops ${SEMARB_OPS_CARRY} --keep newest"),
     ):
         oneshot = (repo / f"deploy/systemd/{name}.service").read_text().splitlines()
@@ -118,7 +120,8 @@ def test_checkpoint_units_cover_the_two_operating_stores_at_their_host_spacing()
             "ExecStart=/opt/semarb/current/capture checkpoint ${SEMARB_TAPE} " + args
         ]
         assert "Type=oneshot" in oneshot and "OOMScoreAdjust=1000" in oneshot and "MemoryMax=25%" in oneshot
-        assert "OnUnitInactiveSec=1min" in timer and "WantedBy=timers.target" in timer
+        assert "OnActiveSec=30s" in timer and "OnUnitInactiveSec=30s" in timer
+        assert "WantedBy=timers.target" in timer
     assert "'SEMARB_OPS': host['ops']['receipts']," in release.START
     assert "env['SEMARB_OPS'] = str(host['ops']['receipts'])" in release.UPGRADE
     assert "'--ops', str(host['ops']['receipts'])" not in release.START

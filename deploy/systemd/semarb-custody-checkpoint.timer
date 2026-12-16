@@ -1,9 +1,9 @@
 [Unit]
-Description=SemArb custody store checkpoint, a minute after the last one ended
+Description=SemArb custody store checkpoint, 30 s after the tape starts and after the last one ended
 
 [Timer]
-OnActiveSec=1min
-OnUnitInactiveSec=1min
+OnActiveSec=30s
+OnUnitInactiveSec=30s
 AccuracySec=5s
 
 [Install]

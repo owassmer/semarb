@@ -80,6 +80,8 @@ mod inputs;
 mod market;
 #[path = "decide/prediction.rs"]
 pub mod prediction;
+#[path = "decide/pulse.rs"]
+mod pulse;
 #[path = "decide/reaction.rs"]
 mod reaction;
 #[path = "decide/semantics.rs"]
@@ -2204,6 +2206,7 @@ fn submitter_loop(
     state_path: PathBuf,
     mut reactor: reaction::Handle,
     slot: Arc<(Mutex<SubmitterSlot>, Condvar)>,
+    pulse: Arc<pulse::Pulse>,
 ) -> Result<(), String> {
     let decisions = Submitter::decisions(&tape);
     let orders = Submitter::new(&tape);
@@ -2293,10 +2296,13 @@ fn submitter_loop(
                     "timing": made.timing,
                 });
                 writeln!(out, "{line}").map_err(|e| e.to_string())?;
+                pulse.decided(&line);
             }
             Err(reason) => {
-                writeln!(out, "{}", json!({"cut": job.cut, "error": reason}))
-                    .map_err(|e| e.to_string())?;
+                let line = json!({"cut": job.cut, "error": reason});
+                writeln!(out, "{line}").map_err(|e| e.to_string())?;
+                pulse.failed();
+                pulse.decided(&line);
             }
         }
         out.flush().map_err(|e| e.to_string())?;
@@ -2664,6 +2670,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     if !fields.is_empty() {
         return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
     }
+    let pulse = pulse::Pulse::start().map_err(|e| format!("the heartbeat's thread: {e}"))?;
     if standby_socket.is_none() {
         handoff::own(&tape)?;
     }
@@ -2716,6 +2723,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut anchors = Vec::new();
     let mut anchored: Option<Instant> = None;
     if follower.resumes_at() > tally.cut {
+        pulse.stage(pulse::Stage::Repairing);
         recover_live_gap(&tape, &mut anchors, &mut follower, &mut tally, &mut chain, |_, _| Ok(()))?;
     }
     let slot = Arc::new((
@@ -2729,16 +2737,17 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         Condvar::new(),
     ));
     {
-        let (tape, report, state_out, slot) = (
+        let (tape, report, state_out, slot, beat) = (
             tape.clone(),
             report.clone(),
             state_path.clone(),
             slot.clone(),
+            Arc::clone(&pulse),
         );
         std::thread::Builder::new()
             .name("submitter".into())
             .spawn(move || {
-                if let Err(reason) = submitter_loop(tape, report, state_out, reactor, slot.clone()) {
+                if let Err(reason) = submitter_loop(tape, report, state_out, reactor, slot.clone(), beat) {
                     let (lock, cvar) = &*slot;
                     if let Ok(mut guard) = lock.lock() {
                         guard.stopped = Some(reason);
@@ -2776,6 +2785,8 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         // Freeze this prefix. New arrivals belong to the next valuation.
         let before_drain = tally.cut;
         let published = follower.published();
+        pulse.progress(tally.cut, published);
+        pulse.stage(pulse::Stage::Following);
         if until.is_some_and(|end| published > end) {
             return Err("publisher passed its terminal cut".into());
         }
@@ -2814,7 +2825,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     wake.pending = true;
                 }
                 Followed::Gap { .. } => {
+                    pulse.stage(pulse::Stage::Repairing);
                     recover_live_gap(&tape, &mut anchors, &mut follower, &mut tally, &mut chain, &mut deliver)?;
+                    pulse.stage(pulse::Stage::Following);
                     wake.pending = true;
                 }
                 Followed::Level => break,
@@ -2843,6 +2856,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             (guard.idle && guard.pending.is_none(), guard.cursor.clone())
         };
         if !tally.market_owner_ready(&owner)? {
+            pulse.stage(pulse::Stage::AwaitingOwner);
             if terminal {
                 return Err("recording ended before the market owner began".into());
             }
@@ -2850,6 +2864,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             continue;
         }
         if tally.checkpoint.is_some() {
+            pulse.stage(pulse::Stage::AwaitingCheckpoint);
             if terminal {
                 return Err("recording ended before empirical checkpoint".into());
             }
@@ -2892,12 +2907,14 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let (provisional, changed) = economic.freeze_books(
                 follower.market_mut(), tally.cut, std::mem::take(&mut tally.reset_market),
             );
+            pulse.stage(pulse::Stage::Warming);
             snapshot.refresh(&follower.folded().market, &mut market.source, &provisional.clocks, &changed)?;
             let clock = tape::clock::now();
             economic.warm(follower.folded(), &mut compiler, view::Stamp {
                 wall_ns: clock.wall_ns, monotonic_ns: clock.monotonic_ns,
             }, &provisional)?;
         }
+        pulse.stage(pulse::Stage::Draining);
         let changed_market = market.drain(&mut follower, &mut tally)?;
         let observed = tape::clock::now();
         wake.pending |= changed_market;
@@ -2925,6 +2942,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             continue;
         }
         if let Some(Search { change, .. }) = &portfolio.searching {
+            pulse.stage(pulse::Stage::Searching);
             if wake.due(tape::clock::now()) {
                 change.notify();
             }
@@ -2961,6 +2979,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             return Ok(());
         }
         if paired && submitter_idle && wake.due(observed) {
+            pulse.stage(pulse::Stage::Pricing);
             let started = Instant::now();
             let cut = follower.view().cut_u64();
             let zstar_reads = zstar_tailer.as_ref().map(zstar::Live::current);
@@ -3015,6 +3034,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
             continue;
         }
+        pulse.stage(pulse::Stage::Idle);
         std::thread::yield_now();
     }
 }
@@ -3615,6 +3635,17 @@ fn chain_of(record: &Value) -> Result<[u8; 32], String> {
 }
 
 fn main() -> ExitCode {
+    // Every panic, on any thread, is reported with its thread, time and
+    // backtrace before anything else happens to the process.
+    std::panic::set_hook(Box::new(|info| {
+        let current = std::thread::current();
+        let thread = match current.name() {
+            Some(name) => name.to_owned(),
+            None => format!("{:?}", current.id()),
+        };
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        eprintln!("decide: panic in thread {thread} at wall {} ns: {info}\n{backtrace}", tape::clock::now().wall_ns);
+    }));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.split_first() {
         Some((mode, rest)) => match options(rest) {
@@ -3635,7 +3666,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {
-            eprintln!("decide: {reason}");
+            eprintln!("decide: exit at wall {} ns: {reason}", tape::clock::now().wall_ns);
             ExitCode::FAILURE
         }
     }
@@ -4312,7 +4343,22 @@ mod tests {
                 seed: snapshot_seed_evidence(&tally, chain),
             });
             let old = attachment::Attachment::open(dir, resumed.meaning.catalog_epoch()?)?;
-            assert!(old.restore(&ring, &mut next, &mut resumed, cursor.prior.as_ref())?.is_none());
+            {
+                // Custody issued after this root. The restart still attaches,
+                // reads current books from the cells and replays nothing.
+                let mut live = Follower::attach(&ring, Replica::new(dir, blobs.clone()))
+                    .map_err(|e| e.to_string())?;
+                let mut restarted = Tally::new(Meaning::subscribe(dir)?)?;
+                restarted.checkpoint = Some(Checkpoint {
+                    path: state_path.clone(), full_observations: false,
+                    seed: snapshot_seed_evidence(&tally, chain),
+                });
+                let (feed, _) = old.restore(&ring, &mut live, &mut restarted, cursor.prior.as_ref())?
+                    .ok_or("a later issuance must restore without replay")?;
+                assert_eq!(feed.source.run(), follower.writer());
+                assert!(restarted.checkpoint.is_none() && restarted.reset_market);
+                assert!(restarted.cut != 0 && restarted.cut <= cut);
+            }
             let mut wrong = cursor.clone();
             wrong.prior.as_mut().ok_or("missing test receipt")?.digest[0] ^= 1;
             assert!(reaction::replay::recover(dir, &ring, &state_path, &wrong, &mut next, &mut resumed).is_err());

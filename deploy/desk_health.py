@@ -170,6 +170,36 @@ def show(name):
     return dict(line.split("=", 1) for line in out.splitlines())
 
 
+STACKS = "desk-stacks"
+# One dump per stalled decide process this often, and this many kept.
+STACK_EVERY_S = 600
+STACKS_KEPT = 50
+
+
+def dump_stacks(root, pid, why, run=subprocess.run, now=time.time):
+    """Every thread's stack of the running decide, before anything replaces it."""
+    folder = Path(root) / STACKS
+    folder.mkdir(mode=0o700, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now()))
+    path = folder / f"{stamp}-{pid}-{why}.txt"
+    command = ["gdb", "-p", str(pid), "-batch", "-nx", "-ex", "set pagination off",
+               "-ex", "info threads", "-ex", "thread apply all bt 60"]
+    with path.open("w") as out:
+        try:
+            run(command, stdout=out, stderr=subprocess.STDOUT, timeout=90, check=False)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            out.write(f"stack dump failed: {error}\n")
+    for old in sorted(folder.glob("*.txt"))[:-STACKS_KEPT]:
+        old.unlink()
+    return str(path)
+
+
+def dumped_since(root, pid, seconds, now=time.time):
+    """Whether this process's stacks were dumped within the last `seconds`."""
+    folder = Path(root) / STACKS
+    return any(now() - path.stat().st_mtime < seconds for path in folder.glob(f"*-{pid}-*.txt"))
+
+
 def publication_rings_present(stem):
     """Match intake::ops::plane_ring for every ledger the decision reader follows."""
     return all(stem.with_suffix(suffix).is_file() for suffix in (".catalog.ring", ".custody.ring"))
@@ -240,6 +270,9 @@ def inspect_desk(root, tape, max_age_ns, recover):
     # and binary. Timed-out decisions also write new checkpoint digests.
     key = [str(tape), str(executable.resolve(strict=True))]
     if attempted.exists() and json.loads(attempted.read_bytes()) == key:
+        # Still stalled after the one restart: keep evidence of where it is stuck.
+        if not dumped_since(root, desk["MainPID"], STACK_EVERY_S):
+            status["stacks"] = dump_stacks(root, desk["MainPID"], "stalled")
         return dict(status, recovery="already_attempted")
     if (show("semarb-desk") != desk or show("semarb-capture") != capture
             or report.stat().st_mtime_ns != before.st_mtime_ns):
@@ -247,8 +280,10 @@ def inspect_desk(root, tape, max_age_ns, recover):
     staged = attempted.with_suffix(".tmp")
     staged.write_text(json.dumps(key))
     staged.replace(attempted)
+    # The restart destroys the stalled process: its stacks are the only evidence of why.
+    stacks = dump_stacks(root, desk["MainPID"], "restart")
     subprocess.run(["systemctl", "try-restart", "semarb-desk"], check=True)
-    return dict(status, recovery="restarted_desk")
+    return dict(status, recovery="restarted_desk", stacks=stacks)
 
 
 def main():
