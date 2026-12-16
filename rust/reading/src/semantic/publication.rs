@@ -137,7 +137,7 @@ fn refresh(authority: &mut WallAuthority, counts: &BTreeMap<String, (u64, u64)>)
     true
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct Totals {
     pub competing: usize,
     pub factor_rows: usize,
@@ -228,19 +228,23 @@ pub struct Publication {
 
 impl Publication {
     pub fn start(one: &mut SystemOne) -> Result<Self, String> {
-        let publication = Self::attach(0, one.lowered()?);
+        let publication = Self::attach(0, 0, one.lowered()?)?;
         one.track_changes();
         Ok(publication)
     }
 
     /// Install a complete Factors snapshot at its verified source prefix.
-    pub fn attach(through: u64, initial: LoweredJointRelation) -> Self {
+    /// The last factor edit can precede coverage by many unrelated receipts.
+    pub fn attach(through: u64, revision: u64, initial: LoweredJointRelation) -> Result<Self, String> {
+        if revision > through {
+            return Err("semantic revision beyond its source prefix".into());
+        }
         let mut publication = Self { through, ..Self::default() };
         let delta = Arc::make_mut(&mut publication.delta);
-        delta.revision = through;
+        delta.revision = revision;
         delta.lowered_claims = initial.claims.len();
         publication.replace(&BTreeSet::new(), initial);
-        publication
+        Ok(publication)
     }
 
     pub fn through(&self) -> u64 {
@@ -253,18 +257,23 @@ impl Publication {
         &mut self,
         from: u64,
         to: u64,
+        revision: u64,
         removed: &BTreeSet<ClauseId>,
         replaced: LoweredJointRelation,
     ) -> Result<(), String> {
         if from != self.through || to < from {
             return Err(format!("semantic cursor {} cannot accept {from}..{to}", self.through));
         }
-        if to == from && !removed.is_empty() {
-            return Err("semantic change at an unchanged cursor".into());
+        if removed.is_empty() {
+            if revision != self.delta.revision {
+                return Err("semantic revision without a factor edit".into());
+            }
+        } else if revision <= from || revision > to {
+            return Err("factor edit outside its source interval".into());
         }
         self.check_scope(removed, &replaced)?;
         if !removed.is_empty() {
-            self.begin_revision(to, replaced.claims.len());
+            self.begin_revision(revision, replaced.claims.len());
             self.replace(removed, replaced);
         }
         self.through = to;

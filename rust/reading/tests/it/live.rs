@@ -2133,7 +2133,7 @@ fn inherited_revision_reaches_indexed_valuation_through_a_shadowed_parent() -> R
     let (mut view, mut one) = folded(REPLY.as_bytes());
     let (mut replay, mut cold) = folded(REPLY.as_bytes());
     let mut kept = Publication::start(&mut one)?;
-    let mut subscriber = Publication::attach(view.cut_u64(), kept.snapshot().as_ref().clone());
+    let mut subscriber = Publication::attach(view.cut_u64(), kept.delta().revision, kept.snapshot().as_ref().clone())?;
     let apply = |view: &mut view::Folded, one: &mut SystemOne, event: &Event| {
         let seq = view.cut_u64();
         view.apply(seq, Stamp { monotonic_ns: seq, wall_ns: 1_797_134_400_000_000_000 }, event);
@@ -2149,17 +2149,18 @@ fn inherited_revision_reaches_indexed_valuation_through_a_shadowed_parent() -> R
         let from = subscriber.through();
         let to = view.cut_u64();
         let held = subscriber.delta().clone();
-        assert!(subscriber.advance(to, to, &scope, kept.project(&scope)).is_err());
+        let revision = if scope.is_empty() { held.revision } else { to };
+        assert!(subscriber.advance(to, to, revision, &scope, kept.project(&scope)).is_err());
         if !scope.is_empty() {
             let mut conflict = kept.project(&scope);
             if let Some(first) = conflict.claims.first().cloned() {
                 conflict.claims.push(first);
-                assert!(subscriber.advance(from, to, &scope, conflict).is_err());
+                assert!(subscriber.advance(from, to, revision, &scope, conflict).is_err());
             }
         }
         assert_eq!(subscriber.through(), from);
         assert!(std::sync::Arc::ptr_eq(&held, subscriber.delta()));
-        subscriber.advance(from, to, &scope, kept.project(&scope))?;
+        subscriber.advance(from, to, revision, &scope, kept.project(&scope))?;
         let whole = cold.lowered()?;
         same_relation(kept.snapshot(), &whole)?;
         same_relation(subscriber.snapshot(), &whole)?;
@@ -2347,7 +2348,7 @@ fn governing_conflict_and_late_authority_change_the_fixing_without_a_quote() -> 
     let (mut view, mut one) = start();
     let (mut replay, mut cold) = start();
     let mut publication = Publication::start(&mut one)?;
-    let mut subscriber = Publication::attach(view.cut_u64(), publication.snapshot().as_ref().clone());
+    let mut subscriber = Publication::attach(view.cut_u64(), publication.delta().revision, publication.snapshot().as_ref().clone())?;
     let mut compiler = reading::outcome::Compiler::default();
     let listing = view.resolved_listing_by_code("polymarket-us", slug).unwrap();
     let key = view::scoped_key(listing.agreement.id());
@@ -2361,7 +2362,8 @@ fn governing_conflict_and_late_authority_change_the_fixing_without_a_quote() -> 
         frame(&mut replay, &mut cold, "issuer", "http/governing", record);
         let mut scope = publication.update(&mut one)?;
         one.expand_scope(&mut scope);
-        subscriber.advance(previous, view.cut_u64(), &scope, publication.project(&scope))?;
+        let revision = if scope.is_empty() { subscriber.delta().revision } else { view.cut_u64() };
+        subscriber.advance(previous, view.cut_u64(), revision, &scope, publication.project(&scope))?;
         same_relation(subscriber.snapshot(), &cold.lowered()?)?;
         let listing = view.listing(&listing.agreement).unwrap();
         let law = compiler.compile(&view, &listing)?;

@@ -41,7 +41,7 @@ use mimalloc::MiMalloc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io,
+    io::{self, Write},
     os::unix::{
         fs::{MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
@@ -184,10 +184,11 @@ fn serve(options: &Serve) -> Result<(), String> {
     let blobs = blob_store(tape, options.blob_dir.as_ref())?;
     let bodies = desk::tape_bodies(blobs.clone());
     let mut identity = ring_identity(&options.ring)?;
+    let mut checked = identity;
     let mut follower = attach(&options.ring, &blobs)?;
     let epoch = desk::source_epoch(tape)?;
     let mut semantics = factors::Book::new(bodies.clone(), epoch)?;
-    let mut history = History { dir, tape: tape.clone(), blobs, anchor: None };
+    let mut history = History { dir, tape: tape.clone(), blobs, anchor: None, repair: None };
     let listener = bind(tape)?;
     let (asks, asked) = mpsc::channel::<Asked>();
     thread::Builder::new()
@@ -212,31 +213,46 @@ fn serve(options: &Serve) -> Result<(), String> {
     let mut reported = Instant::now();
     loop {
         let current = ring_identity(&options.ring)?;
-        if current != identity {
+        if current != checked {
             if desk::source_epoch(tape)? != epoch {
                 return Err("catalog source epoch changed".into());
             }
+            checked = current;
+        }
+        // Finish the one parked join across a ring rotation. A short new
+        // run in the same epoch may still consume the verified suffix.
+        if current != identity && history.repair.is_none() {
             follower = reattach(&options.ring, follower.take_replica())?;
             identity = current;
             println!("catalog: attached to new capture run {}", follower.writer());
         }
         let caught_up = follow_slice(&mut follower, &mut history, &mut semantics, &mut repins, &mut reported)?;
-        if ring_identity(&options.ring)? != identity {
+        if ring_identity(&options.ring)? != checked || (checked != identity && history.repair.is_none()) {
             continue;
         }
         // Answer what was asked meanwhile, from the view as it stands, and what was held for a
         // receipt the fold has now taken.
-        for Asked { request, stream, reply_to } in held.due(asked.try_iter(), follower.covered()) {
+        let prefix = match &history.repair {
+            Some(repair) => repair.prefix(),
+            None => follower.chain().map(|chain| (follower.covered(), chain)),
+        };
+        let Some((cut, chain)) = prefix else { continue };
+        if history.repair.is_some() && (cut == 0 || cut < semantics.published()) {
+            continue;
+        }
+        for Asked { request, stream, reply_to } in held.due(asked.try_iter(), cut) {
+            if history.repair.is_some()
+                && matches!(request, CatalogRequest::Pin { .. } | CatalogRequest::Search { .. })
+            {
+                held.asked.push(Asked { request, stream, reply_to });
+                continue;
+            }
             let reply: factors::Reply = match route(&follower, request, Some(&*bodies)) {
                 Ok(reply) => Box::new(move || reply),
-                Err(request) => {
-                    let cut = follower.covered();
-                    let chain = follower.chain().ok_or("unlinked semantic prefix")?;
-                    match semantics.prepare(&request, cut, chain) {
-                        Ok(encode) => encode,
-                        Err(why) => Box::new(move || CatalogReply::Unknown { cut, why }),
-                    }
-                }
+                Err(request) => match semantics.prepare(&request, cut, chain) {
+                    Ok(encode) => encode,
+                    Err(why) => Box::new(move || CatalogReply::Unknown { cut, why }),
+                },
             };
             if reply_to.send((stream, reply)).is_err() {
                 eprintln!("catalog: a client left before its reply");
@@ -448,118 +464,180 @@ struct History {
     tape: PathBuf,
     blobs: BlobStore,
     anchor: Option<ops::ReadAnchor>,
+    repair: Option<Repair>,
+}
+
+/// The ring stays parked on the first link to verify. Only one ledger view
+/// exists, owned by the follower, the store cursor or the tape publisher.
+enum Repair {
+    Store {
+        steps: Box<ops::Steps>,
+        replica: Box<Replica>,
+    },
+    Tape {
+        publisher: Box<Publisher>,
+        tape: Box<TapeReader>,
+        // A checkpoint can precede the semantic cursor. Reconstruct the
+        // decoder there without applying its earlier events to System One.
+        parent: (u64, [u8; 32]),
+    },
+}
+
+impl Repair {
+    /// The advancing chain is a transport parent. Strategy must pair it
+    /// against its own evidence before use. Pins require the ring join.
+    fn prefix(&self) -> Option<(u64, [u8; 32])> {
+        match self {
+            Self::Store { steps, replica } => Some((replica.next(), steps.chain())),
+            Self::Tape { publisher, parent, .. } => {
+                (publisher.taken() >= parent.0).then(|| (publisher.taken(), publisher.chain()))
+            }
+        }
+    }
 }
 
 impl History {
-    fn recover(
-        &mut self,
-        follower: &mut Follower,
-        reader: &mut reading::semantic::live::SystemOne,
-    ) -> Result<(), String> {
-        let target = follower.resumes_at();
-        let mut replica = follower.take_replica();
+    fn begin(&mut self, follower: &mut Follower) -> Result<(), String> {
+        let replica = follower.take_replica();
         let start = replica.next();
+        if start > follower.resumes_at() {
+            // A replacement ring can overrun entirely inside the prefix we
+            // hold. The first successor still has to link to our digest.
+            follower.resume(replica);
+            return Ok(());
+        }
         let chain = replica.chain().ok_or("catalog recovery needs a linked prefix")?;
-        self.anchor = ops::ReadAnchor::hold(&self.dir, start).map_err(|e| format!("anchor at {start}: {e}"))?;
-        let mut steps = if start == 0 {
-            None
-        } else {
-            match ops::Steps::open_from(&self.dir, start, chain) {
-                Ok(steps) => Some(steps),
-                Err(error) => {
-                    eprintln!("catalog: cannot continue at {start}: {error}; rebuilding from checkpoint");
-                    None
-                }
-            }
+        if start == follower.resumes_at() {
+            return follower.resume_verified(replica)
+                .map_err(|error| format!("join exact ring at {start}: {error:?}"));
+        }
+        // After crossing a sparse tail, coverage may be ahead of the last
+        // ledger record. Only the latter carries a chain in the store.
+        let recorded = replica.view().cut_u64();
+        self.anchor = ops::ReadAnchor::hold(&self.dir, recorded)
+            .map_err(|e| format!("anchor at {recorded}: {e}"))?;
+        let steps = match ops::Steps::open_from(&self.dir, recorded, chain) {
+            Err(_) if recorded < start => ops::Steps::open_from(&self.dir, start, chain),
+            result => result,
         };
-        // Checkpoints contain the view, but no past trials or retired listings.
-        // A reader must see each transition between its cut and the ring.
-        if start == 0 {
-            match ops::Steps::open_store(&self.dir) {
-                Ok(open) if open.chain() == chain => steps = Some(open),
-                Ok(_) => eprintln!("catalog: semantic replay needs the tape prefix"),
-                Err(error) => eprintln!("catalog: semantic tape replay: {error}"),
+        match steps {
+            Ok(steps) => {
+                self.repair = Some(Repair::Store {
+                    steps: Box::new(steps),
+                    replica: Box::new(replica),
+                });
+            }
+            Err(error) => {
+                eprintln!("catalog: cannot continue at {start}: {error}");
+                drop(replica);
+                self.bridge(start, chain)?;
             }
         }
-        if let Some(mut steps) = steps {
-            let mut digest = steps.chain();
-            if replica.chain() != Some(digest) {
-                return Err(format!("unlinked exact store at {}", replica.next()));
-            }
-            let mut next = replica.next();
-            while next < target {
-                let Some(record) = steps.next_step().map_err(|e| e.to_string())? else {
-                    if let Some(why) = steps.ended() {
-                        eprintln!("catalog: exact steps end at {next}: {why}");
-                    }
-                    break;
-                };
-                // The store may already include the next run. A verified
-                // link across the requested boundary proves a skipped tail.
-                if record.step.cut() >= target {
-                    next = target;
-                    break;
-                }
-                replica.advance(&record.step).map_err(|e| format!("apply exact step at {next}: {e:?}"))?;
-                reader.apply_transition(replica.view(), record.step.transition.events())?;
-                digest = record.chain;
-                next = replica.next();
-            }
-            replica = Replica::at(replica.into_folded(), Some(self.blobs.clone()), next, digest);
-        }
-        if replica.next() < target {
-            // Publication can outrun storage or cross a recorded storage gap.
-            // Rebuild the session at the checkpoint and verify the prefix join.
-            let next = replica.next();
-            let expected = replica.chain().ok_or("unlinked exact history")?;
-            drop(replica);
-            replica = self.bridge(next, expected, target, reader)?;
-        }
-        follower.resume_verified(replica).map_err(|e| format!("join exact ring at {target}: {e:?}"))?;
-        println!("catalog: recovered exact receipts from {start} through {target} exclusive");
         Ok(())
     }
 
-    fn replica(&self, publisher: Publisher) -> Replica {
-        let next = publisher.taken();
-        let chain = publisher.chain();
-        Replica::at(publisher.into_folded(), Some(self.blobs.clone()), next, chain)
-    }
-
-    fn bridge(
-        &self,
-        next: u64,
-        chain: [u8; 32],
-        target: u64,
-        semantic: &mut reading::semantic::live::SystemOne,
-    ) -> Result<Replica, String> {
+    fn bridge(&mut self, next: u64, chain: [u8; 32]) -> Result<(), String> {
         let checkpoint = match next.checked_sub(1) {
             Some(at) => ops::resume_at(&self.dir, Some(self.blobs.clone()), at)
                 .map_err(|e| format!("read bridge checkpoint: {e}"))?,
             None => None,
         };
-        let mut publisher = match checkpoint {
+        let publisher = match checkpoint {
             Some(resumed) => resumed.publisher,
             None => Publisher::new(Fold::exact_with_blob_store(self.blobs.clone())),
         };
-        let mut reader = TapeReader::open_at(&self.tape, Seq(publisher.taken()))
+        if publisher.taken() == next && publisher.chain() != chain {
+            return Err(format!("tape and exact history disagree at {next}"));
+        }
+        let tape = TapeReader::open_at(&self.tape, Seq(publisher.taken()))
             .map_err(|e| format!("open bridge tape: {e}"))?;
-        for end in [next, target] {
-            while publisher.taken() < end {
-                let env = reader.read_next().map_err(|e| format!("read bridge tape: {e}"))?
-                    .ok_or_else(|| format!("bridge tape ended at {} before {end}", publisher.taken()))?;
-                let step = publisher.take(&env).map_err(|e| format!("bridge receipt {}: {e}", env.seq.0))?;
-                if env.seq.0 >= next {
-                    if let Some(step) = step {
-                        semantic.apply_transition(publisher.view(), step.step.transition.events())?;
+        self.repair = Some(Repair::Tape {
+            publisher: Box::new(publisher),
+            tape: Box::new(tape),
+            parent: (next, chain),
+        });
+        Ok(())
+    }
+
+    /// Yield after a whole receipt, keeping both the reader and its chain.
+    /// A slice never reopens a segment or repeats an interpretation.
+    fn recover(
+        &mut self,
+        follower: &mut Follower,
+        reader: &mut reading::semantic::live::SystemOne,
+        budget: Duration,
+    ) -> Result<bool, String> {
+        let began = Instant::now();
+        let target = follower.resumes_at();
+        if self.repair.is_none() {
+            self.begin(follower)?;
+            if self.repair.is_none() {
+                return Ok(true);
+            }
+        }
+        let replica = loop {
+            match self.repair.as_mut().ok_or("missing repair cursor")? {
+                Repair::Store { steps, replica } => {
+                    let next = replica.next();
+                    let digest = steps.chain();
+                    let record = if next < target {
+                        steps.next_step().map_err(|e| e.to_string())?
+                    } else {
+                        None
+                    };
+                    if next == target || record.as_ref().is_some_and(|r| r.step.cut() >= target) {
+                        // A verified step across the boundary proves the sparse
+                        // tail. Its digest belongs to the next run, not this one.
+                        let Some(Repair::Store { replica, .. }) = self.repair.take() else {
+                            return Err("lost store cursor".into());
+                        };
+                        break Replica::at(replica.into_folded(), Some(self.blobs.clone()), target, digest);
+                    }
+                    if let Some(record) = record {
+                        replica.advance(&record.step)
+                            .map_err(|e| format!("apply exact step at {next}: {e:?}"))?;
+                        reader.apply_transition(replica.view(), record.step.transition.events())?;
+                    } else {
+                        if let Some(why) = steps.ended() {
+                            eprintln!("catalog: exact steps end at {next}: {why}");
+                        }
+                        self.repair = None;
+                        self.bridge(next, digest)?;
+                    }
+                }
+                Repair::Tape { publisher, tape, parent: (next, expected) } => {
+                    if publisher.taken() == target {
+                        let digest = publisher.chain();
+                        let Some(Repair::Tape { publisher, .. }) = self.repair.take() else {
+                            return Err("lost tape cursor".into());
+                        };
+                        break Replica::at(publisher.into_folded(), Some(self.blobs.clone()), target, digest);
+                    }
+                    let env = tape.read_next().map_err(|e| format!("read bridge tape: {e}"))?
+                        .ok_or_else(|| format!("bridge tape ended at {} before {target}", publisher.taken()))?;
+                    let joining = publisher.taken() < *next;
+                    let step = publisher.take(&env)
+                        .map_err(|e| format!("bridge receipt {}: {e}", env.seq.0))?;
+                    if publisher.taken() > target || (joining && publisher.taken() > *next)
+                        || (publisher.taken() == *next && publisher.chain() != *expected)
+                    {
+                        return Err(format!("tape and exact history disagree at {}", publisher.taken()));
+                    }
+                    if !joining {
+                        if let Some(step) = step {
+                            reader.apply_transition(publisher.view(), step.step.transition.events())?;
+                        }
                     }
                 }
             }
-            if publisher.taken() != end || (end == next && publisher.chain() != chain) {
-                return Err(format!("tape and exact history disagree at {end}"));
+            if began.elapsed() >= budget {
+                return Ok(false);
             }
-        }
-        Ok(self.replica(publisher))
+        };
+        follower.resume_verified(replica)
+            .map_err(|e| format!("join exact ring at {target}: {e:?}"))?;
+        println!("catalog: recovered exact receipts through {target} exclusive");
+        Ok(true)
     }
 }
 
@@ -572,6 +650,13 @@ fn follow_slice(
 ) -> Result<bool, String> {
     let began = Instant::now();
     loop {
+        if history.repair.is_some() {
+            let Some(remaining) = SLICE.checked_sub(began.elapsed()) else { return Ok(false) };
+            if !history.recover(follower, &mut semantics.one, remaining)? {
+                return Ok(false);
+            }
+            repins.all(follower.view(), follower.chain().ok_or("missing recovered chain")?)?;
+        }
         match follower.poll_transition().map_err(|e| format!("follow exact ring: {e:?}"))? {
             Followed::Step((transition, chain)) => {
                 history.anchor = None;
@@ -591,8 +676,7 @@ fn follow_slice(
             // A restarted publisher can be idle at a nonzero initial cut
             // before any record exists to expose the missing prefix.
             Followed::Level | Followed::Gap { .. } => {
-                history.recover(follower, &mut semantics.one)?;
-                repins.all(follower.view(), follower.chain().ok_or("missing recovered chain")?)?;
+                history.begin(follower)?;
             }
         }
         if began.elapsed() >= SLICE {
@@ -745,6 +829,33 @@ fn listen(listener: &UnixListener, asks: &mpsc::Sender<Asked>) {
     }
 }
 
+/// The relation is already encoded. Keep its allocation separate from the
+/// small envelope so a slow client never holds two copies of a full root.
+/// Both semantic replies end with a length-prefixed byte vector.
+fn write_reply(stream: &mut UnixStream, mut reply: CatalogReply) -> io::Result<()> {
+    let payload = match &mut reply {
+        CatalogReply::Lowered { relation, .. } => std::mem::take(relation),
+        CatalogReply::Changes { replaced, .. } => std::mem::take(replaced),
+        CatalogReply::Found { .. } | CatalogReply::Unknown { .. } | CatalogReply::Pinned(_) => Vec::new(),
+    };
+    let mut header = Vec::new();
+    reply.encode(&mut header);
+    if payload.is_empty() {
+        return write_frame(stream, &header);
+    }
+    let oversize = || io::Error::new(io::ErrorKind::InvalidInput, "oversize catalog reply");
+    // The empty vector ends in the single zero of Encoded::encode(0u64).
+    if header.pop() != Some(0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "catalog byte vector length"));
+    }
+    u64::try_from(payload.len()).map_err(|_| oversize())?.encode(&mut header);
+    let length = header.len().checked_add(payload.len()).ok_or_else(oversize)?;
+    let frame = u32::try_from(length).map_err(|_| oversize())?;
+    stream.write_all(&frame.to_le_bytes())?;
+    stream.write_all(&header)?;
+    stream.write_all(&payload)
+}
+
 /// One client: the forms its frames are written in, then each request answered in order, until it
 /// closes the connection between frames.
 fn converse(mut stream: UnixStream, asks: &mpsc::Sender<Asked>) -> Result<(), String> {
@@ -761,9 +872,7 @@ fn converse(mut stream: UnixStream, asks: &mpsc::Sender<Asked>) -> Result<(), St
             return Ok(());
         };
         stream = connection;
-        bytes.clear();
-        reply().encode(&mut bytes);
-        write_frame(&mut stream, &bytes).map_err(|e| format!("send a reply: {e}"))?;
+        write_reply(&mut stream, reply()).map_err(|e| format!("send a reply: {e}"))?;
     }
     Ok(())
 }
@@ -935,7 +1044,7 @@ mod tests {
             let mut publisher = Publisher::new(Fold::exact_with_blob_store(blobs.clone()));
             publisher.ring(&ring, 64 << 20, 1, 0)?;
             let follower = attach(&ring, &blobs)?;
-            let history = History { tape: tape.to_owned(), dir, blobs, anchor: None };
+            let history = History { tape: tape.to_owned(), dir, blobs, anchor: None, repair: None };
             let book = factors::Book::new(desk::tape_bodies(history.blobs.clone()), desk::source_epoch(tape)?)?;
             Ok(Self { publisher, follower, store, history, ring, book })
         }
@@ -976,7 +1085,38 @@ mod tests {
             let mut recovered = factors::Book::new(
                 desk::tape_bodies(self.history.blobs.clone()), desk::source_epoch(&self.history.tape)?,
             )?;
-            self.history.recover(&mut lapped, &mut recovered.one)?;
+            let receive = |reply: CatalogReply| -> Result<CatalogReply, Box<dyn std::error::Error>> {
+                let (mut sender, mut receiver) = UnixStream::pair()?;
+                let mut expected = Vec::new();
+                reply.encode(&mut expected);
+                let sent = thread::spawn(move || super::write_reply(&mut sender, reply));
+                let bytes = read_frame(&mut receiver)?.ok_or("missing reply")?;
+                sent.join().expect("sender")?;
+                assert!(bytes == expected);
+                decode_all(&bytes).map_err(|e| format!("catalog reply: {e:?}").into())
+            };
+            let mut slices = 0;
+            let epoch = desk::source_epoch(&self.history.tape)?;
+            let mut subscriber: Option<reading::semantic::wire::Subscriber> = None;
+            while !self.history.recover(&mut lapped, &mut recovered.one, std::time::Duration::ZERO)? {
+                let repair = self.history.repair.as_ref().ok_or("missing cursor")?;
+                let (next, digest) = repair.prefix().ok_or("missing store prefix")?;
+                assert_eq!((next, digest), (records[slices].0 + 1, records[slices].1.last_chunk::<32>().copied().unwrap()));
+                match &mut subscriber {
+                    None => {
+                        let request = CatalogRequest::Factors { claims: Vec::new() };
+                        let reply = receive(recovered.prepare(&request, next, digest)?())?;
+                        subscriber = Some(reading::semantic::wire::Subscriber::attach(&reply, epoch, next, digest)?);
+                    }
+                    Some(prior) => {
+                        let request = CatalogRequest::FactorsSince { from: prior.cursor() };
+                        let reply = receive(recovered.prepare(&request, next, digest)?())?;
+                        prior.advance(&reply, next, digest)?;
+                    }
+                }
+                slices += 1;
+            }
+            assert_eq!(slices, records.len());
             assert!(matches!(lapped.poll_transition(), Ok(Followed::Level)));
             assert_eq!(lapped.covered(), self.publisher.taken());
             assert_eq!(lapped.chain(), Some(self.publisher.chain()));
@@ -988,17 +1128,46 @@ mod tests {
                 };
                 Ok(relation)
             };
-            assert!(snapshot(&mut recovered)? == snapshot(&mut self.book)?);
+            let expected = snapshot(&mut self.book)?;
+            assert!(snapshot(&mut recovered)? == expected);
+            let sub = subscriber.ok_or("no semantic repair")?;
+            assert!(sub.decision_census() == self.book.one.decision_census());
+            assert!(reading::semantic::wire::relation_bytes(sub.publication().snapshot()) == expected);
+
+            // A fresh ring can be idle at an established prefix. Cross a
+            // storage gap after two verified steps. While the tape decoder
+            // rebuilds its session, the earlier prefix must stay hidden.
+            let target = self.publisher.taken();
+            let _idle = tape::shm::RingWriter::create(&self.ring, capacity, 4, target, &preamble)?;
+            let mut idle = attach(&self.ring, &self.history.blobs)?;
+            let mut bridged = factors::Book::new(desk::tape_bodies(self.history.blobs.clone()), epoch)?;
+            for _ in 0..2 {
+                assert!(!self.history.recover(&mut idle, &mut bridged.one, std::time::Duration::ZERO)?);
+            }
+            let parent = self.history.repair.take().and_then(|cursor| cursor.prefix()).ok_or("missing parent")?;
+            self.history.bridge(parent.0, parent.1)?;
+            let mut hidden = false;
+            while !self.history.recover(&mut idle, &mut bridged.one, std::time::Duration::ZERO)? {
+                match self.history.repair.as_ref().ok_or("missing tape cursor")?.prefix() {
+                    Some((next, _)) => assert!(next >= parent.0),
+                    None => hidden = true,
+                }
+            }
+            assert!(hidden);
+            assert_eq!(idle.covered(), target);
+            assert_eq!(idle.chain(), Some(self.publisher.chain()));
+            assert!(snapshot(&mut bridged)? == expected);
+            assert!(bridged.one.decision_census() == self.book.one.decision_census());
 
             // A late attachment consumes the first retained record when it
             // discovers the missing prefix. Reject a different digest there.
             let (cut, mut bytes) = records.pop().ok_or("empty exact store")?;
             *bytes.last_mut().ok_or("missing digest")? ^= 1;
-            let mut writer = tape::shm::RingWriter::create(&self.ring, capacity, 4, cut, &preamble)?;
+            let mut writer = tape::shm::RingWriter::create(&self.ring, capacity, 5, cut, &preamble)?;
             writer.publish(cut, &bytes)?;
             let mut late = attach(&self.ring, &self.history.blobs)?;
             assert!(matches!(late.poll_transition(), Ok(Followed::Gap { .. })));
-            let error = self.history.recover(&mut late, &mut recovered.one).expect_err("different digest");
+            let error = self.history.recover(&mut late, &mut recovered.one, std::time::Duration::MAX).expect_err("different digest");
             let next = late.resumes_at();
             let mismatch = intake::bus::Stopped::Joined { cut: next };
             assert_eq!(error, format!("join exact ring at {next}: {mismatch:?}"));

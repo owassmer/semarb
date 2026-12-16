@@ -1216,11 +1216,10 @@ pub struct LiveCensus {
     pub unaligned_texts: usize,
 }
 
-/// One index per agreement registry. Only a representative is resolved to
-/// test origin membership, which is a property of the registry itself.
+/// One index per agreement registry. Registry identity establishes origin
+/// even when every former representative has retired.
 #[derive(Default)]
 struct ScopeIndex {
-    members: BTreeSet<Arc<ClaimKey>>,
     fields: BTreeMap<(String, String), BTreeSet<Arc<ClaimKey>>>,
     contexts: BTreeMap<Arc<ClaimKey>, BTreeMap<String, String>>,
 }
@@ -1242,7 +1241,6 @@ impl ScopeIndex {
                 }
             }
         }
-        self.members.insert(claim.clone());
         for field in context {
             self.fields.entry(field).or_default().insert(claim.clone());
         }
@@ -1256,7 +1254,7 @@ impl ScopeIndex {
         });
         let Some(condition) = smallest else {
             if scope.role.is_none() {
-                affected.extend(self.members.iter().cloned());
+                affected.extend(self.contexts.keys().cloned());
             }
             return;
         };
@@ -2069,7 +2067,7 @@ impl SystemOne {
         affected: &mut BTreeSet<Arc<ClaimKey>>,
     ) -> Result<(), String> {
         if !scopes.is_empty() {
-            self.match_scopes(view, scopes, affected);
+            self.match_scopes(scopes, affected);
         }
         for claim in std::mem::take(affected) {
             if let Some(agreement) = self.agreement_of(view, &claim) {
@@ -2081,16 +2079,12 @@ impl SystemOne {
 
     fn match_scopes(
         &self,
-        view: &View,
         scopes: &[(String, view::TermScope)],
         affected: &mut BTreeSet<Arc<ClaimKey>>,
     ) {
-        for index in self.scope_index.values() {
-            let Some(listing) = index.members.iter().find_map(|key| {
-                self.agreement_of(view, key).and_then(|agreement| view.listing(&agreement))
-            }) else { continue };
+        for (registry, index) in &self.scope_index {
             for (origin, scope) in scopes {
-                if listing.belongs_to(origin) {
+                if Listing::registry_belongs_to(registry.as_bytes(), origin) {
                     index.matching(scope, affected);
                 }
             }

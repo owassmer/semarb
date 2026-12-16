@@ -133,10 +133,48 @@ struct Stated {
     /// The whole numbers its text writes.
     wholes: BTreeSet<u64>,
     percentages: BTreeSet<u64>,
-    /// Its text's tokens of letters, digits and underscores.
-    tokens: BTreeSet<String>,
-    /// Its text with every numeral taken out.
-    words: String,
+    /// Each distinct token shares the allocation in the reverse index.
+    tokens: Box<[Arc<str>]>,
+    /// The group defined by the words alone survives a later rival publisher.
+    word_group: String,
+    attribution: Attribution,
+}
+
+/// Registration only adds distinct publishers. The first can identify a
+/// release, a rival revokes that identification, and later arrivals cannot
+/// restore uniqueness until a new declaration changes the mentioned tokens.
+enum Attribution {
+    NoMatch,
+    Unique(Box<(Series, String)>),
+    Multiple,
+}
+
+impl Stated {
+    fn group_key(&self) -> &str {
+        match &self.attribution {
+            Attribution::Unique(named) => &named.1,
+            Attribution::NoMatch | Attribution::Multiple => &self.word_group,
+        }
+    }
+
+    fn series(&self) -> Option<&Series> {
+        match &self.attribution {
+            Attribution::Unique(named) => Some(&named.0),
+            Attribution::NoMatch | Attribution::Multiple => None,
+        }
+    }
+}
+
+impl Attribution {
+    fn add(&mut self, construction: &str, id: &str, publisher: &[u8]) {
+        *self = match self {
+            Self::NoMatch => {
+                let series = Series { publisher: publisher.to_vec(), id: id.to_owned() };
+                Self::Unique(Box::new((series, format!("{construction}\u{0}series {id}"))))
+            }
+            Self::Unique(_) | Self::Multiple => Self::Multiple,
+        };
+    }
 }
 
 impl Stated {
@@ -256,7 +294,7 @@ pub struct Observed {
     stale: BTreeSet<String>,
     // A new publisher can affect only declarations mentioning its
     // identifier and searches that explicitly range over every series.
-    mentions: BTreeMap<String, BTreeSet<Arc<ClaimKey>>>,
+    mentions: BTreeMap<Arc<str>, BTreeSet<Arc<ClaimKey>>>,
     unrestricted: BTreeSet<String>,
     new_series: bool,
     ambiguous: BTreeMap<String, BTreeSet<String>>,
@@ -439,17 +477,17 @@ impl Observed {
     }
 
     fn register_series(&mut self, id: &str, publisher: &[u8]) {
-        let affected: Vec<_> = self.mentions.get(id).into_iter().flatten()
-            .filter_map(|claim| self.listings.get(claim.as_ref())
-                .map(|stated| (claim.clone(), self.group_key(stated))))
-            .collect();
+        let affected: Vec<_> = self.mentions.get(id).into_iter().flatten().cloned().collect();
         self.ids.entry(id.to_owned()).or_default().insert(publisher.to_vec());
         self.new_series = true;
-        for (claim, old) in affected {
-            let next = self.group_key(&self.listings[claim.as_ref()]);
-            if old == next {
+        for claim in affected {
+            let stated = self.listings.get_mut(claim.as_ref()).expect("a mention names a listing");
+            if matches!(stated.attribution, Attribution::Multiple) {
                 continue;
             }
+            let old = stated.group_key().to_owned();
+            stated.attribution.add(&stated.construction, id, publisher);
+            let next = stated.group_key().to_owned();
             self.leave(&old, &claim);
             self.members.entry(next.clone()).or_default().insert((*claim).clone());
             if let Some(trial) = self.groups.get_mut(&old).and_then(|g| g.tried.remove(claim.as_ref())) {
@@ -507,26 +545,37 @@ impl Observed {
             }
         }
         instants.retain(|(name, _, _)| !conflicting.iter().any(|c| c == name));
-        let mut words = String::new();
+        let mut word_group = format!("{construction}\u{0}words ");
         let mut at = 0;
         for (_, span) in numerals {
             if span.start < at {
                 continue;
             }
             if let Some(between) = text.get(at..span.start) {
-                words.push_str(between);
+                word_group.push_str(between);
             }
-            words.push('\u{0}');
+            word_group.push('\u{0}');
             at = span.end;
         }
         if let Some(rest) = text.get(at..) {
-            words.push_str(rest);
+            word_group.push_str(rest);
         }
-        let tokens = text
+        let tokens: Box<[Arc<str>]> = text
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .filter(|t| !t.is_empty())
-            .map(str::to_owned)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|word| match self.mentions.get_key_value(word) {
+                Some((shared, _)) => Arc::clone(shared),
+                None => Arc::from(word),
+            })
             .collect();
+        let mut attribution = Attribution::NoMatch;
+        for token in &tokens {
+            for publisher in self.ids.get(token.as_ref()).into_iter().flatten() {
+                attribution.add(construction, token, publisher);
+            }
+        }
         let stated = Stated {
             pool: pool.to_owned(),
             construction: construction.to_owned(),
@@ -537,13 +586,14 @@ impl Observed {
                 .filter_map(|(q, _)| whole(q))
                 .collect(),
             tokens,
-            words,
+            word_group,
+            attribution,
         };
         // A listing read into another group takes its trial with it: out of the one it was
         // counted in here, and in again when its determination is next folded.
-        let key = self.group_key(&stated);
+        let key = stated.group_key().to_owned();
         if let Some(previous) = self.listings.get(claim) {
-            let old = self.group_key(previous);
+            let old = previous.group_key().to_owned();
             if previous.pool != pool {
                 if let Some(members) = self.by_pool.get_mut(&previous.pool) {
                     members.remove(claim);
@@ -573,8 +623,7 @@ impl Observed {
             if let Some(members) = self.by_pool.get_mut(&previous.pool) {
                 members.remove(claim);
             }
-            let old = self.group_key(&previous);
-            self.leave(&old, claim);
+            self.leave(previous.group_key(), claim);
         }
         self.retract(claim);
     }
@@ -585,30 +634,6 @@ impl Observed {
             if set.is_empty() {
                 self.members.remove(key);
             }
-        }
-    }
-
-    /// The one tracked series whose identifier the listing's text writes.
-    fn named(&self, stated: &Stated) -> Option<Series> {
-        let mut found: Option<Series> = None;
-        for token in &stated.tokens {
-            for publisher in self.ids.get(token).into_iter().flatten() {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(Series {
-                    publisher: publisher.clone(),
-                    id: token.clone(),
-                });
-            }
-        }
-        found
-    }
-
-    fn group_key(&self, stated: &Stated) -> String {
-        match self.named(stated) {
-            Some(series) => format!("{}\u{0}series {}", stated.construction, series.id),
-            None => format!("{}\u{0}words {}", stated.construction, stated.words),
         }
     }
 
@@ -676,7 +701,7 @@ impl Observed {
     /// The one term of its issuer's groups that the listing's own declaration binds, with the
     /// series it names.
     fn among_its_issuers(&self, stated: &Stated) -> Option<(Series, Term)> {
-        let series = self.named(stated)?;
+        let series = stated.series()?.clone();
         let mut bound = self
             .pool_terms
             .get(&stated.pool)
@@ -703,7 +728,7 @@ impl Observed {
         let Some(stated) = self.listings.get(claim) else {
             return false;
         };
-        let key = self.group_key(stated);
+        let key = stated.group_key().to_owned();
         // Counted already in this group with this value: nothing new. Counted elsewhere, or with
         // a value since revised: taken out and tried again.
         let counted = self.trialed.get(claim).map(|k| {
@@ -761,7 +786,7 @@ impl Observed {
     /// trials the group's term was held to. None for a listing read only among its issuer's.
     pub fn own_fixing(&self, claim: &ClaimKey) -> Option<(String, u64)> {
         let stated = self.listings.get(claim)?;
-        let group = self.groups.get(&self.group_key(stated))?;
+        let group = self.groups.get(stated.group_key())?;
         let (series, (shape, places)) = group.reads.as_ref()?;
         let span = shape.span(stated)?;
         let publisher = String::from_utf8_lossy(&series.publisher).into_owned();
@@ -888,10 +913,10 @@ impl Observed {
         let fresh = match self.groups.get(key).map(|g| g.windows.is_some()) {
             Some(true) => None,
             Some(false) | None => {
-                let series: Vec<Series> = match self.named(stated) {
+                let series: Vec<Series> = match stated.series() {
                     Some(series) => {
                         self.unrestricted.remove(key);
-                        vec![series]
+                        vec![series.clone()]
                     }
                     None => {
                         self.unrestricted.insert(key.to_owned());
@@ -1098,8 +1123,7 @@ impl Observed {
     /// its issuer's that its declaration binds.
     pub fn term(&self, claim: &ClaimKey, reader_version: &str) -> Option<ReadFixing> {
         let stated = self.listings.get(claim)?;
-        let key = self.group_key(stated);
-        let own = self.groups.get(&key).and_then(|g| g.reads.clone().map(|r| (g, r)));
+        let own = self.groups.get(stated.group_key()).and_then(|g| g.reads.clone().map(|r| (g, r)));
         let (series, (shape, places), basis) = match own {
             Some((group, (series, term))) => {
                 let how = if group.identified {
