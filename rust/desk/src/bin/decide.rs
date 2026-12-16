@@ -3089,7 +3089,12 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     // Relink canonical published bytes. A recorded digest is a claim, not an input.
     let mut publisher = intake::bus::Publisher::new(Intake::new()).publication();
     let mut linked = [0; 32];
-    while let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? {
+    // Discovery already read the complete tape. The second fold is only
+    // for evidence cited by decisions. Split advances its independent
+    // socket reader through all witnessed frames before each comparison.
+    while pending.peek().is_some() {
+        let env = reader.read_next().map_err(|e| format!("read tape: {e}"))?
+            .ok_or("a recorded decision's cut lies past the tape")?;
         let seq = env.seq.0;
         // A ring gap changes transport, not the economic history. Both paths consume
         // every receipt. Publish the transport witness at its completed cut.
@@ -3190,6 +3195,9 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             checked += 1;
             pending.next();
         }
+        if pending.peek().is_none() {
+            break;
+        }
         if let Some(replay) = split.as_mut() {
             linked = replay.take(&env, &mut tally)?;
             continue;
@@ -3205,9 +3213,6 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             .publish(receipt, step)
             .map_err(|e| format!("replay chain: {e}"))?
             .chain;
-    }
-    if pending.peek().is_some() {
-        return Err("a recorded decision's cut lies past the tape".into());
     }
     println!("{}", json!({"replayed": checked}));
     Ok(())
