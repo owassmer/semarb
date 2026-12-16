@@ -449,6 +449,7 @@ fn initial_scan_binds_partial_rosters_without_delivering_their_changes() {
         *slot = 11 + u32::try_from(local.iter().position(|s| *s == *slot).unwrap()).unwrap();
     }
     drop(reference);
+    let absent = std::fs::File::open(path.0.join("market-publications")).unwrap_err();
     let missing = open().replay_drain(&initial).unwrap_err();
     let archive = ChangesWriter::create(&path.0.join("archive.changes"), 16, 1).unwrap();
     archive.record(&path.0, |e| panic!("{e}")).unwrap();
@@ -477,7 +478,7 @@ fn initial_scan_binds_partial_rosters_without_delivering_their_changes() {
     assert_eq!(actual.depth_pages, independent.depth_pages);
     assert_eq!(actual.reads, independent.reads);
     drop(split);
-    assert!(missing.starts_with("market book evidence at 0:"), "{missing}");
+    assert_eq!(missing, format!("market book evidence at 0: {absent}"));
     // Seeing a book early cannot excuse its omission after publication.
     let mut incomplete = open();
     incomplete.replay_drain(&initial).unwrap();
