@@ -3228,7 +3228,7 @@ fn handle_order(
         effective_debit,
         listing_code,
         position,
-        liquidity,
+        mut liquidity,
         cell_witness,
         broker_cancel,
     } = admitted;
@@ -3399,8 +3399,8 @@ fn handle_order(
 
     // Collect explicit evidence dependencies cited by the caller (if any) so rolling retention
     // preserves the exact frames supporting this order decision verbatim.
-    let mut evidence_seqs: Vec<Seq> = match &liquidity {
-        Some(admission) => admission.evidence_seqs.clone(),
+    let mut evidence_seqs: Vec<Seq> = match &mut liquidity {
+        Some(admission) => std::mem::take(&mut admission.evidence_seqs),
         None => Vec::new(), // A cancel consumes no new displayed liquidity.
     };
     let conditional = match &handled {
@@ -3421,11 +3421,9 @@ fn handle_order(
             let _ = pending.reply(false, reason);
             return;
         }
-        for read in &order.reads {
-            let seq = Seq(read.cut - 1);
-            if !evidence_seqs.contains(&seq) {
-                evidence_seqs.push(seq);
-            }
+        if let Err(reason) = slot.pin_receipts(&order.reads, &mut evidence_seqs) {
+            let _ = pending.reply(false, reason);
+            return;
         }
         Some(order)
     } else {

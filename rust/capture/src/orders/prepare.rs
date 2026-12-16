@@ -28,6 +28,7 @@ pub(crate) struct Context {
 
 pub(crate) struct Slot {
     identity: intake::execution::ExerciseId,
+    receipts: std::sync::Mutex<std::collections::HashSet<Seq>>,
     template: std::sync::Mutex<Arc<Exercise>>,
     pub(super) cancel: bool,
     pub(super) local: Local,
@@ -166,6 +167,21 @@ struct Evidence {
 }
 
 impl Slot {
+    /// Keep first-citation order for the tape. Capacity follows this
+    /// template, independent of the size of previous publications.
+    pub(super) fn pin_receipts(&self, reads: &[view::MarketRead], evidence: &mut Vec<Seq>) -> Result<(), &'static str> {
+        let mut seen = self.receipts.try_lock().map_err(|_| "grant_in_use")?;
+        seen.clear();
+        seen.extend(evidence.iter().copied());
+        for read in reads {
+            let seq = Seq(read.cut.checked_sub(1).ok_or("invalid_market_publication")?);
+            if seen.insert(seq) {
+                evidence.push(seq);
+            }
+        }
+        Ok(())
+    }
+
     /// The template is allocated before publication. Bind it once and share
     /// that exact exercise through admission, retry and the durable audit.
     pub(super) fn exercise(&self, trigger: &GrantTrigger<'_>) -> Result<Arc<Exercise>, &'static str> {
@@ -461,6 +477,7 @@ impl Context {
                 wire.grant = Some(Arc::new(GrantBytes::prepare(&template)));
                 let slot = Arc::new(Slot {
                     identity,
+                    receipts: std::sync::Mutex::new(std::collections::HashSet::with_capacity(template.reads.len())),
                     local,
                     pin: template.request.pin_target(),
                     cancel: matches!(template.request.act, Act::Cancel { .. }),
