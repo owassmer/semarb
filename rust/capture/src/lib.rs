@@ -62,6 +62,8 @@ pub struct StopSignal {
 struct StopInner {
     stopped: AtomicBool,
     reason: Mutex<Option<String>>,
+    stopped_event: std::sync::Condvar,
+    listeners: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     next_id: AtomicU64,
     handles: Mutex<BTreeMap<u64, ShutdownHandle>>,
     wakes: Mutex<BTreeMap<u64, WakeHandle>>,
@@ -94,14 +96,13 @@ impl Drop for WakeGuard {
 }
 
 impl StopSignal {
-    // classified(estimated_band): bound shutdown latency on waits outside registered sockets.
-    const POLL_INTERVAL: Duration = Duration::from_millis(50);
-
     pub fn new() -> Self {
         Self {
             inner: Arc::new(StopInner {
                 stopped: AtomicBool::new(false),
                 reason: Mutex::new(None),
+                stopped_event: std::sync::Condvar::new(),
+                listeners: Mutex::default(),
                 next_id: AtomicU64::new(1),
                 handles: Mutex::new(BTreeMap::new()),
                 wakes: Mutex::new(BTreeMap::new()),
@@ -161,15 +162,29 @@ impl StopSignal {
         }
     }
 
+    /// Register one wakeup per long-lived queue, never one per poll. A caller
+    /// racing a stop either joins the drain below or wakes itself.
+    fn on_stop(&self, wake: impl FnOnce() + Send + 'static) {
+        let mut listeners = self.inner.listeners.lock().expect("stop listeners");
+        if self.is_stopped() {
+            drop(listeners);
+            wake();
+        } else {
+            listeners.push(Box::new(wake));
+        }
+    }
+
     /// Signal stop and immediately call `shut()` on every live socket and `wake()` on every poll.
     pub fn trigger(&self, reason: &str) {
         {
             let mut r = self.inner.reason.lock().expect("reason lock");
-            if r.is_none() {
-                *r = Some(reason.to_owned());
+            if r.is_some() {
+                return;
             }
+            *r = Some(reason.to_owned());
+            self.inner.stopped.store(true, Ordering::Release);
         }
-        self.inner.stopped.store(true, Ordering::Release);
+        self.inner.stopped_event.notify_all();
         let handles: Vec<ShutdownHandle> = {
             let mut guard = self.inner.handles.lock().expect("handles lock");
             std::mem::take(&mut *guard).into_values().collect()
@@ -184,22 +199,18 @@ impl StopSignal {
         for w in wakes {
             let _ = w.wake();
         }
+        let listeners = std::mem::take(&mut *self.inner.listeners.lock().expect("stop listeners"));
+        for wake in listeners {
+            wake();
+        }
     }
 
-    /// Sleep up to `duration`, waking within 50ms if `trigger()` is called.
+    /// Wait for this external deadline or the first stop, whichever occurs first.
     pub fn sleep_interruptible(&self, duration: Duration) {
-        let deadline = Instant::now() + duration;
-        while !self.is_stopped() {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let step = match deadline.checked_duration_since(now) {
-                Some(rem) => rem.min(Self::POLL_INTERVAL),
-                None => break,
-            };
-            thread::sleep(step);
-        }
+        let reason = self.inner.reason.lock().expect("reason lock");
+        let _wait = self.inner.stopped_event
+            .wait_timeout_while(reason, duration, |reason| reason.is_none())
+            .expect("stop wait");
     }
 }
 
@@ -501,15 +512,18 @@ type MarketWriters = std::collections::HashMap<
 >;
 
 impl AsyncTapeSink {
-    pub fn spawn(
+    pub fn attach(
         writer: Arc<TapeWriter>,
         latency: Arc<latency::LatencyRegistry>,
         cells: Option<Arc<tape::shm::cells::Cells>>,
         guards: Arc<intake::guards::GuardBook>,
         codecs: Arc<codec::Codecs>,
         stop: StopSignal,
-    ) -> Result<(Arc<Self>, JoinHandle<()>), String> {
-        let sink = Arc::new(Self {
+    ) -> Result<Arc<Self>, String> {
+        let stopping = stop.clone();
+        writer.on_live_failure(move || stopping.trigger("tape_write_error"))
+            .map_err(|error| format!("archive stop signal: {error}"))?;
+        Ok(Arc::new(Self {
             writer,
             latency,
             cells,
@@ -518,18 +532,7 @@ impl AsyncTapeSink {
             codecs,
             stop,
             market: Mutex::new(std::collections::HashMap::new()),
-        });
-        let weak=Arc::downgrade(&sink);
-        // Also propagate asynchronous archive failures during a quiet market.
-        let monitor=thread::Builder::new().name("archive-health".into()).spawn(move||{
-            while let Some(active)=weak.upgrade(){
-                if active.stop.is_stopped(){break;}
-                if active.writer.live_failed(){active.stop.trigger("tape_write_error");break;}
-                drop(active);
-                thread::sleep(Duration::from_millis(10));
-            }
-        }).map_err(|e|e.to_string())?;
-        Ok((sink,monitor))
+        }))
     }
     /// This run's reader bindings, shared with every decoder of its frames.
     pub fn codecs(&self) -> &Arc<codec::Codecs> {
@@ -705,7 +708,6 @@ fn cleanup_on_startup_error(
     handles: Vec<JoinHandle<()>>,
     stop: &StopSignal,
     tape_sink: Arc<AsyncTapeSink>,
-    sink_handle: JoinHandle<()>,
     writer: &TapeWriter,
     err: String,
 ) -> String {
@@ -714,7 +716,6 @@ fn cleanup_on_startup_error(
         let _ = h.join();
     }
     drop(tape_sink);
-    let _ = sink_handle.join();
     let _ = writer.close("startup_error");
     err
 }
@@ -837,7 +838,7 @@ fn run_with(
         None => Arc::new(codec::Codecs::default()),
     };
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
-    let (tape_sink, sink_handle) = AsyncTapeSink::spawn(
+    let tape_sink = AsyncTapeSink::attach(
         Arc::clone(&writer),
         Arc::clone(&latency_registry),
         catalog_ledger.cells().cloned(),
@@ -851,7 +852,7 @@ fn run_with(
         let recorded = tape_sink.recorded();
         if catalog_ledger.ask_view(began.seq, move |view| Recorded::seed(&recorded, view)).is_err() {
             return Err(cleanup_on_startup_error(
-                handles, &stop, tape_sink, sink_handle, &writer, "catalog stopped before restart seeding".into(),
+                handles, &stop, tape_sink, &writer, "catalog stopped before restart seeding".into(),
             ));
         }
     }
@@ -904,7 +905,6 @@ fn run_with(
                     handles,
                     &stop,
                     tape_sink,
-                    sink_handle,
                     &writer,
                     format!("record source bundle: {error}"),
                 ));
@@ -915,7 +915,6 @@ fn run_with(
                 handles,
                 &stop,
                 tape_sink,
-                sink_handle,
                 &writer,
                 format!("flush source bundle: {error}"),
             ));
@@ -923,7 +922,7 @@ fn run_with(
     }
 
     if let Err(reason)=accounts::record(&writer,&stream_alloc,&manifests) {
-        return Err(cleanup_on_startup_error(handles,&stop,tape_sink,sink_handle,&writer,reason.to_owned()));
+        return Err(cleanup_on_startup_error(handles,&stop,tape_sink,&writer,reason.to_owned()));
     }
     // Dedicated immediate governing-artifact acquisition worker (isolated from L2/order hot paths).
     let (gov_poll, gov_wake) = match WakeablePoll::new() {
@@ -933,7 +932,6 @@ fn run_with(
                 handles,
                 &stop,
                 tape_sink,
-                sink_handle,
                 &writer,
                 format!("governing wake pipe: {err}"),
             ))
@@ -970,7 +968,6 @@ fn run_with(
                     handles,
                     &stop,
                     tape_sink,
-                    sink_handle,
                     &writer,
                     format!("spawn governing-fetcher: {err}"),
                 ))
@@ -990,7 +987,6 @@ fn run_with(
                     handles,
                     &stop,
                     tape_sink,
-                    sink_handle,
                     &writer,
                     format!("bind decision socket: {error}"),
                 ))
@@ -1031,7 +1027,6 @@ fn run_with(
                 handles,
                 &stop,
                 tape_sink,
-                sink_handle,
                 &writer,
                 format!("spawn decision recorder: {error}"),
             ))
@@ -1047,7 +1042,6 @@ fn run_with(
                 handles,
                 &stop,
                 tape_sink,
-                sink_handle,
                 &writer,
                 format!("bind pin socket: {error}"),
             ))
@@ -1066,7 +1060,6 @@ fn run_with(
                 handles,
                 &stop,
                 tape_sink,
-                sink_handle,
                 &writer,
                 format!("spawn pin recorder: {error}"),
             ))
@@ -1083,7 +1076,6 @@ fn run_with(
                     handles,
                     &stop,
                     tape_sink,
-                    sink_handle,
                     &writer,
                     err,
                 ))
@@ -1109,7 +1101,6 @@ fn run_with(
                 handles,
                 &stop,
                 tape_sink,
-                sink_handle,
                 &writer,
                 err,
             ));
@@ -1121,7 +1112,6 @@ fn run_with(
                     handles,
                     &stop,
                     tape_sink,
-                    sink_handle,
                     &writer,
                     format!("bind submissions socket: {err}"),
                 ))
@@ -1166,7 +1156,6 @@ fn run_with(
                     handles,
                     &stop,
                     tape_sink,
-                    sink_handle,
                     &writer,
                     format!("spawn order-boundary: {err}"),
                 ))
@@ -1245,6 +1234,7 @@ fn run_with(
         let has_creds = config.credentials.get(&origin).is_some();
         manifest.rest_endpoints.retain(|ep| has_creds || !ep.auth_only);
         let symbol_bus = Arc::new(feeds::SymbolBus::for_manifest(&manifest));
+        symbol_bus.wake_on_stop(&stop);
         if manifest.ws_streams.iter().any(|ws| ws.uses_discovered_symbols && ws.symbol_source.is_none()) {
             book_buses.insert(origin.clone(), Arc::clone(&symbol_bus));
         }
@@ -1469,7 +1459,6 @@ fn run_with(
                 handles,
                 &stop,
                 tape_sink,
-                sink_handle,
                 &writer,
                 format!("append runtime/streams declaration: {err}"),
             ));
@@ -1479,10 +1468,12 @@ fn run_with(
     if !book_buses.is_empty() {
         let (send, receive) = std::sync::mpsc::channel();
         let stopping = stop.clone();
+        let finish = send.clone();
+        stop.on_stop(move || { let _ = finish.send(None); });
         let feed = feeds::DemandFeed { tx: send, recorded: tape_sink.recorded() };
         if custody_ledger.demand.set(feed).is_err() {
             return Err(cleanup_on_startup_error(
-                handles, &stop, tape_sink, sink_handle, &writer, "a second RFQ demand reader".to_owned(),
+                handles, &stop, tape_sink, &writer, "a second RFQ demand reader".to_owned(),
             ));
         }
         match thread::Builder::new().name("rfq-books".to_owned())
@@ -1490,7 +1481,7 @@ fn run_with(
         {
             Ok(handle) => handles.push(handle),
             Err(error) => return Err(cleanup_on_startup_error(
-                handles, &stop, tape_sink, sink_handle, &writer, format!("start RFQ discovery: {error}"),
+                handles, &stop, tape_sink, &writer, format!("start RFQ discovery: {error}"),
             )),
         }
     }
@@ -1514,7 +1505,6 @@ fn run_with(
                             handles,
                             &stop,
                             tape_sink,
-                            sink_handle,
                             &writer,
                             format!("{origin} ws pool wake pipe: {err}"),
                         ))
@@ -1555,7 +1545,6 @@ fn run_with(
                             handles,
                             &stop,
                             tape_sink,
-                            sink_handle,
                             &writer,
                             format!("spawn {origin}-wspool-{ws_idx}-{h_idx}: {err}"),
                         ))
@@ -1580,7 +1569,6 @@ fn run_with(
                             handles,
                             &stop,
                             tape_sink,
-                            sink_handle,
                             &writer,
                             format!("{origin} ws wake pipe: {err}"),
                         ))
@@ -1627,7 +1615,6 @@ fn run_with(
                             handles,
                             &stop,
                             tape_sink,
-                            sink_handle,
                             &writer,
                             format!("spawn {origin}-ws-{ws_idx}-{h_idx}-{shard_idx}: {err}"),
                         ))
@@ -1664,7 +1651,6 @@ fn run_with(
                             handles,
                             &stop,
                             tape_sink,
-                            sink_handle,
                             &writer,
                             format!("spawn {origin}-rest-{lane_name}: {err}"),
                         ))
@@ -1704,7 +1690,6 @@ fn run_with(
                             handles,
                             &stop,
                             tape_sink,
-                            sink_handle,
                             &writer,
                             format!("spawn {origin}-session: {err}"),
                         ))
@@ -1778,7 +1763,6 @@ fn run_with(
                             handles,
                             &stop,
                             tape_sink,
-                            sink_handle,
                             &writer,
                             format!("spawn {thread_name}: {err}"),
                         ))
@@ -1805,7 +1789,6 @@ fn run_with(
                             handles,
                             &stop,
                             tape_sink,
-                            sink_handle,
                             &writer,
                             format!("spawn ntp: {err}"),
                         ))
@@ -1888,7 +1871,7 @@ fn run_with(
                 }
             }
         }
-        thread::sleep(Duration::from_millis(25));
+        stop.sleep_interruptible(Duration::from_millis(25));
     }
 
     // What the close waits on, phase by phase, so a close that takes long says where: each
@@ -1913,14 +1896,8 @@ fn run_with(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    // Drop our sender handle AFTER every feed worker has exited so the dedicated `tape-writer`
-    // thread drains 100% of remaining buffered frames cleanly before closing the tape.
+    // With acquisition stopped, the writer's close orders the archive drain.
     drop(tape_sink);
-    let _ = sink_handle.join();
-    eprintln!(
-        "capture: closing: the disk took the feeds' last receipts at {}ms",
-        stopping.elapsed().as_millis()
-    );
     if let Some(payload) = latency_registry.drain_report_json() {
         let _ = writer.append_with_class(
             Record::Frame {
@@ -2095,7 +2072,7 @@ mod page_news_tests {
         let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).unwrap());
         let codecs = codec::declared().unwrap();
         let stop = StopSignal::new();
-        let (sink, monitor) = AsyncTapeSink::spawn(
+        let sink = AsyncTapeSink::attach(
             Arc::clone(&writer),
             Arc::new(latency::LatencyRegistry::new()),
             None,
@@ -2138,7 +2115,6 @@ mod page_news_tests {
         drop(recorded);
 
         stop.trigger("test done");
-        monitor.join().unwrap();
         let _ = writer.close("test done");
         let _ = fs::remove_dir_all(&dir);
     }

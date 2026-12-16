@@ -109,7 +109,7 @@ pub(crate) struct Demand {
 /// Where custody's fold sends what RFQs ask of the sockets, with what acquisition has recorded:
 /// an RFQ asks for its listing if neither restoration nor a new page supplied it.
 pub(crate) struct DemandFeed {
-    pub(crate) tx: mpsc::Sender<Demand>,
+    pub(crate) tx: mpsc::Sender<Option<Demand>>,
     pub(crate) recorded: Arc<Mutex<crate::Recorded>>,
 }
 
@@ -130,7 +130,7 @@ impl Demand {
     /// What each RFQ the transition states asks of the sockets: its legs' books, and whether
     /// its own listing is one no endpoint has declared (`declared` says which are).
     fn publish(
-        tx: &mpsc::Sender<Self>,
+        tx: &mpsc::Sender<Option<Self>>,
         view: &view::View,
         transition: &view::Transition,
         declared: impl Fn(&exact::name::Agreement) -> bool,
@@ -168,7 +168,7 @@ impl Demand {
                     }
                 }
             }
-            tx.send(Self { key, symbols, missing_listing }).map_err(|_| "RFQ discovery stopped")?;
+            tx.send(Some(Self { key, symbols, missing_listing })).map_err(|_| "RFQ discovery stopped")?;
         }
         Ok(())
     }
@@ -176,18 +176,15 @@ impl Demand {
     /// Each message replaces one invitation in full. Coalesce queued changes
     /// before taking any subscription locks or waking a socket.
     pub(crate) fn run(
-        rx: mpsc::Receiver<Self>,
+        rx: mpsc::Receiver<Option<Self>>,
         buses: BTreeMap<String, Arc<SymbolBus>>,
         stop: crate::StopSignal,
     ) {
         while !stop.is_stopped() {
-            let first = match rx.recv_timeout(crate::StopSignal::POLL_INTERVAL) {
-                Ok(demand) => demand,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            };
+            let Ok(Some(first)) = rx.recv() else { return };
             let mut latest = BTreeMap::new();
-            for demand in std::iter::once(first).chain(rx.try_iter()) {
+            for message in std::iter::once(Some(first)).chain(rx.try_iter()) {
+                let Some(demand) = message else { return };
                 latest.insert(demand.key, (demand.symbols, demand.missing_listing));
             }
             for ((origin, id), (symbols, missing_listing)) in latest {
@@ -255,6 +252,20 @@ impl SymbolBus {
         &self.linked
     }
 
+    /// Synchronize notification with the empty check before each wait. A stop
+    /// between the check and the condvar wait must not leave a worker behind.
+    pub(crate) fn wake_on_stop(self: &Arc<Self>, stop: &crate::StopSignal) {
+        let weak = Arc::downgrade(self);
+        stop.on_stop(move || {
+            if let Some(bus) = weak.upgrade() {
+                drop(bus.pages.lock().expect("linked requests"));
+                bus.page_ready.notify_all();
+                drop(bus.nominations.lock().expect("lifecycle requests"));
+                bus.nominated.notify_all();
+            }
+        });
+    }
+
     /// A parent page can arrive on any REST lane. Extract its keys outside
     /// the lock and union them with requests received during the last fetch.
     pub(super) fn observe_page(&self, channel: &str, page: &serde_json::Value, cycle: u64) {
@@ -273,9 +284,7 @@ impl SymbolBus {
     pub(super) fn take_pages(&self, stop: &crate::StopSignal) -> super::PageKeys {
         let mut pending = self.pages.lock().expect("linked requests");
         while pending.0.is_empty() && !stop.is_stopped() {
-            (pending, _) = self.page_ready
-                .wait_timeout(pending, crate::StopSignal::POLL_INTERVAL)
-                .expect("linked request wait");
+            pending = self.page_ready.wait(pending).expect("linked request wait");
         }
         std::mem::take(&mut *pending)
     }
@@ -445,7 +454,7 @@ impl SymbolBus {
             };
             (queue, _) = self
                 .nominated
-                .wait_timeout(queue, left.min(crate::StopSignal::POLL_INTERVAL))
+                .wait_timeout(queue, left)
                 .expect("lifecycle wait");
         }
     }
@@ -724,6 +733,46 @@ mod tests {
         drop(send);
         let buses = BTreeMap::from([("kalshi".to_owned(), Arc::clone(bus))]);
         Demand::run(receive, buses, crate::StopSignal::new());
+    }
+
+    #[test]
+    fn stop_wakes_every_idle_acquisition_queue_and_late_registrations() {
+        let bus = Arc::new(SymbolBus::new());
+        let stop = crate::StopSignal::new();
+        bus.wake_on_stop(&stop);
+        let (send, receive) = mpsc::channel();
+        let finish = send.clone();
+        stop.on_stop(move || { let _ = finish.send(None); });
+        let started = std::sync::Barrier::new(5);
+        let until = std::time::Duration::from_secs(3600);
+        std::thread::scope(|scope| {
+            let demand = stop.clone();
+            let ready = &started;
+            scope.spawn(move || {
+                ready.wait();
+                Demand::run(receive, BTreeMap::new(), demand);
+            });
+            scope.spawn(|| {
+                started.wait();
+                assert!(bus.take_pages(&stop).0.is_empty());
+            });
+            scope.spawn(|| {
+                started.wait();
+                bus.wait_for_nominations(&stop, until);
+            });
+            scope.spawn(|| {
+                started.wait();
+                stop.sleep_interruptible(until);
+            });
+            started.wait();
+            stop.trigger("archive revoked");
+            stop.trigger("second stop");
+        });
+        assert!(send.send(None).is_err());
+        let (observed, late) = mpsc::channel();
+        stop.on_stop(move || observed.send(()).unwrap());
+        late.try_recv().unwrap();
+        assert_eq!(stop.reason().as_deref(), Some("archive revoked"));
     }
 
     #[test]

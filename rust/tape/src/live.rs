@@ -224,6 +224,7 @@ pub struct ArchiveLag {
 struct Publication {
     next: u64,
     revoked: bool,
+    failed: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 #[derive(Default)]
@@ -255,8 +256,25 @@ impl Progress {
     }
 
     fn revoke(&self) {
-        self.publication.lock().expect("archive prefix").revoked = true;
+        let listeners = {
+            let mut prefix = self.publication.lock().expect("archive prefix");
+            prefix.revoked = true;
+            std::mem::take(&mut prefix.failed)
+        };
         self.advanced.notify_all();
+        for wake in listeners {
+            wake();
+        }
+    }
+
+    fn on_failure(&self, wake: impl FnOnce() + Send + 'static) {
+        let mut prefix = self.publication.lock().expect("archive prefix");
+        if prefix.revoked {
+            drop(prefix);
+            wake();
+        } else {
+            prefix.failed.push(Box::new(wake));
+        }
     }
 
     fn sequenced(&self, stamp: Stamp) {
@@ -397,6 +415,10 @@ pub(crate) struct Hub {
     progress: Arc<Progress>,
 }
 impl Hub {
+    pub(crate) fn on_failure(&self, wake: impl FnOnce() + Send + 'static) {
+        self.progress.on_failure(wake);
+    }
+
     pub(crate) fn failed(&self) -> bool {
         self.lock().failed.load(Ordering::Acquire)
     }

@@ -1058,6 +1058,15 @@ impl TapeWriter {
     pub fn ingest(&self,stamp:crate::clock::Stamp,record:Record,class:StorageClass)->io::Result<std::sync::Arc<Envelope>>{
         self.live.as_ref().ok_or_else(||io::Error::other("no live sequencer"))?.ingest(stamp,record,class)
     }
+    /// Wake a recording client once if this live archive fails. A failure before
+    /// registration is signalled synchronously. The caller only signals its
+    /// consumers here. Reentering the sequencer from a failure would deadlock.
+    pub fn on_live_failure(&self, wake: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        let live = self.live.as_ref().ok_or_else(|| io::Error::other("no live sequencer"))?;
+        live.on_failure(wake);
+        Ok(())
+    }
+
     pub fn live_failed(&self)->bool{self.live.as_ref().is_some_and(|live|live.failed())}
     /// How far the disk is behind this writer's sequencer; `None` where no sequencer runs.
     pub fn archive_lag(&self)->Option<crate::live::ArchiveLag>{
@@ -3696,6 +3705,9 @@ mod tests {
         let dir = fresh_dir("publication-revoked");
         let writer = TapeWriter::open_live(&dir, TapeConfig::unbounded())?;
         let taps = [writer.tap(1)?, writer.tap(1)?];
+        let (failure, notifications) = std::sync::mpsc::channel();
+        let before = failure.clone();
+        writer.on_live_failure(move || before.send("observed").unwrap())?;
         let mut held = writer.inner.lock().expect("stall disk");
         let receipt = writer.ingest(now(), recorded_frame(Rolling), Rolling)?;
         // Force a real append refusal at the writer's recovery boundary.
@@ -3712,6 +3724,10 @@ mod tests {
         });
         assert!(writer.live_failed());
         assert!(taps[0].wait_archived(receipt.seq).is_err());
+        assert_eq!(notifications.recv().unwrap(), "observed");
+        writer.on_live_failure(move || failure.send("late").unwrap())?;
+        assert_eq!(notifications.try_recv().unwrap(), "late");
+        assert!(notifications.recv().is_err());
         drop(writer);
         fs::remove_dir_all(dir)
     }
