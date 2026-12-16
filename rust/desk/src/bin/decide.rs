@@ -86,7 +86,7 @@ use semantics::Meaning;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "decide live --ring RING --tape TAPE --report FILE [--standby SOCKET] [--state FILE] [--zstar-reads FILE]\n\
+const USAGE: &str = "decide wait --ring RING\ndecide live --ring RING --tape TAPE --report FILE [--standby SOCKET] [--state FILE] [--zstar-reads FILE]\n\
                      decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD] [--state FILE] [--zstar-reads FILE]\n\
                      decide learn --tape TAPE --state-out FILE [--state FILE] [--until RECORD]\n\
                      decide replay --tape TAPE [--state FILE]";
@@ -2542,11 +2542,11 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         .blob_store();
     // Start following publications before a potentially long checkpoint
     // restore. Authority still comes exclusively from recorded decisions.
-    let reactor = reaction::Handle::start(&tape, &ring)?;
-    let mut snapshot = reactor.snapshot(&ring)?;
-    let mut economic = EconomicState::default();
     let mut follower = Follower::attach(&ring, Replica::new(&tape, blobs.clone()))
         .map_err(|e| format!("ring: {e}"))?;
+    let reactor = reaction::Handle::start(&tape, &ring, follower.writer())?;
+    let mut snapshot = reactor.snapshot(&ring)?;
+    let mut economic = EconomicState::default();
     let mut tally = Tally::new(Meaning::subscribe(&tape)?)?;
     if state_path.exists() {
         let seed = load_seed_evidence(&state_path)?;
@@ -2705,6 +2705,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             Some(feed) => feed,
             None => market.insert(market::Feed::open(&ring, previous_market == Some(tally.first_ns))?),
         };
+        if market.source.run() != follower.writer() {
+            return Err("market and ledger publications belong to different runs".into());
+        }
         wake.pending |= market.drain(&mut follower, &mut tally)?;
         if submitter_idle && portfolio.searching.is_none() && standby.is_none() {
             attachment.maintain(&follower, &tally, market, &ledger)?;
@@ -3351,6 +3354,9 @@ fn main() -> ExitCode {
         Some((mode, rest)) => match options(rest) {
             Ok(fields) => match mode.as_str() {
                 "live" => live(fields),
+                "wait" => desk::startup::wait(fields, &[
+                    intake::Plane::Catalog, intake::Plane::Custody, intake::Plane::Market,
+                ]),
                 "shadow" => shadow(fields),
                 "learn" => learn(fields),
                 "replay" => replay(fields),

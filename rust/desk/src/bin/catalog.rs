@@ -114,7 +114,7 @@ impl Asked {
     }
 }
 
-const USAGE: &str = "catalog serve --tape DIR --ring FILE [--blob-dir DIR]";
+const USAGE: &str = "catalog serve --tape DIR --ring FILE [--blob-dir DIR]\ncatalog wait --ring FILE";
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
@@ -122,6 +122,7 @@ fn main() -> Result<(), String> {
     let rest: Vec<String> = args.collect();
     match command.as_deref() {
         Some("serve") => serve(&Serve::parse(&rest)?),
+        Some("wait") => desk::startup::wait(flags(&rest)?, &[intake::Plane::Catalog]),
         Some(other) => Err(format!("unknown command {other}: {USAGE}")),
         None => Err(USAGE.to_owned()),
     }

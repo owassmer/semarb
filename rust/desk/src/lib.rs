@@ -7,6 +7,7 @@ pub mod hot_path;
 pub mod markout;
 pub mod outcome;
 mod publication;
+pub mod startup;
 
 pub use proposer;
 

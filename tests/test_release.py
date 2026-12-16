@@ -243,13 +243,17 @@ def test_captures_threads_are_placed_by_role_on_captures_own_cores():
     assert "outside capture's plane" in release.PLACE
 
 
-def test_the_desk_waits_for_the_ring_instead_of_failing_on_it():
-    """decide follows a ring capture makes only once its fold holds the tape; its unit waits for
-    the ring's path to exist, with no start timeout, before decide runs."""
-    repo = Path(__file__).resolve().parent.parent
-    unit = (repo / "deploy/systemd/semarb-desk.service").read_text()
-    assert "ExecStartPre=/bin/sh -c 'while [ ! -e \"$$SEMARB_RING\" ]; do sleep 1; done'" in unit
-    assert "TimeoutStartSec=infinity" in unit
+def test_consumers_wait_for_publication_under_their_own_release():
+    """The binary that reads the mappings also checks their forms and run identity."""
+    for service, binary in (("catalog", "current/catalog"), ("desk", "decide/decide")):
+        unit = (ROOT / f"deploy/systemd/semarb-{service}.service").read_text().splitlines()
+        wait = f"ExecStartPre=/opt/semarb/{binary} wait --ring ${{SEMARB_RING}}"
+        assert [line for line in unit if line.startswith("ExecStartPre=")] == [wait]
+        assert "TimeoutStartSec=infinity" in unit
+        assert "Requires=semarb-capture.service" in unit
+        assert "After=semarb-capture.service" in unit
+        assert any(line.startswith(f"ExecStart=/opt/semarb/{binary} ") for line in unit)
+
 
 def test_stage_requires_gate_digests_without_building_again(monkeypatch):
     host = json.loads((ROOT / "deploy/hosts/ashburn.json").read_text())

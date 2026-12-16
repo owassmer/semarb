@@ -1612,16 +1612,10 @@ pub struct Follower {
 }
 
 impl Follower {
-    /// Attach to the ring at `path` and continue `replica` from it. The ring is read from the
-    /// oldest step it still holds: steps the replica already has are passed over, and if the
-    /// ring no longer holds the step the replica needs next, that is a gap. Where a chain states
-    /// the replica's history ([`Replica::chain`]), the first step it takes must continue it
-    /// ([`Stopped::Joined`]). A ring whose steps
-    /// are in forms this build does not read ([`forms`], [`Forms::reads`]) is refused, with the
-    /// type whose form differs.
-    pub fn attach(path: &Path, replica: Replica) -> io::Result<Follower> {
-        let ring = RingReader::open_retained(path)?;
-        let (theirs, full_observations, named): (Forms, bool, Option<String>) = decode_all(&ring.preamble())
+    /// The reader and writer must agree on the plane and all step forms at
+    /// startup and again when the service opens its actual cursor.
+    fn publication(path: &Path, preamble: &[u8]) -> io::Result<(Option<codec::Plane>, bool)> {
+        let (theirs, full_observations, named): (Forms, bool, Option<String>) = decode_all(preamble)
             .map_err(|malformed| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1637,10 +1631,43 @@ impl Follower {
                 )
             })?),
         };
+        forms().reads(&theirs).map_err(|why| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the ring {} carries steps in forms this build does not read: {why}", path.display()),
+            )
+        })?;
+        Ok((plane, full_observations))
+    }
+
+    /// A completed or abandoned ring file has no live writer. Do not attach a
+    /// replica to its mutable cursor while waiting for a replacement.
+    pub fn live_writer(path: &Path, expected: codec::Plane) -> io::Result<Option<u64>> {
+        let Some((writer, bytes)) = RingReader::live_preamble(path)? else {
+            return Ok(None);
+        };
+        let (plane, full) = Self::publication(path, &bytes)?;
+        if plane != Some(expected) || full {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("wrong capture plane at {}", path.display())));
+        }
+        Ok(Some(writer))
+    }
+
+    /// Attach to the ring at `path` and continue `replica` from it. The ring is read from the
+    /// oldest step it still holds: steps the replica already has are passed over, and if the
+    /// ring no longer holds the step the replica needs next, that is a gap. Where a chain states
+    /// the replica's history ([`Replica::chain`]), the first step it takes must continue it
+    /// ([`Stopped::Joined`]). A ring whose steps
+    /// are in forms this build does not read ([`forms`], [`Forms::reads`]) is refused, with the
+    /// type whose form differs.
+    pub fn attach(path: &Path, replica: Replica) -> io::Result<Follower> {
+        let ring = RingReader::open_retained(path)?;
+        let (plane, full_observations) = Self::publication(path, &ring.preamble())?;
         // A replica keeps what its publisher's state keeps, or the same steps reach another state.
         if replica.folded.view.is_custody_only() != matches!(plane, Some(codec::Plane::Custody)) {
-            let publishes = match &named {
-                Some(name) => format!("the {name} plane's"),
+            let publishes = match plane {
+                Some(plane) => format!("the {} plane's", crate::ops::plane_name(plane)),
                 None => "the whole exact state's".to_owned(),
             };
             let keeps = if replica.folded.view.is_custody_only() { "custody's state" } else { "a whole state" };
@@ -1649,12 +1676,6 @@ impl Follower {
                 format!("the ring {} publishes {publishes} steps, and this replica keeps {keeps}", path.display()),
             ));
         }
-        forms().reads(&theirs).map_err(|why| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("the ring {} carries steps in forms this build does not read: {why}", path.display()),
-            )
-        })?;
         let gap = gap_by_numbers(&replica, ring.cut());
         Ok(Follower {
             ring,

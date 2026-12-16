@@ -321,7 +321,8 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         wall_ns: stamp.wall_ns + quiet,
     };
     market.apply_delivery(2, later, &sibling, false, None, state);
-    let handle = Handle::start(&dir, &ring).unwrap();
+    assert!(Handle::start(&dir, &ring, start ^ 1).is_err());
+    let handle = Handle::start(&dir, &ring, start).unwrap();
     let mut snapshot = handle.snapshot(&ring).unwrap();
     let version = Sha256::digest(recorded).into();
     let age = crate::validity_ns(!passive);

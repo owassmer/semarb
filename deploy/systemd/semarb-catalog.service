@@ -1,4 +1,4 @@
-# Read the exact ring and its verified history. The catalog socket answers
+# Read the catalog ring and its verified history. The catalog socket answers
 # each pin only when that same prefix covers the requested receipt.
 [Unit]
 Description=SemArb catalog plane on the operating tape
@@ -14,7 +14,9 @@ MemoryMax=25%
 OOMScoreAdjust=500
 UMask=0077
 EnvironmentFile=/data/operating/config/capture.env
-ExecStartPre=/bin/sh -c 'while [ ! -e "$$SEMARB_RING" ]; do sleep 1; done'
+# A catalog can serve while custody is still restoring its own checkpoint.
+TimeoutStartSec=infinity
+ExecStartPre=/opt/semarb/current/catalog wait --ring ${SEMARB_RING}
 ExecStart=/opt/semarb/current/catalog serve --tape ${SEMARB_TAPE} --ring ${SEMARB_RING}
 Restart=on-failure
 RestartSec=10s

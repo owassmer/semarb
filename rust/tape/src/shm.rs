@@ -176,6 +176,9 @@ fn sleep_until_changed(word: &AtomicU32, seen: u32) {
 /// The one writer of a ring.
 pub struct RingWriter {
     map: Map,
+    /// Held exclusively from before publication until this writer exits. Readers
+    /// of a completed run may still inspect its recorded steps after that.
+    _lifetime: File,
     /// Where the records' region starts in the file.
     start: usize,
     capacity: u64,
@@ -205,9 +208,11 @@ impl RingWriter {
             .read(true)
             .write(true)
             .create(true)
-            .truncate(true)
+            .truncate(false)
             .mode(0o600)
             .open(&staging)?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+        file.set_len(0)?;
         let start = region_start(to_u64(preamble.len()))?;
         let len = to_u64(start)
             .checked_add(capacity)
@@ -230,6 +235,7 @@ impl RingWriter {
         std::fs::rename(&staging, path)?;
         Ok(Self {
             map,
+            _lifetime: file,
             start,
             capacity,
             head: 0,
@@ -411,14 +417,36 @@ impl RingReader {
         }
     }
 
+    /// Inspect the immutable header while starting a live service. A writer
+    /// killed halfway through publishing can leave an odd sequence word on
+    /// disk forever. Do not read the mutable cursors to identify its run.
+    pub fn live_preamble(path: &Path) -> io::Result<Option<(u64, Vec<u8>)>> {
+        let file = File::open(path)?;
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockShared) {
+            Ok(()) => Ok(None),
+            Err(rustix::io::Errno::AGAIN) => {
+                let header = Self::header(&file)?;
+                Ok(Some((header.writer(), header.preamble())))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Attach at the present: the first record delivered is the next one published.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new().read(true).open(path)?;
+        let mut reader = Self::header(&File::open(path)?)?;
+        let (head, next) = reader.published();
+        reader.pos = head;
+        reader.expect = next;
+        Ok(reader)
+    }
+
+    fn header(file: &File) -> io::Result<Self> {
         let len = to_usize(file.metadata()?.len())?;
         if len <= HEADER {
             return Err(invalid("not a ring"));
         }
-        let map = Map::of(&file, len, false)?;
+        let map = Map::of(file, len, false)?;
         if map.atomic_u64(H_MAGIC).load(Ordering::Acquire) != MAGIC {
             return Err(invalid("not a ring"));
         }
@@ -429,7 +457,7 @@ impl RingReader {
             return Err(invalid("ring size differs from its header"));
         }
         let writer = map.atomic_u64(H_WRITER).load(Ordering::Acquire);
-        let mut reader = Self {
+        Ok(Self {
             map,
             start,
             preamble: to_usize(preamble)?,
@@ -438,11 +466,7 @@ impl RingReader {
             pos: 0,
             expect: 0,
             passed: 0,
-        };
-        let (head, next) = reader.published();
-        reader.pos = head;
-        reader.expect = next;
-        Ok(reader)
+        })
     }
 
     /// The writer's run identity, as given to [`RingWriter::create`].
@@ -605,6 +629,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
         dir.join("bus.ring")
+    }
+
+    #[test]
+    fn startup_ignores_an_abandoned_writer_even_mid_publication() -> io::Result<()> {
+        let path = scratch("lifetime");
+        let publisher = RingWriter::create(&path, 4096, 7, 100, b"first")?;
+        let reader = RingReader::open(&path)?;
+        assert_eq!(RingReader::live_preamble(&path)?, Some((7, b"first".to_vec())));
+        publisher.map.atomic_u64(H_LOCK).store(1, Ordering::Release);
+        drop(publisher);
+        assert_eq!(RingReader::live_preamble(&path)?, None);
+        let replacement = RingWriter::create(&path, 4096, 8, 100, b"second")?;
+        assert_eq!(reader.writer(), 7);
+        assert_eq!(RingReader::live_preamble(&path)?, Some((8, b"second".to_vec())));
+        drop(replacement);
+        assert_eq!(RingReader::live_preamble(&path)?, None);
+        assert_eq!(RingReader::open(&path)?.writer(), 8);
+        std::fs::remove_dir_all(path.parent().expect("scratch directory"))
     }
 
     #[test]

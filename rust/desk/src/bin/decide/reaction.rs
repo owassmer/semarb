@@ -492,12 +492,12 @@ pub(super) struct Handle {
 }
 
 impl Handle {
-    pub(super) fn start(tape: &Path, ring: &Path) -> Result<Self, String> {
+    pub(super) fn start(tape: &Path, ring: &Path, writer: u64) -> Result<Self, String> {
         let cells = CellsReader::open(&ring.with_extension("cells")).map_err(|e| e.to_string())?;
         let feed =
             ChangesReader::open(&ring.with_extension("changes")).map_err(|e| e.to_string())?;
-        if cells.run() != feed.run() {
-            return Err("feed and cell writer disagree".into());
+        if cells.run() != writer || feed.run() != writer {
+            return Err("ledger, feed and cell writers disagree".into());
         }
         // The strategy, submitter and all their children inherit the reduced
         // mask. The reader acknowledges its own mask before the first plan.

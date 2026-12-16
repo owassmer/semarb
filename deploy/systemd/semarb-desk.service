@@ -7,7 +7,7 @@
 # decide runs from a link of its own (/opt/semarb/decide), which a release points with
 # /opt/semarb/current and `release.py desk` points alone, so a release that changes only decide
 # restarts only this unit; capture and its tape go on. A decide that cannot read the running
-# capture's ring (its steps in other forms) refuses it at once, and `desk` switches back.
+# capture's publications refuses it at once, and `desk` switches back.
 #
 # It holds no venue key: capture writes and prices every order's wire and admits it at the
 # custody boundary under the word. A decision is a pure function of the tape up to its cut, so
@@ -29,11 +29,10 @@ MemoryMax=30%
 OOMScoreAdjust=900
 UMask=0077
 EnvironmentFile=/data/operating/config/capture.env
-# decide follows capture's ring, which capture makes only once its fold holds the tape (after a
-# restore from the ops store, seconds to minutes after it starts). Until the ring exists decide
-# waits for it, instead of failing and being restarted.
+# Follow the catalog and custody rings once both and the market mappings belong
+# to one capture run. The wait exits on publication, shutdown or a read error.
 TimeoutStartSec=infinity
-ExecStartPre=/bin/sh -c 'while [ ! -e "$$SEMARB_RING" ]; do sleep 1; done'
+ExecStartPre=/opt/semarb/decide/decide wait --ring ${SEMARB_RING}
 ExecStart=/opt/semarb/decide/decide live --ring ${SEMARB_RING} --tape ${SEMARB_TAPE} --report /data/operating/desk-decisions.jsonl
 NotifyAccess=all
 ExecReload=/usr/bin/python3 -IS /opt/semarb/decide/handoff.py %n ${MAINPID} /opt/semarb/decide/decide ${SEMARB_TAPE} ${SEMARB_RING} /data/operating/desk-decisions.jsonl
