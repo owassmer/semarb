@@ -2470,3 +2470,70 @@ fn governing_conflict_and_late_authority_change_the_fixing_without_a_quote() -> 
     }
     Ok(())
 }
+
+/// The native fixture is document_reader output on the archived issuer's
+/// BTC terms (GOVERNING[0]) and a second, abstaining retained source.
+#[test]
+fn native_document_links_bind_only_the_retained_edition_and_replay() -> Result<(), String> {
+    use reading::semantic::{native, publication::Publication};
+    use sha2::{Digest, Sha256};
+    use std::{path::Path, sync::Arc};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native");
+    let manifest = root.join("manifest.json");
+    let build = |pin: Option<&Path>| native::open("system-one test", Arc::new(|_| Err("inline archive".into())), pin);
+    let mut one = build(Some(&manifest))?;
+    let mut replay = build(Some(&manifest))?;
+    let mut bare = build(None)?;
+    assert_eq!(one.document_pin(), Some(Sha256::digest(include_bytes!("../fixtures/native/manifest.json")).into()));
+    assert_eq!(bare.document_pin(), None);
+    assert!(build(Some(&root.join("absent"))).is_err());
+    let (mut view, _) = folded_on(&[]);
+    let mut fixture: Value = serde_json::from_str(LADDER).unwrap();
+    // Isolate a single contract for the source-conflict intervention.
+    let market = markets(&fixture)[0].clone();
+    fixture["events_settled"]["events"][0]["markets"] = json!([market]);
+    let series = serde_json::to_vec(&fixture["series"]).unwrap();
+    let event = serde_json::to_vec(&fixture["events_settled"]).unwrap();
+    let (mut second, _) = folded_on(&[]);
+    let (mut plain, _) = folded_on(&[]);
+    for (v, reader) in [(&mut view, &mut one), (&mut second, &mut replay), (&mut plain, &mut bare)] {
+        frame(v, reader, "kalshi", "rest/series", &series);
+    }
+    let mut published = Publication::start(&mut one)?;
+    for (url, body) in GOVERNING {
+        let doc = governing_record(url, body);
+        for (v, reader) in [(&mut view, &mut one), (&mut second, &mut replay), (&mut plain, &mut bare)] {
+            frame(v, reader, "issuer", "http/governing", &doc);
+        }
+        published.update(&mut one)?;
+        same_relation(published.snapshot(), &replay.lowered()?)?;
+    }
+    for (v, reader) in [(&mut view, &mut one), (&mut second, &mut replay), (&mut plain, &mut bare)] {
+        frame(v, reader, "kalshi", "rest/events_settled", &event);
+    }
+    published.update(&mut one)?;
+    same_relation(published.snapshot(), &replay.lowered()?)?;
+    let baseline = bare.lowered()?;
+    let after = published.snapshot();
+    let row = after.claims.first().ok_or("no lowered reading")?;
+    let evidence: Vec<_> = one.document_evidence(&row.claim).collect();
+    assert_eq!(evidence.len(), 5);
+    assert_eq!(bare.document_evidence(&row.claim).count(), 0);
+    for e in &evidence {
+        assert_eq!(e.document.as_slice(), view::source::sha256_digest(GOVERNING[0].1).bytes());
+        assert!(e.operands().iter().all(|s| !s.is_empty()));
+        eprintln!("native {:?} {} {:?}", e.operands()[0],e.relation,e.operands()[1]);
+    }
+    let old = baseline.claims.iter().find(|c| c.claim == row.claim).unwrap();
+    assert_ne!(old.edge, row.edge);
+    assert!(old.basis == row.basis && old.programs == row.programs);
+    assert!(baseline.factors == after.factors);
+    let (url,_) = GOVERNING[0];
+    let dispute = governing_record(url,GOVERNING[1].1);
+    frame(&mut view,&mut one,"issuer","http/governing",&dispute);
+    assert_eq!(one.document_evidence(&row.claim).count(),0);
+    assert!(published.profile()["producer"]["sources"]["proposals"] == 5);
+    published.update(&mut one)?;
+    assert!(published.profile()["producer"]["document_bindings"]["invalidated"].as_u64().unwrap()>0);
+    Ok(())
+}

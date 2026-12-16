@@ -72,6 +72,7 @@ use crate::semantic::egraph::{
 use crate::semantic::execution::{derive_supervision, CandidateInterpretation, ObservedHistory};
 use crate::semantic::family::{Families, FamilyDelta, Member, TemplateChange, ALIGNMENT_CELLS};
 use crate::semantic::graph::{ByteSpan, GraphChoice, TypedEdge};
+use crate::semantic::native::{DocumentEvidence, Index, Proposals};
 use crate::semantic::observed::{Observed, ObservedCensus};
 use crate::source_text::{PassageText, SourceText};
 
@@ -904,6 +905,7 @@ struct Binding {
     declared: Option<(Program, WallAuthority)>,
     /// Every page of each governing document it names that the view holds: layer and text.
     governing: Vec<(String, Arc<str>)>,
+    documents: Proposals,
     /// The latest record its declaration and governing documents were stated at.
     evidence: Mag,
     /// What it pays as a function of the legs it declares, where it declares any and its terms
@@ -1456,6 +1458,7 @@ pub struct SystemOne {
     /// The pages of each governing document version the view holds, by digest: each page's
     /// layer name and text.
     pages: BTreeMap<[u8; 32], Vec<(String, Arc<str>)>>,
+    pub(super) documents: Index,
     /// Failures are scoped to one digest and retried on its next publication.
     unreadable_governing: BTreeMap<[u8; 32], String>,
     /// The tape's blob read, for the governing bodies the view retains by digest.
@@ -1681,6 +1684,7 @@ impl SystemOne {
             applicable: BTreeMap::new(),
             programs: Programs::default(),
             pages: BTreeMap::new(),
+            documents: Index::default(),
             unreadable_governing: BTreeMap::new(),
             bodies: None,
             naming: BTreeMap::new(),
@@ -1793,6 +1797,15 @@ impl SystemOne {
     /// the settlements came.
     pub fn take_lessons(&mut self) -> Vec<Lesson> {
         std::mem::take(&mut self.lessons)
+    }
+
+    pub fn document_pin(&self) -> Option<[u8; 32]> {
+        self.documents.pin
+    }
+
+    pub fn document_evidence(&self, claim: &ClaimKey) -> impl Iterator<Item = &DocumentEvidence> {
+        self.listings.get(claim).into_iter()
+            .flat_map(|listed| &listed.binding.documents).flat_map(|doc| doc.iter())
     }
 
     pub fn graph(&self) -> &CredalEGraph {
@@ -2200,7 +2213,7 @@ impl SystemOne {
     /// The text pages of every governing document a listing names whose bytes the view holds,
     /// each a layer named by its text's digest. A document whose bytes yield no text is counted
     /// by why.
-    fn governing_pages(&mut self, view: &View, read: &Read) -> Vec<(String, Arc<str>)> {
+    fn governing_pages(&mut self, view: &View, read: &Read, proposals: &mut Proposals) -> Result<Vec<(String, Arc<str>)>, String> {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         for (registry, code) in &read.sources {
@@ -2237,11 +2250,14 @@ impl SystemOne {
                     Err(why) => Err(why.clone()),
                 };
                 let pages = match read {
-                    Ok(text) => (1..=text.page_count())
+                    Ok(text) => {
+                        self.documents.verify(key, &text)?;
+                        (1..=text.page_count())
                         .filter_map(|n| text.page(n))
                         .filter(|page| !page.trim().is_empty())
                         .map(|page| (digest(page.as_bytes()), Arc::from(page)))
-                        .collect(),
+                        .collect()
+                    }
                     Err(why) => {
                         self.unreadable_governing.insert(key, why);
                         continue;
@@ -2249,13 +2265,25 @@ impl SystemOne {
                 };
                 self.pages.insert(key, pages);
             }
+            if let Some(rows) = self.documents.bound.get(&key) {
+                if !rows.is_empty() && !proposals.iter().any(|p| Arc::ptr_eq(p, rows)) {
+                    proposals.push(rows.clone());
+                }
+            }
             for page in self.pages.get(&key).into_iter().flatten() {
                 if seen.insert(page.0.clone()) {
                     out.push(page.clone());
                 }
             }
         }
-        out
+        // Keep the original page. Add each distinct, positively attached
+        // verbatim clause as a program context and a reproducible lesson layer.
+        for row in proposals.iter().flat_map(|rows| rows.iter()) {
+            if seen.insert(row.citation.clone()) {
+                out.push((row.citation.clone(), row.text.clone()));
+            }
+        }
+        Ok(out)
     }
 
     /// A construction's programs went from `before` to `after`: keep its issuer's distinct
@@ -2583,7 +2611,20 @@ impl SystemOne {
 
     fn bind(&mut self, view: &View, listing: &Listing, read: &Read) -> Result<Binding, String> {
         let claim = &read.claim;
-        let governing = self.governing_pages(view, read);
+        let mut documents = Vec::new();
+        let governing = self.governing_pages(view, read, &mut documents)?;
+        if self.documents.pin.is_some() {
+            let previous = self.listings.get(claim).map(|l| &l.binding.documents);
+            let work = &mut self.documents.work;
+            work.visited += 1;
+            if previous == Some(&documents) {
+                work.reused += 1;
+                work.unchanged += 1;
+            } else {
+                work.invalidated += usize::from(previous.is_some());
+                work.recomputed += 1;
+            }
+        }
         let mut evidence = listing.records.iter().max_by(|a, b| by_mag(a, b))
             .ok_or("a listing the view holds by no record")?.clone();
         let settlement = self.compiler.compile_tracking(view, listing, &mut |version| {
@@ -2647,7 +2688,7 @@ impl SystemOne {
             }),
             Err(_) => None,
         };
-        Ok(Binding { declared, fixing, combination, governing, evidence })
+        Ok(Binding { declared, fixing, combination, governing, documents, evidence })
     }
 
     fn rebind(&mut self, claim: &ClaimKey, binding: Binding) -> Result<(), String> {
@@ -2714,7 +2755,7 @@ impl SystemOne {
                     .ok_or("a listing read that the view does not hold")?;
                 let binding = self.bind(view, &listing, &read)?;
                 if self.listings.get(claim).is_some_and(|old| {
-                    old.read == read && old.written == written
+                    old.read == read && old.written == written && old.binding.documents == binding.documents
                         && old.binding.combination.is_some() == binding.combination.is_some()
                 }) {
                     return self.rebind(claim, binding);
@@ -2810,14 +2851,30 @@ impl SystemOne {
         if let Some((read, written, listing, binding)) = fresh {
             set_reason(&mut self.unread, &mut self.decision.unread, claim, None);
             let construction = read.construction(&written);
-            self.observed.listed(
-                claim,
-                &read.pool,
-                &construction,
-                &read.text,
-                &read.numerals,
-                &listing,
-            );
+            // Only operands from a currently retained, cited edition enter
+            // the search. They propose series names and whole window lengths.
+            // Exact publisher samples, trial matches and disagreement counts
+            // still determine whether a fixing can be used. Declared terms
+            // retain their own authority.
+            if binding.documents.is_empty() {
+                self.observed.listed(claim, &read.pool, &construction, &read.text, &read.numerals, &listing);
+            } else {
+                let mut text = read.text.clone();
+                let mut numerals = read.numerals.clone();
+                let mut seen = BTreeSet::new();
+                for operand in binding.documents.iter().flat_map(|doc| doc.iter()).flat_map(DocumentEvidence::operands) {
+                    if !seen.insert(operand) { continue; }
+                    text.push('\n');
+                    let start = text.len();
+                    text.push_str(operand);
+                    for t in tokens(operand).into_iter().filter(|t| t.numeric) {
+                        if let Some(q) = operand.get(t.span.clone()).and_then(quantity) {
+                            numerals.push((q, start+t.span.start..start+t.span.end));
+                        }
+                    }
+                }
+                self.observed.listed(claim, &read.pool, &construction, &text, &numerals, &listing);
+            }
             self.pools
                 .entry(read.pool.clone())
                 .or_default()
@@ -3784,6 +3841,14 @@ impl SystemOne {
         }
         let coords = listed.read.coords(&listed.written)?;
         let undetermined = listed.determined.is_none();
+        let citation = (!listed.binding.documents.is_empty()).then(|| {
+            let mut h = Sha256::new();
+            for doc in &listed.binding.documents {
+                h.update(doc[0].model);
+                h.update(doc[0].document);
+            }
+            hex(&h.finalize().into())
+        });
         let (weights, weigher, weighed) = self.weights(claim, &programs)?;
         self.reading_kind.insert(claim.clone(), (tick_zero, weighed));
         if tick_zero && undetermined {
@@ -3791,7 +3856,10 @@ impl SystemOne {
         }
         let id = |what: &str| format!("{what} {} {}", claim.registry, claim.code);
         edges.push(HyperEdge {
-            id: id("reading"),
+            id: match citation {
+                Some(hash) => format!("{} native {hash}", id("reading")),
+                None => id("reading"),
+            },
             stratum: Stratum::NormativeConsequence,
             kind: HyperEdgeKind::NormativeReading {
                 claim: claim.clone(),

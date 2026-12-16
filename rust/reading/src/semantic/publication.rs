@@ -263,6 +263,8 @@ pub struct Publication {
 struct Production {
     receipts: usize,
     declarations: Work,
+    documents: Work,
+    coverage: [usize; 4],
     constructions: Work,
     text_keys: Work,
     mentions: Work,
@@ -275,6 +277,8 @@ impl Production {
         Self {
             receipts: one.receipts,
             declarations: one.declarations,
+            documents: one.documents.work,
+            coverage: [one.documents.bound.len(), one.documents.missing, one.documents.abstained, one.documents.proposed],
             constructions: one.construction_search,
             text_keys: one.text_keys,
             mentions: one.observed.mention_work,
@@ -293,6 +297,8 @@ impl Publication {
         let producer = self.producer.as_ref().map(|p| serde_json::json!({
             "receipts": p.receipts,
             "declarations": p.declarations.report(),
+            "document_bindings": p.documents.report(),
+            "sources": {"verified":p.coverage[0],"missing":p.coverage[1],"abstained":p.coverage[2],"proposals":p.coverage[3]},
             "construction_rebuilds": p.constructions.report(),
             "text_keys": p.text_keys.report(),
             "token_mentions": p.mentions.report(),
