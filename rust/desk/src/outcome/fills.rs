@@ -818,7 +818,8 @@ mod tests {
         let bounds = |rows: &FillLaws| rows.iter().map(|law| match law {
             Law::Event { lower, .. } => (None, lower.clone()),
             Law::ConditionalFill { positive, lower, .. } => (Some(*positive), lower.clone()),
-            _ => panic!("unexpected take law"),
+            Law::World { .. } | Law::Rows { .. } | Law::Combination { .. }
+            | Law::Contact { .. } | Law::Accrual(_) => panic!("unexpected take law"),
         }).collect::<Vec<_>>();
         let mut fills = Fills::default();
         let mut cache = FillIndex::default();
