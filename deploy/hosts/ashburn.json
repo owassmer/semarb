@@ -65,6 +65,7 @@
   "trees": {
     "rows/sources": "rows/sources",
     "rows/evidence": "rows/evidence",
+    "system-one": "deploy/system-one",
     "systemd": "deploy/systemd"
   },
   "bus": {

@@ -286,6 +286,8 @@ if former_tape is not None:
     if timed_units:
         sh('systemctl', 'stop', *timed_units)
 tape.mkdir()
+# A tape keeps its exact reader edition across restarts and upgrades.
+shutil.copytree(release / 'system-one', tape / 'system-one')
 ring = f"/dev/shm/semarb-{tape.name}.ring"
 bus = f"{ring}={host['bus']['bytes']}"
 mandate_path = config / 'mandate.json'

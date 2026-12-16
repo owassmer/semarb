@@ -342,6 +342,24 @@ def archive_manifest(tape, bucket):
         files.append({'name': path.name[:-len('.receipt')], 'uri': receipt['uri'],
                       'bytes': int(receipt['bytes']), 'sha256': receipt['sha256'],
                       'generation': receipt['generation']})
+    # A fresh tape's reader edition is immutable. Preserve it with the closed
+    # tape so reconstruction is independent of the currently deployed release.
+    documents = tape / 'system-one'
+    if documents.exists():
+        index = documents / 'manifest.json'
+        shards = set(json.loads(index.read_bytes())['shards'].values())
+        for item in sorted(shards):
+            if len(item) != 64 or not set(item) <= HEX:
+                raise ValueError('invalid native document digest')
+        for item in [*sorted(shards), index.name]:
+            name = f'system-one/{item}'
+            with (documents / item).open('rb') as f:
+                sha, md5, size = digests(f)
+                if item != index.name and item != sha:
+                    raise ValueError(f'invalid reader shard {item}')
+                stored = bucket.store(name, f, md5, size, create_only=True)
+            files.append({'name': name, 'uri': f'gs://{bucket.bucket}/{bucket.name(name)}',
+                          'bytes': size, 'sha256': sha, 'generation': str(stored['generation'])})
     blobs, _ = archived_blobs(tape)
     content = (json.dumps({'tape': tape.name, 'files': files, 'blobs': sorted(blobs)}, indent=1)
                + '\n').encode()
