@@ -68,12 +68,13 @@ impl Read for Reader<'_> {
         }
         let Some(digest) = self.pages.next() else { return Ok(0) };
         let len = self.store.path_for(digest).metadata()?.len();
-        if len == 0 || len > PAGE as u64 {
+        let count = usize::try_from(len).map_err(io::Error::other)?;
+        if count == 0 || count > PAGE {
             return Err(io::Error::other("invalid attachment page length"));
         }
         let mut blob = self.store.reader(*digest, len)?;
         let bytes = self.page.get_mut();
-        bytes.resize(len as usize, 0);
+        bytes.resize(count, 0);
         blob.read_exact(bytes)?;
         blob.finish()?;
         self.page.set_position(0);

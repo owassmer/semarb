@@ -47,6 +47,8 @@ pub struct Book {
     pub one: SystemOne,
     kept: Publication,
     published: u64,
+    // Empty receipt steps can move the publication without changing a clause.
+    revision: u64,
     // A clause last changed after a client's cut iff at least one of its
     // changes is in the interval. This also holds for withdrawn clauses.
     latest: BTreeMap<ClauseId, u64>,
@@ -69,6 +71,7 @@ impl Book {
             one,
             kept,
             published: 0,
+            revision: 0,
             latest: BTreeMap::new(),
             by_cut: BTreeMap::new(),
         })
@@ -108,6 +111,7 @@ impl Book {
         if self.published < cut {
             let changed = self.kept.update(&mut self.one)?;
             for clause in changed {
+                self.revision = cut;
                 if let Some(old) = self.latest.insert(clause.clone(), cut) {
                     if let Some(set) = self.by_cut.get_mut(&old) {
                         set.remove(&clause);
@@ -121,11 +125,7 @@ impl Book {
             self.published = cut;
             self.chain = Some(chain);
         }
-        let revision = match self.by_cut.last_key_value() {
-            Some((&at, _)) => at,
-            None => 0,
-        };
-        let cursor = self.cursor(cut, chain, revision);
+        let cursor = self.cursor(cut, chain, self.revision);
         let form = wire::form();
         let census = wire::census_bytes(self.one.decision_census());
         match request {
