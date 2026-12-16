@@ -47,29 +47,55 @@ struct Rule {
     publications: Vec<Option<u64>>,
 }
 
-fn active_rules(view: &Folded, at: &UtcInstant, deadlines: &mut Deadlines) -> BTreeMap<String, Vec<Rule>> {
-    let mut rules = BTreeMap::<String, Vec<Rule>>::new();
-    for term in view.all_structural_venue_terms() {
-        if matches!(term.rule, VenueTermRule::ContractSpec(_) | VenueTermRule::TradingClose { .. }
-            | VenueTermRule::CapitalEnvironment(_))
-        {
+/// The maximal interval containing the issuance instant on which the
+/// active structural terms are unchanged. Both clock directions matter.
+#[derive(Default)]
+struct Schedule {
+    from: Option<UtcInstant>,
+    until: Option<UtcInstant>,
+    sources: BTreeSet<Key>,
+    rules: Vec<Rule>,
+    exchange: bool,
+}
+
+impl Schedule {
+    fn contains(&self, now: &UtcInstant) -> bool {
+        self.from.as_ref().is_none_or(|t| now.starts_at_or_after(t))
+            && self.until.as_ref().is_none_or(|t| !now.starts_at_or_after(t))
+    }
+
+    fn read(view: &Folded, origin: &str, now: &UtcInstant) -> Self {
+        let mut schedule = Self::default();
+        for term in view.structural_venue_terms_for(origin) {
+            let contract = matches!(term.rule, VenueTermRule::ContractSpec(_) | VenueTermRule::TradingClose { .. });
+            if !contract && !matches!(term.rule, VenueTermRule::CapitalEnvironment(_)) {
+                continue;
+            }
             for time in term.effective_from.iter().chain(&term.effective_until) {
-                deadlines.boundary(at, time);
+                if now.starts_at_or_after(time) {
+                    if schedule.from.as_ref().is_none_or(|past| time.starts_at_or_after(past)) {
+                        schedule.from = Some(time.clone());
+                    }
+                } else if schedule.until.as_ref().is_none_or(|next| next.starts_at_or_after(time)) {
+                    schedule.until = Some(time.clone());
+                }
+            }
+            if contract && view::terms::is_term_active_at(term, now) {
+                schedule.exchange |= matches!(&term.rule,
+                    VenueTermRule::ContractSpec(spec) if spec.exchange.is_some());
+                let publications = term.contract_citations().map(|citation| {
+                    schedule.sources.insert(scoped_key(citation.version.source.id()));
+                    view.term_publication(citation).map(|row| row.observed_cut)
+                }).collect();
+                schedule.rules.push(Rule {
+                    records: view.venue_term_records(origin, &term.id).to_vec(),
+                    publications,
+                    term: term.clone(),
+                });
             }
         }
-        if matches!(term.rule, VenueTermRule::ContractSpec(_) | VenueTermRule::TradingClose { .. })
-            && view::terms::is_term_active_at(term, at)
-        {
-            rules.entry(term.origin.clone()).or_default().push(Rule {
-                records: view.venue_term_records(&term.origin, &term.id).to_vec(),
-                publications: term.contract_citations().map(|c| {
-                    view.term_publication(c).map(|r| r.observed_cut)
-                }).collect(),
-                term: term.clone(),
-            });
-        }
+        schedule
     }
-    rules
 }
 
 struct Binding {
@@ -85,7 +111,7 @@ pub struct BankrollIndex {
     cut: Option<u64>,
     numeraire: Option<Key>,
     origins: BTreeSet<String>,
-    rules: BTreeMap<String, Vec<Rule>>,
+    schedules: BTreeMap<String, Schedule>,
     pending: BTreeSet<usize>,
     bindings: BTreeMap<usize, Binding>,
     readers: BTreeMap<Key, BTreeSet<usize>>,
@@ -130,24 +156,45 @@ impl BankrollIndex {
             .filter(|(_, _, asset)| *asset != numeraire)
             .map(|(origin, _, _)| origin.clone()).collect::<BTreeSet<_>>();
         let mut deadlines = Deadlines::default();
-        let rules = active_rules(view, now, &mut deadlines);
+        let mut refresh = BTreeSet::new();
         let changes = self.cut.and_then(|first| view.changed_declarations_since(first));
         let rebase = changes.is_none() || self.numeraire.as_ref() != Some(&numeraire);
         let mut rebind = BTreeSet::<usize>::new();
         if rebase {
             *self = Self::default();
+            refresh.extend(view.all_structural_venue_terms().map(|term| term.origin.clone()));
         } else if let Some(keys) = changes {
+            let first = self.cut.expect("retained declaration frontier");
+            refresh.extend(view.changed_contract_origins_since(first).expect("same frontier").cloned());
+            for (origin, schedule) in &self.schedules {
+                if !schedule.contains(now) {
+                    refresh.insert(origin.clone());
+                }
+            }
             for key in keys {
+                for (origin, schedule) in &self.schedules {
+                    if schedule.sources.contains(key) {
+                        refresh.insert(origin.clone());
+                    }
+                }
                 if let Some(slots) = self.readers.get(key) {
                     rebind.extend(slots);
                 }
             }
         }
-        let exchanges: Vec<_> = rules.iter().filter_map(|(origin, rules)| {
-            rules.iter().any(|rule| matches!(&rule.term.rule,
-                VenueTermRule::ContractSpec(spec) if spec.exchange.is_some()))
-                .then_some(origin.clone())
-        }).collect();
+        let mut changed = BTreeSet::new();
+        for origin in refresh {
+            let next = Schedule::read(view, &origin, now);
+            if self.schedules.get(&origin).is_none_or(|old| old.rules != next.rules) {
+                changed.insert(origin.clone());
+            }
+            self.schedules.insert(origin, next);
+        }
+        for end in self.schedules.values().filter_map(|schedule| schedule.until.as_ref()) {
+            deadlines.boundary(now, end);
+        }
+        let exchanges: Vec<_> = self.schedules.iter().filter(|(_, schedule)| schedule.exchange)
+            .map(|(origin, _)| origin).collect();
         let eligible = |slot: usize| {
             let cell = &view.market.cells()[slot];
             origins.contains(&cell.origin) && exchanges.iter().any(|origin|
@@ -160,9 +207,7 @@ impl BankrollIndex {
                 }
             }
         }
-        if self.rules != rules {
-            let changed: BTreeSet<_> = self.rules.keys().chain(rules.keys())
-                .filter(|key| self.rules.get(*key) != rules.get(*key)).collect();
+        if !changed.is_empty() {
             for origin in origins.intersection(&self.origins) {
                 for &slot in view.market.slots_at(origin) {
                     let registry = view.market.cells()[slot].listing.id().registry();
@@ -220,7 +265,6 @@ impl BankrollIndex {
             }
         }
         self.origins = origins;
-        self.rules = rules;
         self.cut = Some(view.cut_u64());
         self.numeraire = Some(numeraire.clone());
         self.marks.clear();
@@ -353,5 +397,14 @@ fn recorded_exchange_bid_tracks_wallet_arrival_and_retirement() {
     });
     assert!(check(view, stamp).0.is_none());
     view.apply(cut + 4, stamp, &body.into_event());
+    assert!(check(view, stamp).0 == Some(original.price.clone()));
+
+    let mut term = view.public_spec(&view.resolved_listing_by_code("coinbase", "BTC-USD").unwrap())
+        .unwrap().unwrap().0.clone();
+    let boundary = stamp.wall_ns + 1;
+    term.effective_until = Some(view::terms::utc_from_wall_ns(boundary));
+    view.apply(cut + 5, stamp, &view::Event::VenueTermDeclared(term));
+    assert!(check(view, stamp).0 == Some(original.price.clone()));
+    assert!(check(view, Stamp { wall_ns: boundary, ..stamp }).0.is_none());
     assert!(check(view, stamp).0 == Some(original.price));
 }
