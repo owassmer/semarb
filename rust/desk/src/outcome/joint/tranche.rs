@@ -355,5 +355,32 @@ mod tests {
         assert_eq!(read(Q::zero(), Q::zero()).alternatives.len(), 2);
         assert_eq!(read(full, Q::zero()).alternatives.len(), 2);
         state.check_dispatch(&scoped, &bankroll);
+        // Same funded comparison with and without the new direction. Use
+        // the conditional read control, never a future release as credit.
+        use crate::outcome::joint::{assemble, decide, orders};
+        let mut released = bankroll.clone();
+        released.pools[0].available_cash = cost(4, 3);
+        let evidence = crate::outcome::tests::decision::edge(&second.alternatives[2].legs[0]);
+        let compare = |portfolio: &crate::outcome::menu::Scoped| {
+            let joint = assemble(portfolio, &released, &evidence, &BTreeMap::new()).unwrap();
+            let decision = decide(&joint).unwrap();
+            assert!(joint.shared_depth_available(&decision.units).unwrap());
+            orders(&joint, &decision)
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|(_, _, leg)| leg.quantity)
+                .collect::<Vec<_>>()
+        };
+        assert!(compare(&scoped).is_empty());
+        scoped.menus[0] = second;
+        let sent = compare(&scoped);
+        assert!(
+            sent == [
+                lot.to_q().mul(&Q::from_u64(4)),
+                lot.to_q().mul(&Q::from_u64(3))
+            ]
+        );
+        assert!(compare(&scoped) == sent);
     }
 }
