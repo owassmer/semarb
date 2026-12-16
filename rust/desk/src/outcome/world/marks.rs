@@ -193,16 +193,14 @@ impl BankrollIndex {
         for end in self.schedules.values().filter_map(|schedule| schedule.until.as_ref()) {
             deadlines.boundary(now, end);
         }
-        let exchanges: Vec<_> = self.schedules.iter().filter(|(_, schedule)| schedule.exchange)
-            .map(|(origin, _)| origin).collect();
-        let eligible = |slot: usize| {
+        let eligible = |slot: usize, schedules: &BTreeMap<String, Schedule>| {
             let cell = &view.market.cells()[slot];
-            origins.contains(&cell.origin) && exchanges.iter().any(|origin|
-                Listing::registry_belongs_to(cell.listing.id().registry(), origin))
+            origins.contains(&cell.origin) && schedules.iter().any(|(origin, schedule)|
+                schedule.exchange && Listing::registry_belongs_to(cell.listing.id().registry(), origin))
         };
         for origin in origins.symmetric_difference(&self.origins) {
             for &slot in view.market.slots_at(origin) {
-                if self.bindings.contains_key(&slot) || eligible(slot) {
+                if self.bindings.contains_key(&slot) || eligible(slot, &self.schedules) {
                     rebind.insert(slot);
                 }
             }
@@ -211,7 +209,7 @@ impl BankrollIndex {
             for origin in origins.intersection(&self.origins) {
                 for &slot in view.market.slots_at(origin) {
                     let registry = view.market.cells()[slot].listing.id().registry();
-                    if (self.bindings.contains_key(&slot) || eligible(slot))
+                    if (self.bindings.contains_key(&slot) || eligible(slot, &self.schedules))
                         && changed.iter().any(|key| Listing::registry_belongs_to(registry, key))
                     {
                         rebind.insert(slot);
@@ -224,7 +222,7 @@ impl BankrollIndex {
         }
         self.pending.append(&mut rebind);
         for slot in std::mem::take(&mut self.pending) {
-            if !eligible(slot) {
+            if !eligible(slot, &self.schedules) {
                 continue;
             }
             let cell = &view.market.cells()[slot];
