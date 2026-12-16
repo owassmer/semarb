@@ -519,6 +519,8 @@ struct Checkpoint {
     scale: Q,
     units: Vec<Q>,
     prices: Vec<Q>,
+    candidate: usize,
+    knots: Option<Vec<Q>>,
 }
 
 static TRIALS: std::sync::Mutex<Option<std::sync::Arc<TrialProofs>>> = std::sync::Mutex::new(None);
@@ -585,6 +587,8 @@ fn certify(
     let proofs = TrialProofs::get(domain, held, &units, &multipliers, &marginal, terms);
     let marginal_at = marginal_columns(domain);
     let mut trial_index = 0;
+    let mut next_candidate = 0;
+    let mut next_knots = None;
     let mut can_resume = true;
     let (held_low, held_high) = wealth_range(domain, held);
     let mut scale = Q::one();
@@ -594,6 +598,8 @@ fn certify(
         scale = resume.scale;
         units = resume.units;
         multipliers = resume.prices;
+        next_candidate = resume.candidate;
+        next_knots = resume.knots;
         if profile { eprintln!("direction_resume unchanged={trial_index}"); }
     }
     while units != held {
@@ -621,12 +627,11 @@ fn certify(
             let hi = ceil(&hi);
             let factor = q_div(&scale, &hi)?;
             let target = marginal.mul(&factor);
-            let mut knots = vec![
-                lo.clone(),
-                floor(&held_low).max(&lo).min(&hi),
-                ceil(&held_high).max(&lo).min(&hi),
-                hi.clone(),
-            ];
+            // Refine the *enclosed* held interval. Comparing an outward
+            // grid knot to the exact endpoint excludes the interval itself.
+            let left = floor(&held_low).max(&lo).min(&hi);
+            let right = ceil(&held_high).max(&lo).min(&hi);
+            let mut knots = vec![lo.clone(), left.clone(), right.clone(), hi.clone()];
             knots.dedup();
             if knots.len() == 1 {
                 knots.push(hi.add(&hi));
@@ -656,7 +661,25 @@ fn certify(
             if profile && subset.is_some() {
                 eprintln!("direction_subset full_columns={} trial={trial_index}", domain.columns);
             }
-            for (units, mut dual) in subset.into_iter().chain(std::iter::once((units.clone(), dual))) {
+            let mut common = dual.clone();
+            for ((price, bound), value) in common.rows.iter_mut().zip(&domain.bounds).zip(&multipliers) {
+                *price = q_div(&value.mul(&scale), if bound.is_negative() { &lo } else { &hi })?;
+            }
+            let repriced = (common.rows != dual.rows).then(|| (units.clone(), dual));
+            let candidates = std::iter::once((units.clone(), common)).chain(subset).chain(repriced);
+            let checkpoint = |index, candidate, knots| {
+                let mut saved = proofs.checkpoint.lock().expect("trial state");
+                if saved.as_ref().is_none_or(|prev| prev.index < index) {
+                    *saved = Some(Checkpoint {
+                        index, scale: scale.clone(), units: units.clone(), prices: multipliers.clone(),
+                        candidate, knots,
+                    });
+                }
+            };
+            for (i, (units, mut dual)) in candidates.enumerate().skip(std::mem::take(&mut next_candidate)) {
+                if let Some(knots) = next_knots.take() {
+                    dual.breakpoints = knots;
+                }
                 loop {
                     check_deadline()?;
                     if profile {
@@ -716,7 +739,7 @@ fn certify(
                     let mut refined = Vec::new();
                     for pair in dual.breakpoints.windows(2) {
                         refined.push(pair[0].clone());
-                        if q_lt(&pair[0], &held_low) || q_lt(&held_high, &pair[1]) {
+                        if q_lt(&pair[0], &left) || q_lt(&right, &pair[1]) {
                             continue;
                         }
                         let width = q_div(&pair[1].sub(&pair[0]), &pair[0])?;
@@ -729,6 +752,12 @@ fn certify(
                         break;
                     }
                     dual.breakpoints = refined;
+                    if can_resume {
+                        checkpoint(trial_index, i, Some(dual.breakpoints.clone()));
+                    }
+                }
+                if can_resume {
+                    checkpoint(trial_index, i + 1, None);
                 }
             }
         }
@@ -744,9 +773,10 @@ fn certify(
         }
         if can_resume {
             let mut checkpoint = proofs.checkpoint.lock().expect("trial state");
-            if checkpoint.as_ref().is_none_or(|prev| prev.index < trial_index) {
+            if checkpoint.as_ref().is_none_or(|prev| prev.index <= trial_index) {
                 *checkpoint = Some(Checkpoint {
                     index: trial_index, scale: scale.clone(), units: units.clone(), prices: multipliers.clone(),
+                    candidate: 0, knots: None,
                 });
             }
         }
