@@ -410,7 +410,17 @@ pub(super) fn reduce(
             if units == hold {
                 Ok(best.gain)
             } else {
-                verdict_to_result(same_law_lower(d, units, hold, &dual))
+                let mesh = verdict_to_result(same_law_lower(d, units, hold, &dual))?;
+                if mesh.is_positive() || !best.gain.is_positive() {
+                    return Ok(mesh);
+                }
+                // A screened incumbent can be certified by the endpoint
+                // slopes. Recompute on the full domain and restored prices.
+                let gain = direction::endpoint_floor(d, units, hold, &dual.rows)?;
+                if q_lt(&best.upper, &gain) {
+                    return Err(invalid("restored endpoint gain exceeds upper bound"));
+                }
+                Ok(mesh.max(&gain))
             }
         },
         || {
