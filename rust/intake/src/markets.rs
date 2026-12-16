@@ -590,6 +590,12 @@ impl Markets {
             Some(images) => {
                 let mut applied = 0;
                 let mut changed = std::mem::take(&mut self.changed);
+                // apply_changed also visits the initial named prefix. A
+                // cited cell can be initialized before its first publication.
+                // Remove each slot once below, including these earlier reads.
+                if prefix != 0 {
+                    changed.extend(images.iter().map(|(slot, _)| *slot).filter(|slot| *slot < prefix));
+                }
                 for (slot, image) in images {
                     if !changed.remove(&slot) || image.seq == 0 || image.seq & 1 != 0 {
                         return Err(io::Error::other(format!("unexpected replay book {slot} at {}", image.receipt)));

@@ -65,7 +65,62 @@ impl Witnesses {
         Ok(())
     }
 
-    fn images(&mut self, reads: &[market::Coordinate], mut changed: BTreeSet<u32>) -> Result<Vec<(u32, CellRead)>, String> {
+    // A copy can straddle two unequal snapshots of the same instruments.
+    // Where their intersections do not determine ownership, only the
+    // authenticated publication tells us the writer's physical slots.
+    // Use it to name regenerated books, never to supply missing depth.
+    fn bind_recorded(
+        &mut self, run: u64, mut at: u64, count: usize, changed: &mut BTreeSet<u32>,
+        groups: &BTreeMap<Key, Vec<u32>>,
+    ) -> Result<(), String> {
+        use tape::shm::changes::{Journal, Ordered};
+        let mut required: BTreeMap<_, _> = groups.iter()
+            .flat_map(|(key, slots)| slots.iter().map(move |slot| (*slot, *key))).collect();
+        let mut journal = Journal::at(&self.tape, run);
+        let mut batch = Ordered::default();
+        for (made, changes, images) in self.staged.iter().take(count) {
+            if required.is_empty() {
+                break;
+            }
+            if changes.iter().any(|c| matches!(c, Change::Book { slot, .. } if changed.contains(slot))) {
+                journal.recorded(at, &mut batch)
+                    .map_err(|e| format!("market book evidence at {at}: {e}"))?;
+                if batch.entries.len() != changes.len() || batch.books() != images.books {
+                    return Err(format!("archived book publication differs at {at}"));
+                }
+                for (change, entry) in changes.iter().zip(&batch.entries) {
+                    let Change::Book { slot, cell_seq, top } = *change else { continue };
+                    let Change::Book { slot: recorded, cell_seq: seq, top: original } = entry.change else {
+                        return Err(format!("archived book kind differs at {at}"));
+                    };
+                    if entry.made != *made || seq != cell_seq || original != top
+                        || self.local.get(&recorded).is_some_and(|other| *other != slot)
+                        || self.recorded.get(&slot).is_some_and(|other| *other != recorded)
+                    {
+                        return Err(format!("archived book identity or revision differs at {at}"));
+                    }
+                    if let Some(key) = required.remove(&recorded) {
+                        if !changed.remove(&slot) || !self.held[&key].contains_key(&slot) {
+                            return Err(format!("uncited archived book at {at}"));
+                        }
+                        self.local.insert(recorded, slot);
+                        self.recorded.insert(slot, recorded);
+                    }
+                }
+            }
+            at = at.checked_add(u64::try_from(changes.len()).map_err(|_| "publication width")?)
+                .ok_or("book publication position overflow")?;
+        }
+        if !required.is_empty() {
+            return Err(format!("ambiguous replay ownership for {} slots", required.len()));
+        }
+        Ok(())
+    }
+
+    fn images(
+        &mut self, drain: &market::Drain, mut changed: BTreeSet<u32>, run: u64, at: u64,
+    ) -> Result<Vec<(u32, CellRead)>, String> {
+        let reads = &drain.reads;
         let mut groups = BTreeMap::<Key, Vec<u32>>::new();
         let mut last = None;
         for &market::Coordinate(slot, receipt, stream) in reads {
@@ -81,11 +136,34 @@ impl Witnesses {
                 groups.entry((receipt, stream)).or_default().push(slot);
             }
         }
+        // The initial named scan can see a first write before the writer
+        // publishes it. Several cited frames can cover overlapping parts
+        // of that scan. Only published slots are mandatory, so distinguish
+        // them from the possible additional pins until ownership is known.
+        let mut optional = BTreeSet::new();
+        if !self.attached && changed.len() < reads.len() {
+            for key in groups.keys() {
+                if let Some(images) = self.held.get(key) {
+                    for &slot in images.keys() {
+                        if changed.insert(slot) {
+                            optional.insert(slot);
+                        }
+                    }
+                }
+            }
+        }
         // A replacement socket can publish nearly all books from a
         // previous snapshot at one receipt. A book appears in several
         // snapshots but is read from only one. Eliminate fully determined
         // groups before binding the remaining books of an older socket.
         while !groups.is_empty() {
+            if !optional.is_empty() {
+                let needed: usize = groups.values().map(Vec::len).sum();
+                if changed.difference(&optional).count() >= needed {
+                    changed.retain(|slot| !optional.contains(slot));
+                    optional.clear();
+                }
+            }
             let prior = groups.len();
             let mut later = BTreeMap::new();
             for (key, slots) in groups {
@@ -134,13 +212,15 @@ impl Witnesses {
                     }
                 }
                 if prior == later.len() {
-                    return Err(format!("ambiguous replay ownership for {} slots", changed.len()));
+                    self.bind_recorded(run, at, drain.runs.len(), &mut changed, &later)?;
+                    break;
                 }
             }
             groups = later;
         }
-        if !changed.is_empty() {
-            return Err(format!("{} unmatched market slots", changed.len()));
+        let missing = changed.difference(&optional).count();
+        if missing != 0 {
+            return Err(format!("{missing} unmatched market slots"));
         }
         let mut result = Vec::with_capacity(reads.len());
         for &market::Coordinate(slot, receipt, stream) in reads {
@@ -194,12 +274,11 @@ impl Split {
             self.witness.staged.make_contiguous().get_mut(..drain.runs.len()).ok_or("missing replay runs")?,
         )?;
         let mut changed = BTreeSet::new();
-        for run in &drain.runs {
-            let (made, changes, images) = self.witness.staged.pop_front().ok_or("missing staged publication")?;
+        for (run, (made, changes, _)) in drain.runs.iter().zip(&self.witness.staged) {
             if (made.receipt, made.stream_id) != (run.0, run.1) {
                 return Err("reordered replay run".into());
             }
-            for change in &changes {
+            for change in changes {
                 if let Change::Book { slot, .. } = change {
                     changed.insert(*slot);
                 } else if let Change::Ended { slot } = change {
@@ -209,9 +288,12 @@ impl Split {
                     }
                 }
             }
-            images.publish(&self.overlay.ordered, made, &changes)?;
         }
-        let mut images = self.witness.images(&drain.reads, changed)?;
+        let source = &self.overlay.feed.source;
+        let mut images = self.witness.images(drain, changed, source.run(), source.position())?;
+        for (made, changes, payloads) in self.witness.staged.drain(..drain.runs.len()) {
+            payloads.publish(&self.overlay.ordered, made, &changes)?;
+        }
         // An existing pin may outlive its listing. Observe visibility
         // at the cited copy without ever rereading the ladder.
         for (slot, image) in &mut images {

@@ -228,15 +228,41 @@ fn overlapping_sockets_keep_the_intervening_run_and_the_read_ahead_book() {
         end: 3, runs: vec![Run(intervening, 65, 1), Run(ahead, 62, 1)],
         depth_pages: 2, ..start.clone()
     };
+    // Tape 093431 first scanned slot 49801 at 97388. Its first
+    // publication (21328/11) did not arrive until position 105999.
+    let initial = Drain {
+        end: 0, runs: vec![], reads: vec![Coordinate(7, first, 62)],
+        change_digest: None, depth_pages: 0, ..start.clone()
+    };
     let cited = serde_json::json!({
         "run":1, "begin":0, "end":3, "wall_ns":1, "monotonic_ns":1,
-        "schedule":[start,finish], "observations":"", "gaps":[]
+        "schedule":[initial,start,finish], "observations":"", "gaps":[]
     });
     let mut tally = Tally::reconstruct(desk::tape_bodies(writer.blob_store())).unwrap();
     let mut split = Split::open(&path.0, 1, std::iter::once((first, &cited))).unwrap();
     for row in rows.iter().take_while(|row| row.seq.0 < first) {
         split.take(row, &mut tally).unwrap();
     }
+    split.replay_drain(&initial).unwrap();
+    let ring = split.overlay._scratch.0.join("publisher.ring");
+    let reference = intake::markets::Markets::open_oldest(&ring).unwrap()
+        .overlay(&mut view::Market::default(), |_| {}).unwrap();
+    let source = &mut split.overlay.feed.source;
+    let scanned = source.overlay(split.follower.market_mut(), |_| {}).unwrap();
+    assert_eq!(scanned, reference);
+    assert_eq!(scanned.reads.len(), 1);
+    assert_eq!(scanned.reads[0].receipt, first);
+    assert!(scanned.runs.is_empty());
+    assert_eq!(source.position(), 0);
+    let slot = scanned.reads[0].slot;
+    let mut prior = CellRead::default();
+    assert!(source.cells().read(slot, &mut prior));
+    let mut duplicate = intake::markets::Markets::open_oldest(&ring).unwrap();
+    duplicate.seed_replay(split.publisher.custody.view()).unwrap();
+    duplicate.replay_books(vec![(slot, prior.clone()), (slot, prior.clone())]).unwrap();
+    assert!(duplicate.overlay(&mut view::Market::default(), |_| {}).is_err());
+    source.replay_books(vec![(slot, prior)]).unwrap();
+    assert!(source.overlay(split.follower.market_mut(), |_| {}).is_err());
     split.replay_drain(&start).unwrap();
     let source = &mut split.overlay.feed.source;
     assert!(source.replay_books(Vec::new()).is_err());
@@ -247,7 +273,6 @@ fn overlapping_sockets_keep_the_intervening_run_and_the_read_ahead_book() {
     let slot = first_read.reads[0].slot;
     let mut image = CellRead::default();
     assert!(source.cells().read(slot, &mut image));
-    let ring = split.overlay._scratch.0.join("publisher.ring");
     for invalid in [Vec::new(), vec![(slot, image.clone()), (slot, image.clone())]] {
         let mut invalid_reader = intake::markets::Markets::open_oldest(&ring).unwrap();
         assert!(invalid_reader.replay_books(Vec::new()).is_err());
