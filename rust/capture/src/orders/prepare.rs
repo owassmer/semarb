@@ -27,6 +27,7 @@ pub(crate) struct Context {
 }
 
 pub(crate) struct Slot {
+    identity: intake::execution::ExerciseId,
     template: std::sync::Mutex<Arc<Exercise>>,
     pub(super) cancel: bool,
     pub(super) local: Local,
@@ -97,7 +98,7 @@ impl Rights {
         let mut rights = Self::default();
         let mut failed = BTreeMap::new();
         let mut checked = BTreeSet::new();
-        let column = |slot: &Slot| slot.wire.decision.as_ref().expect("verified grant").alternative;
+        let column = |slot: &Slot| slot.identity.branch;
         for slot in prepared.iter().flatten() {
             let branch = column(slot);
             if checked.insert(branch) {
@@ -456,6 +457,7 @@ impl Context {
                 };
                 wire.grant = Some(Arc::new(GrantBytes::prepare(&template)));
                 let slot = Arc::new(Slot {
+                    identity: bindings.exercise_id(&id)?,
                     local,
                     pin: template.request.pin_target(),
                     cancel: matches!(template.request.act, Act::Cancel { .. }),
