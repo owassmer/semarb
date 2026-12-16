@@ -4,13 +4,15 @@
 //!
 //!     plane_census STORE_DIR
 //!
+//! A live store is pruned to its newest checkpoint: the steps read are the ones after it.
+//!
 //! `STORE_DIR` is a plane's store (`<tape>/ops/<identity>/<plane>`). Lines are tab-separated:
 //! `steps` (count, first and last cut), `stated` (origin and grammar, steps, encoded op bytes),
 //! `op` and `event` (kind, count, encoded bytes), largest first, then `state` (map, size).
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use intake::ops::{resume_at, Steps};
+use intake::ops::resume_at;
 use view::encoding::Encoded;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -37,7 +39,13 @@ fn largest(map: BTreeMap<String, (u64, u64)>) -> Vec<(String, (u64, u64))> {
 fn main() -> Result<()> {
     let dir = std::env::args().nth(1).ok_or("usage: plane_census STORE_DIR")?;
     let dir = Path::new(&dir);
-    let mut steps = Steps::open_store(dir)?;
+    // A live store keeps only what follows its newest checkpoint: read that, and the state there.
+    let resumed = resume_at(dir, None, u64::MAX)?.ok_or("the store holds no checkpoint")?;
+    println!("checkpoint\t{}", resumed.cut);
+    for (map, size) in resumed.publisher.fold().view().census() {
+        println!("state\t{map}\t{size}");
+    }
+    let mut steps = resumed.steps;
     let (mut count, mut first, mut last) = (0_u64, None, None);
     let mut stated: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut ops: BTreeMap<String, (u64, u64)> = BTreeMap::new();
@@ -88,12 +96,6 @@ fn main() -> Result<()> {
     }
     for (name, (n, bytes)) in largest(events) {
         println!("event\t{name}\t{n}\t{bytes}");
-    }
-    if let Some(resumed) = resume_at(dir, None, u64::MAX)? {
-        println!("checkpoint\t{}", resumed.cut);
-        for (map, size) in resumed.publisher.fold().view().census() {
-            println!("state\t{map}\t{size}");
-        }
     }
     Ok(())
 }
