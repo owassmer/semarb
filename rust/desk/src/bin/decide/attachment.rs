@@ -22,7 +22,7 @@ use view::encoding::{decode_all, Encoded};
 mod pages;
 use pages::{Digest, Reader, Writer};
 
-const FORM: &str = "semarb/decision-attachment/3";
+const FORM: &str = "semarb/decision-attachment/4";
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct Identity {
@@ -58,6 +58,9 @@ impl Root {
 #[derive(Serialize, Deserialize)]
 struct Control {
     feed: market::Retained,
+    // The Began receipt precedes this attachment. A staged grant may be
+    // activated immediately on the first step after the saved prefix.
+    policy_run: (u64, u64),
     sleeves: SleeveLedger,
     gaps: Vec<(u64, u64)>,
     opening: Vec<((String, String), String)>,
@@ -101,7 +104,9 @@ impl Frozen {
     ) -> Result<Self, String> {
         let cut = tally.cut;
         let retained = feed.retain()?;
+        let policy_run = tally.policy_run.ok_or("decision checkpoint outside a policy run")?;
         if cut == 0 || tally.checkpoint.is_some() || follower.view().cut_u64() != cut
+            || policy_run.0 >= cut || policy_run.1 != retained.position().0
             || tally.prediction.next() != cut || tally.semantic_next > cut
             || tally.prediction.market_cursor() != Some(retained.position())
         {
@@ -125,6 +130,7 @@ impl Frozen {
             parent_through_ns: tally.parent_through_ns,
             control: Control {
                 feed: retained,
+                policy_run,
                 sleeves: tally.sleeves.clone(),
                 gaps: tally.gaps.clone(),
                 opening: ledger.opening.iter().map(|(k, q)| (k.clone(), format_ratio(q))).collect(),
@@ -305,6 +311,10 @@ impl Storage {
             Reader::new(&self.store, &root.control),
         )).map_err(invalid)?;
         let ledger = control.ledger()?;
+        let (epoch, run) = control.policy_run;
+        if epoch >= source.cut || run != control.feed.position().0 || run != follower.writer() {
+            return Err(invalid("policy run differs from the retained publisher"));
+        }
         let prediction = prediction::State::read_checkpoint(Reader::new(&self.store, &root.prediction))?;
         if prediction.next() != source.cut || prediction.market_cursor() != source.market
             || source.market != Some(control.feed.position())
@@ -331,6 +341,7 @@ impl Storage {
         tally.reset_market = true;
         tally.semantic_next = root.semantic_next;
         tally.prediction = prediction;
+        tally.policy_run = Some(control.policy_run);
         tally.sleeves = control.sleeves;
         tally.gaps = control.gaps;
         tally.term_clock = term_clock;
@@ -450,6 +461,8 @@ pub(super) fn verify_recorded_attachment(
             .ok_or_else(|| invalid("no test attachment"))?;
         assert!(opening.opening == ledger.opening && opening.first_ns == ledger.first_ns);
         assert_eq!(state.cut, tally.cut);
+        assert_eq!(state.policy_run, tally.policy_run);
+        assert!(state.policy_run.is_some());
         assert_eq!(next.chain(), follower.chain());
         assert_eq!(next.heads(), follower.heads());
         let mut joined = Vec::new();
@@ -469,6 +482,52 @@ pub(super) fn verify_recorded_attachment(
     wrong.source.chain[0] ^= 1;
     save(wrong)?;
     assert!(restore(&storage).is_err());
+    let mut foreign = pin()?;
+    foreign.control.policy_run.1 ^= 1;
+    save(foreign)?;
+    assert!(restore(&storage).is_err());
+    let mut future = pin()?;
+    future.control.policy_run.0 = tally.cut;
+    save(future)?;
+    assert!(restore(&storage).is_err());
+    // Resume on either side of a switch. In neither case does a second
+    // Began receipt precede the next publication from the same writer.
+    {
+        use intake::{bus::Receipt, execution::{GrantReady, PolicyBinding, PolicyCursor, PolicyOwner}};
+        let (epoch, run) = tally.policy_run.ok_or("no recorded policy run")?;
+        let owner = PolicyOwner { epoch, run, tape: desk::source_epoch(tape)? };
+        let mut cursor = PolicyCursor::new(owner.clone());
+        let stage = |cursor: &PolicyCursor, client: &str, digest| Receipt::StagedDecision {
+            cursor: Box::new(cursor.clone()), digest, clients: vec![client.into()],
+            orders: serde_json::json!([null, [{"column":0,"kind":"Cancel"}],
+                [{"alternative":0,"client_order_id":client,"pin":null}]]).to_string(),
+        };
+        let resume = |sleeves: &SleeveLedger| {
+            let mut frozen = pin()?;
+            frozen.control.sleeves = sleeves.clone();
+            save(frozen)?;
+            let mut next = Follower::attach(ring, Replica::new(tape, blobs.clone())).map_err(invalid)?;
+            let mut state = Tally::new(Meaning::subscribe(tape)?)?;
+            storage.restore(ring, &mut next, &mut state, Some(&seed), None)?.ok_or("missing attachment")?;
+            assert_eq!(state.sleeves.digest(), sleeves.digest());
+            Ok::<_, String>(state)
+        };
+        let seq = tally.cut - 2;
+        let digest = source.chain();
+        let mut sleeves = tally.sleeves.clone();
+        sleeves.observe_receipt(&stage(&cursor, "first", digest), seq, tally.policy_run)?;
+        let grant = GrantReady {
+            binding: PolicyBinding::successor(&owner, cursor.policy(), digest)?,
+            seq, through: seq + 1, orders: 1, ready: vec!["first".into()], failed: Default::default(),
+        };
+        let activation = Receipt::of(&grant.activation()?);
+        let mut state = resume(&sleeves)?;
+        state.sleeves.observe_receipt(&activation, seq + 1, state.policy_run)?;
+        cursor.commit(seq, digest, false)?;
+        let mut active = resume(&state.sleeves)?;
+        assert!(active.sleeves.observe_receipt(&activation, tally.cut, active.policy_run).is_err());
+        active.sleeves.observe_receipt(&stage(&cursor, "next", [1; 32]), tally.cut, active.policy_run)?;
+    }
     save(pin()?)?;
     let mut other = storage.clone();
     other.epoch[0] ^= 1;
