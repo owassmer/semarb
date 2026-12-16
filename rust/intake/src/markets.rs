@@ -18,7 +18,7 @@ use exact::num::Q;
 use exact::schema::BookExtent;
 use exact::unit::UnitSpec;
 use tape::shm::cells::{BookName, CellRead, CellsReader, SeriesName, SeriesValue, NOT_INTEGER, NO_VALID_TIME};
-use tape::shm::changes::{Change, ChangesReader, Gap, Made, Print, Taken, Top};
+use tape::shm::changes::{Change, ChangesReader, Gap, Made, Print, Taken, Top, VisitError};
 
 /// The market of one capture run, read beside its ring.
 pub struct Markets {
@@ -39,6 +39,31 @@ pub struct Markets {
     named: HashMap<u32, (Arc<str>, Arc<Agreement>)>,
     /// The writer binds one immutable name and unit to each series slot for this run.
     series_names: HashMap<u32, (Arc<SeriesName>, Arc<UnitSpec>)>,
+}
+
+/// The change cursor and exact versions delivered to the paired market.
+/// A later value in the same physical cell cannot stand in for an issued read.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MarketCursor {
+    run: u64,
+    end: u64,
+    revisions: Vec<SlotRevision>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SlotRevision {
+    slot: u32,
+    sequence: u64,
+    receipt: u64,
+    stream_id: u64,
+    wall_ns: u64,
+    monotonic_ns: u64,
+}
+
+impl MarketCursor {
+    pub fn position(&self) -> (u64, u64) {
+        (self.run, self.end)
+    }
 }
 
 /// A change of the market as [`Markets::overlay`] hands it over before it
@@ -171,6 +196,54 @@ impl Markets {
     /// The market beside the ring at `ring`, from the oldest change the feed still holds.
     pub fn open_oldest(ring: &Path) -> io::Result<Self> {
         Self::opened(ring, ChangesReader::open_oldest)
+    }
+
+    /// Capture between whole overlays, paired with the installed Market.
+    /// Cold caches and mutable writer-side cell contents are excluded.
+    pub fn checkpoint(&self) -> Result<MarketCursor, String> {
+        if !self.whole || !self.cells.current() || !self.changed.is_empty() {
+            return Err("cannot checkpoint a partial market overlay".into());
+        }
+        let mut revisions: Vec<_> = self.revisions.iter().map(|(&slot, &(sequence, made))| {
+            SlotRevision {
+                slot, sequence, receipt: made.receipt, stream_id: made.stream_id,
+                wall_ns: made.wall_ns, monotonic_ns: made.monotonic_ns,
+            }
+        }).collect();
+        revisions.sort_unstable_by_key(|entry| entry.slot);
+        Ok(MarketCursor { run: self.run, end: self.position(), revisions })
+    }
+
+    /// Pair only with the market bound to this cursor by the consumer's
+    /// authenticated state. Reopen slot names from this same immutable run.
+    /// Never copy current depth or introduce an artificial discontinuity.
+    pub fn resume(ring: &Path, cursor: MarketCursor) -> Result<Self, VisitError<String>> {
+        let mut source = Self::open(ring).map_err(|e| VisitError::Rejected(e.to_string()))?;
+        source.changes.seek(cursor.run, cursor.end)?;
+        let mut previous = None;
+        for entry in cursor.revisions {
+            if previous.is_some_and(|last| last >= entry.slot) {
+                return Err(VisitError::Rejected("unordered retained market slots".into()));
+            }
+            previous = Some(entry.slot);
+            if source.named(entry.slot).is_none() && source.cells.series_name(entry.slot).is_none() {
+                return Err(VisitError::Rejected(format!("missing retained market slot {}", entry.slot)));
+            }
+            source.revisions.insert(entry.slot, (entry.sequence, Made {
+                receipt: entry.receipt,
+                stream_id: entry.stream_id,
+                wall_ns: entry.wall_ns,
+                monotonic_ns: entry.monotonic_ns,
+            }));
+        }
+        // Name resolution can race an overwrite. Check the exact position
+        // again before letting any caller reuse a retained read.
+        source.changes.seek(cursor.run, cursor.end)?;
+        if !source.cells.current() {
+            return Err(VisitError::Rejected("market cells replaced during attachment".into()));
+        }
+        source.whole = true;
+        Ok(source)
     }
 
     fn opened(ring: &Path, changes: fn(&Path) -> io::Result<ChangesReader>) -> io::Result<Self> {
@@ -688,6 +761,8 @@ mod tests {
         assert_eq!(markets.revision(sb), Some((2, made(11))));
         assert_eq!(seen, vec!["discontinuity 5 0".to_owned()]);
         assert!(same_book(&market, &mut markets, "kalshi", &a) && same_book(&market, &mut markets, "kalshi", &b));
+        let before = markets.checkpoint().expect("paired market cursor");
+        let mut after_restart = market.clone();
 
         // A changes twice and is applied once, at its latest; a series' value and an origin's
         // maintenance are handed over in order; the halted origin's book is not held.
@@ -711,6 +786,21 @@ mod tests {
         seen.clear();
         let done = markets.overlay(&mut market, |observed| seen.push(kind(&observed))).expect("overlay");
         assert_eq!((done.reread, done.books, done.runs.len()), (false, 1, 5));
+        let mut attached = Markets::resume(&ring, before).expect("resume at first unseen run");
+        assert_eq!(attached.revision(sa), Some((2, made(10))), "pin the prior read even when the writer moved");
+        let mut resumed = Vec::new();
+        let suffix = attached.overlay(&mut after_restart, |event| resumed.push(kind(&event))).unwrap();
+        assert!(!suffix.reread);
+        assert_eq!(suffix.runs, done.runs);
+        assert_eq!(suffix.reads, done.reads);
+        assert_eq!(resumed, seen);
+        assert_eq!(attached.revisions, markets.revisions);
+        let encoded = |state: &view::Market| {
+            let mut bytes = Vec::new();
+            view::encoding::Encoded::encode(state, &mut bytes);
+            bytes
+        };
+        assert_eq!(encoded(&market), encoded(&after_restart));
         let latest = done.reads.iter().find(|r| r.slot == sa).unwrap();
         assert_eq!((latest.sequence, latest.receipt), (6, 13));
         assert_eq!(first.identity, latest.identity);

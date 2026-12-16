@@ -1278,6 +1278,19 @@ pub struct TermClock {
 }
 
 impl TermClock {
+    /// Restore the receipt clock and its forward and reverse crossings from
+    /// the same effective term records used by the authoritative reader.
+    pub fn at(view: &View) -> Self {
+        let mut clock = Self {
+            at: view.last_stamp().map(|stamp| stamp.wall_ns),
+            ..Self::default()
+        };
+        for term in view.venue_terms().values() {
+            clock.declare(term);
+        }
+        clock
+    }
+
     pub fn crosses(&self, now: u64) -> bool {
         self.crossed(now).next().is_some()
     }

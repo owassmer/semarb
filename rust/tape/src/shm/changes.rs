@@ -505,6 +505,47 @@ impl ChangesReader {
         self.next
     }
 
+    /// Resume a verified consumer at the first unseen run, never at a
+    /// rounded position. The reservation cursor advances by whole runs.
+    /// Concurrent writers may reserve ahead of the first visible entry.
+    pub fn seek(&mut self, run: u64, next: u64) -> Result<(), VisitError<String>> {
+        self.check_writer()?;
+        if self.run != run {
+            return Err(VisitError::WriterChanged { expected: run, actual: self.run });
+        }
+        let reserved = self.reserved();
+        let oldest = reserved.saturating_sub(self.mask + 1);
+        if next < oldest {
+            return Err(VisitError::Gap(Gap { from: next, to: oldest }));
+        }
+        if next > reserved {
+            return Err(VisitError::Rejected(format!("future market position {next} past {reserved}")));
+        }
+        if next < reserved {
+            match self.at(next) {
+                At::Whole(_, first, count) => {
+                    if first != next || count == 0 || u64::from(count) > self.mask + 1 {
+                        return Err(VisitError::Rejected(format!("not a run boundary at {next}")));
+                    }
+                }
+                At::Gone { to } => return Err(VisitError::Gap(Gap { from: next, to })),
+                At::Waiting => {
+                    // The first word of a run publishes last. The previous
+                    // complete run can independently prove this boundary.
+                    if next > 0 && !matches!(
+                        self.at(next - 1),
+                        At::Whole(_, first, count) if first.checked_add(u64::from(count)) == Some(next)
+                    ) {
+                        return Err(VisitError::Rejected(format!("unproved market boundary at {next}")));
+                    }
+                }
+            }
+        }
+        self.check_writer()?;
+        self.next = next;
+        Ok(())
+    }
+
     /// One past the last position a writer has reserved. A reader that takes changes up to here
     /// takes what was published before it asked, and no writer that keeps publishing holds it.
     pub fn reserved(&self) -> u64 {
@@ -706,12 +747,23 @@ mod tests {
         let value = Value { units: -10_123_456, scale: 2, flags: 16, valid_ns: 1_734_000_000_000_000_000 };
         writer.publish(made(41, 5), &changes).expect("publish");
         writer.publish(made(42, 6), &[Change::Series { slot: 11, cell_seq: 4, value }]).expect("publish");
+        let mut resumed = ChangesReader::open(&at.0).expect("independent reader");
+        assert!(matches!(resumed.seek(7, 1), Err(VisitError::Rejected(_))));
+        assert!(matches!(resumed.seek(7, 5), Err(VisitError::Rejected(_))));
+        assert_eq!(resumed.seek(6, 3), Err(VisitError::WriterChanged { expected: 6, actual: 7 }));
+        assert_eq!(resumed.position(), 4);
+        resumed.seek(7, 3).expect("start of the second run");
+        let mut suffix = Vec::new();
+        assert_eq!(resumed.next(&mut suffix), Ok(true));
         assert_eq!(reader.next(&mut out), Ok(true));
         assert_eq!(out.iter().map(|taken| taken.change).collect::<Vec<_>>(), changes.to_vec());
         assert!(out.iter().all(|taken| taken.made == made(41, 5)), "every entry states its receipt");
         assert_eq!(out.iter().map(|taken| taken.position).collect::<Vec<_>>(), vec![0, 1, 2]);
         assert_eq!(reader.next(&mut out), Ok(true));
         assert_eq!(out, vec![Taken { position: 3, made: made(42, 6), change: Change::Series { slot: 11, cell_seq: 4, value } }]);
+        assert_eq!(suffix, out);
+        resumed.seek(7, 4).expect("caught up to the writer");
+        assert_eq!(resumed.next(&mut suffix), Ok(false));
         assert_eq!(reader.next(&mut out), Ok(false));
         let mut later = ChangesReader::open(&at.0).expect("open");
         writer.publish(made(43, 5), &[Change::Ended { slot: 3 }, Change::Origin { slot: 1, cell_seq: 6, halted: true }, Change::Lifecycle { slot: 3, kind: 3 }]).expect("publish");
@@ -747,6 +799,7 @@ mod tests {
         assert_eq!(n, changes.len());
         assert_eq!(reader.position(), 2);
         let _next = ChangesWriter::create(&path.0, 8, 72).unwrap();
+        assert_eq!(reader.seek(71, 0), Err(VisitError::WriterChanged { expected: 71, actual: 72 }));
         assert_eq!(reader.visit(|_, _| Ok::<_, ()>(())), Err(VisitError::WriterChanged { expected: 71, actual: 72 }));
         assert_eq!(reader.position(), 2);
     }
@@ -764,6 +817,8 @@ mod tests {
             writer.publish(made(receipt, 3), &changes).expect("publish");
         }
         let mut out = Vec::new();
+        assert_eq!(reader.seek(1, 4), Err(VisitError::Gap(Gap { from: 4, to: 12 })));
+        assert_eq!(reader.position(), 0, "a failed seek never skips a change");
         let gap = reader.next(&mut out).expect_err("lapped");
         assert_eq!(gap.from, 0);
         assert!(gap.to >= 12 && gap.to % 2 == 0, "the reader goes on at a run's start past what was overwritten: {gap:?}");
