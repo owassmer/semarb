@@ -34,6 +34,7 @@ use view::{
 };
 
 mod admission;
+pub(super) mod cover;
 pub use admission::AdmissionDelta;
 mod books;
 mod directory;
@@ -1463,7 +1464,10 @@ impl Scoped {
                     job.holdings.clone(), orders, &now, cut, &at, chain, &inventory,
                     &reserved, &mut refused, reward_anchors, &state.worlds, &state.funding,
                 ) {
-                    Ok(menu) => menus.push(menu),
+                    Ok(mut menu) => {
+                        cover::offer(&mut menu, &markets, &job.books, &mut refused);
+                        menus.push(menu);
+                    }
                     Err(reason) => *refused.entry(format!("scope: {reason}")).or_default() += 1,
                 }
             }

@@ -181,6 +181,7 @@ pub(super) struct RosterBasis {
     grid: std::sync::Weak<WorldGrid>,
     roster: Roster,
     pub(super) basis: proposer::bracket::BracketBasis,
+    pub(super) cover: super::menu::cover::Memo,
 }
 
 impl Drop for RosterBasis {
@@ -285,6 +286,7 @@ impl WorldDomain {
                     grid: Arc::downgrade(&self.grid),
                     roster: roster.clone(),
                     basis: Default::default(),
+                    cover: Default::default(),
                 });
                 slots.insert(roster, Arc::downgrade(&next));
                 next
