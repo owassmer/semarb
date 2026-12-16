@@ -57,12 +57,6 @@ Owen approved [CONSTITUTION.md](CONSTITUTION.md) on 2026-12-16 at 00:05:59 UTC a
 | Architecture and integration | Resolve shared contracts and retire superseded dependencies across producers and consumers. Establish timely funded comparisons at full scale and trace opportunities through execution and reconciliation. |
 | CI, release and live operations | Maintain revision-bound verification, compatible delivery, service continuity and recovery. Own availability incidents through restoration and route underlying mechanism defects to their owners. |
 
-## Incremental economic maintenance
-
-Maintain the executable, jointly funded portfolio continuously as evidence arrives. The global solver improves the standing portfolio. Discovery, search and tentative preparation must leave valid pre-authorized opportunities immediately exercisable. At activation, account for predecessor exercises, outstanding commitments and every shared constraint. Preserve original deadlines, evidence requirements and exact economic safeguards.
-
-Apply the same rule to System One, prediction, menus, custody and optimization. Index dependencies directly. A new input version identifies what to check. Invalidate a result only when its certificate no longer covers the current evidence, including coupled effects. Carry forward still-valid results and proofs. Measure objects visited, invalidated, recomputed and unchanged per change. Compare incremental results with independent cold reconstruction and verify timing against the actual execution windows.
-
 ## Architectural invariants
 
 Every change must satisfy canonical realization ($Z^* = \mathcal{W}/{\sim_{\mathcal{Q},\mathcal{T}}}$):
