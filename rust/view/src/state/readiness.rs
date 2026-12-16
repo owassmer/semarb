@@ -12,6 +12,7 @@ enum Input {
     Venue(String),
     Account(String, String),
     Tender(String, String),
+    TenderReader(String, String, String),
     Depth,
     Book(String, Key),
     Resting(String, String),
@@ -217,6 +218,20 @@ impl Bindings {
         }
     }
 
+    // Competing orders share an invitation even if their accounts have no
+    // recourse link. The durable sender still needs the feed witness for
+    // dispatch, so only withdraw funding proofs at this boundary.
+    pub(super) fn tender_readers<'a>(
+        &'a mut self, origin: &'a str, id: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        let start = Input::TenderReader(origin.to_owned(), id.to_owned(), String::new());
+        self.publishers.get_mut().expect("custody bindings").range(start..)
+            .map_while(move |(input, _)| {
+                let Input::TenderReader(venue, tender, account) = input else { return None };
+                (venue == origin && tender == id).then_some(account.as_str())
+            })
+    }
+
     pub(super) fn tender(&mut self, key: &(String, String)) {
         let index = self.publishers.get_mut().expect("custody bindings");
         if !index.is_empty() {
@@ -338,7 +353,11 @@ impl View {
             Input::Word,
         ]);
         if let Some(id) = tender {
+            // Track claim transitions from this cut. Reader membership has
+            // the same lifetime and pruning as the grant's other inputs.
+            self.reservation_index();
             deps.insert(Input::Tender(origin.to_owned(), id.to_owned()));
+            deps.insert(Input::TenderReader(origin.to_owned(), id.to_owned(), account.to_owned()));
         }
         for listing in listings {
             // Native code resolution selects the first matching registry.

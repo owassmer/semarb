@@ -2475,7 +2475,7 @@ impl View {
                     self.adoption.add(&self.pinned, &route.native.origin, &route.native.listing);
                 }
                 if let Some(index) = self.reservation_index.get_mut() {
-                    index.record(&key, &reservation);
+                    index.record(&reservation);
                 }
                 self.liquidity_reservations.insert(key.clone(), reservation);
                 self.refresh_reservation(&key);
@@ -9131,6 +9131,81 @@ mod tests {
         let latest = bind(&state.view);
         state.apply(6, stamp(6), &tender("offer", RfqAction::Deleted, 3));
         assert!(!latest.current());
+    }
+
+    #[test]
+    fn a_folded_invitation_withdraws_competing_funding_but_preserves_dispatch() {
+        use crate::encoding::{decode_all, Encoded};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let message = include_str!("../../../rows/evidence/fixtures/kalshi/comm_rfq_created.json");
+        let field = |name: &str| {
+            message.split_once(&format!("\"{name}\": \"")).unwrap().1.split_once('"').unwrap().0
+        };
+        let origin = field("origin");
+        let id = field("id");
+        let listing = mkt(field("market_ticker"));
+        let size = exact::decimal::read(field("contracts_fp").as_bytes(), exact::decimal::Exponents::None).unwrap();
+        let mut fold = crate::Folded::default();
+        for account in ["sender", "competitor", "independent"] {
+            fold.apply(1, stamp(1), &Event::BalanceAttested {
+                origin: origin.into(), account: account.into(), asset: usd(),
+                total_cash: Some(size.clone()), available: Some(size.clone()), hold: Some(Q::zero()),
+                net_liquidation: None, as_of: None, includes: None, params: Vec::new(),
+            });
+        }
+        fold.apply(2, stamp(2), &Event::RfqSignal {
+            origin: origin.into(), listing: listing.clone(), rfq_id: id.into(),
+            action: RfqAction::Created, side: None, qty: Some(size.clone()), price: None, details: None,
+        });
+        let bind = |account, tender| {
+            let input = fold.bind_custody(origin, account, std::slice::from_ref(&listing), Some(tender));
+            CustodyBinding::subscribe(std::iter::once(&input))
+        };
+        let sender = bind("sender", id);
+        let competitor = bind("competitor", id);
+        let other_feed = bind("independent", "different");
+        fold.prune_custody_bindings();
+        let other = fold.funding_revision(origin, "independent").unwrap();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let proof = |v: &View, committed| {
+            let mut bytes = Vec::new();
+            v.encode(&mut bytes);
+            let cold: View = decode_all(&bytes).unwrap();
+            assert_eq!(v.solicitation_committed(origin, id), committed);
+            assert_eq!(cold.solicitation_committed(origin, id), committed);
+            assert!(sender.current() && competitor.current() && other_feed.current() && other.current());
+            let revision = v.funding_revision(origin, "competitor").unwrap();
+            revision.on_invalidate(&dirty);
+            revision
+        };
+        let available = proof(&fold, false);
+        let key = (origin.to_owned(), "sender".to_owned(), "quote".to_owned());
+        fold.apply(3, stamp(3), &Event::OrderSubmitted {
+            origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(),
+            asset: usd(), worst_debit: size.clone(), worst_loss: size.clone(),
+            listing: Some(listing), order_intent: None, body_bytes: 0,
+            body_sha256: None, governing_term_sources: Vec::new(),
+        });
+        assert!(available.current());
+        fold.record_submission_rights(key.clone(), crate::liquidity::RecordedLiquidityReservation {
+            cut: 3, uses: Vec::new(), solicitation: Some(id.into()),
+        }, vec![QuoteExercise {
+            bid: ratio(3, 10), side: Side::Buy, quantity: size, limit: ratio(3, 10), lot: PosQ::one(),
+        }]).unwrap();
+        assert!(!available.current() && dirty.swap(false, Ordering::AcqRel));
+        let mut prior = proof(&fold, true);
+        for (cut, outcome, committed) in [
+            (4, DispatchOutcome::PreSendRefused, false),
+            (5, DispatchOutcome::WireUncertain, true),
+            (6, DispatchOutcome::Accepted, true),
+        ] {
+            fold.apply(cut, stamp(cut), &Event::OrderDispatched {
+                origin: key.0.clone(), account: key.1.clone(), client_order_id: key.2.clone(), outcome,
+            });
+            assert_eq!(prior.current(), cut == 6);
+            assert_eq!(dirty.swap(false, Ordering::AcqRel), cut != 6);
+            prior = proof(&fold, committed);
+        }
     }
 
     #[test]
