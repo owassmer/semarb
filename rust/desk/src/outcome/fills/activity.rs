@@ -199,7 +199,7 @@ impl Activity {
         for (name, exposure) in closed {
             self.bank(name, exposure);
         }
-        self.evidence.update([b'G']);
+        self.evidence.update(b"G");
     }
 
     /// A gap of unstated extent: the stream identifiers may name other
@@ -234,7 +234,7 @@ impl Activity {
             self.bank(name, exposure);
         }
         self.books.clear();
-        self.evidence.update([b'C']);
+        self.evidence.update(b"C");
     }
 
     /// What the change feed states it did not deliver. Nothing skipped keeps

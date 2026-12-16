@@ -53,7 +53,7 @@ impl Flow {
             let observed = last.checked_sub(start).expect("a segment ends after it starts");
             self.banked_ns = self.banked_ns.checked_add(observed).expect("observed nanoseconds fit in 64 bits");
         }
-        self.evidence.update([b'G']);
+        self.evidence.update(b"G");
     }
 
     pub fn digest(&self) -> [u8; 32] {
