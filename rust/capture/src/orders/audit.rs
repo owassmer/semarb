@@ -247,7 +247,15 @@ impl Auditor {
             }
             match &env.record {
                 Record::EconomicDecision { .. } => {
-                    self.grants = crate::decisions::grants::Grants::read(&env.record)?;
+                    use crate::decisions::grants::PublicationChange;
+                    match PublicationChange::read(&env.record)? {
+                        PublicationChange::Replace(grants) => self.grants = grants,
+                        PublicationChange::Retain { cut, chain } => {
+                            if cut > env.seq.0 || hex(&self.chain_at(cut)?) != chain {
+                                return Err("invalid retained decision chain".into());
+                            }
+                        }
+                    }
                 }
                 Record::OrderOutcome {
                     origin,

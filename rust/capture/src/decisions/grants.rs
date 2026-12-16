@@ -61,15 +61,31 @@ pub(crate) struct Bindings {
 
 pub(crate) type Shared = Arc<Mutex<Grants>>;
 
-impl Grants {
+pub(crate) enum PublicationChange {
+    Replace(Grants),
+    Retain { cut: u64, chain: String },
+}
+
+impl PublicationChange {
     pub(crate) fn read(record: &Record) -> Result<Self, String> {
         let Record::EconomicDecision { cut, schema: ECONOMIC_INLINE_SCHEMA, payload } = record else {
             // Archived witnesses cannot issue live orders.
-            return Ok(Self::default());
+            return Ok(Self::Replace(Grants::default()));
         };
         let value: serde_json::Value = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
-        if value.get("authorizations").is_none() {
-            return Ok(Self::default());
+        let retain = value.get("retain_grant") == Some(&serde_json::Value::Bool(true));
+        if retain {
+            let empty = serde_json::json!([]);
+            let null = serde_json::Value::Null;
+            if value.get("search_interrupted") != Some(&serde_json::Value::Bool(true))
+                || value.pointer("/evidence/search_budget_hit") != Some(&serde_json::Value::Bool(true))
+                || value.pointer("/sleeves/halted") != Some(&empty)
+                || ["chosen", "holding", "tier"].iter().any(|key| value.get(key) != Some(&null))
+            {
+                return Err("invalid_grant_retention".into());
+            }
+        } else if value.get("authorizations").is_none() {
+            return Ok(Self::Replace(Grants::default()));
         }
         let decision: Decision = serde_json::from_value(value).map_err(|e| e.to_string())?;
         let mut orders: BTreeMap<_, _> = decision.orders.iter().enumerate().map(|(i, id)| (id, i)).collect();
@@ -78,6 +94,12 @@ impl Grants {
             || columns.len() != decision.acts.len() || orders.len() != decision.authorizations.len()
         {
             return Err("inconsistent_decision_membership".into());
+        }
+        if retain {
+            if !orders.is_empty() || !columns.is_empty() {
+                return Err("nonempty_grant_retention".into());
+            }
+            return Ok(Self::Retain { cut: decision.cut, chain: decision.chain });
         }
         let mut grants = BTreeMap::new();
 
@@ -95,13 +117,15 @@ impl Grants {
             let i = orders.remove(&grant.client_order_id).ok_or("unbound_order_authorization")?;
             grants.insert(grant.client_order_id.clone(), (i, grant));
         }
-        Ok(Self {
+        Ok(Self::Replace(Grants {
             spent: vec![false; grants.len()],
             bindings: Arc::new(Bindings { entries: grants }),
-            ..Self::default()
-        })
+            ..Grants::default()
+        }))
     }
+}
 
+impl Grants {
     pub(crate) fn unprepared(&self, seq: u64) -> Result<Arc<Bindings>, &'static str> {
         if self.seq != Some(seq) || !self.prepared.is_empty() {
             return Err("decision_superseded_or_prepared");
@@ -324,7 +348,19 @@ impl Publication {
     }
 
     pub(crate) fn record(&mut self, writer: &TapeWriter, record: Record, evidence: &[Seq]) -> Result<Seq, String> {
-        let mut grants = Grants::read(&record)?;
+        let mut grants = match PublicationChange::read(&record)? {
+            PublicationChange::Replace(grants) => grants,
+            PublicationChange::Retain { cut, chain } => {
+                if digest_hex(&self.chain(writer, cut)?) != chain {
+                    return Err("decision_chain_mismatch".into());
+                }
+                // No change to slot ownership. A concurrent exercise can
+                // reserve and spend its slot while the interruption is logged.
+                return writer.append_durable_with_deps(record, evidence)
+                    .map(|env| env.seq)
+                    .map_err(|e| format!("decision_wal_failed:{:?}", e.kind()));
+            }
+        };
         if let Some((_, first)) = grants.bindings.entries.values().next() {
             if self.chain(writer, first.cut)? != first.chain {
                 return Err("decision_chain_mismatch".into());

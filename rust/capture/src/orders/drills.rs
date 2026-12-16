@@ -4282,6 +4282,35 @@ mod plane1_custody_drills {
         }
         assert_eq!(ready.ready, vec![order.client_order_id.clone()]);
         assert!(ready.through > seq.0);
+        // A valuation interruption must neither replace the prepared slot
+        // nor change the sequence used for the following compact exercise.
+        let interrupted_cut = writer.next_seq();
+        let interrupted_chain = publication.chain(&writer, interrupted_cut.0).unwrap();
+        let mut interrupted = json!({
+            "cut": interrupted_cut.0, "menu": tape::blob::digest_hex(&menu),
+            "chain": tape::blob::digest_hex(&interrupted_chain),
+            "acts": [], "orders": [], "authorizations": [], "retain_grant": true,
+            "search_interrupted": true, "evidence": {"search_budget_hit": true},
+            "sleeves": {"halted": []}, "tier": null, "chosen": null, "holding": null,
+        });
+        let interruption = |value: &serde_json::Value| Record::EconomicDecision {
+            cut: interrupted_cut, schema: tape::record::ECONOMIC_INLINE_SCHEMA,
+            payload: serde_json::to_vec(value).unwrap(),
+        };
+        for (field, invalid) in [
+            ("search_interrupted", json!(false)),
+            ("holding", json!({"lower": "0"})),
+            ("sleeves", json!({"halted": ["entry"]})),
+            ("chain", json!("unbound")),
+            ("acts", json!([{"column": 0}])),
+        ] {
+            let original = interrupted[field].take();
+            interrupted[field] = invalid;
+            assert!(publication.record(&writer, interruption(&interrupted), &[seq]).is_err());
+            interrupted[field] = original;
+        }
+        publication.record(&writer, interruption(&interrupted), &[seq]).unwrap();
+        assert_eq!(publication.grants.lock().unwrap().seq, Some(seq.0));
         let key = view::scoped_key(kxka.id());
         assert!(ledger.view_as_folded(move |v| v.held_pin(&key).is_some()).unwrap());
         let mut forged = exercise.clone();
