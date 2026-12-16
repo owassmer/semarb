@@ -2322,11 +2322,11 @@ impl ValuationWake {
             || self.wall.is_some_and(|ns| now.wall_ns >= ns)
     }
 
-    fn priced(menu: (Option<u64>, Option<u64>), forecast: (Option<u64>, Option<u64>)) -> Self {
+    fn priced(deadlines: &[(Option<u64>, Option<u64>)]) -> Self {
         Self {
             pending: false,
-            monotonic: menu.0.into_iter().chain(forecast.0).min(),
-            wall: menu.1.into_iter().chain(forecast.1).min(),
+            monotonic: deadlines.iter().filter_map(|deadline| deadline.0).min(),
+            wall: deadlines.iter().filter_map(|deadline| deadline.1).min(),
         }
     }
 }
@@ -2595,13 +2595,17 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             wake = ValuationWake::default();
             match prepared {
                 Ok(Some(work)) => {
-                    wake = ValuationWake::priced(economic.menus.next_deadline(), economic.forecast_deadline);
+                    wake = ValuationWake::priced(&[
+                        economic.menus.next_deadline(),
+                        economic.forecast_deadline,
+                        economic.bankroll.next_deadline(),
+                    ]);
                     schedule
                         .send(work)
                         .map_err(|_| "portfolio worker stopped")?;
                     portfolio.searching = Some((cut, started));
                 }
-                Ok(None) => {}
+                Ok(None) => wake = ValuationWake::priced(&[economic.bankroll.next_deadline()]),
                 Err(reason) => {
                     let mut guard = lock.lock().map_err(|_| "submitter lock poisoned")?;
                     guard.pending = Some(SubmitJob {
@@ -3543,12 +3547,15 @@ mod tests {
             feed.verify(&tally, &read, &mut slots)?;
             let expiry = now.monotonic_ns + validity_ns(true);
             let lifecycle = now.wall_ns + validity_ns(false);
-            wake = ValuationWake::priced((Some(expiry), None), (Some(expiry + 1), Some(lifecycle)));
+            wake = ValuationWake::priced(&[(Some(expiry), None), (Some(expiry + 1), Some(lifecycle))]);
             assert!(!wake.due(now));
             assert!(wake.due(clock::Stamp { monotonic_ns: expiry, ..now }));
             assert!(wake.due(clock::Stamp { wall_ns: lifecycle, ..now }));
-            wake = ValuationWake::priced((Some(expiry), Some(lifecycle)), (Some(expiry - 1), None));
+            wake = ValuationWake::priced(&[(Some(expiry), Some(lifecycle)), (Some(expiry - 1), None)]);
             assert!(wake.due(clock::Stamp { monotonic_ns: expiry - 1, ..now }));
+            wake = ValuationWake::priced(&[(None, None), (None, None), (None, Some(lifecycle))]);
+            assert!(wake.due(clock::Stamp { wall_ns: lifecycle, ..now }));
+            assert!(!wake.due(clock::Stamp { wall_ns: lifecycle - 1, ..now }));
             let later = feed.read(&mut follower, &mut tally)?;
             assert!(later.schedule.is_empty());
             next_read = Some(later);
