@@ -9,7 +9,7 @@ use std::io::Read;
 
 type Test<T> = Result<T, Box<dyn std::error::Error>>;
 
-fn with_orders(root: &Path) -> Test<(u64, u64)> {
+pub(crate) fn with_orders(root: &Path) -> Test<(u64, u64)> {
     order_path(root, None)
 }
 
@@ -282,6 +282,7 @@ fn compare_order_paths(dispute: Option<Conflict>) -> Test<()> {
         let report: Value = serde_json::from_slice(&fs::read(root.join("serve.json"))?)?;
         assert_eq!(report["withdrawn_claims"], 1);
         assert_eq!(report["joint_orders"]["determinations"], 0);
+        assert_eq!(report["joint_orders"]["by_question"], serde_json::json!({}));
         assert!(report["test"]
             .as_object()
             .ok_or("test results")?

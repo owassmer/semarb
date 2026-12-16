@@ -11,8 +11,15 @@ use desk::outcome::{
 use exact::num::{Cmp, Q};
 use latent::world::{Example, Observation, Target, Trainer};
 use serde::Serialize;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use view::Key;
+
+#[cfg(test)]
+#[path = "tests/score_revisions.rs"]
+mod score_revisions;
 
 #[derive(Default, Serialize)]
 pub(super) struct Scores {
@@ -40,27 +47,22 @@ struct Point {
     p: [f64; 4],
     baseline: Option<[f64; 4]>,
 }
+fn group(subject: &Subject) -> String {
+    format!(
+        "{} {:?} buy={} immediate={} post_only={} horizon_ns={}",
+        subject.origin,
+        subject.basis,
+        subject.buy,
+        subject.immediate,
+        subject.post_only,
+        subject.horizon_ns
+    )
+}
+
 impl Point {
-    fn apply(&self, subject: &Subject, outcome: usize, undo: bool, scores: &mut Scores) {
-        let name = format!(
-            "{} {:?} buy={} immediate={} post_only={} horizon_ns={}",
-            subject.origin,
-            subject.basis,
-            subject.buy,
-            subject.immediate,
-            subject.post_only,
-            subject.horizon_ns
-        );
-        let row = scores.by_question.entry(name).or_default();
-        let update = |n: &mut u64| {
-            if undo {
-                *n -= 1;
-            } else {
-                *n += 1;
-            }
-        };
-        update(&mut row.cells[outcome]);
-        let weight = count(subject.one_in) * if undo { -1.0 } else { 1.0 };
+    fn score(&self, subject: &Subject, outcome: usize, row: &mut Score) {
+        row.cells[outcome] += 1;
+        let weight = count(subject.one_in);
         let brier = |p: &[f64; 4]| {
             p.iter()
                 .enumerate()
@@ -70,7 +72,7 @@ impl Point {
         row.weighted_trials += weight;
         row.brier_sum += weight * brier(&self.p);
         if self.p[outcome] == 0.0 {
-            update(&mut row.zero_likelihood);
+            row.zero_likelihood += 1;
         } else {
             row.finite_log_loss -= weight * self.p[outcome].ln();
         }
@@ -105,6 +107,9 @@ pub(super) struct Panel {
     open: BTreeMap<(Digest, u64), Pending>,
     held: BTreeMap<Key, Vec<Filled>>,
     applied: BTreeMap<Digest, Applied>,
+    // Each score reads its surviving notices in receipt order. A notice
+    // may pay several orders. The immutable forecasts live in applied.
+    scored: BTreeMap<String, Vec<(Digest, usize, usize)>>,
     pub scores: Scores,
 }
 
@@ -119,6 +124,42 @@ pub(super) struct AtIssue<'a> {
 }
 
 impl Panel {
+    fn withdraw_scores(&mut self, notice: &Digest, groups: BTreeSet<String>) -> Result<(), String> {
+        for name in groups {
+            let trials = self
+                .scored
+                .get_mut(&name)
+                .ok_or("missing joint score history")?;
+            let before = trials.len();
+            trials.retain(|(id, _, _)| id != notice);
+            if trials.len() == before {
+                return Err("award missing from joint score history".into());
+            }
+            self.scores.by_question.remove(&name);
+            if trials.is_empty() {
+                self.scored.remove(&name);
+                continue;
+            }
+            // Subtracting a floating point loss leaves a rounding residue.
+            // Reapply only this series, without another model evaluation.
+            let mut score = Score::default();
+            for &(id, i, hit) in trials.iter() {
+                let row = self
+                    .applied
+                    .get(&id)
+                    .and_then(|grade| grade.rows.get(i))
+                    .ok_or("scored order has no recorded determination")?;
+                row.question
+                    .point
+                    .as_ref()
+                    .ok_or("no issued joint prediction")?
+                    .score(&row.question.subject, hit, &mut score);
+            }
+            self.scores.by_question.insert(name, score);
+        }
+        Ok(())
+    }
+
     pub fn register(
         &mut self,
         at: AtIssue<'_>,
@@ -248,7 +289,7 @@ impl Panel {
                 };
                 let paid =
                     [long, short].map(|award| award.as_ref().map(|x| x.amount.is_positive()));
-                for row in &rows {
+                for (place, row) in rows.iter().enumerate() {
                     if row.usable > label.usable {
                         return Err("settlement predates its execution witness".into());
                     }
@@ -264,7 +305,16 @@ impl Panel {
                         .position(|&b| b)
                         .ok_or("joint outcome outside support")?;
                     if let Some(point) = &q.point {
-                        point.apply(subject, index, false, &mut self.scores);
+                        let name = group(subject);
+                        point.score(
+                            subject,
+                            index,
+                            self.scores.by_question.entry(name.clone()).or_default(),
+                        );
+                        self.scored
+                            .entry(name)
+                            .or_default()
+                            .push((label.id, place, index));
                         publish(&Publication::Outcome {
                             evidence: label.usable,
                             action: subject.action_id,
@@ -307,23 +357,17 @@ impl Panel {
                 let Some(applied) = self.applied.remove(notice) else {
                     return Ok(examples);
                 };
-                let mut scored = false;
+                let mut groups = BTreeSet::new();
                 for row in &applied.rows {
                     let subject = &row.question.subject;
-                    let Some(pays) = applied.paid[usize::from(!subject.buy)] else {
+                    if applied.paid[usize::from(!subject.buy)].is_none() {
                         self.scores.unresolved_awards -= 1;
-                        continue;
-                    };
-                    if let Some(point) = &row.question.point {
-                        let index = CELLS
-                            .iter()
-                            .position(|&v| v == (row.whole, pays))
-                            .ok_or("invalid settlement cell")?;
-                        point.apply(subject, index, true, &mut self.scores);
-                        scored = true;
+                    } else if row.question.point.is_some() {
+                        groups.insert(group(subject));
                     }
                 }
-                if scored {
+                if !groups.is_empty() {
+                    self.withdraw_scores(notice, groups)?;
                     publish(&Publication::Retract {
                         evidence: label.usable,
                         settlement: *notice,

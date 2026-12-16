@@ -1,5 +1,5 @@
 #[path = "tests/order_evidence.rs"]
-mod order_evidence;
+pub(super) mod order_evidence;
 #[path = "tests/revisions.rs"]
 mod revisions;
 use super::{follow, replay, Options};
