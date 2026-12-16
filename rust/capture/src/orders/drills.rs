@@ -2780,6 +2780,7 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
     let adm_rej =
         super::admit_with_overlay_and_cell(folded, &overlay, &req_rej, &local, cell).expect("ord-rej admitted");
     commit_admitted(&writer, &mut overlay, &req_rej, adm_rej);
+    super::prepare::check_residual_handoff(&folded.view, &overlay, now.monotonic_ns);
 
     let req4 = make_req("ord-after-rej", "20.00", "0.4800", "10.00");
     let Err(blocked) = super::admit_with_overlay_and_cell(folded, &overlay, &req4, &local, cell) else {

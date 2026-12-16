@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod funding;
+pub use funding::FundingRevision;
 mod readiness;
 mod reservations;
 pub use readiness::{CustodyBinding, CustodyValidity};
@@ -3923,7 +3924,7 @@ impl View {
         native_key: Key,
         params: Vec<stored::StoredParam>,
         records: Vec<Mag>,
-    ) -> (Vec<stored::StoredParam>, Vec<Mag>, Vec<ObligationKind>) {
+    ) -> (Vec<stored::StoredParam>, Vec<Mag>, Vec<ObligationKind>, Vec<Key>) {
         let mut params = MergedParams::of(params);
         let mut records = MergedRecords::of(records);
         let mut obligations: Vec<ObligationKind> = Vec::new();
@@ -3991,7 +3992,7 @@ impl View {
                 }
             }
         }
-        (params.list, records.list, obligations)
+        (params.list, records.list, obligations, visited)
     }
 
     /// Every agreement key visited by [`Self::inherit`] starting from `agreement`: the agreement
@@ -4038,7 +4039,7 @@ impl View {
         if !self.agreements.contains_key(&key) {
             return None;
         }
-        let (params, _, _) = self.inherit(key, Vec::new(), Vec::new());
+        let (params, _, _, _) = self.inherit(key, Vec::new(), Vec::new());
         Some(params.iter().map(|p| self.names.param(p)).collect())
     }
 
@@ -4046,7 +4047,11 @@ impl View {
     /// stated parents by FIFO BFS. Same-agreement disagreements remain visible; only parent
     /// inheritance follows listing -> direct parent -> grandparent precedence.
     fn resolved_listing(&self, raw: &stored::StoredListing) -> Listing {
-        let (params, records, mut obligations) = self.inherit(
+        self.resolve_with_lineage(raw).0
+    }
+
+    fn resolve_with_lineage(&self, raw: &stored::StoredListing) -> (Listing, Vec<Key>) {
+        let (params, records, mut obligations, lineage) = self.inherit(
             self.names.key(raw.agreement),
             raw.params.clone(),
             raw.records.clone(),
@@ -4101,7 +4106,7 @@ impl View {
         }
 
         out.obligations = obligations;
-        out
+        (out, lineage)
     }
 
     /// Return all concrete identified acquisition obligations across every declared listing and
@@ -4179,6 +4184,12 @@ impl View {
 
     pub(crate) fn has_listing_key(&self, key: &Key) -> bool {
         self.listings.contains_key(key)
+    }
+
+    /// Resolve the listing and its exact read set in one traversal. Includes
+    /// absent parents and references whose fields nearer terms supersede.
+    pub fn listing_with_lineage(&self, agreement: &Agreement) -> Option<(Listing, Vec<Key>)> {
+        self.listings.get(&scoped_key(agreement.id())).map(|raw| self.resolve_with_lineage(raw))
     }
 
     pub fn listing(&self, agreement: &Agreement) -> Option<Listing> {
@@ -5371,8 +5382,9 @@ impl View {
     }
 
     fn refresh_account_reserves(&mut self, origin: &str, account: &str, cut: u64) {
-        let closures: Vec<_> = self.order_posting_closures.iter()
-            .filter(|((o, a, _), _)| o == origin && a == account)
+        let start = (origin.to_owned(), account.to_owned(), String::new());
+        let closures: Vec<_> = self.order_posting_closures.range(start..)
+            .take_while(|((o, a, _), _)| o == origin && a == account)
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         if closures.is_empty() {
@@ -6096,6 +6108,9 @@ impl View {
                 let code = matches!(event, Event::ListingDeclared { .. }).then(|| listing.id().code());
                 let readers = self.cash_readers.get_or_init(|| law::Readers::at(self));
                 let matching = readers.matching(&key, code);
+                for (origin, account, _) in &matching {
+                    self.funding_index.account_changed(origin, account);
+                }
                 debug_assert_eq!(matching, self.accounts.iter().filter(|(_, ledger)| {
                     !ledger.law.after.is_empty() && (ledger.law.by_agreement.contains_key(&key)
                         || code.is_some_and(|c| ledger.law.by_code.contains_key(c)))
@@ -10272,7 +10287,13 @@ mod tests {
         crate::encoding::Encoded::encode(&indexed, &mut bytes);
         let restored: crate::Folded = crate::encoding::decode_all(&bytes).expect("restore fee");
         for mut fold in [indexed, restored] {
+            let pool = ("kalshi".to_owned(), "a".to_owned(), scoped_key(usd().id()));
+            let _ = fold.check_funded("kalshi", "a", &usd(), &Q::zero());
+            assert!(fold.view.has_basis(&pool));
+            fold.apply(7, stamp(7), &declare(mkt("unrelated")));
+            assert!(fold.view.has_basis(&pool));
             fold.apply(7, stamp(7), &declare(listing.clone()));
+            assert!(!fold.view.has_basis(&pool));
             let readers = fold.view.cash_readers.get().expect("catalog readers");
             let key = scoped_key(listing.id());
             let other = scoped_key(mkt("unrelated").id());
@@ -10928,21 +10949,24 @@ mod tests {
         let mut resolved = 0;
         for raw in view.listings.values() {
             let key = view.names.key(raw.agreement);
-            let indexed = view.inherit(key.clone(), raw.params.clone(), raw.records.clone());
+            let (params, records, obligations, _) = view.inherit(key.clone(), raw.params.clone(), raw.records.clone());
             let scanned = inherit_by_scan(view, key, raw.params.clone(), raw.records.clone());
-            assert!(indexed == scanned, "a listing resolved otherwise than by the scan");
+            assert!((params, records, obligations) == scanned, "a listing resolved otherwise than by the scan");
             resolved += 1;
         }
         for key in view.agreements.keys() {
-            let indexed = view.inherit(key.clone(), Vec::new(), Vec::new());
+            let (params, records, obligations, _) = view.inherit(key.clone(), Vec::new(), Vec::new());
             let scanned = inherit_by_scan(view, key.clone(), Vec::new(), Vec::new());
-            assert!(indexed == scanned, "an agreement resolved otherwise than by the scan");
+            assert!((params, records, obligations) == scanned, "an agreement resolved otherwise than by the scan");
             resolved += 1;
         }
         assert_eq!(resolved, 7, "the listings and agreements resolved");
 
         // The state takes every branch, so the equality above is not vacuous.
-        let below_event = view.listing(&mkt("T70")).expect("a listing below the event");
+        let (below_event, lineage) = view.listing_with_lineage(&mkt("T70")).expect("a listing below the event");
+        assert_eq!(lineage, view.agreement_lineage_keys(&mkt("T70")));
+        let (_, lineage) = view.listing_with_lineage(&mkt("T78")).expect("listing parent");
+        assert_eq!(lineage, view.agreement_lineage_keys(&mkt("T78")));
         let rule = term("rule");
         let close = term("close time");
         let rules: Vec<&Param> = below_event.params.iter().filter(|p| p.quantity == rule).collect();

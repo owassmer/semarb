@@ -224,11 +224,11 @@ impl Bindings {
             return Err("grant_membership_mismatch");
         }
         templates.iter().enumerate().map(|(i, exercise)| {
-            let id = self.exercise_id(&exercise.request.client_order_id)?;
-            if usize::try_from(id.slot) != Ok(i) {
+            let (index, grant) = self.entries.get(&exercise.request.client_order_id)
+                .ok_or("unrecorded_decision_order")?;
+            if *index != i {
                 return Err("grant_membership_mismatch");
             }
-            let (_, grant) = &self.entries[&exercise.request.client_order_id];
             grant.check(exercise)?;
             Ok(grant.expires_monotonic_ns)
         }).collect()

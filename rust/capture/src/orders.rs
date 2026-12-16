@@ -1534,6 +1534,8 @@ const WAL_OVERHEAD_BYTES: usize = 384;
 struct PreparedSubmission {
     prepared: Arc<PreparedWire>,
     grant: Option<Arc<GrantBytes>>,
+    rights: Option<Arc<prepare::Rights>>,
+    funding: Option<view::state::FundingRevision>,
     deadline_monotonic_ns: u64,
     authorized: Option<Arc<view::Exercise>>,
 }
@@ -1610,6 +1612,8 @@ impl NativeWire {
         }
         Ok(PreparedSubmission {
             grant: None,
+            rights: None,
+            funding: None,
             prepared: Arc::new(PreparedWire { wire: self, wal: out, liquidity_at, debit, loss }),
             deadline_monotonic_ns,
             authorized: None,
@@ -2174,6 +2178,9 @@ fn admit_prepared_with_overlay_and_cell(
     let (ep_cfg_opt, resolved_host, account_owned) =
         destination(view, origin, named, local, &now_utc)?;
     let account = account_owned.as_str();
+    let commitments = || active_overlay().chain(prep.rights.iter().flat_map(|rights| {
+        rights.remaining(view, origin, account, client_order_id, overlay, local.monotonic_ns)
+    }));
     let identity = (
         origin.to_owned(),
         account.to_owned(),
@@ -2284,7 +2291,7 @@ fn admit_prepared_with_overlay_and_cell(
         {
             return Err(Refusal::recorded(account, "origin_not_permitted_by_word"));
         }
-        check_pending_funding(view, origin, account, &asset, &effective_debit, active_overlay())?;
+        check_pending_funding(view, origin, account, &asset, &effective_debit, commitments())?;
     }
 
     let mut position = None;
@@ -2295,9 +2302,9 @@ fn admit_prepared_with_overlay_and_cell(
         let Some((ref wire, _, _)) = prep.decoded else {
             return Err(Refusal::recorded(account, "missing_order_body"));
         };
-        check_order_account(view, origin, account, wire, &now_utc, active_overlay())?;
+        check_order_account(view, origin, account, wire, &now_utc, commitments())?;
         position = wire.position_commitment();
-        check_shard(view, origin, account, wire, &asset, &effective_debit, active_overlay())?;
+        check_shard(view, origin, account, wire, &asset, &effective_debit, commitments())?;
         listing_code = Some(wire.listing_code.clone());
         let listing = view
             .resolved_listing_by_code(origin, &wire.listing_code)
@@ -3113,6 +3120,9 @@ fn handle_order(
                     if bound.as_ref().is_some_and(|slot| slot.account != admitted.account) {
                         return Err(Refusal::reply("prepared_account_changed"));
                     }
+                    if !admitted.cancel {
+                        prep.funding = folded.view.funding_revision(&prep.origin, &admitted.account);
+                    }
                     Ok((HandledSubmission::Prepared(prep), admitted))
                 }
                 #[cfg(test)]
@@ -3604,6 +3614,10 @@ fn handle_order(
                 let _ = pending.reply(false, "grant_not_prepared");
                 return;
             };
+            if !is_cancel && !prep.funding.as_ref().is_some_and(view::state::FundingRevision::current) {
+                let _ = pending.reply(false, "funding_changed_before_commit");
+                return;
+            }
             let consumed = current.consume_live(request, slot, clock::now().monotonic_ns);
             if let Err(reason) = consumed {
                 let _ = pending.reply(false, reason);
@@ -3614,9 +3628,13 @@ fn handle_order(
             }
             writer.append_durable_with_deps(intent, &evidence_seqs)
         }
-        HandledSubmission::Prepared(_) => {
+        HandledSubmission::Prepared(prep) => {
             if !is_cancel && !matches!(inbox.grants.try_lock(), Ok(book) if !book.names(client_order_id)) {
                 let _ = pending.reply(false, "missing_decision_reference");
+                return;
+            }
+            if !is_cancel && !prep.funding.as_ref().is_some_and(view::state::FundingRevision::current) {
+                let _ = pending.reply(false, "funding_changed_before_commit");
                 return;
             }
             writer.append_durable_with_deps(intent, &evidence_seqs)
