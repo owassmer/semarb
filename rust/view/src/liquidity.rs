@@ -1980,6 +1980,9 @@ mod tests {
         book(&mut local, "X_YES", 31, ("0.6", "3"), ("0.7", "8"));
         let bind = |f: &crate::Folded| PreparedBook::bind(f, "venue", &agreement("X_YES"), &at).unwrap();
         let frozen = bind(&folded);
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dirty = Arc::new(AtomicBool::new(false));
+        frozen.on_invalidate(&dirty);
         let mut wal = folded.clone();
         let key = reserve(&mut wal, &full);
         let mut pending = wal.liquidity_reservations()[&key].clone();
@@ -1994,9 +1997,11 @@ mod tests {
         assert!(held.len() == 1 && held[0].quantity == q("2"));
         pending.uses[0].native.listing = agreement("A");
         assert!(frozen.exercise(&local.market, &at, &[(key.clone(), &pending)]).is_err());
-        assert!(frozen.current());
+        assert!(frozen.current() && !dirty.load(Ordering::Acquire));
         reserve(&mut folded, &full);
-        assert!(!frozen.current());
+        assert!(!frozen.current() && dirty.swap(false, Ordering::AcqRel));
+        frozen.on_invalidate(&dirty);
+        assert!(dirty.load(Ordering::Acquire));
         let outstanding = bind(&folded);
         folded.view.classify_reservation(&key, Some((31, true)));
         assert!(!outstanding.current());

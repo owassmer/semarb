@@ -190,6 +190,11 @@ impl PreparedBook {
         self.validity.current()
     }
 
+    /// Signal receipt-driven withdrawals. The clock still requires [`Self::valid_at`].
+    pub fn on_invalidate(&self, dirty: &Arc<std::sync::atomic::AtomicBool>) {
+        self.validity.on_invalidate(dirty);
+    }
+
     pub fn valid_at(&self, at: &UtcInstant) -> bool {
         self.current() && at.starts_at_or_after(&self.from)
             && self.until.as_ref().is_none_or(|until| at.strictly_before(until))

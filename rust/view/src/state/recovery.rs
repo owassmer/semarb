@@ -789,7 +789,7 @@ impl View {
         qty: Q,
         price: Q,
     ) -> Result<(), &'static str> {
-        self.funding_index.clear();
+        self.funding_index.account_changed(&key.0, &key.1);
         if !qty.is_positive()
             || self
                 .recoveries
@@ -922,7 +922,8 @@ impl View {
         reservation: crate::liquidity::RecordedLiquidityReservation,
         exercises: Vec<QuoteExercise>,
     ) -> Result<(), &'static str> {
-        self.funding_index.clear();
+        // Recording the reservation withdraws this owner's proof before any
+        // rights or disputes change, including a submission with no depth uses.
         let quote = reservation.solicitation.is_some();
         self.record_liquidity_reservation(key.clone(), reservation)
             .map_err(|_| "conflicting durable liquidity reservation")?;
@@ -1026,7 +1027,7 @@ impl View {
         reply: SourceVersion,
         cut: u64,
     ) -> Result<(), &'static str> {
-        self.funding_index.clear();
+        self.funding_index.account_changed(&key.0, &key.1);
         let (_, intent) = self.entry_intent(&key).ok_or("entry without submission")?;
         let solicitation = self.liquidity_reservations.get(&key).and_then(|r| r.solicitation.as_ref());
         let quote = solicitation.is_some();
@@ -1053,6 +1054,8 @@ impl View {
         {
             self.recoveries.contradicted.insert(key.clone());
             if let Some((old, _)) = entries.get(&native) {
+                // An invitation's ticket namespace can span clearing groups.
+                self.funding_index.account_changed(&old.0, &old.1);
                 self.recoveries.contradicted.insert(old.clone());
             }
             self.refresh_recovery(&key.0, &key.1, cut);
@@ -1071,7 +1074,15 @@ impl View {
             .insert(native, (key, [request, reply]));
         Ok(())
     }
+
+    pub(super) fn ticket_changed(&mut self, ticket: &ReserveKey) {
+        if let Some((key, _)) = self.recoveries.quote_entries.get(ticket) {
+            self.funding_index.account_changed(&key.0, &key.1);
+        }
+    }
+
     pub(super) fn dispute_ticket(&mut self, ticket: ReserveKey, cut: u64) {
+        self.ticket_changed(&ticket);
         if let Some((key, _)) = self.recoveries.quote_entries.get(&ticket).cloned() {
             self.recoveries.contradicted.insert(key.clone());
             self.refresh_recovery(&key.0, &key.1, cut);

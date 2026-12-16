@@ -21,7 +21,49 @@ enum Input {
 #[derive(Default)]
 pub(super) struct Bindings(Mutex<BTreeMap<Input, Publisher>>);
 
-type Subscribers = Mutex<Option<Vec<Weak<AtomicBool>>>>;
+/// A prepared dependency has one irreversible withdrawal and may wake more
+/// than one consumer. Registration and withdrawal cannot miss one another.
+pub(super) struct Revision {
+    current: AtomicBool,
+    listeners: Mutex<Vec<Weak<AtomicBool>>>,
+}
+
+impl Revision {
+    pub(super) fn new() -> Self {
+        Self { current: AtomicBool::new(true), listeners: Mutex::new(Vec::new()) }
+    }
+
+    pub(super) fn current(&self) -> bool {
+        self.current.load(Ordering::Acquire)
+    }
+
+    pub(super) fn on_invalidate(&self, dirty: &Arc<AtomicBool>) {
+        let mut listeners = self.listeners.lock().expect("revision subscribers");
+        if !self.current() {
+            dirty.store(true, Ordering::Release);
+            return;
+        }
+        let weak = Arc::downgrade(dirty);
+        listeners.retain(|listener| listener.strong_count() > 0);
+        if !listeners.iter().any(|listener| listener.ptr_eq(&weak)) {
+            listeners.push(weak);
+        }
+    }
+
+    pub(super) fn invalidate(&self) {
+        if !self.current.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let mut listeners = self.listeners.lock().expect("revision subscribers");
+        for listener in listeners.drain(..) {
+            if let Some(dirty) = listener.upgrade() {
+                dirty.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+type Subscribers = Mutex<Option<Vec<Weak<Revision>>>>;
 
 // A subscriber may temporarily hold a strong reference while registering.
 // Removal must revoke even then, before the ledger advances to the new cut.
@@ -38,7 +80,7 @@ impl Drop for Publisher {
         let subscribers = self.0.lock().expect("custody subscriptions").take();
         for ticket in subscribers.into_iter().flatten() {
             if let Some(valid) = ticket.upgrade() {
-                valid.store(false, Ordering::Release);
+                valid.invalidate();
             }
         }
     }
@@ -53,11 +95,15 @@ impl Clone for Bindings {
 pub struct CustodyBinding(Vec<Weak<Subscribers>>);
 
 /// Every member of one alternative observes the same irreversible withdrawal.
-pub struct CustodyValidity(Arc<AtomicBool>);
+pub struct CustodyValidity(Arc<Revision>);
 
 impl CustodyValidity {
     pub fn current(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.current()
+    }
+
+    pub(crate) fn on_invalidate(&self, dirty: &Arc<AtomicBool>) {
+        self.0.on_invalidate(dirty);
     }
 }
 
@@ -65,19 +111,19 @@ impl CustodyBinding {
     /// A revision between the ledger read and subscription drops the
     /// publisher. Never attach to a replacement at the same coordinate.
     pub fn subscribe<'a>(inputs: impl Iterator<Item = &'a Self>) -> CustodyValidity {
-        let valid = Arc::new(AtomicBool::new(true));
+        let valid = Arc::new(Revision::new());
         let mut seen = BTreeSet::new();
         for input in inputs.flat_map(|binding| binding.0.iter()) {
             if !seen.insert(input.as_ptr()) {
                 continue;
             }
             let Some(publisher) = input.upgrade() else {
-                valid.store(false, Ordering::Release);
+                valid.invalidate();
                 break;
             };
             let mut subscribers = publisher.lock().expect("custody subscriptions");
             let Some(watchers) = subscribers.as_mut() else {
-                valid.store(false, Ordering::Release);
+                valid.invalidate();
                 break;
             };
             watchers.push(Arc::downgrade(&valid));

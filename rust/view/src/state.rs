@@ -2455,7 +2455,7 @@ impl View {
         key: ReserveKey,
         reservation: crate::liquidity::RecordedLiquidityReservation,
     ) -> Result<(), crate::liquidity::LiquidityReservationConflict> {
-        self.funding_index.clear();
+        self.funding_index.account_changed(&key.0, &key.1);
         for route in &reservation.uses {
             self.pin(&route.native.listing);
         }
@@ -6746,21 +6746,41 @@ impl View {
         client: &str,
         target: &str,
     ) -> Option<&str> {
-        let mut addresses = self
-            .order_addresses
-            .iter()
-            .filter_map(|((o, a, c, address), ids)| {
-                if o != origin || a != account || c != client || ids.len() != 1 {
+        let mut addresses = self.addresses_for(origin, account, target)
+            .filter_map(|(api_client, address)| (api_client == client).then_some(address));
+        let result = addresses.next()?;
+        addresses.next().is_none().then_some(result)
+    }
+
+    /// All current clients with exactly one safe cancellation address for
+    /// this order. The connected API client remains a dispatch-time input.
+    pub fn cancellation_addresses(
+        &self, origin: &str, account: &str, target: &str,
+    ) -> BTreeMap<String, String> {
+        let mut clients = BTreeMap::new();
+        for (client, address) in self.addresses_for(origin, account, target) {
+            clients.entry(client).and_modify(|unique| *unique = None).or_insert(Some(address));
+        }
+        clients.into_iter().filter_map(|(client, unique)| {
+            Some((client.to_owned(), unique?.to_owned()))
+        }).collect()
+    }
+
+    fn addresses_for<'a, 'b: 'a>(
+        &'b self, origin: &'a str, account: &'a str, target: &'a str,
+    ) -> impl Iterator<Item = (&'b str, &'b str)> + 'a {
+        let start = (origin.to_owned(), account.to_owned(), String::new(), String::new());
+        self.order_addresses.range(start..)
+            .take_while(move |((o, a, _, _), _)| o == origin && a == account)
+            .filter_map(move |((o, a, client, address), ids)| {
+                if ids.len() != 1 {
                     return None;
                 }
                 let id = ids.first()?;
-                let reference = self
-                    .order_id_to_client
-                    .get(&(o.clone(), a.clone(), id.clone()));
-                (id == target || reference.is_some_and(|v| v == target)).then_some(address.as_str())
-            });
-        let result = addresses.next()?;
-        addresses.next().is_none().then_some(result)
+                let reference = self.order_id_to_client.get(&(o.clone(), a.clone(), id.clone()));
+                (id == target || reference.is_some_and(|v| v == target))
+                    .then_some((client.as_str(), address.as_str()))
+            })
     }
 
     pub fn has_client_order_id(&self, origin: &str, account: &str, client_order_id: &str) -> bool {
@@ -6884,6 +6904,7 @@ impl View {
             }
         }
         let terminal = matches!(row.action, RfqAction::QuoteExecuted | RfqAction::QuoteDeleted);
+        self.ticket_changed(&quote_key);
         self.quotes.insert(quote_key.clone(), row);
         if terminal {
             self.apply_exercise(&quote_key, cut);
