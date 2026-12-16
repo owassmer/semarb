@@ -4346,7 +4346,6 @@ fn by_mag(a: &Mag, b: &Mag) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use exact::name::{Quantity, Scoped};
 
     #[test]
     fn issuer_program_changes_reach_only_members_offering_the_required_ports() -> Result<(), String> {
@@ -4371,9 +4370,9 @@ mod tests {
             apply(events)?;
             Ok(one)
         };
-        // In one day's buckets the first two outcomes are named by the
-        // subtitle, the other two by the numeric floor in the same subtitle.
-        // Both kinds of parameter legitimately have the same code.
+        // Perturb only coordinate kind in two of a day's four buckets.
+        // A construction key records the names and cannot distinguish the
+        // inline outcome from a number that bears the same field name.
         let mut rows = Vec::new();
         for code in ["KXHIGHNY-26DEC01-B44.5", "KXHIGHNY-26DEC01-B46.5",
                      "KXHIGHNY-26DEC01-B48.5", "KXHIGHNY-26DEC01-B50.5"] {
@@ -4381,32 +4380,27 @@ mod tests {
                 matches!(event, Event::ListingDeclared { listing, .. } if listing.id().code() == code.as_bytes())
             }).ok_or("recorded bucket")?.clone());
         }
-        for (i, event) in rows.iter_mut().enumerate() {
-            let Event::ListingDeclared { params, .. } = event else { unreachable!() };
-            params.retain_mut(|p| {
-                if !matches!(p.value, ParamValue::Scalar { .. }) {
-                    return true;
-                }
-                if i < 2 || p.quantity.id().code() != b"floor strike" {
-                    return false;
-                }
-                p.quantity = Quantity::of(Scoped::of(b"term", b"yes_sub_title"));
-                true
-            });
-        }
         let mut one = fold(&rows)?;
-        let (name, family) = one.constructions.iter().find(|(_, c)| c.members.len() == 4)
+        let family = one.constructions.values_mut().find(|c| c.members.len() == 4)
             .ok_or("one four-member construction")?;
-        assert_eq!(one.constructions[name].coordinates, ["yes_sub_title"]);
-        assert_eq!(family.offers.len(), 2);
+        assert_eq!(family.coordinates, ["cap strike", "floor strike"]);
         let pool = family.pool.clone();
+        for key in family.members.iter().take(2) {
+            let l = one.listings.get_mut(key).ok_or("bucket")?;
+            let (_, word, span) = l.read.outcome().ok_or("recorded subtitle")?;
+            count(&mut family.offers, PortLayout::of(&l.written), false);
+            l.written[0].1 = Coordinate::Word(Arc::clone(word));
+            l.written[0].2 = span;
+            count(&mut family.offers, PortLayout::of(&l.written), true);
+        }
+        assert_eq!(family.offers.len(), 2);
         let learned = fold(&events)?;
-        let offered = PortLayout(vec![true]).offered();
+        let offered = PortLayout(vec![true, true]).offered();
         let numeric = learned.pool_programs[&pool].iter().map(|(g, _)| g).find(|g| {
             let need = g.ports();
             need.iter().all(|port| offered.contains_key(*port))
                 && (need.contains("slot0") || need.contains("underlying-slot0"))
-        }).ok_or("numeric tail program")?.clone();
+        }).ok_or("numeric bucket program")?.clone();
         let expected: BTreeSet<_> = one.listings.values()
             .filter(|l| l.offered().contains_key("slot0"))
             .map(|l| l.read.clause()).collect::<Result<_, _>>()?;
