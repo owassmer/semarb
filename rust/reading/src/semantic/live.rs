@@ -1450,6 +1450,9 @@ pub struct SystemOne {
     /// Every distinct program each issuer pays by, with how many of its constructions hold it:
     /// kept as constructions' programs change, never recounted from them.
     pool_programs: BTreeMap<String, Vec<(Program, usize)>>,
+    /// Issuers whose ordered alternatives may have changed in this receipt.
+    /// The pre-receipt order matters when two programs bind to one target.
+    prior_pools: BTreeMap<String, Vec<Program>>,
     /// Distinct readable issuer programs for each slot alias pattern, in pool order.
     applicable: Applicable,
     /// Every program the fold holds, each in one allocation however many readings, pools,
@@ -1681,6 +1684,7 @@ impl SystemOne {
             weighed: BTreeMap::new(),
             pools: BTreeMap::new(),
             pool_programs: BTreeMap::new(),
+            prior_pools: BTreeMap::new(),
             applicable: BTreeMap::new(),
             programs: Programs::default(),
             pages: BTreeMap::new(),
@@ -2068,6 +2072,9 @@ impl SystemOne {
         for construction in rebuilds {
             touched.extend(self.rebuild(&construction)?);
         }
+        for (pool, before) in std::mem::take(&mut self.prior_pools) {
+            self.changed_readings(&pool, &before, &mut touched)?;
+        }
         self.restate(&touched)
     }
 
@@ -2291,18 +2298,23 @@ impl SystemOne {
         Ok(out)
     }
 
-    /// A construction's programs went from `before` to `after`: keep its issuer's distinct
-    /// programs, and return those that entered or left that set (a program no construction of it
-    /// held, or one none holds any more).
-    fn pool_shift(&mut self, pool: &str, before: &[Program], after: &[Program]) -> Vec<Program> {
+    /// Keep intermediate programs and their order available to each settlement's
+    /// teaching step. Compare the alternatives of other claims only at publication.
+    fn pool_shift(&mut self, pool: &str, before: &[Program], after: &[Program]) {
         let held = self.pool_programs.entry(pool.to_owned()).or_default();
-        let mut changed = Vec::new();
+        if before.is_empty() && after.is_empty() {
+            return;
+        }
+        self.prior_pools.entry(pool.to_owned())
+            .or_insert_with(|| held.iter().map(|(g, _)| g.clone()).collect());
+        let mut changed = false;
         for g in before {
             if let Some(i) = held.iter().position(|(h, _)| h == g) {
                 if held[i].1 > 1 {
                     held[i].1 -= 1;
                 } else {
-                    changed.push(held.remove(i).0);
+                    held.remove(i);
+                    changed = true;
                 }
             }
         }
@@ -2311,31 +2323,31 @@ impl SystemOne {
                 Some(i) => held[i].1 += 1,
                 None => {
                     held.push((g.clone(), 1));
-                    changed.push(g.clone());
+                    changed = true;
                 }
             }
         }
-        if !changed.is_empty() {
+        if changed {
             self.applicable.remove(pool);
         }
-        changed
     }
 
-    /// The clauses of the listings of an issuer read at tick zero that one of `changed` can read:
-    /// a listing's alternatives are its issuer's programs over its own slots, so a program it
-    /// cannot read (one reading a coordinate its slots do not fill) never was one of them and
-    /// does not become one, and its reading stands as it was. Every member of a construction
-    /// writes the coordinates the construction is named by, so each construction is asked once.
-    fn tick_zero_clauses_reading(
+    /// A construction offers the same named ports on every member. If the
+    /// ordered programs that fit those ports stand, alias elimination yields
+    /// the same readings on each member. Changes to the member itself already
+    /// restate its own clause, independently of the issuer's alternatives.
+    fn changed_readings(
         &self,
         pool: &str,
-        changed: &[Program],
-    ) -> Result<BTreeSet<ClauseId>, String> {
-        let mut out = BTreeSet::new();
-        if changed.is_empty() {
-            return Ok(out);
+        before: &[Program],
+        touched: &mut BTreeSet<ClauseId>,
+    ) -> Result<(), String> {
+        let after = self.pool_programs.get(pool).ok_or("a shifted issuer has no pool")?;
+        if before.iter().eq(after.iter().map(|(g, _)| g)) {
+            return Ok(());
         }
-        let needs: Vec<BTreeSet<&str>> = changed.iter().map(|p| p.ports()).collect();
+        let old: Vec<_> = before.iter().map(|g| (g, g.ports())).collect();
+        let new: Vec<_> = after.iter().map(|(g, _)| (g, g.ports())).collect();
         for name in self.pools.get(pool).into_iter().flatten() {
             let Some(c) = self.constructions.get(name) else {
                 continue;
@@ -2347,19 +2359,19 @@ impl SystemOne {
                 continue;
             };
             let offered = listed.offered();
-            if !needs
-                .iter()
-                .any(|need| need.iter().all(|port| offered.contains_key(*port)))
-            {
+            let fits = |(_, need): &&(&Program, BTreeSet<&str>)| {
+                need.iter().all(|port| offered.contains_key(*port))
+            };
+            if old.iter().filter(fits).eq(new.iter().filter(fits)) {
                 continue;
             }
             for m in &c.members {
                 if let Some(l) = self.listings.get(m) {
-                    out.insert(l.read.clause()?);
+                    touched.insert(l.read.clause()?);
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// The clauses of every listing of an issuer read at tick zero: those of its constructions
@@ -2845,8 +2857,7 @@ impl SystemOne {
                     if let Some(set) = self.pools.get_mut(&previous.read.pool) {
                         set.remove(&previous.construction);
                     }
-                    let changed = self.pool_shift(&previous.read.pool, &gone, &[]);
-                    touched.extend(self.tick_zero_clauses_reading(&previous.read.pool, &changed)?);
+                    self.pool_shift(&previous.read.pool, &gone, &[]);
                 } else if c.trials.len() != before {
                     rebuild.insert(previous.construction.clone());
                 }
@@ -3168,8 +3179,7 @@ impl SystemOne {
                     Some(c) => c.programs().to_vec(),
                     None => Vec::new(),
                 };
-                let changed = self.pool_shift(&pool, &before, &now);
-                touched.extend(self.tick_zero_clauses_reading(&pool, &changed)?);
+                self.pool_shift(&pool, &before, &now);
             }
         }
         // What the settlement teaches, once per determination: within its construction, the
@@ -3337,8 +3347,7 @@ impl SystemOne {
         } else {
             self.construction_search.invalidated += usize::from(!before.is_empty());
         }
-        let changed = self.pool_shift(&pool, &before, &now);
-        touched.extend(self.tick_zero_clauses_reading(&pool, &changed)?);
+        self.pool_shift(&pool, &before, &now);
         Ok(touched)
     }
 
