@@ -161,19 +161,36 @@ impl OrderRef {
         }
     }
 
-    /// Existential coverage for attribution only. For identical order keys
-    /// the largest read covers the union of covered quantities. Each law
-    /// still contributes its own constraints at its own size.
-    pub fn coverage(orders: &[Self]) -> impl Fn(&Leg) -> bool + '_ {
-        let mut largest = BTreeMap::<_, &Q>::new();
-        for order in orders {
-            let size = largest.entry(order.key()).or_insert(&order.quantity);
-            if order.quantity.compare(size) == Cmp::Greater {
-                *size = &order.quantity;
+    /// For each key store the earliest expiry among all reads that
+    /// cover a given size. A larger read also covers a smaller order.
+    pub fn validity<'a>(
+        orders: impl IntoIterator<Item = (&'a Self, u64)>,
+    ) -> impl Fn(&Leg) -> Option<u64> + 'a {
+        let mut by_key = BTreeMap::<_, BTreeMap<OrderedQ<&Q>, u64>>::new();
+        for (order, until) in orders {
+            let sizes = by_key.entry(order.key()).or_default();
+            let deadline = sizes.entry(OrderedQ(&order.quantity)).or_insert(until);
+            *deadline = (*deadline).min(until);
+        }
+        for sizes in by_key.values_mut() {
+            let mut first = u64::MAX;
+            for deadline in sizes.values_mut().rev() {
+                first = first.min(*deadline);
+                *deadline = first;
             }
         }
-        move |leg| !largest.is_empty() && largest.get(&OrderKey::of(leg))
-            .is_some_and(|size| leg.quantity.compare(size) != Cmp::Greater)
+        move |leg| {
+            if by_key.is_empty() {
+                return None;
+            }
+            let (key, quantity) = OrderKey::sized(leg);
+            by_key.get(&key)?.range(quantity..).next().map(|(_, &until)| until)
+        }
+    }
+
+    pub fn coverage<'a>(orders: impl IntoIterator<Item = &'a Self>) -> impl Fn(&Leg) -> bool + 'a {
+        let valid = Self::validity(orders.into_iter().map(|order| (order, u64::MAX)));
+        move |leg| valid(leg).is_some()
     }
 
     /// Whether `leg` is this order at no more than the quantity read.
@@ -250,6 +267,32 @@ pub struct JointRead {
     pub radius: Q,
 }
 
+impl JointRead {
+    /// A repeated outcome cannot take the place of a missing one, even if
+    /// their stated masses happen to add to unity.
+    pub fn validate(&self) -> Result<(), String> {
+        let width = u32::try_from(self.orders.len()).map_err(|_| "read too wide")?;
+        let expected = 4usize.checked_pow(width).ok_or("read too wide")?;
+        if width == 0 || self.cells.len() != expected || self.radius.is_negative()
+            || self.radius.compare(&Q::one()) == Cmp::Greater
+        {
+            return Err("invalid joint support or total variation radius".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut total = Q::zero();
+        for (cell, mass) in &self.cells {
+            if cell.len() != self.orders.len() || mass.is_negative() || !seen.insert(cell) {
+                return Err("a read states every joint cell of its orders once".into());
+            }
+            total = total.add(mass);
+        }
+        if total != Q::one() {
+            return Err("a read's cells are a law".into());
+        }
+        Ok(())
+    }
+}
+
 /// The credal set: every law the evidence states.
 #[derive(Clone, Default)]
 pub struct CredalSet {
@@ -301,23 +344,7 @@ impl CredalSet {
             if read.cut > cut {
                 return Err("a read issued after the decision's cut".into());
             }
-            let n = read.orders.len();
-            let expected = 1usize
-                .checked_shl(u32::try_from(2 * n).map_err(|_| "read too wide")?)
-                .ok_or("read too wide")?;
-            if n == 0 || read.cells.len() != expected || read.radius.is_negative() {
-                return Err("a read states every joint cell of its orders once".into());
-            }
-            let mut total = Q::zero();
-            for (cell, mass) in &read.cells {
-                if cell.len() != n || mass.is_negative() {
-                    return Err("a read's cell names every order".into());
-                }
-                total = total.add(mass);
-            }
-            if total != Q::one() {
-                return Err("a read's cells are a law".into());
-            }
+            read.validate()?;
             for (cell, mass) in &read.cells {
                 let lower = mass.sub(&read.radius).max(&Q::zero());
                 let upper = mass.add(&read.radius).min(&Q::one());

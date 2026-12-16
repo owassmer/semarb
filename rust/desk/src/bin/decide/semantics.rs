@@ -384,7 +384,7 @@ pub(super) fn verify_recorded_catalog(
         assert!(super::needs_ledger_poll(bound, through, through));
         assert_eq!(tally.semantics_ready(final_cut)?, through == final_cut);
         if through == 1 {
-            assert!(tally.borrow_evidence(&[]).is_err());
+            assert!(tally.borrow_evidence(None).is_err());
         }
     }
     let (projection, census) = tally.meaning.read(tally.semantic_next)?;
@@ -402,7 +402,7 @@ pub(super) fn verify_recorded_catalog(
     tail.catalog = intake::bus::join::Head { next: 1, chain: first.chain };
     tally.heads = Some(tail);
     assert!(!tally.semantics_ready(final_cut)?);
-    assert!(tally.borrow_evidence(&[]).is_err());
+    assert!(tally.borrow_evidence(None).is_err());
     assert!(tally.evidence().is_err());
     tally.observe_heads(tail);
     assert_eq!(tally.semantic_next, required);

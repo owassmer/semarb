@@ -36,6 +36,7 @@ pub(super) struct Pricing<'a> {
     pub rates: &'a BTreeMap<view::state::AccountKey, Q>,
     pub sleeves: &'a SleeveLedger,
     pub sleeve_of: &'a (dyn Fn(&Column) -> Sleeve + Sync),
+    pub forecast_until: &'a (dyn Fn(&Column) -> Option<u64> + Sync),
     pub change: Option<Arc<Change>>,
     pub expiry: Option<Instant>,
     pub replay_after: Option<usize>,
@@ -207,6 +208,7 @@ impl Pricing<'_> {
             self.cut,
             deadline,
             self.sleeve_of,
+            self.forecast_until,
             branch,
         )
     }

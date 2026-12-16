@@ -15,7 +15,7 @@
 use desk::markout::{latency::{RoundTrips, Routes}, Fold as Markout};
 use desk::outcome::menu::{BookIndex, MENU_VERSION, current_at, validity_ns};
 use desk::outcome::{
-    credal::{source_risk, CredalSet, JointRead},
+    credal::{source_risk, CredalSet},
     fills::Fills,
     joint::{orders, Column, Decision, Joint, Priced, Source, Tier},
     menu::{ActKind, Scoped},
@@ -65,6 +65,7 @@ use view::{
     QuoteGuard, View,
 };
 
+use desk::outcome::forecast::{reader as zstar, Disputes, Finals};
 #[path = "decide/amounts.rs"]
 mod amounts;
 #[path = "decide/attachment.rs"]
@@ -90,8 +91,8 @@ use semantics::Meaning;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "decide wait --ring RING\ndecide live --ring RING --tape TAPE --report FILE [--standby SOCKET] [--state FILE] [--zstar-reads FILE]\n\
-                     decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD] [--cuts CUT,...] [--state FILE] [--zstar-reads FILE]\n\
+const USAGE: &str = "decide wait --ring RING\ndecide live --ring RING --tape TAPE --report FILE [--standby SOCKET] [--state FILE] [--zstar-reads FILE [--zstar-design FILE]]\n\
+                     decide shadow --tape TAPE --report FILE [--from RECORD] [--until RECORD] [--cuts CUT,...] [--state FILE] [--zstar-reads FILE [--zstar-design FILE]]\n\
                      decide learn --tape TAPE --state-out FILE [--state FILE] [--until RECORD]\n\
                      decide replay --tape TAPE [--state FILE]";
 
@@ -590,7 +591,8 @@ struct EvidenceRef<'a> {
     routes: RoundTrips,
     rewards: &'a Rewards,
     sleeves: &'a SleeveLedger,
-    zstar_reads: &'a [JointRead],
+    disputes: &'a Disputes,
+    zstar_reads: Option<&'a zstar::Snapshot>,
     digest: [u8; 32],
 }
 
@@ -617,7 +619,8 @@ impl Evidence {
             routes: self.routes.clone(),
             rewards: &self.rewards,
             sleeves: &self.sleeves,
-            zstar_reads: &[],
+            disputes: &self.disputes,
+            zstar_reads: None,
             digest: self.digest,
         }
     }
@@ -858,15 +861,16 @@ fn prepare_at(
     // Latent reads and incentives are contemporaneous. Only the settlement
     // and fill prefix can be conditioned on a future observation.
     let branch_laws = credal.laws.len() + obs_law_count + fill_law_count;
-    // Optional live Z* `JointRead`s (strictly opt-in via `--zstar-reads`, zero auto-discover).
-    let mut zstar_law_count = 0usize;
-    let mut predicted_orders = Vec::new();
-    if !evidence.zstar_reads.is_empty() && evidence.sleeves.is_active(Sleeve::ZStarLatent) {
-        let z_laws = CredalSet::from_reads(evidence.zstar_reads, cut)?;
-        zstar_law_count = z_laws.laws.len();
-        predicted_orders.extend(evidence.zstar_reads.iter().flat_map(|read| read.orders.iter().cloned()));
-        active_only = active_only.with(z_laws);
-    }
+    // Read only the public questions matching this valuation. A vacuous
+    // law has no authority and confers no sleeve attribution.
+    let zstar_history = evidence.zstar_reads.and_then(|r| r.citation);
+    let (zstar, crossing) = match evidence.zstar_reads {
+        Some(source) if evidence.sleeves.is_active(Sleeve::ZStarLatent) =>
+            source.applicable(view, issued.monotonic_ns, evidence.disputes),
+        Some(_) | None => (Vec::new(), None),
+    };
+    state.forecast_deadline.0 = state.forecast_deadline.0.into_iter().chain(crossing).min();
+    let zstar_law_count: usize = zstar.iter().map(|b| b.constraints.laws.len()).sum();
     // Retained reward and adverse fills refer to the same exposure horizon.
     let t_rewards = Instant::now();
     let (reward_laws, refused) = rewards.laws(
@@ -914,7 +918,7 @@ fn prepare_at(
     let semantic_revision = evidence.semantic_delta.revision;
     let semantic_revision_claims = evidence.semantic_delta.changed_claims.len();
     let semantic_lowered_claims = evidence.semantic_delta.lowered_claims;
-    let system_one = lowered_summary(&evidence.census, &evidence.totals, lowered, branch_laws + active_only.laws.len());
+    let system_one = lowered_summary(&evidence.census, &evidence.totals, lowered, branch_laws + active_only.laws.len() + zstar_law_count);
     let sleeves = evidence.sleeves.clone();
     let realized_cash = sleeves.realized_cash(&view.view);
     let series = evidence.obs.paths.len();
@@ -964,9 +968,10 @@ fn prepare_at(
     }
     let concurrent = change.is_some() && (!conditional.is_empty() || expiry.is_some());
     Ok(Some(conditional::valuation(concurrent, move |ready| {
-        let covered = desk::outcome::credal::OrderRef::coverage(&predicted_orders);
+        let valid = desk::outcome::credal::OrderRef::validity(zstar.iter().map(|b| (&b.order, b.until)));
+        let forecast_until = |col: &Column| col.unit.iter().filter_map(&valid).min();
         let sleeve_of = |col: &Column| -> Sleeve {
-            if col.unit.iter().any(&covered) {
+            if forecast_until(col).is_some() {
                 return Sleeve::ZStarLatent;
             }
             match col.kind {
@@ -992,7 +997,7 @@ fn prepare_at(
             &credal.laws,
             &forecast_delta,
             &fill_laws,
-            &active_only.laws,
+            zstar.iter().flat_map(|b| &b.constraints.laws).chain(&active_only.laws),
         );
         let mut improvement = None;
         conditional::publish(conditional::Pricing {
@@ -1010,6 +1015,7 @@ fn prepare_at(
                 rates: &rates,
                 sleeves: &sleeves,
                 sleeve_of: &sleeve_of,
+                forecast_until: &forecast_until,
                 change,
                 expiry,
                 replay_after,
@@ -1148,9 +1154,10 @@ fn prepare_at(
                 if let Some((seq, clients)) = retained_policy {
                     record["sleeves"]["retained_policy"] = json!({"seq": seq, "clients": clients});
                 }
-                record["zstar"] = json!({
-                    "laws": zstar_law_count,
-                });
+                record["zstar"] = json!({"laws": zstar_law_count});
+                if let Some(cited) = zstar_history {
+                    record["zstar"]["history"] = json!(cited);
+                }
                 ready.send(Ok(Made {
                     clocks: Arc::clone(&times.clocks),
                     plan: None,
@@ -1169,132 +1176,6 @@ fn prepare_at(
         })?;
         Ok(improvement)
     })))
-}
-
-/// Incremental non-blocking tailer for optional `--zstar-reads FILE` (explicitly passed by
-/// release config once a promoted Z* checkpoint beats the baseline table).
-struct ZStarTailer {
-    path: PathBuf,
-    offset: u64,
-    reads: Vec<JointRead>,
-}
-
-impl ZStarTailer {
-    fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            offset: 0,
-            reads: Vec::new(),
-        }
-    }
-
-    fn poll(&mut self, max_cut: u64) -> &[JointRead] {
-        use std::io::{Read, Seek, SeekFrom};
-        let Ok(mut file) = File::open(&self.path) else {
-            return &self.reads;
-        };
-        if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return &self.reads;
-        }
-        let mut len_buf = [0u8; 8];
-        while file.read_exact(&mut len_buf).is_ok() {
-            let len = u64::from_le_bytes(len_buf);
-            // classified(measured_machine): 4 MiB max single Z* read row guard
-            if len == 0 || len > 4_194_304 {
-                break;
-            }
-            let Ok(len_usize) = usize::try_from(len) else {
-                break;
-            };
-            let mut payload = vec![0u8; len_usize];
-            if file.read_exact(&mut payload).is_err() {
-                break;
-            }
-            if let Some(next_off) = self.offset.checked_add(8).and_then(|o| o.checked_add(len)) {
-                self.offset = next_off;
-            }
-            if let Ok(val) = serde_json::from_slice::<Value>(&payload) {
-                if let Some(jr) = parse_zstar_joint_read(&val, max_cut) {
-                    self.reads.push(jr);
-                }
-            }
-        }
-        // classified(measured_machine): bound retained Z* JointReads to latest 1024 entries
-        if self.reads.len() > 1_024 {
-            let drain = self.reads.len() - 1_024;
-            self.reads.drain(..drain);
-        }
-        &self.reads
-    }
-}
-
-fn parse_zstar_joint_read(val: &Value, max_cut: u64) -> Option<JointRead> {
-    let cut = val
-        .get("cut")
-        .or_else(|| val.get("evidence"))
-        .and_then(Value::as_u64)?;
-    if cut > max_cut {
-        return None;
-    }
-    let orders_val = val.get("orders")?.as_array()?;
-    let cells_val = val.get("cells")?.as_array()?;
-    let radius_str = val.get("radius")?.as_str()?;
-    let Ok(radius) = parse_ratio(radius_str) else {
-        return None;
-    };
-    let mut orders = Vec::with_capacity(orders_val.len());
-    for ov in orders_val {
-        let origin = ov.get("origin")?.as_str()?.to_owned();
-        let reg = ov.get("registry")?.as_str()?.as_bytes().to_vec();
-        let code = ov.get("code")?.as_str()?.as_bytes().to_vec();
-        let buy = ov.get("buy")?.as_bool()?;
-        let immediate = ov.get("immediate")?.as_bool()?;
-        let post_only = ov.get("post_only")?.as_bool()?;
-        let Ok(limit) = parse_ratio(ov.get("limit")?.as_str()?) else {
-            return None;
-        };
-        let Ok(quantity) = parse_ratio(ov.get("quantity")?.as_str()?) else {
-            return None;
-        };
-        orders.push(desk::outcome::credal::OrderRef {
-            solicitation: ov.get("rfq_id").and_then(|s| s.as_str()).map(str::to_owned),
-            origin,
-            account: Some(ov.get("account")?.as_str()?.to_owned()),
-            closing: ov.get("closing")?.as_bool()?,
-            listing: (reg, code),
-            buy,
-            immediate,
-            post_only,
-            limit,
-            quantity,
-        });
-    }
-    let mut cells = Vec::with_capacity(cells_val.len());
-    for cv in cells_val {
-        let arr = cv.as_array()?;
-        if arr.len() != 2 {
-            return None;
-        }
-        let bits_arr = arr[0].as_array()?;
-        let mut bits = Vec::with_capacity(bits_arr.len());
-        for bv in bits_arr {
-            let pair = bv.as_array()?;
-            if pair.len() != 2 {
-                return None;
-            }
-            bits.push((pair[0].as_bool()?, pair[1].as_bool()?));
-        }
-        let Ok(mass) = parse_ratio(arr[1].as_str()?) else {
-            return None;
-        };
-        cells.push((bits, mass));
-    }
-    Some(JointRead {
-        cut,
-        orders,
-        cells,
-        radius,
-    })
 }
 
 /// Bind the very branch used at valuation. Side and terminal payoff
@@ -1381,6 +1262,7 @@ fn requests_with_sleeves(
     cut: u64,
     deadline_monotonic_ns: u64,
     sleeve_of: &dyn Fn(&Column) -> Sleeve,
+    forecast_until: &dyn Fn(&Column) -> Option<u64>,
     branch: Option<&desk::outcome::observation::ConditionalLaw>,
 ) -> Result<(Vec<OrderRequest>, Vec<SleeveOrderRecord>), String> {
     let (mut send, cancel) = orders(joint, decision)?;
@@ -1430,6 +1312,16 @@ fn requests_with_sleeves(
             &leg, times, if replaced { None } else { fixings.get(&claim).map(Vec::as_slice) },
             issued, deadline_monotonic_ns,
         )?;
+        // The act is atomic. Expire all its legs with its earliest
+        // supporting forecast, independently of other acts and branches.
+        if decision.tier != Some(Tier::CertifiedSurplus) {
+            if let Some(until) = forecast_until(&joint.columns[column]) {
+                deadline_monotonic_ns = match deadline_monotonic_ns {
+                    0 => until,
+                    prior => prior.min(until),
+                };
+            }
+        }
         if let Some(inputs) = dependencies.get(&claim).filter(|_| !replaced) {
             guards.extend_from_slice(inputs);
         }
@@ -1764,6 +1656,7 @@ fn lowered_summary(census: &Value, totals: &Totals, lowered: &LoweredJointRelati
 /// stretches of the tape they do not cover. A decision is a pure function of the view at its
 /// own cut and of this; this is a pure function of the tape through `cut` and the gaps.
 struct Evidence {
+    disputes: Arc<Disputes>,
     heads: Option<Heads>,
     cut: u64,
     /// Ring ranges recovered from durable history, without dropping their evidence.
@@ -1805,6 +1698,7 @@ struct Checkpoint {
 /// The meaning fence, path-dependent observations and custody attribution
 /// paired with the local ledger. A market-only read reuses the same fence.
 struct Tally {
+    finals: Finals,
     heads: Option<Heads>,
     reset_market: bool,
     policy_run: Option<(u64, u64)>,
@@ -1839,6 +1733,7 @@ impl Tally {
 
     fn new(meaning: Meaning) -> Result<Self, String> {
         Ok(Self {
+            finals: Finals::default(),
             heads: None,
             reset_market: true,
             policy_run: None,
@@ -2022,6 +1917,7 @@ impl Tally {
         }
         self.sleeves.observe_receipt(receipt, step.cut, self.policy_run)?;
         self.prediction.apply(receipt, view, step)?;
+        self.finals.advance(&view.view, &step.transition);
         self.sleeves.observe_step(&view.view, step);
         self.cut = self.prediction.next();
         Ok(())
@@ -2067,7 +1963,7 @@ impl Tally {
     /// `Rewards` (used by inline `live()` and `shadow()`).
     fn borrow_evidence<'a>(
         &'a mut self,
-        zstar_reads: &'a [JointRead],
+        zstar_reads: Option<&'a zstar::Snapshot>,
     ) -> Result<EvidenceRef<'a>, String> {
         if !self.catalog_observed() {
             return Err("catalog has not observed a change in governing evidence".into());
@@ -2105,6 +2001,7 @@ impl Tally {
             routes,
             rewards: &self.prediction.rewards,
             sleeves: &self.sleeves,
+            disputes: &self.finals.disputes,
             zstar_reads,
             digest,
         })
@@ -2122,6 +2019,7 @@ impl Tally {
         let census = Self::census(census, pin);
         let lowered = Arc::clone(publication.snapshot());
         Ok(Evidence {
+            disputes: Arc::clone(&self.finals.disputes),
             cut: self.cut,
             gaps: self.gaps.clone(),
             heads: self.heads,
@@ -2163,6 +2061,14 @@ fn options(args: &[String]) -> Result<BTreeMap<String, String>, String> {
         }
     }
     Ok(fields)
+}
+
+fn forecasts(tape: &Path, fields: &mut BTreeMap<String, String>) -> Result<Option<zstar::Reader>, String> {
+    let Some(path) = fields.remove("--zstar-reads") else {
+        return Ok(None);
+    };
+    let plan = fields.remove("--zstar-design").map(PathBuf::from);
+    zstar::Reader::open(tape, path.into(), plan.as_deref()).map(Some)
 }
 
 fn path(fields: &mut BTreeMap<String, String>, name: &str) -> Result<PathBuf, String> {
@@ -2754,9 +2660,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         Some(p) => PathBuf::from(p),
         None => report.with_extension("state.json"),
     };
-    let mut zstar_tailer = fields
-        .remove("--zstar-reads")
-        .map(|p| ZStarTailer::new(PathBuf::from(p)));
+    let forecasts = forecasts(&tape, &mut fields)?;
     if !fields.is_empty() {
         return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
     }
@@ -2795,6 +2699,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut attachment = attachment::Attachment::open(&tape, tally.meaning.catalog_epoch()?)?;
     let initial = policy_cursor(&Submitter::decisions(&tape))?;
     let owner = initial.owner.clone();
+    let mut zstar_tailer = forecasts.map(|reader| reader.attach(&tape, &initial)).transpose()?;
     let restored = match attachment.restore(&ring, &mut follower, &mut tally, initial.prior.as_ref())? {
         Some(pair) => Some(pair),
         None => reaction::replay::recover(&tape, &ring, &state_path, &initial, &mut follower, &mut tally)?,
@@ -2973,6 +2878,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         // Let the independent catalog reader decode during market repair.
         let paired = tally.cut != 0 && tally.semantics_ready(follower.covered())?;
+        if let Some(reader) = &mut zstar_tailer {
+            wake.pending |= reader.refresh(tally.cut)?;
+        }
         wake.pending |= economic.funding.take_improvement();
         // Prepare from the previously delivered books while the market
         // lane keeps advancing. The one overlay below consumes the new
@@ -3025,6 +2933,10 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
             continue;
         }
+        if terminal && zstar_tailer.as_ref().is_some_and(zstar::Live::pending) {
+            std::thread::yield_now();
+            continue;
+        }
         if terminal && !wake.pending {
             if portfolio.last_decided_cut != tally.cut {
                 return Err("terminal input not evaluated".into());
@@ -3051,10 +2963,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         if paired && submitter_idle && wake.due(observed) {
             let started = Instant::now();
             let cut = follower.view().cut_u64();
-            let zstar_reads: &[JointRead] = match &mut zstar_tailer {
-                Some(t) => t.poll(cut),
-                None => &[],
-            };
+            let zstar_reads = zstar_tailer.as_ref().map(zstar::Live::current);
             let read = market.read_drained(&tally, observed)?;
             let refreshing = Instant::now();
             let (frozen_books, changed) = economic.freeze_books(
@@ -3183,9 +3092,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         Ok(values)
     }).transpose()?;
     let state_path = fields.remove("--state").map(PathBuf::from);
-    let mut zstar_tailer = fields
-        .remove("--zstar-reads")
-        .map(|p| ZStarTailer::new(PathBuf::from(p)));
+    let mut zstar_tailer = forecasts(&tape, &mut fields)?;
     if !fields.is_empty() {
         return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
     }
@@ -3256,10 +3163,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             continue;
         }
         let started = Instant::now();
-        let zstar_reads: &[JointRead] = match &mut zstar_tailer {
-            Some(t) => t.poll(view.cut_u64()),
-            None => &[],
-        };
+        let zstar_reads = zstar_tailer.as_mut().map(|t| t.poll(view.cut_u64())).transpose()?;
         let cut = view.cut_u64();
         let (books, _) = economic.freeze_books(
             &mut fold.folded_mut().market,
@@ -3547,6 +3451,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         return Err(format!("unknown arguments {:?}\n{USAGE}", fields.keys()));
     }
     let Recorded { activations, recorded, cited, gaps, cited_seed, mut split, .. } = decision_history(&tape, None)?;
+    let mut zstar_replay = zstar::Replay::open(&tape)?;
     let mut last_use = BTreeMap::new();
     for (&key, citation) in &cited {
         last_use.insert(citation.at, key);
@@ -3626,6 +3531,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 ));
             }
             let mut priced_evidence = evidence.as_ref();
+            priced_evidence.zstar_reads = zstar_replay.restore(&recorded, *cut)?;
             priced_evidence.cursor = Some(serde_json::from_value(recorded["issuance"]["cursor"].clone())
                 .map_err(|e| format!("invalid issuance cursor: {e}"))?);
             priced_evidence.replay_refined = recorded["evidence"].get("refined_active") == Some(&Value::Bool(true));
@@ -4084,7 +3990,7 @@ mod tests {
             tally.prediction = restored;
         }
         if use_catalog {
-            assert!(tally.borrow_evidence(&[]).is_err());
+            assert!(tally.borrow_evidence(None).is_err());
             semantics::verify_recorded_catalog(dir, &ring, &mut tally)?;
         }
 
@@ -5065,6 +4971,7 @@ mod tests {
             1,
             0,
             &|_| Sleeve::CertifiedSurplus,
+            &|_| None,
             None,
         )
         .expect("requests");
@@ -5130,6 +5037,7 @@ mod tests {
                 repriced_branches: repriced.clone(),
                 sleeves: &SleeveLedger::new(),
                 sleeve_of: &|_| Sleeve::CertifiedSurplus,
+                forecast_until: &|_| None,
                 change: None,
                 expiry,
                 replay_after: force_budget_hit.then_some(0),

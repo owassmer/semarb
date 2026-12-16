@@ -188,26 +188,42 @@ impl Trainer {
         let first = &queries.first().ok_or("empty reads")?.observation;
         let model = self.net.valid();
         let fixed = self.fixed.as_deref();
-        // Cache only an inference value for this exact immutable observation;
-        // neither gradient propagation nor an optimizer step uses the cache.
         let prepared = if queries.iter().all(|q| Arc::ptr_eq(first, &q.observation)) {
-            let mut cache = match self.cached.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            let id = Arc::downgrade(first);
-            if cache.as_ref().is_none_or(|(key, _)| !key.ptr_eq(&id)) {
-                *cache = Some((id, model.state_with(&[first], fixed)?));
-            }
-            cache.as_ref().map(|(_, z)| z.clone())
+            Some(self.inference_state(&model, first)?)
         } else {
             None
         };
         model.predict(&queries.iter().collect::<Vec<_>>(), prepared, fixed)
     }
+
+    // Scalar and joint questions at the same immutable observation share
+    // one encoding. An optimizer step drops it before changing the weights.
+    // A different observation can share the cut, ticker and quote and
+    // still carry new evidence. Only allocation identity permits reuse.
+    fn inference_state(&self, model: &World, observation: &Arc<Observation>) -> Result<Tensor<2>, String> {
+        let mut cache = match self.cached.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let id = Arc::downgrade(observation);
+        if let Some((key, z)) = cache.as_ref() {
+            if key.ptr_eq(&id) {
+                return Ok(z.clone());
+            }
+        }
+        let z = model.state_with(&[observation], self.fixed.as_deref())?;
+        *cache = Some((id, z.clone()));
+        Ok(z)
+    }
+
     pub fn distribution(&self, domain: &Native) -> Result<Vec<f32>, String> {
         self.validate_cut(domain.cut()?)?;
-        floats(softmax(self.net.valid().scores(domain)?, 1))
+        let model = self.net.valid();
+        let scores = match domain.scope.as_slice() {
+            [observation] => model.scores_with_states(domain, self.inference_state(&model, observation)?)?,
+            _ => model.scores(domain)?,
+        };
+        floats(softmax(scores, 1))
     }
     /// Discovery uses the same state as decision reads; indices or tickers are
     /// never model features. Scores across distinct evidence cuts are incomparable.
@@ -614,15 +630,15 @@ impl Trainer {
         }
         let mut observed = queries.len() + native.len();
         let mut count = groups.len() + usize::from(!native.is_empty());
-        let native_n = float_of_usize(native.len());
-        for ((domain, mask), indices) in native.into_iter().zip(native_indices) {
+        let weights = native_weights(native.iter().map(|(domain, _)| *domain))?;
+        for (((domain, mask), indices), weight) in native.into_iter().zip(native_indices).zip(weights) {
             let z_scope = gather(indices)?;
             let scores = self
                 .net
                 .scores_with_states(domain, z_scope)?
                 .reshape([mask.len()]);
             if let Some(loss) = supervision::event_loss(scores, mask)? {
-                terms.push(loss.div_scalar(native_n));
+                terms.push(loss.mul_scalar(weight));
             }
         }
         let mut economic = Vec::new();
@@ -871,6 +887,26 @@ impl Weigh for Trainer {
     }
 }
 
+/// Sibling interventions on the same public observation share the
+/// family's likelihood weight. The probability of a sampled joint scope
+/// must be stated once for that scope. Marginal inclusion probabilities
+/// do not establish a joint sampling design.
+fn native_weights<'a>(domains: impl Iterator<Item = &'a Native>) -> Result<Vec<f32>, String> {
+    let mut tasks = Vec::new();
+    for domain in domains {
+        let first = domain.scope.first().ok_or("empty native scope")?;
+        if domain.scope.iter().any(|o| o.one_in != first.one_in) {
+            return Err("native scope lacks a common inclusion probability".into());
+        }
+        let mut family: Vec<_> = domain.scope.iter()
+            .map(|o| (o.cut, &o.origin, &o.listing, o.book_seq))
+            .collect();
+        family.sort_unstable();
+        tasks.push(((), family, first.one_in));
+    }
+    trial_weights(&tasks, &mut std::collections::HashMap::new())
+}
+
 /// The weight of each trial in a minibatch. Each kind of read gets one unit of mass, split
 /// equally across its families (one observation at one cut, delay and basis), and within a
 /// family a trial weighs as the inverse of the chance it was issued with, normalized over the
@@ -882,13 +918,13 @@ fn trial_weights<K, S>(
 ) -> Result<Vec<f32>, String>
 where
     K: std::hash::Hash + Eq + Copy,
-    S: Ord + Copy,
+    S: Ord + Clone,
 {
     for (kind, scope, one_in) in tasks {
         if *one_in == 0 {
             return Err("a trial issued with no chance".into());
         }
-        let family = families.entry(*kind).or_default().entry(*scope).or_insert(0u64);
+        let family = families.entry(*kind).or_default().entry(scope.clone()).or_insert(0u64);
         *family = family.checked_add(*one_in).ok_or("family weight overflow")?;
     }
     tasks

@@ -187,7 +187,7 @@ fn matured(set: &Reader) -> Result<Vec<u64>, String> {
     let mut stamps = Vec::new();
     let mut latest = 0u64;
     for segment in 0..set.extent().segments {
-        for row in set.segment(segment)? {
+        for row in set.segment_at(segment, set.boundary(segment)?.through)? {
             if let Target::Scalar { query, .. } | Target::Fill { query, .. } = &row.example.target {
                 let at = query
                     .observation
@@ -267,19 +267,33 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
     }
     let boundary = set.boundary(train_segments - 1)?.clone();
     let through = boundary.through;
+    if set.origin().through.is_some_and(|cut| set.revises(cut, through)) {
+        return Err("example features depend on a withdrawn label, recode from the tape".into());
+    }
     let device = device(&options.device)?;
     let mut resumed = None;
+    let mut refit_after_withdrawal = false;
     let mut trainer = match &options.resume {
         Some(checkpoint) => {
-            let (trainer, digest) = Trainer::resume(&options.reader, device, checkpoint)?;
+            let (trainer, digest) = Trainer::resume(&options.reader, device.clone(), checkpoint)?;
             let lineage = trainer.lineage();
             let cut = lineage.through.ok_or("checkpoint without cut")?;
             if cut > through {
                 return Err("checkpoint trained past the training evidence".into());
             }
             set.check_prefix(digest, cut, lineage.prefix)?;
-            resumed = Some(digest);
-            trainer
+            if set.revises(cut, through) {
+                // No subtraction of a loss can undo all subsequent Adam steps.
+                // Retain the architecture and prior, relearn from the clean origin.
+                refit_after_withdrawal = true;
+                split["retrained_after_withdrawal"] = json!(cut);
+                let mut fresh = Trainer::new(&options.reader, device, lineage.architecture)?;
+                fresh.set_prior(lineage.prior);
+                fresh
+            } else {
+                resumed = Some(digest);
+                trainer
+            }
         }
         None => Trainer::new(&options.reader, device, options.architecture)?,
     };
@@ -304,11 +318,17 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
     }
     let mut report = Report {
         rows: Some((segments, set.extent().rows)),
+        withdrawn_rows: set.withdrawals()?,
+        refit_after_withdrawal,
+        model_invalidated_at: set.first_revision(through),
         ..Report::default()
     };
     // Every held-out row scored by the weights before any step, as the trained weights score
     // them after: what training is measured against, on the same rows.
-    let mut before = Report::default();
+    let mut before = Report {
+        model_invalidated_at: report.model_invalidated_at,
+        ..Report::default()
+    };
     score_held_out(&trainer, &set, &options, train_segments, through, &mut before)?;
     progress(&before)?;
     let started = Instant::now();
@@ -321,7 +341,7 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
         std::thread::spawn(move || {
             for _ in 0..epochs {
                 for segment in 0..segments {
-                    if tx.send(set.segment(segment)).is_err() {
+                    if tx.send(set.segment_at(segment, through)).is_err() {
                         return;
                     }
                 }
@@ -418,8 +438,8 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
             "training_loss_last": report.training_loss_last,
             "grad_norm_max": report.grad_norm_max,
             "scored_rows": report.predictions,
-            "held_out_before_training": { "lesson_nll": before.lesson_nll, "lesson_uniform": before.lesson_uniform, "lesson_spread": before.lesson_spread, "scored_rows": before.predictions, "test": before.test },
-            "held_out_after_training": { "lesson_nll": report.lesson_nll, "lesson_uniform": report.lesson_uniform, "lesson_spread": report.lesson_spread, "scored_rows": report.predictions, "test": report.test },
+            "held_out_before_training": { "lesson_nll": before.lesson_nll, "lesson_uniform": before.lesson_uniform, "lesson_spread": before.lesson_spread, "scored_rows": before.predictions, "native": before.native, "test": before.test },
+            "held_out_after_training": { "lesson_nll": report.lesson_nll, "lesson_uniform": report.lesson_uniform, "lesson_spread": report.lesson_spread, "scored_rows": report.predictions, "native": report.native, "test": report.test },
             "observed_before_the_cut_and_labelled_after": report.overlap_with_training,
             "checkpoint_sha256": report.checkpoint_sha256,
             "fit": split,
@@ -456,6 +476,13 @@ fn score_held_out(
                 report.overlap_with_training += 1;
                 continue;
             }
+            // A later settlement may still answer a question issued on
+            // supported weights. No new question can be issued after the
+            // model loses its training support, just as on the live spool.
+            if report.model_invalidated_at.is_some_and(|at| issued >= at) {
+                report.withheld_after_withdrawal += 1;
+                continue;
+            }
             match target {
                 Target::Scalar { query, value, cell } => {
                     // The response at an intermediate realized fraction is not a read anyone
@@ -483,11 +510,15 @@ fn score_held_out(
                     *report.lessons.entry(lesson.choice.task.clone()).or_default() += 1;
                     lessons.push(lesson);
                 }
-                Target::Native { .. } => {
-                    *report
-                        .support_errors
-                        .entry("a joint settlement row, which fit has no score for".into())
-                        .or_default() += 1;
+                Target::Native { domain, compatible } => {
+                    let first = domain.scope.first().ok_or("empty held-out scope")?;
+                    if domain.scope.iter().any(|o| o.one_in != first.one_in) {
+                        return Err("held-out joint scope lacks an inclusion probability".into());
+                    }
+                    let forecast = trainer.distribution(&domain)?;
+                    report.native.observe(&forecast, &compatible, first.one_in)?;
+                    report.predictions += 1;
+                    *report.targets.entry("native".to_owned()).or_default() += 1;
                 }
                 Target::Decision(_) => {
                     *report

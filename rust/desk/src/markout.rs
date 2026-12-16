@@ -1290,7 +1290,11 @@ impl Fold {
         };
         let target_id = notice_id.or(pending_id);
         if fix.disputed {
-            // Disputed is a retraction, never an invented replacement grade.
+            // A dispute withdraws the award. The original intervention
+            // remains the subject of any later authoritative resolution.
+            if let Some(id) = target_id {
+                self.pending.insert(key, id);
+            }
             return;
         }
         let Some(id) = target_id else {

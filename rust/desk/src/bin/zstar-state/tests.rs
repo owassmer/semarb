@@ -1,3 +1,7 @@
+#[path = "tests/order_evidence.rs"]
+pub(super) mod order_evidence;
+#[path = "tests/revisions.rs"]
+mod revisions;
 use super::{follow, replay, Options};
 use intake::{bus::Publisher, Fold as Intake};
 use view::encoding::Encoded as _;
@@ -1159,6 +1163,7 @@ fn follow_live_bus_matches_offline_serve() -> Result<(), Box<dyn std::error::Err
             device: "flex".into(),
             prior: None,
             until: Some(offset + 3),
+            horizons: vec![1_000_000_000],
         })?;
     }
     let follow_bytes = fs::read(root.join("follow.reads"))?;
@@ -1178,12 +1183,27 @@ fn follow_live_bus_matches_offline_serve() -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+type TermFrame = (String, String, Vec<u8>);
+fn lesson_terms(venue: &str) -> Result<Vec<TermFrame>, String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("rows/sources");
+    let bundle = intake::provenance::load_scoped_bundle(&dir, |origin| origin == venue)
+        .map_err(|e| format!("the declarations: {e}"))?;
+    Ok(bundle
+        .frames
+        .into_iter()
+        .map(|f| (f.origin, f.channel, f.payload))
+        .collect())
+}
+
 /// A lesson set holds the lessons the fold teaches as the fold taught them: one settled KXHIGHNY
 /// event's six markets as Kalshi served them, folded as replay folds them, every lesson written
 /// to a set (format 5: its programs once, by place) and read back with its choice rendered again,
 /// edge for edge the fold's, with the same programs, pages, slots and texts.
 #[test]
-fn a_set_reads_back_the_lessons_the_fold_teaches_edge_for_edge() -> Result<(), Box<dyn std::error::Error>> {
+fn a_set_reads_back_the_lessons_the_fold_teaches_edge_for_edge(
+) -> Result<(), Box<dyn std::error::Error>> {
     use latent::world::{dataset, lesson_usable, Example, Target};
     use reading::semantic::live::SystemOne;
     use std::sync::Arc;
@@ -1192,12 +1212,8 @@ fn a_set_reads_back_the_lessons_the_fold_teaches_edge_for_edge() -> Result<(), B
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root)?;
     let w = TapeWriter::open(&root.join("tape"), TapeConfig::unbounded())?;
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join("rows/sources");
-    let bundle = intake::provenance::load_scoped_bundle(&dir, |origin| origin == "kalshi")
-        .map_err(|e| format!("the declarations: {e}"))?;
     let wall = 1_797_134_400_000_000_000u64;
-    let mut frames: Vec<(String, String, Vec<u8>)> =
-        bundle.frames.into_iter().map(|f| (f.origin, f.channel, f.payload)).collect();
+    let mut frames = lesson_terms("kalshi")?;
     frames.push(("kalshi".into(), "rest/markets".into(), include_bytes!("kxhighny_one_event.json").to_vec()));
     for (i, (origin, channel, payload)) in frames.into_iter().enumerate() {
         let t = wall + u64::try_from(i)?;
