@@ -1796,7 +1796,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
     let mut separate = Joint::default();
     separate.add(
         brti(),
-        calibrated,
+        calibrated.clone(),
         &["kalshi".into()],
         binary,
         evaluate_claim_regions(&bin_claim).unwrap().unwrap(),
@@ -1813,6 +1813,46 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
     let mut laws = Vec::new();
     separate.extend(&mut laws, |reason| panic!("{reason}"));
     assert!(laws.is_empty());
+
+    // Two venues on one fixing: Kalshi's "above g - 0.01" (strict) and PMUS's "at or above g",
+    // both on BRTI's 60-second mean rounded to two places, are one event. Their regions cut the
+    // raw mean at the same half-step, so every joint world of the common draw resolves them
+    // alike, whichever venue states the claim. Adversarial: PMUS's next strike up, g + 0.01, is
+    // another event, and some world pays Kalshi's claim and not that one.
+    let cent = Q::from_u64(1).over(Sign::Pos, &PosQ::whole(PosMag::from_u64(100).unwrap()));
+    let g = spot_here.mul(&Q::from_u64(100)).floored().floor.to_q().mul(&cent);
+    let digital = |knot: Q, at: u64| ClaimRegions {
+        knots: vec![knot],
+        cells: [0, at, 1].iter().map(|&v| vec![Some(Resolution::Determined(Q::from_u64(v)))]).collect(),
+    };
+    let kalshi_key = (b"kalshi market".to_vec(), b"KXBTCD-TEST-T.99".to_vec());
+    let pmus_key = (b"polymarket-us market".to_vec(), b"cpc-btc-above-hr-test".to_vec());
+    let worlds = |pmus_knot: Q| {
+        let mut joint = Joint::default();
+        joint.add(brti(), calibrated.clone(), &["kalshi".into()], kalshi_key.clone(), digital(g.sub(&cent), 0), 0.0).unwrap();
+        joint.add(brti(), calibrated.clone(), &["polymarket-us".into()], pmus_key.clone(), digital(pmus_knot, 1), 0.0).unwrap();
+        let mut laws = Vec::new();
+        joint.extend(&mut laws, |reason| panic!("{reason}"));
+        laws.into_iter().map(|law| {
+            let CredalLaw::World { at, .. } = law else { panic!("world law") };
+            assert_eq!(at.len(), 2);
+            assert!(at[0].0 == "kalshi" && at[0].1 == kalshi_key && at[1].0 == "polymarket-us" && at[1].1 == pmus_key);
+            (at[0].2.clone(), at[1].2.clone())
+        }).collect::<Vec<_>>()
+    };
+    let same = worlds(g.clone());
+    assert!(!same.is_empty());
+    assert!(same.iter().all(|(kalshi, pmus)| kalshi == pmus), "one event across venues");
+    assert!(same.iter().any(|(kalshi, _)| *kalshi == one) && same.iter().any(|(kalshi, _)| *kalshi != one));
+    let next = worlds(g.add(&cent));
+    assert!(next.iter().any(|(kalshi, pmus)| kalshi != pmus), "the next strike is another event");
+    // A listing naming an index no publisher states on the tape prices nothing, and says why.
+    let mut unstated = fixing(end);
+    unstated.series.id = "TONUSD_RTI".into();
+    assert!(matches!(
+        head.law(&unstated, &instant(end - 12_000)),
+        Err("no recorded series under the fixing's publisher and id")
+    ));
     check_declared_strike(&mut bin_claim);
 }
 

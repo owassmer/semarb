@@ -309,7 +309,8 @@ struct ObservationDecl {
 #[serde(deny_unknown_fields)]
 struct SeriesDecl {
     publisher: String,
-    series: String,
+    /// The series' name, or {"from_listing": <parameter>} where each listing names its own.
+    series: Value,
     provenance: Vec<Value>,
 }
 
@@ -579,7 +580,30 @@ fn observation(
         }
     };
     named(&stated.source.publisher)?;
-    named(&stated.source.series)?;
+    let publisher = (b"publisher".to_vec(), stated.source.publisher.as_bytes().to_vec());
+    let series = match &stated.source.series {
+        Value::String(id) => {
+            named(id)?;
+            view::terms::SeriesBound::Stated(view::terms::PublishedSeries { publisher, id: id.clone() })
+        }
+        Value::Object(_) => match observation_bound(origin, &stated.source.series)? {
+            view::terms::Bound::FromListing(parameter) => view::terms::SeriesBound::FromListing { publisher, parameter },
+            view::terms::Bound::Value(_) | view::terms::Bound::Checked { .. } | view::terms::Bound::Cited { .. } => {
+                return Err(DecodeError::new(
+                    origin,
+                    "venue/terms",
+                    format!("{label}: a series is a name or a listing's parameter"),
+                ));
+            }
+        },
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => {
+            return Err(DecodeError::new(
+                origin,
+                "venue/terms",
+                format!("{label}: a series is a name or a listing's parameter"),
+            ));
+        }
+    };
     let mut operators = Vec::with_capacity(stated.operators.len());
     for op in &stated.operators {
         named(&op.op)?;
@@ -598,10 +622,7 @@ fn observation(
         });
     }
     Ok(view::terms::ObservationTerm {
-        series: view::terms::PublishedSeries {
-            publisher: (b"publisher".to_vec(), stated.source.publisher.as_bytes().to_vec()),
-            id: stated.source.series.clone(),
-        },
+        series,
         provenance: cited(&stated.source.provenance)?,
         operators,
     })

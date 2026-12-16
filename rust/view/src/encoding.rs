@@ -87,7 +87,7 @@ use crate::terms::NtpServerSpec;
 use crate::terms::KeyQuery;
 use crate::terms::KeyRows;
 use crate::terms::LifecycleQuery;
-use crate::terms::{Bound, DeclaredOperator, MeasurementRule, ObservationTerm, PublishedSeries};
+use crate::terms::{Bound, DeclaredOperator, MeasurementRule, ObservationTerm, PublishedSeries, SeriesBound};
 use crate::terms::OrderEndpointConfig;
 use crate::terms::{CancelForm, CancelQuery, CancelValue, OrderEndpointRule, QuoteForm, PeriodEnd, PeriodStart, RestingRewardSpec, ConversionEndpointSpec, TransferEndpointSpec};
 use crate::terms::OrderFeeFoldSpec;
@@ -1736,6 +1736,10 @@ record!(ExchangeRule { base, fee, quote_increment });
 record!(MeasurementRule { observation, threshold, unit_registry, domain, scale, shape, payment_business_days, delayed, determination });
 record!(ObservationTerm { series, provenance, operators });
 record!(PublishedSeries { publisher, id });
+choice!(SeriesBound {
+    0 => Stated(f0),
+    1 => FromListing { publisher, parameter },
+});
 record!(DeclaredOperator { op, params, provenance });
 choice!(Bound {
     0 => Value(f0),

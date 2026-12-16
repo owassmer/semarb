@@ -213,6 +213,28 @@ pub struct MeasurementRule {
     pub determination: Option<(Q, Q)>,
 }
 
+/// An instant an observation's operator names, as the observation names it: the moment on the
+/// UTC scale. A venue's codec reads the instant on that venue's own clock and at the precision it
+/// was written, but the window it bounds is the publisher's: two venues writing 16:00:00Z name one
+/// window of one series, so the fixing states the moment alone, on the clock of the UTC scale.
+pub fn observation_instant(at: &UtcInstant) -> UtcInstant {
+    UtcInstant::on(Clock::of(Scoped::of(b"clock", b"utc")), at.ticks_ns().clone(), Precision::of(PosMag::one()))
+}
+
+fn observation_value(value: ParamValue) -> ParamValue {
+    match value {
+        ParamValue::Instant { value } => ParamValue::Instant { value: observation_instant(&value) },
+        other @ (ParamValue::Scalar { .. }
+        | ParamValue::Quantity { .. }
+        | ParamValue::Flag { .. }
+        | ParamValue::Asset { .. }
+        | ParamValue::Legs { .. }
+        | ParamValue::Agreement { .. }
+        | ParamValue::Source { .. }
+        | ParamValue::Inline { .. }) => other,
+    }
+}
+
 /// A publisher's series: the published source an observation is taken from.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PublishedSeries {
@@ -247,11 +269,21 @@ pub struct DeclaredOperator {
     pub provenance: Vec<TermCitation>,
 }
 
+/// Which of a publisher's series an observation is of: the one the governing text names, or the
+/// one each listing names in a parameter of its own, of the publisher the text names. A venue
+/// that lists one family on several of a publisher's indices states each listing's index, and
+/// one term reads them all, so a new index enters as the listing states it.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SeriesBound {
+    Stated(PublishedSeries),
+    FromListing { publisher: crate::Key, parameter: crate::Key },
+}
+
 /// The observation a measured award pays on, as declared: the series, then each operator the
 /// governing text applies to it, in order.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ObservationTerm {
-    pub series: PublishedSeries,
+    pub series: SeriesBound,
     /// The passages that name the series.
     pub provenance: Vec<TermCitation>,
     pub operators: Vec<DeclaredOperator>,
@@ -337,7 +369,7 @@ impl ObservationTerm {
                                 expected.clone()
                             }
                         };
-                        Ok((name.clone(), value))
+                        Ok((name.clone(), observation_value(value)))
                     })
                     .collect::<Result<BTreeMap<_, _>, _>>()?;
                 Ok(Operator {
@@ -346,10 +378,22 @@ impl ObservationTerm {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Fixing {
-            series: self.series.clone(),
-            operators,
-        })
+        let series = match &self.series {
+            SeriesBound::Stated(series) => series.clone(),
+            SeriesBound::FromListing { publisher, parameter } => {
+                // The listing names the series as a symbol: its code is the publisher's own id.
+                let ParamValue::Quantity { quantity } = binding(listing, parameter)? else {
+                    return Err("nonsymbolic_observation_series");
+                };
+                let id = String::from_utf8(quantity.id().code().to_vec())
+                    .map_err(|_| "nonsymbolic_observation_series")?;
+                if id.is_empty() {
+                    return Err("unstated_observation_binding");
+                }
+                PublishedSeries { publisher: publisher.clone(), id }
+            }
+        };
+        Ok(Fixing { series, operators })
     }
 }
 
@@ -2261,10 +2305,10 @@ mod tests {
     /// `document`.
     fn term(document: &[u8], statistic: &str) -> ObservationTerm {
         ObservationTerm {
-            series: PublishedSeries {
+            series: SeriesBound::Stated(PublishedSeries {
                 publisher: key("publisher", "cfbenchmarks"),
                 id: "BRTI".to_owned(),
-            },
+            }),
             provenance: vec![citation(document, "CF Benchmarks' Bitcoin Real-Time Index")],
             operators: vec![
                 DeclaredOperator {
@@ -2312,6 +2356,30 @@ mod tests {
             Err("conflicting_observation_binding")
         ));
         // Stated twice alike is stated once.
-        assert!(mean.fix(&listing(vec![("observed_at", at(1)), ("observed_at", at(1))])) == Ok(fixed));
+        assert!(mean.fix(&listing(vec![("observed_at", at(1)), ("observed_at", at(1))])) == Ok(fixed.clone()));
+
+        // A term whose listings name the index: the listing naming BRTI pays on the observation
+        // the term naming BRTI states, and one naming another index on another observation.
+        let index = |code: &str| ParamValue::Quantity {
+            quantity: exact::name::Quantity::of(exact::name::Scoped::of(b"pmus index_symbol", code.as_bytes())),
+        };
+        let mut named = term(b"pmus-rulebook", "mean");
+        named.series = SeriesBound::FromListing {
+            publisher: key("publisher", "cfbenchmarks"),
+            parameter: key("term", "index_symbol"),
+        };
+        let brti = listing(vec![("observed_at", at(1)), ("index_symbol", index("BRTI"))]);
+        assert!(named.fix(&brti) == Ok(fixed.clone()));
+        let eth = listing(vec![("observed_at", at(1)), ("index_symbol", index("ETHUSD_RTI"))]);
+        assert!(named.fix(&eth).expect("bound").series.id == "ETHUSD_RTI");
+        assert!(named.fix(&eth).expect("bound") != fixed);
+        // Adversarial: unnamed, named twice differently, named as a number or as nothing.
+        assert!(matches!(named.fix(&first), Err("unstated_observation_binding")));
+        let twice = listing(vec![("observed_at", at(1)), ("index_symbol", index("BRTI")), ("index_symbol", index("ETHUSD_RTI"))]);
+        assert!(matches!(named.fix(&twice), Err("conflicting_observation_binding")));
+        let number = listing(vec![("observed_at", at(1)), ("index_symbol", ParamValue::Scalar { value: Q::one() })]);
+        assert!(matches!(named.fix(&number), Err("nonsymbolic_observation_series")));
+        let empty = listing(vec![("observed_at", at(1)), ("index_symbol", index(""))]);
+        assert!(matches!(named.fix(&empty), Err("unstated_observation_binding")));
     }
 }

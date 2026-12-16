@@ -1769,7 +1769,15 @@ const WITNESSED: [(&str, &str, &str, &str, u64); 17] = [
 /// its first walk brings (each family's real event after the witnessed ones, at 17:00Z or 16:15Z
 /// on 16 December, whose windows no value of the witness or the tape holds), then each family's
 /// event of 2026-12-17T16:00Z, still open, with no publisher value of its own.
-fn fresh_tape(mut one: SystemOne) -> Result<SystemOne, String> {
+fn fresh_tape(one: SystemOne) -> Result<SystemOne, String> {
+    fresh_tape_and(one, |_, _| Ok(()))
+}
+
+/// [`fresh_tape`], then whatever `after` folds on the same view.
+fn fresh_tape_and(
+    mut one: SystemOne,
+    after: impl FnOnce(&mut view::Folded, &mut SystemOne) -> Result<(), String>,
+) -> Result<SystemOne, String> {
     let read = |path: std::path::PathBuf| std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()));
     let mut view = view::Folded::default();
     let dir = codec::terms::locate_sources_dir().ok_or("rows/sources")?;
@@ -1806,6 +1814,7 @@ fn fresh_tape(mut one: SystemOne) -> Result<SystemOne, String> {
         let reply = serde_json::to_vec(&json!({"cursor": "", "events": [event]})).map_err(|e| e.to_string())?;
         frame(&mut view, &mut one, "kalshi", "rest/events", &reply);
     }
+    after(&mut view, &mut one)?;
     Ok(one)
 }
 
@@ -2975,5 +2984,150 @@ fn native_document_links_bind_only_the_retained_edition_and_replay() -> Result<(
     assert!(published.profile()["producer"]["sources"]["proposals"] == 5);
     published.update(&mut one)?;
     assert!(published.profile()["producer"]["document_bindings"]["invalidated"].as_u64().unwrap()>0);
+    Ok(())
+}
+
+
+/// PMUS's crypto markets of 2026-12-16T16:00Z as PMUS served them (every one settled at the value
+/// Kalshi's ladders state for the same instant: 42775.96 for BTC, 1312.72 for ETH).
+const PMUS_1600Z: &str = include_str!("../../../../rows/evidence/fixtures/polymarket-us/settled_20261216T1600Z.json");
+
+/// The product terms each of those markets cites as its `contractTermsUrl`, as PMUS serves them.
+const PMUS_PRODUCT_TERMS: [(&str, &[u8]); 3] = [
+    ("https://www.polymarketexchange.com/files/product-terms/CPC.pdf", include_bytes!("../fixtures/pmus_product_terms_CPC.pdf")),
+    ("https://www.polymarketexchange.com/files/product-terms/CPCETH.pdf", include_bytes!("../fixtures/pmus_product_terms_CPCETH.pdf")),
+    ("https://www.polymarketexchange.com/files/product-terms/CPCXRP.pdf", include_bytes!("../fixtures/pmus_product_terms_CPCXRP.pdf")),
+];
+
+/// The same PMUS markets a day later, still open: every date moved to 17 December, no settlement.
+fn pmus_open_next_day(markets: &[Value]) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    for market in markets {
+        let text = serde_json::to_string(market).map_err(|e| e.to_string())?
+            .replace("2026-12-16", "2026-12-17").replace("Dec 16", "Dec 17");
+        let mut open: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        open["status"] = json!("MARKET_STATUS_OPEN");
+        open["closed"] = json!(false);
+        open["assetPriceTerms"]["settlementPrice"] = Value::Null;
+        out.push(open);
+    }
+    Ok(out)
+}
+
+/// PMUS's crypto markets pay on the fixing Kalshi's ladders read, by declaration, from the
+/// tape's first receipt: the listing's own index (its `indexSymbol`), averaged over
+/// `[T - 60 s, T)`, rounded to the listing's places. On the real markets of 16 December 16:00Z
+/// moved to the next day's open hour, each PMUS BTC strike, the 15-minute Up/Down closing at
+/// 16:00Z and the hour's Up/Down read exactly the Fixing the KXBTCD and KXBTC15M markets of that
+/// hour read through the edition's witness; ETH's strikes read KXETHD's. PMUS's reads are the
+/// venue's terms (no settlement needed); Kalshi's are inferred from its settlements. The
+/// recorded values agree: BRTI's relayed mean over [15:59:00, 16:00:00) rounds to 42775.96, the
+/// value every PMUS BTC market and every Kalshi BTC ladder of that instant states.
+///
+/// Adversarial: the Up/Down closing at 16:15Z reads another fixing (another instant); XRP's
+/// 15-minute Up/Down rounds to its five places where Kalshi's XRP ladders round to four, so the
+/// two are not one observation; a BTC strike naming ETHUSD_RTI reads ETHUSD_RTI's fixing; and
+/// without the witness, PMUS still reads its declared fixing while Kalshi reads none.
+#[test]
+fn pmus_crypto_markets_pay_on_the_fixing_kalshi_reads_from_the_first_receipt() -> Result<(), String> {
+    use reading::semantic::egraph::WallAuthority;
+    let settled: Value = serde_json::from_str(PMUS_1600Z).map_err(|e| e.to_string())?;
+    let settled = settled["markets"].as_array().ok_or("markets")?.clone();
+    let mut open = pmus_open_next_day(&settled)?;
+    let mut renamed = open.iter().find(|m| m["slug"] == json!("cpc-btc-above-hr-2026-12-17-1600z-42800")).ok_or("42800")?.clone();
+    renamed["slug"] = json!("cpc-btc-above-hr-2026-12-17-1600z-42800-renamed");
+    renamed["assetPriceTerms"]["indexSymbol"] = json!("ETHUSD_RTI");
+    open.push(renamed);
+    let mut unrelayed = open.iter().find(|m| m["slug"] == json!("cpc-btc-above-hr-2026-12-17-1600z-42800")).ok_or("42800")?.clone();
+    unrelayed["slug"] = json!("cpc-btc-above-hr-2026-12-17-1600z-42800-unrelayed");
+    unrelayed["assetPriceTerms"]["indexSymbol"] = json!("TONUSD_RTI");
+    open.push(unrelayed);
+    let reply = serde_json::to_vec(&json!({"markets": open})).map_err(|e| e.to_string())?;
+    let pmus = |view: &mut view::Folded, one: &mut SystemOne| {
+        for (url, body) in PMUS_PRODUCT_TERMS {
+            frame(view, one, "issuer", "http/governing", &governing_record(url, body));
+        }
+        frame(view, one, "polymarket-us", "rest/markets", &reply);
+        Ok(())
+    };
+    let manifest = edition().join("manifest.json");
+    let opened = reading::semantic::native::open("system-one test", std::sync::Arc::new(|_| Err("inline archive".into())), Some(&manifest))?;
+    let lowered = fresh_tape_and(opened, pmus)?.lowered()?;
+    let claim = |code: &str| lowered.claims.iter().find(|c| c.claim.code == code).ok_or(format!("{code}: lowered"));
+    let term = |code: &str| -> Result<reading::semantic::observed::ReadFixing, String> {
+        claim(code)?.observation_term.clone().ok_or(format!("{code}: reads no fixing"))
+    };
+    let declared = |code: &str| -> Result<view::terms::Fixing, String> {
+        let read = term(code)?;
+        assert!(matches!(read.basis, Some(WallAuthority::VenueEnforced { .. })), "{code}: the venue's terms");
+        Ok(read.fixing)
+    };
+
+    // Every BTC strike of the hour pays on the fixing KXBTCD's markets of that hour read.
+    let kxbtcd = term("KXBTCD-26DEC1711-T42799.99")?;
+    assert!(matches!(kxbtcd.basis, Some(WallAuthority::Inferred { .. })), "Kalshi's read is inferred");
+    for strike in [42500, 42600, 42700, 42800, 42900, 43000] {
+        let pmus = declared(&format!("cpc-btc-above-hr-2026-12-17-1600z-{strike}"))?;
+        assert!(pmus == kxbtcd.fixing, "PMUS {strike} pays on KXBTCD's fixing");
+        let kalshi = term(&format!("KXBTCD-26DEC1711-T{}.99", strike - 1))?;
+        assert!(kalshi.fixing == pmus, "KXBTCD T{}.99 reads the same fixing", strike - 1);
+    }
+    // The 15-minute Up/Down closing at 16:00Z is KXBTC15M's contract, and the hour's Up/Down closes
+    // on the same fixing as the hour's ladders.
+    let kxbtc15m = term("KXBTC15M-26DEC171100-00")?;
+    assert!(declared("cpc-btc-updown-15m-2026-12-17-1545z")? == kxbtc15m.fixing);
+    assert!(declared("cpc-btc-updown-1h-2026-12-17-1500z")? == kxbtcd.fixing);
+    assert!(kxbtc15m.fixing == kxbtcd.fixing, "one observation at 16:00Z");
+    // ETH's strikes pay on KXETHD's fixing.
+    let kxethd = term("KXETHD-26DEC1711-T1309.99").or_else(|_| {
+        let any = lowered.claims.iter().find(|c| c.claim.code.split('-').take(2).eq(["KXETHD", "26DEC1711"])).ok_or("KXETHD")?;
+        any.observation_term.clone().ok_or_else(|| "KXETHD reads no fixing".to_owned())
+    })?;
+    for strike in [1290, 1300, 1310, 1320, 1330] {
+        assert!(declared(&format!("cpceth-eth-above-hr-2026-12-17-1600z-{strike}"))? == kxethd.fixing, "ETH {strike}");
+    }
+    assert!(declared("cpceth-eth-updown-15m-2026-12-17-1545z")? == kxethd.fixing);
+
+    // Adversarial.
+    assert!(declared("cpc-btc-updown-15m-2026-12-17-1600z")? != kxbtcd.fixing, "16:15Z is another instant");
+    let xrp = declared("cpcxrp-xrp-updown-15m-2026-12-17-1545z")?;
+    let kxxrp15m = term("KXXRP15M-26DEC171100-00")?;
+    assert!(xrp.series == kxxrp15m.fixing.series && xrp != kxxrp15m.fixing, "XRP: five places against four");
+    let renamed = declared("cpc-btc-above-hr-2026-12-17-1600z-42800-renamed")?;
+    assert!(renamed.series.id == "ETHUSD_RTI" && renamed != kxbtcd.fixing, "the listing names the series");
+    // An index no publisher relays on this tape is still the listing's term; the observation head
+    // refuses to price it by name until the series is recorded.
+    assert!(declared("cpc-btc-above-hr-2026-12-17-1600z-42800-unrelayed")?.series.id == "TONUSD_RTI");
+
+    let bare = fresh_tape_and(SystemOne::new("system-one test")?, pmus)?.lowered()?;
+    let bare_term = |code: &str| bare.claims.iter().find(|c| c.claim.code == code).and_then(|c| c.observation_term.clone());
+    assert!(bare_term("cpc-btc-above-hr-2026-12-17-1600z-42800").is_some_and(|t| t.fixing == kxbtcd.fixing), "PMUS needs no witness");
+    assert!(bare_term("KXBTCD-26DEC1711-T42799.99").is_none(), "Kalshi without the witness reads none");
+
+    // The recorded values: BRTI's relayed mean over [15:59:00, 16:00:00) rounds to the value both
+    // venues state for 16:00Z.
+    let witness = edition_witness()?;
+    let end = 1_797_436_800i64;
+    let (_, _, first, values) = witness.carried.iter()
+        .find(|(_, id, first, values)| id == "BRTI" && *first <= end - 60 && matches!(i64::try_from(values.len()), Ok(n) if end - *first <= n))
+        .ok_or("BRTI's witnessed minute")?;
+    let mut sum = Q::zero();
+    for second in end - 60..end {
+        let at = usize::try_from(second - first).map_err(|e| e.to_string())?;
+        sum = sum.add(values[at].as_ref().ok_or("a held second")?);
+    }
+    let stated = |slug: &str| -> Result<Q, String> {
+        let market = settled.iter().find(|m| m["slug"] == json!(slug)).ok_or(slug.to_owned())?;
+        reading::quantity::quantity(market["assetPriceTerms"]["settlementPrice"]["value"].as_str().ok_or("stated")?).ok_or("a decimal".into())
+    };
+    let pmus_value = stated("cpc-btc-above-hr-2026-12-16-1600z-42800")?;
+    assert!(pmus_value == Q::from_u64(4_277_596).over(exact::num::Sign::Pos, &exact::num::PosQ::whole(exact::num::PosMag::from_u64(100).ok_or("100")?)));
+    let lo = pmus_value.sub(&Q::from_u64(1).over(exact::num::Sign::Pos, &exact::num::PosQ::whole(exact::num::PosMag::from_u64(200).ok_or("200")?)));
+    let hi = pmus_value.add(&Q::from_u64(1).over(exact::num::Sign::Pos, &exact::num::PosQ::whole(exact::num::PosMag::from_u64(200).ok_or("200")?)));
+    let mean = sum.over(exact::num::Sign::Pos, &exact::num::PosQ::whole(exact::num::PosMag::from_u64(60).ok_or("60")?));
+    assert!(mean.compare(&lo) != exact::num::Cmp::Less && mean.compare(&hi) == exact::num::Cmp::Less, "the relayed mean rounds to 42775.96");
+    for slug in ["cpc-btc-updown-15m-2026-12-16-1545z", "cpc-btc-updown-1h-2026-12-16-1500z"] {
+        assert!(stated(slug)? == pmus_value, "{slug} settled on the same value");
+    }
     Ok(())
 }

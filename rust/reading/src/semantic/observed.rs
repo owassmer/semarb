@@ -1432,6 +1432,7 @@ impl Observed {
             }
         };
         let (_, end, _) = stated.instants.iter().find(|(n, _, _)| *n == shape.end)?;
+        let end = &view::terms::observation_instant(end);
         let parameter = |name: &[u8]| (b"parameter".to_vec(), name.to_vec());
         let named = |code: &[u8]| ParamValue::Quantity {
             quantity: Quantity::of(Scoped::of(b"observation value", code)),
@@ -1472,6 +1473,7 @@ impl Observed {
         }
         if let Some(running) = &shape.running {
             let (_, start, _) = stated.instants.iter().find(|(n, _, _)| *n == running.start)?;
+            let start = &view::terms::observation_instant(start);
             let op = if running.maximum { b"running_max" } else { b"running_min" };
             operators.push(Operator {
                 op: (b"operator".to_vec(), op.to_vec()),
