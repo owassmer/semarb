@@ -1554,6 +1554,42 @@ mod tests {
     }
 
     #[test]
+    fn mask_book_preserves_the_pin_and_refuses_a_different_writer_or_scope() -> io::Result<()> {
+        let files = Files::new("mask-book");
+        let cells = Cells::create(&files.0, 1)?;
+        let origin = cells.origin_slot("coinbase")?;
+        let slot = cells.slot("coinbase", b"spot", b"XLM-USD")?;
+        cells.write(slot, &book(&[(48, 3)], &[(49, 4)], 7))?;
+        let mut reader = CellsReader::open(&files.0)?;
+        let mut pin = CellRead::default();
+        assert!(reader.read(slot, &mut pin));
+        let original = pin.clone();
+        cells.write(slot, &book(&[(47, 3)], &[(53, 2)], 12))?;
+        reader.mask_book(slot, &mut pin)?;
+        assert_eq!(pin, original);
+        cells.origin("another", 4, true)?;
+        reader.mask_book(slot, &mut pin)?;
+        assert_eq!(pin, original);
+        assert!(reader.mask_book(origin, &mut pin).is_err());
+        assert!(reader.mask_book(slot + 100, &mut pin).is_err());
+        for bad in [0, 3, 6] {
+            let mut image = CellRead { seq: bad, ..original.clone() };
+            assert!(reader.mask_book(slot, &mut image).is_err());
+        }
+        cells.origin("coinbase", 4, true)?;
+        reader.mask_book(slot, &mut pin)?;
+        let masked = CellRead { flags: NO_BOOK, bids: vec![], asks: vec![], ..original.clone() };
+        assert_eq!(pin, masked);
+        cells.origin("coinbase", 4, false)?;
+        let mut stale = original.clone();
+        reader.mask_book(slot, &mut stale)?;
+        assert_eq!(stale, masked);
+        let _replacement = Cells::create(&files.0, 2)?;
+        assert!(reader.mask_book(slot, &mut pin).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn an_ended_book_and_a_halted_origin_read_as_no_book() {
         let files = Files::new("marks");
         let cells = Cells::create(&files.0, 1).expect("create");

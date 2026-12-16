@@ -1343,3 +1343,5 @@ mod tests {
 
 #[cfg(test)]
 mod recorded;
+#[cfg(test)]
+mod replay_visibility;
