@@ -61,7 +61,7 @@ use crate::formula::{
     Awards, Bindings, Clock, Flow, FlowKey, Graph, Program, Programs, Requirement, ValueExpr,
 };
 use crate::archive::Prior;
-use crate::outcome::{Compiler, Settlement};
+use crate::outcome::{Compiler, CurrentListing, Settlement};
 use crate::quantity::quantity;
 use crate::safetensors::hex;
 use crate::semantic::determination::{port_name, ports, program_edges, Port, READING_TASK, TASK};
@@ -2498,14 +2498,14 @@ impl SystemOne {
         };
         self.declarations.visited += 1;
         // The listing as the view holds it, made once: read here, and restated with it below.
-        let (held, lineage) = match view.listing_with_lineage(agreement) {
+        let (held, lineage) = match CurrentListing::resolve(view, agreement) {
             Some((listing, lineage)) => (Some(listing), lineage),
             None => (None, Vec::new()),
         };
-        if let Some(listing) = &held {
+        if let Some(listing) = held.as_ref().map(CurrentListing::listing) {
             self.scope_index.entry(claim.registry.clone()).or_default().record(&claim, listing);
         }
-        let fresh = match &held {
+        let fresh = match held.as_ref().map(CurrentListing::listing) {
             Some(listing) => match read(view, listing, &mut |name, value| {
                 intern(&mut self.names, &mut self.values, name, value)
             }) {
@@ -2626,7 +2626,9 @@ impl SystemOne {
         self.restate_listing(view, &agreement, claim, Some((read, written)), None)
     }
 
-    fn bind(&mut self, view: &View, listing: &Listing, read: &Read) -> Result<Binding, String> {
+    fn bind(&mut self, current: &CurrentListing<'_>, read: &Read) -> Result<Binding, String> {
+        let view = current.view();
+        let listing = current.listing();
         let claim = &read.claim;
         let mut documents = Vec::new();
         let governing = self.governing_pages(view, read, &mut documents)?;
@@ -2644,7 +2646,7 @@ impl SystemOne {
         }
         let mut evidence = listing.records.iter().max_by(|a, b| by_mag(a, b))
             .ok_or("a listing the view holds by no record")?.clone();
-        let settlement = self.compiler.compile_tracking(view, listing, &mut |version| {
+        let settlement = current.compile(&mut self.compiler, &mut |version| {
             if let Ok(key) = scoped(version.source.id()) {
                 if let Some(readers) = self.naming.get_mut(&key) {
                     readers.retry = true;
@@ -2738,7 +2740,7 @@ impl SystemOne {
         agreement: &exact::name::Agreement,
         claim: &ClaimKey,
         fresh: Option<(Read, Vec<Written>)>,
-        held: Option<Listing>,
+        held: Option<CurrentListing<'_>>,
     ) -> Result<(), String> {
         let shared = Arc::new(claim.clone());
         let before = self.listings.get(claim).map(|listed| &listed.read.dependencies);
@@ -2768,9 +2770,9 @@ impl SystemOne {
         }
         let fresh = match fresh {
             Some((read, written)) => {
-                let listing = held.or_else(|| view.listing(agreement))
+                let listing = held.or_else(|| CurrentListing::resolve(view, agreement).map(|(l, _)| l))
                     .ok_or("a listing read that the view does not hold")?;
-                let binding = self.bind(view, &listing, &read)?;
+                let binding = self.bind(&listing, &read)?;
                 if self.listings.get(claim).is_some_and(|old| {
                     old.read == read && old.written == written && old.binding.documents == binding.documents
                         && old.binding.combination.is_some() == binding.combination.is_some()
@@ -2879,7 +2881,7 @@ impl SystemOne {
             // retain their own authority.
             self.documents.windows += self.observed.listed_with_documents(
                 claim, &read.pool, &construction, &read.text, &read.numerals,
-                &listing, &binding.documents,
+                listing.listing(), &binding.documents,
             );
             self.pools
                 .entry(read.pool.clone())

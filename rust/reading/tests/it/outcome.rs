@@ -94,6 +94,14 @@ fn offline_pinned_possession_is_neither_a_delivery_nor_an_override() -> Result<(
     let current = at_start.listing(&listing.agreement).ok_or("missing strike")?;
     let warm = clocked.compile_tracking(&at_start, &current, &mut |v| retry.push(v.clone()))?;
     assert!(retry.is_empty());
+    // A caller with its own copy must still prove the listing at this cut.
+    let mut foreign = current.clone();
+    foreign.records.clear();
+    assert!(matches!(
+        clocked.compile_tracking(&at_start, &foreign, &mut |v| retry.push(v.clone())),
+        Err(why) if why == "foreign or stale listing"
+    ));
+    assert!(retry.is_empty());
     assert!(clocked.compile_tracking(&view, &listing, &mut |v| retry.push(v.clone())).is_err());
     assert!(retry.as_slice() == [c.version.clone()]);
     retry.clear();

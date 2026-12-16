@@ -41,6 +41,39 @@ pub struct Witness {
     pub passages: [PassageText; 2],
 }
 
+/// The listing and cut obtained together in one lookup. Only this module
+/// can construct the pair. The view cannot advance while the pair is held.
+pub(crate) struct CurrentListing<'a> {
+    view: &'a View,
+    listing: Listing,
+}
+
+impl<'a> CurrentListing<'a> {
+    pub(crate) fn resolve(
+        view: &'a View,
+        agreement: &exact::name::Agreement,
+    ) -> Option<(Self, Vec<Key>)> {
+        let (listing, lineage) = view.listing_with_lineage(agreement)?;
+        Some((Self { view, listing }, lineage))
+    }
+
+    pub(crate) fn view(&self) -> &View {
+        self.view
+    }
+
+    pub(crate) fn listing(&self) -> &Listing {
+        &self.listing
+    }
+
+    pub(crate) fn compile(
+        &self,
+        compiler: &mut Compiler,
+        retry: &mut dyn FnMut(&SourceVersion),
+    ) -> Result<Settlement, String> {
+        compiler.compile_resolved(self.view, &self.listing, retry)
+    }
+}
+
 type Checked = RwLock<BTreeMap<(String, String), Cached>>;
 
 struct Cached {
@@ -287,6 +320,15 @@ impl Compiler {
         {
             return Err("foreign or stale listing".into());
         }
+        self.compile_resolved(view, listing, retry)
+    }
+
+    fn compile_resolved(
+        &mut self,
+        view: &View,
+        listing: &Listing,
+        retry: &mut dyn FnMut(&SourceVersion),
+    ) -> Result<Settlement, String> {
         let (term, spec) = view
             .public_spec(listing)?
             .ok_or("no applicable settlement terms")?;
