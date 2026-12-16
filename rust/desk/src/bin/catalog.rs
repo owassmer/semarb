@@ -19,7 +19,7 @@
 //! to close before it, so it is not found. A listing's open instant is not among what the view
 //! states of a listing, so a search naming one is refused, saying why.
 //!
-//! System One follows the exact ring on a separate thread. Its replies carry
+//! System One consumes the same paired view as listing and pin requests. Replies carry
 //! the exclusive frontier of the semantic fold, including across recovery.
 //!
 //! Re-pinning (#2957): custody admits orders on the pins capture records
@@ -92,7 +92,7 @@ const NO_OPEN: &str = "a listing's open instant is not among what the view state
 struct Asked {
     request: CatalogRequest,
     stream: UnixStream,
-    reply_to: mpsc::Sender<(UnixStream, CatalogReply)>,
+    reply_to: mpsc::Sender<(UnixStream, factors::Reply)>,
 }
 
 impl Asked {
@@ -186,9 +186,8 @@ fn serve(options: &Serve) -> Result<(), String> {
     let bodies = desk::tape_bodies(blobs.clone());
     let mut identity = ring_identity(&options.ring)?;
     let mut follower = attach(&options.ring, &blobs)?;
-    let semantics = factors::start(options.ring.clone(), History {
-        dir: dir.clone(), tape: tape.clone(), blobs: blobs.clone(), anchor: None,
-    })?;
+    let epoch = factors::source_epoch(tape)?;
+    let mut semantics = factors::Book::new(bodies.clone(), epoch)?;
     let mut history = History { dir, tape: tape.clone(), blobs, anchor: None };
     let listener = bind(tape)?;
     let (asks, asked) = mpsc::channel::<Asked>();
@@ -215,25 +214,29 @@ fn serve(options: &Serve) -> Result<(), String> {
     loop {
         let current = ring_identity(&options.ring)?;
         if current != identity {
-            follower = attach(&options.ring, &history.blobs)?;
+            if factors::source_epoch(tape)? != epoch {
+                return Err("catalog source epoch changed".into());
+            }
+            follower = reattach(&options.ring, follower.take_replica())?;
             identity = current;
             println!("catalog: attached to new capture run {}", follower.writer());
         }
-        let caught_up = follow_slice(&mut follower, &mut history, &mut repins, &mut reported)?;
+        let caught_up = follow_slice(&mut follower, &mut history, &mut semantics, &mut repins, &mut reported)?;
+        if ring_identity(&options.ring)? != identity {
+            continue;
+        }
         // Answer what was asked meanwhile, from the view as it stands, and what was held for a
         // receipt the fold has now taken.
         for Asked { request, stream, reply_to } in held.due(asked.try_iter(), follower.covered()) {
-            let reply = match route(&follower, request, Some(&*bodies)) {
-                Ok(reply) => reply,
+            let reply: factors::Reply = match route(&follower, request, Some(&*bodies)) {
+                Ok(reply) => Box::new(move || reply),
                 Err(request) => {
-                    if let Err(mpsc::SendError(asked)) = semantics.send(Asked { request, stream, reply_to }) {
-                        let reply = CatalogReply::Unknown {
-                            cut: follower.covered(),
-                            why: "the semantic follower stopped".into(),
-                        };
-                        let _ = asked.reply_to.send((asked.stream, reply));
+                    let cut = follower.covered();
+                    let chain = follower.chain().ok_or("unlinked semantic prefix")?;
+                    match semantics.prepare(&request, cut, chain) {
+                        Ok(encode) => encode,
+                        Err(why) => Box::new(move || CatalogReply::Unknown { cut, why }),
                     }
-                    continue;
                 }
             };
             if reply_to.send((stream, reply)).is_err() {
@@ -428,6 +431,10 @@ fn ring_identity(path: &Path) -> Result<(u64, u64), String> {
 fn attach(ring: &Path, blobs: &BlobStore) -> Result<Follower, String> {
     let folded = view::Folded { view: View::default(), market: view::Market::apart() };
     let replica = Replica::at(folded, Some(blobs.clone()), 0, [0; 32]);
+    reattach(ring, replica)
+}
+
+fn reattach(ring: &Path, replica: Replica) -> Result<Follower, String> {
     let follower = Follower::attach(ring, replica).map_err(|e| format!("attach {}: {e}", ring.display()))?;
     if follower.full_observations() {
         return Err(format!("{} is a whole-market ring", ring.display()));
@@ -445,14 +452,10 @@ struct History {
 }
 
 impl History {
-    fn recover(&mut self, follower: &mut Follower) -> Result<(), String> {
-        self.recover_with(follower, None)
-    }
-
-    fn recover_with(
+    fn recover(
         &mut self,
         follower: &mut Follower,
-        mut reader: Option<&mut reading::semantic::live::SystemOne>,
+        reader: &mut reading::semantic::live::SystemOne,
     ) -> Result<(), String> {
         let target = follower.resumes_at();
         let mut replica = follower.take_replica();
@@ -472,22 +475,11 @@ impl History {
         };
         // Checkpoints contain the view, but no past trials or retired listings.
         // A reader must see each transition between its cut and the ring.
-        if reader.is_some() && start == 0 {
+        if start == 0 {
             match ops::Steps::open_store(&self.dir) {
                 Ok(open) if open.chain() == chain => steps = Some(open),
                 Ok(_) => eprintln!("catalog: semantic replay needs the tape prefix"),
                 Err(error) => eprintln!("catalog: semantic tape replay: {error}"),
-            }
-        }
-        if steps.is_none() && reader.is_none() {
-            let at = target.checked_sub(1).ok_or("empty catalog gap")?;
-            if let Some(resumed) = ops::resume_at(&self.dir, Some(self.blobs.clone()), at)
-                .map_err(|e| format!("read exact checkpoint: {e}"))?
-            {
-                replica = self.replica(resumed.publisher);
-                steps = Some(resumed.steps);
-            } else if start == 0 {
-                steps = Some(ops::Steps::open_store(&self.dir).map_err(|e| format!("open exact steps: {e}"))?);
             }
         }
         if let Some(mut steps) = steps {
@@ -510,9 +502,7 @@ impl History {
                     break;
                 }
                 replica.advance(&record.step).map_err(|e| format!("apply exact step at {next}: {e:?}"))?;
-                if let Some(one) = reader.as_deref_mut() {
-                    one.apply_transition(replica.view(), record.step.transition.events())?;
-                }
+                reader.apply_transition(replica.view(), record.step.transition.events())?;
                 digest = record.chain;
                 next = replica.next();
             }
@@ -542,7 +532,7 @@ impl History {
         next: u64,
         chain: [u8; 32],
         target: u64,
-        mut semantic: Option<&mut reading::semantic::live::SystemOne>,
+        semantic: &mut reading::semantic::live::SystemOne,
     ) -> Result<Replica, String> {
         let checkpoint = match next.checked_sub(1) {
             Some(at) => ops::resume_at(&self.dir, Some(self.blobs.clone()), at)
@@ -561,8 +551,8 @@ impl History {
                     .ok_or_else(|| format!("bridge tape ended at {} before {end}", publisher.taken()))?;
                 let step = publisher.take(&env).map_err(|e| format!("bridge receipt {}: {e}", env.seq.0))?;
                 if env.seq.0 >= next {
-                    if let (Some(one), Some(step)) = (semantic.as_deref_mut(), step) {
-                        one.apply_transition(publisher.view(), step.step.transition.events())?;
+                    if let Some(step) = step {
+                        semantic.apply_transition(publisher.view(), step.step.transition.events())?;
                     }
                 }
             }
@@ -577,6 +567,7 @@ impl History {
 fn follow_slice(
     follower: &mut Follower,
     history: &mut History,
+    semantics: &mut factors::Book,
     repins: &mut Repins,
     reported: &mut Instant,
 ) -> Result<bool, String> {
@@ -585,6 +576,7 @@ fn follow_slice(
         match follower.poll_transition().map_err(|e| format!("follow exact ring: {e:?}"))? {
             Followed::Step((transition, chain)) => {
                 history.anchor = None;
+                semantics.one.apply_transition(follower.view(), transition.events())?;
                 repins.after(follower.view(), chain, Repins::named(&transition))?;
                 if reported.elapsed() >= Duration::from_secs(1) {
                     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?;
@@ -600,7 +592,7 @@ fn follow_slice(
             // A restarted publisher can be idle at a nonzero initial cut
             // before any record exists to expose the missing prefix.
             Followed::Level | Followed::Gap { .. } => {
-                history.recover(follower)?;
+                history.recover(follower, &mut semantics.one)?;
                 repins.all(follower.view(), follower.chain().ok_or("missing recovered chain")?)?;
             }
         }
@@ -771,7 +763,7 @@ fn converse(mut stream: UnixStream, asks: &mpsc::Sender<Asked>) -> Result<(), St
         };
         stream = connection;
         bytes.clear();
-        reply.encode(&mut bytes);
+        reply().encode(&mut bytes);
         write_frame(&mut stream, &bytes).map_err(|e| format!("send a reply: {e}"))?;
     }
     Ok(())
@@ -802,7 +794,7 @@ fn read_frame(stream: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{attach, bind, follow_slice, listen, read_frame, repin_lane, write_frame, Asked, History, Repins, NO_OPEN};
+    use super::{attach, bind, factors, follow_slice, listen, reattach, read_frame, repin_lane, write_frame, Asked, History, Repins, NO_OPEN};
     use exact::name::{Agreement, Scoped};
     use intake::{bus::{forms, Followed, Follower, Publisher}, ops, Fold};
     use serde_json::Value;
@@ -955,6 +947,7 @@ mod tests {
         follower: Follower,
         store: ops::Store,
         history: History,
+        book: factors::Book,
         ring: std::path::PathBuf,
     }
 
@@ -967,7 +960,8 @@ mod tests {
             publisher.ring(&ring, 64 << 20, 1, 0)?;
             let follower = attach(&ring, &blobs)?;
             let history = History { tape: tape.to_owned(), dir, blobs, anchor: None };
-            Ok(Self { publisher, follower, store, history, ring })
+            let book = factors::Book::new(desk::tape_bodies(history.blobs.clone()), factors::source_epoch(tape)?)?;
+            Ok(Self { publisher, follower, store, history, ring, book })
         }
 
         fn step(&mut self, env: &tape::record::Envelope, repins: &mut Repins) -> Result<(), Box<dyn std::error::Error>> {
@@ -976,7 +970,7 @@ mod tests {
                 self.store.append(&step, count)?;
             }
             let mut reported = std::time::Instant::now();
-            while !follow_slice(&mut self.follower, &mut self.history, repins, &mut reported)? {}
+            while !follow_slice(&mut self.follower, &mut self.history, &mut self.book, repins, &mut reported)? {}
             assert_eq!(self.follower.chain(), Some(self.publisher.chain()));
             assert_eq!(self.follower.covered(), self.publisher.taken());
             Ok(())
@@ -1003,10 +997,22 @@ mod tests {
             }
             writer.pass(self.publisher.taken());
             assert!(matches!(lapped.poll_transition(), Ok(Followed::Gap { .. })));
-            self.history.recover(&mut lapped)?;
+            let mut recovered = factors::Book::new(
+                desk::tape_bodies(self.history.blobs.clone()), factors::source_epoch(&self.history.tape)?,
+            )?;
+            self.history.recover(&mut lapped, &mut recovered.one)?;
             assert!(matches!(lapped.poll_transition(), Ok(Followed::Level)));
             assert_eq!(lapped.covered(), self.publisher.taken());
             assert_eq!(lapped.chain(), Some(self.publisher.chain()));
+            let all = CatalogRequest::Factors { claims: Vec::new() };
+            let snapshot = |book: &mut factors::Book| -> Result<Vec<u8>, String> {
+                let reply = book.answer(&all, self.publisher.taken(), self.publisher.chain())?;
+                let CatalogReply::Lowered { relation, .. } = reply else {
+                    return Err("missing semantic snapshot".into());
+                };
+                Ok(relation)
+            };
+            assert!(snapshot(&mut recovered)? == snapshot(&mut self.book)?);
 
             // A late attachment consumes the first retained record when it
             // discovers the missing prefix. Reject a different digest there.
@@ -1016,7 +1022,7 @@ mod tests {
             writer.publish(cut, &bytes)?;
             let mut late = attach(&self.ring, &self.history.blobs)?;
             assert!(matches!(late.poll_transition(), Ok(Followed::Gap { .. })));
-            let error = self.history.recover(&mut late).expect_err("different digest");
+            let error = self.history.recover(&mut late, &mut recovered.one).expect_err("different digest");
             let next = late.resumes_at();
             let mismatch = intake::bus::Stopped::Joined { cut: next };
             assert_eq!(error, format!("join exact ring at {next}: {mismatch:?}"));
@@ -1026,13 +1032,16 @@ mod tests {
         fn restart(&mut self, repins: &mut Repins) -> Result<(), Box<dyn std::error::Error>> {
             self.store.flush()?;
             let next = self.publisher.taken();
+            let all = CatalogRequest::Factors { claims: Vec::new() };
+            let before = self.book.answer(&all, next, self.publisher.chain())?;
             self.publisher.ring(&self.ring, 64 << 20, 2, next)?;
-            self.follower = attach(&self.ring, &self.history.blobs)?;
+            self.follower = reattach(&self.ring, self.follower.take_replica())?;
             let mut reported = std::time::Instant::now();
-            while !follow_slice(&mut self.follower, &mut self.history, repins, &mut reported)? {}
+            while !follow_slice(&mut self.follower, &mut self.history, &mut self.book, repins, &mut reported)? {}
             assert_eq!(self.follower.chain(), Some(self.publisher.chain()));
             assert_eq!(self.follower.covered(), next);
-
+            let after = self.book.answer(&all, next, self.publisher.chain())?;
+            assert!(before == after, "reattachment changed semantic bytes or their prefix");
             Ok(())
         }
     }
@@ -1302,7 +1311,8 @@ mod tests {
         CatalogRequest::Pin { origin: "kalshi".to_owned(), listing: listing.clone(), at_least: 0 }.encode(&mut bytes);
         write_frame(&mut client, &bytes)?;
         let Asked { request, stream, reply_to } = asked.recv()?;
-        reply_to.send((stream, answer(publisher, request, Some(&*bodies)))).map_err(|_| "the client's reply")?;
+        let reply = answer(publisher, request, Some(&*bodies));
+        reply_to.send((stream, Box::new(move || reply))).map_err(|_| "the client's reply")?;
         let reply: CatalogReply = decode_all(&read_frame(&mut client)?.ok_or("the reply frame")?).map_err(|m| format!("{m:?}"))?;
         assert!(matches!(reply, CatalogReply::Pinned(_)), "the socket's reply is the pin");
         // Request a real listing beyond the frontier. Closing only the write

@@ -1,113 +1,17 @@
-//! The semantic reader has its own cursor. No document parsing, lowering or
-//! serialization runs on the catalog's custody and listing thread.
-use super::{attach, ring_identity, Asked, History, IDLE, RETRY, SLICE};
-use intake::bus::Followed;
+//! The catalog applies each transition once. Client threads encode the
+//! immutable relation or the projected component for their paired prefix.
 use reading::semantic::{egraph::ClauseId, live::SystemOne, publication::Publication, wire};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound::{Excluded, Unbounded},
-    path::{Path, PathBuf},
-    sync::mpsc,
-    thread,
-    time::Instant,
+    path::Path,
+    sync::Arc,
 };
 use view::custody::{CatalogReply, CatalogRequest, SemanticCursor};
 
-pub(super) fn start(ring: PathBuf, mut history: History) -> Result<mpsc::Sender<Asked>, String> {
-    let (send, receive) = mpsc::channel();
-    thread::Builder::new()
-        .name("catalog-factors".into())
-        .spawn(move || loop {
-            match follow(&ring, &mut history, &receive) {
-                Ok(()) => break,
-                Err(why) => {
-                    history.anchor = None;
-                    eprintln!("catalog: restarting semantic follower: {why}");
-                    for asked in receive.try_iter() {
-                        respond(
-                            asked,
-                            CatalogReply::Unknown {
-                                cut: 0,
-                                why: why.clone(),
-                            },
-                        );
-                    }
-                    thread::sleep(RETRY);
-                }
-            }
-        })
-        .map_err(|e| format!("start semantic follower: {e}"))?;
-    Ok(send)
-}
+pub(super) type Reply = Box<dyn FnOnce() -> CatalogReply + Send>;
 
-fn respond(asked: Asked, reply: CatalogReply) {
-    if asked.reply_to.send((asked.stream, reply)).is_err() {
-        eprintln!("catalog: semantic client left before its reply");
-    }
-}
-
-fn follow(
-    ring: &Path,
-    history: &mut History,
-    receive: &mpsc::Receiver<Asked>,
-) -> Result<(), String> {
-    let identity = ring_identity(ring)?;
-    let mut follower = attach(ring, &history.blobs)?;
-    let mut book = Book::new(desk::tape_bodies(history.blobs.clone()), source_epoch(&history.tape)?)?;
-    loop {
-        let began = Instant::now();
-        let mut idle = false;
-        while began.elapsed() < SLICE {
-            match follower
-                .poll_transition()
-                .map_err(|e| format!("semantic ring: {e:?}"))?
-            {
-                Followed::Step((transition, _)) => {
-                    history.anchor = None;
-                    book.one
-                        .apply_transition(follower.view(), transition.events())?;
-                }
-                Followed::Level if follower.covered() >= follower.resumes_at() => {
-                    history.anchor = None;
-                    idle = true;
-                    break;
-                }
-                Followed::Level | Followed::Gap { .. } => {
-                    history.recover_with(&mut follower, Some(&mut book.one))?;
-                }
-            }
-        }
-        if ring_identity(ring)? != identity {
-            return Err("capture replaced its exact ring".into());
-        }
-        let request = if idle {
-            match receive.recv_timeout(IDLE) {
-                Ok(asked) => Some(asked),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-            }
-        } else {
-            match receive.try_recv() {
-                Ok(asked) => Some(asked),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
-            }
-        };
-        if let Some(asked) = request {
-            if asked.withdrawn() {
-                continue;
-            }
-            let cut = follower.covered();
-            let reply = match book.answer(&asked.request, cut, follower.chain().ok_or("unlinked semantic prefix")?) {
-                Ok(reply) => reply,
-                Err(why) => CatalogReply::Unknown { cut, why },
-            };
-            respond(asked, reply);
-        }
-    }
-}
-
-fn source_epoch(tape: &Path) -> Result<[u8; 32], String> {
+pub(super) fn source_epoch(tape: &Path) -> Result<[u8; 32], String> {
     let first = tape::store::TapeReader::open(tape)
         .and_then(|mut reader| reader.read_next())
         .map_err(|error| error.to_string())?
@@ -116,11 +20,11 @@ fn source_epoch(tape: &Path) -> Result<[u8; 32], String> {
     Ok(tape::blob::sha256_bytes(&bytes))
 }
 
-struct Book {
+pub(super) struct Book {
     epoch: [u8; 32],
     generation: [u8; 32],
     chain: Option<[u8; 32]>,
-    one: SystemOne,
+    pub(super) one: SystemOne,
     kept: Publication,
     published: u64,
     // A clause last changed after a client's cut iff at least one of its
@@ -130,7 +34,7 @@ struct Book {
 }
 
 impl Book {
-    fn new(bodies: reading::corpus::Bodies, epoch: [u8; 32]) -> Result<Self, String> {
+    pub(super) fn new(bodies: reading::corpus::Bodies, epoch: [u8; 32]) -> Result<Self, String> {
         use std::io::Read;
         let mut generation = [0; 32];
         std::fs::File::open("/dev/urandom")
@@ -164,7 +68,12 @@ impl Book {
         SemanticCursor { epoch: self.epoch, next, chain, revision, continuation }
     }
 
-    fn answer(&mut self, request: &CatalogRequest, cut: u64, chain: [u8; 32]) -> Result<CatalogReply, String> {
+    #[cfg(test)]
+    pub(super) fn answer(&mut self, request: &CatalogRequest, cut: u64, chain: [u8; 32]) -> Result<CatalogReply, String> {
+        Ok(self.prepare(request, cut, chain)?())
+    }
+
+    pub(super) fn prepare(&mut self, request: &CatalogRequest, cut: u64, chain: [u8; 32]) -> Result<Reply, String> {
         if cut == 0 || (cut == self.published && self.chain != Some(chain)) {
             return Err("empty or conflicting semantic prefix".into());
         }
@@ -192,28 +101,35 @@ impl Book {
             self.published = cut;
             self.chain = Some(chain);
         }
-        let cursor = self.cursor(cut, chain, self.by_cut.last_key_value().map_or(0, |(&at, _)| at));
+        let revision = match self.by_cut.last_key_value() {
+            Some((&at, _)) => at,
+            None => 0,
+        };
+        let cursor = self.cursor(cut, chain, revision);
         let form = wire::form();
         match request {
             CatalogRequest::Factors { claims } => {
                 let relation = if claims.is_empty() {
-                    wire::relation_bytes(self.kept.snapshot())
+                    Arc::clone(self.kept.snapshot())
                 } else {
                     let scope = self.one.factor_scope(claims)?;
-                    wire::relation_bytes(&self.kept.project(&scope))
+                    Arc::new(self.kept.project(&scope))
                 };
                 let complete = claims.is_empty();
                 let mut cursor = cursor;
                 if !complete {
                     cursor.continuation = [0; 32];
                 }
-                Ok(CatalogReply::Lowered {
-                    cursor,
-                    complete,
-                    digest: wire::publication_digest(None, &cursor, complete, &form, &[], &relation),
-                    form,
-                    relation,
-                })
+                Ok(Box::new(move || {
+                    let relation = wire::relation_bytes(&relation);
+                    CatalogReply::Lowered {
+                        cursor,
+                        complete,
+                        digest: wire::publication_digest(None, &cursor, complete, &form, &[], &relation),
+                        form,
+                        relation,
+                    }
+                }))
             }
             CatalogRequest::FactorsSince { from } => {
                 let mut scope = self
@@ -223,16 +139,19 @@ impl Book {
                     .collect();
                 self.one.expand_scope(&mut scope);
                 let changed = self.kept.project(&scope);
-                let removed = wire::scope_bytes(&scope);
-                let replaced = wire::relation_bytes(&changed);
-                Ok(CatalogReply::Changes {
-                    from: *from,
-                    to: cursor,
-                    digest: wire::publication_digest(Some(from), &cursor, false, &form, &removed, &replaced),
-                    form,
-                    removed,
-                    replaced,
-                })
+                let from = *from;
+                Ok(Box::new(move || {
+                    let removed = wire::scope_bytes(&scope);
+                    let replaced = wire::relation_bytes(&changed);
+                    CatalogReply::Changes {
+                        from,
+                        to: cursor,
+                        digest: wire::publication_digest(Some(&from), &cursor, false, &form, &removed, &replaced),
+                        form,
+                        removed,
+                        replaced,
+                    }
+                }))
             }
             CatalogRequest::Pin { .. } | CatalogRequest::Search { .. } => {
                 Err("metadata request sent to semantic follower".into())
