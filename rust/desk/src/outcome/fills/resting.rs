@@ -17,9 +17,16 @@ struct Volume {
 
 use crate::markout::Limit as Price;
 
+/// Prints are counted only over observed time. A gap in the feed closes the
+/// current segment: its observed time is banked with its prints, and the
+/// gap itself counts neither as time nor as missing prints.
 #[derive(Clone, Default)]
 pub(super) struct Flow {
+    /// The first observation of the current segment, and the latest.
     start: Option<u64>,
+    last: Option<u64>,
+    /// Nanoseconds observed in segments a gap closed.
+    banked_ns: u64,
     // One key for each *resting* side. An aggressive buy consumes an ask.
     prices: BTreeMap<(String, Key, bool), BTreeMap<Price, Volume>>,
     evidence: sha2_checkpoint::Sha256,
@@ -34,6 +41,19 @@ pub(crate) struct Contact {
 impl Flow {
     pub fn start(&mut self, monotonic_ns: u64) {
         self.start.get_or_insert(monotonic_ns);
+        if self.last.is_none_or(|last| last < monotonic_ns) {
+            self.last = Some(monotonic_ns);
+        }
+    }
+
+    /// The feed skipped observations: bank the segment observed before them.
+    pub fn gap(&mut self) {
+        use sha2_checkpoint::Digest;
+        if let (Some(start), Some(last)) = (self.start.take(), self.last.take()) {
+            let observed = last.checked_sub(start).expect("a segment ends after it starts");
+            self.banked_ns = self.banked_ns.checked_add(observed).expect("observed nanoseconds fit in 64 bits");
+        }
+        self.evidence.update(b"G");
     }
 
     pub fn digest(&self) -> [u8; 32] {
@@ -42,6 +62,7 @@ impl Flow {
         if let Some(start) = self.start {
             digest.update(start.to_le_bytes());
         }
+        digest.update(self.banked_ns.to_le_bytes());
         digest.finalize().into()
     }
 
@@ -107,7 +128,8 @@ impl Flow {
             })
             .map(|l| q_f64(&l.qty))
             .sum();
-        let elapsed = u64_to_f64(now.monotonic_ns.checked_sub(self.start?)?);
+        let current = now.monotonic_ns.checked_sub(self.start?)?;
+        let elapsed = u64_to_f64(self.banked_ns.checked_add(current)?);
         if elapsed <= 0.0 {
             return None;
         }
@@ -140,5 +162,26 @@ pub(super) fn floor(trials: Trials, center: f64) -> Q {
 }
 
 use crate::outcome::observation::checkpoint::record;
-record!(Flow { start, prices, evidence });
+record!(Flow { start, last, banked_ns, prices, evidence });
 record!(Volume { count, units });
+
+#[cfg(test)]
+mod tests {
+    use super::Flow;
+
+    #[test]
+    fn a_gap_banks_observed_time_and_counts_none_of_its_own() {
+        let mut flow = Flow::default();
+        flow.start(10);
+        flow.start(25);
+        flow.gap();
+        assert_eq!((flow.start, flow.last, flow.banked_ns), (None, None, 15));
+        // Prints in the gap were never counted; its time is not either.
+        flow.start(100);
+        flow.start(130);
+        assert_eq!((flow.start, flow.last, flow.banked_ns), (Some(100), Some(130), 15));
+        flow.gap();
+        flow.gap();
+        assert_eq!(flow.banked_ns, 45);
+    }
+}

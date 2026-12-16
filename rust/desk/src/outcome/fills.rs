@@ -389,10 +389,13 @@ impl Fills {
         self.open.clear();
     }
 
-    /// A gap in the tape: every order awaiting its label is left unlabelled.
+    /// A gap of unstated extent: a new capture run, retired session books or
+    /// counts installed without their observations. Every depletion window
+    /// closes into its book's banked exposure, the print flow banks its
+    /// observed segment, and no order awaiting its label receives one.
     pub fn interrupt(&mut self) {
-        self.flow = resting::Flow::default();
-        self.activity = activity::Activity::default();
+        self.flow.gap();
+        self.activity.interrupt();
         self.open.clear();
     }
 
