@@ -407,6 +407,7 @@ pub enum CatalogReply {
         complete: bool,
         digest: [u8; 32],
         form: [u8; 32],
+        census: Vec<u8>,
         relation: Vec<u8>,
     },
     /// Incremental changed-factor delta across `(from, to]` (`removed` = encoded
@@ -416,6 +417,7 @@ pub enum CatalogReply {
         to: SemanticCursor,
         digest: [u8; 32],
         form: [u8; 32],
+        census: Vec<u8>,
         removed: Vec<u8>,
         replaced: Vec<u8>,
     },
@@ -472,8 +474,8 @@ choice!(CatalogReply {
     0 => Pinned(f0),
     1 => Unknown { why, cut },
     2 => Found { cut, listings, complete },
-    3 => Lowered { cursor, complete, digest, form, relation },
-    4 => Changes { from, to, digest, form, removed, replaced },
+    3 => Lowered { cursor, complete, digest, form, census, relation },
+    4 => Changes { from, to, digest, form, census, removed, replaced },
 });
 
 #[cfg(test)]
@@ -614,6 +616,7 @@ mod tests {
                 complete: true,
                 digest: [9; 32],
                 form: [3u8; 32],
+                census: vec![4],
                 relation: vec![1, 2, 3, 4],
             },
             CatalogReply::Changes {
@@ -621,6 +624,7 @@ mod tests {
                 to: cursor,
                 digest: [8; 32],
                 form: [3u8; 32],
+                census: vec![4],
                 removed: vec![5, 6],
                 replaced: vec![7, 8, 9],
             },

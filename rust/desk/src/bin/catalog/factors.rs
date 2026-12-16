@@ -4,21 +4,11 @@ use reading::semantic::{egraph::ClauseId, live::SystemOne, publication::Publicat
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound::{Excluded, Unbounded},
-    path::Path,
     sync::Arc,
 };
 use view::custody::{CatalogReply, CatalogRequest, SemanticCursor};
 
 pub(super) type Reply = Box<dyn FnOnce() -> CatalogReply + Send>;
-
-pub(super) fn source_epoch(tape: &Path) -> Result<[u8; 32], String> {
-    let first = tape::store::TapeReader::open(tape)
-        .and_then(|mut reader| reader.read_next())
-        .map_err(|error| error.to_string())?
-        .ok_or("semantic tape has no genesis")?;
-    let bytes = tape::record::encode_envelope(&first).map_err(|error| error.to_string())?;
-    Ok(tape::blob::sha256_bytes(&bytes))
-}
 
 pub(super) struct Book {
     epoch: [u8; 32],
@@ -107,6 +97,7 @@ impl Book {
         };
         let cursor = self.cursor(cut, chain, revision);
         let form = wire::form();
+        let census = wire::census_bytes(self.one.decision_census());
         match request {
             CatalogRequest::Factors { claims } => {
                 let relation = if claims.is_empty() {
@@ -125,8 +116,9 @@ impl Book {
                     CatalogReply::Lowered {
                         cursor,
                         complete,
-                        digest: wire::publication_digest(None, &cursor, complete, &form, &[], &relation),
+                        digest: wire::publication_digest(None, &cursor, complete, &form, &census, &[], &relation),
                         form,
+                        census,
                         relation,
                     }
                 }))
@@ -146,8 +138,9 @@ impl Book {
                     CatalogReply::Changes {
                         from,
                         to: cursor,
-                        digest: wire::publication_digest(Some(&from), &cursor, false, &form, &removed, &replaced),
+                        digest: wire::publication_digest(Some(&from), &cursor, false, &form, &census, &removed, &replaced),
                         form,
+                        census,
                         removed,
                         replaced,
                     }
@@ -163,6 +156,7 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use intake::Fold;
     use reading::semantic::wire::{relation_of, Subscriber};
     use tape::{
@@ -217,7 +211,7 @@ mod tests {
         writer.close("completed")?;
         let mut reader = TapeReader::open(&tape)?;
         let mut fold = intake::bus::Publisher::new(Fold::exact_with_blob_store(reader.blob_store()));
-        let epoch = source_epoch(&tape)?;
+        let epoch = desk::source_epoch(&tape)?;
         let mut book = Book::new(desk::tape_bodies(reader.blob_store()), epoch)?;
         let all = CatalogRequest::Factors { claims: Vec::new() };
         assert!(book.answer(&all, 0, fold.chain()).is_err());
@@ -249,6 +243,7 @@ mod tests {
         assert_eq!(subscriber.cursor(), from);
         subscriber.advance(&reply, cut, chain)?;
         assert!(subscriber.advance(&reply, cut, chain).is_err());
+        assert!(subscriber.decision_census() == book.one.decision_census());
         let current = subscriber.cursor();
         let repeat = book.answer(&CatalogRequest::FactorsSince { from: current }, cut, chain)?;
         subscriber.advance(&repeat, cut, chain)?;
@@ -271,6 +266,7 @@ mod tests {
             cursor,
             complete: false,
             digest: _,
+            census: _,
             relation,
             form,
         } = book.answer(&ask, cut, chain)?

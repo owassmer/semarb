@@ -4028,6 +4028,7 @@ mod plane1_custody_drills {
                 complete: claims.is_empty(),
                 digest: [0; 32],
                 form: [0u8; 32],
+                census: Vec::new(),
                 relation: Vec::new(),
             },
             CatalogRequest::FactorsSince { from } => CatalogReply::Changes {
@@ -4035,6 +4036,7 @@ mod plane1_custody_drills {
                 to: view::custody::SemanticCursor { next: 3, ..from },
                 digest: [0; 32],
                 form: [0u8; 32],
+                census: Vec::new(),
                 removed: Vec::new(),
                 replaced: Vec::new(),
             },
