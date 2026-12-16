@@ -146,7 +146,10 @@ impl Pulse {
             "decisions": self.decisions.load(Ordering::Relaxed),
             "failed_decisions": self.failures.load(Ordering::Relaxed),
             "since_decision_seconds": since(decided_ns),
-            "latest": self.latest.lock().ok().and_then(|latest| latest.clone()),
+            "latest": match self.latest.lock() {
+                Ok(latest) => latest.clone(),
+                Err(_) => None,
+            },
         })
     }
 }

@@ -284,7 +284,9 @@ impl Storage {
         if later && !current.is_some_and(|head| root.issued.as_ref().is_none_or(|prior| prior.seq < head.seq)) {
             return Err(invalid("custody issuance conflicts with the saved decision"));
         }
-        if Some(&root.empirical) != seed.map(|s| &s.digest) && !later {
+        // A newer empirical seed than the root's comes from decisions after it.
+        // With no decision issued at all, a different seed is another history.
+        if Some(&root.empirical) != seed.map(|s| &s.digest) && current.is_none() {
             return Err(invalid("empirical checkpoint differs from its attachment"));
         }
         let _anchors = super::history::hold(&self.tape, &root.heads).map_err(invalid)?;
