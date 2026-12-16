@@ -547,9 +547,8 @@ impl ChangesReader {
     /// Map the change feed at `path`, to read from the oldest whole run it still holds.
     pub fn open_oldest(path: &Path) -> io::Result<Self> {
         let (map, file, mask, run, reserved) = Self::map_file(path)?;
-        // The oldest position the ring holds: the first, until the ring has wrapped.
-        let next = reserved.max(mask + 1) - (mask + 1);
-        let mut reader = Self { map, _file: file, mask, run, next };
+        let mut reader = Self { map, _file: file, mask, run, next: 0 };
+        reader.next = reader.oldest(reserved);
         reader.skip_to_run_start();
         Ok(reader)
     }
@@ -573,8 +572,7 @@ impl ChangesReader {
             return Err(VisitError::WriterChanged { expected: run, actual: self.run });
         }
         let reserved = self.reserved();
-        let capacity = self.mask + 1;
-        let oldest = reserved.max(capacity) - capacity;
+        let oldest = self.oldest(reserved);
         if next < oldest {
             return Err(VisitError::Gap(Gap { from: next, to: oldest }));
         }
@@ -590,9 +588,10 @@ impl ChangesReader {
                 }
                 At::Gone { to } => return Err(VisitError::Gap(Gap { from: next, to })),
                 At::Waiting => {
-                    // The first word of a run publishes last. The previous
-                    // complete run can independently prove this boundary.
-                    if next > 0 && !matches!(
+                    // The committed prefix ends on a whole run even if
+                    // its final entry has already been reused. Ahead of
+                    // it, the previous complete run can prove a boundary.
+                    if next > 0 && next != self.committed() && !matches!(
                         self.at(next - 1),
                         At::Whole(_, first, count) if first.checked_add(u64::from(count)) == Some(next)
                     ) {
@@ -610,6 +609,19 @@ impl ChangesReader {
     /// takes what was published before it asked, and no writer that keeps publishing holds it.
     pub fn reserved(&self) -> u64 {
         self.map.atomic_u64(H_RESERVED).load(Ordering::Acquire)
+    }
+
+    fn committed(&self) -> u64 {
+        self.map.atomic_u64(H_COMMITTED).load(Ordering::Acquire)
+    }
+
+    // Reserving another lap does not by itself overwrite an entry.
+    // Each writer waits for the previous occupant's whole run to commit
+    // before touching the slot. Nothing at or beyond that prefix can
+    // have been displaced, even if many later writers have reserved.
+    fn oldest(&self, reserved: u64) -> u64 {
+        let capacity = self.mask + 1;
+        (reserved.max(capacity) - capacity).min(self.committed())
     }
 
     /// From a position inside a run, the start of the run after it.
@@ -630,15 +642,17 @@ impl ChangesReader {
         let word = |offset: usize| self.map.atomic_u64(base + offset).load(Ordering::Relaxed);
         let published = self.map.atomic_u64(base + E_PUBLISHED).load(Ordering::Acquire);
         if published != position + 1 {
-            // Overwritten once a writer has reserved past this position by the ring's length;
-            // until then it is still to come.
-            let reserved = self.map.atomic_u64(H_RESERVED).load(Ordering::Acquire);
-            let oldest = reserved.checked_sub(self.mask + 1);
-            return match oldest {
-                Some(oldest) if oldest > position => At::Gone { to: oldest },
-                Some(_) | None if published > position + 1 => At::Gone { to: published - 1 - self.mask },
-                Some(_) | None => At::Waiting,
-            };
+            let reserved = self.reserved();
+            if reserved > position && reserved - position > self.mask + 1 {
+                let oldest = self.oldest(reserved);
+                if oldest > position {
+                    return At::Gone { to: oldest };
+                }
+            }
+            if published > position + 1 {
+                return At::Gone { to: published - 1 - self.mask };
+            }
+            return At::Waiting;
         }
         let made = Made {
             receipt: word(E_RECEIPT),
@@ -663,11 +677,7 @@ impl ChangesReader {
         // Every word above was read before the position is read again.
         fence(Ordering::Acquire);
         if self.map.atomic_u64(base + E_PUBLISHED).load(Ordering::Relaxed) != position + 1 {
-            let reserved = self.map.atomic_u64(H_RESERVED).load(Ordering::Acquire);
-            let to = match reserved.checked_sub(self.mask + 1) {
-                Some(oldest) => oldest.max(position + 1),
-                None => position + 1,
-            };
+            let to = self.oldest(self.reserved()).max(position + 1);
             return At::Gone { to };
         }
         match change {

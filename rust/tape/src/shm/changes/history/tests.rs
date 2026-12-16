@@ -313,3 +313,54 @@ fn recorder_keeps_uncommitted_depth_even_when_its_arena_wraps_first() {
     }
     assert_eq!(reader.position(), end);
 }
+
+#[test]
+fn a_pending_run_survives_reservation_past_entry_capacity() {
+    let tape = Scratch::new("pending-entry-wrap");
+    let ring = tape.ring();
+    let writer = ChangesWriter::create(&ring, 2, 19).unwrap();
+    let (fail, errors) = mpsc::channel();
+    writer.record(&tape.0, move |e| fail.send(e).unwrap()).unwrap();
+    let mut reader = ChangesReader::open_oldest(&ring).unwrap();
+    let mut journal = Journal::at(&tape.0, 19);
+    let mut ordered = Ordered::default();
+    let first = [Change::Ended { slot: 3 }];
+    let shared = &writer;
+    let (offered, seek, oldest) = thread::scope(|scope| {
+        let (start, begun) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        scope.spawn(move || {
+            shared.publish_stepped(receipt(0).0, &first, None, |_| {
+                start.send(()).unwrap();
+                wait.recv().unwrap();
+            }).unwrap();
+        });
+        begun.recv().unwrap();
+        // A full receipt needs the same slot. Its writer must wait until
+        // the preceding one commits before writing any of its entries.
+        scope.spawn(move || send(shared, 1));
+        while reader.reserved() < 3 {
+            thread::yield_now();
+        }
+        let offered = ordered.next(&mut reader, Some(&mut journal));
+        let seek = journal.seek(&mut reader, 0);
+        let oldest = ChangesReader::open_oldest(&ring).unwrap().position();
+        release.send(()).unwrap();
+        (offered, seek, oldest)
+    });
+    assert!(!offered.unwrap());
+    seek.unwrap();
+    assert_eq!(oldest, 0);
+    assert_eq!(reader.position(), 0);
+    assert_eq!(writer.checkpoint_history().unwrap(), 3);
+    assert!(ordered.next(&mut reader, Some(&mut journal)).unwrap());
+    assert_eq!(ordered.entries[0].change, first[0]);
+    assert!(ordered.repaired);
+    assert!(ordered.next(&mut reader, Some(&mut journal)).unwrap());
+    assert_eq!(ordered.entries[0].made.receipt, receipt(1).0.receipt);
+    assert_eq!(ordered.books(), std::slice::from_ref(&receipt(1).2));
+    assert_eq!(reader.position(), 3);
+    assert!(journal.seek(&mut reader, 2).is_err());
+    drop(writer);
+    assert!(errors.into_iter().next().is_none());
+}
