@@ -329,13 +329,14 @@ impl Feed {
         Ok(changed)
     }
 
-    pub(super) fn read(
+    /// Seal the overlay just observed at its completion clock. A second
+    /// drain here would move the boundary while the decision is being
+    /// assembled and can make a burst outlive every executable quote.
+    pub(super) fn read_drained(
         &mut self,
-        follower: &mut Follower,
-        tally: &mut Tally,
+        tally: &Tally,
+        clock: tape::clock::Stamp,
     ) -> Result<Read, String> {
-        self.drain(follower, tally)?;
-        let clock = tape::clock::now();
         if self.last_ns > clock.monotonic_ns {
             return Err("market evidence is in the future".into());
         }
