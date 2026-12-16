@@ -234,6 +234,12 @@ def test_captures_threads_are_placed_by_role_on_captures_own_cores():
     roles = cores["threads"]["roles"]
     assert roles and all(cpulist(cpus) <= capture for cpus in roles.values())
     assert {"applier", "custody", "order-boundary", "*"} <= set(roles)
+    recorder = cpulist(roles["market-record"])
+    assert recorder == {3, 15} and recorder in map(cpulist, cores["siblings"])
+    assert all(recorder.isdisjoint(cpulist(cpus)) for role, cpus in roles.items()
+               if role != "market-record")
+    assert all(cpulist(roles[role]) == {2, 14} for role in ("live-archive", "ops", "tape-compactor"))
+    assert '.name("market-record".into())' in (ROOT / "rust/tape/src/shm/changes/history.rs").read_text()
     unit = (repo / "deploy/systemd/semarb-capture.service").read_text()
     assert "--thread-cpus ${SEMARB_THREAD_CPUS}" in unit
     assert "'SEMARB_THREAD_CPUS': " in release.START and "env['SEMARB_THREAD_CPUS'] = " in release.UPGRADE

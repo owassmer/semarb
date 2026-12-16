@@ -69,8 +69,8 @@
     "systemd": "deploy/systemd"
   },
   "bus": {
-    "bytes": 1073741824,
-    "states": "how many bytes of the fold's steps the ring holds before a follower that has not read them must start again from a snapshot; chosen, not yet set against a measured step byte rate (intake example bus_cost)"
+    "bytes": 4294967296,
+    "states": "Each independent catalog and custody ring holds 4 GiB of published steps. Followers use their own checkpoint and ledger history when that ring has wrapped."
   },
   "ops": {
     "receipts": 2000000,
@@ -95,18 +95,19 @@
       "11,23"
     ],
     "threads": {
-      "states": "capture's own threads by role, within capture's cores 0-6: the fold's applier, the market lane and the publication on core 0; the session stage and its decoders, the fold's input, on core 1; the ops store, the tape's archive and its compactor on cores 2-3, so archival work never takes CPU from the fold or its input; the order boundary and the custody fold, the gate's path, alone on core 4; every other thread (the feeds' sockets, the governing fetcher) on cores 5-6. On 8 cores at tape 0006Z's minute 5 the sockets, decoders and archival threads shared two cores at 99% while the fold's sat at 17-22%. A role is the start of a thread's name as the kernel keeps it; '*' is the rest.",
+      "states": "Capture holds cores 0 through 6. The catalog fold and publication use core 0, session decoders use core 1, and the ops store, live archive and compactor share core 2. The ordered market recorder has both hardware threads of core 3. Custody and the order boundary share core 4. Socket and governing source readers use cores 5 and 6. The kernel thread name selects its longest matching prefix, with * for the remaining threads.",
       "roles": {
         "applier": "0,12",
         "market-lane": "0,12",
         "publish": "0,12",
         "session": "1,13",
         "predecode": "1,13",
-        "ops": "2-3,14-15",
-        "tape-compactor": "2-3,14-15",
-        "live-archive": "2-3,14-15",
+        "ops": "2,14",
+        "tape-compactor": "2,14",
+        "live-archive": "2,14",
         "order-boundary": "4,16",
         "custody": "4,16",
+        "market-record": "3,15",
         "*": "5-6,17-18"
       }
     },
