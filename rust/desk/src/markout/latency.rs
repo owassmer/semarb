@@ -4,7 +4,11 @@
 use intake::bus::Receipt;
 use intake::Route;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap},
+    num::NonZeroU64,
+};
 use tape::{clock::Stamp, record::Direction};
 use view::{Event, Op, Transition};
 
@@ -97,8 +101,8 @@ struct Reported {
 }
 #[derive(Clone, Default)]
 pub struct Routes {
-    rtts: BTreeMap<String, Vec<Sample>>,
-    outbound: BTreeMap<String, Vec<Delay>>,
+    rtts: BTreeMap<String, Timings<Sample>>,
+    outbound: BTreeMap<String, Timings<Delay>>,
     summaries: BTreeMap<(String, String, String, String), Distribution>,
     clock: Option<Clock>,
     censored: u64,
@@ -107,14 +111,118 @@ pub struct Routes {
     requests: BTreeMap<(u64, String, String, String), Stamp>,
     seen: std::collections::BTreeSet<(String, String, u64)>,
 }
-fn median(mut data: Vec<u64>) -> Option<u64> {
-    if data.is_empty() {
-        return None;
-    }
-    data.sort_unstable();
-    let mid = data.len() / 2;
-    Some(data[mid].midpoint(data[(data.len() - 1) / 2]))
+// The delay at a historical issuance includes all measurements on that
+// cut and none on later cuts. Only new reports modify the order statistic.
+trait Measurement {
+    fn cut(&self) -> u64;
+    fn positive_ns(&self) -> Option<NonZeroU64>;
 }
+
+impl Measurement for Sample {
+    fn cut(&self) -> u64 {
+        self.cut
+    }
+    fn positive_ns(&self) -> Option<NonZeroU64> {
+        NonZeroU64::new(self.rtt_ns)
+    }
+}
+
+impl Measurement for Delay {
+    fn cut(&self) -> u64 {
+        self.cut
+    }
+    fn positive_ns(&self) -> Option<NonZeroU64> {
+        self.local_error_ns?;
+        match u64::try_from(self.delta_ns) {
+            Ok(ns) => NonZeroU64::new(ns),
+            Err(_) => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Timings<T> {
+    rows: Vec<(T, Option<NonZeroU64>)>,
+    lower: BinaryHeap<NonZeroU64>,
+    upper: BinaryHeap<Reverse<NonZeroU64>>,
+}
+
+impl<T> Default for Timings<T> {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            lower: BinaryHeap::new(),
+            upper: BinaryHeap::new(),
+        }
+    }
+}
+
+impl<T: Measurement> Timings<T> {
+    fn push(&mut self, sample: T) -> Result<(), String> {
+        if self
+            .rows
+            .last()
+            .is_some_and(|(last, _)| last.cut() > sample.cut())
+        {
+            return Err("route measurement cut regression".into());
+        }
+        if let Some(value) = sample.positive_ns() {
+            if self.lower.peek().is_none_or(|pivot| value <= *pivot) {
+                self.lower.push(value);
+            } else {
+                self.upper.push(Reverse(value));
+            }
+            if self.lower.len() > self.upper.len() + 1 {
+                self.upper
+                    .push(Reverse(self.lower.pop().expect("larger lower half")));
+            } else if self.upper.len() > self.lower.len() {
+                self.lower
+                    .push(self.upper.pop().expect("larger upper half").0);
+            }
+        }
+        let median = self.lower.peek().map(|lo| {
+            if self.lower.len() == self.upper.len() {
+                let hi = self.upper.peek().expect("nonempty equal halves").0;
+                NonZeroU64::new(lo.get().midpoint(hi.get())).expect("positive durations")
+            } else {
+                *lo
+            }
+        });
+        self.rows.push((sample, median));
+        Ok(())
+    }
+
+    fn median(&self, cut: u64) -> Option<u64> {
+        let last = self.rows.last()?;
+        let row = if last.0.cut() <= cut {
+            last
+        } else {
+            let end = self.rows.partition_point(|(row, _)| row.cut() <= cut);
+            &self.rows[end.checked_sub(1)?]
+        };
+        row.1.map(NonZeroU64::get)
+    }
+}
+
+// The checkpoint already stores every measurement in order. Reconstruct
+// the two heaps from that sequence to preserve the original payload.
+impl<T: Measurement + Store> Store for Timings<T> {
+    fn save(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        self.rows.len().save(out)?;
+        for (row, _) in &self.rows {
+            row.save(out)?;
+        }
+        Ok(())
+    }
+    fn load(input: &mut impl std::io::Read) -> std::io::Result<Self> {
+        let mut timings = Self::default();
+        for _ in 0..usize::load(input)? {
+            timings.push(T::load(input)?).map_err(|_| malformed())?;
+        }
+        Ok(timings)
+    }
+}
+
 impl Routes {
     /// The same tape and decoder as the training service. Report completed
     /// prefixes during an archive walk; always fail on an unintended short read.
@@ -138,41 +246,30 @@ impl Routes {
         if sample.origin.is_empty() || sample.rtt_ns == 0 {
             return Err("unidentified or zero RTT".into());
         }
-        let samples = self.rtts.entry(sample.origin.clone()).or_default();
-        if samples.last().is_some_and(|s| s.cut > sample.cut) {
-            return Err("RTT cut regression".into());
-        }
-        samples.push(sample);
-        Ok(())
+        self.rtts
+            .entry(sample.origin.clone())
+            .or_default()
+            .push(sample)
     }
     pub fn samples(&self, origin: &str, cut: u64) -> impl Iterator<Item = &Sample> {
         self.rtts
             .get(origin)
             .into_iter()
-            .flatten()
+            .flat_map(|series| series.rows.iter().map(|(s, _)| s))
             .take_while(move |s| s.cut <= cut)
     }
     pub fn arrivals(&self, origin: &str, cut: u64) -> impl Iterator<Item = &Delay> {
         self.outbound
             .get(origin)
             .into_iter()
-            .flatten()
+            .flat_map(|series| series.rows.iter().map(|(s, _)| s))
             .take_while(move |s| s.cut <= cut)
     }
     pub fn arrival_ns(&self, origin: &str, cut: u64) -> Option<u64> {
-        let mut deltas = Vec::new();
-        for d in self.arrivals(origin, cut) {
-            if d.local_error_ns.is_some() && d.delta_ns > 0 {
-                if let Ok(n) = u64::try_from(d.delta_ns) {
-                    deltas.push(n);
-                }
-            }
-        }
-        median(deltas)
+        self.outbound.get(origin)?.median(cut)
     }
-    /// The median round trip observed on the route to `origin` through `cut`.
     pub fn round_trip_ns(&self, origin: &str, cut: u64) -> Option<u64> {
-        median(self.samples(origin, cut).map(|r| r.rtt_ns).collect())
+        self.rtts.get(origin)?.median(cut)
     }
     /// Register the directly observed round trip as a response horizon.
     /// No call to arrival_ns can see either one.
@@ -297,9 +394,7 @@ impl Routes {
             .filter(|s| !s.is_empty())
             .ok_or("missing timing identity")?;
         let send = r.send_ns.ok_or("missing order write clock")?;
-        if send > at.monotonic_ns
-            || !self.seen.insert((r.origin.clone(), client.clone(), send))
-        {
+        if send > at.monotonic_ns || !self.seen.insert((r.origin.clone(), client.clone(), send)) {
             return Err("future or duplicate order timing".into());
         }
         let Some(receive) = r.receive_ns else {
@@ -374,8 +469,7 @@ impl Routes {
                 return Ok(());
             }
         }
-        self.outbound.entry(r.origin).or_default().push(d);
-        Ok(())
+        self.outbound.entry(r.origin).or_default().push(d)
     }
     fn delta(
         cut: u64,
@@ -541,7 +635,7 @@ impl Routes {
     }
     pub fn report(&self) -> serde_json::Value {
         let series=self.summaries.iter().map(|((origin,endpoint,phase,field),dist)|serde_json::json!({"origin":origin,"endpoint":endpoint,"phase":phase,"field":field,"distribution":dist.report()})).collect::<Vec<_>>();
-        serde_json::json!({"directions":series,"censored":self.censored,"invalid":self.invalid,"run_start":self.run_start,"round_trips":self.rtts.iter().map(|(o,v)|serde_json::json!({"origin":o,"n":v.len(),"median_ns":median(v.iter().map(|s|s.rtt_ns).collect())})).collect::<Vec<_>>()})
+        serde_json::json!({"directions":series,"censored":self.censored,"invalid":self.invalid,"run_start":self.run_start,"round_trips":self.rtts.iter().map(|(o,v)|serde_json::json!({"origin":o,"n":v.rows.len(),"median_ns":v.median(u64::MAX)})).collect::<Vec<_>>()})
     }
 }
 
@@ -579,6 +673,52 @@ mod tests {
             venue_error_ns: None,
         }
     }
+    #[test]
+    fn historical_route_medians_survive_attach_and_equal_sorted_prefixes() {
+        let mut routes = Routes::default();
+        let mut measured = Vec::new();
+        for (cut, rtt_ns) in [
+            (3, D - A),
+            (4, B - A),
+            (4, C - A),
+            (9, D - B),
+            (13, D - C),
+            (18, D - A),
+        ] {
+            routes
+                .record(Sample {
+                    origin: "measured".into(),
+                    cut,
+                    at: at(),
+                    rtt_ns,
+                })
+                .unwrap();
+            measured.push((cut, rtt_ns));
+            let mut encoded = Vec::new();
+            routes.save(&mut encoded).unwrap();
+            routes = Routes::load(&mut encoded.as_slice()).unwrap();
+            for read in 0..=cut + 1 {
+                let mut prefix = measured
+                    .iter()
+                    .filter(|(c, _)| *c <= read)
+                    .map(|(_, n)| *n)
+                    .collect::<Vec<_>>();
+                prefix.sort_unstable();
+                let n = prefix.len();
+                let expected = (n != 0).then(|| prefix[n / 2].midpoint(prefix[(n - 1) / 2]));
+                assert_eq!(routes.round_trip_ns("measured", read), expected);
+            }
+        }
+        assert!(routes
+            .record(Sample {
+                origin: "measured".into(),
+                cut: 9,
+                at: at(),
+                rtt_ns: D - A
+            })
+            .is_err());
+    }
+
     #[test]
     fn paired_clocks_not_half_round_trips() {
         let mut routes = Routes::default();
@@ -625,9 +765,39 @@ mod tests {
     }
 }
 
-use crate::outcome::observation::checkpoint::record;
-record!(Sample { origin, cut, at, rtt_ns });
-record!(Delay { cut, delta_ns, clock_cut, local_error_ns, venue_error_ns, precision_ns });
+use crate::outcome::observation::checkpoint::{malformed, record, Store};
+record!(Sample {
+    origin,
+    cut,
+    at,
+    rtt_ns
+});
+record!(Delay {
+    cut,
+    delta_ns,
+    clock_cut,
+    local_error_ns,
+    venue_error_ns,
+    precision_ns
+});
 record!(Clock { cut, offset, error });
-record!(Distribution { n, values, negative, local, bounded, first, last });
-record!(Routes { rtts, outbound, summaries, clock, censored, invalid, run_start, requests, seen });
+record!(Distribution {
+    n,
+    values,
+    negative,
+    local,
+    bounded,
+    first,
+    last
+});
+record!(Routes {
+    rtts,
+    outbound,
+    summaries,
+    clock,
+    censored,
+    invalid,
+    run_start,
+    requests,
+    seen
+});
