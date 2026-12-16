@@ -381,13 +381,22 @@ fn native_score_uses_the_whole_mask_once() -> Test<()> {
 
 #[test]
 fn held_out_repeats_the_joint_scoring_population() -> Test<()> {
+    held_out_orders(None)
+}
+
+#[test]
+fn held_out_stops_new_issues_when_the_training_award_is_withdrawn() -> Test<()> {
+    held_out_orders(Some(Conflict::Training))
+}
+
+fn held_out_orders(dispute: Option<Conflict>) -> Test<()> {
     use super::super::fit::{self, FitOptions, Split};
     use latent::world::{dataset, device, Target, Trainer};
 
     let root = std::env::temp_dir().join(format!("order-fit-{}", tape::clock::now().monotonic_ns));
     fs::create_dir(&root)?;
     let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
-    let (through, end) = with_orders(&root)?;
+    let (through, end) = order_path(&root, dispute)?;
     let mut write = options(&root, &reader, "rows", 0);
     write.end = Some(end);
     write.reads = None;
@@ -399,6 +408,7 @@ fn held_out_repeats_the_joint_scoring_population() -> Test<()> {
     let set = dataset::Reader::open(&rows)?;
     let mut split = None;
     let mut observations = 0;
+    let mut after_dispute = 0;
     let mut weight = 0u64;
     let mut held_out = Vec::new();
     for index in 0..set.extent().segments {
@@ -406,6 +416,9 @@ fn held_out_repeats_the_joint_scoring_population() -> Test<()> {
             split = Some(index + 1);
         }
         for row in set.segment(index)? {
+            if row.example.target.cut()? >= through + 2 {
+                after_dispute += 1;
+            }
             if let Target::Native { domain, compatible } = row.example.target {
                 if domain.cut()? <= through {
                     continue;
@@ -438,6 +451,18 @@ fn held_out_repeats_the_joint_scoring_population() -> Test<()> {
     let scores: Value = serde_json::from_slice(&fs::read(report)?)?;
     let native = &scores["native"];
     assert_eq!(scores["trained_through"], through);
+    if dispute == Some(Conflict::Training) {
+        // These questions are still present in the historical population.
+        // Their observation cuts are outside this model's supported life.
+        assert!(after_dispute >= observations);
+        assert_eq!(scores["model_invalidated_at"], through + 2);
+        assert_eq!(scores["withheld_after_withdrawal"], after_dispute);
+        assert_eq!(native["observations"], 0);
+        fs::remove_dir_all(root)?;
+        return Ok(());
+    }
+    assert!(scores["model_invalidated_at"].is_null());
+    assert_eq!(scores["withheld_after_withdrawal"], 0);
     assert_eq!(native["observations"], observations);
     assert_eq!(native["identified_weight"], weight);
     assert_eq!(native["weight"], weight);
