@@ -1,19 +1,12 @@
-//! Live single-decode bus follower for $Z^*$.
-//!
-//! Follows `capture`'s shared-memory ring through [`intake::bus::Follower`] and emits sequenced
-//! typed reads bound to the publisher's chain digest. Where the ring no longer holds the steps the
-//! follower needs (it attaches late, or the publisher laps it), [`Replica`] and [`History`] are
-//! rebuilt from the tape's ops store as capture restarts from it, and the tape is folded only
-//! from where the store leaves off to the ring's next step ([`rebuild`]). History holds no path
-//! through steps it did not read: it starts again where the rebuild starts folding, as at a run's
-//! start or a pruned hole. Holds zero credentials, zero order channels, and zero private account
-//! predictors.
+//! Live Z* reads from the authenticated catalog and custody join.
+//! Advance the market decoder in tape order through the proved frontier.
+//! The same causal history consumes live and repaired receipts exactly once.
 
 use super::{score::label, PriorOptions};
 use exact::name::Agreement;
 use intake::{
-    bus::{Applied, Followed, Follower, Publisher, Receipt, Replica},
-    ops, Fold as Intake,
+    bus::{join::{Follower, Replica, Rows}, Applied, Followed, Receipt},
+    Fold as Intake, Plane,
 };
 use latent::world::{
     device, value, History, Learned, Measure, Observation, Processor, Query, Trainer,
@@ -32,10 +25,11 @@ use std::{
     sync::Arc,
 };
 use tape::{
-    record::{Record, Seq},
+    record::{Envelope, Record},
     store::TapeReader,
 };
-use view::{scoped_key, Event, Key, Stamp, View};
+use view::{encoding::Encoded, scoped_key, Event, Key, Stamp, View};
+use sha2::{Digest, Sha256};
 
 pub(super) struct FollowOptions {
     pub ring: PathBuf,
@@ -115,7 +109,7 @@ pub(super) struct FollowReport {
     pub support_errors: BTreeMap<String, u64>,
     pub learned_timescales_s: Vec<f32>,
     pub learned_tail_df: Vec<f32>,
-    /// Each rebuild: the store it restarted from, and how far the store and the tape took it.
+    /// Each split journal repair with its two exclusive predecessors.
     pub restarts: Vec<Restart>,
 }
 
@@ -136,144 +130,40 @@ fn record_prints(history: &mut History, transition: &view::Transition) -> Result
     Ok(())
 }
 
-/// Where a rebuild restarted the fold, and how far the store and the tape took it.
+/// An interval repaired from the same two linked histories as decide.
+/// Every receipt in the interval is still observed and scored in order.
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Restart {
-    /// The ops store it restarted from.
-    pub store: PathBuf,
-    /// The store's checkpoint it restarted from; none where the store holds none yet, and the
-    /// tape is folded from its first record.
-    pub checkpoint: Option<u64>,
-    /// The stored receipts applied after the checkpoint.
-    pub applied: u64,
-    /// The first receipt folded from the tape after them.
-    pub folded_from: u64,
-    /// How many receipts were folded from the tape.
-    pub folded: u64,
-    /// The first step the rebuilt replica does not hold: the ring goes on from there.
-    pub next: u64,
+    pub from: u64,
+    pub through: u64,
+    pub catalog: u64,
+    pub custody: u64,
 }
 
-/// The ops store a follower of `tape` restarts from: the one of the tape's stores this build
-/// reads whole ([`ops::forms`]), as capture restarts from its own. A tape is folded live by one
-/// capture build, so it has one; none, or more than one, is refused by name.
-fn readable_store(tape: &Path) -> Result<PathBuf, String> {
-    let own = ops::forms();
-    let readable: Vec<PathBuf> = ops::stores(tape)
-        .map_err(|e| format!("{}: {e}", tape.display()))?
-        .into_iter()
-        .filter(|(_, stated)| stated.as_ref().is_some_and(|stated| own.reads(stated).is_ok()))
-        .map(|(dir, _)| dir)
-        .collect();
-    match readable.as_slice() {
-        [one] => Ok(one.clone()),
-        [] => Err(format!(
-            "{} has no ops store this build reads, so a follower the ring no longer feeds cannot restart",
-            tape.display()
-        )),
-        [_, _, ..] => Err(format!(
-            "{} has more than one ops store this build reads: {readable:?}",
-            tape.display()
-        )),
-    }
+struct Repair {
+    replica: Replica,
+    source: desk::history::Joined,
+    pending: Option<Rows>,
+    through: u64,
+    _anchors: Vec<intake::ops::ReadAnchor>,
 }
 
-/// [`Replica`] and causal [`History`] for a follower the ring no longer feeds, holding at least
-/// every step before `target`, the step the ring delivers next. The fold restarts from the tape's
-/// ops store as capture restarts from it ([`ops::restore_dir`]: its newest checkpoint, and the
-/// steps stored after it as far as the fold's session is known there), or from the empty state
-/// where the store holds no checkpoint yet; the tape is then folded from there up to `target`.
-/// Where the store already holds `target`, every stored step is applied and nothing is folded:
-/// the replica stands past the ring's next step, and the follower passes over the ring's steps it
-/// holds ([`Follower::resume`]). Stored steps are applied faster than capture records, which
-/// folding a long tape again from its first record never is.
-///
-/// History holds no path through steps it did not read: it starts where the tape's fold starts
-/// (where the replica stands, when nothing is folded), as at a run's start or a pruned hole, and
-/// is advanced over every step folded.
-pub(super) fn rebuild(
-    tape: &Path,
-    target: u64,
-    learned: Learned,
-    prior: Option<Arc<Prior>>,
-) -> Result<(Replica, History, Restart), String> {
-    let blobs = TapeReader::open(tape)
-        .map_err(|e| format!("open tape: {e}"))?
-        .blob_store();
-    let loader_blobs = blobs.clone();
-    let mut history = History::with_blobs(
-        learned,
-        move |digest| loader_blobs.get_verified(digest).map_err(|e| e.to_string()),
-        prior,
-    )?;
-    let store = readable_store(tape)?;
-    // `target` stands for the tape's end: the tape holds every receipt before it and the ring
-    // every step from it on. So where the store reaches it, every stored step is applied (the
-    // replica needs no session past them); otherwise only as far as the session is known, and
-    // the tape is folded from there.
-    let restored = ops::restore_dir(&store, Some(blobs.clone()), target, |cut| ops::begins_run(tape, cut))
-        .map_err(|e| format!("{}: {e}", store.display()))?;
-    let (mut publisher, checkpoint, applied) = match restored {
-        Some(restored) => (restored.publisher, Some(restored.checkpoint), restored.applied),
-        None => (Publisher::new(Intake::with_blob_store(blobs.clone())), None, 0),
-    };
-    if !publisher.fold().full_observations() {
-        return Err(format!("{} omits market observations required by Z* history", store.display()));
-    }
-    let folded_from = publisher.taken();
-    let mut folded = 0u64;
-    if folded_from < target {
-        let mut reader =
-            TapeReader::open_at(tape, Seq(folded_from)).map_err(|e| format!("open tape: {e}"))?;
-        while publisher.taken() < target {
-            let Some(env) = reader.read_next().map_err(|e| format!("read tape: {e}"))? else {
-                return Err(format!(
-                    "the tape ends at {}, before the ring's next step {target}",
-                    publisher.taken()
-                ));
-            };
-            let seq = env.seq.0;
-            if matches!(env.record, Record::Began { .. } | Record::Stopped { .. })
-                || seq > history.next()
-            {
-                history.reset(seq)?;
-            }
-            let published = publisher
-                .take(&env)
-                .map_err(|e| format!("fold the tape at {seq}: {e}"))?
-                .ok_or_else(|| format!("full observation fold skipped receipt {seq}"))?;
-            history.advance(publisher.folded(), &published.step.transition)?;
-            record_prints(&mut history, &published.step.transition)?;
-            folded += 1;
-        }
-    }
-    let next = publisher.taken();
-    if history.next() != next {
-        history.reset(next)?;
-    }
-    let chain = publisher.chain();
-    let replica = Replica::at(publisher.into_folded(), Some(blobs), next, chain);
-    let restart = Restart {
-        store,
-        checkpoint,
-        applied,
-        folded_from,
-        folded,
-        next,
-    };
-    Ok((replica, history, restart))
-}
-
-/// Stateful bus follower owning [`Follower`] + [`History`] with explicit gap/resync fences.
+/// Only a receipt's original market frame can supply the event-level
+/// deltas that trained History. A newer cell (even a complete ladder)
+/// cannot stand in for that frame. Keep one undecided tape receipt while
+/// either ring catches up. The decoder keeps no second copy of the books.
 pub(super) struct BusTracker {
     tape: PathBuf,
+    reader: TapeReader,
+    pending: Option<Envelope>,
+    decoder: Intake,
     follower: Follower,
+    repair: Option<Box<Repair>>,
     history: History,
-    learned: Learned,
-    prior: Option<Arc<Prior>>,
+    pub(super) market_chain: [u8; 32],
+    current: bool,
     pub gaps: u64,
     pub resyncs: u64,
-    /// Each rebuild: the store it restarted from, and how far the store and the tape took it.
     pub restarts: Vec<Restart>,
 }
 
@@ -286,43 +176,56 @@ impl BusTracker {
     ) -> Result<Self, String> {
         let reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
         let blobs = reader.blob_store();
-        let loader_blobs = blobs.clone();
+        let loader = blobs.clone();
         let history = History::with_blobs(
-            learned.clone(),
-            move |digest| loader_blobs.get_verified(digest).map_err(|e| e.to_string()),
-            prior.clone(),
-        )?;
-        let mut follower =
-            Follower::attach(ring, Replica::new(Some(blobs))).map_err(|e| format!("ring: {e}"))?;
-        if !follower.full_observations() {
-            return Err(format!("{} omits market observations required by Z* history", ring.display()));
-        }
-        let mut resyncs = 0u64;
-        let mut restarts = Vec::new();
-        let start = follower.resumes_at();
-        let history = if start > 0 {
-            let (replica, rebuilt, restart) = rebuild(&tape, start, learned.clone(), prior.clone())?;
-            follower.resume(replica);
-            resyncs += 1;
-            restarts.push(restart);
-            rebuilt
-        } else {
-            history
-        };
-        Ok(Self {
-            tape,
-            follower,
-            history,
             learned,
+            move |digest| loader.get_verified(digest).map_err(|e| e.to_string()),
             prior,
-            gaps: 0,
-            resyncs,
-            restarts,
-        })
+        )?;
+        let mut decoder = Intake::with_blob_store(blobs.clone()).for_plane(Plane::Market);
+        decoder.folded_mut().market = view::Market::apart();
+        let follower = Follower::attach(ring, Replica::new(&tape, blobs))
+            .map_err(|e| format!("split ring: {e}"))?;
+        let mut tracker = Self {
+            tape, reader, pending: None, decoder, follower, repair: None, history,
+            market_chain: [0; 32], current: true, gaps: 0, resyncs: 0, restarts: Vec::new(),
+        };
+        if tracker.follower.resumes_at() != 0 {
+            tracker.recover()?;
+        }
+        Ok(tracker)
+    }
+
+    fn recover(&mut self) -> Result<(), String> {
+        let through = self.follower.resumes_at();
+        let from = self.history.next();
+        if through <= from {
+            return Err(format!("nonadvancing split repair {from}..{through}"));
+        }
+        let heads = self.follower.heads();
+        let anchors = desk::history::hold(&self.tape, &heads).map_err(|e| e.to_string())?;
+        self.repair = Some(Box::new(Repair {
+            replica: self.follower.take_replica(),
+            source: desk::history::Joined::new(&self.tape, heads, through),
+            pending: None,
+            through,
+            _anchors: anchors,
+        }));
+        self.restarts.push(Restart {
+            from, through, catalog: heads.catalog.next, custody: heads.custody.next,
+        });
+        Ok(())
+    }
+
+    pub(super) fn folded(&self) -> &view::Folded {
+        match &self.repair {
+            Some(repair) => repair.replica.folded(),
+            None => self.follower.folded(),
+        }
     }
 
     pub(super) fn view(&self) -> &View {
-        self.follower.view()
+        &self.folded().view
     }
 
     pub(super) fn writer(&self) -> u64 {
@@ -334,46 +237,166 @@ impl BusTracker {
         self.history.next()
     }
 
-    /// Take the next verified step from the ring, sleeping until one is published when `wait`.
-    /// On [`Followed::Gap`] the [`Replica`] and [`History`] are rebuilt through at least
-    /// `resumes_at()` ([`rebuild`]) and `Ok(None)` is returned: no read is issued from a state
-    /// that missed steps.
-    pub(super) fn next_step(&mut self, wait: bool) -> Result<Option<Applied>, String> {
-        let found = if wait {
-            self.follower.wait()
-        } else {
-            self.follower.poll()
-        }
-        .map_err(|stopped| format!("bus follower stopped: {stopped:?}"))?;
-        match found {
-            Followed::Step(applied) => {
-                let cut = applied.outcome.transition.cut;
-                if matches!(
-                    applied.receipt,
-                    Receipt::Began { .. } | Receipt::Stopped { .. }
-                ) || cut > self.history.next()
-                {
-                    self.history.reset(cut)?;
+    /// Poll only through the single receipt History is ready to see.
+    /// Level proves a market-only receipt only with both coverage fences.
+    fn publication(&mut self, cut: u64) -> Result<Followed, String> {
+        loop {
+            if let Some(repair) = &mut self.repair {
+                if repair.pending.is_none() {
+                    repair.pending = repair.source.next_rows(|| Ok(()))?;
                 }
-                self.history
-                    .advance(self.follower.folded(), &applied.outcome.transition)?;
-                record_prints(&mut self.history, &applied.outcome.transition)?;
-                Ok(Some(*applied))
+                if let Some(rows) = &repair.pending {
+                    let at = rows.at().map_err(|e| e.to_string())?;
+                    if at < cut {
+                        return Err(format!("late publication at {at} before {cut}"));
+                    }
+                    if at == cut {
+                        let applied = repair.replica.apply(rows).map_err(|e| e.to_string())?;
+                        repair.pending = None;
+                        return Ok(Followed::Step(Box::new(applied)));
+                    }
+                }
+                return Ok(Followed::Level);
             }
-            Followed::Gap { .. } => {
-                self.gaps += 1;
-                let target = self.follower.resumes_at();
-                let (replica, rebuilt, restart) =
-                    rebuild(&self.tape, target, self.learned.clone(), self.prior.clone())?;
-                self.follower.resume(replica);
-                self.history = rebuilt;
-                self.resyncs += 1;
-                self.restarts.push(restart);
-                Ok(None)
+            match self.follower.poll_through(cut + 1).map_err(|e| format!("split ring: {e:?}"))? {
+                Followed::Gap { .. } => {
+                    self.gaps += 1;
+                    self.recover()?;
+                }
+                other @ (Followed::Step(_) | Followed::Level) => return Ok(other),
             }
-            Followed::Level => Ok(None),
         }
     }
+
+    fn poll(&mut self) -> Result<Option<Applied>, String> {
+        let cut = self.history.next();
+        if self.pending.is_none() {
+            self.pending = self.reader.read_next().map_err(|e| format!("tape at {cut}: {e}"))?;
+            let Some(env) = &self.pending else { return Ok(None) };
+            if env.seq.0 != cut {
+                return Err(format!("missing market receipt {cut}, tape resumed at {}", env.seq.0));
+            }
+        }
+        let exact = match self.publication(cut)? {
+            Followed::Step(applied) => Some(*applied),
+            Followed::Level if self.repair.is_some() || self.follower.covered() > cut => None,
+            Followed::Level => return Ok(None),
+            Followed::Gap { .. } => return Err("unrepaired split gap".into()),
+        };
+        let env = self.pending.take().ok_or("missing market frame")?;
+        let receipt = Receipt::of(&env.record);
+        let stamp = Stamp { monotonic_ns: env.stamp.monotonic_ns, wall_ns: env.stamp.wall_ns };
+        if exact.as_ref().is_some_and(|a| a.outcome.cut != cut || a.outcome.stamp != stamp || a.receipt != receipt) {
+            return Err(format!("publication disagrees with receipt {cut}"));
+        }
+        // The market session also sees shared declarations, stream controls
+        // and writer boundaries. Private order records belong to custody alone.
+        let sparse = exact.is_none();
+        let market_frame = if sparse {
+            let Record::Frame { origin, channel, payload, direction, .. } = &env.record else {
+                return Err(format!("missing exact control at {cut}"));
+            };
+            let bindings = self.decoder.codecs();
+            let place = match direction {
+                tape::record::Direction::In => bindings.plane(origin, channel, payload),
+                tape::record::Direction::Out => bindings.sent_plane(origin, channel, payload),
+            }.map_err(|e| format!("unplaced sparse receipt {cut}: {e:?}"))?;
+            if !place.has(Plane::Market) || place.has(Plane::Custody) || place.has(Plane::Catalog) {
+                return Err(format!("missing exact publication at {cut}"));
+            }
+            true
+        } else {
+            matches!(env.record, Record::Frame { .. } | Record::Began { .. } | Record::Stopped { .. })
+                && self.decoder.reads(&env)
+        };
+        let decoded = if market_frame {
+            Some(self.decoder.take(&env))
+        } else {
+            None
+        };
+        let (mut applied, supplement) = project(exact, decoded, receipt, cut, stamp)?;
+        if let Some(repair) = &mut self.repair {
+            repair.replica.apply_market(&supplement, repair.through).map_err(|e| e.to_string())?;
+            applied.chain = repair.replica.heads().chain();
+            if cut + 1 == repair.through {
+                let repair = self.repair.take().ok_or("missing split repair")?;
+                self.follower.resume(repair.replica, repair.through)
+                    .map_err(|e| format!("split rejoin: {e:?}"))?;
+                self.resyncs += 1;
+            }
+        } else {
+            self.follower.apply_market(&supplement).map_err(|e| e.to_string())?;
+            applied.chain = self.follower.heads().chain();
+        }
+        let mut bytes = Vec::new();
+        if sparse {
+            applied.outcome.transition.encode(&mut bytes);
+        } else {
+            supplement.encode(&mut bytes);
+        }
+        self.market_chain = Sha256::new().chain_update(self.market_chain)
+            .chain_update(applied.chain).chain_update(bytes).finalize().into();
+        if let Receipt::Began { run_id, .. } = applied.receipt {
+            self.current = run_id == self.writer();
+        }
+        if matches!(applied.receipt, Receipt::Began { .. } | Receipt::Stopped { .. }) {
+            self.history.reset(cut)?;
+        }
+        let folded = match &self.repair {
+            Some(repair) => repair.replica.folded(),
+            None => self.follower.folded(),
+        };
+        self.history.advance(folded, &applied.outcome.transition)?;
+        record_prints(&mut self.history, &applied.outcome.transition)?;
+        Ok(Some(applied))
+    }
+
+    pub(super) fn next_step(&mut self, wait: bool) -> Result<Option<Applied>, String> {
+        loop {
+            match self.poll()? {
+                None if wait => std::thread::yield_now(),
+                step => return Ok(step),
+            }
+        }
+    }
+}
+
+/// Restore just the events omitted by the exact publication. Shared
+/// events retain their position relative to books on mixed frames.
+fn project(
+    exact: Option<Applied>,
+    decoded: Option<intake::FoldOutcome>,
+    receipt: Receipt,
+    cut: u64,
+    stamp: Stamp,
+) -> Result<(Applied, view::Transition), String> {
+    let mut supplement = view::Transition { cut, stamp, ops: Vec::new() };
+    let Some(mut applied) = exact else {
+        let outcome = decoded.ok_or_else(|| format!("receipt {cut} absent from every plane"))?;
+        // The model learned from every raw market event, including each
+        // restatement of a listing's lifecycle. Only the separately
+        // sequenced catalog receipt may change the authoritative terms.
+        supplement.ops.extend(outcome.transition.ops.iter().filter(|op| op.is_market() || matches!(op,
+            view::Op::Advance | view::Op::Apply { event: Event::StreamTick { .. }, .. })).cloned());
+        return Ok((Applied { receipt, outcome, chain: [0; 32] }, supplement));
+    };
+    if let Some(decoded) = decoded {
+        if decoded.decode_error != applied.outcome.decode_error {
+            return Err(format!("inconsistent market decode at {cut}"));
+        }
+        let exact_ops = &mut applied.outcome.transition.ops;
+        let mut cursor = 0;
+        for op in decoded.transition.ops {
+            if op.is_market() {
+                supplement.ops.push(op.clone());
+                exact_ops.insert(cursor, op);
+                cursor += 1;
+            } else if let Some(i) = exact_ops[cursor..].iter().position(|other| *other == op) {
+                cursor += i + 1;
+            }
+        }
+    }
+    Ok((applied, supplement))
 }
 
 struct FollowState {
@@ -403,7 +426,10 @@ impl FollowState {
         if let Some(existing) = self.snapshots.get(&key) {
             return Ok(Arc::clone(existing));
         }
-        let folded = self.tracker.follower.folded();
+        let folded = match &self.tracker.repair {
+            Some(repair) => repair.replica.folded(),
+            None => self.tracker.follower.folded(),
+        };
         let mut obs = self.tracker.history.observe(
             folded,
             &self.processor,
@@ -453,7 +479,7 @@ impl FollowState {
             super::replay::unreadable_declaration(cut, &error.channel, error)?;
         }
         self.grids.note(t);
-        if cut <= self.report.trained_through {
+        if !self.tracker.current || cut <= self.report.trained_through {
             return Ok(cut);
         }
         self.snapshots.clear();
@@ -560,12 +586,12 @@ impl FollowState {
         for ((origin, id, stream), listing) in books {
             let live = self
                 .tracker
-                .follower.folded().market
+                .folded().market
                 .book(&origin, listing)
                 .is_some_and(|b| b.cut == cut && b.stream_id == stream)
                 || self
                     .tracker
-                    .follower.folded().market
+                    .folded().market
                     .top(&origin, listing)
                     .is_some_and(|b| b.cut == cut && b.stream_id == stream);
             if !live {
@@ -607,7 +633,7 @@ impl FollowState {
             }
         }
         for ((origin, _, _), (listing, price)) in prints {
-            let seq = self.tracker.follower.folded().market.book(&origin, listing).map(|b| b.cut);
+            let seq = self.tracker.folded().market.book(&origin, listing).map(|b| b.cut);
             let mut obs = self.observe(t.stamp, &origin, listing, seq)?;
             Arc::make_mut(&mut obs).last_print = Some(price);
             if obs.scale().is_some() {
@@ -649,6 +675,7 @@ impl FollowState {
                     "evidence": o.cut,
                     "book": o.book_seq,
                     "chain": applied.chain,
+                    "market_chain": self.tracker.market_chain,
                     "writer": self.report.writer,
                     "trained_through": self.report.trained_through,
                     "weights_sha256": self.report.checkpoint_sha256,
@@ -732,13 +759,12 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
         grids: super::frame::Grids::default(),
     };
 
-    // The follower sleeps on the ring's own wake word and is woken by each published step. It
-    // ends where the run it follows ends, at the publisher's `Stopped` step, or at `--until`.
+    // A previous run on the same recording cannot stop this writer.
     loop {
         let Some(applied) = state.tracker.next_step(true)? else {
             continue;
         };
-        let ended = matches!(applied.receipt, Receipt::Stopped { .. });
+        let ended = state.tracker.current && matches!(applied.receipt, Receipt::Stopped { .. });
         let cut = state.handle_step(applied)?;
         if ended || options.until == Some(cut) {
             break;

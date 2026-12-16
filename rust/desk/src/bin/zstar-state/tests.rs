@@ -109,34 +109,6 @@ fn stored(tape: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The tape's ops store as capture's live store stands mid-tape, in place of the whole store
-/// `recording` writes: every step through receipt `through` stored, and a full checkpoint at
-/// receipt `checkpoint`.
-#[cfg(test)]
-fn stored_through(tape: &Path, checkpoint: u64, through: u64) -> Result<(), Box<dyn std::error::Error>> {
-    fs::remove_dir_all(tape.join(intake::ops::DIR))?;
-    let mut reader = TapeReader::open(tape)?;
-    let mut publisher = Publisher::new(Intake::with_blob_store(reader.blob_store()));
-    let mut store = intake::ops::Store::open(tape, &[0x5a; 32])?;
-    while let Some(env) = reader.read_next()? {
-        if env.seq.0 > through {
-            break;
-        }
-        let published = publisher.take(&env)?.ok_or("a whole fold steps on every receipt")?;
-        store.append(
-            &published,
-            intake::ops::Counted::of(publisher.fold().count(), &published.step.receipt),
-        )?;
-        if env.seq.0 == checkpoint {
-            let snapshot = publisher
-                .snapshot()
-                .map_err(|e| format!("the publisher's snapshot at {checkpoint}: {e:?}"))?;
-            store.checkpoint(&published.chain, &snapshot)?;
-        }
-    }
-    store.flush()?;
-    Ok(())
-}
 #[cfg(test)]
 fn options(root: &Path, reader: &Path, run: &str, offset: u64) -> Options {
     Options {
@@ -918,23 +890,25 @@ fn replay_held_out_notice() -> Result<(), Box<dyn std::error::Error>> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
-/// The bytes a ring needs to hold every step of the recording at once: each step's bytes and
-/// the chain digest after them, under the ring's record prefix, padded to eight (tape::shm).
-#[cfg(test)]
+/// Capacity for the complete, independently encoded publication streams.
 fn ring_holding(tape_dir: &Path) -> Result<u64, Box<dyn std::error::Error>> {
     let mut reader = TapeReader::open(tape_dir)?;
-    let mut publisher = Publisher::new(Intake::with_blob_store(reader.blob_store()));
+    let mut publishers = intake::bus::join::Publishers::new(reader.blob_store());
     let mut buf = Vec::new();
     let mut total = 0u64;
     while let Some(env) = reader.read_next()? {
-        let published = publisher.take(&env)?.ok_or("a whole fold steps on every receipt")?;
-        buf.clear();
-        published.step.encode(&mut buf);
-        let record = u64::try_from(buf.len())? + 32;
-        total += 16 + record.div_ceil(8) * 8;
+        if let Some(rows) = publishers.take(&env)? {
+            for row in rows.catalog.iter().chain(rows.custody.iter()) {
+                buf.clear();
+                row.step.encode(&mut buf);
+                // classified(wire_fact): chain digest and ring record framing.
+                let record = u64::try_from(buf.len())? + 32;
+                total += 16 + record.div_ceil(8) * 8;
+            }
+        }
     }
-    // classified(wire_fact): tape::shm RingWriter::create takes at least one page, 4096 bytes
-    Ok(total.max(4096).div_ceil(8) * 8)
+    // classified(wire_fact): minimum ring allocation.
+    Ok(total.max(4096))
 }
 #[test]
 fn follow_options_and_bus_gap_resync_parity() -> Result<(), Box<dyn std::error::Error>> {
@@ -968,141 +942,185 @@ fn follow_options_and_bus_gap_resync_parity() -> Result<(), Box<dyn std::error::
     )
     .is_err());
 
-    // Real Kalshi provenance + btc_pair recording published through intake::bus::Publisher.
+    use intake::bus::join::{Publishers, Replica};
+
     let root = std::env::temp_dir().join(format!("follow-{}", tape::clock::now().monotonic_ns));
     fs::create_dir(&root)?;
-    let tape_dir = root.join("tape");
-    let offset = recording(&tape_dir, true)?;
-    let capacity = ring_holding(&tape_dir)?;
-
-    // Path A: full uninterrupted bus from seq 0 through EOF.
-    let ring_full = root.join("full.ring");
-    let mut reader = TapeReader::open(&tape_dir)?;
-    let mut pub_full = Publisher::new(Intake::with_blob_store(reader.blob_store()));
-    pub_full.ring(&ring_full, capacity, 1, 0)?;
-    let mut expected_chains = Vec::new();
-    let mut total_records = 0u64;
-    while let Some(env) = reader.read_next()? {
-        let published = pub_full.take(&env)?.ok_or("a whole fold steps on every receipt")?;
-        expected_chains.push((env.seq.0, published.chain));
-        total_records += 1;
-    }
-    // What the trackers compute with comes from one model's weights: its filter rates, recall maps
-    // and coder, as in a real follow.
     let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
     let learned = latent::world::Trainer::new(
         &reader,
         latent::world::device("flex")?,
         latent::world::Architecture::default(),
-    )?
-    .learned()?;
-    // A chain that covers only exact steps is insufficient even before its first
-    // skipped frame: a mixed step can already have lost the market observations.
-    let exact_ring = root.join("exact.ring");
-    let mut exact = Publisher::new(Intake::new().exact());
-    exact.ring(&exact_ring, capacity, 3, 0)?;
-    let mut source = TapeReader::open(&tape_dir)?;
-    while let Some(env) = source.read_next()? {
-        exact.take(&env)?;
-    }
-    assert!(matches!(
-        follow::BusTracker::attach(tape_dir.clone(), &exact_ring, learned.clone(), None),
-        Err(why) if why == format!("{} omits market observations required by Z* history", exact_ring.display())
-    ));
-
-    let mut tracker_full =
-        follow::BusTracker::attach(tape_dir.clone(), &ring_full, learned.clone(), None)?;
-    let mut seen_full = Vec::new();
-    while let Some(applied) = tracker_full.next_step(false)? {
-        seen_full.push((applied.outcome.transition.cut, applied.chain));
-    }
-    assert_eq!(seen_full, expected_chains);
-    assert_eq!(tracker_full.gaps, 0);
-    assert_eq!(tracker_full.resyncs, 0);
-    assert_eq!(tracker_full.view().cut_u64(), total_records);
-    assert_eq!(tracker_full.history_next(), total_records);
-
-    // Path B (gap / restart control): the ring retains only steps from `offset` on (as on a
-    // restarted capture run or a lapped ring), and the tape's ops store holds what capture's live
-    // store holds mid-tape: a checkpoint, and the steps stored up to some receipt. BusTracker
-    // restarts the fold from the store as capture restarts it, folds the tape only from where
-    // the store leaves off to the ring's next step, and ends where Path A ends.
-    let ring_late = root.join("late.ring");
-    let mut reader_late = TapeReader::open(&tape_dir)?;
-    let mut pub_late = Publisher::new(Intake::with_blob_store(reader_late.blob_store()));
-    let mut env_idx = 0u64;
-    while let Some(env) = reader_late.read_next()? {
-        if env_idx == offset {
-            pub_late.ring(&ring_late, capacity, 2, offset)?;
+    )?.learned()?;
+    let tape_dir = root.join("tape");
+    let first = repeated_buy(&tape_dir)?;
+    // No combined archive exists during any live or repaired read.
+    fs::remove_dir_all(tape_dir.join(intake::ops::DIR))?;
+    let capacity = ring_holding(&tape_dir)?;
+    let full = root.join("full.ring");
+    let late = root.join("late.ring");
+    let mut tr = TapeReader::open(&tape_dir)?;
+    let mut cold = Intake::with_blob_store(tr.blob_store());
+    let mut feed = Publishers::new(tr.blob_store());
+    let mut rotated = Publishers::new(tr.blob_store());
+    let through = first + 2;
+    feed.ring(&full, capacity, 1, 0)?;
+    let mut live = follow::BusTracker::attach(tape_dir.clone(), &full, learned.clone(), None)?;
+    let mut expected = Vec::new();
+    let mut exact = Replica::new(&tape_dir, tr.blob_store());
+    // The same fixture supplies exact, sparse, and shared channel steps.
+    let mut sparse = 0;
+    let mut retained = None;
+    while let Some(env) = tr.read_next()? {
+        let cut = env.seq.0;
+        let out = cold.take(&env);
+        if cut == through {
+            rotated.ring(&late, capacity, 2, through)?;
         }
-        pub_late.take(&env)?;
-        env_idx += 1;
-    }
-    let checkpoint = offset / 2;
+        if rotated.take(&env)?.is_some() && cut >= through {
+            retained.get_or_insert(cut);
+        }
+        let rows = feed.take(&env)?;
+        let empty = view::Transition { cut, stamp: out.stamp, ops: Vec::new() };
+        if let Some(rows) = &rows {
+            exact.apply(rows)?;
+            let mut wrong = empty.clone();
+            wrong.stamp.wall_ns ^= 1;
+            assert!(exact.apply_market(&wrong, cut + 1).is_err());
+        } else {
+            sparse += 1;
+        }
+        assert!(exact.apply_market(&empty, cut).is_err());
+        let mut foreign = empty.clone();
+        foreign.cut += 1;
+        assert!(exact.apply_market(&foreign, cut + 2).is_err());
+        foreign.cut = cut;
+        foreign.ops.push(view::Op::RetireSessionBooks);
+        assert!(exact.apply_market(&foreign, cut + 1).is_err());
+        exact.apply_market(&empty, cut + 1)?;
+        assert!(exact.apply_market(&empty, cut + 1).is_err());
+        assert_eq!(exact.heads(), feed.heads());
 
-    // B1: the store reaches past the ring's next step. Every stored step after the checkpoint is
-    // applied, nothing is folded from the tape, and the ring's steps the replica holds are
-    // passed over.
-    stored_through(&tape_dir, checkpoint, total_records - 1)?;
-    let mut tracker_late =
-        follow::BusTracker::attach(tape_dir.clone(), &ring_late, learned.clone(), None)?;
-    assert_eq!(tracker_late.resyncs, 1);
-    let restart = tracker_late.restarts.first().ok_or("the late follower restarted")?;
-    assert_eq!(restart.checkpoint, Some(checkpoint), "the store's checkpoint restarts the fold");
-    assert_eq!(restart.applied, total_records - 1 - checkpoint, "every stored step after it is applied");
-    assert_eq!(restart.folded, 0, "nothing is folded from the tape where the store reaches the ring");
-    assert_eq!(restart.next, total_records);
-    let mut seen_late = Vec::new();
-    while let Some(applied) = tracker_late.next_step(false)? {
-        seen_late.push((applied.outcome.transition.cut, applied.chain));
+        let applied = live.next_step(false)?.ok_or("missing live observation")?;
+        assert_eq!(applied.outcome.cut, cut);
+        assert_eq!(applied.chain, feed.chain());
+        assert_eq!(live.history_next(), cut + 1);
+        assert_eq!(live.view().cut_u64(), cut + 1);
+        assert!(live.next_step(false)?.is_none(), "unpublished tape receipt leaked");
+        let mut market = Vec::new();
+        cold.folded().market.encode(&mut market);
+        let mut observed = Vec::new();
+        live.folded().market.encode(&mut observed);
+        assert!(observed == market, "market differs at {cut}");
+        expected.push((applied.chain, live.market_chain, observed));
     }
-    assert!(seen_late.is_empty(), "the ring's steps the replica holds are passed over");
-    assert_eq!(tracker_late.view().cut_u64(), tracker_full.view().cut_u64());
-    assert_eq!(tracker_late.history_next(), tracker_full.history_next());
-    assert_eq!(
-        tracker_late.view().resolved_listings().len(),
-        tracker_full.view().resolved_listings().len()
-    );
+    assert!(sparse > 0);
+    assert_eq!((live.gaps, live.resyncs), (0, 0));
 
-    // B2: the store ends before the ring's next step, with no run start or carried checkpoint
-    // after its checkpoint, so the fold's session is known only there: the tape is folded from
-    // the checkpoint to the ring's next step, and the ring applies the rest.
-    let stored_end = checkpoint + (offset - 1 - checkpoint) / 2;
-    stored_through(&tape_dir, checkpoint, stored_end)?;
-    let mut tracker_late = follow::BusTracker::attach(tape_dir.clone(), &ring_late, learned, None)?;
-    assert_eq!(tracker_late.resyncs, 1);
-    let restart = tracker_late.restarts.first().ok_or("the late follower restarted")?;
-    assert_eq!(restart.checkpoint, Some(checkpoint));
-    assert_eq!(restart.applied, 0, "no stored step is applied past where the session is known");
-    assert_eq!(restart.folded_from, checkpoint + 1);
-    assert_eq!(restart.folded, offset - checkpoint - 1, "the tape is folded to the ring's next step");
-    assert_eq!(restart.next, offset);
-    let mut seen_late = Vec::new();
-    while let Some(applied) = tracker_late.next_step(false)? {
-        seen_late.push((applied.outcome.transition.cut, applied.chain));
+    // Both stores, then a pruned custody suffix. Retained tape bridges
+    // only that plane. The ring starts inside the market-only interval.
+    for custody_end in [through, first / 2] {
+        if tape_dir.join(intake::ops::DIR).exists() {
+            fs::remove_dir_all(tape_dir.join(intake::ops::DIR))?;
+        }
+        split_stores(&tape_dir, through, custody_end)?;
+        let mut recovered = follow::BusTracker::attach(tape_dir.clone(), &late, learned.clone(), None)?;
+        for (chain, market_chain, market) in &expected {
+            let step = recovered.next_step(false)?.ok_or("missing recovered receipt")?;
+            let mut observed = Vec::new();
+            recovered.folded().market.encode(&mut observed);
+            assert_eq!(step.chain, *chain);
+            assert_eq!(recovered.market_chain, *market_chain);
+            assert!(observed == *market);
+        }
+        assert!(recovered.next_step(false)?.is_none());
+        assert_eq!(recovered.history_next(), live.history_next());
+        assert_eq!(recovered.resyncs, 1);
+        assert_eq!(Some(recovered.restarts[0].through), retained);
     }
-    assert_eq!(seen_late, expected_chains[usize::try_from(offset)?..]);
-    assert_eq!(tracker_late.view().cut_u64(), tracker_full.view().cut_u64());
-    assert_eq!(tracker_late.history_next(), tracker_full.history_next());
-    assert_eq!(
-        tracker_late.view().resolved_listings().len(),
-        tracker_full.view().resolved_listings().len()
-    );
 
+    // An open PMUS market restates its lifecycle on the market feed.
+    // It enters event history once, without changing the exact heads.
+    let pmus = root.join("mixed");
+    let writer = TapeWriter::open(&pmus, TapeConfig::unbounded())?;
+    intake::declarations::declare(&writer, &["polymarket-us"]);
+    let fixture: Value = serde_json::from_slice(include_bytes!(
+        "../../../../../rows/evidence/fixtures/polymarket-us/catalog/rest_market_book.json"
+    ))?;
+    let mut payload = fixture["payload"].clone();
+    for state in ["MARKET_STATE_OPEN", "MARKET_STATE_SUSPENDED"] {
+        payload["marketData"]["state"] = Value::String(state.into());
+        writer.append(Record::Frame {
+            origin: "polymarket-us".into(), channel: "ws/markets".into(), stream_id: 5,
+            direction: Direction::In, kind: 1, account: String::new(),
+            payload: serde_json::to_vec(&payload)?,
+        })?;
+    }
+    writer.flush()?;
+    let ring = root.join("both.ring");
+    let mut pubs = Publishers::new(writer.blob_store());
+    pubs.ring(&ring, capacity, 4, 0)?;
+    let mut dual = follow::BusTracker::attach(pmus.clone(), &ring, learned.clone(), None)?;
+    let mut ordered = TapeReader::open(&pmus)?;
+    let mut raw = Intake::with_blob_store(writer.blob_store());
+    let mut paired = Vec::new();
+    while let Some(env) = ordered.read_next()? {
+        let catalog = pubs.catalog.take(&env)?;
+        assert!(dual.next_step(false)?.is_none(), "custody has not covered this receipt");
+        let custody = pubs.custody.take(&env)?;
+        let step = dual.next_step(false)?.ok_or("missing covered receipt")?;
+        let source = raw.take(&env);
+        assert!(step.outcome.transition.events().eq(source.transition.events()));
+        if env.seq.0 > 0 {
+            assert!(source.transition.events().any(|e| matches!(e, view::Event::LifecycleSignal { .. })));
+            paired.push(catalog.is_some() || custody.is_some());
+        }
+    }
+    assert_eq!(paired, [false, true]);
+
+    // A single ring, or two publishers from different writers, cannot
+    // vouch for even an empty market suffix.
+    let wrong = root.join("wrong.ring");
+    let mut bad = Publishers::new(tr.blob_store());
+    bad.catalog.ring(&intake::ops::plane_ring(&wrong, intake::Plane::Catalog), capacity, 2, 0)?;
+    assert!(follow::BusTracker::attach(tape_dir.clone(), &wrong, learned.clone(), None).is_err());
+    bad.custody.ring(&intake::ops::plane_ring(&wrong, intake::Plane::Custody), capacity, 3, 0)?;
+    assert!(follow::BusTracker::attach(tape_dir, &wrong, learned, None).is_err());
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+fn split_stores(tape: &Path, catalog_end: u64, custody_end: u64) -> Result<(), Box<dyn std::error::Error>> {
+    use intake::{ops, Plane};
+    for (plane, end) in [(Plane::Catalog, catalog_end), (Plane::Custody, custody_end)] {
+        let dir = ops::plane_dir(tape, &ops::identity(), plane);
+        let mut store = ops::Store::open_dir(&dir, 0)?;
+        let mut reader = TapeReader::open(tape)?;
+        let mut publishers = intake::bus::join::Publishers::new(reader.blob_store());
+        let publisher = if plane == Plane::Catalog { &mut publishers.catalog } else { &mut publishers.custody };
+        while publisher.taken() < end {
+            let env = reader.read_next()?.ok_or("store receipt")?;
+            if let Some(row) = publisher.take(&env)? {
+                store.append(&row, ops::Counted::of(publisher.fold().count(), &row.step.receipt))?;
+            }
+        }
+        store.flush()?;
+    }
+    Ok(())
+}
 #[test]
-#[ignore = "requires a previously fitted checkpoint from the recorded pair; never trains"]
 fn follow_live_bus_matches_offline_serve() -> Result<(), Box<dyn std::error::Error>> {
     let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
-    let checkpoint = PathBuf::from(std::env::var("SEMARB_TEST_MODEL")?);
     let root = std::env::temp_dir().join(format!("follow-live-{}", tape::clock::now().monotonic_ns));
     fs::create_dir(&root)?;
     let tape_dir = root.join("tape");
     let offset = recording(&tape_dir, true)?;
     let capacity = ring_holding(&tape_dir)?;
-    fs::copy(&checkpoint, root.join("world.pack"))?;
+    // Fit the first recorded pair, reserving the subsequent pair for
+    // comparison. No external checkpoint or private data is involved.
+    let mut fit = options(&root, &reader, "train", offset);
+    fit.reads = None;
+    replay::run(fit)?;
 
     // Offline serve baseline.
     replay::run(options(&root, &reader, "serve", offset))?;
@@ -1111,38 +1129,50 @@ fn follow_live_bus_matches_offline_serve() -> Result<(), Box<dyn std::error::Err
     let serve_read: Value = serde_json::from_slice(&serve_bytes[8..])?;
 
     // Live bus follow over the exact same recording.
+    fs::remove_dir_all(tape_dir.join(intake::ops::DIR))?;
+    split_stores(&tape_dir, offset + 2, offset + 2)?;
     let ring = root.join("live.ring");
     let mut tr = TapeReader::open(&tape_dir)?;
-    let mut publisher = Publisher::new(Intake::with_blob_store(tr.blob_store()));
+    let mut publisher = intake::bus::join::Publishers::new(tr.blob_store());
     publisher.ring(&ring, capacity, 1, 0)?;
     let mut expected_chain = None;
+    let late = root.join("late.ring");
+    let mut rotated = intake::bus::join::Publishers::new(tr.blob_store());
     while let Some(env) = tr.read_next()? {
-        let published = publisher.take(&env)?.ok_or("a whole fold steps on every receipt")?;
+        publisher.take(&env)?;
+        if env.seq.0 == offset + 3 {
+            rotated.ring(&late, capacity, 1, env.seq.0)?;
+        }
+        rotated.take(&env)?;
         if env.seq.0 == offset + 2 {
-            expected_chain = Some(published.chain);
+            expected_chain = Some(publisher.chain());
         }
     }
-    follow::run(follow::FollowOptions {
-        ring,
-        tape: tape_dir,
-        reader,
-        checkpoint: root.join("world.pack"),
-        reads: root.join("follow.reads"),
-        report: root.join("follow.json"),
-        device: "flex".into(),
-        prior: None,
-        until: Some(offset + 3),
-    })?;
+    for (ring, name) in [(ring, "follow"), (late, "repaired")] {
+        follow::run(follow::FollowOptions {
+            ring,
+            tape: tape_dir.clone(),
+            reader: reader.clone(),
+            checkpoint: root.join("world.pack"),
+            reads: root.join(format!("{name}.reads")),
+            report: root.join(format!("{name}.json")),
+            device: "flex".into(),
+            prior: None,
+            until: Some(offset + 3),
+        })?;
+    }
     let follow_bytes = fs::read(root.join("follow.reads"))?;
     assert!(!follow_bytes.is_empty());
+    assert!(follow_bytes == fs::read(root.join("repaired.reads"))?);
     let follow_read: Value = serde_json::from_slice(&follow_bytes[8..])?;
     assert_eq!(follow_read["scope"], serve_read["scope"]);
     assert_eq!(follow_read["kind"], serve_read["kind"]);
     assert_eq!(follow_read["evidence"], serve_read["evidence"]);
     assert_eq!(follow_read["trained_through"], serve_read["trained_through"]);
     assert_eq!(follow_read["lineage"], serve_read["lineage"]);
-    assert_eq!(follow_read["body"]["mean"], serve_read["body"]["mean"]);
-    assert_eq!(follow_read["body"]["deviation"], serve_read["body"]["deviation"]);
+    for name in ["mean", "deviation", "df", "fill", "market", "horizon_ns"] {
+        assert_eq!(follow_read["body"][name], serve_read["body"][name]);
+    }
     assert_eq!(follow_read["chain"], serde_json::json!(expected_chain.unwrap()));
     fs::remove_dir_all(root)?;
     Ok(())

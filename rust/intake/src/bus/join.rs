@@ -357,6 +357,10 @@ pub struct Replica {
     heads: Heads,
     catalog: Witnesses,
     custody: Witnesses,
+    // A causal observer may fill each sparse receipt in tape order. It
+    // consumes the last exact stamp once, even for an empty supplement.
+    observed: Option<u64>,
+    joined_stamp: Option<view::Stamp>,
 }
 
 impl Replica {
@@ -378,6 +382,8 @@ impl Replica {
             heads,
             catalog: Witnesses::new(tape, Plane::Catalog, heads.catalog),
             custody: Witnesses::new(tape, Plane::Custody, heads.custody),
+            observed: None,
+            joined_stamp: None,
         }
     }
 
@@ -405,9 +411,44 @@ impl Replica {
         self.state.into_folded()
     }
 
+    /// Complete the next receipt after both publication histories have
+    /// proved exclusive coverage through `covered`. This reader starts at
+    /// genesis. An exact step already includes its series and clock.
+    /// Neither sparse observations nor additional books move either head.
+    pub fn apply_market(&mut self, transition: &view::Transition, covered: u64) -> io::Result<()> {
+        let view::Transition { cut, stamp, ops } = transition;
+        let next = cut.checked_add(1).ok_or_else(|| invalid("market cut overflow"))?;
+        let mixed = self.next() == next;
+        let contiguous = match self.observed {
+            None => *cut == 0,
+            Some(position) => position == *cut,
+        };
+        if !contiguous || next > covered
+            || self.next() > next || self.view().cut_u64() != if mixed { next } else { *cut }
+            || mixed && self.joined_stamp != Some(*stamp)
+        {
+            return Err(invalid(format!("unpaired market receipt at {cut}")));
+        }
+        if !ops.iter().all(|op| op.is_market() || !mixed && matches!(
+            op, Op::Advance | Op::Apply { event: view::Event::StreamTick { .. }, .. }
+        )) {
+            return Err(invalid(format!("non-market supplement at {cut}")));
+        }
+        if !mixed {
+            self.state.folded.view.advance(*cut, *stamp);
+        }
+        self.state.folded.apply_transition(transition);
+        self.observed = Some(next);
+        self.joined_stamp = None;
+        Ok(())
+    }
+
     pub fn apply(&mut self, rows: &Rows) -> io::Result<Applied> {
         let heads = rows.advance(self.heads)?;
         let step = rows.step()?;
+        if self.observed.is_some_and(|next| next != step.cut() || self.joined_stamp.is_some()) {
+            return Err(invalid(format!("missing market receipt before {}", step.cut())));
+        }
         for op in &step.transition.ops {
             if let Op::CatalogRetention { proof } = op {
                 self.view()
@@ -457,6 +498,7 @@ impl Replica {
             self.custody.note(heads.custody);
         }
         self.heads = heads;
+        self.joined_stamp = Some(step.transition.stamp);
         self.state.linked(chain);
         Ok(Applied {
             receipt: step.receipt.clone(),
@@ -651,12 +693,21 @@ impl Follower {
         }
     }
 
+    /// Complete one market receipt only once both rings prove it.
+    pub fn apply_market(&mut self, transition: &view::Transition) -> io::Result<()> {
+        let covered = self.covered();
+        self.replica.as_mut().ok_or_else(|| invalid("market during repair"))?
+            .apply_market(transition, covered)
+    }
+
     pub fn take_replica(&mut self) -> Replica {
         *self.replica.take().expect("one recovery at a time")
     }
 
     pub fn resume(&mut self, replica: Replica, through: u64) -> Result<(), Stopped> {
-        if replica.next() > through || replica.chain() != Some(replica.heads.chain()) {
+        if replica.next() > through || replica.chain() != Some(replica.heads.chain())
+            || replica.observed.is_some_and(|next| next != through || replica.joined_stamp.is_some())
+        {
             return Err(Stopped::Joined { cut: through });
         }
         self.catalog
