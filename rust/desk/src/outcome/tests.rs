@@ -254,7 +254,12 @@ fn a_claim_pays_its_award_at_settlement_and_closing_it_returns_its_collateral() 
     let sale_read = credal::OrderRef::of(&sale);
     let doubled = sale.with_quantity(quantity.add(&quantity)).unwrap();
     let larger = credal::OrderRef::of(&doubled);
-    for reads in [[sale_read.clone(), larger.clone()], [larger, sale_read.clone()]] {
+    let validity = credal::OrderRef::validity([(&sale_read, 3), (&larger, 5), (&larger, 7)]);
+    assert_eq!(validity(&sale), Some(3));
+    assert_eq!(validity(&doubled), Some(5));
+    assert_eq!(validity(&short), None);
+    assert_eq!(validity(&close), None);
+    for reads in [[sale_read.clone(), larger.clone()], [larger.clone(), sale_read.clone()]] {
         let covers = credal::OrderRef::coverage(&reads);
         for leg in [&sale, &doubled, &short, &close, &sale.with_quantity(doubled.quantity.add(&quantity)).unwrap()] {
             assert_eq!(covers(leg), reads.iter().any(|read| read.covers(leg)));

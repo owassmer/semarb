@@ -245,3 +245,108 @@ fn withdrawal_fixes_only_the_award_of_a_known_trial() -> Result<(), String> {
     assert!(corrected.poll(7).is_err());
     Ok(())
 }
+
+#[test]
+fn withdrawal_invalidates_just_the_dependent_calibration() -> Result<(), String> {
+    // Use one recorded determination per event. The two controlled order
+    // probes have different limits and share no calibration observations.
+    let f = Fixture::new();
+    let source =
+        include_bytes!("../../../../../reading/tests/fixtures/kalshi_kxhighny_settled.json");
+    let page: Value = serde_json::from_slice(source).map_err(reason)?;
+    let mut events = BTreeMap::new();
+    for market in page["markets"].as_array().unwrap() {
+        events
+            .entry(market["event_ticker"].as_str().unwrap())
+            .or_insert(market);
+    }
+    let design = Design {
+        model: f.model.clone(),
+        registered_through: 0,
+        evidence_sha256: BlobStore::for_tape_dir(&f.path)
+            .put(source)
+            .map_err(reason)?,
+        origin: f.market.origin.clone(),
+        account: None,
+        basis: Basis::Displayed,
+        horizon_ns: f.market.horizon_ns,
+        max_age_ns: 1000,
+        drift: "1/100".into(),
+        risk_rank: 0,
+    };
+    let plan = f.path.join("design");
+    fs::write(&plan, serde_json::to_vec(&design).map_err(reason)?).map_err(reason)?;
+    let open = || {
+        let mut args = BTreeMap::from([
+            (
+                "--zstar-reads".into(),
+                f.path.join("forecast").to_str().unwrap().into(),
+            ),
+            ("--zstar-design".into(), plan.to_str().unwrap().into()),
+        ]);
+        Reader::open(&f.path, &mut args).unwrap().unwrap()
+    };
+    let mut reader = open();
+    let mut w = f.writer();
+    let issue = |n, listing: &[u8], limit: &str| {
+        let Publication::Issue(mut row) = f.issue(n) else {
+            unreachable!()
+        };
+        row.orders[0].listing.1 = listing.to_vec();
+        row.orders[0].limit = limit.into();
+        row.cells = CELLS
+            .map(|bits| (vec![bits], if bits.1 { "1/12" } else { "5/12" }.into()))
+            .into();
+        Publication::Issue(row)
+    };
+    let mut n = 1;
+    let mut settlements = Vec::new();
+    for (i, market) in events.values().enumerate() {
+        let ticker = market["ticker"].as_str().unwrap();
+        let paid = match market["result"].as_str().unwrap() {
+            "yes" => true,
+            "no" => false,
+            result => return Err(format!("unexpected result {result}")),
+        };
+        let settlement = tape::blob::sha256_bytes(&serde_json::to_vec(market).map_err(reason)?);
+        let limit = if i % 2 == 0 { "1/2" } else { "1/4" };
+        append(&mut w, &issue(n, ticker.as_bytes(), limit))?;
+        append(&mut w, &outcome(n, n + 1, settlement, i % 4 < 2, paid))?;
+        settlements.push(settlement);
+        n += 2;
+    }
+    // The most recent witnesses have one prospective bound per stratum.
+    let listing = f.market.listing.1.as_slice();
+    append(&mut w, &issue(n, listing, "1/2"))?;
+    append(&mut w, &issue(n + 1, listing, "1/4"))?;
+    let before = reader.poll(n + 2)?.clone();
+    assert_eq!(before.active.len(), 2);
+    assert!(f.open().poll(n + 2)?.active.is_empty());
+    let untouched = before.active.iter().find(|b| b.receipt == n + 1).unwrap();
+    append(
+        &mut w,
+        &Publication::Retract {
+            settlement: settlements[0],
+            evidence: n + 2,
+        },
+    )?;
+    let after = reader.poll(n + 3)?.clone();
+    assert_eq!(after.active.len(), 1);
+    assert!(Arc::ptr_eq(untouched, &after.active[0]));
+    let cited = after.citation.unwrap();
+    let mut cold = Replay::open(&f.path)?;
+    let rebuilt = cold.restore(&record(cited), n + 3)?.unwrap();
+    assert_eq!(rebuilt.active.len(), 1);
+    assert_eq!(rebuilt.active[0].receipt, n + 1);
+    let mut restored = open();
+    restored.resume(cited)?;
+    // The original execution is immutable. A corrected award restores
+    // that same trial, and can inform the next forecast only.
+    append(&mut w, &outcome(1, n + 3, action(n + 3), true, true))?;
+    append(&mut w, &issue(n + 4, listing, "1/2"))?;
+    let fixed = restored.poll(n + 5)?;
+    assert_eq!(fixed.active.len(), 2);
+    assert!(fixed.active.iter().all(|b| b.receipt > n));
+    assert!(fixed.citation == reader.poll(n + 5)?.citation);
+    Ok(())
+}

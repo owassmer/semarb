@@ -388,7 +388,7 @@ pub(super) fn verify_recorded_catalog(
     tail.catalog = intake::bus::join::Head { next: 1, chain: first.chain };
     tally.heads = Some(tail);
     assert!(!tally.semantics_ready(final_cut)?);
-    assert!(tally.borrow_evidence(&[]).is_err());
+    assert!(tally.borrow_evidence(None).is_err());
     assert!(tally.evidence().is_err());
     tally.observe_heads(tail);
     assert_eq!(tally.semantic_next, required);

@@ -949,9 +949,10 @@ fn prepare_at(
     }
     let concurrent = change.is_some() && (!conditional.is_empty() || expiry.is_some());
     Ok(Some(conditional::valuation(concurrent, move |ready| {
-        let covered = desk::outcome::credal::OrderRef::coverage(zstar.iter().map(|b| &b.order));
+        let valid = desk::outcome::credal::OrderRef::validity(zstar.iter().map(|b| (&b.order, b.until)));
+        let forecast_until = |col: &Column| col.unit.iter().filter_map(&valid).min();
         let sleeve_of = |col: &Column| -> Sleeve {
-            if col.unit.iter().any(&covered) {
+            if forecast_until(col).is_some() {
                 return Sleeve::ZStarLatent;
             }
             match col.kind {
@@ -995,6 +996,7 @@ fn prepare_at(
                 rates: &rates,
                 sleeves: &sleeves,
                 sleeve_of: &sleeve_of,
+                forecast_until: &forecast_until,
                 change,
                 expiry,
                 replay_after,
@@ -1026,22 +1028,6 @@ fn prepare_at(
                     "semantic_revision_claims": semantic_revision_claims,
                     "semantic_lowered_claims": semantic_lowered_claims,
                 });
-                if let Some(until) = zstar.iter().map(|b| b.until).min() {
-                    // Every leg of a latent-backed act must expire with
-                    // its supporting evidence. Other funded acts retain
-                    // their original deadline.
-                    let clients: std::collections::BTreeSet<_> = sleeve_orders.iter()
-                        .filter(|leg| leg.sleeve == Sleeve::ZStarLatent)
-                        .map(|leg| leg.client_order_id.as_str()).collect();
-                    for request in &mut requests {
-                        if clients.contains(request.client_order_id.as_str()) {
-                            request.deadline_monotonic_ns = match request.deadline_monotonic_ns {
-                                0 => until,
-                                old => old.min(until),
-                            };
-                        }
-                    }
-                }
                 let issuance = cursor.map(|cursor| issue(
                     cursor, menu, issued, &mut requests, &mut sleeve_orders, &mut branches,
                 )).transpose()?;
@@ -1257,6 +1243,7 @@ fn requests_with_sleeves(
     cut: u64,
     deadline_monotonic_ns: u64,
     sleeve_of: &dyn Fn(&Column) -> Sleeve,
+    forecast_until: &dyn Fn(&Column) -> Option<u64>,
     branch: Option<&desk::outcome::observation::ConditionalLaw>,
 ) -> Result<(Vec<OrderRequest>, Vec<SleeveOrderRecord>), String> {
     let (mut send, cancel) = orders(joint, decision)?;
@@ -1306,6 +1293,16 @@ fn requests_with_sleeves(
             &leg, times, if replaced { None } else { fixings.get(&claim).map(Vec::as_slice) },
             issued, deadline_monotonic_ns,
         )?;
+        // The act is atomic. Expire all its legs with its earliest
+        // supporting forecast, independently of other acts and branches.
+        if decision.tier != Some(Tier::CertifiedSurplus) {
+            if let Some(until) = forecast_until(&joint.columns[column]) {
+                deadline_monotonic_ns = match deadline_monotonic_ns {
+                    0 => until,
+                    prior => prior.min(until),
+                };
+            }
+        }
         if let Some(inputs) = dependencies.get(&claim).filter(|_| !replaced) {
             guards.extend_from_slice(inputs);
         }
@@ -4853,6 +4850,7 @@ mod tests {
             1,
             0,
             &|_| Sleeve::CertifiedSurplus,
+            &|_| None,
             None,
         )
         .expect("requests");
@@ -4918,6 +4916,7 @@ mod tests {
                 repriced_branches: repriced.clone(),
                 sleeves: &SleeveLedger::new(),
                 sleeve_of: &|_| Sleeve::CertifiedSurplus,
+                forecast_until: &|_| None,
                 change: None,
                 expiry,
                 replay_after: force_budget_hit.then_some(0),
