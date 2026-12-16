@@ -829,17 +829,29 @@ fn certify(
                 }
             };
             for (i, (units, mut dual)) in candidates.enumerate().skip(std::mem::take(&mut next_candidate)) {
-                let mut check_witness = next_knots.is_none();
+                let mut first_mesh = next_knots.is_none();
                 if let Some(knots) = next_knots.take() {
                     dual.breakpoints = knots;
                 }
                 loop {
                     check_deadline()?;
+                    // A fixed-price witness rules out the very first mesh
+                    // as well as its refinements. Keep the same trial index
+                    // and checkpoint when skipping that first separation.
+                    let first = std::mem::take(&mut first_mesh);
+                    if first && !(screened && i == 0)
+                        && (blocks_refinement(domain, &units, held, &dual.rows, &held_low, false)?
+                            || blocks_refinement(domain, &units, held, &dual.rows, &held_high, true)?)
+                    {
+                        trial_index += 1;
+                        if profile { eprintln!("direction_blocked trial={trial_index}"); }
+                        break;
+                    }
                     if profile {
                         eprintln!("certifying pieces={} scopes={} log_terms={terms} seconds={}", dual.breakpoints.len() - 1, domain.scopes.len(), start.elapsed().as_secs_f64());
                     }
                     let mut gain = verdict_to_result(same_law_lower(domain, &units, held, &dual))?;
-                    let endpoints = !gain.is_positive() && screened && i == 0 && check_witness;
+                    let endpoints = !gain.is_positive() && screened && i == 0 && first;
                     if endpoints {
                         gain = endpoint_floor(domain, &units, held, &dual.rows)?;
                         if profile { eprintln!("direction_endpoints positive={}", gain.is_positive()); }
@@ -930,13 +942,6 @@ fn certify(
                     }
                     refined.push(hi.clone());
                     if refined.len() == dual.breakpoints.len() {
-                        break;
-                    }
-                    if std::mem::take(&mut check_witness)
-                        && (blocks_refinement(domain, &units, held, &dual.rows, &held_low, false)?
-                            || blocks_refinement(domain, &units, held, &dual.rows, &held_high, true)?)
-                    {
-                        if profile { eprintln!("direction_blocked trial={trial_index}"); }
                         break;
                     }
                     dual.breakpoints = refined;
@@ -1132,6 +1137,48 @@ mod tests {
         d.free_wealth = Q::one();
         assert!(endpoint_floor(&d, &x, &[Q::zero(), Q::zero()], &prices).is_err());
         assert!(endpoint_floor(&d, &[Q::zero(), Q::zero()], &h, &prices).is_err());
+    }
+
+    #[test]
+    fn blocked_first_mesh_preserves_the_smaller_repriced_fill() {
+        use crate::qmath::q_ratio_u64;
+        let scope = FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(); 2],
+            continuation: vec![Q::zero(); 2],
+            legs: vec![FactoredLeg { column: 0, cash: vec![Q::one(), Q::one().neg()] }],
+            terms: vec![FactoredTerm {
+                row: 0, world: 0, legs: vec![0], coefficient: Q::one(),
+            }],
+        };
+        let p = super::super::tests::problem(vec![scope], vec![q_ratio_u64(3, 5).unwrap()], 1);
+        let law = support::feasible(&p.domain).unwrap();
+        let hold = [Q::zero()];
+        let initial = [Q::from_u64(3)];
+        let cold = |size: u64, price: Q| {
+            let dual = FactoredDual {
+                normalization: Q::zero(), rows: vec![price],
+                breakpoints: vec![Q::from_u64(10 - size), Q::from_u64(10), Q::from_u64(10 + size)],
+                log_terms: 8,
+            };
+            let units = [Q::from_u64(size)];
+            let gain = verdict_to_result(same_law_lower(&p.domain, &units, &hold, &dual)).unwrap();
+            let blocked = blocks_refinement(&p.domain, &units, &hold, &dual.rows, &Q::from_u64(10), false).unwrap();
+            assert_eq!(blocked, !gain.is_positive());
+            gain
+        };
+        assert!(!cold(3, q_ratio_u64(6, 13).unwrap()).is_positive());
+        assert!(!cold(1, q_ratio_u64(3, 11).unwrap()).is_positive());
+        let expected = cold(1, q_ratio_u64(2, 11).unwrap());
+        assert!(expected.is_positive());
+        for _ in 0..2 {
+            let trial = Direction {
+                units: initial.to_vec(), multipliers: vec![Q::from_u64(6)], marginal: q_ratio_u64(3, 5).unwrap(),
+            };
+            let (_, best) = certify(&p, &hold, &initial, 8, &law, trial).unwrap().unwrap();
+            assert!(best.units == [Q::one()] && best.gain == expected);
+            assert!(!q_lt(&best.upper, &best.gain));
+        }
     }
 
     #[test]
