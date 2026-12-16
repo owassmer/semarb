@@ -228,6 +228,11 @@ pub struct PublishedSeries {
 pub enum Bound {
     Value(ParamValue),
     FromListing(crate::Key),
+    /// The listing and the issued constant must agree.
+    Checked { parameter: crate::Key, expected: ParamValue },
+    /// This binding requires the listing's own source to serve the edition
+    /// cited by the operator. Source identity is evidence, not a fixing axis.
+    Cited { parameter: crate::Key, source: crate::Key },
 }
 
 /// One thing the governing text applies to the series (a window, a statistic over it, a
@@ -270,7 +275,44 @@ pub struct Fixing {
     pub operators: Vec<Operator>,
 }
 
+fn binding<'a>(listing: &'a Listing, parameter: &crate::Key) -> Result<&'a ParamValue, &'static str> {
+    let mut stated = listing.params.iter().filter(|p| {
+        let id = p.quantity.id();
+        id.registry() == parameter.0.as_slice() && id.code() == parameter.1.as_slice()
+    });
+    let first = stated.next().ok_or("unstated_observation_binding")?;
+    if stated.any(|p| p.value != first.value) {
+        return Err("conflicting_observation_binding");
+    }
+    Ok(&first.value)
+}
+
 impl ObservationTerm {
+    /// Check the current URL publication before using any cached settlement
+    /// proof. Retain the receipt that established the governing edition.
+    pub(crate) fn governing_records(&self, view: &crate::View, listing: &Listing) -> Option<Vec<Mag>> {
+        let mut records = Vec::new();
+        for operator in &self.operators {
+            for bound in operator.params.values() {
+                let Bound::Cited { source, .. } = bound else { continue };
+                let Ok(ParamValue::Source { source }) = binding(listing, source) else {
+                    return None;
+                };
+                let revision = view.source_lineage(source)?.active()?;
+                if !revision.has_body() || !operator.provenance.iter().any(|citation| {
+                    citation.version.digest == revision.version.digest
+                }) {
+                    return None;
+                }
+                if !records.contains(&revision.record) {
+                    records.push(revision.record.clone());
+                }
+            }
+        }
+        Some(records)
+    }
+
+
     /// The fixing for `listing`: each binding filled from the parameter the listing states. A
     /// binding the listing does not state, or states twice differently, refuses the fixing.
     pub fn fix(&self, listing: &Listing) -> Result<Fixing, &'static str> {
@@ -284,17 +326,14 @@ impl ObservationTerm {
                     .map(|(name, bound)| {
                         let value = match bound {
                             Bound::Value(value) => value.clone(),
-                            Bound::FromListing(parameter) => {
-                                let mut stated = listing.params.iter().filter(|p| {
-                                    let id = p.quantity.id();
-                                    id.registry() == parameter.0.as_slice()
-                                        && id.code() == parameter.1.as_slice()
-                                });
-                                let first = stated.next().ok_or("unstated_observation_binding")?;
-                                if stated.any(|p| p.value != first.value) {
-                                    return Err("conflicting_observation_binding");
+                            Bound::FromListing(parameter) | Bound::Cited { parameter, .. } => {
+                                binding(listing, parameter)?.clone()
+                            }
+                            Bound::Checked { parameter, expected } => {
+                                if binding(listing, parameter)? != expected {
+                                    return Err("conflicting_issued_observation_binding");
                                 }
-                                first.value.clone()
+                                expected.clone()
                             }
                         };
                         Ok((name.clone(), value))

@@ -3723,6 +3723,13 @@ impl View {
             let Some(score) = scope_specificity(&term.scope, None, context) else {
                 continue;
             };
+            // A series declaration scoped to the edition served at a listing's
+            // URL has no authority over a missing, competing or amended body.
+            if let Some(observation) = spec.measured.as_ref().and_then(|rule| rule.observation.as_ref()) {
+                if observation.governing_records(self, listing).is_none() {
+                    continue;
+                }
+            }
             match best {
                 Some((higher, _, _)) if score < higher => {}
                 Some((equal, _, _)) if score == equal => tied = true,
@@ -3850,6 +3857,13 @@ impl View {
         let Ok(Some((term, spec))) = self.select_contract(listing, &context, &at) else {
             return;
         };
+        if let Some(observation) = spec.measured.as_ref().and_then(|rule| rule.observation.as_ref()) {
+            if let Some(receipts) = observation.governing_records(self, listing) {
+                for receipt in receipts {
+                    push_unique_record(&mut listing.records, receipt);
+                }
+            }
+        }
         if spec.settlement_currency.is_none()
             && spec.trading_close.is_empty()
             && spec.answer_side.is_empty()

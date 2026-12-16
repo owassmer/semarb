@@ -891,6 +891,9 @@ struct Listed {
 /// A changed governing edition can replace these without moving the listing's
 /// text coordinates, settlement history or observation group.
 struct Binding {
+    /// A named observation can be authoritative even when the exchange
+    /// retains discretion over the eventual cash award.
+    fixing: Option<Box<crate::semantic::observed::ReadFixing>>,
     /// The program its declared terms compile, with the term as its authority.
     declared: Option<(Program, WallAuthority)>,
     /// Every page of each governing document it names that the view holds: layer and text.
@@ -1843,7 +1846,7 @@ impl SystemOne {
             }
         }
         for claim in &mut lowered.claims {
-            claim.observation_term = self.observed.term(&claim.claim, &self.version);
+            claim.observation_term = self.observation_term(&claim.claim);
         }
     }
 
@@ -1970,7 +1973,8 @@ impl SystemOne {
     /// The fixing a listing pays on, where the fold reads one, whether or not it is read as a
     /// program: what [`Self::lowered`] states on its claim.
     pub fn observation_term(&self, claim: &ClaimKey) -> Option<crate::semantic::observed::ReadFixing> {
-        self.observed.term(claim, &self.version)
+        self.listings.get(claim).and_then(|listed| listed.binding.fixing.as_deref()).cloned()
+            .or_else(|| self.observed.term(claim, &self.version))
     }
 
     /// Fold every event of one transition, already applied to `view`, and restate each clause
@@ -2554,13 +2558,32 @@ impl SystemOne {
             }
         };
         let combination = combination.map(|g| self.programs.intern(g));
-        Ok(Binding { declared, combination, governing, evidence })
+        let fixing = match &settlement {
+            Ok(law) => law.measurement().and_then(|award| {
+                let view::terms::PaysOn::Observation(fixing) = &award.pays_on else {
+                    return None;
+                };
+                Some(Box::new(crate::semantic::observed::ReadFixing {
+                    fixing: fixing.clone(),
+                    basis: Some(WallAuthority::VenueEnforced {
+                        source: format!("{} {}", law.origin, law.term_id),
+                    }),
+                }))
+            }),
+            Err(_) => None,
+        };
+        Ok(Binding { declared, fixing, combination, governing, evidence })
     }
 
     fn rebind(&mut self, claim: &ClaimKey, binding: Binding) -> Result<(), String> {
         let listed = self.listings.get_mut(claim).ok_or("missing publication reader")?;
         let previous = std::mem::replace(&mut listed.binding, binding);
         let changed = previous.declared != listed.binding.declared;
+        // A source can change the named observation while leaving every
+        // payout program intact. Publish that coordinate on its own.
+        if previous.fixing != listed.binding.fixing {
+            self.graph.restore_changed(BTreeSet::from([listed.read.clause()?]));
+        }
         if !changed && previous.combination == listed.binding.combination
             && (self.reader.is_none() || previous.governing == listed.binding.governing)
         {

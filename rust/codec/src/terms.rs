@@ -504,6 +504,21 @@ fn observation_bound(origin: &str, stated: &Value) -> Result<view::terms::Bound,
     let invalid = |why: &str| {
         DecodeError::new(origin, "venue/terms", format!("observation parameter {stated}: {why}"))
     };
+    if let Some(map) = stated.as_object().filter(|m| m.len() == 2) {
+        let field = |name: &str| {
+            map.get(name).and_then(Value::as_str).filter(|s| observation_name(s))
+                .map(|s| (b"term".to_vec(), s.as_bytes().to_vec()))
+                .ok_or_else(|| invalid("expected a listing field"))
+        };
+        let parameter = field("from_listing")?;
+        if let Some(expected) = map.get("equals") {
+            let Bound::Value(expected) = observation_bound(origin, expected)? else {
+                return Err(invalid("expected a constant"));
+            };
+            return Ok(Bound::Checked { parameter, expected });
+        }
+        return Ok(Bound::Cited { parameter, source: field("cited_by")? });
+    }
     let (form, text) = stated
         .as_object()
         .filter(|map| map.len() == 1)
@@ -626,7 +641,9 @@ fn measurement(origin: &str, v: &Value) -> Result<Box<view::terms::MeasurementRu
     // The knot is the listing's own parameter, named the way an observation binding names one.
     let threshold = match observation_bound(origin, &m.threshold)? {
         view::terms::Bound::FromListing(parameter) => parameter,
-        view::terms::Bound::Value(_) => return Err(invalid()),
+        view::terms::Bound::Value(_)
+        | view::terms::Bound::Checked { .. }
+        | view::terms::Bound::Cited { .. } => return Err(invalid()),
     };
     if m.unit_registry.as_ref().is_some_and(|s| {
         s.is_empty() || s.trim() != s.as_str() || s.chars().any(char::is_control)

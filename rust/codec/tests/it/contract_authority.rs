@@ -363,6 +363,58 @@ fn status_increments_do_not_replace_product_cash_or_lot_terms() {
 }
 
 #[test]
+fn index_point_evidence_is_order_independent_and_never_a_cash_unit() {
+    let mut page = payload("polymarket-us/catalog/equity_windows.json");
+    let decode = |bytes: &[u8]| codec::declared_frame("polymarket-us", "rest/markets", "", 1, bytes);
+    let events = decode(&serde_json::to_vec(&page).unwrap()).unwrap();
+    let markets = page["markets"].as_array().unwrap();
+    assert_eq!(markets.len(), 4);
+    for market in markets {
+        let terms = &market["assetPriceTerms"];
+        let slug = market["slug"].as_str().unwrap().as_bytes();
+        let params = events.iter().find_map(|event| {
+            let view::Event::ListingDeclared { listing, params, .. } = event else { return None };
+            (listing.id().code() == slug).then_some(params)
+        }).unwrap();
+        let symbol = terms["asset"]["symbol"].as_str().unwrap().as_bytes();
+        assert!(params.iter().any(|p| p.quantity.id().code() == b"opening_index_unit"
+            && matches!(&p.value, ParamValue::Quantity { quantity }
+                if quantity.id().registry() == b"polymarket-us index points" && quantity.id().code() == symbol)));
+        assert!(!params.iter().any(|p| p.quantity.id().code() == b"asset_price_currency"));
+        // Repeat with the denomination token before its class and symbol.
+        let reversed = format!(
+            r#"{{"markets":[{{"slug":{},"assetPriceTerms":{{"priceToBeat":{},"asset":{}}}}}]}}"#,
+            market["slug"], terms["priceToBeat"], terms["asset"]
+        );
+        let reordered = decode(reversed.as_bytes()).unwrap();
+        let view::Event::ListingDeclared { params: after, .. } = &reordered[0] else {
+            panic!("missing reordered declaration")
+        };
+        for name in [b"price_to_beat".as_slice(), b"opening_index_unit"] {
+            let parameter = params.iter().find(|p| p.quantity.id().code() == name).unwrap();
+            assert!(after.contains(parameter));
+        }
+    }
+    let accepted = |page: &Value| decode(&serde_json::to_vec(page).unwrap()).is_ok();
+    let term = "assetPriceTerms";
+    page["markets"][0][term]["priceToBeat"]["currency"] = "USD".into();
+    assert!(!accepted(&page));
+    page["markets"][0][term]["asset"]["assetClass"] = "ASSET_CLASS_CRYPTO".into();
+    assert!(accepted(&page));
+    page["markets"][0][term]["strike"] = serde_json::json!({"currency":"EUR"});
+    assert!(!accepted(&page));
+    page["markets"][0][term]["strike"] = Value::Null;
+    page["markets"][0][term]["priceToBeat"]["currency"] = "".into();
+    assert!(!accepted(&page));
+    page["markets"][0][term]["asset"]["assetClass"] = "ASSET_CLASS_EQUITY".into();
+    page["markets"][0][term]["asset"]["symbol"] = Value::Null;
+    assert!(!accepted(&page));
+    page["markets"][0][term] = Value::Null;
+    page["markets"][0]["bestBidQuote"] = serde_json::json!({"currency":""});
+    assert!(!accepted(&page));
+}
+
+#[test]
 fn product_session_is_distinct_from_expiry_and_spot_uses_its_own_quote_grid() {
     let mut view = view::Folded::default();
     publish(&mut view, "coinbase");

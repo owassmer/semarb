@@ -317,3 +317,94 @@ fn option_report_and_multiplier_belong_to_the_same_declared_series() -> Result<(
     assert_eq!(tested, (4, 2));
     Ok(())
 }
+
+#[test]
+fn index_windows_pay_on_their_own_qualified_chainlink_mid() -> Result<(), String> {
+    use view::terms::PaysOn;
+
+    let mut view = public();
+    let page: Value = serde_json::from_str(include_str!(
+        "../../../../rows/evidence/fixtures/polymarket-us/catalog/equity_windows.json"
+    )).unwrap();
+    let markets = &page["payload"];
+    append(&mut view, "polymarket-us", "rest/markets", &serde_json::to_vec(markets).unwrap());
+    let manifest: Value = serde_json::from_str(include_str!(
+        "../../../../rows/evidence/sources/manifest.json"
+    )).unwrap();
+    let mut compiler = Compiler::default();
+    let mut prior = None;
+    for market in markets["markets"].as_array().unwrap() {
+        let slug = market["slug"].as_str().unwrap();
+        let listing = view.resolved_listing_by_code("polymarket-us", slug).unwrap();
+        assert!(compiler.compile(&view, &listing)?.measurement().is_none());
+        let url = market["contractTermsUrl"].as_str().unwrap();
+        let source = manifest["documents"].as_array().unwrap().iter()
+            .find(|entry| entry["url"] == url).unwrap();
+        let body = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../rows/evidence/sources").join(source["file"].as_str().unwrap())).unwrap();
+        append(&mut view, "issuer", "http/governing", &super::live::governing_record(url, &body));
+        let listing = view.resolved_listing_by_code("polymarket-us", slug).unwrap();
+        let law = compiler.compile(&view, &listing).map_err(|e| format!("{slug} {e}"))?;
+        let award = law.measurement().ok_or_else(|| format!("{slug} unbound, {} obligations", listing.obligations.len()))?;
+        let PaysOn::Observation(fixing) = &award.pays_on else {
+            return Err("index has no identified series".into());
+        };
+        let series = format!("({})", fixing.series.id);
+        let description = market["description"].as_str().unwrap();
+        assert!(description.split_whitespace().any(|word| word == series), "{slug}");
+        assert_eq!(fixing.operators.len(), 2);
+        let opening = q(market["assetPriceTerms"]["priceToBeat"]["value"].as_str().unwrap());
+        assert!(award.normal.piece.start_knot == opening);
+        assert!(award.determination == Some((Q::zero(), Q::one())));
+        let paid = |price: &Q| law.measured(Side::Buy, &Q::one(), &award.pays_on, price);
+        assert!(paid(&opening.sub(&q("0.01")))?.is_zero());
+        assert!(paid(&opening)? == Q::one());
+        assert!(paid(&opening.add(&q("0.01")))? == Q::one());
+        if let Some(other) = prior {
+            assert!(law.measured(Side::Buy, &Q::one(), &other, &opening).is_err());
+        }
+        prior = Some(award.pays_on.clone());
+    }
+    let mut revised = markets["markets"][0].clone();
+    let slug = revised["slug"].as_str().unwrap().to_owned();
+    let stamped = revised["assetPriceTerms"]["priceToBeat"].take();
+    revised["assetPriceTerms"]["pendingPriceToBeat"] = stamped;
+    let replace = |view: &mut view::Folded, market: &Value| {
+        let page = serde_json::json!({"market": market});
+        append(view, "polymarket-us", "rest/markets", &serde_json::to_vec(&page).unwrap());
+        view.resolved_listing_by_code("polymarket-us", &slug).unwrap()
+    };
+    let pending = replace(&mut view, &revised);
+    assert!(compiler.compile(&view, &pending)?.measurement().is_none());
+    revised = markets["markets"][0].clone();
+    revised["assetPriceTerms"]["priceDecimals"] = 3.into();
+    let wrong = replace(&mut view, &revised);
+    assert!(compiler.compile(&view, &wrong).is_err());
+    let restored = replace(&mut view, &markets["markets"][0]);
+    assert!(compiler.compile(&view, &restored)?.measurement().is_some());
+
+    // Original gateway.polymarket.us/v1/market/slug/{slug} responses,
+    // 2026-12-16 UTC. The previous Japan daily had resolved at this cut.
+    let mut up = 0;
+    let mut down = 0;
+    for line in include_str!("../fixtures/pmus-equity-settled.jsonl").lines() {
+        let page: Value = serde_json::from_str(line).unwrap();
+        let slug = page["market"]["slug"].as_str().unwrap();
+        append(&mut view, "polymarket-us", "rest/markets", line.as_bytes());
+        let listing = view.resolved_listing_by_code("polymarket-us", slug).ok_or("missing settled listing")?;
+        let law = compiler.compile(&view, &listing)?;
+        let award = law.measurement().ok_or("unbound settled index")?;
+        let grade = view.payout_fix(&listing.agreement).ok_or("no venue grade")?;
+        let reported = grade.stated_underlying.as_ref().and_then(|s| s.value.as_ref()).ok_or("no close")?;
+        let paid = law.measured(Side::Buy, &Q::one(), &award.pays_on, reported)?;
+        assert!(paid == law.observed(grade, Side::Buy, &Q::one())?.amount, "{slug}");
+        assert!(paid.add(&law.observed(grade, Side::Sell, &Q::one())?.amount) == Q::one());
+        if paid.is_zero() {
+            down += 1;
+        } else {
+            up += 1;
+        }
+    }
+    assert_eq!((up, down), (3, 7));
+    Ok(())
+}
