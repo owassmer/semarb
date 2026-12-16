@@ -100,14 +100,14 @@ impl Head {
             })
             .map_err(|e| format!("market overlay: {e}"));
         self.anchors = anchors;
-        let overlaid = overlaid?;
+        let mut overlaid = overlaid?;
         // The producer holds the mutable market until the batch ends. Only
         // materializing the latest tick is deferred, never its basis at issue.
         for tick in batch {
             Self::apply(market, tick?)?;
         }
         if overlaid.reread {
-            self.refresh(market, source)?;
+            self.refresh(market, source, &mut overlaid.reads)?;
         }
         Ok(overlaid)
     }
@@ -157,16 +157,17 @@ impl Head {
         Ok(())
     }
 
-    fn refresh(&mut self, market: &mut Market, source: &mut Markets) -> Result<(), String> {
+    fn refresh(&mut self, market: &mut Market, source: &mut Markets, reads: &mut Vec<intake::markets::CellWitness>) -> Result<(), String> {
         let mut current = Vec::new();
         let mut state = SeriesValue::default();
         for slot in 0..source.cells().named() {
             let Some(name) = source.cells().series_name(slot) else {
                 continue;
             };
-            if !source.read_series(slot, &mut state) {
+            let Some(witness) = source.read_series(slot, &mut state)? else {
                 continue;
-            }
+            };
+            reads.push(witness);
             let label = std::str::from_utf8(&name.label).map_err(|_| "invalid cell label")?;
             let key = (name.party.clone(), name.quantity.clone(), label.to_owned());
             if market

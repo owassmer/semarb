@@ -19,7 +19,7 @@ pub(super) struct Drain {
     pub runs: Vec<Run>,
     // Cell reads may see a newer write than the changes feed. Identify
     // the contributing tape frames independently of physical slot numbers.
-    pub advanced: Vec<u64>,
+    pub reads: Vec<intake::markets::CellWitness>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,6 +56,32 @@ pub(super) struct Feed {
     pending: Option<(u64, usize, usize)>,
     schedule: Vec<Drain>,
     gaps: Vec<(u64, u64, u64)>,
+}
+
+// Replay creates its own mappings. A publisher can intern unrelated
+// descriptors before the first copied cell. Require a bijection for the
+// entire run and check the original read order and logical identities.
+#[derive(Default)]
+pub(super) struct ReplaySlots {
+    recorded: BTreeMap<u32, u32>,
+    local: BTreeMap<u32, u32>,
+}
+
+impl ReplaySlots {
+    fn align(&mut self, actual: &mut [Drain], cited: &[Drain]) -> Result<(), String> {
+        for (drain, expected) in actual.iter_mut().zip(cited) {
+            for (read, witness) in drain.reads.iter_mut().zip(&expected.reads) {
+                if read.identity != witness.identity
+                    || *self.recorded.entry(witness.slot).or_insert(read.slot) != read.slot
+                    || *self.local.entry(read.slot).or_insert(witness.slot) != witness.slot
+                {
+                    return Err("inconsistent market cell mapping".into());
+                }
+                read.slot = witness.slot;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Feed {
@@ -104,7 +130,7 @@ impl Feed {
                     } => {
                         record(made);
                         if let Some(changed) = &mut changed {
-                            changed.insert(slot, (origin, listing, made.receipt));
+                            changed.insert(slot, (origin, listing));
                         }
                     }
                     Observed::Print {
@@ -155,7 +181,6 @@ impl Feed {
         self.last_ns = last_ns;
         let folded = follower.folded();
         let end = self.source.position();
-        let mut advanced = Vec::new();
         if overlaid.reread {
             tally.reset_market = true;
             // A discontinuity cleared all trials. Only publications since
@@ -173,12 +198,7 @@ impl Feed {
                     .observe_book(folded, &cell.origin, &cell.listing);
             }
         } else if let Some(changed) = changed {
-            for (slot, (origin, listing, receipt)) in changed {
-                if let Some((_, made)) = self.source.revision(slot) {
-                    if made.receipt != receipt {
-                        advanced.push(made.receipt);
-                    }
-                }
+            for (origin, listing) in changed.into_values() {
                 tally.rewards.observe_book(folded, &origin, &listing);
             }
         }
@@ -186,28 +206,14 @@ impl Feed {
         // publication boundaries belong to the same read as the prices.
         let runs = overlaid.runs;
         if overlaid.reread || !runs.is_empty() {
-            if overlaid.reread {
-                let delivered: std::collections::BTreeSet<_> =
-                    runs.iter().map(|run| run.0).collect();
-                let books = folded
-                    .market
-                    .cells()
-                    .iter()
-                    .filter_map(|cell| cell.book.as_ref().map(|book| book.cut));
-                let ticks = folded.market.stream_ticks().values().map(|tick| tick.cut);
-                advanced.extend(
-                    books
-                        .chain(ticks)
-                        .filter(|receipt| !delivered.contains(receipt)),
-                );
+            for witness in &overlaid.reads {
+                self.last_ns = self.last_ns.max(witness.monotonic_ns);
             }
-            advanced.sort_unstable();
-            advanced.dedup();
             self.schedule.push(Drain {
                 cut: follower.view().cut_u64(),
                 end,
                 runs,
-                advanced,
+                reads: overlaid.reads,
             });
         }
         Ok(())
@@ -256,11 +262,12 @@ impl Feed {
         Ok(())
     }
 
-    pub(super) fn verify(&mut self, tally: &Tally, cited: &Read) -> Result<(), String> {
+    pub(super) fn verify(&mut self, tally: &Tally, cited: &Read, slots: &mut ReplaySlots) -> Result<(), String> {
         if self.last_ns > cited.monotonic_ns {
             return Err("market evidence is in the future".into());
         }
-        let actual = self.finish(tally, cited.wall_ns, cited.monotonic_ns);
+        let mut actual = self.finish(tally, cited.wall_ns, cited.monotonic_ns);
+        slots.align(&mut actual.schedule, &cited.schedule)?;
         if actual != *cited {
             return Err(format!(
                 "market publications differ at {}, cited {}",
