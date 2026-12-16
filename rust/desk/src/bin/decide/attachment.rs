@@ -467,10 +467,13 @@ pub(super) fn verify_recorded_attachment(
     let pin = || Frozen::pin(follower, tally, feed, &ledger);
     let (epoch, run) = tally.policy_run.ok_or("no recorded policy run")?;
     let owner = intake::execution::PolicyOwner { epoch, run, tape: desk::source_epoch(tape)? };
-    // A reader standing before the last step lands at the stores' frontier past it: the state
-    // the follower reached by taking every step, with what it crossed stated.
+    // A reader standing just after the catalog's second step lands at the stores' frontier past
+    // it, across nearly every declaration of the recording: the state the follower reached by
+    // taking every step, with what it crossed stated, and every index a crossed declaration
+    // would have built read from that state instead.
     {
-        let at = *steps.last().ok_or("a recording without steps")?;
+        let at = *catalog_steps.get(1).ok_or("a recording with fewer than two catalog steps")? + 1;
+        assert!(at < tally.cut, "nothing past the second catalog step to cross");
         let mut early = Tally::new(Meaning::subscribe(tape)?)?;
         let mut prefix = [0; 32];
         let replica = super::advance_replica_forward(
@@ -482,10 +485,6 @@ pub(super) fn verify_recorded_attachment(
             Ok(jump::Carried { heads, attributed: stood.next(), market: market.clone(), outcomes: view.joint_outcomes()? })
         };
         // Adversarial: a catalog head the store links differently is another history.
-        assert!(
-            catalog_steps.iter().filter(|cut| **cut < at).count() >= 2,
-            "the store's opening must pass through the carried catalog head"
-        );
         let mut forged = stood;
         forged.catalog.chain[0] ^= 1;
         assert!(jump::land(tape, ring, &blobs, &mut early, carried(forged)?, &owner, false).is_err());
@@ -501,6 +500,19 @@ pub(super) fn verify_recorded_attachment(
         assert_eq!(early.gaps.last(), Some(&(stood.next(), tally.cut)));
         assert_eq!(early.policy_run, tally.policy_run);
         assert_eq!(early.sleeves.digest(), tally.sleeves.digest());
+        // Observation indexes every listing the landed state declares, crossed or not.
+        let listings: Vec<_> = landed.view().resolved_listings().collect();
+        assert!(!listings.is_empty(), "the recording declares no listing to index");
+        for listing in &listings {
+            let key = view::scoped_key(listing.agreement.id());
+            assert!(early.prediction.obs.indexes_listing(&key), "a crossed declaration is unindexed");
+        }
+        // Rewards holds the programs the followed tally built from the declarations themselves.
+        assert!(!tally.prediction.rewards.held_programs().is_empty(), "the recording declares no reward program");
+        assert!(
+            early.prediction.rewards.held_programs() == tally.prediction.rewards.held_programs(),
+            "the reward programs read from the state differ from the declared ones"
+        );
     }
     let restore = |from: &Storage| {
         let live = Follower::attach(ring, Replica::new(blobs.clone())).map_err(invalid)?;

@@ -1380,6 +1380,17 @@ impl Head {
         }
     }
 
+    /// Whether the listing `key` names is indexed for observation.
+    pub fn indexes_listing(&self, key: &view::Key) -> bool {
+        self.public.indexes(key)
+    }
+
+    /// Index the listings and books `view` declares that the receipts this crossed would have
+    /// declared ([`drivers::Public`]).
+    pub fn reindex(&mut self, view: &view::Folded) {
+        self.public.reindex(view);
+    }
+
     pub fn observe_market(
         &mut self,
         view: &view::Folded,

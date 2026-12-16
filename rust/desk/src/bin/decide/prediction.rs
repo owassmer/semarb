@@ -96,14 +96,19 @@ impl State {
     }
 
     /// decide crossed the receipts from where this stands to `to` without taking them
-    /// ([`super::jump`]): every observation that spanned them stops, as at a restart, and the
-    /// cursor stands at `to`.
-    pub(super) fn jump(&mut self, to: u64) -> Result<(), String> {
+    /// ([`super::jump`]), to the joined state `view` there: every observation that spanned them
+    /// stops, as at a restart, and every index the crossed declarations and determinations would
+    /// have built is read from `view` instead. Measured counts stay. The cursor stands at `to`.
+    pub(super) fn jump(&mut self, to: u64, view: &Folded) -> Result<(), String> {
         if to < self.next {
             return Err(format!("prediction at {} cannot jump back to {to}", self.next));
         }
         self.next = to;
         self.interrupt();
+        self.obs.reindex(view);
+        self.rewards.reindex(&view.view);
+        self.fills.settle_from(&view.view);
+        self.panel.invalidate_terms();
         Ok(())
     }
 

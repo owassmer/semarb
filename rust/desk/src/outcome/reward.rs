@@ -1336,6 +1336,37 @@ impl Rewards {
         }
     }
 
+    /// Every program held, by its agreement.
+    pub fn held_programs(&self) -> &BTreeMap<Key, Program> {
+        &self.programs
+    }
+
+    /// The programs as `view` states them, for a reader that crossed receipts without taking
+    /// them: every venue's reward rule from its terms, every program agreement of a rule's
+    /// registry read from its terms, and every program waiting on a market the view now
+    /// declares. Measured counts and retention stay; programs already held are restated.
+    pub fn reindex(&mut self, view: &View) {
+        for record in view.venue_terms().values() {
+            if let VenueTermRule::RestingReward(spec) = &record.rule {
+                self.rules.insert(spec.program_registry.as_bytes().to_vec(), (**spec).clone());
+            }
+        }
+        let registries: Vec<Vec<u8>> = self.rules.keys().cloned().collect();
+        for registry in &registries {
+            for agreement in view.agreements_in(registry) {
+                if let Some(params) = view.agreement_params(&agreement) {
+                    self.read(view, &agreement, &params);
+                }
+            }
+        }
+        let waiting: Vec<Key> = self.waiting.keys().cloned().collect();
+        for market in &waiting {
+            if view.has_listing_key(market) {
+                self.retry(view, market);
+            }
+        }
+    }
+
     /// Current refusal counts by reason across all currently refused programs.
     pub fn refusal_counts(&self) -> BTreeMap<String, u64> {
         let mut out: BTreeMap<String, u64> = BTreeMap::new();

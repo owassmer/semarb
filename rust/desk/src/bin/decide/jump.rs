@@ -143,7 +143,7 @@ pub(super) fn land(
     tally.policy_run = policy_run;
     tally.heads = Some(heads);
     if let Some((from, to)) = crossed {
-        tally.prediction.jump(to)?;
+        tally.prediction.jump(to, follower.folded())?;
         tally.gaps.push((from, to));
         tally.reset_market = true;
         tally.semantic_next = tally.semantic_next.max(to);

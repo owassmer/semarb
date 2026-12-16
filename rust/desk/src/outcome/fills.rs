@@ -319,34 +319,47 @@ impl Fills {
             else {
                 continue;
             };
-            let Some(fix) = view.payout_fix(listing) else {
+            self.settle(view, listing);
+        }
+    }
+
+    /// Grade every pending trial whose listing `view` holds a final, undisputed payout fix for:
+    /// a reader that crossed receipts without taking their determinations grades them here.
+    pub fn settle_from(&mut self, view: &View) {
+        let pending: Vec<Key> = self.pending_settlement.keys().cloned().collect();
+        for key in pending {
+            self.settle(view, &exact::name::Agreement::of(exact::name::Scoped::of(&key.0, &key.1)));
+        }
+    }
+
+    fn settle(&mut self, view: &View, listing: &exact::name::Agreement) {
+        let Some(fix) = view.payout_fix(listing) else {
+            return;
+        };
+        if fix.preliminary || fix.disputed {
+            return;
+        }
+        let listing_key = scoped_key(listing.id());
+        let Some(trials) = self.pending_settlement.remove(&listing_key) else {
+            return;
+        };
+        let long_paid = fix.value.is_positive();
+        for (kind, filled_whole) in trials {
+            let Some(count) = std::sync::Arc::make_mut(&mut self.kinds).get_mut(&kind) else {
                 continue;
             };
-            if fix.preliminary || fix.disputed {
-                continue;
-            }
-            let listing_key = scoped_key(listing.id());
-            let Some(trials) = self.pending_settlement.remove(&listing_key) else {
-                continue;
-            };
-            let long_paid = fix.value.is_positive();
-            for (kind, filled_whole) in trials {
-                let Some(count) = std::sync::Arc::make_mut(&mut self.kinds).get_mut(&kind) else {
-                    continue;
-                };
-                if long_paid {
-                    count.paid_labels += 1;
-                    if filled_whole {
-                        count.paid_whole += 1;
-                    }
-                } else {
-                    count.unpaid_labels += 1;
-                    if filled_whole {
-                        count.unpaid_whole += 1;
-                    }
+            if long_paid {
+                count.paid_labels += 1;
+                if filled_whole {
+                    count.paid_whole += 1;
                 }
-                self.revised(&kind, None);
+            } else {
+                count.unpaid_labels += 1;
+                if filled_whole {
+                    count.unpaid_whole += 1;
+                }
             }
+            self.revised(&kind, None);
         }
     }
 

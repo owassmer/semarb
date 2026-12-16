@@ -1315,6 +1315,12 @@ impl Fold {
             Self::close(w, &mut self.unpriced, self.priced, at, out);
         }
     }
+    /// Every cached term is recomputed at its next read: a reader that crossed receipts without
+    /// taking them missed whatever terms and term boundaries those receipts stated.
+    pub fn invalidate_terms(&mut self) {
+        self.global_terms_epoch += 1;
+    }
+
     pub fn interrupt(&mut self, at: u64) -> Vec<Emitted> {
         let mut out = Vec::new();
         while let Some((_, w)) = self.windows.pop_first() {

@@ -4163,6 +4163,16 @@ impl View {
         visited
     }
 
+    /// Every agreement that is not a listing (a series, an event, a program) whose identifier is
+    /// of `registry`, in identifier order: what a reader that indexes one kind of agreement from
+    /// its declarations reads from the state instead, where it did not take them.
+    pub fn agreements_in<'a>(&'a self, registry: &'a [u8]) -> impl Iterator<Item = Agreement> + 'a {
+        self.agreements
+            .range((registry.to_vec(), Vec::new())..)
+            .take_while(move |(key, _)| key.0 == registry)
+            .map(|(key, _)| Agreement::of(Scoped::of(&key.0, &key.1)))
+    }
+
     /// The declared params of `agreement`, an agreement that is not a listing (a series, an
     /// event, a collection): its own terms, then its stated parents', resolved as a listing's are.
     /// None when the view holds no terms stated on it.
@@ -4327,7 +4337,7 @@ impl View {
         self.resolved_listings().collect()
     }
 
-    pub(crate) fn has_listing_key(&self, key: &Key) -> bool {
+    pub fn has_listing_key(&self, key: &Key) -> bool {
         self.listings.contains_key(key)
     }
 

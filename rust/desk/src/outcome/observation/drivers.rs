@@ -950,6 +950,27 @@ impl Public {
         out.into_iter().collect()
     }
 
+    /// Whether the listing `key` names is indexed.
+    pub(super) fn indexes(&self, key: &Key) -> bool {
+        self.catalog.book_meta.contains_key(key)
+    }
+
+    /// Index every listing and book `view` holds that this does not: at the first record, and
+    /// for a reader that crossed receipts without taking their declarations.
+    pub(super) fn reindex(&mut self, view: &Folded) {
+        self.indexed = true;
+        for listing in view.resolved_listings() {
+            let key = scoped_key(listing.agreement.id());
+            if !self.catalog.book_meta.contains_key(&key) {
+                self.declare_listing(&listing.agreement, &listing.params, !listing.legs.is_empty());
+            }
+        }
+        for cell in view.market.cells() {
+            let key = scoped_key(cell.listing.id());
+            self.index_book(&cell.origin, &key);
+        }
+    }
+
     /// Anchor declared and empirically coherent leading books at the instant a
     /// benchmark becomes usable. Future book changes predict the next publication
     /// through log returns, invariant to quote currencies and contract multipliers.
@@ -963,21 +984,7 @@ impl Public {
         units: &BTreeMap<Series, UnitSpec>,
     ) -> Result<(), String> {
         if !self.indexed {
-            self.indexed = true;
-            for listing in view.resolved_listings() {
-                let key = scoped_key(listing.agreement.id());
-                if !self.catalog.book_meta.contains_key(&key) {
-                    self.declare_listing(
-                        &listing.agreement,
-                        &listing.params,
-                        !listing.legs.is_empty(),
-                    );
-                }
-            }
-            for cell in view.market.cells() {
-                let key = scoped_key(cell.listing.id());
-                self.index_book(&cell.origin, &key);
-            }
+            self.reindex(view);
         }
         for event in events {
             if let Event::ListingDeclared {
