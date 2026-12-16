@@ -153,7 +153,8 @@ impl Overlay {
         let ordered = ChangesWriter::create(&changes, entries, run).map_err(|e| e.to_string())?;
         let sockets = Replay::new(Arc::clone(&cells), Arc::clone(publisher.catalog.codecs()));
         let marks = marks::Marks::new(publisher, cells);
-        let feed = market::Feed::open(&ring)?;
+        let mut feed = market::Feed::open(&ring)?;
+        feed.source.seed_replay(publisher.custody.view()).map_err(|e| e.to_string())?;
         Ok(Self {
             decoded, ordered, sockets, marks, feed, slots: market::ReplaySlots::default(), _scratch: scratch,
         })
@@ -369,7 +370,7 @@ impl Split {
             for (i, entry) in self.scratch.iter().enumerate() {
                 if let Change::Book { slot, cell_seq, .. } = entry.change {
                     self.overlay.decoded.book_image(entry, &mut depth).map_err(|e| e.to_string())?;
-                    self.witness.pin(slot, &depth);
+                    self.witness.pin(self.overlay.feed.source.cells(), slot, &depth)?;
                     images.push(i, slot, cell_seq, &depth.as_book());
                 } else if entry.change.has_value() {
                     self.overlay.decoded.value_image(entry, &mut exact).map_err(|e| e.to_string())?;

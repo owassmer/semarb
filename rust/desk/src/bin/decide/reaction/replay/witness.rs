@@ -2,7 +2,7 @@
 //! which the reader copied slots. Decode in publication order, pin each
 //! cited cell while it is current, and deliver only the recorded prefix.
 use super::{market, BTreeMap, BTreeSet, Change, Publication, Split, VecDeque};
-use tape::shm::cells::CellRead;
+use tape::shm::cells::{CellRead, CellsReader};
 
 type Key = (u64, u64);
 
@@ -41,11 +41,18 @@ impl Witnesses {
         Ok(())
     }
 
-    pub(super) fn pin(&mut self, slot: u32, image: &CellRead) {
+    pub(super) fn pin(
+        &mut self, cells: &mut CellsReader, slot: u32, image: &CellRead,
+    ) -> Result<(), String> {
         let key = (image.receipt, image.stream_id);
         if self.wanted.contains_key(&key) {
-            self.held.entry(key).or_default().insert(slot, image.clone());
+            // Endings can precede the descriptor itself. Preserve their
+            // effect on this read, never on the raw publication image.
+            let mut pinned = image.clone();
+            cells.mask_book(slot, &mut pinned).map_err(|e| e.to_string())?;
+            self.held.entry(key).or_default().insert(slot, pinned);
         }
+        Ok(())
     }
 
     fn images(&mut self, reads: &[market::Coordinate], mut changed: BTreeSet<u32>) -> Result<Vec<(u32, CellRead)>, String> {
