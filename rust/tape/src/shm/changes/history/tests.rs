@@ -474,6 +474,29 @@ fn released_history_is_refused_while_every_held_position_still_reads_exactly() {
     assert_eq!(position_file(&dir.join("released")).unwrap(), Some(10));
     gone(4, &mut ordered);
     exact(5, &mut ordered);
+    // A hold that stops advancing keeps at most max_held bytes behind the head:
+    // the floor becomes the first block within that distance, past the holds.
+    blocks.max_held = blocks.offset - blocks.kept[1].1;
+    publish(&mut blocks, 9);
+    let index = fs::read(dir.join("index")).unwrap();
+    let head = blocks.offset;
+    let expected = index
+        .as_chunks::<INDEX>()
+        .0
+        .iter()
+        .map(|row| (word(row, 0).unwrap(), word(row, 16).unwrap()))
+        .find(|&(start, offset)| start >= 10 && head - offset <= blocks.max_held)
+        .map(|(start, _)| start);
+    let floor = position_file(&dir.join("released")).unwrap();
+    assert_eq!(floor, expected);
+    assert!(floor.is_some_and(|f| f > 10 && f <= 18), "{floor:?}");
+    for i in 5..floor.unwrap() / 2 {
+        gone(i, &mut ordered);
+    }
+    for i in floor.unwrap() / 2..10 {
+        exact(i, &mut ordered);
+    }
+    blocks.max_held = u64::MAX;
     // Without its marker, a punched block is still refused, never read as zeros.
     fs::remove_file(dir.join("released")).unwrap();
     let e = read(0, &mut ordered).unwrap_err();

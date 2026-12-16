@@ -53,6 +53,9 @@ const BLOCK_BYTES: usize = 1 << 20;
 const RETAIN_BYTES: u64 = 64 << 30;
 // classified(measured_machine): one release per GiB, about a minute apart at that rate, not one per block.
 const RELEASE_STEP: u64 = 1 << 30;
+// A holder that stops advancing must never take the volume from capture.
+// classified(measured_machine): two hours of the 65 GB/h recorded on 2026-12-16, an eighth of the volume.
+const MAX_HELD_BYTES: u64 = 128 << 30;
 // classified(wire_fact): punched ranges start and end on the filesystem's 4 KiB pages.
 const PAGE_BYTES: u64 = 4096;
 
@@ -495,6 +498,7 @@ struct Blocks {
     released: u64,
     retain: u64,
     step: u64,
+    max_held: u64,
 }
 
 impl Blocks {
@@ -521,6 +525,7 @@ impl Blocks {
             released: 0,
             retain: RETAIN_BYTES,
             step: RELEASE_STEP,
+            max_held: MAX_HELD_BYTES,
         })
     }
 
@@ -541,18 +546,31 @@ impl Blocks {
             }
         };
         // A block covers [its start, the next block's start). Keep the one
-        // a holder's position falls in and everything after it.
+        // a holder's position falls in and everything after it, unless the
+        // hold would keep more than max_held bytes: then capture's volume wins
+        // and a restart from that hold is refused as overwritten.
         let ends = self.kept.iter().skip(1).map(|&(start, _)| start).chain([self.start]);
+        let mut overridden = false;
         let free = self
             .kept
             .iter()
             .zip(ends)
             .take_while(|&(&(_, offset), end)| {
-                self.offset - offset > self.retain && held.is_none_or(|h| end <= h)
+                let behind = self.offset - offset;
+                let free = behind > self.retain
+                    && (held.is_none_or(|h| end <= h) || behind > self.max_held);
+                overridden |= free && held.is_some_and(|h| end > h);
+                free
             })
             .count();
         if free == 0 {
             return Ok(());
+        }
+        if overridden {
+            eprintln!(
+                "market history: releasing held blocks more than {} bytes behind the head; a restart from that hold is refused",
+                self.max_held
+            );
         }
         let (floor, until) = match self.kept.get(free) {
             Some(&next) => next,
