@@ -56,6 +56,9 @@ pub(crate) struct Retirement {
     private: BTreeMap<Key, u64>,
     /// Ended listings not yet retired, by the receipt that ended them.
     ended: BTreeSet<(u64, Key)>,
+    /// Market endings still outside `retired`, including pinned listings whose
+    /// terms remain available even after the retirement queues release them.
+    ended_held: BTreeSet<Key>,
     /// Ended listings of an origin in custody whose accounts have not yet stated their first
     /// inventory and histories, by origin.
     waiting: BTreeMap<String, BTreeSet<(u64, Key)>>,
@@ -73,7 +76,7 @@ pub(crate) struct Retirement {
     /// How many listings have retired since.
     retired_since_kept: u64,
 }
-crate::encoding::record!(Retirement { pinned, private, ended, waiting, projected, covered, issued, retired, names_kept, retired_since_kept; derived swept, custody_receipt });
+crate::encoding::record!(Retirement { pinned, private, ended, ended_held, waiting, projected, covered, issued, retired, names_kept, retired_since_kept; derived swept, custody_receipt });
 
 impl Retirement {
     pub(super) fn projects_catalog(&self) -> bool {
@@ -116,6 +119,13 @@ impl View {
 
     pub fn follow_catalog(&mut self) {
         self.retirement.projected = true;
+    }
+
+    /// Distinct scoped keys ended by this catalog, in key order. A new market
+    /// writer needs the same terminal set even when a pinned listing never
+    /// retires or settlement was finalized before a determination arrived.
+    pub fn ended_listings(&self) -> impl Iterator<Item = &Key> {
+        self.retirement.retired.union(&self.retirement.ended_held)
     }
 
     /// A custody-only receipt can refine the payout of an account's listing.
@@ -258,10 +268,11 @@ impl View {
         }
         if let Some(listing) = event.ends() {
             let key = scoped_key(listing.id());
-            if (self.retirement.projected || !self.retirement.pinned.contains(&key))
-                && !self.retirement.retired.contains(&key)
-            {
-                self.retirement.ended.insert((cut, key));
+            if !self.retirement.retired.contains(&key) {
+                self.retirement.ended_held.insert(key.clone());
+                if self.retirement.projected || !self.retirement.pinned.contains(&key) {
+                    self.retirement.ended.insert((cut, key));
+                }
             }
         }
     }
@@ -454,6 +465,7 @@ impl View {
         if !self.retirement.retired.insert(key.clone()) {
             return;
         }
+        self.retirement.ended_held.remove(key);
         if let Some(stored) = self.listings.remove(key) {
             self.bindings.listing_changed(key);
             self.funding_index.listing_changed(&key.1);
@@ -527,6 +539,47 @@ mod tests {
             Some((_, count)) => count,
             None => panic!("the census has no {name}"),
         }
+    }
+
+    #[test]
+    fn market_endings_survive_pins_retirement_and_restart_at_every_prefix() {
+        use crate::encoding::{decode_all, Encoded};
+        use crate::View;
+        let held = kalshi("KXH-1");
+        let other = Agreement::of(Scoped::of(b"other", b"KXH-1"));
+        let public = kalshi("KXD-1");
+        let mut state = Folded { view: View::catalog(), ..Folded::default() };
+        state.view.pin(&held);
+        let mut expected = std::collections::BTreeSet::new();
+        for (cut, event) in [
+            (0, declared(&held)),
+            (1, declared(&other)),
+            (2, declared(&public)),
+            (3, determined(&public, true)),
+            (4, lifecycle(&held, LifecycleKind::Closed)),
+            (5, lifecycle(&held, LifecycleKind::Activated)),
+            (6, Event::SettlementFinalized { listing: held.clone() }),
+            (7, lifecycle(&public, LifecycleKind::Finalized)),
+            (8, determined(&public, false)),
+            (9, determined(&other, false)),
+            (10, declared(&held)),
+        ] {
+            if let Some(listing) = event.ends() {
+                expected.insert(scoped_key(listing.id()));
+            }
+            state.apply(cut, stamp(cut), &event);
+            assert!(state.ended_listings().eq(expected.iter()), "live at {cut}");
+            let mut bytes = Vec::new();
+            state.view.encode(&mut bytes);
+            state.view = decode_all::<View>(&bytes).unwrap();
+            assert!(state.ended_listings().eq(expected.iter()), "restored at {cut}");
+            let retirement = &state.view.retirement;
+            assert!(retirement.retired.is_disjoint(&retirement.ended_held));
+        }
+        assert!(state.is_pinned(&held) && !state.is_retired(&held));
+        assert!(state.payout_fix(&held).is_none());
+        assert!(state.is_retired(&public) && state.is_retired(&other));
+        assert_eq!(state.ended_listings().count(), 3);
     }
 
     #[test]
@@ -749,6 +802,10 @@ mod tests {
             }
             joined.apply(cut, stamp(cut), &event);
             compare(&catalog, &custody, &joined);
+            assert!(catalog.ended_listings().eq(joined.ended_listings()));
+            if cut == 4 {
+                assert_eq!(joined.ended_listings().count(), 0);
+            }
         }
         let fix = joined.payout_fix(&early).unwrap();
         assert!(fix.disputed && fix.value == Q::one());
@@ -766,6 +823,7 @@ mod tests {
             state.apply_op(9, stamp(9), &Op::CatalogRetention { proof: Box::new(proof.clone()) });
         }
         assert_eq!(census(&joined, "ended_listings_waiting"), 0);
+        assert_eq!(joined.ended_listings().count(), 2);
         assert!(matches!(
             View::from_planes(catalog.view.clone(), earlier, joined.joint_outcomes().unwrap()),
             Err("catalog and custody cover different history prefixes")
