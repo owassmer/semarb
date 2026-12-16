@@ -79,6 +79,7 @@ enum Change {
     Source(Key),
     Account(String, String),
     Origin(String),
+    Terms(String),
     Funding,
 }
 
@@ -111,7 +112,17 @@ impl View {
     pub fn changed_declarations_since(&self, first: u64) -> Option<impl Iterator<Item = &Key>> {
         Some(self.changes_since(first)?.filter_map(|change| match change {
             Change::Listing(key) | Change::Agreement(key) | Change::Source(key) => Some(key),
-            Change::Lifecycle(_) | Change::Account(..) | Change::Origin(_) | Change::Funding => None,
+            Change::Lifecycle(_) | Change::Account(..) | Change::Origin(_) | Change::Terms(_) | Change::Funding => None,
+        }))
+    }
+
+    /// A tender or maintenance update can affect executable orders without
+    /// changing the inherited clocks or conversion terms of a currency.
+    pub fn changed_contract_origins_since(&self, first: u64) -> Option<impl Iterator<Item = &String>> {
+        Some(self.changes_since(first)?.filter_map(|change| match change {
+            Change::Terms(origin) => Some(origin),
+            Change::Listing(_) | Change::Agreement(_) | Change::Source(_) | Change::Lifecycle(_)
+            | Change::Account(..) | Change::Origin(_) | Change::Funding => None,
         }))
     }
 
@@ -136,7 +147,7 @@ impl View {
                 Change::Account(origin, account) => {
                     changes.accounts.insert((origin.clone(), account.clone()));
                 }
-                Change::Origin(origin) => {
+                Change::Origin(origin) | Change::Terms(origin) => {
                     changes.origins.insert(origin.clone());
                 }
                 Change::Funding => changes.all_funding = true,
@@ -224,7 +235,7 @@ impl DepthEvents {
             | Event::OrderDispatched {
                 origin, account, ..
             } => Change::Account(origin.clone(), account.clone()),
-            Event::VenueTermDeclared(term) => Change::Origin(term.origin.clone()),
+            Event::VenueTermDeclared(term) => Change::Terms(term.origin.clone()),
             Event::Maintenance { origin, .. } | Event::RfqSignal { origin, .. } => {
                 Change::Origin(origin.clone())
             }
