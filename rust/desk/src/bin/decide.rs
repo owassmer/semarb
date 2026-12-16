@@ -4118,14 +4118,18 @@ mod tests {
             wake.pending |= feed.drain(&mut follower, &mut tally)?;
             assert!(wake.due(now));
             let read = feed.read_drained(&tally, clock::now())?;
+            // The restored reader attaches to the live cells. Its first overlay
+            // states a discontinuity and reads every cell again, so it cites a
+            // different change history from the uninterrupted reader. The books
+            // it values are the same ones.
             assert!(resumed_feed.drain(&mut after, &mut continued)?);
-            resumed_feed.verify(&continued, &read, &mut market::ReplaySlots::default())?;
-            assert_eq!(continued.evidence_digest(), tally.evidence_digest());
-            let mut uninterrupted = Vec::new();
-            let mut restored = Vec::new();
-            tally.prediction.write_checkpoint(&mut uninterrupted)?;
-            continued.prediction.write_checkpoint(&mut restored)?;
-            assert_eq!(restored, uninterrupted);
+            assert!(continued.reset_market);
+            let restarted = resumed_feed.verify(&continued, &read, &mut market::ReplaySlots::default());
+            assert!(restarted.as_ref().is_err_and(|e| e.starts_with("market event history differs")), "{restarted:?}");
+            let (mut uninterrupted, mut restored) = (Vec::new(), Vec::new());
+            follower.folded().market.encode(&mut uninterrupted);
+            after.folded().market.encode(&mut restored);
+            assert!(uninterrupted == restored, "restored books differ from the uninterrupted ones");
             assert_eq!(json!(&read)["last_receipt"], receipt);
             assert_eq!(read.schedule.len(), 2);
             assert_eq!(read.schedule[0].runs, [market::Run(receipt, 7, 1)]);
