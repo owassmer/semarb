@@ -77,8 +77,8 @@ pub(super) fn land(
     let from = carried.heads.next();
     let asked = Instant::now();
     let frontier = loop {
-        // Before both stores carry a checkpoint, neither proves a frontier past decide's own.
-        let past = match (covered(&catalog_dir)?, covered(&custody_dir)?) {
+        // Before both stores hold a checkpoint to open, neither proves a frontier past decide's own.
+        let past = match (openable(&catalog_dir)?, openable(&custody_dir)?) {
             (Some(catalog), Some(custody)) => Some(catalog.min(custody)).filter(|covered| *covered > from),
             (None, _) | (_, None) => None,
         };
@@ -159,16 +159,16 @@ pub(super) fn land(
     Ok((follower, crossed))
 }
 
-/// The frontier the store `dir` proves complete, from its newest carried checkpoint.
-fn covered(dir: &Path) -> Result<Option<u64>, String> {
-    ops::covered(dir).map_err(|e| format!("{}: {e:?}", dir.display()))
+/// The newest frontier the store `dir` proves complete and holds a checkpoint to open before.
+fn openable(dir: &Path) -> Result<Option<u64>, String> {
+    ops::openable(dir).map_err(|e| format!("{}: {e:?}", dir.display()))
 }
 
 /// One plane's history through `frontier`. Where that is the carried state's own frontier
 /// (`from`), the store's chain through the carried head must be the carried one: the store holds
-/// what decide followed, and it may take a moment to write the last of it. Past it, every
-/// stored step before the frontier is read, and a carried head the opening passes through must
-/// be the one the store links.
+/// what decide followed, though it may take a moment to write the last of it, and early in a
+/// recording a while to hold its first checkpoint. Past it, every stored step before the frontier
+/// is read, and a carried head the opening passes through must be the one the store links.
 fn open(
     dir: &Path,
     blobs: &BlobStore,
@@ -182,7 +182,9 @@ fn open(
         let asked = Instant::now();
         loop {
             match ops::open_at(dir, Some(blobs.clone()), at, Some(&carried.chain)) {
-                Ok(opened) => break opened,
+                Ok(Some(opened)) => break Some(opened),
+                Ok(None) if asked.elapsed() > STORES_STALLED => break None,
+                Ok(None) => thread::sleep(ASK_AGAIN),
                 Err(why) if asked.elapsed() > STORE_WRITING => {
                     return Err(format!("{} through the carried head at {at}: {why:?}", dir.display()))
                 }

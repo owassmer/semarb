@@ -1691,6 +1691,17 @@ pub fn covered(dir: &Path) -> Result<Option<u64>, RestoreError> {
     Ok(Some(checkpoint.mark.through))
 }
 
+/// The newest frontier the store `dir` can open a replica through ([`open_through`]): the one it
+/// proves complete ([`covered`]), where a full checkpoint precedes it to open from. `None` before
+/// the store's first full checkpoint, however far it carries: a checkpointer builds that one from
+/// the carried mark ([`advance`]), and until then there is nothing to open.
+pub fn openable(dir: &Path) -> Result<Option<u64>, RestoreError> {
+    let Some(frontier) = covered(dir)? else {
+        return Ok(None);
+    };
+    Ok(checkpoints(dir)?.iter().any(|(cut, _)| *cut < frontier).then_some(frontier))
+}
+
 /// The publisher's history through every receipt before `frontier`, from the store `dir`: its
 /// newest checkpoint before the frontier, carried through each stored step before it. Unlike
 /// [`open_at`], no step need sit just before the frontier, so two sparse planes open at one
