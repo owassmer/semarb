@@ -1361,23 +1361,31 @@ mod tests {
         observed.record(brti.clone(), last, &tick);
         assert!(observed.stale.contains(key));
         observed.settle();
-        let mut expected = Vec::new();
-        for series in observed.paths.keys() {
-            for closure in [Closure::StartClosedEndOpen, Closure::StartOpenEndClosed] {
-                let shape = Shape { end: "close".into(), seconds: 60, closure, trim: 0, running: None };
-                let mean = observed.statistic(series, (close, close), &shape).unwrap();
-                for places in [None, Some(2)] {
-                    if rounds_to(&mean, &value, places) {
-                        expected.push((series.clone(), (shape.clone(), places)));
+        let exhaustive = |observed: &Observed, reported: &Q| {
+            let mut expected = Vec::new();
+            for series in observed.paths.keys() {
+                for closure in [Closure::StartClosedEndOpen, Closure::StartOpenEndClosed] {
+                    let shape = Shape { end: "close".into(), seconds: 60, closure, trim: 0, running: None };
+                    let mean = observed.statistic(series, (close, close), &shape).unwrap();
+                    for places in [None, Some(2)] {
+                        if rounds_to(&mean, reported, places) {
+                            expected.push((series.clone(), (shape.clone(), places)));
+                        }
                     }
                 }
             }
-        }
+            expected
+        };
+        let expected = exhaustive(&observed, &value);
         assert_eq!(expected.len(), 1);
         assert_eq!(observed.groups[key].survivors(), expected);
         assert_eq!(observed.groups[key].trials(&brti, &expected[0].1.0), 1);
+        // Two other recorded series round to zero at this precision.
+        // A correction must restore those candidates and withdraw BRTI.
         observed.determined(&claim, &Q::zero(), 2);
-        assert!(observed.groups[key].survivors().is_empty());
+        let revised = exhaustive(&observed, &Q::zero());
+        assert!(!revised.is_empty() && revised.iter().all(|(series, _)| series != &brti));
+        assert_eq!(observed.groups[key].survivors(), revised);
     }
 
     #[test]
