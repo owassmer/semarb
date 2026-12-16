@@ -1475,8 +1475,13 @@ impl Scoped {
                 if indices.is_empty() {
                     visited += 1;
                     let retained = state.solicited.rows.remove(&key).or_else(|| prior.take(&key));
-                    reused += usize::from(retained.is_some());
-                    let courses = retained.unwrap_or_default();
+                    let courses = match retained {
+                        Some(courses) => {
+                            reused += 1;
+                            courses
+                        }
+                        None => Box::<books::Courses>::default(),
+                    };
                     let offered = live_books(
                         &mut rfq_resolver, bankroll, compiler, (&rfq.origin, &rfq.listing),
                         &courses, (&empty, &empty, &OnceLock::new()), (false, false), &now,
