@@ -3663,12 +3663,8 @@ fn handle_order(
                 let _ = pending.reply(false, "grant_not_prepared");
                 return;
             };
-            if (!is_cancel && prep.funding.is_none())
-                || prep.funding.as_ref().is_some_and(|proof| !proof.current())
-            {
-                let _ = pending.reply(false, "funding_changed_before_commit");
-                return;
-            }
+            // consume_live checks the current joint certificate under
+            // this same lock, including any expected reservation transfer.
             let consumed = current.consume_live(request, slot, clock::now().monotonic_ns);
             if let Err(reason) = consumed {
                 let _ = pending.reply(false, reason);

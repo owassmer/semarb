@@ -301,6 +301,11 @@ impl FundingRevision {
     pub fn on_invalidate(&self, dirty: &Arc<AtomicBool>) {
         self.0.on_invalidate(dirty);
     }
+
+    /// Weak, enqueue-only subscription. A stale proof signals immediately.
+    pub fn notify(&self, listener: &std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.0.notify(listener);
+    }
 }
 
 #[derive(Default)]

@@ -26,8 +26,10 @@ pub(super) struct Bindings {
     integrity: std::sync::OnceLock<Arc<DepthIntegrity>>,
 }
 
-#[derive(Default)]
-struct Listeners(Vec<Weak<AtomicBool>>);
+type Listener = dyn Fn() + Send + Sync;
+
+#[derive(Default, Clone)]
+struct Listeners(Vec<Weak<AtomicBool>>, Vec<Weak<Listener>>);
 
 impl Listeners {
     fn subscribe(&mut self, dirty: &Arc<AtomicBool>) {
@@ -38,7 +40,18 @@ impl Listeners {
         }
     }
 
+    fn notify(&mut self, listener: &Arc<Listener>) {
+        let weak = Arc::downgrade(listener);
+        self.1.retain(|item| item.strong_count() > 0);
+        if !self.1.iter().any(|item| item.ptr_eq(&weak)) {
+            self.1.push(weak);
+        }
+    }
+
     fn wake(&self) {
+        for listener in self.1.iter().filter_map(Weak::upgrade) {
+            listener();
+        }
         for dirty in self.0.iter().filter_map(Weak::upgrade) {
             dirty.store(true, Ordering::Release);
         }
@@ -67,6 +80,10 @@ impl DepthIntegrity {
         // or the failed exchange observes COMPLETE and we can proceed.
         self.state.compare_exchange(Self::GAP, Self::RETRY, Ordering::AcqRel, Ordering::Acquire)
             == Err(Self::COMPLETE)
+    }
+
+    pub(crate) fn notify(&self, listener: &Arc<Listener>) {
+        self.listeners.lock().expect("depth subscribers").notify(listener);
     }
 
     pub(crate) fn on_retry(&self, dirty: &Arc<AtomicBool>) {
@@ -99,11 +116,22 @@ impl Revision {
         listeners.subscribe(dirty);
     }
 
+    pub(super) fn notify(&self, listener: &Arc<Listener>) {
+        let mut listeners = self.listeners.lock().expect("revision subscribers");
+        if self.current() {
+            listeners.notify(listener);
+        } else {
+            drop(listeners);
+            listener();
+        }
+    }
+
     pub(super) fn invalidate(&self) {
         if !self.current.swap(false, Ordering::AcqRel) {
             return;
         }
-        self.listeners.lock().expect("revision subscribers").wake();
+        let listeners = std::mem::take(&mut *self.listeners.lock().expect("revision subscribers"));
+        listeners.wake();
     }
 }
 
@@ -142,6 +170,10 @@ pub struct CustodyBinding(Vec<Weak<Subscribers>>);
 pub struct CustodyValidity(Arc<Revision>);
 
 impl CustodyValidity {
+    pub(crate) fn notify(&self, listener: &Arc<Listener>) {
+        self.0.notify(listener);
+    }
+
     pub fn current(&self) -> bool {
         self.0.current()
     }
@@ -189,7 +221,8 @@ impl Bindings {
         } else if self.incomplete.remove(key) && self.incomplete.is_empty()
             && integrity.state.swap(DepthIntegrity::COMPLETE, Ordering::AcqRel) == DepthIntegrity::RETRY
         {
-            integrity.listeners.lock().expect("depth subscribers").wake();
+            let listeners = integrity.listeners.lock().expect("depth subscribers").clone();
+            listeners.wake();
         }
     }
 

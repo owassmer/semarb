@@ -5,7 +5,7 @@ use crate::decisions::grants::Shared;
 use exact::name::Agreement;
 use intake::execution::GrantReady;
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use view::encoding::{decode_all, GrantTrigger};
 use view::state::CustodyBinding;
 use view::Exercise;
@@ -37,6 +37,8 @@ pub(crate) struct Slot {
     pub(super) market: Arc<exercise::Market>,
     pub(super) wire: PreparedSubmission,
     pub(super) account: String,
+    notify: Notify,
+    pool: Option<Arc<Pool>>,
     authorization: Option<Authorization>,
     group: Arc<Group>,
 }
@@ -52,7 +54,7 @@ struct Right {
 /// Each right is replaced by its own WAL intent, then by the folded ledger.
 /// A venue rejection releases the intent and cannot rearm the spent right.
 #[derive(Default)]
-pub(crate) struct Rights(BTreeMap<(String, String), Vec<Right>>);
+pub(crate) struct Rights(BTreeMap<Owner, BTreeMap<String, Right>>, AtomicU64);
 
 impl Rights {
     pub(super) fn remaining<'a>(
@@ -65,8 +67,9 @@ impl Rights {
         now: u64,
     ) -> impl Iterator<Item = &'a PendingIntent> + Clone {
         view.funding_owners(origin, account)
-            .flat_map(|owner| self.0.get(owner).into_iter().flatten())
+            .flat_map(|owner| self.0.get(owner).into_iter().flat_map(BTreeMap::values))
             .filter(move |right| {
+                self.1.fetch_add(1, Ordering::Relaxed);
                 right.key.2 != client && right.group.valid.current() && now < right.group.expires
                     && view.submission_cut(&right.key).is_none()
                     && !overlay.iter().any(|wal| {
@@ -81,7 +84,7 @@ impl Rights {
         folded: &view::Folded,
         mut prepared: Vec<Option<Arc<Slot>>>,
         mut result: GrantReady,
-        dirty: &Arc<AtomicBool>,
+        changes: &Arc<Changes>,
     ) -> (Vec<Option<Arc<Slot>>>, GrantReady, Arc<Self>) {
         let view = &folded.view;
         result.through = view.cut_u64();
@@ -106,7 +109,7 @@ impl Rights {
                 failed.insert(column(slot), "duplicate_client_order_id".to_owned());
                 continue;
             }
-            rights.0.entry((key.0.clone(), key.1.clone())).or_default().push(Right {
+            rights.0.entry((key.0.clone(), key.1.clone())).or_default().insert(key.2.clone(), Right {
                 column: column(slot),
                 group: slot.group.clone(),
                 intent: PendingIntent {
@@ -121,7 +124,7 @@ impl Rights {
             });
         }
         for rows in rights.0.values_mut() {
-            rows.retain(|right| !failed.contains_key(&right.column));
+            rows.retain(|_, right| !failed.contains_key(&right.column));
         }
         let rights = Arc::new(rights);
         for slot in prepared.iter_mut().flatten() {
@@ -129,13 +132,13 @@ impl Rights {
                 continue;
             }
             let slot = Arc::get_mut(slot).expect("unpublished reservation");
-            if let Err(err) = slot.authorize(folded, &rights, dirty) {
+            if let Err(err) = slot.authorize(folded, &rights, false) {
                 failed.insert(column(slot), err.reason);
             }
         }
         let mut rights = Arc::into_inner(rights).expect("only temporary admission references");
         for rows in rights.0.values_mut() {
-            rows.retain(|right| !failed.contains_key(&right.column));
+            rows.retain(|_, right| !failed.contains_key(&right.column));
         }
         for member in &mut prepared {
             let Some(slot) = member else { continue };
@@ -144,25 +147,307 @@ impl Rights {
                 *member = None;
             }
         }
+        Pool::install(&mut prepared, changes, result.seq);
+        for slot in prepared.iter().flatten().filter(|slot| slot.pool.is_none()) {
+            if let Some(proof) = &slot.wire.funding {
+                proof.notify(&slot.notify);
+            }
+        }
         result.ready.retain(|id| !result.failed.contains_key(id));
         (prepared, result, Arc::new(rights))
+    }
+}
+
+type Notify = Arc<dyn Fn() + Send + Sync>;
+type Owner = (String, String);
+
+#[derive(Default)]
+pub(crate) struct Changes {
+    pending: std::sync::Mutex<Pending>,
+    pub(crate) work: Work,
+    profile: std::sync::OnceLock<bool>,
+    ready: AtomicBool,
+}
+
+#[derive(Default)]
+struct Pending {
+    pools: BTreeMap<(u64, usize), std::sync::Weak<Pool>>,
+    slots: BTreeSet<(u64, usize)>,
+}
+
+#[derive(Default)]
+pub(crate) struct Work {
+    pub(crate) visited: AtomicU64,
+    pub(crate) slots: AtomicU64,
+    pub(crate) invalidated: AtomicU64,
+    pub(crate) recomputed: AtomicU64,
+    pub(crate) unchanged: AtomicU64,
+    pub(crate) transferred: AtomicU64,
+}
+
+impl Changes {
+    fn report(&self, cut: u64, rights: Option<&Rights>) {
+        if *self.profile.get_or_init(|| std::env::var_os("SEMARB_DESK_PROFILE").is_some()) {
+            let work = &self.work;
+            let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
+            eprintln!("custody_work cut={cut} cumulative visited={} slots={} invalidated={} recomputed={} unchanged={} transferred={} publication_rights_visited={:?}",
+                count(&work.visited), count(&work.slots), count(&work.invalidated),
+                count(&work.recomputed), count(&work.unchanged), count(&work.transferred),
+                rights.map(|r| count(&r.1)));
+        }
+    }
+
+    fn slot(self: &Arc<Self>, seq: u64, index: usize) -> Notify {
+        let changes = Arc::downgrade(self);
+        Arc::new(move || {
+            if let Some(changes) = changes.upgrade() {
+                changes.pending.lock().expect("custody changes").slots.insert((seq, index));
+                changes.ready.store(true, Ordering::Release);
+            }
+        })
+    }
+
+    // Only subscribers named by the receipt are touched. A certified
+    // transfer does not acquire the publication lock or visit any sibling.
+    pub(crate) fn advance(&self, view: &View, delta: &view::Transition) {
+        if !self.ready.load(Ordering::Acquire) {
+            return;
+        }
+        let pools = std::mem::take(&mut self.pending.lock().expect("custody changes").pools);
+        for ((seq, _), weak) in pools {
+            let Some(pool) = weak.upgrade() else { continue };
+            self.work.visited.fetch_add(1, Ordering::Relaxed);
+            if pool.advance(view, delta) {
+                self.work.transferred.fetch_add(1, Ordering::Relaxed);
+                self.work.unchanged.fetch_add(1, Ordering::Relaxed);
+            } else {
+                let mut pending = self.pending.lock().expect("custody changes");
+                pending.slots.extend(pool.members.values().map(|member| (seq, member.index)));
+            }
+        }
+    }
+}
+
+struct Member {
+    index: usize,
+    debit: Q,
+    loss: Q,
+    listing: Agreement,
+    intent: view::OrderIntent,
+    quantity: Q,
+    limit: Q,
+}
+
+struct Pool {
+    owner: Owner,
+    asset: Asset,
+    members: BTreeMap<String, Member>,
+    notify: Notify,
+    state: std::sync::Mutex<Coverage>,
+}
+
+struct Coverage {
+    proof: view::state::FundingRevision,
+    remaining: Q,
+    folded: BTreeSet<String>,
+}
+
+impl Pool {
+    fn install(slots: &mut [Option<Arc<Slot>>], changes: &Arc<Changes>, seq: u64) {
+        let mut components = BTreeMap::<Owner, Vec<usize>>::new();
+        for (i, slot) in slots.iter().enumerate() {
+            if let Some(slot) = slot {
+                components.entry((slot.wire.origin.clone(), slot.account.clone())).or_default().push(i);
+            }
+        }
+        for (owner, indices) in components {
+            let first = indices[0];
+            let start = slots[first].as_ref().expect("bound slot");
+            let Some(proof) = start.wire.funding.clone() else { continue };
+            let asset = Asset::of(Scoped::of(b"asset", start.wire.asset.as_bytes()));
+            let mut remaining = Q::zero();
+            let members = indices.iter().map(|&index| {
+                let slot = slots[index].as_ref()?;
+                let wire = &slot.wire;
+                let decoded = &wire.decoded.as_ref()?.0;
+                // Closing inventory and bilateral claims carry independent
+                // obligations. Never infer either from a cash transfer.
+                if slot.authorization.as_ref()?.owners.len() != 1 || decoded.reduce_only
+                    || wire.asset != start.wire.asset {
+                    return None;
+                }
+                let template = slot.template.lock().expect("unpublished template");
+                let Act::Enter { listing, intent, quantity, limit, .. } = &template.request.act else { return None };
+                remaining = remaining.add(&wire.prepared.debit);
+                Some((wire.client_order_id.clone(), Member {
+                    index, debit: wire.prepared.debit.clone(), loss: wire.prepared.loss.clone(),
+                    listing: listing.clone(), intent: *intent, quantity: quantity.clone(), limit: limit.clone(),
+                }))
+            }).collect::<Option<BTreeMap<_, _>>>();
+            let Some(members) = members else { continue };
+            let target = Arc::downgrade(changes);
+            let pool = Arc::new_cyclic(|weak: &std::sync::Weak<Pool>| {
+                let weak = weak.clone();
+                let notify: Notify = Arc::new(move || {
+                    if let Some(changes) = target.upgrade() {
+                        changes.pending.lock().expect("custody changes").pools.insert((seq, first), weak.clone());
+                        changes.ready.store(true, Ordering::Release);
+                    }
+                });
+                proof.notify(&notify);
+                Pool { owner, asset, members, notify,
+                    state: std::sync::Mutex::new(Coverage { proof, remaining, folded: BTreeSet::new() }) }
+            });
+            for index in indices {
+                let slot = Arc::get_mut(slots[index].as_mut().expect("bound slot")).expect("private slot");
+                slot.pool = Some(pool.clone());
+            }
+        }
+    }
+
+    fn advance(&self, view: &View, delta: &view::Transition) -> bool {
+        use view::{Event, Op};
+        let (origin, account) = &self.owner;
+        let mut key = None;
+        let mut submitted = false;
+        for op in &delta.ops {
+            let next = match op {
+                Op::Apply { event, .. } => match event {
+                    Event::OrderSubmitted { origin, account, client_order_id, .. } => {
+                        submitted = true;
+                        (origin, account, client_order_id)
+                    }
+                    Event::OrderDispatched { origin, account, client_order_id,
+                        outcome: view::event::DispatchOutcome::Accepted, .. } =>
+                        (origin, account, client_order_id),
+                    Event::OrderState { origin, account, client_order_id, order_id, asset,
+                        terminal: false, filled: Some(filled), .. } if filled.is_zero() && asset == &self.asset => {
+                        let Some(member) = self.members.get(client_order_id) else { return false };
+                        let Some(order) = view.account(origin, account, asset).and_then(|a| a.orders.get(order_id))
+                            else { return false };
+                        if order.client_order_id != *client_order_id || order.listing != member.listing
+                            || order.intent != member.intent || order.qty != member.quantity || order.limit != member.limit
+                            || order.terminal || !order.filled.as_ref().is_some_and(Q::is_zero) { return false }
+                        (origin, account, client_order_id)
+                    }
+                    Event::ListingDeclared { .. }
+                    | Event::AgreementTerms { .. }
+                    | Event::AccountTerms { .. }
+                    | Event::AccountLifecycle { .. }
+                    | Event::VenueTermDeclared(_)
+                    | Event::BookSnapshot { .. }
+                    | Event::BookUpdates { .. }
+                    | Event::TradePrint { .. }
+                    | Event::RfqSignal { .. }
+                    | Event::Determination { .. }
+                    | Event::SettlementFinalized { .. }
+                    | Event::StreamTick { .. }
+                    | Event::OfficialRelease { .. }
+                    | Event::LifecycleSignal { .. }
+                    | Event::ClockReading { .. }
+                    | Event::BalanceAttested { .. }
+                    | Event::PositionAttested { .. }
+                    | Event::CashPosting { .. }
+                    | Event::AccountEvidence { .. }
+                    | Event::PositionEvidence { .. }
+                    | Event::Fill { .. }
+                    | Event::OrderState { .. }
+                    | Event::SourceServed { .. }
+                    | Event::AccountSourceServed { .. }
+                    | Event::SourceUnavailable { .. }
+                    | Event::Maintenance { .. }
+                    | Event::WordStated { .. }
+                    | Event::OrderDispatched { .. }
+                    | Event::ForecastIssued { .. } => return false,
+                },
+                Op::OrderEntered { key, listing, quantity, limit, intent, .. } => {
+                    let Some(member) = self.members.get(&key.2) else { return false };
+                    if listing.as_ref() != Some(&member.listing) || *quantity != member.quantity
+                        || *limit != member.limit || *intent != member.intent { return false }
+                    (&key.0, &key.1, &key.2)
+                }
+                Op::LiquidityReservation { key, reservation, .. } if reservation.solicitation.is_none() =>
+                    (&key.0, &key.1, &key.2),
+                Op::Advance | Op::Observation(_) => continue,
+                Op::RetireSubscription { .. }
+                    | Op::RetireStreamBooks { .. }
+                    | Op::RetireSessionBooks
+                    | Op::DesignateAccount { .. }
+                    | Op::DecisionReceipt { .. }
+                    | Op::LiquidityReservation { .. }
+                    | Op::BindEntry { .. }
+                    | Op::RetireKeeperStream { .. }
+                    | Op::KeeperDelivery(_)
+                    | Op::HistoryRevision { .. }
+                    | Op::PinListing { .. }
+                    | Op::OpenSet { .. } => return false,
+            };
+            if next.0 != origin || next.1 != account || key.is_some_and(|old| old != next.2) {
+                return false;
+            }
+            key = Some(next.2);
+        }
+        let Some(id) = key else { return false };
+        let Some(member) = self.members.get(id) else { return false };
+        let k = (origin.clone(), account.clone(), id.clone());
+        let Some(held) = view.open_reserves().get(&k) else { return false };
+        if held.asset != self.asset || held.worst_debit != member.debit || held.original_debit != member.debit
+            || held.worst_loss != member.loss || held.listing.as_ref() != Some(&member.listing)
+            || held.order_intent != Some(member.intent) || held.terminal_filled_cut.is_some()
+            || !view.liquidity_reservations().contains_key(&k) { return false }
+        let (remaining, already) = {
+            let state = self.state.lock().expect("coverage");
+            (state.remaining.clone(), state.folded.contains(id))
+        };
+        if submitted == already || submitted && view.submission_cut(&k) != Some(delta.cut) {
+            return false;
+        }
+        let remaining = if submitted { remaining.sub(&member.debit) } else { remaining };
+        if !matches!(view.check_funded(origin, account, &self.asset, &remaining), Funded::Admits { .. })
+            || view.check_account_fills(origin, account).is_err() { return false }
+        let Some(proof) = view.funding_revision(origin, account) else { return false };
+        proof.notify(&self.notify);
+        let mut state = self.state.lock().expect("coverage");
+        state.proof = proof;
+        state.remaining = remaining;
+        if submitted {
+            state.folded.insert(id.clone());
+        }
+        true
     }
 }
 
 /// Run on custody after invalidation, before answering reads. Only the
 /// same unspent slot may receive a new proof. Keep its original trigger,
 /// grant identity and expiry. Return false only to request a lock retry.
-pub(crate) fn reconcile(folded: &view::Folded, grants: &Shared, dirty: &Arc<AtomicBool>) -> bool {
+pub(crate) fn reconcile(folded: &view::Folded, grants: &Shared, changes: &Changes) -> bool {
+    if !changes.ready.swap(false, Ordering::AcqRel) {
+        return true;
+    }
     let (rights, slots) = {
-        let Ok(active) = grants.try_lock() else { return false };
+        let mut pending = changes.pending.lock().expect("custody changes");
+        if pending.slots.is_empty() {
+            drop(pending);
+            changes.report(folded.view.cut_u64(), None);
+            return true;
+        }
+        let Ok(active) = grants.try_lock() else {
+            changes.ready.store(true, Ordering::Release);
+            return false;
+        };
+        let indices = std::mem::take(&mut pending.slots);
         let Some(rights) = active.rights.as_ref() else { return true };
-        let slots = active.prepared.iter().enumerate().filter_map(|(i, slot)| {
-            let slot = slot.as_ref()?;
-            active.unspent(i).then(|| (i, Arc::clone(slot)))
+        let slots = indices.into_iter().filter_map(|(seq, i)| {
+            if active.seq != Some(seq) || !active.unspent(i) { return None }
+            let slot = active.prepared.get(i)?.as_ref()?;
+            Some((i, Arc::clone(slot)))
         }).collect::<Vec<_>>();
         (Arc::clone(rights), slots)
     };
+    let mut retry = false;
     for (i, old) in slots {
+        changes.work.visited.fetch_add(1, Ordering::Relaxed);
+        changes.work.slots.fetch_add(1, Ordering::Relaxed);
         if old.group.check().is_err() || old.check().is_ok() {
             continue;
         }
@@ -177,25 +462,33 @@ pub(crate) fn reconcile(folded: &view::Folded, grants: &Shared, dirty: &Arc<Atom
             wire: old.wire.clone(),
             account: old.account.clone(),
             group: Arc::clone(&old.group),
+            notify: Arc::clone(&old.notify),
+            pool: None,
             authorization: None,
         };
-        if next.authorize(folded, &rights, dirty).is_err() || next.check().is_err() {
+        changes.work.recomputed.fetch_add(1, Ordering::Relaxed);
+        if next.authorize(folded, &rights, true).is_err() || next.check().is_err() {
+            changes.work.invalidated.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        let Ok(mut active) = grants.try_lock() else { return false };
+        let Ok(mut active) = grants.try_lock() else {
+            (old.notify)();
+            retry = true;
+            continue;
+        };
         if active.unspent(i)
             && active.prepared[i].as_ref().is_some_and(|slot| Arc::ptr_eq(slot, &old))
         {
             if active.last_direct_intent.is_some_and(|seq| seq.0 >= folded.view.cut_u64()) {
-                // This durable intent will wake the lane, even if it belongs
-                // to a different pool and never touches this proof again.
-                dirty.store(true, std::sync::atomic::Ordering::Release);
-                return true;
+                (old.notify)();
+                continue;
             }
+            changes.work.unchanged.fetch_add(1, Ordering::Relaxed);
             active.prepared[i] = Some(Arc::new(next));
         }
     }
-    true
+    changes.report(folded.view.cut_u64(), Some(&rights));
+    !retry
 }
 
 struct Evidence {
@@ -214,7 +507,7 @@ struct Authorization {
 }
 
 impl Slot {
-    fn authorize(&mut self, folded: &view::Folded, rights: &Arc<Rights>, dirty: &Arc<AtomicBool>) -> Result<(), Refusal> {
+    fn authorize(&mut self, folded: &view::Folded, rights: &Arc<Rights>, renewing: bool) -> Result<(), Refusal> {
         self.group.check().map_err(Refusal::reply)?;
         if let Some((origin, key)) = &self.pin {
             if folded.view.held_pin(key).is_none_or(|pin| pin.origin != *origin)
@@ -229,8 +522,8 @@ impl Slot {
         local.wall_ns = stamp.wall_ns;
         local.monotonic_ns = stamp.monotonic_ns;
         self.wire.funding = folded.view.funding_revision(&wire.origin, &self.account);
-        if let Some(proof) = &self.wire.funding {
-            proof.on_invalidate(dirty);
+        if let Some(proof) = self.wire.funding.as_ref().filter(|_| renewing) {
+            proof.notify(&self.notify);
         }
         let mut book = None;
         let admission = check_admission(folded, &[], &wire, &local, None,
@@ -243,7 +536,7 @@ impl Slot {
             return Err(Refusal::reply("balance_unproven"));
         }
         if let Some(depth) = &book {
-            depth.on_invalidate(dirty);
+            depth.notify(&self.notify);
         }
         let mut addresses = BTreeMap::new();
         if self.cancel && matches!(admission.endpoint.transport, OrderTransport::TwsProto) {
@@ -256,6 +549,44 @@ impl Slot {
             admission, book, owners, addresses,
         });
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn compare_cold(&self, folded: &view::Folded, rights: Arc<Rights>) {
+        let mut wire = self.wire.clone();
+        let mut local = self.local.clone();
+        let stamp = clock::now();
+        local.monotonic_ns = stamp.monotonic_ns;
+        local.wall_ns = stamp.wall_ns;
+        wire.rights = Some(Arc::clone(&rights));
+        let mut exercise = self.template.lock().unwrap().clone();
+        Arc::make_mut(&mut exercise).request.deadline_monotonic_ns = wire.deadline_monotonic_ns;
+        let cold = |pending: &[PendingIntent]| {
+            check_admission(folded, pending, &wire, &local, None, Some(&mut None))
+        };
+        let live = |pending: &[PendingIntent]| {
+            self.activate(&exercise, Arc::clone(&rights), pending, folded.view.cut_u64(), &local, None)
+        };
+        let cut = folded.view.cut_u64();
+        let expected = cold(&[]).unwrap();
+        let (_, actual) = live(&[]).unwrap();
+        assert_eq!(expected.account, actual.account);
+        assert_eq!(expected.host, actual.host);
+        assert_eq!(expected.cut, actual.cut);
+        assert_eq!(expected.asset, actual.asset);
+        assert!(expected.effective_debit == actual.effective_debit && expected.position == actual.position);
+        // A direct WAL debit is outside the publication and cannot use
+        // the proof even if its owner and listing match a reserved order.
+        let asset = Asset::of(Scoped::of(b"asset", wire.asset.as_bytes()));
+        let held = folded.view.account(&wire.origin, &self.account, &asset).unwrap();
+        let pending = [PendingIntent {
+            seq: cut, origin: wire.origin.clone(), account: self.account.clone(),
+            client_order_id: "interleaved-direct".into(), asset,
+            worst_debit: held.attested_available.clone().unwrap(), listing_code: actual.listing_code,
+            position: None, liquidity: None, released: false, acted: false,
+        }];
+        assert!(matches!(cold(&pending), Err(err) if err.reason == "insufficient_buying_power"));
+        assert!(matches!(live(&pending), Err(err) if err.reason == "unreserved_commitment"));
     }
 
     pub(super) fn activate(
@@ -296,11 +627,12 @@ impl Slot {
             }
             // The publication already charged each sibling. Any other debit
             // against this collateral component supersedes the proof.
-            if proof.owners.contains(&owner) && !rights.0.get(&owner).is_some_and(|rows| {
-                rows.iter().any(|r| r.key.2 == intent.client_order_id
-                    && r.intent.asset == intent.asset && r.intent.worst_debit == intent.worst_debit
-                    && r.intent.listing_code == intent.listing_code && r.intent.position == intent.position)
-            }) {
+            if proof.owners.contains(&owner) && !rights.0.get(&owner)
+                .and_then(|rows| rows.get(&intent.client_order_id)).is_some_and(|r| {
+                    rights.1.fetch_add(1, Ordering::Relaxed);
+                    r.intent.asset == intent.asset && r.intent.worst_debit == intent.worst_debit
+                        && r.intent.listing_code == intent.listing_code && r.intent.position == intent.position
+                }) {
                 return Err(Refusal::reply("unreserved_commitment"));
             }
             if let Some(reservation) = &intent.liquidity {
@@ -383,7 +715,11 @@ impl Slot {
 
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         self.group.check()?;
-        if self.wire.funding.as_ref().is_some_and(|proof| !proof.current()) {
+        let funded = match &self.pool {
+            Some(pool) => pool.state.try_lock().map_err(|_| "reservation_advancing")?.proof.current(),
+            None => self.wire.funding.as_ref().is_none_or(view::state::FundingRevision::current),
+        };
+        if !funded {
             return Err("funding_changed_before_commit");
         }
         if let Some(book) = self.authorization.as_ref().and_then(|proof| proof.book.as_ref()) {
@@ -656,6 +992,8 @@ impl Context {
                 wire.grant = Some(Arc::new(GrantBytes::prepare(&template)));
                 let slot = Arc::new(Slot {
                     identity,
+                    notify: self.ledger.changes.slot(seq, i),
+                    pool: None,
                     authorization: None,
                     receipts: std::sync::Mutex::new(std::collections::HashSet::with_capacity(template.reads.len())),
                     local,
@@ -673,9 +1011,9 @@ impl Context {
         }
         // Only complete, market-bound alternatives enter the joint funding
         // check. The closure reads every predecessor intent durable at entry.
-        let dirty = Arc::clone(&self.ledger.dirty);
+        let changes = Arc::clone(&self.ledger.changes);
         let (prepared, result, rights) = self.ledger.now(move |folded| {
-            Rights::bind(folded, prepared, result, &dirty)
+            Rights::bind(folded, prepared, result, &changes)
         }).map_err(|_| "custody_ledger_ended")?;
         let mut current = grants.lock().map_err(|_| "decision_publication_lost")?;
         if !Arc::ptr_eq(&current.unprepared(seq)?, &bindings) {
@@ -708,7 +1046,7 @@ pub(super) fn check_residual_handoff(view: &View, overlay: &[PendingIntent], now
             prepared_at: 0,
             until: None,
         });
-        rights.0.entry((key.0.clone(), key.1.clone())).or_default().push(Right {
+        rights.0.entry((key.0.clone(), key.1.clone())).or_default().insert(key.2.clone(), Right {
             key, column: u64::try_from(i).unwrap(), group, intent: intent.clone(),
         });
     }

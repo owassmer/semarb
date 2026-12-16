@@ -361,7 +361,7 @@ struct Started {
 #[derive(Clone)]
 pub struct Ledger {
     pub(crate) reservations: Arc<OnceLock<crate::decisions::grants::Shared>>,
-    pub(crate) dirty: Arc<AtomicBool>,
+    pub(crate) changes: Arc<crate::orders::prepare::Changes>,
     pub(crate) demand: Arc<OnceLock<mpsc::Sender<crate::feeds::Demand>>>,
     reads: mpsc::Sender<Read>,
     nudge: Nudge,
@@ -876,7 +876,7 @@ fn launch(
     };
     let ledger = Ledger {
         reservations: Arc::default(),
-        dirty: Arc::default(),
+        changes: Arc::default(),
         demand: Arc::new(OnceLock::new()),
         reads,
         nudge: tap.nudger(),
@@ -986,14 +986,8 @@ fn follow_custody(
     let answer_custody = |waiting: &mut Vec<Read>, publisher: &Publisher| {
         retry.set(false);
         // Only a dependency change schedules a proof refresh.
-        if ledger.dirty.swap(false, Ordering::AcqRel) {
-            if let Some(grants) = ledger.reservations.get() {
-                if !crate::orders::prepare::reconcile(publisher.folded(), grants, &ledger.dirty) {
-                    // Coalesce contention into the next wake, even on a quiet tape.
-                    ledger.dirty.store(true, Ordering::Release);
-                    retry.set(true);
-                }
-            }
+        if let Some(grants) = ledger.reservations.get() {
+            retry.set(!crate::orders::prepare::reconcile(publisher.folded(), grants, &ledger.changes));
         }
         let taken = publisher.taken();
         if waiting.iter().all(|read| read.through > taken) {
@@ -1041,6 +1035,7 @@ fn follow_custody(
         if let Some(origins) = &mut origins {
             origins.apply_custody(publisher.view(), &published.step.transition);
         }
+        ledger.changes.advance(publisher.view(), &published.step.transition);
         undecoded
             .lock()
             .expect("undecoded poisoned")

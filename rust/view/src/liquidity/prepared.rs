@@ -207,6 +207,12 @@ impl PreparedBook {
         self.validity.on_invalidate(dirty);
     }
 
+    /// Weak, enqueue-only subscription. A stale proof signals immediately.
+    pub fn notify(&self, listener: &std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.integrity.notify(listener);
+        self.validity.notify(listener);
+    }
+
     pub fn valid_at(&self, at: &UtcInstant) -> bool {
         self.current() && at.starts_at_or_after(&self.from)
             && self.until.as_ref().is_none_or(|until| at.strictly_before(until))

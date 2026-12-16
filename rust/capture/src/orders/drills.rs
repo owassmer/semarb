@@ -4472,7 +4472,10 @@ mod plane1_custody_drills {
                 "submission refused: grant_witness_changed"
             );
         }
-        let original = publication.grants.lock().unwrap().slot(seq.0, 3).unwrap().clone();
+        let (original, rights) = {
+            let current = publication.grants.lock().unwrap();
+            (current.slot(seq.0, 3).unwrap().clone(), current.rights.clone().unwrap())
+        };
         let (entered, frozen) = mpsc::channel();
         let (resume, paused) = mpsc::channel();
         let blocked = ledger.ask(tape::record::Seq(0), move |_| {
@@ -4511,25 +4514,19 @@ mod plane1_custody_drills {
             }).unwrap();
             assert!(reached.recv_timeout(Duration::from_secs(5)).expect("ACK fold starved") >= through.0);
             assert!(read.wait().unwrap());
-            if let Some(guard) = held {
-                assert!(Arc::ptr_eq(&original, guard.slot(seq.0, 3).unwrap()));
-                assert!(original.check().is_err());
-                drop(guard);
-                // No ledger read or publication to wake custody after unlocking.
-                let until = Instant::now() + Duration::from_secs(5);
-                loop {
-                    thread::yield_now();
-                    let current = publication.grants.lock().unwrap();
-                    if !Arc::ptr_eq(&original, current.slot(seq.0, 3).unwrap()) {
-                        break;
-                    }
-                    assert!(Instant::now() < until, "no retry after grant lock contention");
-                }
-            }
+            let work = &ledger.changes.work;
+            let count = |n: &std::sync::atomic::AtomicU64| n.load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!("reservation visited={} slots={} invalidated={} recomputed={} unchanged={} transferred={}",
+                count(&work.visited), count(&work.slots), count(&work.invalidated),
+                count(&work.recomputed), count(&work.unchanged), count(&work.transferred));
+            original.check().expect("same reservation survives intent and ACK even under contention");
+            drop(held);
             let refreshed = publication.grants.lock().unwrap().slot(seq.0, 3).unwrap().clone();
-            assert!(!Arc::ptr_eq(&original, &refreshed), "first debit must revise this shared pool");
-            assert!(original.check().is_err());
-            refreshed.check().expect("remaining sibling is independently funded");
+            assert!(Arc::ptr_eq(&original, &refreshed));
+            assert_eq!(count(&work.transferred), 3);
+            assert_eq!(count(&work.slots), 0);
+            assert_eq!(count(&work.recomputed), 0);
+            ledger.committed(move |f| refreshed.compare_cold(f, rights)).unwrap();
             rest();
         } else {
             // No custody progress and no venue response before the second exercise.
