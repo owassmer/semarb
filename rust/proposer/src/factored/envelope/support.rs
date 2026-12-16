@@ -154,6 +154,53 @@ pub(super) fn restrict_prices(d: &FactoredDomain, hold: &[Q], units: &[Q], multi
     }
 }
 
+// Propose a subset of a discrete trial. The sign-dependent slopes
+// charge each loss at the low-wealth endpoint, each gain at the high
+// endpoint. These scores never replace joint funding or certification.
+pub(super) fn profitable_subset(
+    d: &FactoredDomain, held: &[Q], units: &[Q], dual: &FactoredDual, lo: &Q, hi: &Q,
+) -> Result<Option<(Vec<Q>, FactoredDual)>> {
+    let mut candidate = units.to_vec();
+    let mut priced = dual.clone();
+    // Join every appearance of a column, even across separate scopes.
+    // This trial is projected. The original signed funding rows are
+    // checked together on the restored proposal before publication.
+    let incidence = SparseMatrix { rows: 0, columns: d.columns, coefficients: Vec::new() };
+    for group in components(d, Some(&incidence)) {
+        check_deadline()?;
+        if !group.scopes.iter().any(|&s| d.scopes[s].legs.iter().any(|leg| {
+            units[leg.column] != held[leg.column]
+        })) {
+            continue;
+        }
+        let mut local = group.domain(d);
+        local.free_wealth = Q::zero();
+        for (scope, &s) in local.scopes.iter_mut().zip(&group.scopes) {
+            for (leg, origin) in scope.legs.iter_mut().zip(&d.scopes[s].legs) {
+                let delta = units[origin.column].sub(&held[origin.column]);
+                for cash in &mut leg.cash {
+                    let payoff = cash.mul(&delta);
+                    *cash = q_div(&payoff, if payoff.is_negative() { lo } else { hi })?;
+                }
+            }
+        }
+        let prices: Vec<_> = group.rows.iter().map(|&r| dual.rows[r].clone()).collect();
+        let credit = q_dot(&prices, &local.bounds)?;
+        let score = exact::factored::secant_minimum(&local, &credit, &Q::one(), &[Q::one()], &prices);
+        if !score.is_positive() {
+            for s in group.scopes {
+                for leg in &d.scopes[s].legs {
+                    candidate[leg.column] = held[leg.column].clone();
+                }
+            }
+            for row in group.rows {
+                priced.rows[row] = Q::zero();
+            }
+        }
+    }
+    Ok((candidate != units && candidate != held).then_some((candidate, priced)))
+}
+
 impl Component {
     fn domain(&self, d: &FactoredDomain) -> FactoredDomain {
         let row = |r| {

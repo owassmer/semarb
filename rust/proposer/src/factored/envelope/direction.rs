@@ -631,7 +631,7 @@ fn certify(
             if knots.len() == 1 {
                 knots.push(hi.add(&hi));
             }
-            let mut dual = FactoredDual {
+            let dual = FactoredDual {
                 normalization: Q::zero(),
                 rows: multipliers
                     .iter()
@@ -652,78 +652,84 @@ fn certify(
                 breakpoints: knots,
                 log_terms: terms,
             };
-            loop {
-                check_deadline()?;
-                if profile {
-                    eprintln!("certifying pieces={} scopes={} log_terms={terms} seconds={}", dual.breakpoints.len() - 1, domain.scopes.len(), start.elapsed().as_secs_f64());
-                }
-                let gain = verdict_to_result(same_law_lower(domain, &units, held, &dual))?;
-                trial_index += 1;
-                if profile {
-                    eprintln!("certified trial={trial_index} positive={} seconds={}", gain.is_positive(), start.elapsed().as_secs_f64());
-                }
-                if gain.is_positive() {
-                    // A positive gain may fail the current funding rows.
-                    // Another cut must reconsider that candidate.
-                    can_resume = false;
-                    let restored;
-                    let proposed = if let Some(t) = &trial {
-                        check_deadline()?;
-                        restored = t.columns.restore(&units);
-                        dual.rows = t.rows.restore(&dual.rows);
-                        let checked = verdict_to_result(same_law_lower(d, &restored, hold, &dual))?;
-                        if gain != checked {
-                            return Err(invalid("direction support changed the joint comparison"));
+            let subset = support::profitable_subset(domain, held, &units, &dual, &lo, &hi)?;
+            if profile && subset.is_some() {
+                eprintln!("direction_subset full_columns={} trial={trial_index}", domain.columns);
+            }
+            for (units, mut dual) in subset.into_iter().chain(std::iter::once((units.clone(), dual))) {
+                loop {
+                    check_deadline()?;
+                    if profile {
+                        eprintln!("certifying pieces={} scopes={} log_terms={terms} seconds={}", dual.breakpoints.len() - 1, domain.scopes.len(), start.elapsed().as_secs_f64());
+                    }
+                    let gain = verdict_to_result(same_law_lower(domain, &units, held, &dual))?;
+                    trial_index += 1;
+                    if profile {
+                        eprintln!("certified trial={trial_index} positive={} seconds={}", gain.is_positive(), start.elapsed().as_secs_f64());
+                    }
+                    if gain.is_positive() {
+                        // A positive gain may fail the current funding rows.
+                        // Another cut must reconsider that candidate.
+                        can_resume = false;
+                        let restored;
+                        let proposed = if let Some(t) = &trial {
+                            check_deadline()?;
+                            restored = t.columns.restore(&units);
+                            dual.rows = t.rows.restore(&dual.rows);
+                            let checked = verdict_to_result(same_law_lower(d, &restored, hold, &dual))?;
+                            if gain != checked {
+                                return Err(invalid("direction support changed the joint comparison"));
+                            }
+                            &restored
+                        } else {
+                            &units
+                        };
+                        // Rounding coupled quantities can break a funding row.
+                        // Shrink the joint candidate before trying another face.
+                        let Ok(primal) = hold_point(p, proposed) else {
+                            break;
+                        };
+                        verdict_to_result(check_sparse_primal(
+                            &p.portfolio_a,
+                            &p.portfolio_b,
+                            &primal,
+                        ))?;
+                        let held = baseline(d, hold, terms, law.clone())?;
+                        let (prices, bound) = upper_tangent(p, hold, upper, law)?;
+                        if q_lt(&bound, &gain) {
+                            return Err(invalid("portfolio tangent below checked gain"));
                         }
-                        &restored
-                    } else {
-                        &units
-                    };
-                    // Rounding coupled quantities can break a funding row.
-                    // Shrink the joint candidate before trying another face.
-                    let Ok(primal) = hold_point(p, proposed) else {
+                        let worst = absolute(d, proposed, dual, law.points.clone(), law.masses.clone())?;
+                        return Ok(Some((
+                            held,
+                            Allocation {
+                                units: proposed.clone(),
+                                worst,
+                                gain,
+                                upper: bound,
+                                prices,
+                                rounds: 1,
+                                generated: law.points.len(),
+                            },
+                        )));
+                    }
+                    let mut refined = Vec::new();
+                    for pair in dual.breakpoints.windows(2) {
+                        refined.push(pair[0].clone());
+                        if q_lt(&pair[0], &held_low) || q_lt(&held_high, &pair[1]) {
+                            continue;
+                        }
+                        let width = q_div(&pair[1].sub(&pair[0]), &pair[0])?;
+                        if q_lt(&target, &width.mul(&width)) {
+                            refined.push(q_div(&pair[0].add(&pair[1]), &two)?);
+                        }
+                    }
+                    refined.push(hi.clone());
+                    if refined.len() == dual.breakpoints.len() {
                         break;
-                    };
-                    verdict_to_result(check_sparse_primal(
-                        &p.portfolio_a,
-                        &p.portfolio_b,
-                        &primal,
-                    ))?;
-                    let held = baseline(d, hold, terms, law.clone())?;
-                    let (prices, bound) = upper_tangent(p, hold, upper, law)?;
-                    if q_lt(&bound, &gain) {
-                        return Err(invalid("portfolio tangent below checked gain"));
                     }
-                    let worst = absolute(d, proposed, dual, law.points.clone(), law.masses.clone())?;
-                    return Ok(Some((
-                        held,
-                        Allocation {
-                            units: proposed.clone(),
-                            worst,
-                            gain,
-                            upper: bound,
-                            prices,
-                            rounds: 1,
-                            generated: law.points.len(),
-                        },
-                    )));
+                    dual.breakpoints = refined;
                 }
-                let mut refined = Vec::new();
-                for pair in dual.breakpoints.windows(2) {
-                    refined.push(pair[0].clone());
-                    if q_lt(&pair[0], &held_low) || q_lt(&held_high, &pair[1]) {
-                        continue;
-                    }
-                    let width = q_div(&pair[1].sub(&pair[0]), &pair[0])?;
-                    if q_lt(&target, &width.mul(&width)) {
-                        refined.push(q_div(&pair[0].add(&pair[1]), &two)?);
-                    }
-                }
-                refined.push(hi.clone());
-                if refined.len() == dual.breakpoints.len() {
-                    break;
-                }
-                dual.breakpoints = refined;
             }
         }
         // Scale the entire joint proposal, including its evidence prices.
@@ -804,5 +810,42 @@ mod tests {
             &dual,
         )).unwrap();
         assert!(sparse == full);
+    }
+
+    #[test]
+    fn publication_screen_retains_joint_rows_and_rejects_an_unprofitable_component() {
+        let scope = |column, payoff| FactoredScope {
+            worlds: 1,
+            base: vec![Q::zero()],
+            continuation: vec![Q::zero()],
+            legs: vec![FactoredLeg { column, cash: vec![payoff] }],
+            terms: vec![FactoredTerm {
+                row: column, world: 0, legs: vec![0], coefficient: Q::one(),
+            }],
+        };
+        let mut domain = FactoredDomain {
+            columns: 2, bounds: vec![Q::one(); 2],
+            free_wealth: Q::from_u64(10), atoms: vec![],
+            scopes: vec![scope(0, Q::one()), scope(1, Q::one().neg())],
+        };
+        let dual = FactoredDual {
+            normalization: Q::zero(),
+            rows: vec![crate::qmath::q_ratio_u64(1, 11).unwrap(); 2],
+            breakpoints: vec![Q::from_u64(9), Q::from_u64(10), Q::from_u64(11)],
+            log_terms: 8,
+        };
+        let held = vec![Q::zero(); 2];
+        let units = vec![Q::one(); 2];
+        let propose = |d: &FactoredDomain| support::profitable_subset(
+            d, &held, &units, &dual, &Q::from_u64(9), &Q::from_u64(11),
+        ).unwrap();
+        let (subset, prices) = propose(&domain).unwrap();
+        assert!(subset == [Q::one(), Q::zero()] && prices.rows[1].is_zero());
+        let gain = verdict_to_result(same_law_lower(&domain, &subset, &held, &prices)).unwrap();
+        assert!(gain.is_positive());
+        domain.scopes[1].terms.push(FactoredTerm {
+            row: 0, world: 0, legs: vec![0], coefficient: Q::one(),
+        });
+        assert!(propose(&domain).is_none());
     }
 }
