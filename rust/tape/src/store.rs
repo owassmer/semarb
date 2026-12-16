@@ -28,7 +28,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
 use crate::blob::BlobStore;
 use crate::clock::now;
@@ -3120,15 +3119,6 @@ impl TapeReader {
         Ok(Some(env))
     }
 
-    /// Wait up to `poll_interval` when caught up, returning the next envelope when available.
-    pub fn read_wait(&mut self, poll_interval: Duration) -> io::Result<Option<Envelope>> {
-        if let Some(env) = self.read_next()? {
-            return Ok(Some(env));
-        }
-        std::thread::sleep(poll_interval);
-        self.read_next()
-    }
-
     pub fn next_seq(&self) -> Seq {
         self.next_expected
     }
@@ -3663,6 +3653,67 @@ mod tests {
             kind: 1,
             payload: payload.as_bytes().to_vec(),
         }
+    }
+
+    #[test]
+    fn receipt_publication_follows_both_stores_and_the_durable_job() -> io::Result<()> {
+        use StorageClass::{Permanent as P, Rolling as R};
+        let dir = fresh_dir("publication-durable");
+        let writer = TapeWriter::open_live(&dir, TapeConfig::unbounded())?;
+        let tap = writer.tap(1)?;
+        let mut reader = TapeReader::open(&dir)?;
+        let held = writer.inner.lock().expect("stall disk");
+        let first = writer.ingest(now(), recorded_frame(R), R)?;
+        let durable = writer.append_durable(recorded_frame(P))?;
+        let last = writer.ingest(now(), recorded_frame(R), R)?;
+        // The custody file has already acknowledged the durable record.
+        // No part of this interval can yet be read from the two stores.
+        assert_eq!(writer.committed_next(), durable.seq.next());
+        assert_eq!(reader.read_next()?, None);
+        thread::scope(|scope| -> io::Result<()> {
+            let follows = scope.spawn(|| -> io::Result<()> {
+                for expected in [first.as_ref(), &durable, last.as_ref()] {
+                    tap.wait_archived(expected.seq)?;
+                    assert_eq!(reader.read_next()?.as_ref(), Some(expected));
+                }
+                Ok(())
+            });
+            drop(held);
+            follows.join().expect("spill reader")
+        })?;
+        // A later write must not hold up a read of the published prefix.
+        let held = writer.inner.lock().expect("stall again");
+        writer.ingest(now(), recorded_frame(P), P)?;
+        tap.wait_archived(last.seq)?;
+        drop(held);
+        writer.close("done")?;
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn archive_failure_releases_all_spill_readers() -> io::Result<()> {
+        use StorageClass::Rolling;
+        let dir = fresh_dir("publication-revoked");
+        let writer = TapeWriter::open_live(&dir, TapeConfig::unbounded())?;
+        let taps = [writer.tap(1)?, writer.tap(1)?];
+        let mut held = writer.inner.lock().expect("stall disk");
+        let receipt = writer.ingest(now(), recorded_frame(Rolling), Rolling)?;
+        // Force a real append refusal at the writer's recovery boundary.
+        held.needs_recovery = true;
+        thread::scope(|scope| {
+            let followers = taps.each_ref().map(|tap| {
+                scope.spawn(|| tap.wait_archived(receipt.seq))
+            });
+            drop(held);
+            for follower in followers {
+                let err = follower.join().expect("spill reader").unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            }
+        });
+        assert!(writer.live_failed());
+        assert!(taps[0].wait_archived(receipt.seq).is_err());
+        drop(writer);
+        fs::remove_dir_all(dir)
     }
 
     #[test]

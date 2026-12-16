@@ -211,10 +211,6 @@ const STORE_QUEUE: usize = 262_144;
 /// fold that falls this far behind reads the tape from there ([`Taken::Spilled`]) and rejoins
 /// the tap once level with the archive: its lag shows as time, never as memory.
 pub const TAP_WINDOW: usize = 4 << 30;
-// classified(measured_machine): the session stage's wait for the archive to write a receipt it is level with; the archive writes what waits in one batch, well inside this on probe-2's disk
-/// How long the session stage waits for the archive when it has read everything written short
-/// of where the tap rejoined.
-const ARCHIVE_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
 // classified(estimated_band): about two seconds of steps at 2320Z's 30,000 a second, which carries a stage's jitter; past it the stage before waits, and the tap's window turns the wait into a read of the tape
 /// How many steps may wait for the publication thread, and how many published steps for the
 /// market lane. A stage this far behind makes the one before it wait, and the fold that waits
@@ -1189,9 +1185,7 @@ fn follow_custody(
                 answer_custody(&mut waiting, publisher);
             }
             Taken::Spilled(at) => {
-                while matches!(writer.published_cut(), Ok(cut) if cut <= at) && !tap.ended() && !stop.is_stopped() {
-                    thread::sleep(ARCHIVE_WAIT);
-                }
+                tap.wait_archived(at).map_err(|err| format!("custody spill at {at:?}: {err}"))?;
                 let mut reader = TapeReader::open_at(&writer.dir(), at)
                     .map_err(|err| format!("reopen custody tape after spill at {at:?}: {err}"))?;
                 let mut rejoin: Option<Seq> = None;
@@ -1204,27 +1198,17 @@ fn follow_custody(
                             break;
                         }
                     }
-                    match reader
-                        .read_next()
-                        .map_err(|err| format!("read custody tape after spill: {err}"))?
-                    {
-                        Some(env) => {
-                            apply_one(&env, true, publisher)?;
-                            waiting.extend(asked.try_iter());
-                            answer_custody(&mut waiting, publisher);
-                        }
+                    let env = match read_spill(&mut reader)? {
+                        Some(env) => env,
                         None if rejoin.is_none() => {
                             rejoin = Some(tap.rejoin());
+                            continue;
                         }
-                        None => {
-                            // The sequencer has ended with its last receipts not yet on the tape:
-                            // nothing after them is taken, so no step follows a hole.
-                            if tap.ended() {
-                                break 'follow;
-                            }
-                            thread::sleep(ARCHIVE_WAIT);
-                        }
-                    }
+                        None => published_receipt(&tap, &mut reader)?,
+                    };
+                    apply_one(&env, true, publisher)?;
+                    waiting.extend(asked.try_iter());
+                    answer_custody(&mut waiting, publisher);
                 }
             }
             Taken::Ended => break,
@@ -1532,6 +1516,28 @@ enum Source {
     Tap,
 }
 
+/// Retention may record omissions for historical readers. A live reader
+/// replacing a tap must receive every receipt of the spilled interval.
+fn read_spill(reader: &mut TapeReader) -> Result<Option<Envelope>, String> {
+    let at = reader.next_seq();
+    let env = reader.read_next().map_err(|err| format!("read spill at {at:?}: {err}"))?;
+    if let Some(ref env) = env {
+        if env.seq != at {
+            return Err(format!("tap spill expected {at:?}, tape supplies {:?}", env.seq));
+        }
+    }
+    Ok(env)
+}
+
+/// A rejoin fences an already sequenced receipt. After the disk thread
+/// publishes it, absence means a hole, never a reason to poll the disk.
+fn published_receipt(tap: &Tap, reader: &mut TapeReader) -> Result<Envelope, String> {
+    let at = reader.next_seq();
+    tap.wait_archived(at).map_err(|err| format!("archive at {at:?}: {err}"))?;
+    read_spill(reader)?
+        .ok_or_else(|| format!("archive published {at:?} but the tape lacks that receipt"))
+}
+
 /// The session stage: read the tape this run found from `from`, then the sequencer's receipts,
 /// each in order through `session`, with the pool decoding ahead the frames that read alone.
 /// Where the tap stopped holding receipts because the fold fell its window behind
@@ -1556,13 +1562,9 @@ fn read_ahead(
             .map(Box::new)
             .map_err(|err| format!("open the tape at {at:?}: {err}"))
     };
-    // Where the tap stopped holding: a reader opened there before the archive has written that
-    // receipt would start short of it, so the stage waits for the tape's published cut to pass
-    // it. A closed tape states no cut and holds everything its sequencer published.
-    let reopen = |at: Seq| {
-        while matches!(writer.published_cut(), Ok(cut) if cut <= at) {
-            thread::sleep(ARCHIVE_WAIT);
-        }
+    // Open only once the archive has flushed the first receipt missing from the tap.
+    let reopen = |tap: &Tap, at: Seq| {
+        tap.wait_archived(at).map_err(|err| format!("catalog spill at {at:?}: {err}"))?;
         eprintln!("capture: the fold is a window behind the sequencer at {at:?}: it reads the tape from there");
         open(at)
     };
@@ -1624,10 +1626,12 @@ fn read_ahead(
                         source = Source::Tap;
                         continue;
                     }
-                    match reader
-                        .read_next()
-                        .map_err(|err| format!("read the tape at {at:?}: {err}"))?
-                    {
+                    let next = if at >= first {
+                        read_spill(reader)?
+                    } else {
+                        reader.read_next().map_err(|err| format!("read the tape at {at:?}: {err}"))?
+                    };
+                    match next {
                         Some(env) => {
                             // A frame placed on the market alone is its socket's, never the fold's.
                             if !session.reads(&env) {
@@ -1667,7 +1671,7 @@ fn read_ahead(
                     }
                     Some(Taken::Spilled(at)) => {
                         source = Source::Tape {
-                            reader: reopen(at)?,
+                            reader: reopen(&tap, at)?,
                             until: None,
                         };
                     }
@@ -1719,25 +1723,15 @@ fn read_ahead(
                 }
                 Taken::Spilled(at) => {
                     source = Source::Tape {
-                        reader: reopen(at)?,
+                        reader: reopen(&tap, at)?,
                         until: None,
                     };
                 }
                 Taken::Ended => ended = true,
             },
-            Source::Tape { reader, until } => {
-                // A sequencer that has ended has had everything it published written, unless its
-                // prefix was revoked; one more read after seeing the end says which.
-                if tap.ended() {
-                    let at = reader.next_seq();
-                    let Some(env) = reader
-                        .read_next()
-                        .map_err(|err| format!("read the tape at {at:?}: {err}"))?
-                    else {
-                        return Err(format!(
-                            "the sequencer ended, and the tape holds only up to {at:?} of the {until:?} it published"
-                        ));
-                    };
+            Source::Tape { reader, .. } => {
+                if dry {
+                    let env = published_receipt(&tap, reader)?;
                     if session.reads(&env) {
                         let live = env.seq >= first;
                         let env = Arc::new(env);
@@ -1746,13 +1740,6 @@ fn read_ahead(
                     } else {
                         passed = Some(env.seq.0 + 1);
                     }
-                } else if dry {
-                    // The archive has yet to write the next receipt. A turn that ended at its
-                    // bound of receipts, every one of them the market's alone, left the reader
-                    // with more to read, and reads on at once: a fold that waited here after
-                    // each such turn read a tape of market frames at the turn's bound a
-                    // millisecond and never came level with its sequencer.
-                    thread::sleep(ARCHIVE_WAIT);
                 }
             }
         }

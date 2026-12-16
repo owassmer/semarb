@@ -88,11 +88,11 @@ impl TapShared {
 }
 
 /// Every receipt the sequencer publishes from `first` on, in order, inside the process that
-/// sequences them. Nothing is dropped and the sequencer never waits: a receipt the holder has
-/// not taken yet stays in memory, so how far behind it is ([`Tap::behind`]) is a measured
-/// quantity and the machine's memory is its only bound.
+/// sequences them. A holder that falls behind its byte window reads the missing interval
+/// from the archive and rejoins the sequencer without making other holders wait.
 pub struct Tap {
     first: Seq,
+    archive: Arc<Progress>,
     shared: Arc<TapShared>,
 }
 
@@ -129,6 +129,16 @@ impl Tap {
     pub fn first(&self) -> Seq {
         self.first
     }
+    /// Wait only for a receipt this tap has already been offered. The disk
+    /// writer publishes after flushing both stores. This neither queues a
+    /// barrier behind the live tail nor asserts durability or retention.
+    pub fn wait_archived(&self, at: Seq) -> io::Result<()> {
+        if at < self.first || at >= self.shared.lock().next {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "receipt outside tap prefix"));
+        }
+        self.archive.wait_archived(at)
+    }
+
     pub fn nudger(&self) -> Nudge {
         Nudge {
             shared: Arc::clone(&self.shared),
@@ -178,11 +188,6 @@ impl Tap {
         queue.spilled = None;
         queue.next
     }
-    /// Whether the sequencer has ended this tap: it publishes nothing more, and everything it
-    /// published is on the tape unless its prefix was revoked.
-    pub fn ended(&self) -> bool {
-        self.shared.lock().ended
-    }
 }
 impl Drop for Tap {
     fn drop(&mut self) {
@@ -216,7 +221,15 @@ pub struct ArchiveLag {
 }
 
 #[derive(Default)]
+struct Publication {
+    next: u64,
+    revoked: bool,
+}
+
+#[derive(Default)]
 struct Progress {
+    publication: Mutex<Publication>,
+    advanced: Condvar,
     sequenced: AtomicU64,
     sequenced_ns: AtomicU64,
     archived: AtomicU64,
@@ -225,6 +238,27 @@ struct Progress {
     committed: AtomicU64,
 }
 impl Progress {
+    fn wait_archived(&self, at: Seq) -> io::Result<()> {
+        let mut prefix = self.publication.lock().expect("archive prefix");
+        while !prefix.revoked && prefix.next <= at.0 {
+            prefix = self.advanced.wait(prefix).expect("archive prefix");
+        }
+        if prefix.revoked {
+            return Err(broken());
+        }
+        Ok(())
+    }
+
+    fn publish(&self, next: Seq) {
+        self.publication.lock().expect("archive prefix").next = next.0;
+        self.advanced.notify_all();
+    }
+
+    fn revoke(&self) {
+        self.publication.lock().expect("archive prefix").revoked = true;
+        self.advanced.notify_all();
+    }
+
     fn sequenced(&self, stamp: Stamp) {
         if self.sequenced.fetch_add(1, Ordering::AcqRel) == 0 {
             self.archived_ns.store(stamp.monotonic_ns, Ordering::Release);
@@ -311,6 +345,7 @@ impl Front {
         self.taps.push(Arc::clone(&shared));
         Ok(Tap {
             first: self.next,
+            archive: Arc::clone(&self.progress),
             shared,
         })
     }
@@ -341,11 +376,13 @@ impl Front {
             self.revoke();
             return Err(broken());
         }
+        self.progress.publish(env.seq.next());
         self.fanout(Arc::new(env.clone()));
         Ok(())
     }
     pub(crate) fn revoke(&mut self) {
         self.failed.store(true, Ordering::Release);
+        self.progress.revoke();
         // A revoked prefix ends every tap: its holder sees the end, not a hole.
         self.end_taps();
     }
@@ -381,12 +418,22 @@ impl Hub {
         thread::Builder::new()
             .name("live-archive".into())
             .spawn(move || {
-                if let Err(e) = archive_loop(&disk, rx, &written) {
+                // Dropping the receiver disconnects pending barriers. Wake
+                // spill readers as well, including on a disk-thread panic.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    archive_loop(&disk, rx, &written)
+                }));
+                if !matches!(result, Ok(Ok(()))) {
                     failed.store(true, Ordering::Release);
-                    eprintln!("live archive failed: {e}");
+                    written.revoke();
                     if let Some(s) = state.upgrade() {
                         s.lock().expect("sequencer").revoke();
                     }
+                }
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => eprintln!("live archive failed: {e}"),
+                    Err(panic) => std::panic::resume_unwind(panic),
                 }
             })?;
         Ok(Self { front, progress })
@@ -498,9 +545,13 @@ fn archive_loop(disk: &TapeWriter, rx: Receiver<Job>, progress: &Progress) -> io
         let mut batch = Vec::new();
         let mut fence = None;
         let mut durable = None;
-        // One write takes everything that is waiting, up to the next fence: a disk that is
-        // behind writes more at once, which is what lets it catch up.
-        for job in std::iter::once(first).chain(rx.try_iter()) {
+        // Batch what is waiting now. Continuous ingress cannot keep this
+        // publication open by continually extending the end of the batch.
+        // A fence is not counted as a receipt and always ends its batch.
+        let outstanding = progress.sequenced.load(Ordering::Acquire)
+            - progress.archived.load(Ordering::Acquire);
+        let limit = usize::try_from(outstanding).expect("queued jobs fit memory").max(1);
+        for job in std::iter::once(first).chain(rx.try_iter()).take(limit) {
             match job {
                 Job::Data(env, class) => {
                     if env.seq != expected {
@@ -533,11 +584,18 @@ fn archive_loop(disk: &TapeWriter, rx: Receiver<Job>, progress: &Progress) -> io
             let (frames, last) = (batch.len(), *last);
             disk.append_batch_stamped(batch)?;
             progress.archived(frames, last);
+            // The final durable job has a sequence but has not been
+            // written yet. It cannot be part of this publication.
+            progress.publish(match &durable {
+                Some((env, ..)) => env.seq,
+                None => expected,
+            });
         }
         if let Some((env, class, evidence, prefix)) = durable {
             let stamp = env.stamp;
             disk.append_sequenced_durable(Arc::unwrap_or_clone(env), class, &evidence, prefix)?;
             progress.archived(1, stamp);
+            progress.publish(expected);
         }
         if let Some(tx) = fence {
             let cut = disk.published_cut()?;

@@ -35,13 +35,17 @@ impl Drop for Directory {
 }
 
 fn frame(id: u64, payload: &[u8]) -> Record {
+    ws_frame(id, payload, 1)
+}
+
+fn ws_frame(id: u64, payload: &[u8], kind: u16) -> Record {
     Record::Frame {
         stream_id: id,
         origin: "kalshi".to_owned(),
         channel: "ws/v2".to_owned(),
         account: String::new(),
         direction: Direction::In,
-        kind: 1,
+        kind,
         payload: payload.to_vec(),
     }
 }
@@ -262,16 +266,13 @@ fn a_tap_past_its_window_holds_no_more_and_its_holder_reads_the_rest_from_the_ta
     // each receipt as the sequencer published it.
     assert_eq!(tap.rejoin(), Seq(61));
     // Opened once the archive has written the first receipt it reads, as the fold's stage does.
-    while writer.published_cut()? <= Seq(4) {
-        thread::sleep(Duration::from_millis(1));
-    }
+    assert_eq!(tap.wait_archived(Seq(61)).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(tap.wait_archived(Seq(0)).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    tap.wait_archived(Seq(4))?;
     let mut tape = TapeReader::open_at(&dir.0, Seq(4))?;
     for i in 4..=60 {
-        let read = loop {
-            if let Some(env) = tape.read_wait(Duration::from_millis(1))? {
-                break env;
-            }
-        };
+        tap.wait_archived(Seq(i))?;
+        let read = tape.read_next()?.expect("published spill receipt");
         assert!(read.seq == Seq(i) && read.stamp == stamp(i) && read.record == frame(3, body));
     }
     assert!(tap.try_take().is_none());
@@ -287,6 +288,7 @@ fn a_tap_past_its_window_holds_no_more_and_its_holder_reads_the_rest_from_the_ta
         panic!("the tape's close is the tap's last receipt");
     };
     assert!(matches!(stopped.record, Record::Stopped { .. }));
+    tap.wait_archived(stopped.seq)?;
     assert!(matches!(tap.take(), Taken::Ended));
     Ok(())
 }
@@ -353,7 +355,7 @@ impl Public {
                 && channel == "ws/v2"
                 && account.is_empty()
                 && *direction == Direction::In
-                && *kind == 1
+                && *kind == 2
                 && payload == body,
             "changed frame {i}"
         );
@@ -398,7 +400,7 @@ fn live_recorded_throughput() -> io::Result<()> {
         let mut max_lag = 0;
         for i in 0..n {
             let (stamp, id, body) = input.get(i);
-            let record = frame(id, body);
+            let record = ws_frame(id, body, 2);
             let t = Instant::now();
             writer
                 .ingest(stamp, record, StorageClass::Rolling)
@@ -435,5 +437,54 @@ fn live_recorded_throughput() -> io::Result<()> {
     assert_eq!(end.seq, Seq(u64::try_from(n).unwrap()));
     assert!(cold.read_next()?.is_none());
     eprintln!("confirmed all {n} live and cold identities");
+    Ok(())
+}
+
+
+#[test]
+#[ignore = "requires the recorded public SBE projection in SEMARB_L2_PACKED"]
+fn recorded_spill_rejoins_at_the_first_unsequenced_receipt() -> io::Result<()> {
+    let input = Public::load(Path::new(
+        &env::var_os("SEMARB_L2_PACKED").expect("public projection"),
+    ))?;
+    let n = input.offsets.len() - 1;
+    assert!(n > 2);
+    let dir = Directory::new("recorded-spill")?;
+    let writer = TapeWriter::open_live(&dir.0, TapeConfig::unbounded())?;
+    let mut stalled = writer.tap(1)?;
+    let mut current = writer.tap(usize::MAX)?;
+    let mut submit = |i| -> io::Result<()> {
+        let (stamp, stream, body) = input.get(i);
+        writer.ingest(stamp, ws_frame(stream, body, 2), StorageClass::Rolling)?;
+        input.check(i, &receipt(&mut current));
+        Ok(())
+    };
+    // Every receipt but the first exceeds the stalled tap's held window.
+    for i in 0..n - 1 {
+        submit(i)?;
+    }
+    input.check(0, &receipt(&mut stalled));
+    assert!(matches!(stalled.take(), Taken::Spilled(Seq(1))));
+    let until = stalled.rejoin();
+    assert_eq!(until, Seq(u64::try_from(n - 1).unwrap()));
+    submit(n - 1)?;
+    stalled.wait_archived(Seq(1))?;
+    let mut reader = TapeReader::open_at(&dir.0, Seq(1))?;
+    for i in 1..n - 1 {
+        let at = reader.next_seq();
+        let env = match reader.read_next()? {
+            Some(env) => env,
+            None => {
+                stalled.wait_archived(at)?;
+                reader.read_next()?.expect("published spill")
+            }
+        };
+        input.check(i, &env);
+    }
+    assert_eq!(reader.next_seq(), until);
+    input.check(n - 1, &receipt(&mut stalled));
+    assert!(stalled.try_take().is_none());
+    writer.close("rejoined")?;
+    eprintln!("verified {n} public frames on both readers with {} recovered from disk", n - 2);
     Ok(())
 }
