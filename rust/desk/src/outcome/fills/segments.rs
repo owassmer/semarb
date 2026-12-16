@@ -147,8 +147,11 @@ pub(super) struct Cached {
 }
 
 impl Cached {
-    pub(super) fn matches(&mut self, menu: &Menu, inputs: &Inputs, statistics: &Arc<super::Statistics>) -> bool {
+    pub(super) fn matches(&mut self, menu: &Menu, inputs: &Inputs, statistics: &Arc<super::Statistics>, cold: impl FnOnce() -> super::depth::Read) -> bool {
         if self.inputs != *inputs || !self.orders.ptr_eq(&menu.alternatives.identity()) {
+            return false;
+        }
+        if self.support.cold.as_ref().is_some_and(|read| *read != cold()) {
             return false;
         }
         if !std::ptr::eq(self.checked.as_ptr(), Arc::as_ptr(statistics)) {

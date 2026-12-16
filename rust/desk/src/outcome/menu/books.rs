@@ -92,6 +92,21 @@ impl BookIndex {
         }))
     }
 
+    /// The same immutable depth the menu reads, including quantities
+    /// behind the touch. The next update replaces both ladders together.
+    pub(in crate::outcome) fn displayed(&self, market: &Market, key: &Name) -> Option<&Levels> {
+        let entry = self.books.get(key)?;
+        Some(entry.levels.get_or_init(|| {
+            let cell = &market.cells()[entry.slot];
+            let (bids, asks) = match (&cell.book, &cell.top) {
+                (Some(book), _) => (&book.bids, &book.asks),
+                (None, Some(top)) => (&top.bids, &top.asks),
+                (None, None) => unreachable!("retired cell in frozen market"),
+            };
+            (bids.iter().collect(), asks.iter().collect())
+        }))
+    }
+
     pub fn observed(&self, key: &Name) -> Option<u64> {
         self.clocks.observed(key)
     }

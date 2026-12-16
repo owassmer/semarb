@@ -22,7 +22,7 @@ impl Frozen {
 }
 
 impl State {
-    pub const CHECKPOINT_SCHEMA: &'static str = "semarb/prediction/1/sha2-0.11.3";
+    pub const CHECKPOINT_SCHEMA: &'static str = "semarb/prediction/2/sha2-0.11.3";
 
     pub fn new() -> Result<Self, String> {
         Ok(Self {
@@ -38,6 +38,10 @@ impl State {
             next: 0,
             market: None,
         })
+    }
+
+    pub(super) fn round_trips(&self) -> desk::markout::latency::RoundTrips {
+        self.panel.round_trips(self.next)
     }
 
     pub fn next(&self) -> u64 {
@@ -114,14 +118,7 @@ impl State {
         }
         self.obs.observe_market(view, step)?;
         self.panel.routes_mut().observe(receipt, step)?;
-        if step
-            .transition
-            .ops
-            .iter()
-            .any(|op| matches!(op, view::Op::RetireSessionBooks))
-        {
-            self.fills.interrupt();
-        }
+        self.fills.transition_books(view, &step.transition);
         self.fills.start_flow(step.stamp.monotonic_ns);
         let items = self
             .panel

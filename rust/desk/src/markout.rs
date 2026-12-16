@@ -1037,6 +1037,11 @@ impl Fold {
     pub fn horizons(&self) -> &[u64] {
         &self.horizons
     }
+    /// Freeze only the response horizons consumed by whole-fill pricing.
+    pub fn round_trips(&self, next: u64) -> latency::RoundTrips {
+        self.routes.before(next)
+    }
+
     /// The measured routes. A timing receipt enters here before the actions
     /// of its cut are issued, so they carry it.
     pub fn routes_mut(&mut self) -> &mut Routes {

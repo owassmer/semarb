@@ -1,0 +1,302 @@
+//! Marketable IOC orders before the first local or peer trial. Count
+//! every change as potentially adverse, since the change feed does not
+//! identify the volume removed behind the touch. The survival model and
+//! measured median response horizon are predictive inputs only.
+use super::{BookIndex, Folded, Key, RoundTrips, activity::Activity, down};
+use crate::outcome::sleeve::u64_to_f64;
+use exact::{
+    num::{Cmp, Q},
+    schema::BookLevel,
+};
+use std::sync::Arc;
+
+// classified(wire_fact): SI nanoseconds in one second
+const NS_PER_SEC: f64 = 1_000_000_000.0;
+// classified(estimated_band): ln(2000) rounded up, from source_risk(3), the fourth source
+const LOG_INV_ALPHA: f64 = 7.600_902_459_542_083;
+// classified(estimated_band): fixed binary subdivision of the Padé argument
+const HALVINGS: u32 = 8;
+// classified(wire_fact): binary64 rounding allowance through the eight squarings
+const ROUNDING_MARGIN: f64 = 1.0 - 1.0e-12;
+// classified(estimated_band): adverse selection reduces winning contact at launch
+pub(super) const ADVERSE_HAIR: f64 = 0.80;
+// classified(estimated_band): adverse selection raises losing contact at launch
+pub(super) const UNFAVORABLE_SHIFT: f64 = 1.05;
+
+#[derive(PartialEq, Eq)]
+struct Exposure {
+    events: u64,
+    duration_ns: u64,
+    latency_ns: u64,
+}
+
+type Ladder = Arc<[BookLevel]>;
+
+/// Only cold rows read this support. The level slices share ownership with
+/// the compiled menu, so equality of an unchanged ladder is constant-time.
+#[derive(PartialEq, Eq)]
+pub(super) struct Read {
+    levels: Option<(Ladder, Ladder)>,
+    exposure: Option<Exposure>,
+}
+
+impl Read {
+    pub(super) fn at(
+        view: &Folded,
+        books: &BookIndex,
+        activity: &Activity,
+        routes: &RoundTrips,
+        name: &(String, Key),
+        now: u64,
+    ) -> Self {
+        let exposure = activity
+            .span(name, books)
+            .and_then(|(events, duration_ns)| {
+                let age = now.checked_sub(books.observed(name)?)?;
+                let latency_ns = age.checked_add(routes.measured(&name.0)?)?;
+                Some(Exposure {
+                    events,
+                    duration_ns,
+                    latency_ns,
+                })
+            });
+        Self {
+            levels: books.displayed(&view.market, name).cloned(),
+            exposure,
+        }
+    }
+}
+
+/// One selected book can support many order sizes and limits. Only the
+/// coverage test changes. Materialize the three model values once per menu.
+pub(super) struct Pricing {
+    pub(super) read: Read,
+    floors: Option<(Q, Q, Q)>,
+}
+
+impl Pricing {
+    pub(super) fn new(read: Read) -> Self {
+        Self { read, floors: None }
+    }
+
+    pub(super) fn bounds(
+        &mut self,
+        buy: bool,
+        limit: &Q,
+        size: &Q,
+        conditions: bool,
+    ) -> Result<(Q, Q, Q), &'static str> {
+        let enough =
+            self.read.levels.as_ref().is_some_and(|(bids, asks)| {
+                covers(if buy { asks } else { bids }, buy, limit, size)
+            });
+        if !enough {
+            return Err("fill law: displayed depth below size");
+        }
+        let inputs = self
+            .read
+            .exposure
+            .as_ref()
+            .ok_or("fill law: cold IOC missing latency or depletion rate")?;
+        let (lower, favorable, unfavorable) = self.floors.get_or_insert_with(|| {
+            let rate = lambda_upper_bound(inputs.events, inputs.duration_ns);
+            let marginal = depth_floor(rate, inputs.latency_ns);
+            let lower = down(marginal);
+            if !conditions || !lower.is_positive() {
+                return (lower, Q::zero(), Q::zero());
+            }
+            (
+                lower,
+                down(marginal * ADVERSE_HAIR),
+                down(marginal * UNFAVORABLE_SHIFT),
+            )
+        });
+        if buy {
+            Ok((lower.clone(), favorable.clone(), unfavorable.clone()))
+        } else {
+            Ok((lower.clone(), unfavorable.clone(), favorable.clone()))
+        }
+    }
+}
+
+fn covers(levels: &[BookLevel], buy: bool, limit: &Q, size: &Q) -> bool {
+    if !size.is_positive() {
+        return false;
+    }
+    let mut total = Q::zero();
+    for level in levels {
+        let within = if buy {
+            level.price.compare(limit) != Cmp::Greater
+        } else {
+            level.price.compare(limit) != Cmp::Less
+        };
+        // Market ladders are ordered best first. No deeper level can help.
+        if !within {
+            break;
+        }
+        if level.qty.is_positive() {
+            total = total.add(&level.qty);
+            if total.compare(size) != Cmp::Less {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Upper sub-gamma envelope for a fixed Poisson exposure. This does not
+/// assume observation before the first book or add any pseudo-duration.
+fn lambda_upper_bound(events: u64, duration_ns: u64) -> f64 {
+    let nu = u64_to_f64(events) + 1.0;
+    // classified(estimated_band): sub-gamma upper tail at log(1/alpha)
+    (nu + (2.0 * nu * LOG_INV_ALPHA).sqrt() + LOG_INV_ALPHA)
+        / (u64_to_f64(duration_ns) / NS_PER_SEC)
+}
+
+/// (2-u)/(2+u) <= exp(-u) over 0..2. Subdivide once at a fixed scale,
+/// then square back. This keeps the approximation monotone across scales.
+fn depth_floor(rate: f64, latency_ns: u64) -> f64 {
+    if !rate.is_finite() || rate < 0.0 {
+        return 0.0;
+    }
+    if rate == 0.0 || latency_ns == 0 {
+        return ADVERSE_HAIR;
+    }
+    let x = rate * (u64_to_f64(latency_ns) / NS_PER_SEC);
+    let u = x / f64::from(1_u32 << HALVINGS);
+    // classified(estimated_band): Padé [1/1] numerator reaches zero here
+    let two = 2.0;
+    if u >= two {
+        return 0.0;
+    }
+    let mut y = (two - u) / (two + u);
+    for _ in 0..HALVINGS {
+        y *= y;
+    }
+    y * ROUNDING_MARGIN * ADVERSE_HAIR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outcome::observation::q_f64;
+    fn floor(depth: &Q, size: &Q, rate: f64, ns: u64) -> Q {
+        let level = BookLevel {
+            price: Q::one(),
+            qty: depth.clone(),
+        };
+        if covers(&[level], true, &Q::one(), size) {
+            down(depth_floor(rate, ns))
+        } else {
+            Q::zero()
+        }
+    }
+
+    #[test]
+    fn depth_floor_respects_haircut_and_exact_exp_lower_bound() {
+        let d = Q::from_u64(20);
+        let q = Q::from_u64(10);
+
+        let zero_lambda = floor(&d, &q, 0.0, 50_000_000);
+        let zero_latency = floor(&d, &q, 10.0, 0);
+        assert!(zero_lambda.is_positive());
+        assert!(zero_lambda == zero_latency);
+        assert!(q_f64(&zero_lambda) <= ADVERSE_HAIR);
+        assert!(zero_lambda.compare(&Q::one()) != Cmp::Greater);
+
+        for &(lambda, latency_ns) in &[
+            (0.01, 1_000_000u64),
+            (1.0, 10_000_000),
+            (2.0, 50_000_000),
+            (5.0, 50_000_000),
+            (10.0, 100_000_000),
+            (25.0, 200_000_000),
+            (100.0, 100_000_000),
+        ] {
+            let x = lambda * (u64_to_f64(latency_ns) / NS_PER_SEC);
+            let exact = ADVERSE_HAIR * (-x).exp();
+            let floor = floor(&d, &q, lambda, latency_ns);
+            let floor_f = q_f64(&floor);
+            assert!(
+                floor_f <= exact,
+                "floor {floor_f} exceeded {exact} at x={x}"
+            );
+            assert!(floor_f <= ADVERSE_HAIR && floor.compare(&Q::one()) != Cmp::Greater);
+            assert!(
+                exact - floor_f < 1.0e-5,
+                "floor {floor_f} too loose vs {exact} at x={x}"
+            );
+        }
+
+        assert!(floor(&Q::from_u64(9), &q, 1.0, 1_000_000).is_zero());
+        assert!(floor(&d, &Q::zero(), 1.0, 1_000_000).is_zero());
+        assert!(floor(&d, &q, f64::NAN, 1_000_000).is_zero());
+        assert!(floor(&d, &q, f64::INFINITY, 1_000_000).is_zero());
+        assert!(floor(&d, &q, -1.0, 1_000_000).is_zero());
+    }
+
+    #[test]
+    fn depth_floor_is_monotone_in_lambda_and_latency() {
+        let d = Q::from_u64(20);
+        let q = Q::from_u64(10);
+        let lambdas = [0.0, 1.0e-6, 0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 50.0, 500.0];
+        let latencies = [
+            0u64,
+            1_000,
+            1_000_000,
+            25_000_000,
+            50_000_000,
+            100_000_000,
+            250_000_000,
+            1_000_000_000,
+        ];
+        for &lat in &latencies {
+            for pair in lambdas.windows(2) {
+                let lo = floor(&d, &q, pair[0], lat);
+                let hi = floor(&d, &q, pair[1], lat);
+                assert!(hi.compare(&lo) != Cmp::Greater);
+            }
+        }
+        for &lam in &lambdas {
+            for pair in latencies.windows(2) {
+                let lo = floor(&d, &q, lam, pair[0]);
+                let hi = floor(&d, &q, lam, pair[1]);
+                assert!(hi.compare(&lo) != Cmp::Greater);
+            }
+        }
+        let a = floor(&d, &q, 1.0, 10_000_000);
+        let b = floor(&d, &q, 5.0, 10_000_000);
+        let c = floor(&d, &q, 1.0, 100_000_000);
+        assert!(b.compare(&a) == Cmp::Less);
+        assert!(c.compare(&a) == Cmp::Less);
+    }
+
+    #[test]
+    fn envelope_matches_the_fill_source_and_strengthens_with_evidence() {
+        assert!((-LOG_INV_ALPHA).exp() <= q_f64(&crate::outcome::credal::source_risk(3)));
+        let quiet = lambda_upper_bound(0, 10_000_000_000);
+        assert!(quiet > 0.0 && quiet < lambda_upper_bound(0, 1_000_000_000));
+        assert!(lambda_upper_bound(50, 1_000_000_000) > 50.0);
+    }
+
+    #[test]
+    fn recorded_depth_respects_side_limit_and_exact_size() {
+        let frame: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../../rows/evidence/fixtures/okx/ws_book_snapshot.json"
+        ))
+        .unwrap();
+        for (buy, side) in [(true, "asks"), (false, "bids")] {
+            let book = &frame["payload"]["data"][0][side];
+            let levels = [0, 1].map(|i: usize| BookLevel {
+                price: intake::forecast::number(book[i][0].as_str().unwrap()).unwrap(),
+                qty: intake::forecast::number(book[i][1].as_str().unwrap()).unwrap(),
+            });
+            let [first, next] = &levels;
+            let size = first.qty.add(&next.qty);
+            assert!(covers(&levels, buy, &first.price, &first.qty));
+            assert!(!covers(&levels, buy, &first.price, &size));
+            assert!(covers(&levels, buy, &next.price, &size));
+            assert!(!covers(&levels, buy, &next.price, &size.add(&Q::one())));
+        }
+    }
+}
