@@ -244,7 +244,7 @@ fn restored_arrival_trials_score_once_on_the_same_successor() {
         .market
         .book("coinbase", &listing)
         .unwrap()
-        .asks[0]
+        .asks.first().expect("recorded ask")
         .price
         .clone();
     let update = Transition {
