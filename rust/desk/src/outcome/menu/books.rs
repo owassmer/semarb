@@ -164,7 +164,7 @@ impl BookChanges {
         } else {
             self.index = Some(Arc::new(BookIndex::build(market, clocks)));
         }
-        menus.pending.extend(slots);
+        menus.pending_books.extend(slots);
         Arc::clone(self.index.as_ref().expect("frozen market"))
     }
 }
@@ -310,6 +310,9 @@ pub struct MenuState {
     pub(super) directory: super::directory::Directory,
     pub(super) worlds: super::super::world::WorldCache,
     pub(super) depth: view::liquidity::DepthIndex,
+    // Directory work is consumed on each warm step. Depth and prediction
+    // retain the union of all publications until a successful menu cut.
+    pending_books: BTreeSet<usize>,
     pending: BTreeSet<usize>,
     pending_series: BTreeSet<(Key, Key)>,
     pending_listings: BTreeSet<Key>,
@@ -624,7 +627,13 @@ impl MenuState {
         index: &BookIndex,
         at: view::Stamp,
     ) -> BTreeSet<usize> {
-        self.directory.advance(view, index, &self.pending, at)
+        let dirty = self.directory.advance(view, index, &self.pending_books, at);
+        if self.pending.is_empty() {
+            self.pending = std::mem::take(&mut self.pending_books);
+        } else {
+            self.pending.extend(std::mem::take(&mut self.pending_books));
+        }
+        dirty
     }
 
     pub(super) fn register(&mut self, market: &Market, slots: Vec<usize>) {
@@ -796,7 +805,7 @@ impl MenuState {
         self.courses
             .resize_with(view.market.cells().len(), Courses::default);
         let removed: Vec<_> = self
-            .pending
+            .pending_books
             .iter()
             .copied()
             .filter(|&slot| {
