@@ -110,3 +110,67 @@ fn replacement_inherits_origin_revision_without_publishing_a_historical_change()
         previous = Some(receipt);
     }
 }
+
+#[test]
+fn only_finality_survives_a_relisted_socket_after_restart() {
+    use exact::name::{Agreement, Scoped};
+    use view::{Event, LifecycleKind, Stamp};
+
+    let path = Scratch(std::env::temp_dir().join(format!(
+        "decide-ends-{}-{}", std::process::id(), tape::clock::now().monotonic_ns,
+    )));
+    let writer = TapeWriter::open(&path.0, TapeConfig::unbounded()).unwrap();
+    let frame = writer.append(Record::Frame {
+        origin: "coinbase".into(), channel: "ws/advanced".into(),
+        stream_id: 81, account: String::new(), direction: Direction::In, kind: 1,
+        payload: include_bytes!("../../../../../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json").to_vec(),
+    }).unwrap();
+    let btc = Agreement::of(Scoped::of(b"coinbase product", b"BTC-USD"));
+    let eth = Agreement::of(Scoped::of(b"coinbase product", b"ETH-USD"));
+    let life = |kind| Event::LifecycleSignal {
+        target: btc.clone(), kind, origin: "coinbase".into(), detail: String::new(), effective_at: None,
+    };
+    // Exchange the finalized listing, leaving both pins and the socket
+    // bytes alone. Neither a pin nor a closure proves the book ended.
+    for settled in [&btc, &eth] {
+        let mut cold = intake::Fold::declared().unwrap().for_plane(intake::Plane::Catalog);
+        let state = cold.folded_mut();
+        state.view.pin_listing(&btc);
+        state.view.pin_listing(&eth);
+        for (cut, event) in [
+            (1, life(LifecycleKind::Closed)),
+            (2, life(LifecycleKind::Activated)),
+            (3, Event::SettlementFinalized { listing: settled.clone() }),
+        ] {
+            state.apply(cut, Stamp { wall_ns: cut, monotonic_ns: cut }, &event);
+        }
+        assert!(!state.view.is_retired(settled));
+        assert!(state.view.payout_fix(settled).is_none());
+        let mut bytes = Vec::new();
+        cold.snapshot(&mut bytes).unwrap();
+        let restored = intake::Fold::resume(&bytes, Some(writer.blob_store())).unwrap();
+        for catalog in [cold, restored] {
+            let mut publishers = Publishers::new(writer.blob_store());
+            publishers.catalog = intake::bus::Publisher::new(catalog);
+            let lane = publishers.catalog.hand_market_to_lane();
+            let mut overlay = Overlay::open(&publishers, &lane, 1, 16).unwrap();
+            let mut reader = CellsReader::open(&overlay._scratch.0.join("publisher.cells")).unwrap();
+            assert_eq!(reader.named(), 0);
+            assert_eq!(overlay.decoded.reserved(), 0);
+            overlay.sockets.take(&frame).unwrap();
+            let slot = (0..reader.named()).find(|&slot| reader.book_name(slot)
+                .is_some_and(|name| name.code == b"BTC-USD")).unwrap();
+            let mut image = CellRead::default();
+            assert!(reader.read(slot, &mut image));
+            assert_eq!(image.flags & NO_BOOK != 0, settled == &btc);
+            assert_eq!(image.bids.is_empty(), settled == &btc);
+            assert_eq!(image.asks.is_empty(), settled == &btc);
+            let mut changes = Vec::new();
+            assert!(overlay.decoded.next(&mut changes).unwrap());
+            assert_eq!(changes.len(), 1);
+            assert_eq!((changes[0].made.receipt, changes[0].made.stream_id), (frame.seq.0, 81));
+            assert!(matches!(changes[0].change, Change::Book { .. }));
+            assert_eq!(overlay.decoded.position(), overlay.decoded.reserved());
+        }
+    }
+}

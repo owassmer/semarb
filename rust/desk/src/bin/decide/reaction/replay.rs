@@ -133,6 +133,8 @@ impl Overlay {
         // Snapshot the exclusive predecessor before any slot allocation.
         // Even an explicitly open venue at epoch zero owns a cell revision.
         // A seed is state, never a change attributed to this writer.
+        cells.seed_ended(publisher.catalog.view().ended_listings())
+            .map_err(|e| format!("seed ended market listings: {e}"))?;
         for (origin, state) in publisher.custody.view().origin_states() {
             cells.origin(&origin, state.epoch, state.in_maintenance)
                 .map_err(|e| format!("seed market origin {origin}: {e}"))?;
