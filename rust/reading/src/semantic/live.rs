@@ -1720,6 +1720,8 @@ pub struct SystemOne {
     /// `Inferred` to `Compiled`) detaches the anchor so every peer listing on that fixing restates
     /// its `CoordinateUnify` edge immediately.
     fixing_basis: BTreeMap<ClaimKey, WallAuthority>,
+    /// Claims whose fixing or fixing authority may have changed since `restate` last inspected them.
+    fixing_dirty: HashSet<ClaimKey>,
     /// The verbatim observation each listing was last read with: a change to one of its families
     /// restates it only where it moves that.
     verbatim_of: BTreeMap<ClaimKey, String>,
@@ -2039,6 +2041,7 @@ impl SystemOne {
             fixed_on: BTreeMap::new(),
             fixing_of: BTreeMap::new(),
             fixing_basis: BTreeMap::new(),
+            fixing_dirty: HashSet::new(),
             verbatim_of: BTreeMap::new(),
             verbatim_signed: BTreeMap::new(),
             anchors: BTreeMap::new(),
@@ -2469,7 +2472,7 @@ impl SystemOne {
         read.fixing.series.encode(&mut bytes);
         let operators: Vec<_> = raw_ops.iter().map(|o| (o.op.clone(), o.params.clone())).collect();
         operators.encode(&mut bytes);
-        let key: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let key = hex(&Sha256::digest(&bytes).into());
         Some((key, basis))
     }
 
@@ -2796,9 +2799,10 @@ impl SystemOne {
             let Some(c) = self.constructions.get(name) else {
                 continue;
             };
-            if !c.programs().is_empty() {
+            if !c.programs().is_empty() || c.unexplained.is_some() {
                 continue;
             }
+            let declared_valid = c.failures.is_empty();
             let mut changed = BTreeSet::new();
             for layout in c.offers.keys() {
                 let offered = layout.offered();
@@ -2814,6 +2818,11 @@ impl SystemOne {
             }
             for m in &c.members {
                 if let Some(l) = self.listings.get(m) {
+                    if l.binding.combination.is_some()
+                        || (declared_valid && l.binding.declared.is_some())
+                    {
+                        continue;
+                    }
                     if changed.len() == c.offers.len() || changed.contains(&PortLayout::of(&l.written)) {
                         touched.insert(l.read.clause()?);
                     }
@@ -2831,11 +2840,17 @@ impl SystemOne {
             let Some(c) = self.constructions.get(name) else {
                 continue;
             };
-            if !c.programs().is_empty() {
+            if !c.programs().is_empty() || c.unexplained.is_some() {
                 continue;
             }
+            let declared_valid = c.failures.is_empty();
             for m in &c.members {
                 if let Some(l) = self.listings.get(m) {
+                    if l.binding.combination.is_some()
+                        || (declared_valid && l.binding.declared.is_some())
+                    {
+                        continue;
+                    }
                     out.insert(l.read.clause()?);
                 }
             }
@@ -3203,6 +3218,7 @@ impl SystemOne {
         // A source can change the named observation while leaving every
         // payout program intact. Publish that coordinate on its own.
         if previous.fixing != listed.binding.fixing {
+            self.fixing_dirty.insert(claim.clone());
             self.graph.restore_changed(BTreeSet::from([listed.read.clause()?]));
         }
         if !changed && previous.combination == listed.binding.combination
@@ -3274,6 +3290,7 @@ impl SystemOne {
         };
         let mut touched: BTreeSet<ClauseId> = BTreeSet::new();
         let mut rebuild: BTreeSet<String> = BTreeSet::new();
+        self.fixing_dirty.insert(claim.clone());
         if let Some(previous) = self.listings.remove(claim) {
             // A new edition can add or withdraw a duration while leaving
             // this claim in the same series group with the same settlement.
@@ -3630,6 +3647,7 @@ impl SystemOne {
                         for member in &c.members {
                             if let Some(l) = self.listings.get(member) {
                                 touched.insert(l.read.clause()?);
+                                self.fixing_dirty.insert(member.clone());
                             }
                         }
                     }
@@ -4234,6 +4252,7 @@ impl SystemOne {
         // fixing changed are stated again with the rest.
         let mut settled = clauses.clone();
         for claim in self.observed.settle() {
+            self.fixing_dirty.insert(claim.clone());
             if let Some(l) = self.listings.get(&claim) {
                 settled.insert(l.read.clause()?);
                 if self.graph.tracking && l.binding.fixing.is_none() {
@@ -4258,10 +4277,15 @@ impl SystemOne {
                         checked.insert(claim.clone(), now);
                         changed
                     });
-                let fixing = self.fixing_anchor(claim);
-                let fixing_moved = self.fixing_of.get(claim) != fixing.as_ref().map(|(key, _)| key)
-                    || self.fixing_basis.get(claim) != fixing.as_ref().map(|(_, basis)| basis);
-                fixing_cache.insert(claim.clone(), fixing);
+                let fixing_moved = if self.fixing_dirty.remove(claim) {
+                    let fixing = self.fixing_anchor(claim);
+                    let moved = self.fixing_of.get(claim) != fixing.as_ref().map(|(key, _)| key)
+                        || self.fixing_basis.get(claim) != fixing.as_ref().map(|(_, basis)| basis);
+                    fixing_cache.insert(claim.clone(), fixing);
+                    moved
+                } else {
+                    false
+                };
                 if changed || fixing_moved {
                     moved.push((claim.clone(), clause.clone()));
                 }
@@ -4559,11 +4583,15 @@ impl SystemOne {
         // values, it is credal, counted on the trials that term was held to.
         let claim_fixing = match fixing_cache.get(claim) {
             Some(cached) => cached.clone(),
-            None => {
+            None if self.fixing_dirty.remove(claim) => {
                 let computed = self.fixing_anchor(claim);
                 fixing_cache.insert(claim.clone(), computed.clone());
                 computed
             }
+            None => self
+                .fixing_of
+                .get(claim)
+                .and_then(|key| self.fixing_basis.get(claim).map(|basis| (key.clone(), basis.clone()))),
         };
         if let Some((fixing, basis)) = claim_fixing {
             self.fixing_of.insert(claim.clone(), fixing.clone());
@@ -4572,12 +4600,15 @@ impl SystemOne {
             if anchor != *claim {
                 let anchored = match fixing_cache.get(&anchor) {
                     Some(cached) => cached.as_ref().map(|(_, b)| b.clone()),
-                    None => {
-                        let computed = self.fixing_anchor(&anchor);
-                        let basis = computed.as_ref().map(|(_, b)| b.clone());
-                        fixing_cache.insert(anchor.clone(), computed);
-                        basis
-                    }
+                    None => match self.fixing_basis.get(&anchor) {
+                        Some(basis) => Some(basis.clone()),
+                        None => {
+                            let computed = self.fixing_anchor(&anchor);
+                            let basis = computed.as_ref().map(|(_, b)| b.clone());
+                            fixing_cache.insert(anchor.clone(), computed);
+                            basis
+                        }
+                    },
                 };
                 if let (Some(a), Some(anchored)) = (self.listings.get(&anchor), anchored) {
                     let left = a.read.coords(&a.written)?.first().ok_or("an anchor with no observation")?.clone();
