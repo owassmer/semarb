@@ -241,6 +241,7 @@ impl SeriesTracker {
 pub(super) struct TriggerSnapshot {
     current_epoch: u64,
     index: BTreeMap<SeriesKey, u32>,
+    sid_to_snap: Vec<Option<u32>>,
     series: Vec<SeriesIntervals>,
 }
 
@@ -310,8 +311,9 @@ struct Window {
     /// Read again after skipped changes: covered from its socket's first
     /// publication after them, with no change counted before it.
     reread: bool,
-    /// Sparse changes on this book observed while a series' post-jump trigger window was active.
-    cond_events: BTreeMap<SeriesKey, u64>,
+    /// Sparse changes on this book observed while a series' post-jump trigger window was active,
+    /// keyed by dense interned series id (`Activity::series_keys`) for zero-allocation hot updates.
+    cond_events: Vec<(u32, u64)>,
 }
 
 impl Window {
@@ -360,7 +362,7 @@ record!(Origin {
 type OriginExposures = (
     Vec<((String, Key), Exposure)>,
     Vec<((String, Key), (u64, u64, u64))>,
-    Vec<(((String, Key), SeriesKey), u64)>,
+    Vec<(((String, Key), u32), u64)>,
 );
 
 impl Origin {
@@ -411,9 +413,9 @@ impl Origin {
                 if any_triggered {
                     windows.push((name.clone(), (gap_epoch, start, end)));
                 }
-                for (series_key, &count) in &window.cond_events {
+                for &(series_id, count) in &window.cond_events {
                     if count > 0 {
-                        cond_events.push(((name.clone(), series_key.clone()), count));
+                        cond_events.push(((name.clone(), series_id), count));
                     }
                 }
             }
@@ -429,12 +431,15 @@ pub(super) struct Activity {
     banked: BTreeMap<(String, Key), Exposure>,
     /// Factored pre-gap `(gap_epoch, start, end)` spans per book (O(|books|), zero `books × series` blowup).
     banked_windows: BTreeMap<(String, Key), Vec<BankedWindow>>,
-    /// Sparse non-zero post-jump event counts banked per book and series before skipped changes or close.
-    cond_banked_events: BTreeMap<(String, Key), BTreeMap<SeriesKey, u64>>,
+    /// Sparse non-zero post-jump event counts banked per book and interned series id before
+    /// skipped changes or close.
+    cond_banked_events: BTreeMap<(String, Key), Vec<(u32, u64)>>,
     /// Monotonic gap epoch separating pre-gap and post-gap trigger intervals exactly.
     gap_epoch: u64,
-    /// Online causal volatility-normalized jump trackers per publisher truth series.
-    series: BTreeMap<SeriesKey, SeriesTracker>,
+    /// Dense interned table of publisher truth series keys (index == `u32` series id).
+    series_keys: Vec<SeriesKey>,
+    /// Online causal volatility-normalized jump trackers indexed by `u32` series id.
+    series_trackers: Vec<SeriesTracker>,
     /// The capture run whose stream identifiers the windows name.
     run: Option<u64>,
     /// The lifecycle each listing last stated in tape order, as encoded kind
@@ -443,7 +448,12 @@ pub(super) struct Activity {
     /// persisted: the cells path does not hold it, and after a restore the
     /// first statement retires the window, as a fresh socket's does.
     pub(super) stated: BTreeMap<(String, Key), (Vec<u8>, String)>,
-    /// Derived ceiling over active trigger `end_ns` across `series` (`None` until synced after restore).
+    /// Derived reverse lookup `SeriesKey -> u32` series id (synced lazily after restore).
+    series_id_of: BTreeMap<SeriesKey, u32>,
+    /// Derived active trigger list `(series_id, last_start_ns, last_end_ns)` for series holding
+    /// non-empty current-epoch intervals, enabling zero-allocation L1 scans in `publish`.
+    active_triggers: Vec<(u32, u64, u64)>,
+    /// Derived ceiling over active trigger `end_ns` across `series_trackers` (`None` until synced).
     max_trigger_end_ns: Option<u64>,
     evidence: Sha256,
 }
@@ -464,10 +474,11 @@ record!(Activity {
     banked_windows,
     cond_banked_events,
     gap_epoch,
-    series,
+    series_keys,
+    series_trackers,
     run,
     evidence;
-    derive stated, max_trigger_end_ns
+    derive stated, series_id_of, active_triggers, max_trigger_end_ns
 });
 
 impl Activity {
@@ -511,19 +522,66 @@ impl Activity {
         }
     }
 
-    fn bank_cond_events(&mut self, (name, series_key): ((String, Key), SeriesKey), events: u64) {
+    fn sync_derived(&mut self) {
+        if self.series_id_of.len() != self.series_keys.len() {
+            self.series_id_of.clear();
+            for (idx, key) in self.series_keys.iter().enumerate() {
+                let sid = u32::try_from(idx).expect("series id fits u32");
+                self.series_id_of.insert(key.clone(), sid);
+            }
+        }
+        self.active_triggers.clear();
+        let mut ceiling = 0u64;
+        for (idx, tracker) in self.series_trackers.iter().enumerate() {
+            if let Some(last) = tracker.intervals.last() {
+                let sid = u32::try_from(idx).expect("series id fits u32");
+                self.active_triggers.push((sid, last.start_ns, last.end_ns));
+                if last.end_ns > ceiling {
+                    ceiling = last.end_ns;
+                }
+            }
+        }
+        self.max_trigger_end_ns = Some(ceiling);
+    }
+
+    fn lookup_series_id(&self, series_key: &SeriesKey) -> Option<u32> {
+        if let Some(&sid) = self.series_id_of.get(series_key) {
+            return Some(sid);
+        }
+        let pos = self.series_keys.iter().position(|k| k == series_key)?;
+        Some(u32::try_from(pos).expect("series id fits u32"))
+    }
+
+    fn intern_series(&mut self, series_key: &SeriesKey) -> u32 {
+        if self.series_id_of.len() != self.series_keys.len() {
+            self.sync_derived();
+        }
+        if let Some(&sid) = self.series_id_of.get(series_key) {
+            return sid;
+        }
+        let sid = u32::try_from(self.series_keys.len()).expect("series id fits u32");
+        self.series_keys.push(series_key.clone());
+        self.series_trackers.push(SeriesTracker::default());
+        self.series_id_of.insert(series_key.clone(), sid);
+        sid
+    }
+
+    fn bank_cond_events(&mut self, (name, series_id): ((String, Key), u32), events: u64) {
         if events == 0 {
             return;
         }
         let per_book = self.cond_banked_events.entry(name.clone()).or_default();
-        let held = per_book.entry(series_key.clone()).or_default();
-        if let Some(sum) = held.checked_add(events) {
-            *held = sum;
-        } else {
-            per_book.remove(&series_key);
-            if per_book.is_empty() {
-                self.cond_banked_events.remove(&name);
+        if let Some(pos) = per_book.iter().position(|(id, _)| *id == series_id) {
+            if let Some(sum) = per_book[pos].1.checked_add(events) {
+                per_book[pos].1 = sum;
+            } else {
+                per_book.swap_remove(pos);
+                if per_book.is_empty() {
+                    self.cond_banked_events.remove(&name);
+                }
             }
+        } else {
+            per_book.push((series_id, events));
         }
     }
 
@@ -543,11 +601,22 @@ impl Activity {
         if !x.is_finite() || x <= 0.0 {
             return;
         }
+        if self.max_trigger_end_ns.is_none() {
+            self.sync_derived();
+        }
         let series_key = (party.clone(), quantity.clone());
-        let tracker = self.series.entry(series_key).or_default();
+        let sid = self.intern_series(&series_key);
+        let pos = usize::try_from(sid).expect("series id fits usize");
+        let tracker = &mut self.series_trackers[pos];
         if tracker.observe(monotonic_ns, x) {
             if let Some(last) = tracker.intervals.last() {
-                let end = last.end_ns;
+                let (start, end) = (last.start_ns, last.end_ns);
+                if let Some(slot) = self.active_triggers.iter_mut().find(|(id, _, _)| *id == sid) {
+                    slot.1 = start;
+                    slot.2 = end;
+                } else {
+                    self.active_triggers.push((sid, start, end));
+                }
                 if let Some(cur) = self.max_trigger_end_ns {
                     if end > cur {
                         self.max_trigger_end_ns = Some(end);
@@ -579,7 +648,7 @@ impl Activity {
     /// Open post-jump trigger intervals are archived under `gap_epoch` so
     /// unobserved time never dilutes conditional depletion rates.
     fn gap(&mut self) {
-        let any_triggered = self.series.values().any(|t| !t.intervals.is_empty());
+        let any_triggered = self.series_trackers.iter().any(|t| !t.intervals.is_empty());
         let epoch = self.gap_epoch;
         let mut closed = Vec::new();
         let mut closed_windows = Vec::new();
@@ -609,9 +678,10 @@ impl Activity {
         for (key, events) in closed_cond {
             self.bank_cond_events(key, events);
         }
-        for tracker in self.series.values_mut() {
+        for tracker in &mut self.series_trackers {
             tracker.archive_epoch(epoch);
         }
+        self.active_triggers.clear();
         self.max_trigger_end_ns = Some(0);
         self.gap_epoch = self.gap_epoch.checked_add(1).expect("gap epoch fits u64");
         self.evidence.update(b"G");
@@ -641,7 +711,7 @@ impl Activity {
     /// The windows' stream identifiers name nothing after this. Bank what
     /// they observed and close them all.
     fn close_all(&mut self) {
-        let any_triggered = self.series.values().any(|t| !t.intervals.is_empty());
+        let any_triggered = self.series_trackers.iter().any(|t| !t.intervals.is_empty());
         let epoch = self.gap_epoch;
         let mut closed = Vec::new();
         let mut closed_windows = Vec::new();
@@ -662,9 +732,10 @@ impl Activity {
             self.bank_cond_events(key, events);
         }
         self.books.clear();
-        for tracker in self.series.values_mut() {
+        for tracker in &mut self.series_trackers {
             tracker.archive_epoch(epoch);
         }
+        self.active_triggers.clear();
         self.max_trigger_end_ns = Some(0);
         self.gap_epoch = self.gap_epoch.checked_add(1).expect("gap epoch fits u64");
         self.evidence.update(b"C");
@@ -758,7 +829,7 @@ impl Activity {
 
     /// A socket closed: its books were observed through its last publication.
     fn retire_stream(&mut self, origin: &str, stream: u64) {
-        let any_triggered = self.series.values().any(|t| !t.intervals.is_empty());
+        let any_triggered = self.series_trackers.iter().any(|t| !t.intervals.is_empty());
         let epoch = self.gap_epoch;
         let mut closed = Vec::new();
         let mut closed_windows = Vec::new();
@@ -777,9 +848,9 @@ impl Activity {
                     if any_triggered {
                         closed_windows.push((name.clone(), (epoch, start, end)));
                     }
-                    for (series_key, &count) in &window.cond_events {
+                    for &(series_id, count) in &window.cond_events {
                         if count > 0 {
-                            closed_cond.push(((name.clone(), series_key.clone()), count));
+                            closed_cond.push(((name.clone(), series_id), count));
                         }
                     }
                 }
@@ -806,21 +877,19 @@ impl Activity {
 
     // Existing books update in place, without cloning the scoped key on every tick.
     pub(super) fn publish(&mut self, origin: &str, listing: &Agreement, epoch: u64, made: Made) {
-        let Self { books: all_books, series, max_trigger_end_ns, .. } = self;
+        if self.max_trigger_end_ns.is_none() {
+            self.sync_derived();
+        }
+        let Self {
+            books: all_books,
+            series_trackers,
+            active_triggers,
+            max_trigger_end_ns,
+            ..
+        } = self;
         let trigger_ceiling = match *max_trigger_end_ns {
             Some(ceiling) => ceiling,
-            None => {
-                let mut ceiling = 0u64;
-                for tracker in series.values() {
-                    if let Some(last) = tracker.intervals.last() {
-                        if last.end_ns > ceiling {
-                            ceiling = last.end_ns;
-                        }
-                    }
-                }
-                *max_trigger_end_ns = Some(ceiling);
-                ceiling
-            }
+            None => unreachable!("sync_derived populates max_trigger_end_ns"),
         };
         let books = match all_books.get_mut(origin) {
             Some(books) => books,
@@ -845,7 +914,7 @@ impl Activity {
             receipt: made.receipt,
             events: 0,
             reread: false,
-            cond_events: BTreeMap::new(),
+            cond_events: Vec::new(),
         };
         let next_stream = made.stream_id;
         let next_last = made.monotonic_ns;
@@ -889,9 +958,20 @@ impl Activity {
                 *old = fresh();
             }
             if counted && next_last <= trigger_ceiling {
-                for (series_key, tracker) in series.iter() {
-                    if tracker.is_active_at(next_last) {
-                        *old.cond_events.entry(series_key.clone()).or_default() += 1;
+                for &(sid, last_start, last_end) in active_triggers.iter() {
+                    let active = if next_last > last_end {
+                        false
+                    } else if next_last >= last_start {
+                        true
+                    } else {
+                        let pos = usize::try_from(sid).expect("series id fits usize");
+                        series_trackers[pos].is_active_at(next_last)
+                    };
+                    if active {
+                        match old.cond_events.iter_mut().find(|(id, _)| *id == sid) {
+                            Some((_, count)) => *count += 1,
+                            None => old.cond_events.push((sid, 1)),
+                        }
                     }
                 }
             }
@@ -951,12 +1031,12 @@ impl Activity {
     fn pooled_cond(
         &self,
         name: &(String, Key),
-        series_key: &SeriesKey,
+        series_id: u32,
+        tracker: &SeriesTracker,
         window: &Window,
         start: u64,
         end: u64,
     ) -> Option<Exposure> {
-        let tracker = self.series.get(series_key)?;
         let mut duration = tracker.overlap_ns(start, end);
         if let Some(banked) = self.banked_windows.get(name) {
             for &(ep, s, e) in banked {
@@ -967,14 +1047,14 @@ impl Activity {
             return None;
         }
         let mut cur_events = 0u64;
-        if let Some(&n) = window.cond_events.get(series_key) {
+        if let Some(&(_, n)) = window.cond_events.iter().find(|(id, _)| *id == series_id) {
             cur_events = n;
         }
         let mut banked_events = 0u64;
-        if let Some(&n) = self
+        if let Some(&(_, n)) = self
             .cond_banked_events
             .get(name)
-            .and_then(|m| m.get(series_key))
+            .and_then(|list| list.iter().find(|(id, _)| *id == series_id))
         {
             banked_events = n;
         }
@@ -1009,15 +1089,20 @@ impl Activity {
         let uncond = self.banked.get(name).into_iter().try_fold(current, |(events, duration), (e, d)| {
             Some((events.checked_add(*e)?, duration.checked_add(*d)?))
         });
-        if streams.is_empty() || self.series.is_empty() {
+        if streams.is_empty() || self.series_trackers.is_empty() {
             return (uncond, None);
         }
         let triggered = depth::worst_triggered(streams.iter().filter_map(|series_key| {
-            let tracker = self.series.get(series_key)?;
+            let sid = self.lookup_series_id(series_key)?;
+            let pos = match usize::try_from(sid) {
+                Ok(p) => p,
+                Err(_) => return None,
+            };
+            let tracker = self.series_trackers.get(pos)?;
             if !tracker.is_active_at(now_ns) {
                 return None;
             }
-            self.pooled_cond(name, series_key, window, start, end)
+            self.pooled_cond(name, sid, tracker, window, start, end)
         }));
         (uncond, triggered)
     }
@@ -1025,8 +1110,9 @@ impl Activity {
     /// Trigger intervals for every series that has experienced a jump in the current epoch.
     #[cfg(test)]
     pub(super) fn trigger_windows(&self) -> BTreeMap<SeriesKey, Vec<(u64, u64)>> {
-        self.series
+        self.series_keys
             .iter()
+            .zip(&self.series_trackers)
             .filter(|(_, tracker)| !tracker.intervals.is_empty())
             .map(|(key, tracker)| {
                 (
@@ -1044,13 +1130,15 @@ impl Activity {
     /// Factored trigger intervals for every series with jump intervals in the current epoch.
     pub(super) fn trigger_snapshot(&self) -> TriggerSnapshot {
         let mut index = BTreeMap::new();
+        let mut sid_to_snap = vec![None; self.series_keys.len()];
         let mut series = Vec::new();
-        for (key, tracker) in &self.series {
+        for (pos, (key, tracker)) in self.series_keys.iter().zip(&self.series_trackers).enumerate() {
             if tracker.intervals.is_empty() {
                 continue;
             }
             let id = u32::try_from(series.len()).expect("series count fits u32");
             index.insert(key.clone(), id);
+            sid_to_snap[pos] = Some(id);
             series.push(SeriesIntervals {
                 current: tracker.intervals.clone(),
                 archived: tracker.archived.clone(),
@@ -1059,6 +1147,7 @@ impl Activity {
         TriggerSnapshot {
             current_epoch: self.gap_epoch,
             index,
+            sid_to_snap,
             series,
         }
     }
@@ -1096,23 +1185,27 @@ impl Activity {
             Some(_) | None => Box::default(),
         };
         let mut events_by_id: Vec<(u32, u64)> = Vec::new();
-        for (series_key, &count) in &window.cond_events {
+        for &(sid, count) in &window.cond_events {
             if count > 0 {
-                if let Some(&id) = triggers.index.get(series_key) {
-                    events_by_id.push((id, count));
+                if let Ok(pos) = usize::try_from(sid) {
+                    if let Some(&Some(id)) = triggers.sid_to_snap.get(pos) {
+                        events_by_id.push((id, count));
+                    }
                 }
             }
         }
         if let Some(per_book) = self.cond_banked_events.get(name) {
-            for (series_key, &count) in per_book {
+            for &(sid, count) in per_book {
                 if count > 0 {
-                    if let Some(&id) = triggers.index.get(series_key) {
-                        if let Some(slot) = events_by_id.iter_mut().find(|(k, _)| *k == id) {
-                            if let Some(sum) = slot.1.checked_add(count) {
-                                slot.1 = sum;
+                    if let Ok(pos) = usize::try_from(sid) {
+                        if let Some(&Some(id)) = triggers.sid_to_snap.get(pos) {
+                            if let Some(slot) = events_by_id.iter_mut().find(|(k, _)| *k == id) {
+                                if let Some(sum) = slot.1.checked_add(count) {
+                                    slot.1 = sum;
+                                }
+                            } else {
+                                events_by_id.push((id, count));
                             }
-                        } else {
-                            events_by_id.push((id, count));
                         }
                     }
                 }
@@ -1294,6 +1387,8 @@ mod tests {
         let k_b = view::scoped_key(mkt_b.id());
 
         let mut act = Activity::default();
+        let sid_a = act.intern_series(&series_a);
+        let sid_b = act.intern_series(&series_b);
         act.banked.insert(("kalshi".into(), k_a.clone()), (1, 100));
         act.banked.insert(("kalshi".into(), k_b.clone()), (2, 200));
         act.banked.insert(("polymarket-us".into(), k_a.clone()), (3, 300));
@@ -1302,15 +1397,15 @@ mod tests {
         act.banked_windows.insert(("polymarket-us".into(), k_a.clone()), vec![(0, 10, 310)]);
         act.cond_banked_events.insert(
             ("kalshi".into(), k_a.clone()),
-            BTreeMap::from([(series_a.clone(), 1), (series_b.clone(), 2)]),
+            vec![(sid_a, 1), (sid_b, 2)],
         );
         act.cond_banked_events.insert(
             ("kalshi".into(), k_b.clone()),
-            BTreeMap::from([(series_a.clone(), 3)]),
+            vec![(sid_a, 3)],
         );
         act.cond_banked_events.insert(
             ("polymarket-us".into(), k_a.clone()),
-            BTreeMap::from([(series_a.clone(), 4)]),
+            vec![(sid_a, 4)],
         );
 
         // Positive control: retire(kalshi, mkt_a) removes ONLY (kalshi, mkt_a)'s entries.
@@ -1325,11 +1420,11 @@ mod tests {
         assert!(act
             .cond_banked_events
             .get(&("kalshi".into(), k_b.clone()))
-            .is_some_and(|m| m.contains_key(&series_a)));
+            .is_some_and(|m| m.iter().any(|(id, _)| *id == sid_a)));
         assert!(act
             .cond_banked_events
             .get(&("polymarket-us".into(), k_a.clone()))
-            .is_some_and(|m| m.contains_key(&series_a)));
+            .is_some_and(|m| m.iter().any(|(id, _)| *id == sid_a)));
 
         // Adversarial control: retiring an absent listing leaves evidence digest unchanged.
         let mid_digest = act.digest();
@@ -1346,7 +1441,7 @@ mod tests {
         assert!(act
             .cond_banked_events
             .get(&("polymarket-us".into(), k_a))
-            .is_some_and(|m| m.contains_key(&series_a)));
+            .is_some_and(|m| m.iter().any(|(id, _)| *id == sid_a)));
     }
 
     #[test]
@@ -1361,8 +1456,11 @@ mod tests {
             (b"quantity".to_vec(), b"ETHUSD_RTI".to_vec()),
         );
         // Trigger both series at t = 100s (interval [100s, 105s]) in epoch 0.
-        act.series.entry(series_a.clone()).or_default().open_trigger(100_000_000_000);
-        act.series.entry(series_b.clone()).or_default().open_trigger(100_000_000_000);
+        let sid_a = act.intern_series(&series_a);
+        let sid_b = act.intern_series(&series_b);
+        act.series_trackers[usize::try_from(sid_a).unwrap()].open_trigger(100_000_000_000);
+        act.series_trackers[usize::try_from(sid_b).unwrap()].open_trigger(100_000_000_000);
+        act.sync_derived();
         // Open 50 books on socket 7 at t = 90s; books 1..50 stay quiet during [100s, 105s] while
         // book 0 ticks at 101s and 102s (extending socket 7's `through = 102s` across all 50 books).
         for i in 0..50u64 {
@@ -1382,13 +1480,15 @@ mod tests {
         assert_eq!(act.cond_banked_events[&m0].len(), 2);
 
         // Post-gap epoch 1: pre-gap [100s, 105s] must NOT be active at t = 103s!
-        assert!(!act.series[&series_a].is_active_at(103_000_000_000));
+        assert!(!act.series_trackers[usize::try_from(sid_a).unwrap()].is_active_at(103_000_000_000));
         // Trigger series_a again at t = 200s ([200s, 205s]) and confirm TriggerSnapshot pools
         // pre-gap [100s, 102s] (2s) + post-gap [200s, 203s] (3s) = 5s and 2 banked events!
-        act.series.get_mut(&series_a).expect("series_a").open_trigger(200_000_000_000);
+        act.series_trackers[usize::try_from(sid_a).unwrap()].open_trigger(200_000_000_000);
+        act.sync_derived();
         let snap = act.trigger_snapshot();
         let idx_a = snap.index[&series_a];
-        let cond_ev = vec![(idx_a, act.cond_banked_events[&m0][&series_a])];
+        let banked_a = act.cond_banked_events[&m0].iter().find(|(id, _)| *id == sid_a).unwrap().1;
+        let cond_ev = vec![(idx_a, banked_a)];
         let pooled = snap.worst_triggered(
             Some((190_000_000_000, 203_000_000_000)),
             &act.banked_windows[&m0],
@@ -1398,5 +1498,26 @@ mod tests {
         );
         // 1 event on [101s] + 1 event on [102s] = 2 events in epoch 0; 2s (epoch 0) + 3s (epoch 1) = 5s!
         assert_eq!(pooled, Some((2, 5_000_000_000)));
+
+        // Checkpoint round-trip + out-of-order monotonic timestamp control across streams:
+        // saving and reloading `Activity` rebuilds derived `series_id_of`/`active_triggers`
+        // lazily and preserves exact conditional counts even when a second book ticks inside
+        // an earlier trigger interval while a later trigger interval is already open.
+        act.series_trackers[usize::try_from(sid_a).unwrap()].open_trigger(220_000_000_000);
+        let mut buf = Vec::new();
+        crate::outcome::observation::checkpoint::Store::save(&act, &mut buf).unwrap();
+        let mut restored: Activity =
+            crate::outcome::observation::checkpoint::Store::load(&mut buf.as_slice()).unwrap();
+        assert!(restored.max_trigger_end_ns.is_none());
+        let m1 = Agreement::of(Scoped::of(b"kalshi market", b"M-1"));
+        restored.publish("kalshi", &m1, 1, Made { receipt: 300, stream_id: 8, wall_ns: 199_000_000_000, monotonic_ns: 199_000_000_000 });
+        // Tick inside the earlier [200s, 205s] interval (strictly before last_start = 220s).
+        restored.publish("kalshi", &m1, 1, Made { receipt: 301, stream_id: 8, wall_ns: 202_000_000_000, monotonic_ns: 202_000_000_000 });
+        // Tick outside any interval (210s) must NOT increment.
+        restored.publish("kalshi", &m1, 1, Made { receipt: 302, stream_id: 8, wall_ns: 210_000_000_000, monotonic_ns: 210_000_000_000 });
+        // Tick inside the latest [220s, 225s] interval must increment.
+        restored.publish("kalshi", &m1, 1, Made { receipt: 303, stream_id: 8, wall_ns: 221_000_000_000, monotonic_ns: 221_000_000_000 });
+        let win_m1 = &restored.books["kalshi"].registries[b"kalshi market".as_slice()][b"M-1".as_slice()];
+        assert_eq!(win_m1.cond_events, vec![(sid_a, 2)]);
     }
 }

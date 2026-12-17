@@ -523,6 +523,15 @@ fn resolution_account_terms(
 // classified(measured_machine): parallel resolve threshold above scoped thread-spawn overhead on 2 decide cores
 const PARALLEL_RESOLVE_MIN: usize = 512;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotKind {
+    Active,
+    EmptyExcluded,
+    DriverExcluded,
+    Absent,
+    Other,
+}
+
 #[derive(Default)]
 pub struct Projector {
     books: Arc<BTreeMap<Name, Arc<Projected>>>,
@@ -540,6 +549,9 @@ pub struct Projector {
     moved_series: Vec<Arc<BTreeSet<(Key, Key)>>>,
     /// Market slots published since the last step, accumulated while the worker is busy.
     slots: BTreeSet<usize>,
+    /// Dense slot -> `(Name, SlotKind)` cache enabling O(1) zero-allocation skip of unchanged
+    /// empty, active, and driver slots before constructing `BTreeSet<Name>` invalidation sets.
+    slot_track: Vec<Option<(Name, SlotKind)>>,
     /// A `.changes` ring reread occurred since the last step while `View` stayed continuous:
     /// diff cells and ticks against retained state without discarding cached resolutions.
     reread: bool,
@@ -608,18 +620,73 @@ impl Projector {
         let slots = std::mem::take(&mut self.slots);
         // Books whose terms must be resolved again, and books whose cell alone changed.
         let (resolve, holders_by_origin) = self.invalidate(view, &bankroll, &utc)?;
-        let mut invalid = resolve.clone();
-        for &slot in &slots {
-            let cell = &view.market.cells()[slot];
-            invalid.insert((cell.origin.clone(), scoped_key(cell.listing.id())));
-        }
         // A held or worked listing stays priceable whatever its book shows.
         let exposed: BTreeSet<Name> = bankroll.holdings.iter()
             .map(|h| (h.origin.clone(), h.holding.listing.clone()))
             .chain(bankroll.working_orders.iter().map(|w| (w.origin.clone(), scoped_key(w.listing.id()))))
             .collect();
-        invalid.extend(exposed.iter().cloned());
         let acting: BTreeSet<&str> = bankroll.pools.iter().map(|p| p.origin.as_str()).collect();
+        let cells = view.market.cells();
+        if self.slot_track.len() < cells.len() {
+            self.slot_track.resize(cells.len(), None);
+        }
+        let mut invalid = resolve.clone();
+        let mut known_slots: BTreeMap<Name, usize> = BTreeMap::new();
+        let mut fast_skipped = 0usize;
+        for &slot in &slots {
+            let cell = &cells[slot];
+            let matches_cached = self.slot_track[slot].as_ref().is_some_and(|(cached, _)| {
+                cached.0 == cell.origin
+                    && cached.1 .0 == cell.listing.id().registry()
+                    && cached.1 .1 == cell.listing.id().code()
+            });
+            if !matches_cached {
+                let name = (cell.origin.clone(), scoped_key(cell.listing.id()));
+                self.slot_track[slot] = Some((name, SlotKind::Other));
+            }
+            let (name, kind) = self.slot_track[slot].as_ref().expect("populated slot track");
+            if !resolve.contains(name) && !exposed.contains(name) {
+                let is_acting = acting.contains(cell.origin.as_str());
+                let has_book = cell.book.is_some() || cell.top.is_some();
+                match kind {
+                    SlotKind::Absent if !has_book => {
+                        fast_skipped += 1;
+                        continue;
+                    }
+                    SlotKind::EmptyExcluded if is_acting && has_book => {
+                        let empty = match (&cell.book, &cell.top) {
+                            (Some(book), _) => book.bids.is_empty() && book.asks.is_empty(),
+                            (None, Some(top)) => top.bids.is_empty() && top.asks.is_empty(),
+                            (None, None) => false,
+                        };
+                        if empty {
+                            fast_skipped += 1;
+                            continue;
+                        }
+                    }
+                    SlotKind::Active if is_acting => {
+                        if self.books.get(name).is_some_and(|old| old.slot == slot && *old.cell == *cell) {
+                            fast_skipped += 1;
+                            continue;
+                        }
+                    }
+                    SlotKind::DriverExcluded if !is_acting && has_book => {
+                        if self.drivers.books.get(name).is_some_and(|old| old.slot == slot && *old.cell == *cell) {
+                            fast_skipped += 1;
+                            continue;
+                        }
+                    }
+                    SlotKind::Active
+                    | SlotKind::EmptyExcluded
+                    | SlotKind::DriverExcluded
+                    | SlotKind::Absent
+                    | SlotKind::Other => {}
+                }
+            }
+            known_slots.insert(name.clone(), slot);
+            invalid.insert(name.clone());
+        }
+        invalid.extend(exposed.iter().cloned());
         // Identify the subset of `invalid` that genuinely needs `Self::resolve`; parallelize when
         // large (e.g. cold start across ~160k books) while keeping deterministic merge order.
         let need_resolve: Vec<(Name, usize)> = {
@@ -629,11 +696,17 @@ impl Projector {
                 if !held && !acting.contains(name.0.as_str()) {
                     continue;
                 }
-                let agreement = exact::name::Agreement::of(exact::name::Scoped::of(&name.1 .0, &name.1 .1));
-                let Some(slot) = view.market.slot(&name.0, &agreement) else {
-                    continue;
+                let slot = match known_slots.get(name).copied() {
+                    Some(slot) => slot,
+                    None => {
+                        let agreement = exact::name::Agreement::of(exact::name::Scoped::of(&name.1 .0, &name.1 .1));
+                        let Some(slot) = view.market.slot(&name.0, &agreement) else {
+                            continue;
+                        };
+                        slot
+                    }
                 };
-                let cell = &view.market.cells()[slot];
+                let cell = &cells[slot];
                 let non_empty = match (&cell.book, &cell.top) {
                     (Some(book), _) => !book.bids.is_empty() || !book.asks.is_empty(),
                     (None, Some(top)) => !top.bids.is_empty() || !top.asks.is_empty(),
@@ -691,7 +764,7 @@ impl Projector {
                 pre_resolved.insert(name, res);
             }
         }
-        let Self { books, index, changed, changed_drivers, excluded, excluded_counts, readers, by_origin, drivers, term_cache, .. } = self;
+        let Self { books, index, changed, changed_drivers, excluded, excluded_counts, readers, by_origin, drivers, term_cache, slot_track, .. } = self;
         let books = Arc::make_mut(books);
         let index = Arc::make_mut(index);
         let drivers = Arc::make_mut(drivers);
@@ -703,13 +776,18 @@ impl Projector {
             let held = exposed.contains(&name);
             let is_acting = acting.contains(name.0.as_str());
             let must_resolve = resolve.contains(&name);
-            let agreement = exact::name::Agreement::of(exact::name::Scoped::of(&name.1 .0, &name.1 .1));
-            let current_slot = view.market.slot(&name.0, &agreement);
-            let current_cell = current_slot.map(|slot| &view.market.cells()[slot]);
+            let current_slot = match known_slots.get(&name).copied() {
+                Some(slot) => Some(slot),
+                None => {
+                    let agreement = exact::name::Agreement::of(exact::name::Scoped::of(&name.1 .0, &name.1 .1));
+                    view.market.slot(&name.0, &agreement)
+                }
+            };
+            let current_cell = current_slot.map(|slot| &cells[slot]);
             // A book at an origin the desk does not trade is observation's driver.
             if !is_acting && !held {
                 let next_driver = current_slot.and_then(|slot| {
-                    let cell = &view.market.cells()[slot];
+                    let cell = &cells[slot];
                     (cell.book.is_some() || cell.top.is_some()).then_some((slot, cell))
                 });
                 let driver_same = match (drivers.books.get(&name), next_driver) {
@@ -722,16 +800,23 @@ impl Projector {
                 if !driver_same {
                     drivers.remove(&name);
                     if let Some((slot, cell)) = next_driver {
-                        let listing = view.listing(&agreement).map(Arc::new);
+                        let listing = view.listing(&cell.listing).map(Arc::new);
                         drivers.insert(name.clone(), Driver { slot, cell: Arc::new(cell.clone()), listing });
+                        dirty_slots.insert(slot);
+                    } else if let Some(slot) = current_slot {
+                        dirty_slots.insert(slot);
                     }
                     changed_drivers.insert(name.clone());
                 }
                 if !books.contains_key(&name)
+                    && next_driver.is_some()
                     && excluded.get(&name).is_some_and(|reason| {
                         *reason == format!("book: no funded pool at its origin ({})", name.0)
                     })
                 {
+                    if let Some(slot) = current_slot {
+                        slot_track[slot] = Some((name, SlotKind::DriverExcluded));
+                    }
                     continue;
                 }
             } else if drivers.remove(&name) {
@@ -745,6 +830,7 @@ impl Projector {
                         && *old.cell == *cell
                         && old.standing == Standing::of(view, &name.0, &cell.listing)
                     {
+                        slot_track[slot] = Some((name, SlotKind::Active));
                         continue;
                     }
                 } else if !held && !books.contains_key(&name) {
@@ -761,6 +847,9 @@ impl Projector {
                             || (current_cell.is_some()
                                 && excluded.get(&name).is_some_and(|r| r == "book: no displayed level")))
                     {
+                        if let Some(slot) = current_slot {
+                            slot_track[slot] = Some((name, SlotKind::EmptyExcluded));
+                        }
                         continue;
                     }
                 }
@@ -796,6 +885,7 @@ impl Projector {
                             }
                     });
                     if unchanged {
+                        slot_track[projected.slot] = Some((name, SlotKind::Active));
                         continue;
                     }
                     if let Ok(r) = &projected.resolution {
@@ -805,33 +895,51 @@ impl Projector {
                     }
                     exclude(excluded, excluded_counts, &name, None);
                     by_origin.entry(name.0.clone()).or_default().insert(name.clone());
-                    index.update(projected.slot, &projected.cell);
-                    changed.insert(name.clone(), projected.slot);
-                    dirty_slots.insert(projected.slot);
-                    books.insert(name, Arc::new(projected));
+                    let new_slot = projected.slot;
+                    index.update(new_slot, &projected.cell);
+                    changed.insert(name.clone(), new_slot);
+                    dirty_slots.insert(new_slot);
+                    slot_track[new_slot] = Some((name.clone(), SlotKind::Active));
+                    if let Some(old) = books.insert(name, Arc::new(projected)) {
+                        if old.slot != new_slot && old.slot < slot_track.len() {
+                            slot_track[old.slot] = None;
+                        }
+                    }
                 }
                 Err(reason) => {
                     if let Some(old) = books.remove(&name) {
                         index.remove(old.slot, &name);
                         changed.insert(name.clone(), old.slot);
                         dirty_slots.insert(old.slot);
+                        if old.slot < slot_track.len() {
+                            slot_track[old.slot] = None;
+                        }
                     }
                     if let Some(names) = by_origin.get_mut(&name.0) {
                         names.remove(&name);
                     }
+                    let has_book = current_cell.is_some_and(|c| c.book.is_some() || c.top.is_some());
+                    let track_kind = match reason.as_deref() {
+                        Some("book: no displayed level") if is_acting && !held && has_book => SlotKind::EmptyExcluded,
+                        Some(_) if !is_acting && !held && has_book => SlotKind::DriverExcluded,
+                        None if !has_book && !held => SlotKind::Absent,
+                        Some(_) | None => SlotKind::Other,
+                    };
                     exclude(excluded, excluded_counts, &name, reason);
+                    if let Some(slot) = current_slot {
+                        slot_track[slot] = Some((name, track_kind));
+                    }
                 }
             }
         }
         let pools_moved = self.pools_moved(&bankroll);
         let claims = self.claims(view, &mut resolver, &exposed, &resolve, &bankroll, &utc, &holders_by_origin);
         let solicitations = self.solicitations(view, &mut resolver, &acting, &resolve, &bankroll, &utc, &holders_by_origin);
-        let inv_slots = if reread { &dirty_slots } else { &slots };
-        let inventory = self.inventory(view, inv_slots, &exposed, pools_moved, &bankroll, &utc)?;
+        let inventory = self.inventory(view, &dirty_slots, &exposed, pools_moved, &bankroll, &utc)?;
         self.cut = Some(view.cut_u64());
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
             eprintln!(
-                "projector_advance cut={} reread={} invalid={} resolve={} resolved={} changed={} slots={} dirty_slots={} secs={:.3}",
+                "projector_advance cut={} reread={} invalid={} resolve={} resolved={} changed={} slots={} fast_skipped={} dirty_slots={} secs={:.3}",
                 view.cut_u64(),
                 reread,
                 invalid_count,
@@ -839,6 +947,7 @@ impl Projector {
                 resolved_count,
                 self.changed.len(),
                 slots.len(),
+                fast_skipped,
                 dirty_slots.len(),
                 started.elapsed().as_secs_f64(),
             );
@@ -1271,6 +1380,7 @@ impl Projector {
                 reset_full = true;
                 // No linked cut: every book the market holds is resolved afresh.
                 self.term_cache.clear();
+                self.slot_track.clear();
                 Arc::make_mut(&mut self.books).clear();
                 self.index = Arc::default();
                 self.drivers = Arc::default();
@@ -1288,6 +1398,7 @@ impl Projector {
         }
         if !origins.is_empty() {
             self.term_cache.clear();
+            self.slot_track.clear();
         }
         for origin in &origins {
             if let Some(names) = self.by_origin.get(origin) {
