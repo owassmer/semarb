@@ -711,20 +711,12 @@ def test_a_green_gates_slowest_tests_become_the_next_runs_priorities(tmp_path: P
     details["slowest"][1]["seconds"] = runner.PRIORITY_FLOOR_S - 0.1
     assert runner.write_test_priorities(details, path) == 10
 
-    # A per-commit run gets the checkout's own config followed by the priorities.
+    # Every gate's environment names the priorities, which xtask's test lane reads.
     monkeypatch.setattr(runner, "TEST_PRIORITIES", path)
     work = tmp_path / "work"
-    (work / "rust" / ".config").mkdir(parents=True)
-    (work / "rust" / ".config" / "nextest.toml").write_text("[profile.default]\nslow-timeout = { period = \"30s\", terminate-after = 10 }\n", encoding="utf-8")
-    args = runner.nextest_config_args(work, tmp_path)
-    assert args[0] == "--config-file"
-    merged = tomllib.loads(Path(args[1]).read_text(encoding="utf-8"))
-    assert merged["profile"]["default"]["slow-timeout"]["terminate-after"] == 10
-    assert len(merged["profile"]["default"]["overrides"]) == 10
     env = runner.base_env(work, tmp_path / "target", tmp_path / "tmp", "", incremental=False)
     assert env["SEMARB_NEXTEST_PRIORITIES"] == str(path)
     path.unlink()
-    assert runner.nextest_config_args(work, tmp_path) == []
     # Inside a CI job the runner's own environment names the file; once it is gone, no
     # environment built from that one names it (14 Dec 19:54-20:02Z: it did, and this suite failed
     # in every gate until the file was moved aside).
@@ -1263,6 +1255,71 @@ def test_a_per_commit_check_runs_on_the_change_as_it_would_land(tmp_path: Path, 
     red = runner.run_per_commit_job({"sha": mine, "mode": "release"})
     assert red["status"] == "FAIL" and checked == []
     assert "o.txt" in red["reason"] and "a different o.txt" in red["reason"]
+
+
+def test_a_per_commit_check_runs_the_land_gates_checks_in_its_warm_target_and_moves_nothing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # 17 Dec 16:59Z: a `ci.py --wip` check ran per-commit lanes of its own (every test of the
+    # workspace, no record of passing binaries, a cold /fast/ci-test) for over 25 minutes while a
+    # land waited behind it. A per-commit check is the land gate's check of the change as it would
+    # land, in the land gate's target, filed under the mode that asked for it.
+    w = _land_world(tmp_path, monkeypatch)
+    runner = w["runner"]
+    checked: list[dict] = []
+
+    def fake_run_ci_job(job):
+        checked.append(job)
+        return {"sha": job["sha"], "mode": job["mode"], "status": "PASS", "exit_code": 0, "log_dir": "x"}
+
+    monkeypatch.setattr(runner, "run_ci_job", fake_run_ci_job)
+    tip = runner.integration_tip()
+    for mode in runner.PER_COMMIT_MODES:
+        checked.clear()
+        v = runner.run_per_commit_job({"sha": w["second"], "mode": mode, "priority": 2})
+        assert [(j["mode"], j["merge"], j[runner.PER_COMMIT_KEY]) for j in checked] == [
+            (runner.LAND_GATE_MODE, False, mode)
+        ]
+        assert v["mode"] == mode and v["sha"] == w["second"] and v["tested_as"] == checked[0]["sha"]
+        assert runner.integration_tip() == tip
+        saved = json.loads((tmp_path / "verdicts" / mode / f"{w['second']}.json").read_text(encoding="utf-8"))
+        assert saved["mode"] == mode and saved["tested_as"] == v["tested_as"]
+
+
+def test_a_per_commit_check_gives_way_to_any_queued_land_and_to_nothing_like_itself(tmp_path, monkeypatch):
+    runner = _load("ci_runner")
+    monkeypatch.setattr(runner, "QUEUE_DIR", tmp_path / "queue")
+    monkeypatch.setattr(runner, "HOLDS_DIR", tmp_path / "holds")
+    monkeypatch.setattr(runner, "CLAIMS_DIR", tmp_path / "claims")
+    (tmp_path / "queue").mkdir()
+    check = {"sha": "e" * 40, "mode": runner.LAND_GATE_MODE, runner.PER_COMMIT_KEY: "fast", "merge": False, "priority": 2}
+
+    def with_queued(queued):
+        for path in (tmp_path / "queue").glob("*.json"):
+            path.unlink()
+        runner.atomic_write_json(tmp_path / "queue" / "queued.json", queued)
+        stop = runner.LaneStop(enabled=True)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            lane = pool.submit(runner.run_step, _sh("sleep 2"), cwd=tmp_path, env=os.environ.copy(),
+                               log_path=tmp_path / "build.log", stop=stop)
+            yielded = runner.yield_branch_to_release(check, stop, [lane])
+            return yielded, lane.result(timeout=10)
+
+    # An ordinary land, not only an urgent one, stops the check, and the daemon puts it back.
+    land = {"sha": "d" * 40, "mode": "land", "priority": 2}
+    yielded, lane = with_queued(land)
+    assert yielded == land["sha"] and lane["stopped"]
+    # Another per-commit check or a pre-gate is no reason to stop.
+    for peer in ({"sha": "f" * 40, "mode": "fast", "priority": 2}, {"sha": "a" * 40, "mode": "pregate", "priority": 3}):
+        yielded, lane = with_queued(peer)
+        assert yielded is None and lane["exit_code"] == 0
+
+
+def test_per_commit_modes_have_no_lanes_of_their_own() -> None:
+    runner = _load("ci_runner")
+    for mode in runner.PER_COMMIT_MODES:
+        with pytest.raises(ValueError, match="land gate"):
+            runner.run_ci_job({"sha": "a" * 40, "mode": mode})
 
 
 def test_a_change_already_carried_by_one_ahead_of_it_lands_with_it_or_waits_for_it(tmp_path: Path, monkeypatch) -> None:

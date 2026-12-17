@@ -2,9 +2,12 @@
 """Single worker command for SemArb CI on gate-1.
 
 Replaces tar+scp+rm-rf syncs and 8 private full builds with one git-backed serialized runner:
-  python3 .agents/tools/ci.py                          # test current HEAD (fast per-commit CI, <60s target)
-  python3 .agents/tools/ci.py --wip                    # test dirty working tree via immutable git commit
-  python3 .agents/tools/ci.py --release                # test current HEAD with --release incremental
+  python3 .agents/tools/ci.py                          # check HEAD as it would land: replayed onto the tip and run
+                                                       # through the land gate (its warm target, each test whose reach
+                                                       # changed, its record of passing binaries), moving nothing; any
+                                                       # queued land goes first and the check is put back after it
+  python3 .agents/tools/ci.py --wip                    # the same check of the dirty working tree, via an immutable commit
+  python3 .agents/tools/ci.py --release                # the same check, filed under `release`
   python3 .agents/tools/ci.py --release-gate           # full xtask gate (Charon/Aeneas/Lean/bins/controls)
   python3 .agents/tools/ci.py --detach                 # push + enqueue and return immediately
   python3 .agents/tools/ci.py --all-lanes              # run every lane to its end (default: a red lane stops the others)
@@ -460,7 +463,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("sync_name", nargs="?", help="Destination name for 'sync' or binary/example name for 'build'")
     parser.add_argument("build_ref", nargs="?", help="Optional git ref/SHA for 'build' (default HEAD)")
     parser.add_argument("--wip", action="store_true", help="Test uncommitted working tree via immutable git commit")
-    parser.add_argument("--release", action="store_true", help="Run per-commit CI using --release incremental")
+    parser.add_argument("--release", action="store_true", help="The per-commit land-gate check, filed under `release`")
     parser.add_argument("--release-gate", action="store_true", help="Run full xtask gate + shipping binaries + Lean")
     parser.add_argument("--example", action="store_true", help="With 'build': build an --example target instead of --bin")
     parser.add_argument("-p", "--package", default="", help="With 'build': Cargo package name")

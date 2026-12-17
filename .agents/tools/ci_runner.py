@@ -61,6 +61,11 @@ PREGATE_MODE = "pregate"
 # Per-commit verdict modes. A branch job in one of these modes whose content is already in
 # integration is dropped; release-gate and build-bin jobs name an exact commit's artifacts and stay.
 PER_COMMIT_MODES = ("fast", "release")
+# A per-commit check runs as the land gate's check of the change as it would land, in the land
+# gate's warm target with its record of passing test binaries, moving nothing (run_per_commit_job).
+# Its land-gate job carries the per-commit mode it answers under this key; it gives way to any land
+# (yield_branch_to_release), and its verdict is filed under that mode.
+PER_COMMIT_KEY = "per_commit"
 # The gate a land job's candidates take: every check of the release gate, compiled incrementally
 # and publishing no binaries (rust/xtask/src/main.rs, GateBuild). The release gate keeps the
 # shipping binaries' target and publishes what it tested; a release is staged from one.
@@ -564,22 +569,9 @@ def write_test_priorities(details: dict[str, Any], path: Path | None = None) -> 
     return 100 - priority
 
 
-def nextest_config_args(work_dir: Path, tmp_dir: Path) -> list[str]:
-    """`--config-file` for a nextest run: the checkout's rust/.config/nextest.toml followed by the
-    written priorities, when there are any (xtask's gate does the same from
-    SEMARB_NEXTEST_PRIORITIES). Without priorities, nextest reads the checkout's file itself."""
-    if not TEST_PRIORITIES.is_file():
-        return []
-    repo_config = work_dir / "rust" / ".config" / "nextest.toml"
-    base = repo_config.read_text(encoding="utf-8") if repo_config.is_file() else ""
-    merged = tmp_dir / "nextest.toml"
-    merged.write_text(base + "\n" + TEST_PRIORITIES.read_text(encoding="utf-8"), encoding="utf-8")
-    return ["--config-file", str(merged)]
-
-
 # Every Cargo target the runner's jobs build in. The pre-warm's own (/fast/ci-prewarm) is repaired
 # by the pre-warm, under its lock.
-CI_TARGET_DIRS = ("ci-artifacts", "ci-clippy-branch", "ci-release", "ci-release-test", "ci-test", "ci-clippy", "ci-formal", "ci-land", "ci-clippy-land")
+CI_TARGET_DIRS = ("ci-artifacts", "ci-clippy-branch", "ci-release", "ci-clippy", "ci-land", "ci-clippy-land")
 # Directories of a Cargo target that hold no unit fingerprints, so the scan never walks them.
 _NOT_UNITS = {"out", "deps", "incremental", "examples", ".fingerprint", "cargo-timings", "doc", "tmp", "lib", "package"}
 
@@ -944,20 +936,6 @@ def checkout_commit(sha: str, log_dir: Path) -> dict[str, Any]:
     }
 
 
-def has_xtask_subcommand(work_dir: Path, token: str) -> bool:
-    main_rs = work_dir / "rust" / "xtask" / "src" / "main.rs"
-    if not main_rs.is_file():
-        return False
-    return f'Some("{token}")' in main_rs.read_text(encoding="utf-8", errors="replace")
-
-
-def has_profile(work_dir: Path, name: str) -> bool:
-    toml = work_dir / "rust" / "Cargo.toml"
-    if not toml.is_file():
-        return False
-    return f"[profile.{name}]" in toml.read_text(encoding="utf-8", errors="replace")
-
-
 def release_targets(work_dir: Path, env: dict[str, str]) -> dict[str, str]:
     """Publish workspace binaries and exactly the examples shipped by this commit's hosts."""
     metadata = subprocess.run(
@@ -1045,7 +1023,9 @@ def yield_branch_to_release(job, stop, lanes):
     artifact = (job.get("mode") == "release-gate" and not job.get("merge")
                 and not job.get("force") and int(job.get("priority", 1)) >= 1)
     pregate = bool(job.get(PREGATE_MODE))
-    if not stop.enabled or not (artifact or pregate or already_in_integration_candidate(job)):
+    # A per-commit check is a worker's question; any land is the queue's progress.
+    per_commit = str(job.get(PER_COMMIT_KEY, "")) in PER_COMMIT_MODES
+    if not stop.enabled or not (artifact or pregate or per_commit or already_in_integration_candidate(job)):
         return None
     while wait(lanes, timeout=1).not_done and stop.reason is None:
         # The merge queue's own release gate gives way to any land, until a deploy claims it.
@@ -1053,7 +1033,7 @@ def yield_branch_to_release(job, stop, lanes):
         for _, queued in _read_queue():
             urgent = (queued.get("mode") == "release-gate" and queued.get("merge")
                       and queue_rank(queued)[0] < 0)
-            land = gives_way and verdict_mode_key(queued) == LAND_MODE
+            land = (gives_way or per_commit) and verdict_mode_key(queued) == LAND_MODE
             # A pre-gate is speculative: whatever else is asked for goes first.
             anything = pregate and verdict_mode_key(queued) != PREGATE_MODE
             if (urgent or land or anything or is_next_land(queued)) and held_by(queued) is None:
@@ -1121,6 +1101,8 @@ def release_root(sha: str, manifest: dict, tests: dict, published: dict, logs: P
 def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
     sha = str(job["sha"])
     mode = str(job.get("mode", "fast"))
+    if mode in PER_COMMIT_MODES:
+        raise ValueError(f"a {mode} check runs as the land gate's check (run_per_commit_job), not lanes of its own")
     started_utc = utc_now()
     t_total = monotonic_ms()
     log_dir = LOGS_ROOT / sha[:12] / mode
@@ -1208,7 +1190,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                         successor = release_successor(job)
                         if successor and stop.stop(f"superseded by {successor}"):
                             return drop_job(None, job, "superseded", {"by": successor})
-                elif mode == "release-gate" or job.get(PREGATE_MODE):
+                elif mode == "release-gate" or job.get(PREGATE_MODE) or job.get(PER_COMMIT_KEY):
                     waiting = yield_branch_to_release(job, stop, [f_gate, f_py])
                     if waiting:
                         raise ReleaseWaiting(waiting)
@@ -1353,252 +1335,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
             atomic_write_json(VERDICTS_DIR / verdict_key / f"{sha}.json", verdict)
             return verdict
 
-        # Per-commit modes:
-        # - "fast": uses [profile.ci] if defined (else --release) with incremental=1 + mold
-        # - "release": uses --release with incremental=1 + mold
-        use_ci_profile = (mode == "fast") and has_profile(WORK_DIR, "ci")
-        nextest_profile_args = ["--cargo-profile", "ci"] if use_ci_profile else ["--cargo-profile", "release"]
-        cargo_profile_args = ["--profile", "ci"] if use_ci_profile else ["--release"]
-        test_target = FAST_ROOT / ("ci-test" if use_ci_profile else "ci-release-test")
-        clippy_target = seeded_target("ci-clippy-branch", "ci-clippy")
-        formal_target = FAST_ROOT / "ci-formal"
-
-        cpus = os.cpu_count() or 4
-        clippy_jobs = max(2, cpus // 3)
-        # The test build is the critical path, and it is limited by job slots: from ~20 s on, 10-37
-        # of its units stood ready while it held 18 slots on 24 vCPUs, and the vCPUs it left went
-        # to gate-1's nice-19 work (79f1ef55, 9ae89e19 timing reports). With a slot per vCPU the
-        # scheduler gives those back to it. Clippy and formal finish within the first ~20 s, while
-        # the build is still waiting on its view -> codec -> intake chain and runs few units.
-        test_jobs = cpus
-        test_threads = max(4, cpus - 2)
-        formal_jobs = max(2, cpus // 6)
-        lean_jobs = max(2, cpus // 2)
-        env_clippy = base_env(
-            WORK_DIR,
-            clippy_target,
-            tmp_dir,
-            rustflags,
-            incremental=False,
-            build_jobs=clippy_jobs,
-        )
-        env_test = base_env(
-            WORK_DIR,
-            test_target,
-            tmp_dir,
-            rustflags,
-            incremental=True,
-            build_jobs=test_jobs,
-            test_threads=test_threads,
-        )
-        env_formal = base_env(
-            WORK_DIR,
-            formal_target,
-            tmp_dir,
-            rustflags,
-            incremental=False,
-            build_jobs=formal_jobs,
-            lean_threads=lean_jobs,
-        )
-
-        def lane_clippy() -> dict[str, Any]:
-            return run_step(
-                [
-                    "cargo",
-                    "clippy",
-                    "--offline",
-                    "--locked",
-                    "--release",
-                    "--workspace",
-                    "--all-targets",
-                    "--",
-                    "-D",
-                    "warnings",
-                ],
-                cwd=rust_dir,
-                env=env_clippy,
-                log_path=log_dir / "clippy.log",
-                stop=stop,
-            )
-
-        def lane_tests() -> dict[str, Any]:
-            t0 = monotonic_ms()
-            steps: dict[str, Any] = {}
-            nextest_log = log_dir / "nextest.log"
-            clear_timing_reports(test_target)
-            nextest = run_step(
-                [
-                    "cargo",
-                    "nextest",
-                    "run",
-                    "--offline",
-                    "--locked",
-                    *nextest_profile_args,
-                    *nextest_config_args(WORK_DIR, tmp_dir),
-                    "--timings",
-                    "--workspace",
-                    "--exclude",
-                    "xtask",
-                    # As the release gate builds them (xtask's run_test_lane): no example's release
-                    # codegen; clippy checks every example, and one with tests says test = true.
-                    "--lib",
-                    "--bins",
-                    "--tests",
-                    "--no-fail-fast",
-                    "--status-level",
-                    "pass",
-                    "--final-status-level",
-                    "fail",
-                ],
-                cwd=rust_dir,
-                env=env_test,
-                log_path=nextest_log,
-                stop=stop,
-            )
-            nextest["details"] = parse_nextest_log(nextest_log)
-            nextest["build_timings"] = cargo_build_timings(test_target, log_dir, "nextest")
-            steps["nextest"] = nextest
-
-            doctests = run_step(
-                [
-                    "cargo",
-                    "test",
-                    "--doc",
-                    "--offline",
-                    "--locked",
-                    *cargo_profile_args,
-                    "--workspace",
-                    "--exclude",
-                    "xtask",
-                ],
-                cwd=rust_dir,
-                env=env_test,
-                log_path=log_dir / "doctests.log",
-                stop=stop,
-            )
-            steps["doctests"] = doctests
-
-            ok = all(s["exit_code"] == 0 for s in steps.values())
-            return {
-                "exit_code": 0 if ok else 1,
-                "elapsed_ms": monotonic_ms() - t0,
-                "profile": "ci" if use_ci_profile else "release",
-                "steps": steps,
-            }
-
-        def lane_formal() -> dict[str, Any]:
-            t0 = monotonic_ms()
-            steps: dict[str, Any] = {}
-            if has_xtask_subcommand(WORK_DIR, "ci-checks"):
-                ci_log = log_dir / "xtask_ci_checks.log"
-                ci_step = run_step(
-                    ["cargo", "run", "--release", "--locked", "--offline", "-p", "xtask", "--", "ci-checks"],
-                    cwd=rust_dir,
-                    env=env_formal,
-                    log_path=ci_log,
-                    stop=stop,
-                )
-                if ci_step["exit_code"] == 0 and ci_log.is_file():
-                    raw = ci_log.read_text(encoding="utf-8", errors="replace")
-                    brace = raw.find("{")
-                    if brace >= 0:
-                        try:
-                            parsed_ci = json.loads(raw[brace:])
-                            if isinstance(parsed_ci.get("ast_audit"), dict):
-                                ci_step["ast_audit"] = parsed_ci["ast_audit"]
-                            if isinstance(parsed_ci.get("timings_ms"), dict):
-                                ci_step["timings_ms"] = parsed_ci["timings_ms"]
-                        except json.JSONDecodeError:
-                            pass
-                steps["xtask_ci_checks"] = ci_step
-            else:
-                steps["check_graph_noos"] = run_step(
-                    ["cargo", "run", "--release", "--locked", "--offline", "-p", "xtask", "--", "check-graph-noos"],
-                    cwd=rust_dir,
-                    env=env_formal,
-                    log_path=log_dir / "check_graph_noos.log",
-                    stop=stop,
-                )
-            # Run fast xtask unit tests in /fast/ci-formal (where xtask was just compiled), keeping
-            # them completely off the `tests` critical path and avoiding a second xtask build.
-            steps["xtask_unit"] = run_step(
-                [
-                    "cargo",
-                    "test",
-                    "--offline",
-                    "--locked",
-                    "--release",
-                    "-p",
-                    "xtask",
-                    "--",
-                    "--skip",
-                    "the_release_profile_cargo_resolves",
-                    "--skip",
-                    "each_extraction_control",
-                    "--skip",
-                    "the_crate_graph_is_the_table",
-                    "--skip",
-                    "exact_builds_with_no_os",
-                ],
-                cwd=rust_dir,
-                env=env_formal,
-                log_path=log_dir / "xtask_unit.log",
-                stop=stop,
-            )
-            ok = all(s["exit_code"] == 0 for s in steps.values())
-            return {
-                "exit_code": 0 if ok else 1,
-                "elapsed_ms": monotonic_ms() - t0,
-                "steps": steps,
-            }
-
-        def lane_python() -> dict[str, Any]:
-            return run_python_suite(WORK_DIR, env_formal, log_dir / "pytest.log", stop)
-
-        shm_before = desk_shm_entries()
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            f_clippy = pool.submit(lane_clippy)
-            f_tests = pool.submit(lane_tests)
-            f_formal = pool.submit(lane_formal)
-            f_python = pool.submit(lane_python)
-            yielded = yield_branch_to_release(job, stop, [f_clippy, f_tests, f_formal, f_python])
-            res_clippy = f_clippy.result()
-            res_tests = f_tests.result()
-            res_formal = f_formal.result()
-            res_python = f_python.result()
-
-        lanes = {
-            "clippy": res_clippy,
-            "tests": res_tests,
-            "formal": res_formal,
-            "python": res_python,
-            "shm": shm_guard(shm_before),
-        }
-        if yielded and lanes["shm"]["exit_code"] == 0:
-            raise ReleaseWaiting(yielded)
-        outcome = lane_outcome(lanes, stop)
-        exit_code = outcome["exit_code"]
-        verdict = {
-            "sha": sha,
-            "mode": mode,
-            "status": "PASS" if exit_code == 0 else "FAIL",
-            "exit_code": exit_code,
-            "started_utc": started_utc,
-            "finished_utc": utc_now(),
-            "wall_ms": monotonic_ms() - t_total,
-            "linker": linker_name,
-            "load_start": load_start,
-            "load_end": Path("/proc/loadavg").read_text(encoding="utf-8").strip() if Path("/proc/loadavg").is_file() else "",
-            "checkout_ms": checkout["elapsed_ms"],
-            "repaired_torn_units": repaired,
-            "quarantine": quarantine(WORK_DIR),
-            "lake_build": checkout.get("lake_build", {}),
-            "lanes": lanes,
-            **{k: v for k, v in outcome.items() if k != "exit_code"},
-            "log_dir": str(log_dir),
-        }
-        atomic_write_json(VERDICTS_DIR / mode / f"{sha}.json", verdict)
-        return verdict
+        raise ValueError(f"no lanes for mode {mode}")
     finally:
         if previous_lake is not None:
             lake_link.unlink(missing_ok=True)
@@ -1811,7 +1548,8 @@ def clear_hold(key: str) -> bool:
 
 def run_per_commit_job(job: dict[str, Any]) -> dict[str, Any]:
     """A per-commit check (fast, release) of a change as it would land: replayed onto the current
-    integration tip, as a land job is, and checked there.
+    integration tip, as a land job is, and checked there by the land gate, in its warm target with
+    its record of passing test binaries, moving nothing (PER_COMMIT_KEY). A queued land preempts it.
 
     Every job then builds on the one tree the tip is, and recompiles only what its own change
     touches, where a job on its branch's own base recompiled everything between that base and the
@@ -1847,11 +1585,8 @@ def run_per_commit_job(job: dict[str, Any]) -> dict[str, Any]:
         atomic_write_json(VERDICTS_DIR / mode / f"{sha}.json", verdict)
         return verdict
     candidate = str(replay["candidate"])
-    checked = run_ci_job({**job, "sha": candidate})
-    if candidate == sha:
-        verdict = {**checked, **context, "tested_as": sha}
-    else:
-        verdict = {**checked, **context, "sha": sha, "tested_as": candidate}
+    checked = run_ci_job({**job, "sha": candidate, "mode": LAND_GATE_MODE, PER_COMMIT_KEY: mode, "merge": False})
+    verdict = {**checked, **context, "sha": sha, "mode": mode, "tested_as": candidate}
     atomic_write_json(VERDICTS_DIR / mode / f"{sha}.json", verdict)
     return verdict
 
