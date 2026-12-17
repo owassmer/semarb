@@ -30,6 +30,164 @@ use view::{
     encoding::{decode_all, Encoded, Forms},
 };
 
+/// Receipt-clock boundaries of contract specifications and product schedules, retaining each
+/// term's `(origin, TermScope)` so a crossing withholds only the listings matching that scope
+/// instead of `Key::Everything`.
+#[derive(Default)]
+pub(super) struct TermBoundaries {
+    at: Option<u64>,
+    boundaries: BTreeMap<u64, BTreeSet<(String, String)>>,
+    scopes: BTreeMap<(String, String), (view::TermScope, Vec<u64>)>,
+}
+
+fn boundary_ns(instant: &exact::instant::UtcInstant) -> Option<u64> {
+    match instant.ticks_ns() {
+        exact::num::Int::Zero => Some(0),
+        exact::num::Int::Of { sign: exact::num::Sign::Pos, mag } => {
+            let m = mag.as_mag();
+            (m.limb_len() <= 1).then(|| m.limb_at(0))
+        }
+        exact::num::Int::Of { sign: exact::num::Sign::Neg, .. } => None,
+    }
+}
+
+impl TermBoundaries {
+    /// Restore the receipt clock and its forward and reverse boundaries from the effective term
+    /// records held by `view`.
+    pub(super) fn at(view: &view::View) -> Self {
+        let mut clock = Self {
+            at: view.last_stamp().map(|stamp| stamp.wall_ns),
+            ..Self::default()
+        };
+        for term in view.venue_terms().values() {
+            clock.declare(term);
+        }
+        clock
+    }
+
+    fn declare(&mut self, term: &view::VenueTermRecord) {
+        let id = (term.origin.clone(), term.id.clone());
+        if let Some((_, times)) = self.scopes.remove(&id) {
+            for time in times {
+                if let Some(ids) = self.boundaries.get_mut(&time) {
+                    ids.remove(&id);
+                    if ids.is_empty() {
+                        self.boundaries.remove(&time);
+                    }
+                }
+            }
+        }
+        if matches!(
+            term.rule,
+            view::terms::VenueTermRule::ContractSpec(_)
+                | view::terms::VenueTermRule::TradingClose { .. }
+        ) {
+            let mut times = Vec::new();
+            for instant in term.effective_from.iter().chain(&term.effective_until) {
+                let Some(time) = boundary_ns(instant) else { continue };
+                self.boundaries.entry(time).or_default().insert(id.clone());
+                times.push(time);
+            }
+            self.scopes.insert(id, (term.scope.clone(), times));
+        }
+    }
+
+    /// Advance the receipt clock to `now`, return every `(origin, TermScope)` whose effective
+    /// boundary was crossed in either direction, and register any `VenueTermDeclared` in `events`.
+    pub(super) fn receipt(
+        &mut self,
+        now: u64,
+        events: &[view::Event],
+    ) -> Vec<(String, view::TermScope)> {
+        use std::ops::Bound::{Excluded, Included};
+        let before = match self.at {
+            Some(at) => at,
+            None => now,
+        };
+        let crossed = if before == now {
+            Vec::new()
+        } else {
+            self.boundaries
+                .range((Excluded(before.min(now)), Included(before.max(now))))
+                .flat_map(|(_, ids)| ids.iter())
+                .filter_map(|id| {
+                    self.scopes.get(id).map(|(scope, _)| (id.0.clone(), scope.clone()))
+                })
+                .collect()
+        };
+        self.at = Some(now);
+        for event in events {
+            if let view::Event::VenueTermDeclared(term) = event {
+                self.declare(term);
+            }
+        }
+        crossed
+    }
+}
+
+/// Emit the exact withholding keys (`Key::Listing` + `Key::Family`) for every listing in `view`
+/// matched by the crossed `(origin, TermScope)` boundaries, matching `SystemOne::match_scopes`
+/// without ever emitting `Key::Everything`.
+pub(super) fn term_crossing_keys(
+    view: &view::View,
+    crossed: &[(String, view::TermScope)],
+    out: &mut Vec<Key>,
+) {
+    let active: Vec<(&str, &view::TermScope)> = crossed
+        .iter()
+        .filter(|(_, scope)| scope.role.is_none())
+        .map(|(origin, scope)| (origin.as_str(), scope))
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    let mut resolver = view.listing_resolver();
+    let mut matched_scopes: Vec<&view::TermScope> = Vec::new();
+    for entity in view.listed_entities() {
+        let Some(encoded) = entity.get(1..) else { continue };
+        let Ok(scoped) = decode_all::<exact::name::Scoped>(encoded) else { continue };
+        matched_scopes.clear();
+        let mut wildcard = false;
+        for &(origin, scope) in &active {
+            if view::Listing::registry_belongs_to(scoped.registry(), origin) {
+                if scope.when.is_empty() {
+                    wildcard = true;
+                    break;
+                }
+                matched_scopes.push(scope);
+            }
+        }
+        if !wildcard && matched_scopes.is_empty() {
+            continue;
+        }
+        let agreement = exact::name::Agreement::of(scoped);
+        let (Ok(registry), Ok(code)) = (
+            std::str::from_utf8(agreement.id().registry()),
+            std::str::from_utf8(agreement.id().code()),
+        ) else {
+            continue;
+        };
+        let hits = if wildcard {
+            true
+        } else {
+            let Some((listing, _)) = resolver.listing_with_lineage(&agreement) else { continue };
+            let ctx = view::terms::build_term_context(code, Some(&listing), &[]);
+            matched_scopes
+                .iter()
+                .any(|scope| view::terms::scope_specificity(scope, None, &ctx).is_some())
+        };
+        if hits {
+            out.push(Key::Listing(ClaimKey {
+                registry: registry.to_owned(),
+                code: code.to_owned(),
+            }));
+            if let Some((family, _)) = reading::semantic::live::family_of(view, &agreement) {
+                out.push(Key::Family(family));
+            }
+        }
+    }
+}
+
 /// One change of meaning a receipt carried, by what it can move.
 pub(super) enum Change {
     /// The keys its events name ([`depends::keys_of`]).
@@ -391,9 +549,12 @@ pub(super) struct Subscription {
     request: SyncSender<(u64, Option<Snapshot>)>,
     response: Receiver<Snapshot>,
     stage: Stage,
-    // The latest witness plus the suffix needed by the one in-flight
-    // publication. Release that suffix as soon as its prefix is verified.
+    // Run-length compressed catalog chain transitions needed to pair the one in-flight
+    // publication. Consecutive receipts with the same chain add no entry, and the suffix
+    // collapses to `latest` as soon as the reply is verified.
     links: VecDeque<(u64, [u8; 32])>,
+    // Most recently observed `(cut, chain)`, restored into `links` once an in-flight reply pairs.
+    latest: Option<(u64, [u8; 32])>,
     // Nonzero while an in-flight request predates a jump: any reply whose cursor
     // precedes this floor is superseded and discarded rather than paired.
     stale_before: u64,
@@ -405,11 +566,6 @@ pub(super) struct Subscription {
     /// Strictly increasing semantic mirror revision across every `blank` and `held` transition.
     next_rev: u64,
 }
-
-// The most chain witnesses one request in flight keeps. A reply older than the oldest kept is
-// superseded and asked for again from a later receipt.
-// classified(measured_machine): about five minutes of joined ledger steps at the ~29k/s measured on probe-2 (tape 20261217T051931Z), 40 bytes each
-const MOST_WITNESSES: usize = 8 << 20;
 
 impl Subscription {
     fn open(tape: &Path) -> Result<Self, String> {
@@ -457,6 +613,7 @@ impl Subscription {
             response,
             stage: Stage::Detached,
             links: VecDeque::new(),
+            latest: None,
             stale_before: 0,
             held: None,
             blank: Box::new(Held::blank(1)?),
@@ -508,18 +665,14 @@ impl Subscription {
     }
 
     pub(super) fn observe(&mut self, next: u64, chain: [u8; 32]) {
+        self.latest = Some((next, chain));
         if matches!(self.stage, Stage::Detached | Stage::Verified(_)) {
             self.links.clear();
+            self.links.push_back((next, chain));
+            return;
         }
-        self.links.push_back((next, chain));
-        if self.links.len() > MOST_WITNESSES {
-            // The fold ran far past the request in flight: keep the newer half, and let a reply
-            // older than what is kept be superseded rather than paired.
-            let drop = self.links.len() - (MOST_WITNESSES >> 1);
-            self.links.drain(..drop);
-            if let Some(&(first, _)) = self.links.front() {
-                self.stale_before = self.stale_before.max(first);
-            }
+        if self.links.back().is_none_or(|&(_, prev)| prev != chain) {
+            self.links.push_back((next, chain));
         }
     }
 
@@ -542,10 +695,15 @@ impl Subscription {
     /// a discontinuous pre-jump link.
     pub(super) fn jumped(&mut self, links: &[(u64, [u8; 32])], to: u64, chain: [u8; 32]) -> Result<(), String> {
         self.links.clear();
-        self.links.extend(links.iter().copied());
-        if self.links.back().is_none_or(|&(next, _)| next < to) {
+        for &(next, link_chain) in links {
+            if self.links.back().is_none_or(|&(_, prev)| prev != link_chain) {
+                self.links.push_back((next, link_chain));
+            }
+        }
+        if self.links.back().is_none_or(|&(next, prev)| next < to && prev != chain) {
             self.links.push_back((to, chain));
         }
+        self.latest = Some((to, chain));
         if self.held.as_ref().is_some_and(|h| h.next() < to) {
             self.clear_held()?;
         }
@@ -569,7 +727,10 @@ impl Subscription {
     }
 
     fn retain_latest(&mut self) {
-        if self.links.len() > 1 {
+        if let Some(latest) = self.latest {
+            self.links.clear();
+            self.links.push_back(latest);
+        } else if self.links.len() > 1 {
             let latest = self.links.pop_back();
             self.links = latest.into_iter().collect();
         }
@@ -593,7 +754,7 @@ impl Subscription {
         }
         match std::mem::replace(&mut self.stage, Stage::Detached) {
             Stage::Pairing(root) if root.cursor().next < self.stale_before => {
-                // Superseded by a jump, or by witnesses dropped while it was in flight.
+                // Superseded by a jump while this request was in flight.
                 self.stale_before = 0;
                 Ok(false)
             }
@@ -853,13 +1014,17 @@ pub(super) fn verify_recorded_catalog(
         if through == 1 {
             let cursor = candidate.cursor();
             let witnesses = subscription.links.clone();
-            // A long decode must never dislodge its recorded anchor.
+            let saved_latest = subscription.latest;
+            // A long decode must never dislodge its recorded anchor, and unchanged-chain receipts
+            // must compress without growing the witness table.
             for offset in 1..=65_537 {
                 subscription.observe(final_cut + offset, latest.1);
             }
+            assert_eq!(subscription.links.len(), witnesses.len());
             assert!(subscription.pair(cursor)?);
             assert!(subscription.pair(forged).is_err());
             subscription.links = witnesses;
+            subscription.latest = saved_latest;
         }
         // New arrivals never move an outstanding pairing past its reply.
         let bound = tally.meaning.valuation_limit(1, final_cut + 1);
@@ -968,6 +1133,7 @@ mod tests {
             response: res_rx,
             stage: Stage::Detached,
             links: VecDeque::new(),
+            latest: None,
             stale_before: 0,
             held: None,
             blank: Box::new(Held::blank(1).expect("blank held")),
@@ -1025,6 +1191,7 @@ mod tests {
             response: res_rx,
             stage: Stage::Detached,
             links: VecDeque::new(),
+            latest: None,
             stale_before: 0,
             held: None,
             blank: Box::new(Held::blank(1).expect("blank")),
@@ -1099,14 +1266,19 @@ mod tests {
             response: res_rx,
             stage: Stage::Detached,
             links: VecDeque::new(),
+            latest: None,
             stale_before: 0,
             held: None,
             blank: Box::new(Held::blank(1).expect("blank")),
             next_rev: 1,
         };
         let mut changes = Changes::new();
+        let sample = Key::Listing(ClaimKey {
+            registry: "kalshi".into(),
+            code: "KXTEST".into(),
+        });
         for cut in [10u64, 50, 100, 150, 200] {
-            changes.push_back((cut, Change::Keys(vec![reading::semantic::depends::Key::Everything])));
+            changes.push_back((cut, Change::Keys(vec![sample.clone()])));
         }
         // Without stale_before raised (Stage::Detached or fresh in-flight request),
         // nothing is dropped so opening-receipt continuations still see all changes.
@@ -1114,7 +1286,7 @@ mod tests {
         sub.prune_changes(&mut changes);
         assert_eq!(changes.len(), 5);
 
-        // Unheld + in-flight stale_before raised to 160 (e.g. witness-window overflow or jump):
+        // Unheld + in-flight stale_before raised to 160 (after a jump):
         // entries <= 160 cannot be needed by any future accepted reply, while > 160 survive.
         sub.request(100).expect("request 100");
         let _ = req_rx.try_recv().expect("recv 100");
@@ -1130,10 +1302,191 @@ mod tests {
         assert!(sub.poll(200, 0).expect("poll 200"));
         sub.accept_verified(&mut changes).expect("accept 200");
         assert!(sub.held.is_some());
-        changes.push_back((210, Change::Keys(vec![reading::semantic::depends::Key::Everything])));
+        changes.push_back((210, Change::Keys(vec![sample])));
         sub.stale_before = 250;
         sub.prune_changes(&mut changes);
         let held_remaining: Vec<u64> = changes.iter().map(|&(cut, _)| cut).collect();
         assert_eq!(held_remaining, vec![210]);
+    }
+
+    #[test]
+    fn long_catalog_lag_pairs_without_witness_cap_and_compresses_unchanged_chains() {
+        let epoch = [13; 32];
+        let (req_tx, req_rx) = mpsc::sync_channel(4);
+        let (res_tx, res_rx) = mpsc::sync_channel(4);
+        let mut sub = Subscription {
+            epoch,
+            document_pin: None,
+            request: req_tx,
+            response: res_rx,
+            stage: Stage::Detached,
+            links: VecDeque::new(),
+            latest: None,
+            stale_before: 0,
+            held: None,
+            blank: Box::new(Held::blank(1).expect("blank")),
+            next_rev: 1,
+        };
+
+        sub.observe(100, [0x01; 32]);
+        sub.request(100).expect("request 100");
+        assert_eq!(req_rx.try_recv().expect("recv 100").0, 100);
+
+        // Simulate >5 minutes of unchanged-chain market/custody receipts: zero witness growth,
+        // and no stale_before discard cap is ever imposed.
+        for cut in 101..=200_100 {
+            sub.observe(cut, [0x01; 32]);
+        }
+        assert_eq!(sub.links.len(), 1);
+        assert_eq!(sub.stale_before, 0);
+
+        // Distinct catalog chain transitions accumulate cleanly without ever dropping the anchor.
+        for step in 1u64..=1_000 {
+            let mut chain = [0u8; 32];
+            chain[..8].copy_from_slice(&step.to_le_bytes());
+            sub.observe(200_100 + step * 10, chain);
+            // Unchanged receipts after each transition add no duplicate entries.
+            sub.observe(200_100 + step * 10 + 5, chain);
+        }
+        assert_eq!(sub.links.len(), 1_001);
+        assert_eq!(sub.stale_before, 0);
+
+        // A delayed authentic reply at receipt 100 still pairs and collapses `links` to `latest`.
+        let final_cut = 200_100 + 1_000 * 10 + 5;
+        res_tx.send(snapshot_at(epoch, 100, [0x01; 32])).expect("send delayed reply");
+        assert!(sub.poll(final_cut, 0).expect("delayed authentic reply pairs"));
+        assert_eq!(sub.links.len(), 1);
+        assert_eq!(sub.links[0].0, final_cut);
+
+        // Adversarial: a forged chain at a kept anchor still fails closed.
+        sub.stage = Stage::Pairing(snapshot_at(epoch, final_cut, [0xFE; 32]));
+        let err = sub.poll(final_cut, 0).expect_err("forged chain must fail");
+        assert_eq!(err, format!("catalog disagrees with receipt chain at {final_cut}"));
+    }
+
+    #[test]
+    fn term_crossing_keys_scopes_to_matching_listings_without_key_everything() {
+        use exact::name::{Agreement, Quantity, Scoped, Source};
+        use exact::schema::{Param, ParamValue};
+        use view::terms::{
+            ContractSpecRule, TermCondition, TermScope, VenueTermRecord, VenueTermRule,
+        };
+        use view::{Event, Folded, Stamp};
+
+        let mut folded = Folded::default();
+        let src_k = Source::of(Scoped::of(b"kalshi", b"api"));
+        let src_p = Source::of(Scoped::of(b"pmus", b"api"));
+        let k_match = Agreement::of(Scoped::of(b"kalshi/market", b"KXBTC-1"));
+        let k_other = Agreement::of(Scoped::of(b"kalshi/market", b"KXETH-1"));
+        let p_other = Agreement::of(Scoped::of(b"pmus/market", b"PM-BTC-1"));
+        let series_param = |val: &[u8]| Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"series_ticker")),
+            value: ParamValue::Quantity {
+                quantity: Quantity::of(Scoped::of(b"kalshi/series", val)),
+            },
+        };
+        let boundary_ns: u64 = 1_700_000_000_000_000_000;
+        let term = VenueTermRecord {
+            id: "kalshi.btc_close".into(),
+            origin: "kalshi".into(),
+            effective_from: Some(view::terms::utc_from_wall_ns(boundary_ns)),
+            effective_until: None,
+            provenance: Vec::new(),
+            why: String::new(),
+            scope: TermScope {
+                role: None,
+                when: vec![TermCondition {
+                    term: "series_ticker".into(),
+                    values: vec!["KXBTC".into()],
+                }],
+            },
+            rule: VenueTermRule::ContractSpec(ContractSpecRule {
+                is_binary: true,
+                full_payout: None,
+                settlement_currency: None,
+                trading_close: Vec::new(),
+                answer_side: Vec::new(),
+                contract_size: None,
+                short_unbounded: false,
+                admits_sell: false,
+                exchange: None,
+                measured: None,
+            }),
+        };
+        let mut clock = TermBoundaries::default();
+        let before_events = vec![
+            Event::VenueTermDeclared(term),
+            Event::ListingDeclared {
+                listing: k_match.clone(),
+                constituting_source: src_k.clone(),
+                params: vec![series_param(b"KXBTC")],
+                legs: Vec::new(),
+            },
+            Event::ListingDeclared {
+                listing: k_other.clone(),
+                constituting_source: src_k,
+                params: vec![series_param(b"KXETH")],
+                legs: Vec::new(),
+            },
+            Event::ListingDeclared {
+                listing: p_other.clone(),
+                constituting_source: src_p,
+                params: vec![series_param(b"KXBTC")],
+                legs: Vec::new(),
+            },
+        ];
+        let stamp = Stamp { wall_ns: boundary_ns - 1, monotonic_ns: 1 };
+        for (i, ev) in before_events.iter().enumerate() {
+            folded.apply_delivery(u64::try_from(i).expect("event index"), stamp, ev, true, None);
+        }
+        assert!(clock.receipt(boundary_ns - 1, &before_events).is_empty());
+
+        // Crossing `boundary_ns` returns only the crossed Kalshi BTC scope and emits keys only for
+        // `KXBTC-1` (neither `KXETH-1` on Kalshi nor `PM-BTC-1` on PMUS, and never `Key::Everything`).
+        let crossed = clock.receipt(boundary_ns, &[]);
+        assert_eq!(crossed.len(), 1);
+        let mut keys = Vec::new();
+        term_crossing_keys(&folded.view, &crossed, &mut keys);
+        assert!(!keys.contains(&Key::Everything));
+        assert!(!keys.iter().any(|k| matches!(k, Key::Origin(_))));
+        assert!(keys.contains(&Key::Listing(ClaimKey {
+            registry: "kalshi/market".into(),
+            code: "KXBTC-1".into(),
+        })));
+        assert!(!keys.contains(&Key::Listing(ClaimKey {
+            registry: "kalshi/market".into(),
+            code: "KXETH-1".into(),
+        })));
+        assert!(!keys.contains(&Key::Listing(ClaimKey {
+            registry: "pmus/market".into(),
+            code: "PM-BTC-1".into(),
+        })));
+
+        // A venue-wide crossing on Kalshi (`when: []`) hits both Kalshi listings and leaves PMUS intact.
+        let mut venue_keys = Vec::new();
+        term_crossing_keys(
+            &folded.view,
+            &[("kalshi".into(), TermScope { role: None, when: Vec::new() })],
+            &mut venue_keys,
+        );
+        assert!(!venue_keys.contains(&Key::Everything));
+        assert!(venue_keys.contains(&Key::Listing(ClaimKey {
+            registry: "kalshi/market".into(),
+            code: "KXBTC-1".into(),
+        })));
+        assert!(venue_keys.contains(&Key::Listing(ClaimKey {
+            registry: "kalshi/market".into(),
+            code: "KXETH-1".into(),
+        })));
+        assert!(!venue_keys.contains(&Key::Listing(ClaimKey {
+            registry: "pmus/market".into(),
+            code: "PM-BTC-1".into(),
+        })));
+
+        // Restoring from `TermBoundaries::at(&view)` recovers the same boundary for a reverse crossing.
+        let mut restored = TermBoundaries::at(&folded.view);
+        assert!(restored.receipt(boundary_ns - 1, &[]).is_empty());
+        let crossed_after_restore = restored.receipt(boundary_ns, &[]);
+        assert_eq!(crossed_after_restore.len(), 1);
     }
 }

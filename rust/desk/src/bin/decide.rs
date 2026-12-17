@@ -41,7 +41,6 @@ use reading::outcome::Compiler;
 use reading::semantic::{
     egraph::LoweredJointRelation,
     publication::{Delta, Totals},
-    live::TermClock,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1962,7 +1961,7 @@ struct Tally {
     last_fill_evidence: Arc<FillEvidence>,
     sleeves: SleeveLedger,
     gaps: Vec<(u64, u64)>,
-    term_clock: TermClock,
+    term_clock: semantics::TermBoundaries,
     seed_digest: Option<[u8; 32]>,
     first_ns: u64,
     through_ns: u64,
@@ -2017,7 +2016,7 @@ impl Tally {
             last_fill_evidence: Arc::default(),
             sleeves: SleeveLedger::new(),
             gaps: Vec::new(),
-            term_clock: TermClock::default(),
+            term_clock: semantics::TermBoundaries::default(),
             seed_digest: None,
             first_ns: 0,
             through_ns: 0,
@@ -2115,13 +2114,13 @@ impl Tally {
     ) -> Result<(), String> {
         self.step_fast_only(receipt, view, step)?;
         let crossed = self.term_clock.receipt(step.stamp.wall_ns, &step.events);
-        if crossed || step.events.iter().any(|event| semantic_event(view, step.cut, event)) {
+        if !crossed.is_empty() || step.events.iter().any(|event| semantic_event(view, step.cut, event)) {
             self.semantic_next = self.cut;
         }
         if self.cut > self.floor {
             let mut keys = Vec::new();
-            if crossed {
-                keys.push(reading::semantic::depends::Key::Everything);
+            if !crossed.is_empty() {
+                semantics::term_crossing_keys(&view.view, &crossed, &mut keys);
             }
             for event in &step.events {
                 reading::semantic::depends::keys_of(view, step.cut, event, &mut keys);

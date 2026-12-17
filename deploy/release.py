@@ -66,10 +66,9 @@ def units_to_restart(units, installed, changed, binaries):
     What a process reads is what its ExecStart and ExecStartPre lines name under a link; a helper
     the manager runs on reload or stop is read when it runs. Every release binary also reads
     rows/, since it finds rows/sources beside itself (codec terms.rs), and a unit handed the
-    release itself runs its launcher, which pins capture and rows/ (start_capture.py). A timer or
-    path trigger restarts only for its own file: the job it starts reads the release when it runs.
-    A service with no [Install] runs only on demand or when its trigger fires (the shadow catalog,
-    the cutover), so no upgrade restarts it."""
+    release itself runs its launcher, which pins capture and rows/ (start_capture.py). A timer
+    restarts only for its own file: the job it starts reads the release when it runs. A service
+    with no [Install] runs only when its timer fires, so no upgrade restarts it."""
     restart = set()
     for name, text in units.items():
         if name.endswith('.service') and b'[Install]' not in text:
@@ -77,7 +76,7 @@ def units_to_restart(units, installed, changed, binaries):
         if installed.get(name) != text:
             restart.add(name)
             continue
-        if name.endswith(('.timer', '.path')):
+        if name.endswith('.timer'):
             continue
         reads = set()
         for line in text.decode().splitlines():
@@ -97,19 +96,6 @@ def units_to_restart(units, installed, changed, binaries):
                for link, read in reads for path in changed[link]):
             restart.add(name)
     return restart
-
-
-def catalog_plan(restart, identity):
-    """Whether an upgrade restarts the catalog or builds the new one beside it: (units, shadow).
-
-    `identity` is what the new build's `catalog identity` states for the tape, or None where the
-    catalog is not among the units to restart. A build that can restore a Meaning root restarts
-    warm. One that cannot would fold the tape before it served System One again, so the serving
-    catalog keeps its build and semarb-catalog-shadow builds the new one beside it, until
-    semarb-catalog-cutover moves the serving catalog onto it."""
-    if identity is None or identity.get('compatible_root') is not None:
-        return restart, False
-    return restart - {'semarb-catalog.service'}, True
 
 
 def run(argv, *, stdin: bytes | None = None, check: bool = True) -> str:
@@ -306,14 +292,12 @@ def unit_file(follower):
     if follower.endswith('.timer'):
         return follower
     return follower.split('@')[0] + '@.service' if '@' in follower else follower + '.service'
-# A timer or path trigger starts its own job; a service with no [Install] runs only on demand or
-# when its trigger fires (the shadow catalog, the cutover). Neither job is a follower.
-triggers = [*(release / 'systemd').glob('*.timer'), *(release / 'systemd').glob('*.path')]
-timed = {trigger.stem for trigger in triggers}
+# A timer starts its own job; a service with no [Install] runs only when its timer fires.
+timed = {timer.stem for timer in (release / 'systemd').glob('*.timer')}
 followers = sorted([instance(unit.stem) for unit in (release / 'systemd').glob('*.service')
                     if unit.stem != 'semarb-capture' and unit.stem not in timed
                     and '[Install]' in unit.read_text()]
-                   + [trigger.name for trigger in triggers])
+                   + [timer.name for timer in (release / 'systemd').glob('*.timer')])
 sh('systemctl', 'enable', 'semarb-capture', *followers)
 # A new tape starts every follower; an upgrade restarts only the units it chose (`restart`).
 chosen = [unit for unit in followers if restart is None or unit_file(unit) in restart]
@@ -370,13 +354,8 @@ if former_tape is not None:
     timed_units = [name for timer in sorted(previous.glob('*.timer'))
                    for name in (timer.name, timer.with_suffix('.service').name)
                    if (units / name).exists()]
-    # A shadow building the former tape's catalog stops with it, and its ready file must not
-    # cut the new tape's catalog over.
-    timed_units += [unit.name for unit in sorted(previous.glob('*.service'))
-                    if '[Install]' not in unit.read_text() and (units / unit.name).exists()]
     if timed_units:
         sh('systemctl', 'stop', *timed_units)
-    (Path(desk['root']) / 'catalog-next.ready').unlink(missing_ok=True)
 tape.mkdir()
 # A tape keeps its exact reader edition across restarts and upgrades.
 shutil.copytree(release / 'system-one', tape / 'system-one')
@@ -555,15 +534,9 @@ for link in (desk['current'], desk['decide']):
     old = manifest_of(Path(link).resolve(strict=True)) if Path(link).exists() else {}
     changed[link] = {name for name in old.keys() | new.keys() if old.get(name) != new.get(name)}
 shipped = {unit.name: unit.read_bytes()
-           for unit in [*(release / 'systemd').glob('*.service'), *(release / 'systemd').glob('*.timer'),
-                        *(release / 'systemd').glob('*.path')]}
+           for unit in [*(release / 'systemd').glob('*.service'), *(release / 'systemd').glob('*.timer')]}
 installed = {name: (units / name).read_bytes() if (units / name).is_file() else None for name in shipped}
 restart = units_to_restart(shipped, installed, changed, {binary['name'] for binary in host['binaries']})
-identity = None
-if 'semarb-catalog.service' in restart:
-    identity = json.loads(subprocess.run([str(release / 'catalog'), 'identity', '--tape', tape],
-                                         stdout=subprocess.PIPE, check=True).stdout)
-restart, shadow = catalog_plan(restart, identity)
 launched = {k: v for k, v in env.items() if k != 'SEMARB_RELEASE_SHA256'}
 env['SEMARB_RELEASE_SHA256'] = digest
 env['SEMARB_OPS'] = str(host['ops']['receipts'])
@@ -611,14 +584,7 @@ if 'semarb-capture.service' in restart:
     if stated[0] != before[-1]:
         raise SystemExit(f'the tape states another first envelope: {stated[0]} after {before[-1]}')
 """ + START_FOLLOWERS + r"""
-# A catalog restarted onto this build supersedes any shadow still building an earlier one; a
-# catalog this build cannot restore warm is built beside the serving one (catalog_plan).
-if 'semarb-catalog.service' in restart:
-    sh('systemctl', 'stop', 'semarb-catalog-shadow', check=False)
-if shadow:
-    sh('systemctl', 'restart', 'semarb-catalog-shadow')
 print(json.dumps({'tape': tape, 'release': sha, 'first_envelope': stated[0], 'restarted': sorted(restart),
-                  'catalog_shadow': shadow,
                   'units': {unit: sh('systemctl', 'is-active', unit, check=False).strip()
                             for unit in ['semarb-capture', *followers]}}))
 """
@@ -895,7 +861,7 @@ def main() -> int:
         print(on_desk(host, PLACE, json.dumps(host)).strip())
     elif args.command == 'upgrade':
         # The desk decides what to restart with this file's own definitions of it.
-        script = inspect.getsource(units_to_restart) + inspect.getsource(catalog_plan) + UPGRADE
+        script = inspect.getsource(units_to_restart) + UPGRADE
         print(on_desk(host, script, json.dumps(host), args.sha, args.manifest).strip())
         print(on_desk(host, PLACE, json.dumps(host)).strip())
     elif args.command == 'desk':

@@ -258,12 +258,15 @@ def test_captures_threads_are_placed_by_role_on_captures_own_cores():
 
 def test_consumers_wait_for_publication_under_their_own_release():
     """The binary that reads the mappings also checks their forms and run identity."""
-    for service, binary in (("catalog", "current/catalog"), ("desk@", "decide/decide")):
+    for service, binary, dep in (
+        ("catalog", "current/catalog", "Wants=semarb-capture.service"),
+        ("desk@", "decide/decide", "Requires=semarb-capture.service"),
+    ):
         unit = (ROOT / f"deploy/systemd/semarb-{service}.service").read_text().splitlines()
         wait = f"ExecStartPre=/opt/semarb/{binary} wait --ring ${{SEMARB_RING}}"
         assert [line for line in unit if line.startswith("ExecStartPre=")] == [wait]
         assert "TimeoutStartSec=infinity" in unit
-        assert "Requires=semarb-capture.service" in unit
+        assert dep in unit
         assert "After=semarb-capture.service" in unit
         assert any(line.startswith(f"ExecStart=/opt/semarb/{binary} ") for line in unit)
 
@@ -301,20 +304,14 @@ def test_stage_requires_gate_digests_without_building_again(monkeypatch):
 def test_tape_switch_retires_timer_and_its_running_job_before_changing_environment(tmp_path):
     units = ROOT / "deploy/systemd"
     calls = []
-    ready = tmp_path / "catalog-next.ready"
-    ready.touch()
-    namespace = dict(Path=Path, units=units, desk={"current": str(units.parent), "root": str(tmp_path)},
+    namespace = dict(Path=Path, units=units, desk={"current": str(units.parent)},
                      sh=lambda *args: calls.append(args), former_tape=tmp_path)
     block = release.START[release.START.index("if former_tape is not None:"):release.START.index("tape.mkdir()")]
     exec(block, namespace)
     expected = {name for timer in units.glob("*.timer")
                 for name in (timer.name, timer.with_suffix(".service").name)}
-    # A shadow building the former tape's catalog stops with it, and its ready file cannot cut
-    # the new tape's catalog over.
-    expected |= {"semarb-catalog-shadow.service", "semarb-catalog-cutover.service"}
     assert len(calls) == 1 and calls[0][:2] == ("systemctl", "stop")
     assert set(calls[0][2:]) == expected
-    assert not ready.exists()
     namespace["former_tape"] = None
     exec(block, namespace)
     assert len(calls) == 1
@@ -520,57 +517,33 @@ def test_an_upgrade_restarts_only_the_units_whose_release_inputs_changed():
         "semarb-catalog.service", "semarb-order-audit.service", "semarb-desk@.service"}
     assert restarted(edited="semarb-catalog.service") == {"semarb-catalog.service"}
     assert restarted(edited="semarb-checkpoint.timer") == {"semarb-checkpoint.timer"}
-    assert restarted(edited="semarb-catalog-cutover.path") == {"semarb-catalog-cutover.path"}
-    assert restarted(["catalog_cutover.py"]) == set()
     # `release.py desk` already moved decide to this build: the upgrade leaves it running.
     assert restarted(["decide", "catalog"], decide=[]) == {"semarb-catalog.service"}
 
 
-def test_an_upgrade_builds_a_catalog_without_a_root_beside_the_serving_one():
-    warm = {"compatible_root": {"cut": 9, "chain": "ab"}}
-    cold = {"compatible_root": None}
-    both = {"semarb-catalog.service", "semarb-desk@.service"}
-    assert release.catalog_plan(both, warm) == (both, False)
-    assert release.catalog_plan(both, cold) == ({"semarb-desk@.service"}, True)
-    assert release.catalog_plan({"semarb-desk@.service"}, None) == ({"semarb-desk@.service"}, False)
-    # Nothing holds an upgrade, and no flag takes System One offline.
-    for gone in ("cold_catalog", "--cold-catalog", "SystemExit(refusal)"):
-        assert gone not in inspect.getsource(release)
-    script = release.UPGRADE
-    started = script.index("sh('systemctl', 'restart', 'semarb-catalog-shadow')")
-    assert script.index(release.START_FOLLOWERS) < started
-    assert "sh('systemctl', 'stop', 'semarb-catalog-shadow', check=False)" in script
+def test_an_upgrade_restarts_a_changed_catalog_directly_without_shadow_or_cold_gate():
+    # No --cold-catalog gate and no competing shadow-catalog replay remain in release tooling.
+    src = inspect.getsource(release)
+    for gone in ("cold_catalog", "--cold-catalog", "SystemExit(refusal)", "catalog_plan",
+                 "semarb-catalog-shadow", "semarb-catalog-cutover", "catalog_cutover"):
+        assert gone not in src
+    systemd = ROOT / "deploy/systemd"
+    for gone in ("semarb-catalog-shadow.service", "semarb-catalog-cutover.path",
+                 "semarb-catalog-cutover.service"):
+        assert not (systemd / gone).exists()
+    assert not (ROOT / "deploy/catalog_cutover.py").exists()
+    assert "catalog_cutover.py" not in HOST["files"]
+    assert restarted(["catalog", "decide"]) == {"semarb-catalog.service", "semarb-desk@.service"}
 
 
-def test_a_shadow_catalog_is_cut_over_once_live_and_never_takes_the_serving_one_down(tmp_path):
-    def lines(name):
-        return (ROOT / "deploy/systemd" / name).read_text().splitlines()
-
-    ready = "/data/operating/catalog-next.ready"
-    shadow, path, cutover = (lines("semarb-catalog-shadow.service"), lines("semarb-catalog-cutover.path"),
-                             lines("semarb-catalog-cutover.service"))
-    serve = next(line for line in shadow if line.startswith("ExecStart="))
-    serving = next(line for line in lines("semarb-catalog.service") if line.startswith("ExecStart="))
-    assert "/opt/semarb/current/catalog serve" in serve and f"--ready-file {ready}" in serve
-    assert "--socket catalog-next" in serve and "--socket" not in serving
-    assert "stop.catalog-next" in serve and "stop.catalog-next" not in serving
-    assert any(line.startswith("ExecStartPre=") and f"rm -f {ready}" in line for line in shadow)
-    # Started by an upgrade, never at boot; the kernel takes it before anything that serves.
-    assert "[Install]" not in shadow and "OOMScoreAdjust=1000" in shadow
-    assert f"PathExists={ready}" in path and "Unit=semarb-catalog-cutover.service" in path
-    assert "[Install]" not in cutover
-    assert "ExecStart=/usr/bin/python3 -IS /opt/semarb/current/catalog_cutover.py" in cutover
-    assert HOST["files"]["catalog_cutover.py"] == "deploy/catalog_cutover.py"
-    move = load(ROOT / "deploy/catalog_cutover.py", "catalog_cutover")
-    for compatible, expected in ((True, [("stop", "semarb-catalog-shadow.service"),
-                                         ("restart", "semarb-catalog.service")]),
-                                 (False, [("stop", "semarb-catalog-shadow.service"),
-                                          ("start", "semarb-catalog-shadow.service")])):
-        flag = tmp_path / "catalog-next.ready"
-        flag.touch()
-        calls = []
-        move.cut_over(lambda *argv: calls.append(argv), lambda: compatible, ready=flag)
-        assert calls == expected and not flag.exists()
+def test_catalog_starts_after_capture_and_never_restarts_with_it():
+    catalog = (ROOT / "deploy/systemd/semarb-catalog.service").read_text().splitlines()
+    assert "Wants=semarb-capture.service" in catalog
+    assert "After=semarb-capture.service" in catalog
+    for line in catalog:
+        key, _, units = line.partition("=")
+        if key.strip() in ("Requires", "BindsTo", "PartOf", "Requisite"):
+            assert "semarb-capture" not in units, line
 
 
 def test_a_fresh_tape_restarts_every_follower_and_an_upgrade_only_those_chosen(tmp_path):
@@ -582,9 +555,6 @@ def test_a_fresh_tape_restarts_every_follower_and_an_upgrade_only_those_chosen(t
 
     everything = run(None)
     assert len(everything) == 1 and "semarb-catalog" in everything[0] and "semarb-desk@a" in everything[0]
-    # A unit with no [Install] runs on demand (the shadow) or when its trigger fires (the cutover).
-    assert "semarb-catalog-cutover.path" in everything[0]
-    assert not {"semarb-catalog-shadow", "semarb-catalog-cutover"} & set(everything[0])
     assert run({"semarb-catalog.service"}) == [("systemctl", "restart", "semarb-catalog")]
     assert run(set()) == []
     assert "restart = None" in release.START and "restart = units_to_restart(" in release.UPGRADE

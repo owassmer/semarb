@@ -3,7 +3,9 @@
 [Unit]
 Description=SemArb catalog plane on the operating tape
 After=semarb-capture.service
-Requires=semarb-capture.service
+# Wants, not Requires: catalog follows a new capture run in-process, so a capture restart
+# must never stop or restart catalog and discard its folded state.
+Wants=semarb-capture.service
 
 [Service]
 CPUWeight=100
