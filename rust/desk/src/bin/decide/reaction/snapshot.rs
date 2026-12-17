@@ -24,6 +24,14 @@ struct Priced {
     input: Input,
 }
 
+/// Cached SHM slot and reusable BTree probe key for one `(party, quantity)` measurement series.
+/// Within a single writer run, a `(party, quantity, stream_label)` maps to one immutable slot.
+struct SeriesSlot {
+    slot: u32,
+    label: String,
+    probe_key: (Key, Key, String),
+}
+
 pub(crate) struct Snapshot {
     pub(super) tracker: super::wire::Tracker,
     pub(super) run: u64,
@@ -36,10 +44,14 @@ pub(crate) struct Snapshot {
     // The next cut is maintained beside the immutable priced cut. A
     // withdrawal is kept explicitly until that new cut becomes current.
     // A book is kept by its market slot, which names one book for the
-    // market's life (a reset starts afresh), so its name is made once,
-    // when the refresh publishes it, however often a drain moves it.
+    // market's life (a reset starts afresh), so its name and SHM cell slot
+    // are resolved once per market epoch rather than allocated and hashed on
+    // every drain.
     books: HashMap<usize, Option<Result<Priced, &'static str>>>,
+    book_slots: Vec<Option<u32>>,
+    book_sources: Vec<Option<Source>>,
     series: HashMap<(Key, Key), Option<Result<Priced, &'static str>>>,
+    series_slots: HashMap<(Key, Key), SeriesSlot>,
     reset: bool,
 }
 
@@ -59,7 +71,10 @@ impl Snapshot {
                 .run(),
             prices: Arc::default(),
             books: HashMap::new(),
+            book_slots: Vec::new(),
+            book_sources: Vec::new(),
             series: HashMap::new(),
+            series_slots: HashMap::new(),
             reset: false,
             clocks: Arc::default(),
             menu: None,
@@ -79,7 +94,10 @@ impl Snapshot {
             menu: self.menu,
             prices: Arc::clone(&self.prices),
             books: HashMap::new(),
+            book_slots: Vec::new(),
+            book_sources: Vec::new(),
             series: HashMap::new(),
+            series_slots: HashMap::new(),
             reset: false,
         }
     }
@@ -103,19 +121,45 @@ impl Snapshot {
             prices.clear();
         }
         for (slot, value) in self.books.drain() {
-            let cell = market.cell(slot).ok_or("changed book outside the frozen market")?;
-            let name = Source::Book(cell.origin.clone(), scoped_key(cell.listing.id()));
-            match value {
-                Some(value) => prices.insert(name, value),
-                None => prices.remove(&name),
+            if slot >= self.book_sources.len() {
+                self.book_sources.resize_with(slot + 1, || None);
+            }
+            let src = match &self.book_sources[slot] {
+                Some(cached) => cached,
+                None => {
+                    let cell = market
+                        .cell(slot)
+                        .ok_or("changed book outside the frozen market")?;
+                    let built = Source::Book(cell.origin.clone(), scoped_key(cell.listing.id()));
+                    self.book_sources[slot] = Some(built);
+                    self.book_sources[slot]
+                        .as_ref()
+                        .ok_or("cached book source missing")?
+                }
             };
+            match value {
+                Some(value) => {
+                    if let Some(existing) = prices.get_mut(src) {
+                        *existing = value;
+                    } else if let Source::Book(origin, key) = src {
+                        prices.insert(Source::Book(origin.clone(), key.clone()), value);
+                    }
+                }
+                None => {
+                    prices.remove(src);
+                }
+            }
         }
         for ((party, quantity), value) in self.series.drain() {
             let name = Source::Series(party, quantity);
             match value {
-                Some(value) => prices.insert(name, value),
-                None => prices.remove(&name),
-            };
+                Some(value) => {
+                    prices.insert(name, value);
+                }
+                None => {
+                    prices.remove(&name);
+                }
+            }
         }
         Ok(())
     }
@@ -133,9 +177,16 @@ impl Snapshot {
         if clocks.revision == 1 {
             self.reset = true;
             self.books.clear();
+            self.book_slots.clear();
+            self.book_sources.clear();
             self.series.clear();
-            for (slot, cell) in market.cells().iter().enumerate() {
-                self.book(slot, cell, source);
+            let cells = market.cells();
+            self.book_slots.resize(cells.len(), None);
+            for (slot, cell) in cells.iter().enumerate() {
+                // `self.reset` clears `prices` in `refresh()`, so retired/empty cells need no entry.
+                if cell.book.is_some() {
+                    self.book(slot, cell, source);
+                }
             }
         } else {
             for &slot in changed {
@@ -146,7 +197,7 @@ impl Snapshot {
             }
         }
         for key in clocks.changed_series() {
-            let value = Some(series_revision(market, source, &key.0, &key.1));
+            let value = Some(series_revision(market, source, &mut self.series_slots, key));
             match self.series.get_mut(key) {
                 Some(held) => *held = value,
                 None => {
@@ -160,10 +211,18 @@ impl Snapshot {
     /// The cell at `slot` is the one `(origin, listing)` names: the market finds a book by the
     /// same names its cell holds, so its book is read here, where the drain left it.
     fn book(&mut self, slot: usize, cell: &Cell, source: &mut Markets) {
-        let value = cell
-            .book
-            .as_ref()
-            .map(|book| book_revision(&cell.origin, &cell.listing, book, source));
+        let value = cell.book.as_ref().map(|book| {
+            if slot >= self.book_slots.len() {
+                self.book_slots.resize(slot + 1, None);
+            }
+            book_revision(
+                &cell.origin,
+                &cell.listing,
+                book,
+                source,
+                &mut self.book_slots[slot],
+            )
+        });
         self.books.insert(slot, value);
     }
 
@@ -231,10 +290,18 @@ fn unique_tick<'a>(
     party: &Key,
     quantity: &Key,
 ) -> Result<&'a view::StreamTickState, &'static str> {
+    let probe = (party.clone(), quantity.clone(), String::new());
+    unique_tick_by_probe(market, &probe)
+}
+
+fn unique_tick_by_probe<'a>(
+    market: &'a Market,
+    probe: &(Key, Key, String),
+) -> Result<&'a view::StreamTickState, &'static str> {
     let mut ticks = market
         .stream_ticks()
-        .range((party.clone(), quantity.clone(), String::new())..)
-        .take_while(|((p, q, _), _)| p == party && q == quantity)
+        .range((std::ops::Bound::Included(probe), std::ops::Bound::Unbounded))
+        .take_while(|((p, q, _), _)| p == &probe.0 && q == &probe.1)
         .map(|(_, tick)| tick);
     let tick = ticks.next().ok_or("missing priced measurement")?;
     if ticks.next().is_some() {
@@ -250,11 +317,19 @@ fn book_revision(
     listing: &Agreement,
     priced: &SocketBook,
     source: &mut Markets,
+    cached_slot: &mut Option<u32>,
 ) -> Result<Priced, &'static str> {
-    let slot = source
-        .cells()
-        .slot(origin, listing.id().registry(), listing.id().code())
-        .ok_or("no market slot for priced book")?;
+    let slot = match *cached_slot {
+        Some(slot) => slot,
+        None => {
+            let found = source
+                .cells()
+                .slot(origin, listing.id().registry(), listing.id().code())
+                .ok_or("no market slot for priced book")?;
+            *cached_slot = Some(found);
+            found
+        }
+    };
     if source.revision(slot).map(|(_, made)| made.stream_id) != Some(priced.stream_id) {
         return Err("priced depth has a different stream");
     }
@@ -262,22 +337,52 @@ fn book_revision(
 }
 
 /// The measurement `party` publishes of `quantity`, by the keys the clocks name it by: the same
-/// bytes its names hold.
+/// bytes its names hold. Within one writer run, each `(party, quantity, stream_label)` maps to a
+/// single immutable SHM slot, so we resolve it once and reuse the slot + BTree probe key.
 fn series_revision(
     market: &Market,
     source: &mut Markets,
-    party: &Key,
-    quantity: &Key,
+    cache: &mut HashMap<(Key, Key), SeriesSlot>,
+    key: &(Key, Key),
 ) -> Result<Priced, &'static str> {
-    let priced = unique_tick(market, party, quantity)?;
-    let slot = source
-        .cells()
-        .series(
-            (&party.0, &party.1),
-            (&quantity.0, &quantity.1),
-            priced.stream_label.as_bytes(),
-        )
-        .ok_or("no slot for priced measurement")?;
+    let (priced, slot) = if let Some(entry) = cache.get_mut(key) {
+        let priced = unique_tick_by_probe(market, &entry.probe_key)?;
+        if priced.stream_label == entry.label {
+            (priced, entry.slot)
+        } else {
+            let slot = source
+                .cells()
+                .series(
+                    (&key.0 .0, &key.0 .1),
+                    (&key.1 .0, &key.1 .1),
+                    priced.stream_label.as_bytes(),
+                )
+                .ok_or("no slot for priced measurement")?;
+            entry.slot = slot;
+            entry.label = priced.stream_label.clone();
+            (priced, slot)
+        }
+    } else {
+        let probe_key = (key.0.clone(), key.1.clone(), String::new());
+        let priced = unique_tick_by_probe(market, &probe_key)?;
+        let slot = source
+            .cells()
+            .series(
+                (&key.0 .0, &key.0 .1),
+                (&key.1 .0, &key.1 .1),
+                priced.stream_label.as_bytes(),
+            )
+            .ok_or("no slot for priced measurement")?;
+        cache.insert(
+            key.clone(),
+            SeriesSlot {
+                slot,
+                label: priced.stream_label.clone(),
+                probe_key,
+            },
+        );
+        (priced, slot)
+    };
     if !source.series_unit_is(slot, &priced.unit) {
         return Err("measurement unit changed since valuation");
     }
@@ -308,4 +413,243 @@ fn published(
         sequence,
         input,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::{
+        name::Scoped,
+        num::{PosQ, Q},
+        schema::BookExtent,
+        unit::{Dimension, UnitSpec},
+    };
+    use std::sync::mpsc;
+    use tape::shm::cells::Cells;
+    use view::{encoding::Encoded, Event, Folded, Stamp};
+
+    fn scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "semarb-snapshot-test-{label}-{}-{}",
+            std::process::id(),
+            tape::clock::now().monotonic_ns
+        ));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    fn pure_unit() -> UnitSpec {
+        UnitSpec::of(Dimension::Ratio, exact::unit::Denominator::One, PosQ::one())
+    }
+
+    #[test]
+    fn slot_interned_book_and_series_revisions_match_cold_across_resets_and_ambiguity() {
+        let dir = scratch("parity");
+        let ring = dir.join("tape.ring");
+        let cells_path = ring.with_extension("cells");
+        let changes_path = ring.with_extension("changes");
+
+        let run = 42u64;
+        let writer = Cells::create(&cells_path, run).expect("cells writer");
+        let _changes = tape::shm::changes::ChangesWriter::create(&changes_path, 256, run)
+            .expect("changes writer");
+
+        let origin = "kalshi";
+        let listing = Agreement::of(Scoped::of(b"kalshi market", b"KXBTCD-TEST"));
+        let book_slot = writer
+            .slot(origin, b"kalshi market", b"KXBTCD-TEST")
+            .expect("book slot");
+        let empty_listing = Agreement::of(Scoped::of(b"kalshi market", b"KXBTCD-EMPTY"));
+
+        let party = Party::of(Scoped::of(b"publisher", b"cf benchmarks"));
+        let quantity = Quantity::of(Scoped::of(b"cf benchmarks", b"BRTI"));
+        let unit = pure_unit();
+        let mut unit_bytes = Vec::new();
+        unit.encode(&mut unit_bytes);
+        let series_slot = writer
+            .series(
+                (b"publisher", b"cf benchmarks"),
+                (b"cf benchmarks", b"BRTI"),
+                b"BRTI",
+                &unit_bytes,
+            )
+            .expect("series slot");
+
+        let stamp1 = Stamp { wall_ns: 1_797_500_000_000_000_000, monotonic_ns: 100 };
+        let stamp2 = Stamp { wall_ns: 1_797_500_001_000_000_000, monotonic_ns: 200 };
+        writer
+            .write(
+                book_slot,
+                &tape::shm::cells::CellBook {
+                    book_sequence: 1,
+                    receipt: 10,
+                    epoch: 1,
+                    wall_ns: stamp1.wall_ns,
+                    monotonic_ns: stamp1.monotonic_ns,
+                    stream_id: 7,
+                    bid_scales: (2, 0),
+                    ask_scales: (2, 0),
+                    flags: 0,
+                    bids: &[],
+                    asks: &[(50, 10)],
+                },
+            )
+            .expect("write book 1");
+        writer.write_series(
+            series_slot,
+            &tape::shm::cells::SeriesValue {
+                value: 4_500_000,
+                scale: 2,
+                flags: 0,
+                valid_ns: 0,
+                receipt: 11,
+                wall_ns: stamp1.wall_ns,
+                monotonic_ns: stamp1.monotonic_ns,
+                stream_id: 8,
+                seq: 0,
+            },
+        );
+
+        let mut source = Markets::open(&ring).expect("open Markets");
+        let mut folded = Folded::default();
+        // Empty cell (no full book): must be skipped on clocks.revision == 1 reset!
+        folded.apply(
+            1,
+            stamp1,
+            &Event::BookSnapshot {
+                origin: origin.into(),
+                stream_id: 7,
+                listing: empty_listing.clone(),
+                extent: BookExtent::Top,
+                bids: vec![],
+                asks: vec![],
+                sequence: Some(1),
+            },
+        );
+        source.overlay(&mut folded.market, |_| {}).expect("initial overlay");
+        let mut series_buf = tape::shm::cells::SeriesValue::default();
+        assert!(source.read_series(series_slot, &mut series_buf).expect("read series 1").is_some());
+        folded.apply(
+            11,
+            stamp1,
+            &Event::StreamTick {
+                party: party.clone(),
+                quantity: quantity.clone(),
+                stream_label: "BRTI".into(),
+                value: Q::from_u64(45_000),
+                unit: unit.clone(),
+                valid_at: None,
+            },
+        );
+
+        let (tx, _rx) = mpsc::channel();
+        let tracker = super::super::wire::Tracker::inert();
+        let mut snap = Snapshot::open(&ring, tx, tracker).expect("open Snapshot");
+
+        let mut clock_index = view::market::MarketClockIndex::default();
+        let changed = folded.market.take_changed_slots();
+        let clocks = clock_index.freeze(&mut folded.market, 12, &changed);
+        assert_eq!(clocks.revision, 1);
+        snap.refresh(&folded.market, &mut source, &clocks, &changed).expect("initial refresh");
+        assert_eq!(snap.book_slots.iter().flatten().count(), 1, "empty cell skipped on reset");
+        assert_eq!(snap.series_slots.len(), 1);
+        let menu_hash = [3u8; 32];
+        snap.menu = Some((12, menu_hash));
+
+        let book_guard = GuardSource::Book { origin: origin.into(), listing: listing.clone() };
+        let series_guard = GuardSource::Stream { party: party.clone(), quantity: quantity.clone() };
+        let dep_book1 = snap.priced(&book_guard, 12, menu_hash, 1_000).expect("priced book 1");
+        let dep_ser1 = snap.priced(&series_guard, 12, menu_hash, 1_000).expect("priced series 1");
+        assert_eq!(dep_book1.publication.slot, book_slot);
+        assert_eq!(dep_book1.publication.cut, 11);
+        assert_eq!(dep_ser1.publication.slot, series_slot);
+        assert_eq!(dep_ser1.publication.cut, 12);
+
+        // Steady-state tick 2: hits cached book_slots + book_sources + series_slots with zero lookup!
+        writer
+            .write(
+                book_slot,
+                &tape::shm::cells::CellBook {
+                    book_sequence: 2,
+                    receipt: 20,
+                    epoch: 1,
+                    wall_ns: stamp2.wall_ns,
+                    monotonic_ns: stamp2.monotonic_ns,
+                    stream_id: 7,
+                    bid_scales: (2, 0),
+                    ask_scales: (2, 0),
+                    flags: 0,
+                    bids: &[],
+                    asks: &[(51, 10)],
+                },
+            )
+            .expect("write book 2");
+        writer.write_series(
+            series_slot,
+            &tape::shm::cells::SeriesValue {
+                value: 4_510_000,
+                scale: 2,
+                flags: 0,
+                valid_ns: 0,
+                receipt: 21,
+                wall_ns: stamp2.wall_ns,
+                monotonic_ns: stamp2.monotonic_ns,
+                stream_id: 8,
+                seq: 0,
+            },
+        );
+        // Re-open Markets to simulate fresh cell read populating source.revisions cleanly for book 2,
+        // while keeping `snap` warm with cached `book_slots`, `book_sources`, and `series_slots`!
+        let mut source2 = Markets::open(&ring).expect("open Markets 2");
+        source2.overlay(&mut folded.market, |_| {}).expect("overlay 2");
+        assert!(source2.read_series(series_slot, &mut series_buf).expect("read series 2").is_some());
+        folded.apply(
+            21,
+            stamp2,
+            &Event::StreamTick {
+                party: party.clone(),
+                quantity: quantity.clone(),
+                stream_label: "BRTI".into(),
+                value: Q::from_u64(45_100),
+                unit: unit.clone(),
+                valid_at: None,
+            },
+        );
+        let changed2 = folded.market.take_changed_slots();
+        let clocks2 = clock_index.freeze(&mut folded.market, 22, &changed2);
+        assert!(clocks2.revision > 1);
+        snap.refresh(&folded.market, &mut source2, &clocks2, &changed2).expect("steady refresh");
+        snap.menu = Some((22, menu_hash));
+        let dep_book2 = snap.priced(&book_guard, 22, menu_hash, 1_000).expect("priced book 2");
+        let dep_ser2 = snap.priced(&series_guard, 22, menu_hash, 1_000).expect("priced series 2");
+        assert_eq!(dep_book2.publication.slot, book_slot);
+        assert_eq!(dep_book2.publication.cut, 21);
+        assert_eq!(dep_ser2.publication.slot, series_slot);
+        assert_eq!(dep_ser2.publication.cut, 22);
+
+        // Adversarial: adding a second stream label for the same (party, quantity) MUST still fail
+        // closed with "ambiguous measurement label" even with series_slots cached!
+        folded.apply(
+            22,
+            stamp2,
+            &Event::StreamTick {
+                party: party.clone(),
+                quantity: quantity.clone(),
+                stream_label: "BRTI_ALT".into(),
+                value: Q::from_u64(45_100),
+                unit,
+                valid_at: None,
+            },
+        );
+        let changed3 = folded.market.take_changed_slots();
+        let clocks3 = clock_index.freeze(&mut folded.market, 23, &changed3);
+        snap.refresh(&folded.market, &mut source2, &clocks3, &changed3).expect("ambiguous refresh");
+        snap.menu = Some((23, menu_hash));
+        assert!(matches!(
+            snap.priced(&series_guard, 23, menu_hash, 1_000),
+            Err("ambiguous measurement label")
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

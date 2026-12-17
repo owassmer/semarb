@@ -651,8 +651,9 @@ struct EvidenceRef<'a> {
     cut: u64,
     gaps: &'a [(u64, u64)],
     semantic_next: u64,
-    /// The receipt the publication priced from is next to take.
-    semantic_publication: u64,
+    /// The receipt the publication priced from is next to take, or `None` when priced from the
+    /// blank publication while waiting for a catalog reply covering the floor.
+    semantic_publication: Option<u64>,
     seed_digest: Option<[u8; 32]>,
     lowered: &'a Arc<LoweredJointRelation>,
     semantic_delta: &'a Delta,
@@ -1856,8 +1857,9 @@ struct Evidence {
     /// Ring ranges recovered from durable history, without dropping their evidence.
     gaps: Vec<(u64, u64)>,
     semantic_next: u64,
-    /// The receipt the publication priced from is next to take.
-    semantic_publication: u64,
+    /// The receipt the publication priced from is next to take, or `None` when priced from the
+    /// blank publication while waiting for a catalog reply covering the floor.
+    semantic_publication: Option<u64>,
     seed_digest: Option<[u8; 32]>,
     lowered: Arc<LoweredJointRelation>,
     semantic_delta: Arc<Delta>,
@@ -1919,6 +1921,24 @@ struct Tally {
     cut: u64,
 }
 
+/// Whether `decide` has enough catalog alignment to price now, and whether a newly verified
+/// catalog publication just updated `held` (requiring an immediate valuation wake).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SemanticReady {
+    Waiting,
+    Ready { updated: bool },
+}
+
+impl SemanticReady {
+    fn is_ready(self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    fn updated(self) -> bool {
+        matches!(self, Self::Ready { updated: true })
+    }
+}
+
 impl Tally {
     fn for_tape(tape: &Path, bodies: reading::corpus::Bodies) -> Result<Self, String> {
         let documents = desk::catalog::Documents::at(tape)?;
@@ -1927,13 +1947,8 @@ impl Tally {
 
     #[cfg(test)]
     fn reconstruct(bodies: reading::corpus::Bodies) -> Result<Self, String> {
-        Self::new(Meaning::Reconstruct {
-            reader: Box::new(reading::semantic::native::open("decide", bodies, None)?),
-            projection: None,
-            held: None,
-            pinned: BTreeMap::new(),
-            selected: None,
-        })
+        let reader = reading::semantic::native::open("decide", bodies, None)?;
+        Self::new(Meaning::from_reader(reader)?)
     }
 
     fn new(meaning: Meaning) -> Result<Self, String> {
@@ -2110,36 +2125,25 @@ impl Tally {
         self.heads.is_none_or(|heads| heads.catalog.next >= self.semantic_next)
     }
 
-    /// A valuation prices from a verified publication covering every other change of meaning,
-    /// and every tick after it that its watch says moves the search. A tick it covers, or one
-    /// that moves nothing, holds nothing back.
-    /// Whether a valuation can price now: from the publication held, with what every change
-    /// taken after it can move withheld. A verified reply replaces the held publication; a change
-    /// after it that can move something asks for a newer one. Neither waits.
-    fn semantics_ready(&mut self, covered: u64) -> Result<bool, String> {
+    /// Whether a valuation can price now: from the publication held (or a blank publication while
+    /// waiting for a catalog reply covering `self.floor`), with what every change taken after a
+    /// held publication can move withheld. A verified reply replaces the held publication and flags
+    /// `updated = true` so quiet scopes reprice immediately; a change after it that can move
+    /// something asks for a newer one in the background. Neither waits.
+    fn semantics_ready(&mut self, covered: u64) -> Result<SemanticReady, String> {
         if !self.catalog_observed() {
-            return Ok(false);
+            return Ok(SemanticReady::Waiting);
         }
         let Meaning::Catalog(subscription) = &mut self.meaning else {
-            return Ok(true);
+            return Ok(SemanticReady::Ready { updated: false });
         };
+        let mut updated = false;
         if subscription.poll(covered, self.floor)? {
-            let (root, held) = subscription.verified_mut().ok_or("a verified reply without its publication")?;
-            let next = root.cursor().next;
-            let changed = root.take_changed();
-            let census = root.decision_census().clone();
-            self.changes.retain(|(cut, _)| *cut > next);
-            match held.as_deref_mut() {
-                Some(held) => held.rebase(root.publication(), changed, next, census, &self.changes)?,
-                None => {
-                    *held = Some(Box::new(semantics::Held::new(
-                        root.publication(), next, census, &self.changes,
-                    )?));
-                }
-            }
+            subscription.accept_verified(&mut self.changes)?;
+            updated = true;
         }
         if subscription.held.as_ref().is_some_and(|held| held.next() < self.floor) {
-            subscription.held = None;
+            updated |= subscription.clear_held()?;
         }
         if subscription.idle() {
             let after = subscription.held.as_ref().map(|held| held.next()).into_iter().fold(self.floor, u64::max);
@@ -2153,7 +2157,7 @@ impl Tally {
                 subscription.request(at_least)?;
             }
         }
-        Ok(subscription.held.is_some())
+        Ok(SemanticReady::Ready { updated })
     }
 
 
@@ -3317,7 +3321,13 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             return Err("market and ledger publications belong to different runs".into());
         }
         // Let the independent catalog reader decode during market repair.
-        let paired = tally.cut != 0 && tally.semantics_ready(follower.covered())?;
+        let readiness = if tally.cut != 0 {
+            tally.semantics_ready(follower.covered())?
+        } else {
+            SemanticReady::Waiting
+        };
+        let paired = readiness.is_ready();
+        wake.pending |= readiness.updated();
         if let Some(reader) = &mut zstar_tailer {
             wake.pending |= reader.refresh(tally.cut)?;
         }
@@ -3660,8 +3670,8 @@ struct Cited {
     at: u64,
     gaps: Vec<(u64, u64)>,
     semantic_next: u64,
-    /// The receipt the publication it priced from was next to take.
-    semantic_publication: u64,
+    /// The receipt the publication it priced from was next to take, or `None` for a blank publication.
+    semantic_publication: Option<u64>,
     counts: String,
     replay_after: Option<usize>,
 }
@@ -3812,11 +3822,19 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
         if semantic_next > at {
             return Err(format!("future semantic evidence at {cut}"));
         }
-        let semantic_publication = evidence.get("semantic_publication").and_then(Value::as_u64)
-            .ok_or_else(|| format!("decision at {cut} names no publication it priced from"))?;
-        if semantic_publication > at {
-            return Err(format!("future semantic publication at {cut}"));
-        }
+        let semantic_publication = match evidence.get("semantic_publication") {
+            Some(Value::Null) => None,
+            Some(raw) => {
+                let pub_cut = raw.as_u64().ok_or_else(|| {
+                    format!("decision at {cut} names an invalid publication it priced from")
+                })?;
+                if pub_cut > at {
+                    return Err(format!("future semantic publication at {cut}"));
+                }
+                Some(pub_cut)
+            }
+            None => return Err(format!("decision at {cut} names no publication it priced from")),
+        };
         if stated.len() < gaps.len() || stated[..gaps.len()] != gaps[..] {
             return Err(format!(
                 "the decision at {cut} states gaps its predecessors' do not begin"
@@ -3887,16 +3905,19 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     }
     // Each receipt a recorded valuation's publication was next to take: replay holds the
     // reader's publication there, and withholds what the changes after it can move. Each is
-    // let go after the last valuation that priced from it.
-    let pins: BTreeSet<u64> = cited.values().map(|citation| citation.semantic_publication).collect();
-    let mut needed: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    // let go after the last valuation that priced from it. Decisions priced from a blank
+    // publication (`None`) pin nothing and price from the blank mirror directly.
+    let pins: BTreeSet<u64> = cited.values().filter_map(|citation| citation.semantic_publication).collect();
+    let mut needed: BTreeMap<u64, BTreeSet<Option<u64>>> = BTreeMap::new();
     let mut pin_use: BTreeMap<u64, u64> = BTreeMap::new();
     for citation in cited.values() {
         needed.entry(citation.at).or_default().insert(citation.semantic_publication);
-        let last = pin_use.entry(citation.semantic_publication).or_default();
-        *last = (*last).max(citation.at);
+        if let Some(pin) = citation.semantic_publication {
+            let last = pin_use.entry(pin).or_default();
+            *last = (*last).max(citation.at);
+        }
     }
-    let mut read: BTreeMap<(u64, u64), Evidence> = BTreeMap::new();
+    let mut read: BTreeMap<(u64, Option<u64>), Evidence> = BTreeMap::new();
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
     let mut fold = Intake::with_blob_store(reader.blob_store());
     let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(reader.blob_store())));
@@ -3904,9 +3925,10 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     let mut tally = Tally::for_tape(&tape, desk::tape_bodies(reader.blob_store()))?;
     // No change before the first publication a recorded valuation priced from is read.
-    if let Some(&first) = pins.first() {
-        tally.floor = first;
-    }
+    tally.floor = match pins.first() {
+        Some(&first) => first,
+        None => u64::MAX,
+    };
     if let Some(expected_seed) = &cited_seed {
         let seed_file = state_path
             .as_ref()
@@ -3958,9 +3980,12 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 if let Some(oldest) = tally.meaning.release(seq, &pin_use) {
                     tally.changes.retain(|(cut, _)| *cut > oldest);
                     tally.floor = tally.floor.max(oldest);
-                } else if let Some(&upcoming) = pins.range(seq + 1..).next() {
+                } else {
                     tally.changes.clear();
-                    tally.floor = tally.floor.max(upcoming);
+                    tally.floor = match pins.range(seq + 1..).next() {
+                        Some(&upcoming) => tally.floor.max(upcoming),
+                        None => u64::MAX,
+                    };
                 }
             }
             let Some((key, bytes)) = next else { break };
@@ -4149,12 +4174,21 @@ mod tests {
         ))
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CatalogMode {
+        Off,
+        Live,
+        SilentBlank,
+        SilentBlankMissingKey,
+    }
+
     fn write_recorded_tape_and_decision(
         dir: &Path,
         gap_mode: Option<bool>,
         tamper_digest: bool,
-        use_catalog: bool,
+        catalog_mode: CatalogMode,
     ) -> Result<u64, String> {
+        let use_catalog = catalog_mode != CatalogMode::Off;
         let _ = std::fs::remove_dir_all(dir);
         let ring = dir.with_extension("ring");
         let _ = std::fs::remove_file(&ring);
@@ -4493,9 +4527,63 @@ mod tests {
             assert_eq!(uninterrupted, after);
             tally.prediction = restored;
         }
-        if use_catalog {
-            assert!(tally.borrow_evidence(None).is_err());
-            semantics::verify_recorded_catalog(dir, &ring, &mut tally)?;
+        let mut silent_catalog = None;
+        match catalog_mode {
+            CatalogMode::Off => {}
+            CatalogMode::Live => {
+                // Holding no catalog reply yet still prices from the blank publication (None).
+                let blank_ev = tally.borrow_evidence(None)?;
+                assert_eq!(blank_ev.semantic_publication, None);
+                assert!(blank_ev.lowered.claims.is_empty());
+                semantics::verify_recorded_catalog(dir, &ring, &mut tally)?;
+            }
+            CatalogMode::SilentBlank | CatalogMode::SilentBlankMissingKey => {
+                // Bind a real catalog socket that completes the Forms handshake, reads requests,
+                // and NEVER sends a CatalogReply. Pricing MUST proceed immediately (both initially
+                // and after raising `tally.floor` as `jump::land` does) from the blank publication
+                // (`semantic_publication: None`), never deadlocking on catalog catch-up.
+                use std::os::unix::net::UnixListener;
+                use std::sync::{
+                    atomic::{AtomicBool, Ordering},
+                    Arc,
+                };
+                let listener = UnixListener::bind(dir.join("catalog")).map_err(|e| e.to_string())?;
+                listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_flag = Arc::clone(&stop);
+                let handle = std::thread::spawn(move || {
+                    let mut held_streams = Vec::new();
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        match listener.accept() {
+                            Ok((mut stream, _)) => {
+                                let mut form_bytes = Vec::new();
+                                view::custody::catalog_forms().encode(&mut form_bytes);
+                                let _ = desk::catalog::write_frame(&mut stream, &form_bytes);
+                                let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                                let _ = desk::catalog::read_frame(&mut stream);
+                                held_streams.push(stream);
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    drop(held_streams);
+                });
+                assert!(tally.semantics_ready(f.covered())?.is_ready());
+                let ev_before = tally.borrow_evidence(None)?;
+                assert_eq!(ev_before.semantic_publication, None);
+                assert!(ev_before.lowered.claims.is_empty());
+                let rev_before = ev_before.semantic_delta.revision;
+                // Simulate a jump raising `tally.floor = tally.cut`: blank pricing stays live.
+                tally.floor = tally.cut;
+                assert!(tally.semantics_ready(f.covered())?.is_ready());
+                let ev_after = tally.borrow_evidence(None)?;
+                assert_eq!(ev_after.semantic_publication, None);
+                assert_eq!(ev_after.semantic_delta.revision, rev_before);
+                silent_catalog = Some((stop, handle));
+            }
         }
 
         // Advance the market socket beyond the funded custody cut, as live does.
@@ -4787,7 +4875,24 @@ mod tests {
                 assert_eq!(encode(&warm), encode(&cold));
             }
         }
-        let payload = serde_json::to_vec(&made.record).map_err(|e| e.to_string())?;
+        let payload = if matches!(
+            catalog_mode,
+            CatalogMode::SilentBlank | CatalogMode::SilentBlankMissingKey
+        ) {
+            assert_eq!(made.record["evidence"]["semantic_publication"], Value::Null);
+            if catalog_mode == CatalogMode::SilentBlankMissingKey {
+                let mut broken = made.record.clone();
+                broken["evidence"]
+                    .as_object_mut()
+                    .expect("evidence obj")
+                    .remove("semantic_publication");
+                serde_json::to_vec(&broken).map_err(|e| e.to_string())?
+            } else {
+                serde_json::to_vec(&made.record).map_err(|e| e.to_string())?
+            }
+        } else {
+            serde_json::to_vec(&made.record).map_err(|e| e.to_string())?
+        };
         let digest = tape::blob::sha256_bytes(&payload);
         let published = writer
             .append(Record::EconomicDecision {
@@ -4905,6 +5010,10 @@ mod tests {
             assert_eq!(seed.source.chain, chain);
             assert_eq!(Some(seed.digest), delivered);
         }
+        if let Some((stop, handle)) = silent_catalog {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = handle.join();
+        }
         let _ = std::fs::remove_file(ring.with_extension("cells"));
         let _ = std::fs::remove_file(&ring);
         Ok(cut)
@@ -4913,7 +5022,7 @@ mod tests {
     #[test]
     fn live_tally_evidence_and_gap_rebuilds_replay_byte_identical_and_reject_tampering() {
         let d_straight = scratch("straight");
-        write_recorded_tape_and_decision(&d_straight, None, false, false).expect("write straight");
+        write_recorded_tape_and_decision(&d_straight, None, false, CatalogMode::Off).expect("write straight");
         let mut args = BTreeMap::new();
         args.insert("--tape".into(), d_straight.display().to_string());
         replay(args).expect("straight replay must pass");
@@ -4922,7 +5031,7 @@ mod tests {
         // Straight and recovered prefixes publish the same receipt-paired
         // semantic state without retaining the decoded event payloads.
         let d_catalog = scratch("catalog-straight");
-        write_recorded_tape_and_decision(&d_catalog, None, false, true)
+        write_recorded_tape_and_decision(&d_catalog, None, false, CatalogMode::Live)
             .expect("write subscribed straight");
         let mut args = BTreeMap::new();
         args.insert("--tape".into(), d_catalog.display().to_string());
@@ -4930,17 +5039,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d_catalog);
 
         let d_catalog_gap = scratch("catalog-gap");
-        write_recorded_tape_and_decision(&d_catalog_gap, Some(true), false, true)
+        write_recorded_tape_and_decision(&d_catalog_gap, Some(true), false, CatalogMode::Live)
             .expect("write subscribed gap");
         let mut args = BTreeMap::new();
         args.insert("--tape".into(), d_catalog_gap.display().to_string());
         replay(args).expect("subscribed gap replay must pass");
         let _ = std::fs::remove_dir_all(&d_catalog_gap);
 
+        // Silent catalog socket (never replies) + post-jump raised floor: prices venue-enforced
+        // scopes immediately from blank publication (`semantic_publication: null`) and replays
+        // byte-for-byte identically!
+        let d_silent = scratch("catalog-silent-blank");
+        write_recorded_tape_and_decision(&d_silent, None, false, CatalogMode::SilentBlank)
+            .expect("write silent blank");
+        let mut args = BTreeMap::new();
+        args.insert("--tape".into(), d_silent.display().to_string());
+        replay(args).expect("silent blank-publication replay must pass byte-identically");
+        let _ = std::fs::remove_dir_all(&d_silent);
+
+        // Adversarial: omitting `semantic_publication` key entirely MUST still fail replay closed.
+        let d_missing_pub = scratch("catalog-missing-pub");
+        let missing_cut = write_recorded_tape_and_decision(
+            &d_missing_pub,
+            None,
+            false,
+            CatalogMode::SilentBlankMissingKey,
+        )
+        .expect("write missing semantic_publication");
+        let mut args_bad = BTreeMap::new();
+        args_bad.insert("--tape".into(), d_missing_pub.display().to_string());
+        let err_missing = replay(args_bad).expect_err("missing semantic_publication must fail closed");
+        assert_eq!(
+            err_missing,
+            format!("decision at {missing_cut} names no publication it priced from")
+        );
+        let _ = std::fs::remove_dir_all(&d_missing_pub);
+
         // Mid-tape gap through the declarations: the same ordered receipt fold recovers
         // RestingReward rules and step reads the PMUS fixture, matching the exact decision & digest.
         let d_gap = scratch("gap");
-        write_recorded_tape_and_decision(&d_gap, Some(false), false, false).expect("write gap");
+        write_recorded_tape_and_decision(&d_gap, Some(false), false, CatalogMode::Off).expect("write gap");
         let mut args = BTreeMap::new();
         args.insert("--tape".into(), d_gap.display().to_string());
         replay(args).expect("gap replay must pass");
@@ -4949,7 +5087,7 @@ mod tests {
         // Mid-tape gap skipping BOTH declarations AND the incentive record itself:
         // The receipt fold recovers all 7 programs during 0..target and replay matches identically.
         let d_gap_all = scratch("gap-all");
-        write_recorded_tape_and_decision(&d_gap_all, Some(true), false, false)
+        write_recorded_tape_and_decision(&d_gap_all, Some(true), false, CatalogMode::Off)
             .expect("write gap all");
         let mut args = BTreeMap::new();
         args.insert("--tape".into(), d_gap_all.display().to_string());
@@ -4958,7 +5096,7 @@ mod tests {
 
         // Adversarial control: tampering with the evidence count digest must fail replay.
         let d_tamper = scratch("tamper");
-        let cut = write_recorded_tape_and_decision(&d_tamper, Some(false), true, true)
+        let cut = write_recorded_tape_and_decision(&d_tamper, Some(false), true, CatalogMode::Live)
             .expect("write tamper");
         let mut args = BTreeMap::new();
         args.insert("--tape".into(), d_tamper.display().to_string());

@@ -78,15 +78,44 @@ fn keys_after<'a>(census: &DecisionCensus, changes: impl Iterator<Item = &'a (u6
     keys
 }
 
+fn next_revision(counter: &mut u64) -> Result<u64, String> {
+    let next = counter.checked_add(1).ok_or("held revision overflow")?;
+    *counter = next;
+    Ok(next)
+}
+
 impl Held {
+    /// Blank publication holding zero System One claims, used while waiting for a catalog reply
+    /// covering the current floor so venue-enforced scopes price without blocking on catalog catch-up.
+    pub(super) fn blank(revision: u64) -> Result<Held, String> {
+        let mirror = Publication::attach(revision, revision, LoweredJointRelation::default())?;
+        let index = Index::of(mirror.snapshot());
+        Ok(Held {
+            next: 0,
+            census: DecisionCensus::default(),
+            index,
+            mirror,
+            withheld: BTreeSet::new(),
+            claims: BTreeSet::new(),
+            applied: 0,
+            revision,
+        })
+    }
+
     /// Hold `base`, verified through `next`, withholding what every change after it can move.
-    pub(super) fn new(base: &Publication, next: u64, census: DecisionCensus, changes: &Changes) -> Result<Held, String> {
+    pub(super) fn new(
+        base: &Publication,
+        next: u64,
+        census: DecisionCensus,
+        changes: &Changes,
+        revision: u64,
+    ) -> Result<Held, String> {
         let index = Index::of(base.snapshot());
         let after = changes.iter().filter(|(cut, _)| *cut > next);
         let (claims, withheld) = index.moved(&keys_after(&census, after));
         let applied = changes.back().map(|(cut, _)| *cut).filter(|cut| *cut > next).into_iter().fold(next, u64::max);
-        let mirror = Publication::attach(1, 1, depends::without(base.snapshot(), &withheld))?;
-        Ok(Held { next, census, index, mirror, withheld, claims, applied, revision: 1 })
+        let mirror = Publication::attach(revision, revision, depends::without(base.snapshot(), &withheld))?;
+        Ok(Held { next, census, index, mirror, withheld, claims, applied, revision })
     }
 
     /// Hold `base` instead, verified through `next`: the publication this one's base became by
@@ -98,9 +127,11 @@ impl Held {
         next: u64,
         census: DecisionCensus,
         changes: &Changes,
+        rev_counter: &mut u64,
     ) -> Result<(), String> {
         let Some(mut scope) = changed else {
-            *self = Held::new(base, next, census, changes)?;
+            let rev = next_revision(rev_counter)?;
+            *self = Held::new(base, next, census, changes, rev)?;
             return Ok(());
         };
         let index = Index::of(base.snapshot());
@@ -110,11 +141,12 @@ impl Held {
         scope.extend(withheld.iter().cloned());
         if !scope.is_empty() {
             let replaced = depends::without(&base.project(&scope), &withheld);
-            let to = self.revision.checked_add(1).ok_or("held revision overflow")?;
+            let to = next_revision(rev_counter)?;
             if let Err(why) = self.mirror.advance(self.revision, to, to, &scope, replaced) {
                 // A mirror that cannot take the change exactly is built again whole.
                 eprintln!("decide: held publication rebuilt whole: {why}");
-                *self = Held::new(base, next, census, changes)?;
+                let rev = next_revision(rev_counter)?;
+                *self = Held::new(base, next, census, changes, rev)?;
                 return Ok(());
             }
             self.revision = to;
@@ -129,7 +161,7 @@ impl Held {
     }
 
     /// Withhold what every change taken since the last call can move.
-    pub(super) fn withhold(&mut self, changes: &Changes) -> Result<(), String> {
+    pub(super) fn withhold(&mut self, changes: &Changes, rev_counter: &mut u64) -> Result<(), String> {
         let from = self.applied.max(self.next);
         let fresh = changes.iter().filter(|(cut, _)| *cut > from);
         let keys = keys_after(&self.census, fresh);
@@ -145,7 +177,7 @@ impl Held {
         if more.is_empty() {
             return Ok(());
         }
-        let to = self.revision.checked_add(1).ok_or("held revision overflow")?;
+        let to = next_revision(rev_counter)?;
         self.mirror.advance(self.revision, to, to, &more, LoweredJointRelation::default())?;
         self.revision = to;
         self.withheld.extend(more);
@@ -174,16 +206,29 @@ impl Held {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Selection {
+    /// Offline shadow / unpinned test: price from the reader's own publication at the valuation cut.
+    Live,
+    /// Replay of a live decision priced while no catalog publication covered the floor (`null`).
+    Blank,
+    /// Replay of a live decision priced from the verified publication at `u64`.
+    Pinned(u64),
+}
+
 pub(super) enum Meaning {
     Reconstruct {
         reader: Box<SystemOne>,
         projection: Option<Box<Publication>>,
         /// Unpinned, a valuation prices from the reader's own publication at its cut.
         held: Option<Box<Held>>,
+        /// Blank publication used when replaying a decision recorded with `semantic_publication: null`.
+        blank: Box<Held>,
         /// Replay: the reader's publication at each receipt a recorded valuation priced from,
         /// and the one the next valuation reads.
         pinned: BTreeMap<u64, Box<Held>>,
-        selected: Option<u64>,
+        selected: Selection,
+        next_rev: u64,
     },
     Catalog(Box<Subscription>),
 }
@@ -199,20 +244,27 @@ impl Meaning {
         }
     }
 
-    pub(super) fn reconstruct(documents: &Documents, bodies: reading::corpus::Bodies) -> Result<Self, String> {
+    pub(super) fn from_reader(reader: SystemOne) -> Result<Self, String> {
+        let blank = Box::new(Held::blank(1)?);
         Ok(Self::Reconstruct {
-            reader: Box::new(documents.reader(bodies)?),
+            reader: Box::new(reader),
             projection: None,
             held: None,
+            blank,
             pinned: BTreeMap::new(),
-            selected: None,
+            selected: Selection::Live,
+            next_rev: 1,
         })
+    }
+
+    pub(super) fn reconstruct(documents: &Documents, bodies: reading::corpus::Bodies) -> Result<Self, String> {
+        Self::from_reader(documents.reader(bodies)?)
     }
 
     /// Replay: hold the reader's publication at `next`, a receipt a recorded valuation priced
     /// from.
     pub(super) fn pin(&mut self, next: u64, changes: &Changes) -> Result<(), String> {
-        let Self::Reconstruct { reader, projection, pinned, .. } = self else {
+        let Self::Reconstruct { reader, projection, pinned, next_rev, .. } = self else {
             return Err("only replay pins a publication".into());
         };
         let publication = match projection {
@@ -222,20 +274,33 @@ impl Meaning {
             }
             None => projection.insert(Box::new(Publication::start(reader)?)),
         };
-        let held = Held::new(publication, next, reader.decision_census().clone(), changes)?;
+        let rev = next_revision(next_rev)?;
+        let held = Held::new(publication, next, reader.decision_census().clone(), changes, rev)?;
         pinned.insert(next, Box::new(held));
         Ok(())
     }
 
-    /// Replay: the next valuation prices from the publication pinned at `next`.
-    pub(super) fn select(&mut self, next: u64) -> Result<(), String> {
-        let Self::Reconstruct { pinned, selected, .. } = self else {
+    /// Replay: the next valuation prices from the publication pinned at `next`, or from the blank
+    /// publication when `next` is `None`.
+    pub(super) fn select(&mut self, next: Option<u64>) -> Result<(), String> {
+        let Self::Reconstruct { pinned, selected, blank, next_rev, .. } = self else {
             return Err("only replay selects a pinned publication".into());
         };
-        if !pinned.contains_key(&next) {
-            return Err(format!("no publication pinned at {next}"));
+        match next {
+            Some(cut) => {
+                if !pinned.contains_key(&cut) {
+                    return Err(format!("no publication pinned at {cut}"));
+                }
+                *selected = Selection::Pinned(cut);
+            }
+            None => {
+                if *selected != Selection::Blank {
+                    let rev = next_revision(next_rev)?;
+                    **blank = Held::blank(rev)?;
+                    *selected = Selection::Blank;
+                }
+            }
         }
-        *selected = Some(next);
         Ok(())
     }
 
@@ -248,13 +313,23 @@ impl Meaning {
     }
 
     /// The publication a valuation at `cut` prices from, less what `changes` after it can move:
-    /// its rows, its census, the receipt it is next to take and how many claims it withholds.
-    pub(super) fn priced(&mut self, cut: u64, changes: &Changes) -> Result<(&Publication, &DecisionCensus, u64, usize), String> {
-        let held = match self {
-            Self::Reconstruct { pinned, selected: Some(next), .. } => pinned.get_mut(next)
-                .map(Box::as_mut)
-                .ok_or("the publication a recorded valuation priced from is not pinned")?,
-            Self::Reconstruct { reader, projection, held, selected: None, .. } => {
+    /// its rows, its census, the receipt it is next to take (`None` for the blank publication),
+    /// and how many claims it withholds.
+    pub(super) fn priced(&mut self, cut: u64, changes: &Changes) -> Result<(&Publication, &DecisionCensus, Option<u64>, usize), String> {
+        match self {
+            Self::Reconstruct { blank, selected: Selection::Blank, .. } => {
+                Ok((&blank.mirror, &blank.census, None, 0))
+            }
+            Self::Reconstruct { pinned, selected: Selection::Pinned(next), next_rev, .. } => {
+                let held = pinned
+                    .get_mut(next)
+                    .map(Box::as_mut)
+                    .ok_or("the publication a recorded valuation priced from is not pinned")?;
+                held.withhold(changes, next_rev)?;
+                let withheld = held.withheld_claims();
+                Ok((&held.mirror, &held.census, Some(held.next), withheld))
+            }
+            Self::Reconstruct { reader, projection, held, selected: Selection::Live, next_rev, .. } => {
                 let publication = match projection {
                     Some(publication) => {
                         publication.update(reader)?;
@@ -262,15 +337,22 @@ impl Meaning {
                     }
                     None => projection.insert(Box::new(Publication::start(reader)?)),
                 };
-                let fresh = Held::new(publication, cut, reader.decision_census().clone(), changes)?;
-                held.insert(Box::new(fresh))
+                let rev = next_revision(next_rev)?;
+                let fresh = Held::new(publication, cut, reader.decision_census().clone(), changes, rev)?;
+                let held = held.insert(Box::new(fresh));
+                held.withhold(changes, next_rev)?;
+                let withheld = held.withheld_claims();
+                Ok((&held.mirror, &held.census, Some(held.next), withheld))
             }
-            Self::Catalog(subscription) => subscription.held.as_deref_mut()
-                .ok_or("no verified semantic publication for this evidence")?,
-        };
-        held.withhold(changes)?;
-        let withheld = held.withheld_claims();
-        Ok((&held.mirror, &held.census, held.next, withheld))
+            Self::Catalog(subscription) => match subscription.held.as_deref_mut() {
+                Some(held) => {
+                    held.withhold(changes, &mut subscription.next_rev)?;
+                    let withheld = held.withheld_claims();
+                    Ok((&held.mirror, &held.census, Some(held.next), withheld))
+                }
+                None => Ok((&subscription.blank.mirror, &subscription.blank.census, None, 0)),
+            },
+        }
     }
 
     pub(super) fn document_pin(&self) -> Option<[u8; 32]> {
@@ -317,6 +399,11 @@ pub(super) struct Subscription {
     stale_before: u64,
     /// The publication valuations price from while a newer one is asked for.
     pub(super) held: Option<Box<Held>>,
+    /// Reusable blank publication (distinct monotonic revision whenever `held` clears) so
+    /// valuations price venue-enforced scopes continuously while waiting for a verified reply.
+    blank: Box<Held>,
+    /// Strictly increasing semantic mirror revision across every `blank` and `held` transition.
+    next_rev: u64,
 }
 
 // The most chain witnesses one request in flight keeps. A reply older than the oldest kept is
@@ -372,7 +459,52 @@ impl Subscription {
             links: VecDeque::new(),
             stale_before: 0,
             held: None,
+            blank: Box::new(Held::blank(1)?),
+            next_rev: 1,
         })
+    }
+
+    /// Drop any held publication predating the current floor and allocate a fresh blank revision so
+    /// downstream plan caches never confuse the post-jump blank state with the dropped publication.
+    pub(super) fn clear_held(&mut self) -> Result<bool, String> {
+        if self.held.take().is_none() {
+            return Ok(false);
+        }
+        let rev = next_revision(&mut self.next_rev)?;
+        *self.blank = Held::blank(rev)?;
+        Ok(true)
+    }
+
+    /// Install or rebase the held publication from the verified subscriber reply.
+    pub(super) fn accept_verified(&mut self, changes: &mut Changes) -> Result<(), String> {
+        let Stage::Verified(root) = &mut self.stage else {
+            return Err("a verified reply without its publication".into());
+        };
+        let next = root.cursor().next;
+        let changed = root.take_changed();
+        let census = root.decision_census().clone();
+        changes.retain(|(cut, _)| *cut > next);
+        match self.held.as_deref_mut() {
+            Some(held) => held.rebase(
+                root.publication(),
+                changed,
+                next,
+                census,
+                changes,
+                &mut self.next_rev,
+            )?,
+            None => {
+                let rev = next_revision(&mut self.next_rev)?;
+                self.held = Some(Box::new(Held::new(
+                    root.publication(),
+                    next,
+                    census,
+                    changes,
+                    rev,
+                )?));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn observe(&mut self, next: u64, chain: [u8; 32]) {
@@ -394,11 +526,14 @@ impl Subscription {
     /// Replace the witness table after `decide` jumps across unfollowed receipts. Any in-flight
     /// or awaiting reply predating the new opened prefix is superseded instead of paired against
     /// a discontinuous pre-jump link.
-    pub(super) fn jumped(&mut self, links: &[(u64, [u8; 32])], to: u64, chain: [u8; 32]) {
+    pub(super) fn jumped(&mut self, links: &[(u64, [u8; 32])], to: u64, chain: [u8; 32]) -> Result<(), String> {
         self.links.clear();
         self.links.extend(links.iter().copied());
         if self.links.back().is_none_or(|&(next, _)| next < to) {
             self.links.push_back((to, chain));
+        }
+        if self.held.as_ref().is_some_and(|h| h.next() < to) {
+            self.clear_held()?;
         }
         let first = match self.links.front() {
             Some(&(next, _)) => next,
@@ -416,6 +551,7 @@ impl Subscription {
                 self.stale_before = 0;
             }
         }
+        Ok(())
     }
 
     fn retain_latest(&mut self) {
@@ -467,15 +603,6 @@ impl Subscription {
     /// Whether no request is in flight or waiting to be paired.
     pub(super) fn idle(&self) -> bool {
         matches!(self.stage, Stage::Detached | Stage::Verified(_))
-    }
-
-    /// The verified publication, for the holder to take before it continues a request, and
-    /// what the holder holds.
-    pub(super) fn verified_mut(&mut self) -> Option<(&mut Subscriber, &mut Option<Box<Held>>)> {
-        match &mut self.stage {
-            Stage::Verified(root) => Some((root, &mut self.held)),
-            Stage::Detached | Stage::Receiving | Stage::Pairing(_) => None,
-        }
     }
 
     /// Ask for a publication through at least `at_least`, continuing from the verified one.
@@ -641,11 +768,20 @@ pub(super) fn verify_recorded_catalog(
         return Err("missing first catalog fixture receipt".into());
     };
     book.one.apply_transition(prefix.view(), &first.outcome.events)?;
-    // Holding nothing, ask at the opening receipt. The rest of the recorded evidence overtakes
-    // the reply while it is in flight, and the fold never waits for it.
+    // Holding nothing, ask at the opening receipt. Pricing still proceeds immediately from the
+    // blank held publication (`semantic_publication: None`) while the catalog reply is in flight.
     subscription.observe(1, first.chain);
     assert!(subscription.held.is_none());
-    assert!(!tally.semantics_ready(1)?);
+    assert!(tally.semantics_ready(1)?.is_ready());
+    let blank_rev = {
+        let (blank_pub, blank_census, blank_next, blank_withheld) =
+            tally.meaning.priced(1, &tally.changes)?;
+        assert_eq!(blank_next, None);
+        assert_eq!(blank_withheld, 0);
+        assert!(blank_pub.snapshot().claims.is_empty());
+        assert_eq!(blank_census.listings, 0);
+        blank_pub.delta().revision
+    };
     let Meaning::Catalog(subscription) = &mut tally.meaning else {
         return Err("expected a live subscription".into());
     };
@@ -679,9 +815,9 @@ pub(super) fn verify_recorded_catalog(
         write_frame(&mut stream, &bytes).map_err(|e| e.to_string())?;
         let until = Instant::now() + Duration::from_secs(10);
         loop {
-            // Until the reply is paired, a valuation prices from what it held before: nothing
-            // at the opening, the opening publication after it.
-            assert_eq!(tally.semantics_ready(through - 1)?, through == final_cut);
+            // Until the reply is paired, a valuation prices continuously from what it held before:
+            // the blank publication at the opening, the opening publication after it.
+            assert!(tally.semantics_ready(through - 1)?.is_ready());
             let Meaning::Catalog(subscription) = &mut tally.meaning else {
                 return Err("expected a live subscription".into());
             };
@@ -720,10 +856,15 @@ pub(super) fn verify_recorded_catalog(
         assert!(super::needs_ledger_poll(bound, final_cut + 1, through - 1));
         assert!(!super::needs_ledger_poll(bound, final_cut + 1, through));
         assert!(super::needs_ledger_poll(bound, through, through));
-        assert!(tally.semantics_ready(final_cut)?);
+        let ready = tally.semantics_ready(final_cut)?;
+        assert!(ready.is_ready() && ready.updated());
         let (meaning, changes) = (&mut tally.meaning, &tally.changes);
         let (held, _, next, _) = meaning.priced(final_cut, changes)?;
-        assert_eq!(next, through);
+        assert_eq!(next, Some(through));
+        if through == 1 {
+            assert_ne!(held.delta().revision, blank_rev, "blank -> held must advance revision");
+            assert_eq!(held.delta().parent, None, "blank -> held must trigger full plan rebuild");
+        }
         let priced: BTreeSet<ClaimKey> = held.snapshot().claims.iter().map(|row| row.claim.clone()).collect();
         if through == 1 {
             let Meaning::Catalog(subscription) = &tally.meaning else {
@@ -746,10 +887,10 @@ pub(super) fn verify_recorded_catalog(
     }
     let (meaning, changes) = (&mut tally.meaning, &tally.changes);
     let (projection, census, next, withheld) = meaning.priced(final_cut, changes)?;
-    assert_eq!((next, withheld), (final_cut, 0));
+    assert_eq!((next, withheld), (Some(final_cut), 0));
     assert!(census == book.one.decision_census());
     assert!(canonical(projection.snapshot()) == canonical(&book.one.lowered()?));
-    assert!(tally.semantics_ready(final_cut)?);
+    assert!(tally.semantics_ready(final_cut)?.is_ready());
     assert_eq!(tally.meaning.valuation_limit(final_cut, final_cut + 1), final_cut + 1);
     // Challenge the authenticated reply with the same sparse coverage
     // but only the opening clock witnessed. A private crossing cannot be
@@ -759,15 +900,15 @@ pub(super) fn verify_recorded_catalog(
     let mut tail = heads;
     tail.catalog = intake::bus::join::Head { next: 1, chain: first.chain };
     tally.heads = Some(tail);
-    assert!(!tally.semantics_ready(final_cut)?);
+    assert!(!tally.semantics_ready(final_cut)?.is_ready());
     assert!(tally.borrow_evidence(None).is_err());
     assert!(tally.evidence().is_err());
     tally.observe_heads(tail);
     assert_eq!(tally.semantic_next, required);
-    assert!(!tally.semantics_ready(final_cut)?);
+    assert!(!tally.semantics_ready(final_cut)?.is_ready());
     tally.observe_heads(heads);
     assert_eq!(tally.semantic_next, heads.catalog.next);
-    assert!(tally.semantics_ready(final_cut)?);
+    assert!(tally.semantics_ready(final_cut)?.is_ready());
     tally.semantic_next = required;
     Ok(())
 }
@@ -815,6 +956,8 @@ mod tests {
             links: VecDeque::new(),
             stale_before: 0,
             held: None,
+            blank: Box::new(Held::blank(1).expect("blank held")),
+            next_rev: 1,
         };
 
         // 1. Before jump: observe 100 and start an in-flight catalog request at 100.
@@ -826,7 +969,7 @@ mod tests {
 
         // 2. Jump directly across 100..1271 while the 100 request is still in flight.
         let post_links = [(1200, [0x20; 32]), (1271, [0x21; 32])];
-        sub.jumped(&post_links, 1271, [0x21; 32]);
+        sub.jumped(&post_links, 1271, [0x21; 32]).expect("jumped");
 
         // 3. Stale pre-jump reply at 251 (with its own historical chain) arrives: must NOT fail
         // with "catalog disagrees with receipt chain at 251", must discard and re-request at 1271.
@@ -854,5 +997,79 @@ mod tests {
         sub.stage = Stage::Pairing(snapshot_at(epoch, 1100, [0x15; 32]));
         let predates = sub.poll(1271, 0).expect_err("unexplained old prefix must fail");
         assert!(predates == "catalog prefix predates requested witness", "unexpected: {predates}");
+    }
+
+    #[test]
+    fn blank_to_held_to_blank_across_jump_advances_revision_and_never_aliases() {
+        let epoch = [9; 32];
+        let (req_tx, req_rx) = mpsc::sync_channel(4);
+        let (res_tx, res_rx) = mpsc::sync_channel(4);
+        let sub = Subscription {
+            epoch,
+            document_pin: None,
+            request: req_tx,
+            response: res_rx,
+            stage: Stage::Detached,
+            links: VecDeque::new(),
+            stale_before: 0,
+            held: None,
+            blank: Box::new(Held::blank(1).expect("blank")),
+            next_rev: 1,
+        };
+        let mut meaning = Meaning::Catalog(Box::new(sub));
+        let mut changes = Changes::new();
+
+        // Consecutive blank valuations share the same revision (incremental fast path).
+        let (p0, _, cut0, w0) = meaning.priced(50, &changes).expect("blank 1");
+        assert_eq!((cut0, w0), (None, 0));
+        let rev_blank_0 = p0.delta().revision;
+        let (p1, _, cut1, _) = meaning.priced(60, &changes).expect("blank 2");
+        assert_eq!(cut1, None);
+        assert_eq!(p1.delta().revision, rev_blank_0);
+
+        // Verified catalog reply arrives -> transitions blank -> held with strictly newer revision
+        // and parent == None (forcing full plan recompilation for newly arrived System One claims).
+        if let Meaning::Catalog(sub) = &mut meaning {
+            sub.observe(100, [0x11; 32]);
+            sub.request(100).expect("request 100");
+            assert_eq!(req_rx.try_recv().expect("req 100").0, 100);
+            res_tx.send(snapshot_at(epoch, 100, [0x11; 32])).expect("send 100");
+            assert!(sub.poll(100, 0).expect("poll 100"));
+            sub.accept_verified(&mut changes).expect("accept 100");
+        }
+        let (p2, _, cut2, _) = meaning.priced(100, &changes).expect("held 100");
+        assert_eq!(cut2, Some(100));
+        let rev_held_1 = p2.delta().revision;
+        assert!(rev_held_1 > rev_blank_0);
+        assert_eq!(p2.delta().parent, None);
+
+        // Jump past 100 to 500 -> held drops back to a FRESH blank revision (strictly > rev_held_1,
+        // parent == None) so stale System One plans are immediately evicted rather than aliased!
+        if let Meaning::Catalog(sub) = &mut meaning {
+            sub.jumped(&[(500, [0x22; 32])], 500, [0x22; 32]).expect("jump to 500");
+            assert!(sub.held.is_none());
+        }
+        let (p3, _, cut3, _) = meaning.priced(500, &changes).expect("post-jump blank 1");
+        assert_eq!(cut3, None);
+        let rev_blank_1 = p3.delta().revision;
+        assert!(rev_blank_1 > rev_held_1);
+        assert_eq!(p3.delta().parent, None);
+        // Consecutive post-jump blank reads reuse rev_blank_1 cleanly.
+        let (p4, _, cut4, _) = meaning.priced(505, &changes).expect("post-jump blank 2");
+        assert_eq!(cut4, None);
+        assert_eq!(p4.delta().revision, rev_blank_1);
+
+        // Post-jump catalog reply arrives -> transitions blank -> held with strictly newer revision.
+        if let Meaning::Catalog(sub) = &mut meaning {
+            sub.request(500).expect("request 500");
+            assert_eq!(req_rx.try_recv().expect("req 500").0, 500);
+            res_tx.send(snapshot_at(epoch, 500, [0x22; 32])).expect("send 500");
+            assert!(sub.poll(500, 500).expect("poll 500"));
+            sub.accept_verified(&mut changes).expect("accept 500");
+        }
+        let (p5, _, cut5, _) = meaning.priced(505, &changes).expect("held 500");
+        assert_eq!(cut5, Some(500));
+        assert!(p5.delta().revision > rev_blank_1);
+        assert_eq!(p5.delta().parent, None);
     }
 }

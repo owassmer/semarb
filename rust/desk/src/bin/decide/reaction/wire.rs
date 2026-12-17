@@ -225,6 +225,11 @@ enum Event {
 pub(super) struct Tracker(Sender<Event>);
 
 impl Tracker {
+    #[cfg(test)]
+    pub(super) fn inert() -> Self {
+        Self(channel().0)
+    }
+
     pub(super) fn start(run: u64, tape: &Path) -> Result<(Self, JoinHandle<()>), String> {
         let (tx, rx) = channel();
         let path = tape.to_owned();
