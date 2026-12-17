@@ -63,7 +63,7 @@ impl Closure {
 
 /// A published series: its publisher's code in the registry of publishers, and the publisher's
 /// own identifier of it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Series {
     pub publisher: Vec<u8>,
     pub id: String,
@@ -540,9 +540,17 @@ fn revise_mentions(
 type DocEntry = (Arc<super::native::DocumentProposals>, Vec<(String, String)>);
 type DocMatches = (u64, Vec<(String, Vec<u8>)>);
 
+/// A window statistic's terms beside its series: the span it is taken over, the window's length,
+/// closure and trim, and the extreme a running statistic takes.
+type Statistic = (Span, u64, Closure, u64, Option<bool>);
+
 /// The search's state.
 #[derive(Default)]
 pub struct Observed {
+    /// Each window statistic the search has taken, by its series and terms. A second's value is
+    /// the first stated for it and is never removed, so a statistic taken over whole windows is
+    /// final: every trial reads it again without the arithmetic.
+    statistics: std::cell::RefCell<HashMap<Series, BTreeMap<Statistic, Q>>>,
     paths: BTreeMap<Series, BTreeMap<i64, Q>>,
     /// The publishers of each series identifier tracked.
     ids: BTreeMap<String, BTreeSet<Vec<u8>>>,
@@ -1148,6 +1156,17 @@ impl Observed {
     /// Rounding to a fixed grid is monotone, so the extreme can be taken
     /// before testing the reported precision. Every evaluation must be held.
     fn statistic(&self, series: &Series, span: Span, shape: &Shape) -> Option<Q> {
+        let terms = (span, shape.seconds, shape.closure, shape.trim, shape.running.as_ref().map(|r| r.maximum));
+        if let Some(taken) = self.statistics.borrow().get(series).and_then(|held| held.get(&terms)) {
+            return Some(taken.clone());
+        }
+        let taken = self.whole_statistic(series, span, shape)?;
+        self.statistics.borrow_mut().entry(series.clone()).or_default().insert(terms, taken.clone());
+        Some(taken)
+    }
+
+    /// The statistic of `shape` over `span`, where every window it takes is whole.
+    fn whole_statistic(&self, series: &Series, span: Span, shape: &Shape) -> Option<Q> {
         let Some(running) = &shape.running else { return self.mean(series, span.1, shape) };
         let (first, last) = shape.bounds(span)?;
         let required = last.checked_sub(first)? / MS_PER_S;
@@ -1969,6 +1988,9 @@ mod tests {
         shape.running.as_mut().expect("running").maximum = false;
         assert!(observed.statistic(&series, span, &shape) == Some(ratio(170_753_167, 3600)));
         observed.paths.get_mut(&series).expect("prices").remove(&1_797_227_940_000);
+        // The fold never takes a value back; this path now differs from the one each kept
+        // statistic was taken over, so none of them is its statistic.
+        observed.statistics.take();
         assert!(observed.statistic(&series, span, &shape).is_none());
     }
 
@@ -2042,6 +2064,8 @@ mod tests {
         let prices = observed.paths.get_mut(&series).expect("prices");
         prices.remove(&(from + 20 * MS_PER_S)).expect("a recorded second");
         prices.remove(&to).expect("the last second");
+        // The fold never takes a value back: what was taken over the full path is forgotten.
+        observed.statistics.take();
         let (fewer, _) = check(&observed);
         assert!(fewer < held && fewer > 0, "{fewer} held after removal, {held} before");
     }
