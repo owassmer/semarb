@@ -88,14 +88,7 @@ fn floors_grid(inputs: &Exposure, conditions: bool) -> (u64, u64, u64) {
 }
 
 impl ColdKey {
-    pub(super) fn matches(
-        &self,
-        levels: Option<&(Ladder, Ladder)>,
-        floors: Option<(u64, u64, u64)>,
-    ) -> bool {
-        if self.floors != floors {
-            return false;
-        }
+    pub(super) fn levels_match(&self, levels: Option<&(Ladder, Ladder)>) -> bool {
         match (&self.levels, levels) {
             (None, None) => true,
             (Some((ab, aa)), Some((bb, ba))) => {
@@ -103,6 +96,22 @@ impl ColdKey {
             }
             (Some(_), None) | (None, Some(_)) => false,
         }
+    }
+
+    pub(super) fn floors_match(&self, floors: Option<(u64, u64, u64)>) -> bool {
+        self.floors == floors
+    }
+
+    pub(super) fn set_floors(&mut self, floors: Option<(u64, u64, u64)>) {
+        self.floors = floors;
+    }
+
+    pub(super) fn matches(
+        &self,
+        levels: Option<&(Ladder, Ladder)>,
+        floors: Option<(u64, u64, u64)>,
+    ) -> bool {
+        self.floors_match(floors) && self.levels_match(levels)
     }
 }
 
@@ -222,6 +231,19 @@ pub(super) struct Pricing {
 impl Pricing {
     pub(super) fn new(read: Read) -> Self {
         Self { read, floors: None }
+    }
+
+    pub(super) fn covers(&self, buy: bool, limit: &Q, size: &Q) -> bool {
+        self.read.levels.as_ref().is_some_and(|(bids, asks)| {
+            covers(if buy { asks } else { bids }, buy, limit, size)
+        })
+    }
+
+    pub(super) fn floors_grid_opt(&self, conditions: bool) -> Option<(u64, u64, u64)> {
+        self.read
+            .exposure
+            .as_ref()
+            .map(|inputs| floors_grid(inputs, conditions))
     }
 
     pub(super) fn bounds(

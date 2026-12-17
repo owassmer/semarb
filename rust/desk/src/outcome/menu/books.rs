@@ -174,6 +174,23 @@ impl BookIndex {
         self.books.keys()
     }
 
+    /// Whether `key` currently holds a full orderbook (as opposed to top-of-book only).
+    pub(in crate::outcome) fn has_full_book(&self, key: &Name) -> bool {
+        self.books.get(key).is_some_and(|entry| entry.cell.book.is_some())
+    }
+
+    /// Every projected book matching `listing` (across all origins).
+    pub(in crate::outcome) fn names_for_listing<'a>(
+        &'a self,
+        listing: &Key,
+    ) -> impl Iterator<Item = &'a Name> + 'a {
+        self.by_key
+            .get(listing)
+            .into_iter()
+            .flatten()
+            .filter_map(|slot| self.slot_names.get(slot))
+    }
+
     /// The cell of the book at `slot`.
     pub fn cell_at(&self, slot: usize) -> Option<&Arc<Cell>> {
         self.slot_names.get(&slot).and_then(|name| self.cell(name))
@@ -200,12 +217,22 @@ type AccountCourses = Vec<(String, Result<Course, String>)>;
 
 pub(super) struct Binding {
     pub listing: Arc<Listing>,
-    pub accounts: Result<AccountCourses, String>,
+    /// Populated only when settlement compilation fails and overrides claim courses to `Err`;
+    /// otherwise borrowed directly from `resolution.accounts` (zero per-book clone across 188k books).
+    accounts_override: Option<Result<AccountCourses, String>>,
     retry_body: bool,
     pub settlement: Option<Arc<super::Settlement>>,
-    readers: Vec<Key>,
     /// The fold thread's resolution this binding compiled: a new one rebinds the book.
     pub resolution: Arc<super::project::Resolution>,
+}
+
+impl Binding {
+    pub(super) fn accounts(&self) -> &Result<AccountCourses, String> {
+        match &self.accounts_override {
+            Some(overridden) => overridden,
+            None => &self.resolution.accounts,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -241,8 +268,8 @@ impl Courses {
         }
         let mut settlement = None;
         let mut retry_body = false;
-        let mut accounts = resolution.accounts.clone();
-        if let (Some(input), Ok(courses)) = (&resolution.compile, &mut accounts) {
+        let mut accounts_override = None;
+        if let (Some(input), Ok(resolved_courses)) = (&resolution.compile, &resolution.accounts) {
             let claim = |course: &Result<Course, String>| {
                 matches!(course, Ok(c) if matches!(&*c.venue, Venue::Claim(_)))
             };
@@ -253,20 +280,21 @@ impl Courses {
             match compiled {
                 Ok(s) => settlement = Some(Arc::new(s)),
                 Err(reason) => {
+                    let mut courses = resolved_courses.clone();
                     for (_, course) in courses.iter_mut() {
                         if claim(course) {
                             *course = Err(format!("book: settlement terms: {reason}"));
                         }
                     }
+                    accounts_override = Some(Ok(courses));
                 }
             }
         }
         Ok(self.0.get_or_init(|| Binding {
             listing: Arc::clone(&resolution.listing),
-            accounts,
+            accounts_override,
             retry_body,
             settlement,
-            readers: resolution.readers.clone(),
             resolution: Arc::clone(resolution),
         }))
     }
@@ -287,7 +315,7 @@ impl Solicited {
         let row = self.rows.remove(key)?;
         let binding = row.0.get()?;
         if binding.retry_body || self.origins.contains(&key.0)
-            || (!self.changed.is_empty() && binding.readers.iter().any(|r| self.changed.contains(r)))
+            || (!self.changed.is_empty() && binding.resolution.readers.iter().any(|r| self.changed.contains(r)))
         {
             return None;
         }
@@ -417,32 +445,70 @@ impl MenuState {
             .ok_or("menu revision overflow")?;
         let mut changed = BTreeSet::new();
         let mut positions = BTreeMap::<Name, Vec<(usize, usize)>>::new();
-        // Stable coordinates need no key allocation or index mutation.
-        // On movement collect just the displaced domains, then match by
-        // claim identity before reporting a semantic edit to prediction.
+        // Stable coordinates (and single-element shifted runs) need no key allocation
+        // or displaced-map mutation. Only genuinely displaced domains enter `displaced`.
         let mut displaced = BTreeMap::new();
         let mut incoming = Vec::new();
+        let mut next_prior: Vec<Option<Arc<super::WorldDomain>>> = vec![None; menus.len()];
+        let prev_len = self.prior.len();
+        let mut cursor = 0usize;
         for (scope, menu) in menus.iter().enumerate() {
             if menu.cut != cut || menu.at != issued || menu.now != now {
                 self.lost_parent = true;
                 return Err("menu publication has inconsistent cut or clock".into());
             }
             let domain = &menu.domain;
-            let prior = self.prior.get(scope).and_then(Option::as_ref);
-            if !self.lost_parent && prior.is_some_and(|old| same_domain(old, domain)) {
-                continue;
+            if !self.lost_parent {
+                if let Some(old) = self.prior.get(cursor).and_then(Option::as_ref) {
+                    if same_domain(old, domain) {
+                        next_prior[scope] = self.prior[cursor].take();
+                        cursor += 1;
+                        continue;
+                    }
+                }
+                // Insertion lookahead: `prior[cursor]` matches `menus[scope + 1]`.
+                if self.prior.get(cursor).and_then(Option::as_ref).is_some_and(|old| {
+                    menus
+                        .get(scope + 1)
+                        .is_some_and(|next_menu| same_domain(old, &next_menu.domain))
+                }) {
+                    if !domain.claims.is_empty() {
+                        incoming.push(scope);
+                    }
+                    continue;
+                }
+                // Deletion lookahead: `prior[cursor + 1]` matches `menus[scope]`.
+                if self
+                    .prior
+                    .get(cursor + 1)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|old| same_domain(old, domain))
+                {
+                    if let Some(old) = self.prior[cursor].take() {
+                        let first = &old.claims[0];
+                        displaced.insert((first.origin.clone(), first.listing.clone()), old);
+                    }
+                    next_prior[scope] = self.prior[cursor + 1].take();
+                    cursor += 2;
+                    continue;
+                }
             }
-            if prior.is_some() || !domain.claims.is_empty() {
+            if cursor < prev_len {
+                if let Some(old) = self.prior[cursor].take() {
+                    let first = &old.claims[0];
+                    displaced.insert((first.origin.clone(), first.listing.clone()), old);
+                }
+                cursor += 1;
+            }
+            if !domain.claims.is_empty() {
                 incoming.push(scope);
             }
         }
-        for scope in incoming.iter().copied().chain(menus.len()..self.prior.len()) {
-            if let Some(old) = self.prior.get_mut(scope).and_then(Option::take) {
-                let first = &old.claims[0];
-                displaced.insert((first.origin.clone(), first.listing.clone()), old);
-            }
+        for old in self.prior.drain(..).flatten() {
+            let first = &old.claims[0];
+            displaced.insert((first.origin.clone(), first.listing.clone()), old);
         }
-        self.prior.resize_with(menus.len(), || None);
+        self.prior = next_prior;
         let mut mark = |domain: &super::WorldDomain| {
             changed.extend(domain.claims.iter().map(|c| (c.origin.clone(), c.listing.clone())));
         };
@@ -520,7 +586,7 @@ impl MenuState {
                 self.retry.insert(slot);
             }
             let Some((origin, _)) = &self.names[slot] else { continue };
-            if let Ok(courses) = &binding.accounts {
+            if let Ok(courses) = binding.accounts() {
                 for (account, _) in courses {
                     self.by_account.entry((origin.clone(), account.clone()))
                         .or_default().insert(slot);
@@ -535,9 +601,9 @@ impl MenuState {
             return;
         };
         let Some((origin, _)) = &self.names[slot] else { return };
-        if let Ok(courses) = binding.accounts {
+        if let Ok(courses) = binding.accounts() {
             for (account, _) in courses {
-                let key = (origin.clone(), account);
+                let key = (origin.clone(), account.clone());
                 if let Some(slots) = self.by_account.get_mut(&key) {
                     slots.remove(&slot);
                     if slots.is_empty() {

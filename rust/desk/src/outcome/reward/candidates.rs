@@ -59,12 +59,29 @@ impl RewardIndex {
             && self.admitted == admission.parent
             && admission.changed.len() < admission.len / 2;
         if incremental {
-            while let Some((&slot, _)) = self.batches.range(admission.len..).next_back() {
-                self.retire(slot);
-            }
-            for &slot in &admission.changed {
-                self.retire(slot);
-                self.insert(rewards, scoped, slot);
+            if admission.has_shifts() {
+                let old_batches = std::mem::take(&mut self.batches);
+                self.eligible.clear();
+                for (old_slot, alts) in old_batches {
+                    if let Some(new_slot) = admission.old_to_new(old_slot) {
+                        for &alt in &alts {
+                            self.eligible.insert((new_slot, alt));
+                        }
+                        self.batches.insert(new_slot, alts);
+                    }
+                }
+                for &slot in &admission.changed {
+                    self.retire(slot);
+                    self.insert(rewards, scoped, slot);
+                }
+            } else {
+                while let Some((&slot, _)) = self.batches.range(admission.len..).next_back() {
+                    self.retire(slot);
+                }
+                for &slot in &admission.changed {
+                    self.retire(slot);
+                    self.insert(rewards, scoped, slot);
+                }
             }
         } else {
             self.batches.clear();

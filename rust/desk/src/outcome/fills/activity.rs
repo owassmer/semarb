@@ -23,12 +23,72 @@ type Exposure = (u64, u64);
 /// One factored pre-gap continuous observation span: `(gap_epoch, start_ns, end_ns)`.
 pub(super) type BankedWindow = (u64, u64, u64);
 
-/// Factored unconditional and conditional coverage read for one book in [`super::evidence::FillEvidence`].
-pub(super) struct BookCondEvidence {
-    pub(super) span: Option<Exposure>,
-    pub(super) active_bounds: Option<(u64, u64)>,
+/// Connection-level coverage state for one `(origin, stream, epoch)` shared across all books on
+/// that socket inside [`super::evidence::FillEvidence`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SocketWindow {
+    pub(super) resumed: Option<u64>,
+    pub(super) through: u64,
+}
+
+pub(super) type SocketWindows =
+    std::collections::HashMap<String, std::collections::HashMap<(u64, u64), SocketWindow>>;
+
+/// Per-book activity state retained inside [`super::evidence::FillEvidence`]. Independent of
+/// socket ticks and trigger intervals so unchanged books keep their entry across cuts.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct BookWindow {
+    pub(super) stream: u64,
+    pub(super) epoch: u64,
+    start: u64,
+    last: u64,
+    events: u64,
+    reread: bool,
+    banked: Option<Exposure>,
     pub(super) banked_windows: Box<[BankedWindow]>,
+    /// Merged current + banked conditional depletion event counts keyed by raw interned series id.
     pub(super) cond_events: Box<[(u32, u64)]>,
+}
+
+impl BookWindow {
+    /// Resolve `(unconditional_span, active_bounds)` at the cut's shared socket table and observed
+    /// timestamp, matching [`Activity::book_cond_evidence`] and [`Activity::span_and_triggered`].
+    pub(super) fn resolve(
+        &self,
+        origin: &str,
+        continuity: Option<(u64, u64)>,
+        observed_ns: Option<u64>,
+        sockets: &SocketWindows,
+    ) -> Option<(Option<Exposure>, (u64, u64))> {
+        let (socket, through) = match continuity {
+            None if self.stream == 0 => (None, self.last),
+            Some((stream, epoch)) if (stream, epoch) == (self.stream, self.epoch) => {
+                let sock = sockets.get(origin)?.get(&(stream, epoch))?;
+                (Some(sock), sock.through.min(observed_ns?))
+            }
+            Some(_) | None => return None,
+        };
+        let start = if self.reread {
+            socket?.resumed?
+        } else {
+            if through < self.last {
+                return None;
+            }
+            self.start
+        };
+        if through <= start {
+            return None;
+        }
+        let current = (self.events, through - start);
+        let uncond = match self.banked {
+            Some((be, bd)) => current
+                .0
+                .checked_add(be)
+                .and_then(|e| current.1.checked_add(bd).map(|d| (e, d))),
+            None => Some(current),
+        };
+        Some((uncond, (start, through)))
+    }
 }
 
 /// Canonical publisher series coordinate `(party, quantity)` matching
@@ -53,6 +113,8 @@ const HARD_MAX_TRIGGER_INTERVALS: usize = 4096;
 const MAX_ARCHIVED_EPOCHS: usize = 64;
 // classified(measured_machine): bound retained pre-gap observation windows per book
 const MAX_BANKED_WINDOWS: usize = 64;
+// classified(measured_machine): cap per-book dirty tracking ring before triggering one bulk evidence sync
+const MAX_DIRTY_BOOKS: usize = 32_768;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct TriggerInterval {
@@ -241,7 +303,7 @@ impl SeriesTracker {
 pub(super) struct TriggerSnapshot {
     current_epoch: u64,
     index: BTreeMap<SeriesKey, u32>,
-    sid_to_snap: Vec<Option<u32>>,
+    sid_of_snap: Vec<u32>,
     series: Vec<SeriesIntervals>,
 }
 
@@ -252,11 +314,11 @@ struct SeriesIntervals {
 }
 
 impl TriggerSnapshot {
-    pub(super) fn worst_triggered(
+    pub(super) fn worst_triggered_raw(
         &self,
         active_bounds: Option<(u64, u64)>,
         banked_windows: &[(u64, u64, u64)],
-        cond_events: &[(u32, u64)],
+        raw_cond_events: &[(u32, u64)],
         streams: &[SeriesKey],
         now_ns: u64,
     ) -> Option<Exposure> {
@@ -270,6 +332,7 @@ impl TriggerSnapshot {
                 Err(_) => return None,
             };
             let entry = self.series.get(pos)?;
+            let raw_sid = *self.sid_of_snap.get(pos)?;
             if !active_in_intervals(&entry.current, now_ns) {
                 return None;
             }
@@ -291,8 +354,8 @@ impl TriggerSnapshot {
             if duration == 0 {
                 return None;
             }
-            let events = match cond_events.binary_search_by_key(&idx, |(k, _)| *k) {
-                Ok(pos) => cond_events[pos].1,
+            let events = match raw_cond_events.binary_search_by_key(&raw_sid, |(k, _)| *k) {
+                Ok(pos) => raw_cond_events[pos].1,
                 Err(_) => 0,
             };
             Some((events, duration))
@@ -314,6 +377,9 @@ struct Window {
     /// Sparse changes on this book observed while a series' post-jump trigger window was active,
     /// keyed by dense interned series id (`Activity::series_keys`) for zero-allocation hot updates.
     cond_events: Vec<(u32, u64)>,
+    /// Derived 1-based slot in `Activity::dirty_log` when `dirty_bulk == bulk_gen + 1`.
+    dirty_slot: u32,
+    dirty_bulk: u32,
 }
 
 impl Window {
@@ -455,6 +521,10 @@ pub(super) struct Activity {
     active_triggers: Vec<(u32, u64, u64)>,
     /// Derived ceiling over active trigger `end_ns` across `series_trackers` (`None` until synced).
     max_trigger_end_ns: Option<u64>,
+    /// Derived incremental dirty tracking for O(|changed|) `FillEvidence` sealing.
+    change_seq: u64,
+    bulk_gen: u32,
+    dirty_log: Vec<(u64, (String, Key))>,
     evidence: Sha256,
 }
 
@@ -466,7 +536,8 @@ record!(Window {
     receipt,
     events,
     reread,
-    cond_events
+    cond_events;
+    derive dirty_slot, dirty_bulk
 });
 record!(Activity {
     books,
@@ -478,7 +549,7 @@ record!(Activity {
     series_trackers,
     run,
     evidence;
-    derive stated, series_id_of, active_triggers, max_trigger_end_ns
+    derive stated, series_id_of, active_triggers, max_trigger_end_ns, change_seq, bulk_gen, dirty_log
 });
 
 impl Activity {
@@ -684,6 +755,7 @@ impl Activity {
         self.active_triggers.clear();
         self.max_trigger_end_ns = Some(0);
         self.gap_epoch = self.gap_epoch.checked_add(1).expect("gap epoch fits u64");
+        self.bump_bulk();
         self.evidence.update(b"G");
     }
 
@@ -738,6 +810,7 @@ impl Activity {
         self.active_triggers.clear();
         self.max_trigger_end_ns = Some(0);
         self.gap_epoch = self.gap_epoch.checked_add(1).expect("gap epoch fits u64");
+        self.bump_bulk();
         self.evidence.update(b"C");
     }
 
@@ -766,6 +839,7 @@ impl Activity {
         let cond_removed = self.cond_banked_events.remove(&target).is_some();
         let Some(books) = self.books.get_mut(origin) else {
             if banked || win_removed || cond_removed {
+                self.mark_retired_dirty(target);
                 self.identify(b'L', origin, Some(listing));
             }
             return;
@@ -775,6 +849,7 @@ impl Activity {
         } else if !banked && !win_removed && !cond_removed {
             return;
         }
+        self.mark_retired_dirty(target);
         self.identify(b'L', origin, Some(listing));
     }
 
@@ -823,6 +898,7 @@ impl Activity {
             }
         }
         if self.books.remove(origin).is_some() || banked_removed || win_removed || cond_removed {
+            self.bump_bulk();
             self.identify(b'O', origin, None);
         }
     }
@@ -871,6 +947,7 @@ impl Activity {
         for (key, events) in closed_cond {
             self.bank_cond_events(key, events);
         }
+        self.bump_bulk();
         self.identify(b'S', origin, None);
         self.evidence.update(stream.to_le_bytes());
     }
@@ -885,6 +962,9 @@ impl Activity {
             series_trackers,
             active_triggers,
             max_trigger_end_ns,
+            change_seq,
+            bulk_gen,
+            dirty_log,
             ..
         } = self;
         let trigger_ceiling = match *max_trigger_end_ns {
@@ -915,10 +995,34 @@ impl Activity {
             events: 0,
             reread: false,
             cond_events: Vec::new(),
+            dirty_slot: 0,
+            dirty_bulk: 0,
         };
         let next_stream = made.stream_id;
         let next_last = made.monotonic_ns;
         let next_receipt = made.receipt;
+        let mark_window = |window: &mut Window,
+                           change_seq: &mut u64,
+                           bulk_gen: &mut u32,
+                           dirty_log: &mut Vec<(u64, (String, Key))>| {
+            *change_seq = change_seq.wrapping_add(1);
+            let mark = bulk_gen.wrapping_add(1);
+            if window.dirty_bulk == mark && window.dirty_slot != 0 {
+                let idx = usize::try_from(window.dirty_slot - 1).expect("dirty slot fits usize");
+                if let Some(entry) = dirty_log.get_mut(idx) {
+                    entry.0 = *change_seq;
+                    return;
+                }
+            }
+            if dirty_log.len() < MAX_DIRTY_BOOKS {
+                dirty_log.push((*change_seq, (origin.to_owned(), view::scoped_key(listing.id()))));
+                window.dirty_bulk = mark;
+                window.dirty_slot = u32::try_from(dirty_log.len()).expect("dirty slot fits u32");
+            } else {
+                *bulk_gen = bulk_gen.wrapping_add(1);
+                dirty_log.clear();
+            }
+        };
         let prior = if let Some(old) = entries.get_mut(code) {
             let prior = old.stream;
             let mut counted = false;
@@ -944,7 +1048,12 @@ impl Activity {
                             old.reread = false;
                             counted = true;
                         }
-                        None => *old = fresh(),
+                        None => {
+                            let (slot, bulk) = (old.dirty_slot, old.dirty_bulk);
+                            *old = fresh();
+                            old.dirty_slot = slot;
+                            old.dirty_bulk = bulk;
+                        }
                     }
                 } else {
                     // Strictly increasing receipts bound the count by next_receipt.
@@ -955,7 +1064,10 @@ impl Activity {
                     counted = true;
                 }
             } else {
+                let (slot, bulk) = (old.dirty_slot, old.dirty_bulk);
                 *old = fresh();
+                old.dirty_slot = slot;
+                old.dirty_bulk = bulk;
             }
             if counted && next_last <= trigger_ceiling {
                 for &(sid, last_start, last_end) in active_triggers.iter() {
@@ -975,9 +1087,12 @@ impl Activity {
                     }
                 }
             }
+            mark_window(old, change_seq, bulk_gen, dirty_log);
             Some(prior)
         } else {
-            entries.insert(code.to_owned(), fresh());
+            let mut window = fresh();
+            mark_window(&mut window, change_seq, bulk_gen, dirty_log);
+            entries.insert(code.to_owned(), window);
             None
         };
         if prior != Some(next_stream) {
@@ -1127,18 +1242,96 @@ impl Activity {
             .collect()
     }
 
+    fn bump_bulk(&mut self) {
+        self.bulk_gen = self.bulk_gen.wrapping_add(1);
+        self.dirty_log.clear();
+        self.change_seq = self.change_seq.wrapping_add(1);
+    }
+
+    fn mark_retired_dirty(&mut self, name: (String, Key)) {
+        self.change_seq = self.change_seq.wrapping_add(1);
+        if self.dirty_log.len() < MAX_DIRTY_BOOKS {
+            self.dirty_log.push((self.change_seq, name));
+        } else {
+            self.bump_bulk();
+        }
+    }
+
+    pub(super) fn tracking(&self) -> (u32, u64) {
+        (self.bulk_gen, self.change_seq)
+    }
+
+    pub(super) fn dirty_since(
+        &self,
+        bulk_gen: u32,
+        since_seq: u64,
+    ) -> Option<impl Iterator<Item = &(String, Key)> + '_> {
+        if bulk_gen != self.bulk_gen {
+            return None;
+        }
+        Some(
+            self.dirty_log
+                .iter()
+                .filter(move |(seq, _)| *seq > since_seq)
+                .map(|(_, name)| name),
+        )
+    }
+
+    /// Snapshot of all active socket coverage windows (`~123` entries across all venues).
+    pub(super) fn socket_clocks(&self) -> SocketWindows {
+        let mut out: SocketWindows = std::collections::HashMap::with_capacity(self.books.len());
+        for (origin, books) in &self.books {
+            let by_sock = out
+                .entry(origin.clone())
+                .or_insert_with(|| std::collections::HashMap::with_capacity(books.sockets.len()));
+            for (&stream, socket) in &books.sockets {
+                by_sock.insert(
+                    (stream, socket.epoch),
+                    SocketWindow {
+                        resumed: socket.resumed,
+                        through: socket.through,
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    /// Find one live sequenced representative book on `(origin, stream, epoch)` if a cached
+    /// representative retired.
+    pub(super) fn socket_member(
+        &self,
+        origin: &str,
+        stream: u64,
+        epoch: u64,
+        books: &BookIndex,
+    ) -> Option<(String, Key)> {
+        let socket = self.books.get(origin)?.sockets.get(&stream)?;
+        if socket.epoch != epoch {
+            return None;
+        }
+        for key in &socket.members {
+            let name = (origin.to_owned(), key.clone());
+            if books.clocks.shared_clock(&name) == Some((stream, epoch)) {
+                return Some(name);
+            }
+        }
+        None
+    }
+
     /// Factored trigger intervals for every series with jump intervals in the current epoch.
     pub(super) fn trigger_snapshot(&self) -> TriggerSnapshot {
         let mut index = BTreeMap::new();
-        let mut sid_to_snap = vec![None; self.series_keys.len()];
+        let mut sid_of_snap = Vec::new();
         let mut series = Vec::new();
         for (pos, (key, tracker)) in self.series_keys.iter().zip(&self.series_trackers).enumerate() {
             if tracker.intervals.is_empty() {
                 continue;
             }
             let id = u32::try_from(series.len()).expect("series count fits u32");
+            let raw_sid = u32::try_from(pos).expect("series id fits u32");
             index.insert(key.clone(), id);
-            sid_to_snap[pos] = Some(id);
+            sid_of_snap.push(raw_sid);
             series.push(SeriesIntervals {
                 current: tracker.intervals.clone(),
                 archived: tracker.archived.clone(),
@@ -1147,77 +1340,53 @@ impl Activity {
         TriggerSnapshot {
             current_epoch: self.gap_epoch,
             index,
-            sid_to_snap,
+            sid_of_snap,
             series,
         }
     }
 
-    /// Unconditional span plus factored observation bounds and sparse non-zero conditional event
-    /// counts for `FillEvidence`. Runs in O(1) per book with zero `books × series` loop.
-    pub(super) fn book_cond_evidence(
-        &self,
-        name: &(String, Key),
-        books: &BookIndex,
-        triggers: &TriggerSnapshot,
-    ) -> BookCondEvidence {
-        let Some((window, start, end)) = self.resolved_window(name, books) else {
-            return BookCondEvidence {
-                span: None,
-                active_bounds: None,
-                banked_windows: Box::default(),
-                cond_events: Box::default(),
-            };
-        };
-        let current = (window.events, end - start);
-        let uncond = self.banked.get(name).into_iter().try_fold(current, |(events, duration), (e, d)| {
-            Some((events.checked_add(*e)?, duration.checked_add(*d)?))
-        });
-        if triggers.series.is_empty() {
-            return BookCondEvidence {
-                span: uncond,
-                active_bounds: None,
-                banked_windows: Box::default(),
-                cond_events: Box::default(),
-            };
-        }
+    /// Per-book activity state for [`super::evidence::FillEvidence`], independent of socket ticks
+    /// and trigger snapshots so unchanged books keep their entry across cuts.
+    pub(super) fn book_window_evidence(&self, name: &(String, Key)) -> Option<BookWindow> {
+        let origin = self.books.get(&name.0)?;
+        let (registry, code) = &name.1;
+        let window = origin.registries.get(registry)?.get(code)?;
+        let banked = self.banked.get(name).copied();
         let banked_windows: Box<[BankedWindow]> = match self.banked_windows.get(name) {
             Some(ws) if !ws.is_empty() => ws.as_slice().into(),
             Some(_) | None => Box::default(),
         };
-        let mut events_by_id: Vec<(u32, u64)> = Vec::new();
+        let mut events_by_sid: Vec<(u32, u64)> = Vec::new();
         for &(sid, count) in &window.cond_events {
             if count > 0 {
-                if let Ok(pos) = usize::try_from(sid) {
-                    if let Some(&Some(id)) = triggers.sid_to_snap.get(pos) {
-                        events_by_id.push((id, count));
-                    }
-                }
+                events_by_sid.push((sid, count));
             }
         }
         if let Some(per_book) = self.cond_banked_events.get(name) {
             for &(sid, count) in per_book {
                 if count > 0 {
-                    if let Ok(pos) = usize::try_from(sid) {
-                        if let Some(&Some(id)) = triggers.sid_to_snap.get(pos) {
-                            if let Some(slot) = events_by_id.iter_mut().find(|(k, _)| *k == id) {
-                                if let Some(sum) = slot.1.checked_add(count) {
-                                    slot.1 = sum;
-                                }
-                            } else {
-                                events_by_id.push((id, count));
-                            }
+                    if let Some(slot) = events_by_sid.iter_mut().find(|(k, _)| *k == sid) {
+                        if let Some(sum) = slot.1.checked_add(count) {
+                            slot.1 = sum;
                         }
+                    } else {
+                        events_by_sid.push((sid, count));
                     }
                 }
             }
         }
-        events_by_id.sort_unstable_by_key(|(id, _)| *id);
-        BookCondEvidence {
-            span: uncond,
-            active_bounds: Some((start, end)),
+        events_by_sid.sort_unstable_by_key(|(sid, _)| *sid);
+        Some(BookWindow {
+            stream: window.stream,
+            epoch: window.epoch,
+            start: window.start,
+            last: window.last,
+            events: window.events,
+            reread: window.reread,
+            banked,
             banked_windows,
-            cond_events: events_by_id.into_boxed_slice(),
-        }
+            cond_events: events_by_sid.into_boxed_slice(),
+        })
     }
 }
 
@@ -1486,10 +1655,9 @@ mod tests {
         act.series_trackers[usize::try_from(sid_a).unwrap()].open_trigger(200_000_000_000);
         act.sync_derived();
         let snap = act.trigger_snapshot();
-        let idx_a = snap.index[&series_a];
         let banked_a = act.cond_banked_events[&m0].iter().find(|(id, _)| *id == sid_a).unwrap().1;
-        let cond_ev = vec![(idx_a, banked_a)];
-        let pooled = snap.worst_triggered(
+        let cond_ev = vec![(sid_a, banked_a)];
+        let pooled = snap.worst_triggered_raw(
             Some((190_000_000_000, 203_000_000_000)),
             &act.banked_windows[&m0],
             &cond_ev,

@@ -703,7 +703,8 @@ now: Option<u64>,
             Some(ns) => ns,
             None => menu.at.monotonic_ns,
         };
-        // Fast path for unchanged single-claim cached segments (zero String/Key/Q clones).
+        // Fast path for unchanged single-claim cached segments (zero String/Key/Q clones),
+        // including O(1) clock-only template refresh for cold IOC books whose levels did not move.
         if let [claim] = menu.domain.claims.as_slice() {
             let origin = claim.origin.as_str();
             let listing = &claim.listing;
@@ -718,18 +719,34 @@ now: Option<u64>,
                     let priced = is_priced(origin, listing);
                     if reused.inputs.priced == priced
                         && reads.touch_eq(origin, listing, &reused.inputs.touch)
-                        && reused.matches_support(statistics, |prior_cold| {
-                            let coupled = streams_for(origin, listing);
-                            reads.cold_matches(origin, listing, &coupled, at, priced, prior_cold)
-                        })
+                        && reused.matches_statistics(statistics)
                     {
-                        if reused.seen != index.seen {
-                            reused.seen = index.seen;
-                            unvisited -= 1;
+                        let update = if let Some(prior_cold) = reused.cold_key() {
+                            let coupled = streams_for(origin, listing);
+                            match reads.cold_floors_if_same_levels(
+                                origin, listing, &coupled, at, priced, prior_cold,
+                            ) {
+                                Some(new_floors) if prior_cold.floors_match(new_floors) => Some(None),
+                                Some(new_floors) => Some(Some(new_floors)),
+                                None => None,
+                            }
+                        } else {
+                            Some(None)
+                        };
+                        let hit = match update {
+                            Some(None) => true,
+                            Some(Some(new_floors)) => reused.refresh_cold(new_floors),
+                            None => false,
+                        };
+                        if hit {
+                            if reused.seen != index.seen {
+                                reused.seen = index.seen;
+                                unvisited -= 1;
+                            }
+                            unchanged += 1;
+                            output.push(&reused.segment, &mut totals);
+                            continue;
                         }
-                        unchanged += 1;
-                        output.push(&reused.segment, &mut totals);
-                        continue;
                     }
                 }
             }
@@ -761,12 +778,76 @@ now: Option<u64>,
                 replaced += usize::from(prior);
             }
         }
-        let mut cold_read = None;
+        let mut cold_read: Option<depth::Pricing> = None;
+        let mut cold_orders: Vec<OrderRef> = Vec::new();
+        let mut pure_cold = inputs.is_some();
         let mut empty_groups: Vec<ContextGroup> = Vec::new();
         let mut depth_reads = Vec::new();
         let mut peer_reads = BTreeMap::new();
         let mut laws = Vec::new();
         let mut refusals = BTreeMap::new();
+        let flush_deferred_cold = |cold_orders: &mut Vec<OrderRef>,
+                                   cold_read: &Option<depth::Pricing>,
+                                   conditions: bool,
+                                   laws: &mut Vec<Law>,
+                                   refusals: &mut BTreeMap<String, u64>| {
+            if cold_orders.is_empty() {
+                return;
+            }
+            let floors = cold_read
+                .as_ref()
+                .and_then(|pricing| pricing.floors_grid_opt(conditions));
+            let deferred = std::mem::take(cold_orders);
+            match floors {
+                Some((lo, fav, unfav)) if lo > 0 => {
+                    let lo_q = super::observation::grid_q(lo);
+                    let fav_q = (fav > 0).then(|| super::observation::grid_q(fav));
+                    let unfav_q = (unfav > 0).then(|| super::observation::grid_q(unfav));
+                    for order in deferred {
+                        laws.push(Law::Event {
+                            parts: vec![Part {
+                                order: order.clone(),
+                                filled: Some(true),
+                                paid: None,
+                            }],
+                            lower: lo_q.clone(),
+                            upper: Q::one(),
+                        });
+                        let (positive, nonpositive) = if order.buy {
+                            (&fav_q, &unfav_q)
+                        } else {
+                            (&unfav_q, &fav_q)
+                        };
+                        if let Some(lower) = positive {
+                            laws.push(Law::ConditionalFill {
+                                order: Box::new(order.clone()),
+                                positive: true,
+                                lower: lower.clone(),
+                            });
+                        }
+                        if let Some(lower) = nonpositive {
+                            laws.push(Law::ConditionalFill {
+                                order: Box::new(order),
+                                positive: false,
+                                lower: lower.clone(),
+                            });
+                        }
+                    }
+                }
+                Some(_) => {
+                    *refusals
+                        .entry("fill law: measured whole-fill floor is zero".into())
+                        .or_default() +=
+                        u64::try_from(deferred.len()).expect("cold orders fit u64");
+                }
+                None => {
+                    *refusals
+                        .entry("fill law: cold IOC missing latency or depletion rate".into())
+                        .or_default() +=
+                        u64::try_from(deferred.len()).expect("cold orders fit u64");
+                }
+            }
+        };
         let menu_spread = (!contexts_empty).then(|| {
             inputs.as_ref().and_then(|k| {
                 k.touch
@@ -948,6 +1029,17 @@ now: Option<u64>,
                         estimated(cohort.siblings(local, IOC) * decay)
                     }
                 } else if local.n == 0.0 && cohort.n == 0.0 {
+                    if pure_cold {
+                        let read = cold_read.get_or_insert_with(|| depth::Pricing::new(cold(origin, listing)));
+                        if !read.covers(order.buy, &leg.limit, &leg.quantity) {
+                            *refusals
+                                .entry("fill law: displayed depth below size".into())
+                                .or_default() += 1;
+                        } else {
+                            cold_orders.push(order);
+                        }
+                        continue;
+                    }
                     let mut direct;
                     let read = if inputs.is_some() {
                         cold_read.get_or_insert_with(|| depth::Pricing::new(cold(origin, listing)))
@@ -975,6 +1067,10 @@ now: Option<u64>,
                 }
             };
             if let Some(parent) = contingent_parent {
+                if pure_cold {
+                    flush_deferred_cold(&mut cold_orders, &cold_read, conditions, &mut laws, &mut refusals);
+                    pure_cold = false;
+                }
                 let parent_ref = OrderRef::of(parent);
                 if marginal.is_positive() {
                     laws.push(Law::SequentialFill {
@@ -998,6 +1094,12 @@ now: Option<u64>,
                     }
                 }
                 continue;
+            }
+            if pure_cold
+                && (marginal.is_positive() || positive.is_positive() || nonpositive.is_positive())
+            {
+                flush_deferred_cold(&mut cold_orders, &cold_read, conditions, &mut laws, &mut refusals);
+                pure_cold = false;
             }
             if marginal.is_positive() {
                 laws.push(Law::Event {
@@ -1027,7 +1129,30 @@ now: Option<u64>,
                 }
             }
         }
-        let segment = std::sync::Arc::new(segments::Segment { laws: super::joint::FillBlock::new(laws), refusals });
+        let (segment, template) = if let (true, Some(key)) = (pure_cold && cold_read.is_some(), &inputs) {
+            let floors = cold_read
+                .as_ref()
+                .and_then(|pricing| pricing.floors_grid_opt(key.priced));
+            let template = Arc::new(super::joint::ColdTemplate::new(
+                key.name.1.clone(),
+                cold_orders,
+                refusals,
+            ));
+            let seg = segments::cold_segment(&template, floors);
+            (seg, Some(template))
+        } else {
+            if !cold_orders.is_empty() {
+                let cond = inputs.as_ref().is_some_and(|k| k.priced);
+                flush_deferred_cold(&mut cold_orders, &cold_read, cond, &mut laws, &mut refusals);
+            }
+            (
+                std::sync::Arc::new(segments::Segment {
+                    laws: super::joint::FillBlock::new(laws),
+                    refusals: Arc::new(refusals),
+                }),
+                None,
+            )
+        };
         output.push(&segment, &mut totals);
         if let Some(inputs) = inputs {
             depth_reads.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -1040,7 +1165,7 @@ now: Option<u64>,
             };
             let origin_key = inputs.name.0.clone();
             let listing_key = inputs.name.1.clone();
-            let cached = inputs.bind(menu, segment, index.seen, support, statistics);
+            let cached = inputs.bind(menu, segment, index.seen, support, statistics, template);
             let by_listing = match index.segments.get_mut(origin_key.as_str()) {
                 Some(map) => map,
                 None => index.segments.entry(origin_key).or_default(),

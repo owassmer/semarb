@@ -36,6 +36,8 @@ use view::{
 mod admission;
 pub(super) mod cover;
 pub use admission::AdmissionDelta;
+#[cfg(test)]
+pub(in crate::outcome) use admission::SlotShift;
 mod books;
 mod directory;
 mod dispatch;
@@ -790,7 +792,7 @@ fn live_books(
             sell_routes: OnceLock::new(),
         })
     };
-    let accounts = binding.accounts.as_ref().map_err(Clone::clone)?;
+    let accounts = binding.accounts().as_ref().map_err(Clone::clone)?;
     Ok(accounts.iter().map(for_account).collect())
 }
 
@@ -1513,18 +1515,17 @@ impl Scoped {
         check: impl FnMut(&Leg, bool) -> Result<usize, String>,
         admit: impl FnMut(&Leg),
     ) {
-        self.filter_inputs(check, admit, |_, _| {});
+        self.filter_inputs(check, admit);
     }
 
-    fn filter_inputs(
+    pub(super) fn filter_inputs(
         &mut self,
         mut check: impl FnMut(&Leg, bool) -> Result<usize, String>,
         mut admit: impl FnMut(&Leg),
-        mut publish: impl FnMut(usize, &Menu),
     ) {
         let mut admitted = Vec::new();
         let mut pending = Vec::new();
-        for (index, menu) in self.menus.iter_mut().enumerate() {
+        for menu in &mut self.menus {
             let before = menu.alternatives.len();
             menu.alternatives.admit(|alternative, count| {
                 pending.clear();
@@ -1556,7 +1557,6 @@ impl Scoped {
             if menu.alternatives.len() != before {
                 menu.id = compute_menu_id(menu.cut, &menu.chain, &menu.numeraire, &menu.alternatives);
             }
-            publish(index, menu);
         }
     }
 

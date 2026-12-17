@@ -3484,6 +3484,7 @@ mod tests {
             rewards.state(market(), program.clone());
             let edit = AdmissionDelta {
                 parent: Some(revision - 1), revision, len: scoped.menus.len(), changed: [0].into(),
+                ..AdmissionDelta::default()
             };
             let stamp = view::Stamp { wall_ns, monotonic_ns: wall_ns };
             let snapshot = crate::outcome::menu::PricingSnapshot::cold(&view, Arc::new(bankroll), stamp).unwrap();
@@ -3529,6 +3530,7 @@ mod tests {
         let mut check = |rewards: &Rewards, scoped: &Scoped, revision, parent, changed: &[usize], expected| {
             let edit = AdmissionDelta {
                 parent, revision, len: scoped.menus.len(), changed: changed.iter().copied().collect(),
+                ..AdmissionDelta::default()
             };
             let jobs = index.jobs(rewards, scoped, &edit);
             assert_eq!(jobs, RewardIndex::default().jobs(rewards, scoped, &edit));
@@ -3554,6 +3556,111 @@ mod tests {
         check(&sibling, &scoped, 8, Some(7), &[], vec![(0, vec![2])]);
         scoped.menus.clear();
         check(&sibling, &scoped, 9, Some(8), &[], vec![]);
+    }
+
+    #[test]
+    fn reward_candidates_follow_admission_shifts_and_match_cold_on_insert_delete_and_swap() {
+        use crate::outcome::{
+            menu::{ActKind, AdmissionDelta, SlotShift},
+            tests::decision::one_take,
+        };
+        let make_passive = |price: u64| {
+            let (mut scoped, _, leg) = one_take(price);
+            let quote = &mut scoped.menus[0].alternatives[1];
+            quote.kind = ActKind::PassiveQuote;
+            quote.legs[0].mode = intake::admission::LimitMode::GTC;
+            (scoped.menus.remove(0), leg.listing)
+        };
+        let (mut m_unrewarded, _) = make_passive(10);
+        m_unrewarded.alternatives[1].legs[0].listing.1.push(b'U');
+        let (m_rewarded, rewarded_key) = make_passive(20);
+        let (mut m_inserted, _) = make_passive(30);
+        m_inserted.alternatives[1].legs[0].listing.1.push(b'I');
+
+        let mut rewards = Rewards::default();
+        let mut p = program(1000, q(1, 2), Q::zero(), false, None);
+        p.market = rewarded_key;
+        rewards.state(market(), p);
+
+        let mut index = RewardIndex::default();
+        let mut scoped = one_take(10).0;
+
+        // Cut 1 (initial): [unrewarded, rewarded] -> slot 1 eligible.
+        scoped.menus = vec![m_unrewarded, m_rewarded];
+        let edit1 = AdmissionDelta {
+            parent: None,
+            revision: 1,
+            len: 2,
+            changed: [0, 1].into(),
+            ..AdmissionDelta::default()
+        };
+        let jobs1 = index.jobs(&rewards, &scoped, &edit1);
+        assert_eq!(jobs1, vec![(1, vec![1])]);
+        assert_eq!(jobs1, RewardIndex::default().jobs(&rewards, &scoped, &edit1));
+
+        // Cut 2 (front insertion): [inserted, unrewarded, rewarded] -> shifts 0..2 -> 1..3, changed = {0}.
+        scoped.menus.insert(0, m_inserted);
+        let shift_insert = vec![SlotShift { old_start: 0, new_start: 1, len: 2 }];
+        let edit2 = AdmissionDelta {
+            parent: Some(1),
+            revision: 2,
+            len: 3,
+            changed: [0].into(),
+            shifts_by_old: shift_insert.clone(),
+            shifts_by_new: shift_insert,
+        };
+        let jobs2 = index.jobs(&rewards, &scoped, &edit2);
+        assert_eq!(jobs2, vec![(2, vec![1])]);
+        assert_eq!(jobs2, RewardIndex::default().jobs(&rewards, &scoped, &edit2));
+
+        // Cut 3 (front deletion): [unrewarded, rewarded] -> shifts 1..3 -> 0..2, changed = {}.
+        scoped.menus.remove(0);
+        let shift_delete = vec![SlotShift { old_start: 1, new_start: 0, len: 2 }];
+        let edit3 = AdmissionDelta {
+            parent: Some(2),
+            revision: 3,
+            len: 2,
+            changed: Default::default(),
+            shifts_by_old: shift_delete.clone(),
+            shifts_by_new: shift_delete,
+        };
+        let jobs3 = index.jobs(&rewards, &scoped, &edit3);
+        assert_eq!(jobs3, vec![(1, vec![1])]);
+        assert_eq!(jobs3, RewardIndex::default().jobs(&rewards, &scoped, &edit3));
+
+        // Cut 4 (swap): [rewarded, unrewarded] -> 0->1, 1->0, changed = {}.
+        scoped.menus.swap(0, 1);
+        let edit4 = AdmissionDelta {
+            parent: Some(3),
+            revision: 4,
+            len: 2,
+            changed: Default::default(),
+            shifts_by_old: vec![
+                SlotShift { old_start: 0, new_start: 1, len: 1 },
+                SlotShift { old_start: 1, new_start: 0, len: 1 },
+            ],
+            shifts_by_new: vec![
+                SlotShift { old_start: 1, new_start: 0, len: 1 },
+                SlotShift { old_start: 0, new_start: 1, len: 1 },
+            ],
+        };
+        let jobs4 = index.jobs(&rewards, &scoped, &edit4);
+        assert_eq!(jobs4, vec![(0, vec![1])]);
+        assert_eq!(jobs4, RewardIndex::default().jobs(&rewards, &scoped, &edit4));
+
+        // Cut 5 (adversarial retirement at slot 0): stale filter leaves hold-only batch -> empty jobs.
+        let hold_only = vec![scoped.menus[0].alternatives[0].clone()].into();
+        scoped.menus[0].alternatives = hold_only;
+        let edit5 = AdmissionDelta {
+            parent: Some(4),
+            revision: 5,
+            len: 2,
+            changed: [0].into(),
+            ..AdmissionDelta::default()
+        };
+        let jobs5 = index.jobs(&rewards, &scoped, &edit5);
+        assert!(jobs5.is_empty());
+        assert_eq!(jobs5, RewardIndex::default().jobs(&rewards, &scoped, &edit5));
     }
 
     #[test]
@@ -4156,6 +4263,7 @@ mod tests {
         );
         let edit1 = AdmissionDelta {
             parent: None, revision: 1, len: scoped.menus.len(), changed: [0].into(),
+            ..AdmissionDelta::default()
         };
         let snap1 = crate::outcome::menu::PricingSnapshot::cold(
             &view, Arc::clone(&bankroll), view::Stamp { wall_ns: wall1, monotonic_ns: wall1 },
@@ -4178,6 +4286,7 @@ mod tests {
         let wall2 = 3 * NS_PER_SECOND;
         let edit2 = AdmissionDelta {
             parent: Some(1), revision: 2, len: scoped.menus.len(), changed: Default::default(),
+            ..AdmissionDelta::default()
         };
         let snap2 = crate::outcome::menu::PricingSnapshot::cold(
             &view, Arc::clone(&bankroll), view::Stamp { wall_ns: wall2, monotonic_ns: wall2 },
@@ -4210,6 +4319,7 @@ mod tests {
         let wall3 = 4 * NS_PER_SECOND;
         let edit3 = AdmissionDelta {
             parent: Some(2), revision: 3, len: scoped.menus.len(), changed: Default::default(),
+            ..AdmissionDelta::default()
         };
         let snap3 = crate::outcome::menu::PricingSnapshot::cold(
             &view, Arc::clone(&bankroll), view::Stamp { wall_ns: wall3, monotonic_ns: wall3 },
@@ -4244,6 +4354,7 @@ mod tests {
         let wall4 = 5 * NS_PER_SECOND;
         let edit4 = AdmissionDelta {
             parent: Some(3), revision: 4, len: scoped.menus.len(), changed: Default::default(),
+            ..AdmissionDelta::default()
         };
         let snap4 = crate::outcome::menu::PricingSnapshot::cold(
             &view, bankroll, view::Stamp { wall_ns: wall4, monotonic_ns: wall4 },
@@ -4297,6 +4408,7 @@ mod tests {
         let mut maintained = RewardIndex::default();
         let edit1 = AdmissionDelta {
             parent: None, revision: 1, len: scoped.menus.len(), changed: [0].into(),
+            ..AdmissionDelta::default()
         };
         let snap1 = crate::outcome::menu::PricingSnapshot::cold(
             &view, Arc::clone(&bankroll), view::Stamp { wall_ns: wall1, monotonic_ns: wall1 },
@@ -4306,6 +4418,7 @@ mod tests {
         let wall2 = 4 * NS_PER_SECOND;
         let edit2 = AdmissionDelta {
             parent: Some(1), revision: 2, len: scoped.menus.len(), changed: Default::default(),
+            ..AdmissionDelta::default()
         };
         let snap2 = crate::outcome::menu::PricingSnapshot::cold(
             &view, Arc::clone(&bankroll), view::Stamp { wall_ns: wall2, monotonic_ns: wall2 },
@@ -4322,6 +4435,7 @@ mod tests {
         let wall3 = 9_995 * NS_PER_SECOND;
         let edit3 = AdmissionDelta {
             parent: Some(2), revision: 3, len: scoped.menus.len(), changed: Default::default(),
+            ..AdmissionDelta::default()
         };
         let snap3 = crate::outcome::menu::PricingSnapshot::cold(
             &view, Arc::clone(&bankroll), view::Stamp { wall_ns: wall3, monotonic_ns: wall3 },

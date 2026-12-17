@@ -3,19 +3,115 @@
 //! the order index with the active decision, including on residual solves.
 use super::{adverse, BuildError, Key, Law};
 use crate::outcome::{
-    credal::{OrderKey, OrderRef},
+    credal::{OrderKey, OrderRef, Part},
     fills::FillLaws,
-    observation::{ConditionalLaw, ForecastDelta},
+    observation::{grid_q, ConditionalLaw, ForecastDelta},
 };
+use exact::num::Q;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 type Claim<'a> = (&'a String, &'a Key);
 
+/// Clock-independent structure of a single-claim cold IOC fill segment. Shared across 4 s clock
+/// ticks so updating quantized grid floors requires zero ladder checks, `OrderRef` clones, or
+/// eager `Vec<Law>` materialization.
+pub(in crate::outcome) struct ColdTemplate {
+    listing: Key,
+    orders: Arc<[OrderRef]>,
+    native: adverse::Requirements,
+    static_refusals: Arc<BTreeMap<String, u64>>,
+}
+
+impl ColdTemplate {
+    pub(in crate::outcome) fn new(
+        listing: Key,
+        orders: Vec<OrderRef>,
+        static_refusals: BTreeMap<String, u64>,
+    ) -> Self {
+        let mut buy = false;
+        let mut sell = false;
+        for order in &orders {
+            if order.buy {
+                buy = true;
+            } else {
+                sell = true;
+            }
+        }
+        Self {
+            listing,
+            orders: orders.into(),
+            native: adverse::Requirements::cold_ioc(buy, sell),
+            static_refusals: Arc::new(static_refusals),
+        }
+    }
+
+    pub(in crate::outcome) fn orders_len(&self) -> usize {
+        self.orders.len()
+    }
+
+    pub(in crate::outcome) fn static_refusals(&self) -> &Arc<BTreeMap<String, u64>> {
+        &self.static_refusals
+    }
+
+    fn materialize(&self, floors: (u64, u64, u64)) -> Vec<Law> {
+        let (lo, fav, unfav) = floors;
+        if lo == 0 || self.orders.is_empty() {
+            return Vec::new();
+        }
+        let lo_q = grid_q(lo);
+        let fav_q = (fav > 0).then(|| grid_q(fav));
+        let unfav_q = (unfav > 0).then(|| grid_q(unfav));
+        let per = 1 + usize::from(fav > 0) + usize::from(unfav > 0);
+        let mut laws = Vec::with_capacity(self.orders.len() * per);
+        for order in self.orders.iter() {
+            laws.push(Law::Event {
+                parts: vec![Part {
+                    order: order.clone(),
+                    filled: Some(true),
+                    paid: None,
+                }],
+                lower: lo_q.clone(),
+                upper: Q::one(),
+            });
+            let (positive, nonpositive) = if order.buy {
+                (&fav_q, &unfav_q)
+            } else {
+                (&unfav_q, &fav_q)
+            };
+            if let Some(lower) = positive {
+                laws.push(Law::ConditionalFill {
+                    order: Box::new(order.clone()),
+                    positive: true,
+                    lower: lower.clone(),
+                });
+            }
+            if let Some(lower) = nonpositive {
+                laws.push(Law::ConditionalFill {
+                    order: Box::new(order.clone()),
+                    positive: false,
+                    lower: lower.clone(),
+                });
+            }
+        }
+        laws
+    }
+}
+
+enum BlockData {
+    Eager(Vec<Law>),
+    Cold {
+        template: Arc<ColdTemplate>,
+        floors: (u64, u64, u64),
+        len: usize,
+        rows: OnceLock<Vec<Law>>,
+    },
+}
+
 /// A native block keeps its incidence when unrelated claims move. Only
-/// materialize the order permutation when a retained column needs it.
+/// materialize the order permutation (and lazy cold IOC rows) when a retained column needs it.
 pub(in crate::outcome) struct FillBlock {
-    pub rows: Vec<Law>,
+    data: BlockData,
     native: Option<adverse::Requirements>,
     permutation: OnceLock<Vec<usize>>,
 }
@@ -33,9 +129,52 @@ impl FillBlock {
             None
         };
         Self {
-            rows,
+            data: BlockData::Eager(rows),
             native,
             permutation: OnceLock::new(),
+        }
+    }
+
+    pub(in crate::outcome) fn cold(template: Arc<ColdTemplate>, floors: (u64, u64, u64)) -> Self {
+        let (lo, fav, unfav) = floors;
+        if lo == 0 || template.orders.is_empty() {
+            return Self::new(Vec::new());
+        }
+        let per = 1 + usize::from(fav > 0) + usize::from(unfav > 0);
+        let len = template.orders.len() * per;
+        let native = Some(template.native);
+        Self {
+            data: BlockData::Cold {
+                template,
+                floors,
+                len,
+                rows: OnceLock::new(),
+            },
+            native,
+            permutation: OnceLock::new(),
+        }
+    }
+
+    pub(in crate::outcome) fn len(&self) -> usize {
+        match &self.data {
+            BlockData::Eager(rows) => rows.len(),
+            BlockData::Cold { len, .. } => *len,
+        }
+    }
+
+    pub(in crate::outcome) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(in crate::outcome) fn rows(&self) -> &[Law] {
+        match &self.data {
+            BlockData::Eager(rows) => rows,
+            BlockData::Cold {
+                template,
+                floors,
+                rows,
+                ..
+            } => rows.get_or_init(|| template.materialize(*floors)),
         }
     }
 
@@ -54,16 +193,20 @@ impl FillBlock {
     }
 
     pub(in crate::outcome) fn native_key(&self) -> Option<&Key> {
-        self.native.map(|_| self.key(0).listing)
+        self.native?;
+        match &self.data {
+            BlockData::Eager(_) => Some(self.key(0).listing),
+            BlockData::Cold { template, .. } => Some(&template.listing),
+        }
     }
 
     fn key(&self, i: usize) -> OrderKey<'_> {
-        Self::order(&self.rows[i]).expect("native fill law").key()
+        Self::order(&self.rows()[i]).expect("native fill law").key()
     }
 
     fn matching(&self, key: &OrderKey<'_>) -> &[usize] {
         let order = self.permutation.get_or_init(|| {
-            let mut ids: Vec<_> = (0..self.rows.len()).collect();
+            let mut ids: Vec<_> = (0..self.rows().len()).collect();
             ids.sort_by(|&a, &b| self.key(a).cmp(&self.key(b)));
             ids
         });
@@ -133,7 +276,7 @@ impl<'a> LawBook<'a> {
         if let Some(fills) = fills {
             index.fills = Some((index.prefix, fills));
             for (offset, block) in fills.other() {
-                for (i, law) in block.rows.iter().enumerate() {
+                for (i, law) in block.rows().iter().enumerate() {
                     index.insert(index.prefix + offset + i, law);
                 }
             }
@@ -258,7 +401,8 @@ impl<'a> LawBook<'a> {
             })
             .map(move |(offset, block)| (offset, block, block.matching(&key)))
             .flat_map(|(offset, block, ids)| {
-                ids.iter().map(move |&i| (offset + i, &block.rows[i]))
+                let rows = block.rows();
+                ids.iter().map(move |&i| (offset + i, &rows[i]))
             });
         other
             .into_iter()

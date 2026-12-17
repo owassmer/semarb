@@ -1202,4 +1202,374 @@ mod coverage {
         // zero nanoseconds of the 60 s gap diluted the conditional exposure!
         assert_eq!(cond, Some((6, 3 * SECOND)));
     }
+
+    #[test]
+    fn incremental_fill_evidence_and_cold_template_match_live_across_clocks_rep_retirement_and_gaps() {
+        use crate::outcome::{
+            menu::{PricingSnapshot, Projector},
+            world::{BankrollState, PoolAccount},
+        };
+        use exact::schema::{BookExtent, BookLevel};
+        use intake::markets::Observed;
+        use tape::shm::{
+            cells::CellRead,
+            changes::{Made, Top},
+        };
+        use view::{Event, LevelOp, LevelUpdate, Op, Transition};
+
+        let mut socket = Socket::new();
+        let btc_res = socket
+            .fold
+            .view()
+            .resolved_listing_by_code("coinbase", "BTC-USD")
+            .unwrap();
+        let delivery = intake::forecast::delivery(socket.fold.view(), &btc_res)
+            .unwrap()
+            .unwrap();
+        let quote_asset = scoped_key(delivery.exchange.quote.id());
+        let mut funds = BankrollState::new(quote_asset.clone(), vec![], vec![], vec![]).unwrap();
+        funds.pools.push(PoolAccount {
+            origin: "coinbase".into(),
+            account: "account".into(),
+            asset: quote_asset,
+            available_cash: Q::from_u64(10_000),
+            maintenance_floor: Q::zero(),
+            numeraire_rate: Q::one(),
+        });
+        let funds = Arc::new(funds);
+
+        // Declare QUIET-USD and an unsequenced pair (UNSEQ-USD + UNSEQ-NOISY on stream_id + 1)
+        // so Projector projects all 4 books with incrementing live snapshot_id.
+        let id = socket.btc_listing.id();
+        let unseq_listing =
+            exact::name::Agreement::of(exact::name::Scoped::of(id.registry(), b"UNSEQ-USD"));
+        let unseq_other =
+            exact::name::Agreement::of(exact::name::Scoped::of(id.registry(), b"UNSEQ-NOISY"));
+        let unseq_stream = socket.stream_id + 1;
+        let btc_book = socket
+            .fold
+            .folded()
+            .market
+            .book("coinbase", &socket.btc_listing)
+            .unwrap()
+            .clone();
+        let bid = btc_book.bids.first().unwrap();
+        let ask = btc_book.asks.first().unwrap();
+        let t0 = socket.first.stamp.monotonic_ns;
+        let mut cut = socket.first.cut + 2;
+        let decl_op = |listing: &exact::name::Agreement| Op::Apply {
+            event: Event::ListingDeclared {
+                listing: listing.clone(),
+                constituting_source: btc_res.constituting_source.clone(),
+                params: btc_res.params.clone(),
+                legs: Vec::new(),
+            },
+            sequenced: false,
+            sending_wall_ns: None,
+        };
+        let setup = Transition {
+            cut,
+            stamp: view::Stamp {
+                monotonic_ns: t0 + SECOND,
+                wall_ns: t0 + SECOND,
+            },
+            ops: vec![
+                decl_op(&socket.quiet_listing),
+                decl_op(&unseq_listing),
+                decl_op(&unseq_other),
+                Op::Apply {
+                    event: Event::BookSnapshot {
+                        origin: "coinbase".into(),
+                        stream_id: unseq_stream,
+                        listing: unseq_listing.clone(),
+                        extent: BookExtent::Full,
+                        bids: vec![bid.clone()],
+                        asks: vec![ask.clone()],
+                        sequence: None,
+                    },
+                    sequenced: false,
+                    sending_wall_ns: None,
+                },
+                Op::Apply {
+                    event: Event::BookSnapshot {
+                        origin: "coinbase".into(),
+                        stream_id: unseq_stream,
+                        listing: unseq_other.clone(),
+                        extent: BookExtent::Full,
+                        bids: vec![bid.clone()],
+                        asks: vec![ask.clone()],
+                        sequence: None,
+                    },
+                    sequenced: false,
+                    sending_wall_ns: None,
+                },
+            ],
+        };
+        socket.fold.folded_mut().apply_transition(&setup);
+
+        let mut fills = Fills::default();
+        fills.market_change(&Socket::gap(2, 0, 0));
+        fills.market_change(&socket.change(&socket.btc_listing.clone(), socket.first.cut, 0));
+        fills.market_change(&socket.change(&socket.quiet_listing.clone(), socket.first.cut + 1, 0));
+        let unseq_cell = CellRead {
+            stream_id: unseq_stream,
+            epoch: 0,
+            ..Default::default()
+        };
+        for l in [&unseq_listing, &unseq_other] {
+            fills.market_change(&Observed::Book {
+                depth: &unseq_cell,
+                slot: 0,
+                listing: Arc::new(l.clone()),
+                origin: "coinbase".into(),
+                made: Made {
+                    receipt: cut,
+                    stream_id: unseq_stream,
+                    monotonic_ns: t0 + SECOND,
+                    wall_ns: t0 + SECOND,
+                },
+                top: Top { epoch: 0, held: true, ask: None, bid: None },
+            });
+        }
+        fills.start_flow(t0);
+        fills.print(
+            "coinbase",
+            scoped_key(socket.quiet_listing.id()),
+            Some(Side::Buy),
+            &ask.price,
+            &Q::from_u64(5),
+        );
+
+        let routes = timings().before(3);
+        let mut projector = Projector::default();
+        let advance_proj = |projector: &mut Projector, view: &Folded, at_ns: u64| -> PricingSnapshot {
+            let clocks = Arc::new(view::market::MarketClocks::at(&view.market, view.cut_u64()));
+            let slots: std::collections::BTreeSet<usize> = (0..view.market.cells().len()).collect();
+            projector.observe(&slots, &clocks);
+            projector
+                .advance(
+                    view,
+                    Arc::clone(&funds),
+                    clocks,
+                    view::Stamp {
+                        monotonic_ns: at_ns,
+                        wall_ns: at_ns,
+                    },
+                )
+                .unwrap()
+        };
+
+        // Build a 3-menu Scoped covering BTC (sequenced), QUIET (sequenced + printed), UNSEQ (unsequenced).
+        let make_menu = |listing: &exact::name::Agreement, at_ns: u64| {
+            let (mut s, _, _) = one_take(10);
+            let mut m = s.menus.remove(0);
+            m.at = view::Stamp {
+                monotonic_ns: at_ns,
+                wall_ns: at_ns,
+            };
+            let key = scoped_key(listing.id());
+            let mut domain = (*m.domain).clone();
+            domain.claims[0].origin = "coinbase".into();
+            domain.claims[0].listing = key.clone();
+            m.domain = Arc::new(domain);
+            let mut alts: Vec<_> = m.alternatives.iter().cloned().collect();
+            let leg = &mut alts[1].legs[0];
+            leg.origin = "coinbase".into();
+            leg.listing = key;
+            leg.limit = ask.price.clone();
+            leg.quantity = Q::one();
+            m.alternatives = alts.into();
+            m
+        };
+        let mut resting_leg = one_take(10).2;
+        resting_leg.origin = "coinbase".into();
+        resting_leg.listing = scoped_key(socket.quiet_listing.id());
+        resting_leg.side = Side::Sell;
+        resting_leg.limit = ask.price.clone();
+        resting_leg.quantity = Q::one();
+        resting_leg.mode = intake::admission::LimitMode::GTC;
+
+        let mut maintained_idx = FillIndex::default();
+        let assert_parity = |fills: &Fills,
+                             ev: &FillEvidence,
+                             snap: &PricingSnapshot,
+                             scoped: &Scoped,
+                             maintained_idx: &mut FillIndex,
+                             at_ns: u64| {
+            let (live_laws, live_ref) = fills
+                .price_orders(snap, scoped, &snap.index, &mut FillIndex::default(), &routes, |_, _| true, |_, _| Vec::new())
+                .unwrap();
+            let (ev_maintained, ev_ref) = ev.price_all(scoped, maintained_idx).unwrap();
+            let (ev_cold_idx, ev_cold_ref) = ev.price_all(scoped, &mut FillIndex::default()).unwrap();
+            let fresh_ev = fills.evidence(&FillEvidence::default(), snap, &routes);
+            let (fresh_laws, fresh_ref) = fresh_ev.price_all(scoped, &mut FillIndex::default()).unwrap();
+            assert!((rows(&ev_maintained), &ev_ref) == (rows(&live_laws), &live_ref));
+            assert!((rows(&ev_cold_idx), &ev_cold_ref) == (rows(&live_laws), &live_ref));
+            assert!((rows(&fresh_laws), &fresh_ref) == (rows(&live_laws), &live_ref));
+            assert_eq!(ev_maintained.law_count(), live_laws.law_count());
+            let stamp = view::Stamp { monotonic_ns: at_ns, wall_ns: at_ns };
+            let live_contact = fills.contact(snap, &resting_leg, stamp);
+            let ev_contact = ev.contact(&resting_leg, stamp);
+            assert_eq!(
+                ev_contact.map(|c| (c.whole.to_bits(), c.any.to_bits())),
+                live_contact.map(|c| (c.whole.to_bits(), c.any.to_bits()))
+            );
+        };
+
+        // Cut 1: initial full FillEvidence + warm ColdTemplate.
+        let t1 = t0 + 2 * SECOND;
+        let snap1 = advance_proj(&mut projector, socket.fold.folded(), t1);
+        let ev1 = fills.evidence(&FillEvidence::default(), &snap1, &routes);
+        let mut scoped = one_take(10).0;
+        scoped.menus = vec![
+            make_menu(&socket.btc_listing, t1),
+            make_menu(&socket.quiet_listing, t1),
+            make_menu(&unseq_listing, t1),
+        ];
+        assert_parity(&fills, &ev1, &snap1, &scoped, &mut maintained_idx, t1);
+        drop(snap1);
+        assert!(projector.ready(), "FillEvidence must retain zero Projector Arcs");
+
+        // Cut 2 (incremental + 4 s clock tick): BTC ticks on sequenced stream 1 (extending QUIET's
+        // shared clock), UNSEQ-NOISY ticks on unsequenced stream 2 (must NOT move UNSEQ-USD), and
+        // ColdTemplate refreshes cold IOC floors across the +4 s tick without rebuilding ladders.
+        cut += 1;
+        let t2 = t0 + 6 * SECOND;
+        socket.update(cut, 6, 25);
+        fills.market_change(&socket.change(&socket.btc_listing.clone(), cut, 6));
+        cut += 1;
+        let noisy_tr = Transition {
+            cut,
+            stamp: view::Stamp { monotonic_ns: t2, wall_ns: t2 },
+            ops: vec![Op::Apply {
+                event: Event::BookUpdates {
+                    origin: "coinbase".into(),
+                    stream_id: unseq_stream,
+                    listing: unseq_other.clone(),
+                    sequence: None,
+                    updates: vec![LevelUpdate {
+                        side: Side::Sell,
+                        price: ask.price.clone(),
+                        qty: Q::from_u64(3),
+                        op: LevelOp::SetLevel,
+                    }],
+                },
+                sequenced: false,
+                sending_wall_ns: None,
+            }],
+        };
+        socket.fold.folded_mut().apply_transition(&noisy_tr);
+        fills.market_change(&Observed::Book {
+            depth: &unseq_cell,
+            slot: 0,
+            listing: Arc::new(unseq_other),
+            origin: "coinbase".into(),
+            made: Made { receipt: cut, stream_id: unseq_stream, monotonic_ns: t2, wall_ns: t2 },
+            top: Top { epoch: 0, held: true, ask: None, bid: None },
+        });
+        let snap2 = advance_proj(&mut projector, socket.fold.folded(), t2);
+        let ev2 = fills.evidence(&ev1, &snap2, &routes);
+        for m in &mut scoped.menus {
+            m.at = view::Stamp { monotonic_ns: t2, wall_ns: t2 };
+        }
+        assert_parity(&fills, &ev2, &snap2, &scoped, &mut maintained_idx, t2);
+        drop(snap2);
+        assert!(projector.ready());
+
+        // Cut 3 (adversarial socket-rep retirement + new print): remove BTC-USD's book (first rep
+        // on sequenced stream 1) while QUIET-USD stays on stream 1 and receives a new print.
+        cut += 1;
+        let t3 = t0 + 10 * SECOND;
+        let retire_btc = Transition {
+            cut,
+            stamp: view::Stamp { monotonic_ns: t3, wall_ns: t3 },
+            ops: vec![Op::Apply {
+                event: Event::LifecycleSignal {
+                    origin: "coinbase".into(),
+                    target: socket.btc_listing.clone(),
+                    kind: view::LifecycleKind::Closed,
+                    detail: "closed".into(),
+                    effective_at: None,
+                },
+                sequenced: false,
+                sending_wall_ns: None,
+            }],
+        };
+        socket.fold.folded_mut().apply_transition(&retire_btc);
+        fills.transition_books(socket.fold.folded(), &retire_btc);
+        fills.print(
+            "coinbase",
+            scoped_key(socket.quiet_listing.id()),
+            Some(Side::Buy),
+            &ask.price,
+            &Q::from_u64(7),
+        );
+        let snap3 = advance_proj(&mut projector, socket.fold.folded(), t3);
+        let ev3 = fills.evidence(&ev2, &snap3, &routes);
+        for m in &mut scoped.menus {
+            m.at = view::Stamp { monotonic_ns: t3, wall_ns: t3 };
+        }
+        assert_parity(&fills, &ev3, &snap3, &scoped, &mut maintained_idx, t3);
+        drop(snap3);
+        assert!(projector.ready());
+
+        // Cut 4 (adversarial depth withdrawal on cold IOC): drop UNSEQ-USD ask qty below leg.quantity
+        // so ColdTemplate must invalidate (`levels_match == false`) and emit depth refusal.
+        cut += 1;
+        let t4 = t0 + 14 * SECOND;
+        let thin_unseq = Transition {
+            cut,
+            stamp: view::Stamp { monotonic_ns: t4, wall_ns: t4 },
+            ops: vec![Op::Apply {
+                event: Event::BookSnapshot {
+                    origin: "coinbase".into(),
+                    stream_id: unseq_stream,
+                    listing: unseq_listing.clone(),
+                    extent: BookExtent::Full,
+                    bids: vec![bid.clone()],
+                    asks: vec![BookLevel {
+                        price: ask.price.clone(),
+                        qty: exact::num::Q::from_u64_ratio(
+                            exact::num::Sign::Pos,
+                            1,
+                            exact::num::PosMag::from_u64(4).unwrap(),
+                        ),
+                    }],
+                    sequence: None,
+                },
+                sequenced: false,
+                sending_wall_ns: None,
+            }],
+        };
+        socket.fold.folded_mut().apply_transition(&thin_unseq);
+        fills.market_change(&Observed::Book {
+            depth: &unseq_cell,
+            slot: 0,
+            listing: Arc::new(unseq_listing),
+            origin: "coinbase".into(),
+            made: Made { receipt: cut, stream_id: unseq_stream, monotonic_ns: t4, wall_ns: t4 },
+            top: Top { epoch: 0, held: true, ask: None, bid: None },
+        });
+        let snap4 = advance_proj(&mut projector, socket.fold.folded(), t4);
+        let ev4 = fills.evidence(&ev3, &snap4, &routes);
+        for m in &mut scoped.menus {
+            m.at = view::Stamp { monotonic_ns: t4, wall_ns: t4 };
+        }
+        assert_parity(&fills, &ev4, &snap4, &scoped, &mut maintained_idx, t4);
+        drop(snap4);
+        assert!(projector.ready());
+
+        // Cut 5 (adversarial Activity::gap bulk invalidation): gap banks windows and bumps bulk_gen;
+        // FillEvidence fails closed to full sync and matches live bit-for-bit.
+        fills.market_change(&Socket::gap(2, 9, 12));
+        let t5 = t0 + 18 * SECOND;
+        let snap5 = advance_proj(&mut projector, socket.fold.folded(), t5);
+        let ev5 = fills.evidence(&ev4, &snap5, &routes);
+        for m in &mut scoped.menus {
+            m.at = view::Stamp { monotonic_ns: t5, wall_ns: t5 };
+        }
+        assert_parity(&fills, &ev5, &snap5, &scoped, &mut maintained_idx, t5);
+        drop(snap5);
+        assert!(projector.ready());
+    }
 }

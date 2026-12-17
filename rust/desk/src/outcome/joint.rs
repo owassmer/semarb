@@ -31,7 +31,7 @@ mod incidence;
 pub(super) use adverse::Screening;
 mod laws;
 pub use laws::LawBook;
-pub(super) use laws::FillBlock;
+pub(super) use laws::{ColdTemplate, FillBlock};
 mod depth;
 pub(super) mod tranche;
 mod exposure;

@@ -22,6 +22,15 @@ pub(super) struct Requirements {
 }
 
 impl Requirements {
+    pub(super) const fn cold_ioc(buy: bool, sell: bool) -> Self {
+        Self {
+            coupled: false,
+            preserve_settlement: false,
+            buy,
+            sell,
+        }
+    }
+
     pub(super) fn include(&mut self, other: Self) {
         self.coupled |= other.coupled;
         self.preserve_settlement |= other.preserve_settlement;

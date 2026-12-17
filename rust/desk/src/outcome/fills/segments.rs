@@ -2,7 +2,7 @@
 //! evidence can carry an arrival law through a clock change.
 use super::{Key, Law, Q};
 use crate::outcome::{
-    joint::FillBlock,
+    joint::{ColdTemplate, FillBlock},
     menu::{BatchId, Menu},
 };
 use std::{
@@ -15,7 +15,44 @@ type Counts = BTreeMap<String, u64>;
 
 pub(super) struct Segment {
     pub laws: FillBlock,
-    pub refusals: Counts,
+    pub refusals: Arc<Counts>,
+}
+
+pub(super) fn cold_segment(
+    template: &Arc<ColdTemplate>,
+    floors: Option<(u64, u64, u64)>,
+) -> Arc<Segment> {
+    let count = u64::try_from(template.orders_len()).expect("cold order count fits u64");
+    match floors {
+        Some((lo, fav, unfav)) if lo > 0 && count > 0 => Arc::new(Segment {
+            laws: FillBlock::cold(Arc::clone(template), (lo, fav, unfav)),
+            refusals: Arc::clone(template.static_refusals()),
+        }),
+        Some(_) if count > 0 => {
+            let mut refusals = (**template.static_refusals()).clone();
+            *refusals
+                .entry("fill law: measured whole-fill floor is zero".into())
+                .or_default() += count;
+            Arc::new(Segment {
+                laws: FillBlock::new(Vec::new()),
+                refusals: Arc::new(refusals),
+            })
+        }
+        None if count > 0 => {
+            let mut refusals = (**template.static_refusals()).clone();
+            *refusals
+                .entry("fill law: cold IOC missing latency or depletion rate".into())
+                .or_default() += count;
+            Arc::new(Segment {
+                laws: FillBlock::new(Vec::new()),
+                refusals: Arc::new(refusals),
+            })
+        }
+        Some(_) | None => Arc::new(Segment {
+            laws: FillBlock::new(Vec::new()),
+            refusals: Arc::clone(template.static_refusals()),
+        }),
+    }
 }
 
 // The key directory survives repricing and changes in row counts. Offsets
@@ -119,14 +156,18 @@ impl FillLaws {
     pub fn iter(&self) -> impl Iterator<Item = &Law> {
         self.segments
             .iter()
-            .flat_map(|(_, segment)| segment.laws.rows.iter())
+            .flat_map(|(_, segment)| segment.laws.rows().iter())
     }
 
     pub(super) fn push(&mut self, segment: &Arc<Segment>, totals: &mut Counts) {
-        for (reason, count) in &segment.refusals {
-            *totals.entry(reason.clone()).or_default() += count;
+        for (reason, &count) in segment.refusals.iter() {
+            if let Some(total) = totals.get_mut(reason) {
+                *total += count;
+            } else {
+                totals.insert(reason.clone(), count);
+            }
         }
-        if segment.laws.rows.is_empty() {
+        if segment.laws.is_empty() {
             return;
         }
         if let Some(key) = segment.laws.native_key() {
@@ -136,7 +177,7 @@ impl FillLaws {
             self.other.push(self.segments.len());
         }
         self.segments.push((self.count, segment.clone()));
-        self.count += segment.laws.rows.len();
+        self.count += segment.laws.len();
     }
 }
 
@@ -146,10 +187,40 @@ pub(super) struct Cached {
     support: super::Support,
     checked: std::sync::Weak<super::Statistics>,
     pub(super) orders: BatchId,
+    template: Option<Arc<ColdTemplate>>,
     pub segment: Arc<Segment>,
 }
 
 impl Cached {
+    pub(super) fn matches_statistics(&mut self, statistics: &Arc<super::Statistics>) -> bool {
+        if !std::ptr::eq(self.checked.as_ptr(), Arc::as_ptr(statistics)) {
+            if !self.support.current(statistics) {
+                return false;
+            }
+            self.checked = Arc::downgrade(statistics);
+        }
+        true
+    }
+
+    pub(super) fn cold_key(&self) -> Option<&super::depth::ColdKey> {
+        self.support.cold.as_ref()
+    }
+
+    /// Update a clock-only cold IOC segment in O(1) using its retained [`ColdTemplate`].
+    /// Returns `true` iff the segment was refreshed without rebuilding legs/ladders.
+    pub(super) fn refresh_cold(&mut self, floors: Option<(u64, u64, u64)>) -> bool {
+        let Some(template) = &self.template else {
+            return false;
+        };
+        if let Some(cold) = &mut self.support.cold {
+            cold.set_floors(floors);
+        }
+        if template.orders_len() > 0 {
+            self.segment = cold_segment(template, floors);
+        }
+        true
+    }
+
     pub(super) fn matches_support(
         &mut self,
         statistics: &Arc<super::Statistics>,
@@ -158,13 +229,7 @@ impl Cached {
         if self.support.cold.as_ref().is_some_and(|prior| !cold_matches(prior)) {
             return false;
         }
-        if !std::ptr::eq(self.checked.as_ptr(), Arc::as_ptr(statistics)) {
-            if !self.support.current(statistics) {
-                return false;
-            }
-            self.checked = Arc::downgrade(statistics);
-        }
-        true
+        self.matches_statistics(statistics)
     }
 
     pub(super) fn matches(
@@ -230,14 +295,22 @@ impl Inputs {
         })
     }
 
-    pub(super) fn bind(self, menu: &Menu, segment: Arc<Segment>, seen: bool,
-        support: super::Support, statistics: &Arc<super::Statistics>) -> Cached {
+    pub(super) fn bind(
+        self,
+        menu: &Menu,
+        segment: Arc<Segment>,
+        seen: bool,
+        support: super::Support,
+        statistics: &Arc<super::Statistics>,
+        template: Option<Arc<ColdTemplate>>,
+    ) -> Cached {
         Cached {
             seen,
             inputs: self,
             support,
             checked: Arc::downgrade(statistics),
             orders: menu.alternatives.identity(),
+            template,
             segment,
         }
     }
@@ -261,7 +334,7 @@ mod tests {
         let group = |rows| {
             Arc::new(Segment {
                 laws: FillBlock::new(rows),
-                refusals: Counts::new(),
+                refusals: Arc::new(Counts::new()),
             })
         };
         let a = group(vec![contact(&order)]);

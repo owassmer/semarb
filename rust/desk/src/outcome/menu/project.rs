@@ -101,14 +101,16 @@ pub struct Projected {
 /// costs one pointer per projected book.
 pub struct PricingSnapshot {
     pub cut: u64,
+    /// `(projector_id, epoch, seq)` for continuous incremental evidence reuse; `(0, 0, 0)` on cold reads.
+    pub(crate) snapshot_id: (u64, u64, u64),
     pub(super) books: Arc<BTreeMap<Name, Arc<Projected>>>,
     /// Books whose entry changed since the previous snapshot, entered or left included, with
     /// their market slot.
-    pub(super) changed: BTreeMap<Name, usize>,
+    pub(in crate::outcome) changed: BTreeMap<Name, usize>,
     /// Non-acting driver books whose cell entered, moved or left since the previous snapshot.
     pub(super) changed_drivers: BTreeSet<Name>,
     /// Listings whose declarations changed since the previous snapshot.
-    pub(super) listings: BTreeSet<Key>,
+    pub(in crate::outcome) listings: BTreeSet<Key>,
     /// Published series whose clock changed since the previous snapshot.
     pub(super) series: BTreeSet<(Key, Key)>,
     /// Books outside the projection, counted by why.
@@ -239,6 +241,7 @@ impl PricingSnapshot {
     pub(super) fn of_index(index: Arc<BookIndex>, cut: u64) -> Self {
         Self {
             cut,
+            snapshot_id: (0, 0, 0),
             books: Arc::default(),
             changed: BTreeMap::new(),
             changed_drivers: BTreeSet::new(),
@@ -268,6 +271,7 @@ impl PricingSnapshot {
         }).collect();
         Ok(Self {
             cut: view.cut_u64(),
+            snapshot_id: (0, 0, 0),
             books: Arc::default(),
             changed: BTreeMap::new(),
             changed_drivers: BTreeSet::new(),
@@ -571,6 +575,9 @@ pub struct Projector {
     account_terms: BTreeMap<String, ResolutionAccountTerms>,
     term_cache: TermCache,
     cut: Option<u64>,
+    projector_id: u64,
+    snapshot_epoch: u64,
+    snapshot_seq: u64,
 }
 
 impl Projector {
@@ -952,9 +959,16 @@ impl Projector {
                 started.elapsed().as_secs_f64(),
             );
         }
+        if self.projector_id == 0 {
+            static NEXT_PROJECTOR_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            self.projector_id = NEXT_PROJECTOR_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.snapshot_seq = self.snapshot_seq.wrapping_add(1);
         let excluded = self.excluded_counts.clone();
         Ok(PricingSnapshot {
             cut: view.cut_u64(),
+            snapshot_id: (self.projector_id, self.snapshot_epoch, self.snapshot_seq),
             books: Arc::clone(&self.books),
             changed: std::mem::take(&mut self.changed),
             changed_drivers: std::mem::take(&mut self.changed_drivers),
@@ -1378,6 +1392,7 @@ impl Projector {
             }
             None => {
                 reset_full = true;
+                self.snapshot_epoch = self.snapshot_epoch.wrapping_add(1);
                 // No linked cut: every book the market holds is resolved afresh.
                 self.term_cache.clear();
                 self.slot_track.clear();
