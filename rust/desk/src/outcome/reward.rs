@@ -1355,6 +1355,7 @@ struct Scored {
     contact: Option<Q>,
     lefts: Vec<Q>,
     same_asset: bool,
+    winner_octave: Option<usize>,
     winner_programs: Vec<usize>,
     winner: Option<Horizon>,
 }
@@ -1399,6 +1400,135 @@ impl Scored {
                         && clears_minimum(rate, &best.lower, left, &program.minimum_payout)
                 })
             }),
+        }
+    }
+
+    /// Exact per-octave delta retention: when only a subset of octaves (`changed_mask`)
+    /// moved in the profile curve (e.g. 1s/2s short octaves ticking while a longer octave
+    /// wins), unchanged octaves cannot improve and only the changed octaves need checking
+    /// against the prior winner. Matches cold search bit-for-bit including tie-breaking.
+    #[allow(clippy::too_many_arguments)]
+    fn retains_with_delta(
+        &self,
+        rates: &[QuoteRate],
+        active: &[(&Program, Q, Q, Option<Q>)],
+        changed_mask: u64,
+        horizons: &[(u32, Q, f64)],
+        curve: &ProfileCurve,
+        contact: &Option<Q>,
+        reserve: &Q,
+    ) -> bool {
+        if changed_mask == u64::MAX || !self.retains(rates, active) {
+            return false;
+        }
+        if changed_mask == 0 {
+            return true;
+        }
+        match (&self.winner, self.winner_octave) {
+            (Some(best), Some(w_idx)) => {
+                if (changed_mask & (1u64 << w_idx)) != 0 {
+                    return false;
+                }
+                let mut mask = changed_mask;
+                let mut qual: Vec<usize> = Vec::with_capacity(active.len());
+                while mask != 0 {
+                    let h_idx = usize::try_from(mask.trailing_zeros()).expect("octave index");
+                    mask &= mask - 1;
+                    let Some((_, seconds, _)) = horizons.get(h_idx) else {
+                        continue;
+                    };
+                    if active
+                        .iter()
+                        .all(|(_, _, left, _)| left.compare(seconds) == Cmp::Less)
+                    {
+                        continue;
+                    }
+                    let (adverse, retention, default_accrued) = &curve[h_idx];
+                    let custom_accrued;
+                    let (fill_most, accrued) = match contact {
+                        Some(bound) if bound.compare(adverse) == Cmp::Greater => {
+                            custom_accrued = Q::one().sub(bound).mul(retention);
+                            (bound, &custom_accrued)
+                        }
+                        Some(_) | None => (adverse, default_accrued),
+                    };
+                    qual.clear();
+                    for (i, (program, rate, left, _)) in active.iter().enumerate() {
+                        if left.compare(seconds) == Cmp::Less {
+                            continue;
+                        }
+                        if !clears_minimum(rate, accrued, left, &program.minimum_payout) {
+                            continue;
+                        }
+                        qual.push(i);
+                    }
+                    if qual.is_empty() {
+                        continue;
+                    }
+                    let owned_rate;
+                    let cand_rate = if qual.as_slice() == self.winner_programs.as_slice() {
+                        &best.rate
+                    } else if qual.len() == 1 {
+                        &active[qual[0]].1
+                    } else {
+                        let mut sum = active[qual[0]].1.clone();
+                        for &i in &qual[1..] {
+                            sum = sum.add(&active[i].1);
+                        }
+                        owned_rate = sum;
+                        &owned_rate
+                    };
+                    let cmp = Horizon::compare_parts(
+                        cand_rate,
+                        accrued,
+                        seconds,
+                        fill_most,
+                        &best.rate,
+                        &best.lower,
+                        &best.seconds,
+                        &best.fill,
+                        reserve,
+                    );
+                    if (h_idx < w_idx && cmp != Cmp::Less) || (h_idx > w_idx && cmp == Cmp::Greater)
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            (Some(_), None) => false,
+            (None, _) => {
+                let mut mask = changed_mask;
+                while mask != 0 {
+                    let h_idx = usize::try_from(mask.trailing_zeros()).expect("octave index");
+                    mask &= mask - 1;
+                    let Some((_, seconds, _)) = horizons.get(h_idx) else {
+                        continue;
+                    };
+                    if active
+                        .iter()
+                        .all(|(_, _, left, _)| left.compare(seconds) == Cmp::Less)
+                    {
+                        continue;
+                    }
+                    let (adverse, retention, default_accrued) = &curve[h_idx];
+                    let custom_accrued;
+                    let accrued = match contact {
+                        Some(bound) if bound.compare(adverse) == Cmp::Greater => {
+                            custom_accrued = Q::one().sub(bound).mul(retention);
+                            &custom_accrued
+                        }
+                        Some(_) | None => default_accrued,
+                    };
+                    if active.iter().any(|(program, rate, left, _)| {
+                        left.compare(seconds) != Cmp::Less
+                            && clears_minimum(rate, accrued, left, &program.minimum_payout)
+                    }) {
+                        return false;
+                    }
+                }
+                true
+            }
         }
     }
 }
@@ -2331,11 +2461,11 @@ impl Rewards {
             }
         }
         let mut profiles: BTreeMap<String, OriginProfiles> = BTreeMap::new();
-        let mut profile_unchanged: BTreeMap<String, [[[bool; SPREAD_BUCKETS]; 2]; 2]> =
+        let mut profile_changed: BTreeMap<String, [[[u64; SPREAD_BUCKETS]; 2]; 2]> =
             BTreeMap::new();
         for origin in job_origins {
             let mut origin_curves: OriginProfiles = Default::default();
-            let mut origin_same = [[[false; SPREAD_BUCKETS]; 2]; 2];
+            let mut origin_changed = [[[u64::MAX; SPREAD_BUCKETS]; 2]; 2];
             let prior_origin = index.profiles.get(&origin);
             for buy_idx in 0..2 {
                 let buy = buy_idx == 1;
@@ -2371,15 +2501,35 @@ impl Rewards {
                             let default_accrued = Q::one().sub(&adverse).mul(&retention);
                             curve.push((adverse, retention, default_accrued));
                         }
-                        origin_same[buy_idx][tail_idx][spread_idx] = same_counts
-                            || prior_origin
-                                .is_some_and(|old| old[buy_idx][tail_idx][spread_idx] == curve);
+                        let mask = if same_counts {
+                            0u64
+                        } else if let Some(old_origin) = prior_origin {
+                            let old_curve = &old_origin[buy_idx][tail_idx][spread_idx];
+                            if old_curve.len() == curve.len()
+                                && matches!(u32::try_from(curve.len()), Ok(n) if n < u64::BITS)
+                            {
+                                let mut diff = 0u64;
+                                for (h_idx, (old_pt, new_pt)) in
+                                    old_curve.iter().zip(&curve).enumerate()
+                                {
+                                    if old_pt != new_pt {
+                                        diff |= 1u64 << h_idx;
+                                    }
+                                }
+                                diff
+                            } else {
+                                u64::MAX
+                            }
+                        } else {
+                            u64::MAX
+                        };
+                        origin_changed[buy_idx][tail_idx][spread_idx] = mask;
                         origin_curves[buy_idx][tail_idx][spread_idx] = curve;
                     }
                 }
             }
             profiles.insert(origin.clone(), origin_curves);
-            profile_unchanged.insert(origin, origin_same);
+            profile_changed.insert(origin, origin_changed);
         }
         let score_batch = |batch: &[(usize, Vec<usize>)], _: &mut ()| -> BatchOutcome {
             let mut scoring = Scoring::default();
@@ -2532,19 +2682,31 @@ impl Rewards {
                     let buy_idx = usize::from(buy);
                     let tail_idx = usize::from(tail_price);
                     let spread_idx = spread_bucket(spread);
-                    let same_profile = profile_unchanged
+                    let changed_mask = match profile_changed.get(leg.origin.as_str()) {
+                        Some(masks) => masks[buy_idx][tail_idx][spread_idx],
+                        None => u64::MAX,
+                    };
+                    let curve = &profiles
                         .get(leg.origin.as_str())
-                        .is_some_and(|same| same[buy_idx][tail_idx][spread_idx]);
+                        .ok_or("reward origin missing precomputed confidence curve")?
+                        [buy_idx][tail_idx][spread_idx];
                     let contact = contact_of(leg, menu.at);
                     let same_asset = active
                         .iter()
                         .all(|(p, ..)| p.asset == active[0].0.asset);
                     let retained = previous
                         .filter(|old| {
-                            same_profile
-                                && old.contact == contact
+                            old.contact == contact
                                 && old.reserve == reserve
-                                && old.retains(&rates, &active)
+                                && old.retains_with_delta(
+                                    &rates,
+                                    &active,
+                                    changed_mask,
+                                    &horizons,
+                                    curve,
+                                    &contact,
+                                    &reserve,
+                                )
                         })
                         .map(|old| {
                             let winner = old.winner.clone().map(|mut winner| {
@@ -2558,18 +2720,15 @@ impl Rewards {
                                 winner.release = release;
                                 winner
                             });
-                            (winner, old.winner_programs.clone())
+                            (winner, old.winner_octave, old.winner_programs.clone())
                         });
-                    let (best, winner_programs) = if let Some(retained) = retained {
+                    let (best, winner_octave, winner_programs) = if let Some(retained) = retained {
                         scoring.retained += 1;
                         retained
                     } else {
                         scoring.searches += 1;
-                        let curve = &profiles
-                            .get(leg.origin.as_str())
-                            .ok_or("reward origin missing precomputed confidence curve")?
-                            [buy_idx][tail_idx][spread_idx];
                         let mut best: Option<Horizon> = None;
+                        let mut winner_octave: Option<usize> = None;
                         let mut winner_programs: Vec<usize> = Vec::new();
                         if let [(program, rate, left, credited)] = active.as_slice() {
                             // Single-program fast path: compare horizons by borrowed references
@@ -2630,6 +2789,7 @@ impl Rewards {
                                     (Some(acc), None) => (w_adv.clone(), acc),
                                     (None, _) => (w_adv.clone(), w_def.clone()),
                                 };
+                                winner_octave = Some(w_idx);
                                 winner_programs.push(0);
                                 best = Some(Horizon {
                                     rate: rate.clone(),
@@ -2748,6 +2908,7 @@ impl Rewards {
                                 };
                                 let (w_qual, w_rate, w_asset_idx, w_release) =
                                     subset_cache.swap_remove(w_cache);
+                                winner_octave = Some(w_idx);
                                 winner_programs = w_qual;
                                 best = Some(Horizon {
                                     rate: w_rate,
@@ -2759,7 +2920,7 @@ impl Rewards {
                                 });
                             }
                         }
-                        (best, winner_programs)
+                        (best, winner_octave, winner_programs)
                     };
                     let payout = best.as_ref().map(|winner| {
                         let saved = previous.and_then(|old| old.payout.as_ref())
@@ -2773,7 +2934,7 @@ impl Rewards {
                     let lefts = active.into_iter().map(|(_, _, left, _)| left).collect();
                     scoring.scores.push(Scored {
                         order: order.clone(), tick, levels, rates, payout: payout.clone(),
-                        binding, reserve, contact, lefts, same_asset, winner_programs, winner: best.clone(),
+                        binding, reserve, contact, lefts, same_asset, winner_octave, winner_programs, winner: best.clone(),
                     });
                     let Some(best) = best else {
                         refuse("reward: at its bounded rate the period's end is short of the minimum payout");
@@ -4029,8 +4190,8 @@ mod tests {
         assert!(maintained.scores == cold.scores);
         assert_eq!(kept.laws.len(), exp.laws.len());
 
-        // 2. Adversarial control: mutate counts on the quote's OWN side across all spread tiers so
-        // its cohort retention changes -> maintained must NOT retain and must still match cold!
+        // 2. Mutating ONLY octave 0 (non-winning 1s octave) on the quote's OWN side still retains
+        //    via per-octave delta check when octave 0 does not beat the winning horizon (and matches cold!).
         for spread in [None, Some(0), Some(1), Some(2)] {
             for tail in [false, true] {
                 kinds.insert(
@@ -4045,21 +4206,55 @@ mod tests {
                 );
             }
         }
-        rewards.replace_counts(Arc::new(kinds)).unwrap();
+        rewards.replace_counts(Arc::new(kinds.clone())).unwrap();
         let wall3 = 4 * NS_PER_SECOND;
         let edit3 = AdmissionDelta {
             parent: Some(2), revision: 3, len: scoped.menus.len(), changed: Default::default(),
         };
         let snap3 = crate::outcome::menu::PricingSnapshot::cold(
-            &view, bankroll, view::Stamp { wall_ns: wall3, monotonic_ns: wall3 },
+            &view, Arc::clone(&bankroll), view::Stamp { wall_ns: wall3, monotonic_ns: wall3 },
         ).unwrap();
-        let (recomp, recomp_ref) = rewards.laws(&snap3, &scoped, &Default::default(), &Q::from_u64(wall3), &edit3, &mut maintained).unwrap();
+        let (delta_kept, delta_ref) = rewards.laws(&snap3, &scoped, &Default::default(), &Q::from_u64(wall3), &edit3, &mut maintained).unwrap();
         let mut cold3 = RewardIndex::default();
         let (exp3, exp3_ref) = rewards.laws(&snap3, &scoped, &Default::default(), &Q::from_u64(wall3), &edit3, &mut cold3).unwrap();
-        assert_eq!(recomp_ref, exp3_ref);
-        assert_eq!(maintained.retained_searches, 0, "own-profile change must invalidate retained horizon");
+        assert_eq!(delta_ref, exp3_ref);
+        assert!(maintained.retained_searches > 0, "non-winning octave-0 tick must retain via per-octave delta");
         assert!(maintained.scores == cold3.scores);
-        assert_eq!(recomp.laws.len(), exp3.laws.len());
+        assert_eq!(delta_kept.laws.len(), exp3.laws.len());
+
+        // 3. Adversarial control: mutate ALL octaves (including the winning octave) on the quote's
+        //    own side -> must invalidate (`retained_searches == 0`) and match cold bit-for-bit!
+        for octave in 0u32..14 {
+            for spread in [None, Some(0), Some(1), Some(2)] {
+                for tail in [false, true] {
+                    kinds.insert(
+                        Kind {
+                            origin: leg.origin.clone(),
+                            buy: quote_buy,
+                            octave,
+                            tail_price: tail,
+                            spread_tier: spread,
+                        },
+                        Count { first: 3, windows: 400, filled: 20, retained: 370 * u128::from(GRID) },
+                    );
+                }
+            }
+        }
+        rewards.replace_counts(Arc::new(kinds)).unwrap();
+        let wall4 = 5 * NS_PER_SECOND;
+        let edit4 = AdmissionDelta {
+            parent: Some(3), revision: 4, len: scoped.menus.len(), changed: Default::default(),
+        };
+        let snap4 = crate::outcome::menu::PricingSnapshot::cold(
+            &view, bankroll, view::Stamp { wall_ns: wall4, monotonic_ns: wall4 },
+        ).unwrap();
+        let (recomp, recomp_ref) = rewards.laws(&snap4, &scoped, &Default::default(), &Q::from_u64(wall4), &edit4, &mut maintained).unwrap();
+        let mut cold4 = RewardIndex::default();
+        let (exp4, exp4_ref) = rewards.laws(&snap4, &scoped, &Default::default(), &Q::from_u64(wall4), &edit4, &mut cold4).unwrap();
+        assert_eq!(recomp_ref, exp4_ref);
+        assert_eq!(maintained.retained_searches, 0, "winning-octave change must invalidate retained horizon");
+        assert!(maintained.scores == cold4.scores);
+        assert_eq!(recomp.laws.len(), exp4.laws.len());
     }
 
     #[test]

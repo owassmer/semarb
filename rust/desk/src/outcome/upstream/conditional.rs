@@ -1,13 +1,13 @@
 //! Price one stream publication over its entire normalized guard interval.
 //! The pre-armed model uses the fixing alone. It never inherits a spot or
 //! option observation that could move independently before exercise.
-use super::{grid_q, marginal_grid_with_atoms, Group, Joint, Law, GRID};
+use super::{grid_q_cached, marginal_grid_with_atoms, Group, Joint, Law, GRID};
 use crate::outcome::{
     credal::CredalSet,
     observation::{ConditionalLaw, Fixings, Refusal, Series},
 };
 use exact::num::Q;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use view::{Key, QuoteGuard, Stamp};
 
 type Claim = (String, Key);
@@ -104,6 +104,7 @@ impl Joint {
             }
         }
         let mut result = Vec::new();
+        let mut q_cache = HashMap::<u64, Q>::new();
         for stream in streams.into_values() {
             let Some(next) = stream.next else { continue };
             let claims: Vec<Claim> = stream.affected.into_iter().collect();
@@ -112,7 +113,7 @@ impl Joint {
                 let high = guard.high.as_ref();
                 let mut laws = Vec::new();
                 for group in &stream.groups {
-                    if let Err(why) = group.reprice(low, high, &mut laws) {
+                    if let Err(why) = group.reprice(low, high, &mut laws, &mut q_cache) {
                         refuse(why);
                     }
                 }
@@ -136,6 +137,7 @@ impl Group {
         low: Option<&Q>,
         high: Option<&Q>,
         laws: &mut Vec<Law>,
+        q_cache: &mut HashMap<u64, Q>,
     ) -> Result<(), Refusal> {
         let forecast = self.calibrated.triggered(low, high)?;
         let mut priced = Vec::new();
@@ -149,8 +151,8 @@ impl Group {
                 if lower == 0 && upper == GRID {
                     continue;
                 }
-                let lo = grid_q(lower);
-                let hi = grid_q(upper);
+                let lo = grid_q_cached(lower, q_cache);
+                let hi = grid_q_cached(upper, q_cache);
                 for at in targets {
                     priced.push(Law::World {
                         at: std::sync::Arc::clone(at),
@@ -161,7 +163,7 @@ impl Group {
             }
         }
         if self.readings.len() > 1 {
-            self.push_forward(&forecast, &mut priced)?;
+            self.push_forward(&forecast, &mut priced, q_cache)?;
         }
         laws.extend(priced);
         Ok(())

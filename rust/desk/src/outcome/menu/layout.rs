@@ -164,47 +164,8 @@ impl Layout {
         extra: Extra,
         prior: Option<Arc<Incidence>>,
     ) -> Self {
-        let mut components =
-            Components::new(markets.len() + extra.holdings.len() + extra.working.len());
-        let mut claims = BTreeMap::new();
-        let mut by_asset = BTreeMap::new();
-        let mut accounts = BTreeMap::new();
-        let exposed = !extra.holdings.is_empty() || !extra.working.is_empty();
-        for (i, book) in markets.iter().enumerate() {
-            if exposed {
-                accounts.insert(
-                    (book.origin.clone(), book.account.clone(), book.key.clone()),
-                    i,
-                );
-            }
-            if book.settlement.is_some() {
-                components.union(i, *claims.entry(book.key.clone()).or_insert(i));
-            }
-            for asset in assets(&book.venue, &extra.numeraire) {
-                components.union(i, *by_asset.entry(asset).or_insert(i));
-            }
-        }
-        let mut next = markets.len();
-        let mut attach = |key: &AccountKey, claim: bool| {
-            if let Some(&i) = accounts.get(key) {
-                return i;
-            }
-            let i = next;
-            next += 1;
-            if claim {
-                components.union(i, *claims.entry(key.2.clone()).or_insert(i));
-            }
-            i
-        };
-        let held: Vec<_> = extra.holdings.iter().map(|key| attach(key, true)).collect();
-        let working: Vec<_> = extra
-            .working
-            .iter()
-            .map(|(key, claim)| attach(key, *claim))
-            .collect();
-
-        // Only certified row relations merge worlds. Functional combinations
-        // and credal dependence remain factored in the joint problem.
+        let total_nodes = markets.len() + extra.holdings.len() + extra.working.len();
+        let mut components = Components::new(total_nodes);
         let factors = if let Some(factors) = prior {
             factors
         } else {
@@ -216,39 +177,112 @@ impl Layout {
             }
             Arc::new(factors)
         };
-        // Union always takes the least native coordinate as root, so
-        // visiting in claim order produces the same ordered components.
-        let mut first = BTreeMap::new();
-        for (key, &node) in &claims {
-            for &(index, _) in factors.get(key).into_iter().flatten() {
-                if matches!(lowered.factors[index].allowed, Allowed::Rows(_)) {
-                    components.union(node, *first.entry(index).or_insert(node));
+        let (held, working) = {
+            let mut claims: std::collections::HashMap<&Key, usize> =
+                std::collections::HashMap::with_capacity(markets.len());
+            let mut by_asset: std::collections::HashMap<Key, usize> =
+                std::collections::HashMap::new();
+            let mut exposed_keys: std::collections::HashSet<(&str, &str, &Key)> =
+                std::collections::HashSet::with_capacity(
+                    extra.holdings.len() + extra.working.len(),
+                );
+            for key in &extra.holdings {
+                exposed_keys.insert((key.0.as_str(), key.1.as_str(), &key.2));
+            }
+            for (key, _) in &extra.working {
+                exposed_keys.insert((key.0.as_str(), key.1.as_str(), &key.2));
+            }
+            let mut accounts: std::collections::HashMap<(&str, &str, &Key), usize> =
+                std::collections::HashMap::with_capacity(exposed_keys.len());
+            let exposed = !exposed_keys.is_empty();
+            for (i, book) in markets.iter().enumerate() {
+                if exposed {
+                    let ak = (book.origin.as_str(), book.account.as_str(), &book.key);
+                    if exposed_keys.contains(&ak) {
+                        accounts.insert(ak, i);
+                    }
+                }
+                if book.settlement.is_some() {
+                    components.union(i, *claims.entry(&book.key).or_insert(i));
+                }
+                for asset in assets(&book.venue, &extra.numeraire) {
+                    components.union(i, *by_asset.entry(asset).or_insert(i));
                 }
             }
-        }
-        let mut groups = BTreeMap::<usize, Job>::new();
+            let mut next = markets.len();
+            let mut held = Vec::with_capacity(extra.holdings.len());
+            for key in &extra.holdings {
+                let node = match accounts.get(&(key.0.as_str(), key.1.as_str(), &key.2)) {
+                    Some(&i) => i,
+                    None => {
+                        let i = next;
+                        next += 1;
+                        components.union(i, *claims.entry(&key.2).or_insert(i));
+                        i
+                    }
+                };
+                held.push(node);
+            }
+            let mut working = Vec::with_capacity(extra.working.len());
+            for (key, claim) in &extra.working {
+                let node = match accounts.get(&(key.0.as_str(), key.1.as_str(), &key.2)) {
+                    Some(&i) => i,
+                    None => {
+                        let i = next;
+                        next += 1;
+                        if *claim {
+                            components.union(i, *claims.entry(&key.2).or_insert(i));
+                        }
+                        i
+                    }
+                };
+                working.push(node);
+            }
+
+            // Union always takes the least native coordinate as root, so
+            // connected components are invariant to visit order.
+            if !factors.is_empty() {
+                let mut first = std::collections::HashMap::new();
+                for (&key, &node) in &claims {
+                    for &(index, _) in factors.get(key).into_iter().flatten() {
+                        if matches!(lowered.factors[index].allowed, Allowed::Rows(_)) {
+                            components.union(node, *first.entry(index).or_insert(node));
+                        }
+                    }
+                }
+            }
+            (held, working)
+        };
+        let mut root_to_job = vec![usize::MAX; total_nodes];
+        let mut jobs: Vec<Job> = Vec::with_capacity(markets.len());
+        let mut job_slot = |root: usize, jobs: &mut Vec<Job>| -> usize {
+            let slot = root_to_job[root];
+            if slot != usize::MAX {
+                slot
+            } else {
+                let idx = jobs.len();
+                root_to_job[root] = idx;
+                jobs.push(Job::default());
+                idx
+            }
+        };
         for i in 0..markets.len() {
-            groups.entry(components.find(i)).or_default().books.push(i);
+            let slot = job_slot(components.find(i), &mut jobs);
+            jobs[slot].books.push(i);
         }
         for (position, node) in held.into_iter().enumerate() {
-            groups
-                .entry(components.find(node))
-                .or_default()
-                .holdings
-                .push(position);
+            let slot = job_slot(components.find(node), &mut jobs);
+            jobs[slot].holdings.push(position);
         }
         for (position, node) in working.into_iter().enumerate() {
-            groups
-                .entry(components.find(node))
-                .or_default()
-                .working
-                .push(position);
+            let slot = job_slot(components.find(node), &mut jobs);
+            jobs[slot].working.push(position);
         }
         Self {
             public: markets.generation.clone(),
             relation,
             extra,
-            jobs: groups.into_values().collect(),
+            jobs,
             factors,
         }
     }

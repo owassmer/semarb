@@ -524,6 +524,23 @@ pub(super) fn grid_q(n: u64) -> Q {
     )
 }
 
+/// Exact rational for `n / 2^60` reusing prior `PosQ::of` reductions across repeated error/tail
+/// grid values (`error`, `GRID - error`) within a forecast pass.
+pub(super) fn grid_q_cached(n: u64, cache: &mut std::collections::HashMap<u64, Q>) -> Q {
+    if n == 0 {
+        return Q::zero();
+    }
+    if n >= GRID {
+        return Q::one();
+    }
+    if let Some(q) = cache.get(&n) {
+        return q.clone();
+    }
+    let q = grid_q(n);
+    cache.insert(n, q.clone());
+    q
+}
+
 /// `p` as an exact rational at or below it, on the grid, within `[0, 1]`.
 pub fn down(p: f64) -> Q {
     grid_q(down_grid(p))

@@ -735,6 +735,7 @@ impl State {
             }
         }
         stream.joint.replace(series, &programs, edits);
+        let mut q_cache = std::collections::HashMap::new();
         for program in programs {
             let id = SegmentId::Joint(series.clone(), program.clone());
             if !stream.programs.contains_key(&program) {
@@ -742,7 +743,10 @@ impl State {
                 continue;
             }
             let mut output = Block::default();
-            if let Err(why) = stream.joint.group_laws(&program, series, &mut output.laws) {
+            if let Err(why) = stream
+                .joint
+                .group_laws(&program, series, &mut output.laws, &mut q_cache)
+            {
                 output.refuse(why);
             }
             updates.insert(id, Some(output));

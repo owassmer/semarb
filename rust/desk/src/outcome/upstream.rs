@@ -8,11 +8,11 @@ pub use lognormal::Lognormal;
 
 use super::{
     credal::{At, Law},
-    observation::{grid_q, up_grid, Calibrated, ClaimRegions, Program, Refusal, Series, GRID},
+    observation::{grid_q, grid_q_cached, up_grid, Calibrated, ClaimRegions, Program, Refusal, Series, GRID},
     Resolution,
 };
 use exact::num::{Cmp, Q};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 use view::{encoding::Encoded, Key};
 
@@ -405,10 +405,11 @@ impl Joint {
         program: &Program,
         series: &Series,
         laws: &mut Vec<Law>,
+        q_cache: &mut HashMap<u64, Q>,
     ) -> Result<(), Refusal> {
         if let Some(group) = self.0.get(&(series.clone(), program.clone())) {
             if group.readings.len() > 1 {
-                group.push_forward(&group.calibrated, laws)?;
+                group.push_forward(&group.calibrated, laws, q_cache)?;
             }
         }
         Ok(())
@@ -416,9 +417,10 @@ impl Joint {
 
     #[cfg(test)]
     pub(super) fn extend(self, laws: &mut Vec<Law>, mut refuse: impl FnMut(&str)) {
+        let mut q_cache = HashMap::new();
         for group in self.0.into_values() {
             if group.readings.len() > 1 {
-                if let Err(why) = group.push_forward(&group.calibrated, laws) {
+                if let Err(why) = group.push_forward(&group.calibrated, laws, &mut q_cache) {
                     refuse(why);
                 }
             }
@@ -435,7 +437,12 @@ fn order(a: &Q, b: &Q) -> std::cmp::Ordering {
 }
 
 impl Group {
-    fn push_forward(&self, calibrated: &Calibrated, laws: &mut Vec<Law>) -> Result<(), Refusal> {
+    fn push_forward(
+        &self,
+        calibrated: &Calibrated,
+        laws: &mut Vec<Law>,
+        q_cache: &mut HashMap<u64, Q>,
+    ) -> Result<(), Refusal> {
         let full = u128::from(GRID);
         let common = u128::from(up_grid(calibrated.measurement()));
         let error = self
@@ -473,8 +480,8 @@ impl Group {
                 if lower > 0 || upper < GRID {
                     laws.push(Law::World {
                         at: atom.at.clone(),
-                        lower: grid_q(lower),
-                        upper: grid_q(upper),
+                        lower: grid_q_cached(lower, q_cache),
+                        upper: grid_q_cached(upper, q_cache),
                     });
                 }
             }
@@ -509,8 +516,8 @@ impl Group {
             if lower > 0 || upper < GRID {
                 laws.push(Law::World {
                     at: atom.at.clone(),
-                    lower: grid_q(lower),
-                    upper: grid_q(upper),
+                    lower: grid_q_cached(lower, q_cache),
+                    upper: grid_q_cached(upper, q_cache),
                 });
             }
         }
