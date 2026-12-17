@@ -7,8 +7,8 @@
 //! emitting compact periodic `capture:runtime/latency` receipts carrying exact `p50`, `p99`,
 //! `p99.9`, `max`, and `count` without taking a lock or allocating on the hot path.
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{json, Value};
@@ -153,6 +153,10 @@ pub struct LatencyRegistry {
     series: RwLock<BTreeMap<String, BTreeMap<String, Arc<LatencySeries>>>>,
     /// The connections capture holds whose route is observed at each report.
     watched: Mutex<BTreeMap<u64, Watched>>,
+    /// Origins that have already emitted at least one measured `tcp_rtt` sample.
+    reported_origins: Mutex<BTreeSet<String>>,
+    /// Set whenever an origin connects whose `tcp_rtt` has not yet been reported.
+    pending_initial_route: AtomicBool,
     next_watch: AtomicU64,
 }
 
@@ -227,31 +231,61 @@ impl LatencyRegistry {
                 socket,
             },
         );
+        let unseen = !self
+            .reported_origins
+            .lock()
+            .expect("reported route origins")
+            .contains(origin);
+        if unseen {
+            self.pending_initial_route.store(true, Ordering::Release);
+        }
         RouteWatch {
             registry: Arc::clone(self),
             id,
         }
     }
 
+    /// True when at least one watched origin has not yet emitted an initial `tcp_rtt` report.
+    pub fn has_pending_initial_route(&self) -> bool {
+        self.pending_initial_route.load(Ordering::Acquire)
+    }
+
     /// One row per watched connection the kernel states a round trip for, as of now.
     fn sample_routes(&self) -> Vec<Value> {
         let mut rows = Vec::new();
         #[cfg(target_os = "linux")]
-        for watched in self.watched.lock().expect("watched routes").values() {
-            // A connection that closed since it was watched has no round trip to state.
-            if let Ok(seen) = wire::tcp::round_trip(&watched.socket) {
-                rows.push(json!({
-                    "kind": "tcp_rtt",
-                    "origin": watched.origin,
-                    "endpoint": watched.endpoint,
-                    "stream_id": watched.stream_id,
-                    "kernel_stamps": watched.kernel_stamps,
-                    "sampled_ns": tape::clock::now().monotonic_ns,
-                    "rtt_ns": seen.smoothed_ns,
-                    "rttvar_ns": seen.variation_ns,
-                    "min_rtt_ns": seen.least_ns,
-                }));
+        {
+            let watched = self.watched.lock().expect("watched routes");
+            let mut reported = self
+                .reported_origins
+                .lock()
+                .expect("reported route origins");
+            for entry in watched.values() {
+                // A connection that closed since it was watched has no round trip to state.
+                if let Ok(seen) = wire::tcp::round_trip(&entry.socket) {
+                    reported.insert(entry.origin.clone());
+                    rows.push(json!({
+                        "kind": "tcp_rtt",
+                        "origin": entry.origin,
+                        "endpoint": entry.endpoint,
+                        "stream_id": entry.stream_id,
+                        "kernel_stamps": entry.kernel_stamps,
+                        "sampled_ns": tape::clock::now().monotonic_ns,
+                        "rtt_ns": seen.smoothed_ns,
+                        "rttvar_ns": seen.variation_ns,
+                        "min_rtt_ns": seen.least_ns,
+                    }));
+                }
             }
+            let still_unreported = watched
+                .values()
+                .any(|entry| !reported.contains(&entry.origin));
+            self.pending_initial_route
+                .store(still_unreported, Ordering::Release);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.pending_initial_route.store(false, Ordering::Release);
         }
         rows
     }
@@ -376,5 +410,78 @@ mod tests {
         assert_eq!(max, 5_000_000);
         assert!((50_000..=54_000).contains(&p999), "p999={p999} must resolve 50us within 6.25%");
         assert!(reg.drain_report_json().is_none(), "second drain must be empty");
+    }
+
+    #[test]
+    fn watched_origin_flags_immediate_route_report_and_clears_after_first_emission() {
+        let reg = Arc::new(LatencyRegistry::new());
+        assert!(!reg.has_pending_initial_route());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let stream_a = std::net::TcpStream::connect(addr).expect("connect a");
+        let _peer_a = listener.accept().expect("accept a");
+        let _watch_a = reg.watch(
+            "kalshi",
+            "api.elections.kalshi.com",
+            Some(1),
+            true,
+            ShutdownHandle::of(&stream_a).expect("handle a"),
+        );
+        assert!(
+            reg.has_pending_initial_route(),
+            "first watched connection for an origin must request immediate runtime/latency emission"
+        );
+
+        let report = reg.drain_report_json();
+        #[cfg(target_os = "linux")]
+        {
+            let bytes = report.expect("linux loopback socket reports tcp_rtt immediately");
+            let val: Value = serde_json::from_slice(&bytes).expect("valid json");
+            let routes = val["routes"].as_array().expect("routes array");
+            assert!(
+                routes.iter().any(|r| r["kind"] == "tcp_rtt" && r["origin"] == "kalshi"),
+                "expected tcp_rtt row for kalshi: {val}"
+            );
+            assert!(
+                !reg.has_pending_initial_route(),
+                "pending flag clears once every watched origin has reported tcp_rtt"
+            );
+
+            // Second socket for the same already-reported origin must not re-trigger an initial burst.
+            let stream_a2 = std::net::TcpStream::connect(addr).expect("connect a2");
+            let _peer_a2 = listener.accept().expect("accept a2");
+            let _watch_a2 = reg.watch(
+                "kalshi",
+                "api.elections.kalshi.com",
+                Some(2),
+                true,
+                ShutdownHandle::of(&stream_a2).expect("handle a2"),
+            );
+            assert!(
+                !reg.has_pending_initial_route(),
+                "already-reported origin must not re-trigger initial burst"
+            );
+
+            // A new unseen origin connecting later must immediately re-arm the trigger.
+            let stream_b = std::net::TcpStream::connect(addr).expect("connect b");
+            let _peer_b = listener.accept().expect("accept b");
+            let _watch_b = reg.watch(
+                "polymarket-us",
+                "api.polymarket.us",
+                Some(3),
+                true,
+                ShutdownHandle::of(&stream_b).expect("handle b"),
+            );
+            assert!(
+                reg.has_pending_initial_route(),
+                "newly connected origin must trigger immediate runtime/latency emission"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = report;
+            assert!(!reg.has_pending_initial_route());
+        }
     }
 }

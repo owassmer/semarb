@@ -208,11 +208,65 @@ impl Demand {
     }
 }
 
+/// Shared per-origin startup barrier: holds child market lookups and WebSocket streams until
+/// the origin's leading prerequisite endpoints (fee schedules, series definitions, account fee
+/// tiers) finish their first pass on cycle 0, so incoming books never arrive before governing
+/// venue/account terms exist on the tape.
+#[derive(Default)]
+pub(crate) struct BootstrapGate {
+    waiting: Mutex<bool>,
+    ready: std::sync::Condvar,
+}
+
+impl BootstrapGate {
+    pub(crate) fn arm(&self) {
+        *self.waiting.lock().expect("bootstrap gate") = true;
+    }
+
+    pub(crate) fn release(&self) {
+        let mut waiting = self.waiting.lock().expect("bootstrap gate");
+        if *waiting {
+            *waiting = false;
+            self.ready.notify_all();
+        }
+    }
+
+    pub(crate) fn wake(&self) {
+        drop(self.waiting.lock().expect("bootstrap gate"));
+        self.ready.notify_all();
+    }
+
+    pub(crate) fn wait(&self, stop: &crate::StopSignal) {
+        let mut waiting = self.waiting.lock().expect("bootstrap gate");
+        while *waiting && !stop.is_stopped() {
+            waiting = self.ready.wait(waiting).expect("bootstrap gate wait");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_waiting(&self) -> bool {
+        *self.waiting.lock().expect("bootstrap gate")
+    }
+}
+
+/// RAII release handle held by the origin's `live` REST lane until its leading prerequisite
+/// pass completes (or the thread stops), guaranteeing sibling lanes can never deadlock.
+pub(crate) struct BootstrapGuard {
+    gate: Arc<BootstrapGate>,
+}
+
+impl Drop for BootstrapGuard {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
 #[derive(Default)]
 pub struct SymbolBus {
     /// Streams that subscribe a different coordinate of the same REST pages
     /// own independent symbol sets, wakeups and slot assignments.
     projections: BTreeMap<usize, Arc<SymbolBus>>,
+    bootstrap: Arc<BootstrapGate>,
     catalog: RwLock<Catalog>,
     lookups: BTreeMap<String, view::terms::LifecycleQuery>,
     linked: Vec<view::RestEndpointSpec>,
@@ -247,16 +301,45 @@ impl SymbolBus {
                 Some((ep.channel.clone(), lookup.clone()))
             })
             .collect();
+        let bootstrap = Arc::new(BootstrapGate::default());
         let projections = manifest.ws_streams.iter().enumerate()
             .filter(|(_, stream)| stream.symbol_source.is_some())
-            .map(|(index, _)| (index, Arc::new(Self::new())))
+            .map(|(index, _)| {
+                (
+                    index,
+                    Arc::new(Self {
+                        bootstrap: Arc::clone(&bootstrap),
+                        ..Self::default()
+                    }),
+                )
+            })
             .collect();
         Self {
             projections,
+            bootstrap,
             lookups,
             linked: manifest.rest_endpoints.iter().filter(|ep| super::linked(ep)).cloned().collect(),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn arm_bootstrap(&self) {
+        self.bootstrap.arm();
+    }
+
+    pub(crate) fn bootstrap_guard(&self) -> BootstrapGuard {
+        BootstrapGuard {
+            gate: Arc::clone(&self.bootstrap),
+        }
+    }
+
+    pub(crate) fn wait_bootstrap(&self, stop: &crate::StopSignal) {
+        self.bootstrap.wait(stop);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bootstrap_waiting(&self) -> bool {
+        self.bootstrap.is_waiting()
     }
 
     pub(crate) fn linked_endpoints(&self) -> &[view::RestEndpointSpec] {
@@ -273,6 +356,7 @@ impl SymbolBus {
                 bus.page_ready.notify_all();
                 drop(bus.nominations.lock().expect("lifecycle requests"));
                 bus.nominated.notify_all();
+                bus.bootstrap.wake();
             }
         });
     }
@@ -922,5 +1006,47 @@ mod tests {
         deliver(&bus, &mut state, &[closed]);
         bus.take_nominations(&mut nominated);
         assert!(!nominated.contains_key(&parent_ticker));
+    }
+
+    #[test]
+    fn bootstrap_gate_holds_sibling_streams_until_guard_drops_or_stop_fires() {
+        let bus = Arc::new(SymbolBus::new());
+        assert!(!bus.bootstrap_waiting());
+        bus.arm_bootstrap();
+        assert!(bus.bootstrap_waiting());
+        let guard = bus.bootstrap_guard();
+
+        let waiter_bus = Arc::clone(&bus);
+        let stop = crate::StopSignal::new();
+        let waiter_stop = stop.clone();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released_flag = Arc::clone(&released);
+        let handle = std::thread::spawn(move || {
+            waiter_bus.wait_bootstrap(&waiter_stop);
+            released_flag.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        // Must stay blocked while the prerequisite guard is held.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!released.load(std::sync::atomic::Ordering::Acquire));
+
+        // Dropping the RAII guard releases all waiters cleanly.
+        drop(guard);
+        handle.join().expect("waiter exits on guard drop");
+        assert!(released.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!bus.bootstrap_waiting());
+
+        // Adversarial: stopping while prerequisites are still held must wake waiters without deadlock.
+        let stop2 = crate::StopSignal::new();
+        let bus2 = Arc::new(SymbolBus::new());
+        bus2.wake_on_stop(&stop2);
+        bus2.arm_bootstrap();
+        let _held = bus2.bootstrap_guard();
+        let b2 = Arc::clone(&bus2);
+        let s2 = stop2.clone();
+        let h2 = std::thread::spawn(move || b2.wait_bootstrap(&s2));
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        stop2.trigger("shutdown_during_bootstrap");
+        h2.join().expect("waiter wakes on stop signal");
     }
 }

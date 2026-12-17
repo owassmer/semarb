@@ -47,6 +47,7 @@
     "rest/historical_markets": "kalshi.markets_or_events",
     "rest/historical_markets_archive": "kalshi.markets_or_events",
     "rest/events": "kalshi.markets_or_events",
+    "rest/parent_events": "kalshi.markets_or_events",
     "rest/events_open": "kalshi.markets_or_events",
     "rest/events_unopened": "kalshi.markets_or_events",
     "rest/events_closed": "kalshi.markets_or_events",
@@ -102,6 +103,7 @@
       "rest/historical_markets": "catalog",
       "rest/historical_markets_archive": "catalog",
       "rest/events": "catalog",
+      "rest/parent_events": "catalog",
       "rest/events_open": "catalog",
       "rest/events_unopened": "catalog",
       "rest/events_closed": "catalog",
@@ -134,6 +136,7 @@
       "rest/dlp_programs",
       "rest/event_fee_changes",
       "rest/events",
+      "rest/parent_events",
       "rest/events_closed",
       "rest/events_open",
       "rest/events_settled",
@@ -1878,6 +1881,43 @@
             "live_rate_limit_divisor": 10
           },
           {
+            "channel": "rest/series",
+            "path": "/trade-api/v2/series?include_product_metadata=true",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 10,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/series_fee_changes",
+            "path": "/trade-api/v2/series/fee_changes?show_historical=true",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "every_n_cycles": 20,
+            "phase_offset": 0,
+            "dedup_unchanged": true
+          },
+          {
+            "channel": "rest/event_fee_changes",
+            "path": "/trade-api/v2/events/fee_changes",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_complete": false },
+            "every_n_cycles": 20,
+            "phase_offset": 0,
+            "dedup_unchanged": true
+          },
+          {
             "channel": "rest/balance",
             "path": "/trade-api/v2/portfolio/balance",
             "host_kind": "primary",
@@ -1937,19 +1977,6 @@
             "pagination": { "kind": "single" },
             "every_n_cycles": 1,
             "phase_offset": 0
-          },
-          {
-            "channel": "rest/series",
-            "path": "/trade-api/v2/series?include_product_metadata=true",
-            "host_kind": "primary",
-            "require_auth": false,
-            "auth_only": false,
-            "priority": "live_discovery",
-            "pagination": { "kind": "single" },
-            "every_n_cycles": 10,
-            "phase_offset": 0,
-            "extract_governing_urls": true,
-            "dedup_unchanged": true
           },
           {
             "channel": "rest/incentives_active",
@@ -2264,6 +2291,29 @@
             "phase_offset": 0
           },
           {
+            "channel": "rest/parent_events",
+            "path": "/trade-api/v2/events?with_nested_markets=false",
+            "host_kind": "primary",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "key_query": {
+              "parameter": "tickers",
+              "batch_size": 50,
+              "inputs": [
+                { "channel": "rest/program_markets", "array": "markets", "fields": ["event_ticker"] },
+                { "channel": "rest/markets", "array": "markets", "fields": ["event_ticker"] },
+                { "channel": "rest/account_markets", "array": "markets", "fields": ["event_ticker"] },
+                { "channel": "rest/historical_markets", "array": "markets", "fields": ["event_ticker"] }
+              ]
+            },
+            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": false, "stamp_complete": false },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "extract_governing_urls": true,
+            "dedup_unchanged": true
+          },
+          {
             "channel": "rest/incentives",
             "path": "/trade-api/v2/incentive_programs?status=all",
             "host_kind": "primary",
@@ -2295,30 +2345,6 @@
             "auth_only": false,
             "priority": "history_backfill",
             "pagination": { "kind": "single" },
-            "every_n_cycles": 20,
-            "phase_offset": 0,
-            "dedup_unchanged": true
-          },
-          {
-            "channel": "rest/series_fee_changes",
-            "path": "/trade-api/v2/series/fee_changes?show_historical=true",
-            "host_kind": "primary",
-            "require_auth": false,
-            "auth_only": false,
-            "priority": "live_discovery",
-            "pagination": { "kind": "single" },
-            "every_n_cycles": 20,
-            "phase_offset": 0,
-            "dedup_unchanged": true
-          },
-          {
-            "channel": "rest/event_fee_changes",
-            "path": "/trade-api/v2/events/fee_changes",
-            "host_kind": "primary",
-            "require_auth": false,
-            "auth_only": false,
-            "priority": "live_discovery",
-            "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 200, "full_walk_once": true, "stamp_complete": false },
             "every_n_cycles": 20,
             "phase_offset": 0,
             "dedup_unchanged": true

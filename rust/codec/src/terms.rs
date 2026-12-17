@@ -2650,10 +2650,18 @@ fn parse_feed_manifest(
                     let source = input["channel"].as_str().ok_or_else(invalid)?;
                     let array = input["array"].as_str().ok_or_else(invalid)?;
                     let fields = parse_str_array(origin, "fields", input.get("fields"))?;
-                    if !rest_endpoints.iter().any(|p| p.channel == source
-                        && every_n_cycles.is_multiple_of(p.every_n_cycles)
-                        && phase_offset % p.every_n_cycles == p.phase_offset % p.every_n_cycles)
-                        || array.is_empty() || fields.is_empty() || fields.iter().any(String::is_empty)
+                    if !rest_endpoints.iter().any(|p| {
+                        p.channel == source
+                            && ((every_n_cycles.is_multiple_of(p.every_n_cycles)
+                                && phase_offset % p.every_n_cycles
+                                    == p.phase_offset % p.every_n_cycles)
+                                || (p.every_n_cycles.is_multiple_of(every_n_cycles)
+                                    && p.phase_offset % every_n_cycles
+                                        == phase_offset % every_n_cycles))
+                    })
+                        || array.is_empty()
+                        || fields.is_empty()
+                        || fields.iter().any(String::is_empty)
                     {
                         return Err(invalid());
                     }
@@ -3722,5 +3730,48 @@ mod composite_fee_tests {
             ]
         });
         assert!(parse_rule("coinbase", &nested).is_err());
+    }
+
+    #[test]
+    fn linked_key_query_accepts_parent_multiple_and_rejects_misaligned_cycles() {
+        let manifest_with = |child_every: u64| {
+            json!({
+                "kind": "feed_manifest",
+                "rest_host": "api.example.com",
+                "poll_interval_secs": 30,
+                "rest_endpoints": [
+                    {
+                        "channel": "rest/slow_parent",
+                        "path": "/v1/parent",
+                        "priority": "history_backfill",
+                        "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_complete": false },
+                        "every_n_cycles": 20,
+                        "phase_offset": 0
+                    },
+                    {
+                        "channel": "rest/child_lookup",
+                        "path": "/v1/child",
+                        "priority": "live_discovery",
+                        "key_query": {
+                            "parameter": "ids",
+                            "batch_size": 50,
+                            "inputs": [
+                                { "channel": "rest/slow_parent", "array": "items", "fields": ["parent_id"] }
+                            ]
+                        },
+                        "pagination": { "kind": "cursor", "cursor_param": "cursor", "cursor_field": "cursor", "limit": 100, "full_walk_once": false, "stamp_complete": false },
+                        "every_n_cycles": child_every,
+                        "phase_offset": 0
+                    }
+                ],
+                "ws_streams": []
+            })
+        };
+        // Positive: every-cycle child (1) runs on every cycle of a 20-cycle parent.
+        assert!(parse_rule("example", &manifest_with(1)).is_ok());
+        // Positive: 40-cycle child aligns with every second run of a 20-cycle parent.
+        assert!(parse_rule("example", &manifest_with(40)).is_ok());
+        // Adversarial: 3-cycle child does not divide or multiply 20-cycle parent.
+        assert!(parse_rule("example", &manifest_with(3)).is_err());
     }
 }

@@ -1199,6 +1199,7 @@ fn run_with(
             stream_id: u64,
             manifest: FeedManifestSpec,
             symbol_bus: Arc<feeds::SymbolBus>,
+            bootstrap_prerequisites: usize,
         },
         Brokerage {
             origin: String,
@@ -1350,12 +1351,19 @@ fn run_with(
         }
         keeper_eps.sort_by_key(|(i,_)|*i);
         let ordered=keeper_eps.into_iter().map(|(_,ep)|ep).collect();
-        for (lane_name, lane_eps) in [
-            ("live", live_eps),
-            ("backfill", backfill_eps),
-            ("keeper", ordered),
-            ("lifecycle", lifecycle_eps),
-            ("linked", symbol_bus.linked_endpoints().to_vec()),
+        // Leading single-shot metadata/fee/account-tier endpoints on the `live` lane complete
+        // before sibling WS book streams and child market lookups start so books never enter
+        // `decide` ahead of their governing fee schedules or account tiers.
+        let live_prerequisites = feeds::leading_prerequisite_count(&live_eps);
+        if live_prerequisites > 0 {
+            symbol_bus.arm_bootstrap();
+        }
+        for (lane_name, lane_eps, bootstrap_prerequisites) in [
+            ("live", live_eps, live_prerequisites),
+            ("backfill", backfill_eps, 0),
+            ("keeper", ordered, 0),
+            ("lifecycle", lifecycle_eps, 0),
+            ("linked", symbol_bus.linked_endpoints().to_vec(), 0),
         ] {
             if lane_eps.is_empty() {
                 continue;
@@ -1377,6 +1385,7 @@ fn run_with(
                 stream_id: rest_stream,
                 manifest: lane_mf,
                 symbol_bus: Arc::clone(&symbol_bus),
+                bootstrap_prerequisites,
             });
         }
 
@@ -1627,6 +1636,7 @@ fn run_with(
                 stream_id,
                 manifest,
                 symbol_bus,
+                bootstrap_prerequisites,
             } => {
                 let orig = origin.clone();
                 let host_ov = host_overrides.get(&origin).cloned();
@@ -1642,7 +1652,7 @@ fn run_with(
                     .spawn(move || {
                         feeds::run_rest_manifest_poller(
                             orig, stream_id, manifest, host_ov, sink, c, t, symbol_bus,
-                            gov, gq, details, s,
+                            bootstrap_prerequisites, gov, gq, details, s,
                         )
                     }) {
                     Ok(jh) => handles.push(jh),
@@ -1799,12 +1809,15 @@ fn run_with(
     }
 
     // Watchdog loop on main thread: checks stop file every 25ms, disk floor every 2s, and emits
-    // permanent `B3` lock-free latency histograms at 10s and 20s after the feeds start and then
-    // every 60s. The two early reports state each connection's round trip (tcp_rtt) within
-    // seconds of a start, which is what a follower that labels fills at their round trip
-    // (decide's markout) needs before it can price anything on a fresh tape.
+    // permanent `B3` lock-free latency histograms immediately as each origin's first socket states
+    // a kernel `tcp_rtt` (coalesced across rapid startup connections), plus periodic reports at
+    // 10s, 20s, and every 60s thereafter. This eliminates the cold-start latency blindfold so
+    // `decide` has live measured `tcp_rtt` within milliseconds of feed startup.
     let mut last_disk_check: Option<Instant> = None;
-    // classified(measured_machine): the first latency report 10 s after the feeds start, once their connections have stated round trips
+    // classified(measured_machine): coalesce rapid initial socket handshakes into one early latency frame
+    const INITIAL_ROUTE_COALESCE_MS: u64 = 200;
+    let mut initial_route_seen_at: Option<Instant> = None;
+    // classified(measured_machine): first periodic latency report 10 s after startup, then 20 s and every 60 s
     let mut next_latency_emit = Instant::now() + Duration::from_secs(10);
     let mut latency_reports: u32 = 0;
     let mut statvfs_errors: u32 = 0;
@@ -1821,12 +1834,27 @@ fn run_with(
         if let Some(lag) = writer.archive_lag() {
             latency_registry.record_ns("tape", "sequence_to_archive", lag.ns);
         }
-        if Instant::now() >= next_latency_emit {
-            latency_reports = latency_reports.wrapping_add(1);
-            // classified(measured_machine): two reports 10 s apart at a start, then one a minute as before
-            let early = latency_reports < 2;
-            // classified(measured_machine): 10 s between the early reports, 60 s after them
-            next_latency_emit = Instant::now() + Duration::from_secs(if early { 10 } else { 60 });
+        let now = Instant::now();
+        let periodic_due = now >= next_latency_emit;
+        let initial_due = if latency_registry.has_pending_initial_route() {
+            let first = *initial_route_seen_at.get_or_insert(now);
+            now.checked_duration_since(first)
+                .is_some_and(|d| d >= Duration::from_millis(INITIAL_ROUTE_COALESCE_MS))
+        } else {
+            initial_route_seen_at = None;
+            false
+        };
+        if periodic_due || initial_due {
+            if periodic_due {
+                latency_reports = latency_reports.wrapping_add(1);
+                // classified(measured_machine): two reports 10 s apart at a start, then one a minute as before
+                let early = latency_reports < 2;
+                // classified(measured_machine): 10 s between the early reports, 60 s after them
+                next_latency_emit = now + Duration::from_secs(if early { 10 } else { 60 });
+            }
+            if initial_due {
+                initial_route_seen_at = None;
+            }
             if let Some(payload) = latency_registry.drain_report_json() {
                 let _ = tape_sink.enqueue(
                     clock::now(),

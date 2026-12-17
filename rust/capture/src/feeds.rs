@@ -827,6 +827,37 @@ pub(crate) fn linked(endpoint: &view::RestEndpointSpec) -> bool {
     endpoint.key_query.as_ref().is_some_and(|query| !query.inputs.is_empty())
 }
 
+/// True for a leading single-shot or once-walked metadata/fee/account-tier endpoint on an
+/// origin's `live` lane that should complete on cycle 0 before sibling book streams and child
+/// market lookups start.
+pub(crate) fn is_bootstrap_prerequisite(ep: &view::RestEndpointSpec) -> bool {
+    ep.every_n_cycles > 0
+        && ep.phase_offset == 0
+        && matches!(ep.priority, view::FeedPriority::LiveDiscovery)
+        && ep.key_query.is_none()
+        && ep.extract_symbols.is_none()
+        && ep.states_whole_set.is_none()
+        && !ep.extract_wallet_uuids
+        && matches!(
+            ep.pagination,
+            PaginationSpec::Single
+                | PaginationSpec::Cursor {
+                    full_walk_once: true,
+                    ..
+                }
+        )
+}
+
+/// Count of leading prerequisite endpoints at the front of an origin's `live` REST lane.
+pub(crate) fn leading_prerequisite_count(eps: &[view::RestEndpointSpec]) -> usize {
+    if eps.iter().any(|ep| ep.channel == ibkr_public::CATALOG) {
+        return 0;
+    }
+    eps.iter()
+        .take_while(|ep| is_bootstrap_prerequisite(ep))
+        .count()
+}
+
 /// Linked lookups drain the keys nominated since the previous drain. The poller
 /// refreshes them on the next parent walk, including after a failed request,
 /// a partial response or a correction to an already archived result.
@@ -1063,12 +1094,16 @@ pub(crate) fn run_rest_manifest_poller(
     creds: Arc<Credentials>,
     trust: Arc<TrustStore>,
     symbol_bus: Arc<SymbolBus>,
+    bootstrap_prerequisites: usize,
     governor: Arc<RateGovernor>,
     governing: Arc<GoverningQueue>,
     catalog: Arc<details::Catalog>,
     stop: StopSignal,
 ) {
+    let mut bootstrap_guard =
+        (bootstrap_prerequisites > 0).then(|| symbol_bus.bootstrap_guard());
     if manifest.rest_endpoints.iter().any(|ep| ep.channel == ibkr_public::CATALOG) {
+        bootstrap_guard.take();
         return ibkr_public::run(origin, stream_id, manifest, writer, trust, governor, catalog, stop);
     }
     let account = creds.account_id(&origin).to_owned();
@@ -1102,6 +1137,9 @@ pub(crate) fn run_rest_manifest_poller(
     let listens = manifest.rest_endpoints.iter().any(|ep| {
         ep.key_query.as_ref().is_some_and(|q| q.lifecycle.is_some())
     });
+    if linked_lane || listens {
+        symbol_bus.wait_bootstrap(&stop);
+    }
     let mut err_log_seen: BTreeSet<(String, u16)> = BTreeSet::new();
     let mut env_recorded_hosts: BTreeSet<String> = BTreeSet::new();
     let mut cycle: u64 = 0;
@@ -1706,6 +1744,12 @@ pub(crate) fn run_rest_manifest_poller(
                 }
             }
             symbol_bus.prune_expired_live_declared(clock::now().wall_ns / 1_000_000_000);
+            if cycle == 0 && ep_idx + 1 >= bootstrap_prerequisites {
+                bootstrap_guard.take();
+            }
+        }
+        if cycle == 0 {
+            bootstrap_guard.take();
         }
 
         // Only a timed pass advances the schedule: an early one ran the lookups alone.
@@ -2521,6 +2565,10 @@ pub fn run_dynamic_ws_pool(
         dial::Dialer::new(wake.clone(), &stop),
     ];
     let _wake_guard = stop.register_wake(wake);
+    symbol_bus.wait_bootstrap(&stop);
+    if stop.is_stopped() {
+        return;
+    }
     let account = creds.account_id(&origin).to_owned();
     let authed = creds.get(&origin).is_some();
     let ws_dial_key = RateGovernor::ws_dial_bucket_key(&origin);
@@ -2917,6 +2965,10 @@ pub fn run_sharded_ws_worker(
     stop: StopSignal,
 ) {
     let _wake_guard = stop.register_wake(wake);
+    symbol_bus.wait_bootstrap(&stop);
+    if stop.is_stopped() {
+        return;
+    }
     let account = creds.account_id(&origin).to_owned();
     let authed = creds.get(&origin).is_some();
     let ws_dial_key = RateGovernor::ws_dial_bucket_key(&origin);
@@ -4811,6 +4863,212 @@ mod tests {
             assert!(observed.paths(current, live).is_empty());
             assert_eq!(observed.paths(archive, historical), [format!("{}?tickers={expected}", historical.path)]);
         }
+    }
+
+    #[test]
+    fn kalshi_parent_events_closes_orphaned_crypto_market_fee_chain_and_prerequisites_lead_live_lanes() {
+        // 1. Verify Kalshi and Coinbase place fee/series/account-tier endpoints inside their
+        // leading live-lane prerequisites ahead of paginated child discovery walks.
+        let decode_manifest = |bytes: &[u8]| {
+            let events = codec::terms::decode_venue_terms(bytes).expect("venue terms");
+            let mut cash_streams: Vec<String> = Vec::new();
+            let mut manifest = None;
+            for ev in &events {
+                if let view::Event::VenueTermDeclared(term) = ev {
+                    match &term.rule {
+                        view::VenueTermRule::CashHistoryStreams(spec) => {
+                            if let Some(bal) = &spec.balance_stream {
+                                cash_streams.push(bal.clone());
+                            }
+                            if let Some(pos) = &spec.position_inventory_stream {
+                                cash_streams.push(pos.clone());
+                            }
+                            cash_streams.extend(spec.history_streams.iter().cloned());
+                        }
+                        view::VenueTermRule::FeedManifest(m) => {
+                            manifest = Some(m.clone());
+                        }
+                        view::VenueTermRule::FeeFormula(_)
+                        | view::VenueTermRule::Rebate(_)
+                        | view::VenueTermRule::OrderFeeFold(_)
+                        | view::VenueTermRule::BalancePrecision { .. }
+                        | view::VenueTermRule::PriceTick { .. }
+                        | view::VenueTermRule::LeastFill { .. }
+                        | view::VenueTermRule::TradingClose { .. }
+                        | view::VenueTermRule::ContractSpec(_)
+                        | view::VenueTermRule::SharedBookMirror(_)
+                        | view::VenueTermRule::OrderEndpoints(_)
+                        | view::VenueTermRule::ConversionEndpoint(_)
+                        | view::VenueTermRule::TransferEndpoint(_)
+                        | view::VenueTermRule::RateQuota(_)
+                        | view::VenueTermRule::PostingFormula(_)
+                        | view::VenueTermRule::CapitalEnvironment(_)
+                        | view::VenueTermRule::RestingReward(_) => {}
+                    }
+                }
+            }
+            let manifest = manifest.expect("manifest");
+            let live_eps: Vec<_> = manifest
+                .rest_endpoints
+                .iter()
+                .filter(|ep| {
+                    ep.every_n_cycles > 0
+                        && !super::linked(ep)
+                        && !cash_streams.contains(&ep.channel)
+                        && !ep.key_query.as_ref().is_some_and(|q| q.lifecycle.is_some())
+                        && matches!(ep.priority, view::FeedPriority::LiveDiscovery)
+                })
+                .cloned()
+                .collect();
+            (events, manifest, live_eps)
+        };
+
+        let (kalshi_terms, kalshi_manifest, kalshi_live) =
+            decode_manifest(include_bytes!("../../../rows/sources/kalshi.json"));
+        let k_prereq = super::leading_prerequisite_count(&kalshi_live);
+        let k_prereq_channels: Vec<&str> = kalshi_live[..k_prereq]
+            .iter()
+            .map(|ep| ep.channel.as_str())
+            .collect();
+        for required in ["rest/series", "rest/series_fee_changes", "rest/event_fee_changes"] {
+            assert!(
+                k_prereq_channels.contains(&required),
+                "Kalshi prerequisite slice {k_prereq_channels:?} must include {required}"
+            );
+        }
+        assert!(
+            !k_prereq_channels.contains(&"rest/events_open"),
+            "paginated events_open walk must not block prerequisite gate"
+        );
+
+        let (_, _, cb_live) =
+            decode_manifest(include_bytes!("../../../rows/sources/coinbase.json"));
+        let cb_prereq = super::leading_prerequisite_count(&cb_live);
+        let cb_prereq_channels: Vec<&str> = cb_live[..cb_prereq]
+            .iter()
+            .map(|ep| ep.channel.as_str())
+            .collect();
+        for required in ["rest/transaction_summary", "rest/transaction_summary_fcm"] {
+            assert!(
+                cb_prereq_channels.contains(&required),
+                "Coinbase prerequisite slice {cb_prereq_channels:?} must include {required}"
+            );
+        }
+        assert!(
+            !cb_prereq_channels.contains(&"rest/products"),
+            "paginated products walk must not block prerequisite gate"
+        );
+
+        // 2. Real-data positive + adversarial control for Kalshi's orphaned ~2.8k crypto markets:
+        // standalone `/markets?tickers=...` pages (`rest/program_markets`, `rest/markets`,
+        // `rest/account_markets`, `rest/historical_markets`) carry `event_ticker` without the
+        // parent Event object. Verify `rest/parent_events` closes `market -> event -> series`.
+        let bus = super::SymbolBus::for_manifest(&kalshi_manifest);
+        let endpoints = bus.linked_endpoints();
+        let (pe_idx, pe_ep) = endpoints
+            .iter()
+            .enumerate()
+            .find(|(_, ep)| ep.channel == "rest/parent_events")
+            .expect("rest/parent_events linked endpoint");
+        let market_page = serde_json::json!({
+            "markets": [{
+                "ticker": "KXSOLD-26DEC0306-T64.2499",
+                "event_ticker": "KXSOLD-26DEC0306",
+                "market_type": "binary",
+                "title": "Solana price above 64.2499?",
+                "yes_sub_title": "Above 64.2499",
+                "status": "active",
+                "notional_value_dollars": "1.0000",
+                "fractional_trading_enabled": true,
+                "price_ranges": [{"start": "0.0000", "end": "1.0000", "step": "0.0100"}]
+            }]
+        });
+        let stop = crate::StopSignal::new();
+        stop.trigger("drain linked keys synchronously");
+        for source_ch in [
+            "rest/program_markets",
+            "rest/markets",
+            "rest/account_markets",
+            "rest/historical_markets",
+        ] {
+            bus.observe_page(source_ch, &market_page, 1);
+            let mut keys = bus.take_pages(&stop);
+            assert_eq!(
+                keys.paths(pe_idx, pe_ep),
+                vec!["/trade-api/v2/events?with_nested_markets=false&tickers=KXSOLD-26DEC0306"],
+                "channel {source_ch} must nominate parent event lookup"
+            );
+        }
+
+        // Fold `rest/series` + standalone `rest/program_markets` into `view::Folded`.
+        let mut fold_view = view::Folded::default();
+        let mut cut = 0u64;
+        let mut apply = |v: &mut view::Folded, evs: Vec<view::Event>| {
+            for ev in evs {
+                cut += 1;
+                let stamp = view::Stamp {
+                    wall_ns: 1_797_484_800_000_000_000 + cut * 1_000_000,
+                    monotonic_ns: cut * 1_000_000,
+                };
+                v.apply(cut, stamp, &ev);
+            }
+        };
+        apply(&mut fold_view, kalshi_terms);
+        let series_body = serde_json::to_vec(&serde_json::json!({
+            "series": [{
+                "ticker": "KXSOLD",
+                "title": "Solana Hourly",
+                "fee_type": "quadratic",
+                "fee_multiplier": 1
+            }]
+        }))
+        .expect("series json");
+        apply(
+            &mut fold_view,
+            codec::declared_frame("kalshi", "rest/series", "", 1, &series_body)
+                .expect("decode series"),
+        );
+        let market_body = serde_json::to_vec(&market_page).expect("market json");
+        apply(
+            &mut fold_view,
+            codec::declared_frame("kalshi", "rest/program_markets", "", 1, &market_body)
+                .expect("decode program_markets"),
+        );
+        let utc = view::terms::utc_from_wall_ns(1_797_484_800_000_000_000);
+
+        // Adversarial control: WITHOUT `rest/parent_events`, the orphaned crypto market
+        // reproduces the exact cut-33M refusal (`no taker fee formula` + `missing_maker_fee_term`).
+        let before = fold_view
+            .resolve_venue_terms("kalshi", "", "KXSOLD-26DEC0306-T64.2499", None, &[], &utc)
+            .expect("listing terms present before parent event");
+        assert!(matches!(
+            before.taker_fee,
+            Err("missing_venue_terms: no taker fee formula applies to the listing")
+        ));
+        assert_eq!(before.maker_error, Some("missing_maker_fee_term"));
+
+        // Positive control: folding the lightweight `with_nested_markets=false` `rest/parent_events`
+        // response closes `market -> event -> series` and resolves both taker and maker fees.
+        let parent_event_body = serde_json::to_vec(&serde_json::json!({
+            "events": [{
+                "event_ticker": "KXSOLD-26DEC0306",
+                "series_ticker": "KXSOLD",
+                "mutually_exclusive": false
+            }],
+            "cursor": ""
+        }))
+        .expect("parent event json");
+        apply(
+            &mut fold_view,
+            codec::declared_frame("kalshi", "rest/parent_events", "", 1, &parent_event_body)
+                .expect("decode parent_events without nested markets"),
+        );
+        let after = fold_view
+            .resolve_venue_terms("kalshi", "", "KXSOLD-26DEC0306-T64.2499", None, &[], &utc)
+            .expect("venue terms resolve after parent event");
+        assert!(after.taker_fee.is_ok(), "taker fee must resolve after parent event");
+        assert!(after.maker_fee.is_some(), "maker fee must resolve: {:?}", after.maker_error);
+        assert_eq!(after.maker_error, None);
     }
 
     #[test]
