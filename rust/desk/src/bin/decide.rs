@@ -975,11 +975,14 @@ fn prepare_at(
     let mut obs_keys = std::collections::HashSet::<(&str, &Key)>::with_capacity(
         dependencies.len() + fixings.len() + replacements.len(),
     );
+    let mut obs_origins = std::collections::HashSet::<&str>::new();
     for (o, k) in dependencies.keys().chain(fixings.keys()) {
         obs_keys.insert((o.as_str(), k));
+        obs_origins.insert(o.as_str());
     }
     for &(o, k) in replacements.keys() {
         obs_keys.insert((o, k));
+        obs_origins.insert(o);
     }
     let context = InputContext {
         books: &books, fixings: &fixings, dependencies: &dependencies, issued,
@@ -1019,12 +1022,15 @@ fn prepare_at(
                 leg.mode.immediate(),
                 leg.side == Side::Buy,
                 joint,
-                || context.obs_keys.contains(&(leg.origin.as_str(), &leg.listing)),
+                || {
+                    obs_origins.contains(leg.origin.as_str())
+                        && context.obs_keys.contains(&(leg.origin.as_str(), &leg.listing))
+                },
                 |observed, is_obs, maker_sides| eval(observed, Some(is_obs), maker_sides),
             )
         },
         |leg| {
-            if conditional_keys.contains(&leg.listing) {
+            if !conditional_keys.is_empty() && conditional_keys.contains(&leg.listing) {
                 listings.entry(leg.listing.clone()).or_default().insert(leg.origin.clone());
             }
         },

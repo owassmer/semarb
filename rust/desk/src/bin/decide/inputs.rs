@@ -18,10 +18,13 @@ struct Modes {
 }
 
 struct Native {
+    origin: String,
+    listing: Key,
     socket: Option<usize>,
     revision: u64,
     observed: Option<u64>,
     is_obs: bool,
+    dirty: bool,
     maker_sides: Option<(bool, bool)>,
     alone: Modes,
     joint: Modes,
@@ -29,7 +32,9 @@ struct Native {
 
 #[derive(Default)]
 pub(super) struct Index {
-    native: HashMap<String, HashMap<Key, Native>>,
+    rows: Vec<Native>,
+    native: HashMap<String, HashMap<Key, usize>>,
+    last: Option<usize>,
     touches: Touches,
     revision: u64,
     socket_ids: HashMap<(String, Socket), usize>,
@@ -49,7 +54,9 @@ impl Index {
         delta: &desk::outcome::menu::MenuDelta,
     ) -> Touches {
         if delta.parent.is_none() || self.revision.checked_add(1) != Some(delta.revision) {
+            self.rows.clear();
             self.native.clear();
+            self.last = None;
             self.socket_ids.clear();
             self.socket_obs.clear();
             self.touches = Arc::default();
@@ -59,21 +66,25 @@ impl Index {
         let mut touches = std::mem::take(&mut self.touches);
         if Arc::get_mut(&mut touches).is_none() {
             touches = Arc::default();
-            for by_listing in self.native.values_mut() {
-                for row in by_listing.values_mut() {
-                    row.maker_sides = None;
-                }
+            for row in &mut self.rows {
+                row.maker_sides = None;
             }
         }
         let rows = Arc::get_mut(&mut touches).expect("exclusive touches");
         self.changed = 0;
+        self.last = None;
         for &slot in &delta.changed_slots {
             if self.native.is_empty() && rows.is_empty() {
                 break;
             }
             let Some((origin, listing)) = name(slot) else { continue };
-            if let Some(by_listing) = self.native.get_mut(origin) {
-                self.changed += usize::from(by_listing.remove(listing).is_some());
+            if let Some(by_listing) = self.native.get(origin) {
+                if let Some(&idx) = by_listing.get(listing) {
+                    if !self.rows[idx].dirty {
+                        self.rows[idx].dirty = true;
+                        self.changed += 1;
+                    }
+                }
             }
             if let Some(by_listing) = rows.get_mut(origin) {
                 by_listing.remove(listing);
@@ -124,37 +135,68 @@ impl Index {
         evaluate: impl FnOnce(Option<u64>, bool, Option<(bool, bool)>) -> Result<(usize, Option<(bool, bool)>), String>,
     ) -> Result<usize, String> {
         self.visited += 1;
-        let by_listing = match self.native.get_mut(origin) {
-            Some(map) => map,
-            None => self.native.entry(origin.to_owned()).or_default(),
+        let hit_last = match self.last {
+            Some(idx) if self.rows[idx].origin == origin && self.rows[idx].listing == *listing => {
+                Some(idx)
+            }
+            Some(_) | None => None,
         };
-        let row = match by_listing.get_mut(listing) {
-            Some(row) => row,
+        let row_idx = match hit_last {
+            Some(idx) => idx,
             None => {
-                let key = (origin.to_owned(), listing.clone());
-                let socket = books.clocks.continuity(&key).map(|sock| {
-                    let s_key = (origin.to_owned(), sock);
-                    match self.socket_ids.get(&s_key) {
-                        Some(&id) => id,
-                        None => {
-                            let id = self.socket_obs.len();
-                            self.socket_ids.insert(s_key, id);
-                            self.socket_obs.push(None);
-                            id
-                        }
+                let by_listing = match self.native.get_mut(origin) {
+                    Some(map) => map,
+                    None => self.native.entry(origin.to_owned()).or_default(),
+                };
+                let idx = match by_listing.get(listing) {
+                    Some(&idx) => idx,
+                    None => {
+                        let idx = self.rows.len();
+                        self.rows.push(Native {
+                            origin: origin.to_owned(),
+                            listing: listing.clone(),
+                            socket: None,
+                            revision: 0,
+                            observed: None,
+                            is_obs: false,
+                            dirty: true,
+                            maker_sides: None,
+                            alone: Modes::default(),
+                            joint: Modes::default(),
+                        });
+                        by_listing.insert(listing.clone(), idx);
+                        idx
                     }
-                });
-                by_listing.entry(listing.clone()).or_insert_with(|| Native {
-                    socket,
-                    revision: 0,
-                    observed: None,
-                    is_obs: false,
-                    maker_sides: None,
-                    alone: Modes::default(),
-                    joint: Modes::default(),
-                })
+                };
+                self.last = Some(idx);
+                idx
             }
         };
+        if self.rows[row_idx].dirty {
+            let key = (origin.to_owned(), listing.clone());
+            let socket = books.clocks.continuity(&key).map(|sock| {
+                let s_key = (origin.to_owned(), sock);
+                match self.socket_ids.get(&s_key) {
+                    Some(&id) => id,
+                    None => {
+                        let id = self.socket_obs.len();
+                        self.socket_ids.insert(s_key, id);
+                        self.socket_obs.push(None);
+                        id
+                    }
+                }
+            });
+            let row = &mut self.rows[row_idx];
+            row.socket = socket;
+            row.revision = 0;
+            row.observed = None;
+            row.is_obs = false;
+            row.maker_sides = None;
+            row.alone = Modes::default();
+            row.joint = Modes::default();
+            row.dirty = false;
+        }
+        let row = &mut self.rows[row_idx];
         if row.revision != self.revision {
             let mut read = || {
                 self.reads += 1;

@@ -161,6 +161,34 @@ fn invalid(e: impl std::fmt::Display) -> String {
     format!("decision attachment: {e}")
 }
 
+fn reclaim_unreferenced_blobs(root: &Path, keep: &BTreeSet<String>) -> io::Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(prefix) = name.to_str() else { continue };
+        if prefix.len() != 2 || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let path = entry.path();
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        for blob in fs::read_dir(&path)? {
+            let blob = blob?;
+            let blob_name = blob.file_name();
+            let Some(hex) = blob_name.to_str() else { continue };
+            if !keep.contains(hex) {
+                match fs::remove_file(blob.path()) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Storage {
     fn open(tape: &Path, epoch: Digest) -> Result<Self, String> {
         let directory = tape.join("decision-attachment");
@@ -209,15 +237,25 @@ impl Storage {
         serde_json::to_writer(&mut control, &frozen.control).map_err(invalid)?;
         let control = control.finish().map_err(invalid)?;
         drop(frozen.control);
+        // Serialize and immediately drop each large structure in turn so
+        // peak heap during background checkpointing stays minimal.
         let mut market = Writer::new(&self.store);
         {
             let mut bytes = Vec::new();
-            (frozen.market, frozen.outcomes).encode(&mut bytes);
+            frozen.market.encode(&mut bytes);
+            drop(frozen.market);
+            market.write_all(&bytes).map_err(invalid)?;
+        }
+        {
+            let mut bytes = Vec::new();
+            frozen.outcomes.encode(&mut bytes);
+            drop(frozen.outcomes);
             market.write_all(&bytes).map_err(invalid)?;
         }
         let market = market.finish().map_err(invalid)?;
         let mut prediction = Writer::new(&self.store);
         frozen.prediction.write_checkpoint(&mut prediction)?;
+        drop(frozen.prediction);
         let root = Root {
             heads: frozen.heads,
             identity: self.identity(full_observations),
@@ -240,16 +278,19 @@ impl Storage {
         // writer can wait for them, never a valuation or an order.
         let fence = File::open(dir).map_err(invalid)?;
         fence.lock().map_err(invalid)?;
-        let old = self.head()?;
+        let _old = self.head()?;
         fs::rename(staging, dir.join("current")).map_err(invalid)?;
         fence.sync_all().map_err(invalid)?;
-        if let Some((old_id, old_root)) = old {
-            let keep: BTreeSet<_> = root.pages().copied().chain([id]).collect();
-            let obsolete: BTreeSet<_> = old_root.pages().copied().chain([old_id]).collect();
-            for digest in obsolete.difference(&keep) {
-                fs::remove_file(self.store.path_for(digest)).map_err(invalid)?;
-            }
-        }
+        // Sweep every blob page in the attachment store not referenced by the
+        // new root, reclaiming both superseded roots and any orphaned pages
+        // left behind by a previous OOM or crash-interrupted write.
+        let keep: BTreeSet<String> = root
+            .pages()
+            .copied()
+            .chain([id])
+            .map(|digest| tape::blob::digest_hex(&digest))
+            .collect();
+        reclaim_unreferenced_blobs(dir, &keep).map_err(invalid)?;
         Ok(())
     }
 
@@ -273,6 +314,7 @@ impl Storage {
         let expected = self.identity(full_observations);
         if root.identity.epoch != expected.epoch
             || root.identity.ledger != expected.ledger
+            || root.identity.full_observations != expected.full_observations
             || source.cut == 0 || source.first_ns > source.through_ns
             || root.semantic_next > source.cut
             || root.parent_through_ns.is_some_and(|at| at >= source.first_ns)
@@ -285,14 +327,12 @@ impl Storage {
         // The confirmation and compact counts can become durable before
         // this writer publishes its root. Never pair a prior full image
         // with a later decision. Recovery verifies the recorded reads.
-        // An in-place release upgrade on the same recording restarts capture
-        // onto a new writer run with a new binary digest (`code`), so a prior
-        // run's attachment cannot be reused and decide re-lands cleanly.
-        if source.market.is_some_and(|(run, _)| run != writer) {
+        // An in-place release upgrade on the same recording (whether capture
+        // restarted onto a new writer run, or `release.py desk` / selective
+        // `upgrade` swapped decide/catalog while capture stayed live) cannot
+        // reuse the prior binary's attachment; re-land cleanly from the ring.
+        if source.market.is_some_and(|(run, _)| run != writer) || root.identity != expected {
             return Ok(None);
-        }
-        if root.identity != expected {
-            return Err(invalid("wrong recording, release, forms, clock or empirical parent"));
         }
         // Custody may have issued decisions after this root. Their custody
         // facts reach the restored state through the catalog and custody
@@ -631,19 +671,40 @@ pub(super) fn verify_recorded_attachment(
         active.sleeves.observe_receipt(&stage(&cursor, "next", [1; 32]), tally.cut, active.policy_run)?;
     }
     save(pin()?)?;
+    // Orphan-blob reclamation control: stray pages left behind by an OOM-killed
+    // prior write must be removed on the next committed attachment while every
+    // referenced page survives.
+    let orphan = storage.store.put(b"orphaned-checkpoint-page").map_err(invalid)?;
+    let orphan_path = storage.store.path_for(&orphan);
+    assert!(orphan_path.exists());
+    save(pin()?)?;
+    assert!(!orphan_path.exists(), "orphaned unreferenced page must be reclaimed");
     let mut other = storage.clone();
     other.epoch[0] ^= 1;
     assert!(restore(&other).is_err());
+    // In-place release upgrade on the same recording (both same-writer `decide`-only
+    // upgrades / `release.py desk` warm handoffs AND restarted-capture upgrades):
+    // a different `decide` binary digest (`code`) cleanly returns `Ok(None)` so the
+    // new release re-lands instead of crash-looping, while a foreign recording
+    // (`epoch`) or changed `full_observations` mode is still rejected.
     other = storage.clone();
     other.code[0] ^= 1;
-    assert!(restore(&other).is_err());
-    // In-place release upgrade on the same recording: capture restarted onto a new writer run
-    // alongside a new `decide` binary digest (`code`), so `restore` cleanly returns `Ok(None)`
-    // instead of crashing `decide`, while a foreign recording (`epoch`) is still rejected.
     {
         let live = Follower::attach(ring, Replica::new(blobs.clone())).map_err(invalid)?;
-        let upgraded_writer = live.writer().wrapping_add(1);
         let mut state = Tally::new(Meaning::subscribe(tape)?)?;
+        let same_writer = other.restore(
+            ring,
+            live.writer(),
+            live.full_observations(),
+            &mut state,
+            Some(&seed),
+            None,
+        )?;
+        assert!(
+            same_writer.is_none(),
+            "upgraded decide binary on same capture writer must fall back to Ok(None)"
+        );
+        let upgraded_writer = live.writer().wrapping_add(1);
         let restored = other.restore(
             ring,
             upgraded_writer,
@@ -655,6 +716,19 @@ pub(super) fn verify_recorded_attachment(
         assert!(
             restored.is_none(),
             "upgraded decide release with a restarted capture writer must fall back to Ok(None)"
+        );
+        assert!(
+            other
+                .restore(
+                    ring,
+                    live.writer(),
+                    !live.full_observations(),
+                    &mut state,
+                    Some(&seed),
+                    None,
+                )
+                .is_err(),
+            "mismatched observation mode must still error"
         );
         let mut wrong_epoch = other.clone();
         wrong_epoch.epoch[0] ^= 1;
