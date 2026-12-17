@@ -2269,6 +2269,7 @@
           {
             "channel": "rest/events_closed",
             "path": "/trade-api/v2/events?status=closed&with_nested_markets=true",
+            "enabled": false,
             "host_kind": "primary",
             "require_auth": false,
             "auth_only": false,
@@ -2282,6 +2283,7 @@
           {
             "channel": "rest/markets_settled",
             "path": "/trade-api/v2/markets?status=settled&min_settled_ts=0&mve_filter=exclude",
+            "enabled": false,
             "host_kind": "primary",
             "require_auth": false,
             "auth_only": false,

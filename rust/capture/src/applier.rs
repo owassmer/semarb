@@ -1332,12 +1332,16 @@ fn answer(waiting: &mut Vec<Read>, publisher: &mut Publisher, lane: &MarketLane)
     });
 }
 
+// classified(measured_machine): checkpoint timer fires every 30 s; emitting a 75 KiB carried mark every 20 s keeps catalog checkpoints within one timer tick
+const CARRY_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// When the session stage hands over its session for a carried checkpoint: at the first receipt
-/// after `every` since the last one, and at every `Stopped`. A carried checkpoint is small and
-/// written by the store's thread in order.
+/// after `every` since the last one, after `CARRY_MAX_AGE`, and at every `Stopped`. A carried
+/// checkpoint is small and written by the store's thread in order.
 struct Marks {
     every: u64,
     since: u64,
+    last: std::time::Instant,
     /// Set when the store resumes after a gap ([`StoreFeed::hand`]): a carried checkpoint is taken
     /// at the next receipt, so a restart and the checkpointer go on past the gap from there.
     carry_now: Arc<AtomicBool>,
@@ -1345,19 +1349,22 @@ struct Marks {
 
 impl Marks {
     fn new(every: u64) -> Marks {
-        Marks { every, since: 0, carry_now: Arc::new(AtomicBool::new(false)) }
+        Marks { every, since: 0, last: std::time::Instant::now(), carry_now: Arc::new(AtomicBool::new(false)) }
     }
 
     /// Whether a carried checkpoint is to be taken at the receipt just read: every `every`
-    /// receipts, at every `Stopped`, and at once when the store asks after a gap.
+    /// receipts, after `CARRY_MAX_AGE`, at every `Stopped`, and at once when the store asks after
+    /// a gap.
     fn due(&mut self, env: &Envelope) -> bool {
         self.since += 1;
         let stopped = matches!(env.record, Record::Stopped { .. });
         let asked = self.carry_now.swap(false, Ordering::AcqRel);
-        if !stopped && !asked && self.since < self.every {
+        let aged = self.last.elapsed() >= CARRY_MAX_AGE;
+        if !stopped && !asked && !aged && self.since < self.every {
             return false;
         }
         self.since = 0;
+        self.last = std::time::Instant::now();
         true
     }
 

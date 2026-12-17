@@ -85,23 +85,41 @@ impl<'a> CurrentListing<'a> {
     }
 }
 
+/// Shared contract-spec evidence for one `(origin, term_id)`: the applicable public terms, each
+/// distinct contract citation's recorded publication (which may hold large governing document
+/// bytes), and the term's records. Shared behind an `Arc` across all listings citing the same
+/// contract spec so projecting tens of thousands of books never duplicates governing rulebooks.
+struct SharedTerm {
+    term: VenueTermRecord,
+    spec: view::terms::ContractSpecRule,
+    editions: Vec<CitedEdition>,
+    records: Vec<Mag>,
+}
+
+/// Reusable cache of [`SharedTerm`] keyed by `(origin, term_id)` for a fixed source/term frontier.
+/// Clear whenever governing documents or structural venue terms change.
+#[derive(Default)]
+pub struct TermCache(BTreeMap<(String, String), Arc<SharedTerm>>);
+
+impl TermCache {
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// What compiling one listing's settlement reads from the ledger view, owned, so a compiler can
 /// compile it away from the view: the applicable public terms, each distinct contract citation's
 /// recorded publication (or, absent one, whether a lineage forbids the archive), the term's
 /// records, the cut and its clock, and the contract-listing check.
 #[derive(Clone)]
 pub struct CompileInput {
-    term: VenueTermRecord,
-    spec: view::terms::ContractSpecRule,
-    editions: Vec<CitedEdition>,
-    records: Vec<Mag>,
+    shared: Arc<SharedTerm>,
     cut: Mag,
     cut_u64: u64,
     at_ns: Option<u64>,
     contract_listing: Result<(), &'static str>,
 }
 
-#[derive(Clone)]
 struct CitedEdition {
     citation: TermCitation,
     recorded: Option<view::state::SourceRevision>,
@@ -112,7 +130,7 @@ impl CompileInput {
     /// The asset `listing`'s settlement pays in, chosen as compiling it chooses: the exchange's
     /// quote asset, else the stated settlement currency, else the listing's quote currency.
     pub fn payout_asset(&self, listing: &Listing) -> Result<Asset, String> {
-        if let Some(exchange) = self.spec.exchange(listing)? {
+        if let Some(exchange) = self.shared.spec.exchange(listing)? {
             return Ok(exchange.quote.clone());
         }
         let quote = match field(listing, b"quote_currency")? {
@@ -120,33 +138,55 @@ impl CompileInput {
             None => None,
             Some(_) => return Err("invalid quote unit".into()),
         };
-        match self.spec.settlement_currency.as_ref().or(quote) {
+        match self.shared.spec.settlement_currency.as_ref().or(quote) {
             Some(asset) => Ok(asset.clone()),
             None => Err("missing native payout asset".into()),
         }
     }
 
+    /// Whether two compile inputs share the same underlying contract-spec allocation.
+    pub fn shares_term(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     /// The input of `listing`'s settlement as `view` states it at its cut.
     pub fn of(view: &View, listing: &Listing) -> Result<Self, String> {
+        Self::of_cached(view, listing, &mut TermCache::default())
+    }
+
+    /// Like [`Self::of`], sharing the per-term contract spec and cited governing publications
+    /// across listings via `cache`.
+    pub fn of_cached(view: &View, listing: &Listing, cache: &mut TermCache) -> Result<Self, String> {
         let (term, spec) = view
             .public_spec(listing)?
             .ok_or("no applicable settlement terms")?;
-        let mut editions: Vec<CitedEdition> = Vec::new();
-        for citation in term.contract_citations() {
-            if editions.iter().any(|e| &e.citation == citation) {
-                continue;
+        let key = (term.origin.clone(), term.id.clone());
+        let shared = match cache.0.get(&key) {
+            Some(held) => Arc::clone(held),
+            None => {
+                let mut editions: Vec<CitedEdition> = Vec::new();
+                for citation in term.contract_citations() {
+                    if editions.iter().any(|e| &e.citation == citation) {
+                        continue;
+                    }
+                    editions.push(CitedEdition {
+                        citation: citation.clone(),
+                        recorded: view.term_publication(citation).cloned(),
+                        lineage: view.source_lineage(&citation.version.source).is_some(),
+                    });
+                }
+                let built = Arc::new(SharedTerm {
+                    records: view.venue_term_records(&term.origin, &term.id).to_vec(),
+                    term: term.clone(),
+                    spec: spec.clone(),
+                    editions,
+                });
+                cache.0.insert(key, Arc::clone(&built));
+                built
             }
-            editions.push(CitedEdition {
-                citation: citation.clone(),
-                recorded: view.term_publication(citation).cloned(),
-                lineage: view.source_lineage(&citation.version.source).is_some(),
-            });
-        }
+        };
         Ok(Self {
-            records: view.venue_term_records(&term.origin, &term.id).to_vec(),
-            term: term.clone(),
-            spec: spec.clone(),
-            editions,
+            shared,
             cut: view.cut(),
             cut_u64: view.cut_u64(),
             at_ns: view.last_stamp().map(|stamp| stamp.wall_ns),
@@ -300,14 +340,14 @@ impl Compiler {
         input: &CompileInput,
         retry: &mut dyn FnMut(&SourceVersion),
     ) -> Result<Arc<[Witness]>, String> {
-        let term = &input.term;
+        let term = &input.shared.term;
         if term.provenance.is_empty() {
             return Err("uncited settlement terms".into());
         }
         let name = (term.origin.clone(), term.id.clone());
-        let citations: Vec<&TermCitation> = input.editions.iter().map(|e| &e.citation).collect();
+        let citations: Vec<&TermCitation> = input.shared.editions.iter().map(|e| &e.citation).collect();
         let mut editions = Vec::with_capacity(citations.len());
-        for edition in &input.editions {
+        for edition in &input.shared.editions {
             let c = &edition.citation;
             if let Some(revision) = &edition.recorded {
                 editions.push((
@@ -418,10 +458,10 @@ impl Compiler {
         listing: &Listing,
         retry: &mut dyn FnMut(&SourceVersion),
     ) -> Result<Settlement, String> {
-        let (term, spec) = (&input.term, &input.spec);
+        let (term, spec) = (&input.shared.term, &input.shared.spec);
         let witnesses = self.witnesses(input, retry)?;
         let mut records = listing.records.clone();
-        records.extend_from_slice(&input.records);
+        records.extend_from_slice(&input.shared.records);
         records.extend(witnesses.iter().filter_map(|w| match &w.provenance {
             Provenance::Recorded(record) => Some(record.clone()),
             Provenance::Archived(_) => None,

@@ -16,7 +16,7 @@ use crate::markout::{cash::Venue, Fold};
 use crate::outcome::world::BankrollState;
 use exact::instant::UtcInstant;
 use exact::num::Mag;
-use reading::outcome::CompileInput;
+use reading::outcome::{CompileInput, TermCache};
 use view::{market::Cell, state::LifecycleRecord, LifecycleKind, Listing, Stamp, VenueTermRecord};
 
 /// A book: its origin and its listing's scoped key.
@@ -374,6 +374,7 @@ pub struct Projector {
     accounts: BTreeSet<(String, String)>,
     recourse: BTreeSet<(String, String, view::state::AccountKey)>,
     terms: BTreeMap<String, Vec<ApplicableTerm>>,
+    term_cache: TermCache,
     cut: Option<u64>,
 }
 
@@ -419,7 +420,7 @@ impl Projector {
             .collect();
         invalid.extend(exposed.iter().cloned());
         let acting: BTreeSet<&str> = bankroll.pools.iter().map(|p| p.origin.as_str()).collect();
-        let Self { books, index, changed, excluded, excluded_counts, readers, by_origin, drivers, .. } = self;
+        let Self { books, index, changed, excluded, excluded_counts, readers, by_origin, drivers, term_cache, .. } = self;
         let books = Arc::make_mut(books);
         let index = Arc::make_mut(index);
         let drivers = Arc::make_mut(drivers);
@@ -438,7 +439,7 @@ impl Projector {
                     }
                 }
             }
-            let entry = Self::entry(view, &mut resolver, &name, &exposed, &acting, &resolve, books, &bankroll, &utc);
+            let entry = Self::entry(view, &mut resolver, &name, &exposed, &acting, &resolve, books, &bankroll, &utc, term_cache);
             match entry {
                 Ok(projected) => {
                     if let Ok(r) = &projected.resolution {
@@ -548,7 +549,7 @@ impl Projector {
                 continue;
             }
             let agreement = exact::name::Agreement::of(exact::name::Scoped::of(&name.1 .0, &name.1 .1));
-            let resolution = Self::resolve(resolver, view, &agreement, &name.0, bankroll, utc);
+            let resolution = Self::resolve(resolver, view, &agreement, &name.0, bankroll, utc, &mut self.term_cache);
             let listing = view.listing(&agreement);
             let working = accounts.into_iter().flatten().map(|account| {
                 let course = match &listing {
@@ -593,7 +594,7 @@ impl Projector {
             let resolution = match self.solicited.get(&key).filter(|_| !resolve.contains(&key)) {
                 Some(kept) => kept.clone(),
                 None => {
-                    let fresh = Self::resolve(resolver, view, &rfq.listing, &rfq.origin, bankroll, utc);
+                    let fresh = Self::resolve(resolver, view, &rfq.listing, &rfq.origin, bankroll, utc, &mut self.term_cache);
                     if let Ok(r) = &fresh {
                         for reader in &r.readers {
                             self.readers.entry(reader.clone()).or_default().insert(key.clone());
@@ -718,6 +719,7 @@ impl Projector {
         books: &BTreeMap<Name, Arc<Projected>>,
         bankroll: &BankrollState,
         utc: &UtcInstant,
+        term_cache: &mut TermCache,
     ) -> Result<Projected, Option<String>> {
         let agreement = exact::name::Agreement::of(exact::name::Scoped::of(&name.1 .0, &name.1 .1));
         let slot = view.market.slot(&name.0, &agreement).ok_or(None)?;
@@ -741,7 +743,7 @@ impl Projector {
         };
         let resolution = match kept {
             Some(kept) => Ok(Arc::clone(kept)),
-            None => Self::resolve(resolver, view, &cell.listing, &name.0, bankroll, utc),
+            None => Self::resolve(resolver, view, &cell.listing, &name.0, bankroll, utc, term_cache),
         };
         if let Err(reason) = &resolution {
             if !held {
@@ -811,6 +813,7 @@ impl Projector {
                     }
                 }
                 if !changes.sources.is_empty() {
+                    self.term_cache.clear();
                     for (origin, rules) in &terms {
                         let cited = rules.iter().flat_map(|r| r.term.contract_citations())
                             .any(|c| changes.sources.contains(&scoped_key(c.version.source.id())));
@@ -822,6 +825,7 @@ impl Projector {
             }
             None => {
                 // No linked cut: every book the market holds is resolved afresh.
+                self.term_cache.clear();
                 Arc::make_mut(&mut self.books).clear();
                 self.index = Arc::default();
                 self.drivers = Arc::default();
@@ -835,6 +839,9 @@ impl Projector {
                     }
                 }
             }
+        }
+        if !origins.is_empty() {
+            self.term_cache.clear();
         }
         for origin in &origins {
             if let Some(names) = self.by_origin.get(origin) {
@@ -857,6 +864,7 @@ impl Projector {
         origin: &str,
         bankroll: &BankrollState,
         at: &UtcInstant,
+        term_cache: &mut TermCache,
     ) -> Result<Arc<Resolution>, String> {
         let (current, _) = reading::outcome::CurrentListing::from_batch(resolver, agreement)
             .ok_or("book: no listing declaration")?;
@@ -869,7 +877,7 @@ impl Projector {
         });
         let claim = |course: &Result<Course, String>| matches!(course, Ok(c) if matches!(&*c.venue, Venue::Claim(_)));
         let compile = match &accounts {
-            Ok(courses) if courses.iter().any(|(_, course)| claim(course)) => Some(CompileInput::of(view, &listing)),
+            Ok(courses) if courses.iter().any(|(_, course)| claim(course)) => Some(CompileInput::of_cached(view, &listing, term_cache)),
             Ok(_) | Err(_) => None,
         };
         let mut readers: Vec<_> = view.agreement_lineage(agreement).iter().map(|a| scoped_key(a.id())).collect();

@@ -219,6 +219,13 @@ fn grade_asset_dispute_and_withdrawal_are_not_interchangeable() -> Result<(), St
     let proof = c.compile(&view, &listings[0])?.witnesses;
     let parallel = worker.compile(&view, &listings[0])?;
     assert!(std::sync::Arc::ptr_eq(&proof, &parallel.witnesses));
+    let mut term_cache = reading::outcome::TermCache::default();
+    let in0 = reading::outcome::CompileInput::of_cached(&view, &listings[0], &mut term_cache)?;
+    let in1 = reading::outcome::CompileInput::of_cached(&view, &listings[1], &mut term_cache)?;
+    assert!(in0.shares_term(&in1), "listings citing the same contract spec share one Arc<SharedTerm>");
+    term_cache.clear();
+    let in0_rebuilt = reading::outcome::CompileInput::of_cached(&view, &listings[0], &mut term_cache)?;
+    assert!(!in0.shares_term(&in0_rebuilt), "clearing the cache builds a fresh SharedTerm");
     let mut absent = view::Folded::default();
     append(&mut absent, "kalshi", "venue/terms", include_bytes!("../../../../rows/sources/kalshi.json"));
     append(&mut absent, "kalshi", "rest/markets", include_bytes!("../fixtures/kalshi_settled_markets.json"));

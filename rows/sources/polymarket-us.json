@@ -2055,6 +2055,7 @@
           {
             "channel": "rest/events_closed",
             "path": "/v1/events?active=false&closed=true",
+            "enabled": false,
             "host_kind": "public",
             "require_auth": false,
             "auth_only": false,
