@@ -14,8 +14,10 @@
 # a start is never a stop.
 [Unit]
 Description=SemArb capture on the operating tape
-After=network-online.target
+After=network-online.target semarb-secrets.service
 Wants=network-online.target
+# The keys --bindings names live in a tmpfs: its own unit writes them before every start.
+Requires=semarb-secrets.service
 
 [Service]
 # Capture is the desk; what follows or archives it takes the processor only when capture leaves it.

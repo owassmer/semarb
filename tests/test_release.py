@@ -535,3 +535,29 @@ def test_a_fresh_tape_restarts_every_follower_and_an_upgrade_only_those_chosen(t
     assert "restart = None" in release.START and "restart = units_to_restart(" in release.UPGRADE
     assert release.UPGRADE.index("if 'semarb-capture.service' in restart:") < release.UPGRADE.index(
         "sh('systemctl', 'restart', 'semarb-capture')")
+
+
+def test_capture_never_starts_without_the_keys_it_binds_in_a_tmpfs():
+    capture = (ROOT / "deploy/systemd/semarb-capture.service").read_text().splitlines()
+    secrets = (ROOT / "deploy/systemd/semarb-secrets.service").read_text().splitlines()
+    assert "Requires=semarb-secrets.service" in capture
+    assert "After=network-online.target semarb-secrets.service" in capture
+    assert any("--bindings /run/semarb/secrets.json" in line for line in capture)
+    assert "Type=oneshot" in secrets and "Before=semarb-capture.service" in secrets
+    assert "ExecStart=/usr/bin/python3 -IS /opt/semarb/current/fetch_secrets.py" in secrets
+    assert HOST["files"]["fetch_secrets.py"] == "deploy/fetch_secrets.py"
+    assert '"/run/semarb/secrets.json"' in (ROOT / "deploy/fetch_secrets.py").read_text()
+    # A changed fetch refreshes the keys; a changed binary does not refetch them.
+    assert restarted(["fetch_secrets.py"]) == {"semarb-secrets.service"}
+    assert "semarb-secrets.service" not in restarted(["capture", "rows/sources/kalshi.json"])
+
+
+def test_every_unit_the_host_places_is_one_the_release_ships():
+    shipped = {path.name for path in (ROOT / "deploy/systemd").iterdir()}
+    placed = {unit for plane in HOST["cores"]["planes"] for unit in plane["units"]}
+    external = {"semarb-ibgateway.service", "semarb-ibgateway-display.service"}
+    assert placed - external <= shipped, placed - external - shipped
+
+
+def test_decide_states_its_stage_timings_from_its_own_unit():
+    assert "Environment=SEMARB_DESK_PROFILE=1" in (ROOT / "deploy/systemd/semarb-desk.service").read_text()

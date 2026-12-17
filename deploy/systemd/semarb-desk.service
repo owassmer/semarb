@@ -29,6 +29,8 @@ MemoryMax=30%
 OOMScoreAdjust=900
 UMask=0077
 EnvironmentFile=/data/operating/config/capture.env
+# Each decision's stage timings on stderr (`desk {...}` lines): how its time to the search is read.
+Environment=SEMARB_DESK_PROFILE=1
 # Follow the catalog and custody rings once both and the market mappings belong
 # to one capture run. The wait exits on publication, shutdown or a read error.
 TimeoutStartSec=infinity
