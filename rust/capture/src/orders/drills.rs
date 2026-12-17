@@ -4216,6 +4216,7 @@ mod plane1_custody_drills {
                 warmup: warmup.clone(),
                 catalog_socket: Some(catalog_path.clone()),
                 cells_path: Some(cells_path.clone()),
+                local_orders: None,
             };
             thread::spawn(move || {
                 serve_order_boundary_with_planes(
@@ -4357,6 +4358,7 @@ mod plane1_custody_drills {
             credentials: cfg.credentials.clone(),
             catalog: super::super::CatalogClient::new(catalog_path.clone(), stop.clone()),
             stop: stop.clone(),
+            reactor: None,
         };
         let mut template = exercise.clone();
         view::encoding::GrantTrigger::reset(&mut template);
@@ -4364,7 +4366,11 @@ mod plane1_custody_drills {
         template.encode(&mut encoded);
         let mut requests = vec![encoded];
         requests.extend(siblings);
-        let prepare = |requests| super::super::prepare::Request::Prepare { seq: seq.0, requests };
+        let prepare = |requests| super::super::prepare::Request::Prepare {
+            seq: seq.0,
+            requests,
+            triggers: None,
+        };
         requests.swap(1, 2);
         assert!(matches!(
             preparation.prepare(&writer, &publication.grants, prepare(requests.clone())),
@@ -4490,7 +4496,11 @@ mod plane1_custody_drills {
         let mut invalid = requests;
         invalid.swap(1, 2);
         assert!(matches!(preparation.prepare(&writer, &publication.grants,
-            super::super::prepare::Request::Prepare { seq: replacement.0, requests: invalid }),
+            super::super::prepare::Request::Prepare {
+                seq: replacement.0,
+                requests: invalid,
+                triggers: None,
+            }),
             Err(reason) if reason == "grant_membership_mismatch"));
         assert_eq!(publication.grants.lock().unwrap().seq, Some(seq.0));
         let key = view::scoped_key(kxka.id());
@@ -5018,6 +5028,7 @@ mod plane1_custody_drills {
                 warmup: Default::default(),
                 catalog_socket: Some(catalog_path),
                 cells_path: None,
+                local_orders: None,
             };
             thread::spawn(move || {
                 serve_order_boundary_with_planes(
@@ -5776,6 +5787,7 @@ mod plane1_custody_drills {
                 warmup: warmup.clone(),
                 catalog_socket: Some(catalog_path.clone()),
                 cells_path: Some(cells_path.clone()),
+                local_orders: None,
             };
             thread::spawn(move || {
                 serve_order_boundary_with_planes(
@@ -5919,6 +5931,7 @@ mod plane1_custody_drills {
             credentials: cfg.credentials.clone(),
             catalog: super::super::CatalogClient::new(catalog_path.clone(), stop.clone()),
             stop: stop.clone(),
+            reactor: None,
         };
         let ready = preparation
             .prepare(
@@ -5927,6 +5940,7 @@ mod plane1_custody_drills {
                 super::super::prepare::Request::Prepare {
                     seq: seq.0,
                     requests: templates,
+                    triggers: None,
                 },
             )
             .expect("prepare sequential grant");
@@ -6263,6 +6277,669 @@ mod plane1_custody_drills {
         }
         assert!(contradicted, "tampered seq-c-child finding must appear");
         let _ = fs::remove_dir_all(&tampered_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end CONSTITUTION §6.3 EXEC guard-dispatch loopback drill:
+    /// 1. `prepare_grant` with `triggers: Some(encoded_deps)` arms `intake::hot_path::market::Live`
+    ///    directly inside `capture::orders::reactor` (zero `decide` watcher, zero Unix socket IPC).
+    /// 2. With zero Unix-socket `Submitter` open, crossing the guard band on `.changes` SHM fires
+    ///    the pre-authorized `GrantTrigger` via `PendingSubmission::local` straight into `OrderInbox`
+    ///    and emits the real wire HTTP POST onto the loopback venue server.
+    /// 3. Adversarial controls: a malformed trigger dependency fails closed without displacing the
+    ///    serving policy, and superseding `seq` immediately disarms a previously armed EXEC policy.
+    #[test]
+    fn exec_reactor_fires_guarded_order_in_process_without_decide_and_retires_on_supersede() {
+        use exact::name::{Agreement, Scoped};
+        use exact::num::Q;
+        use rustls::{ServerConnection, StreamOwned};
+        use std::io::Write;
+        use std::sync::{mpsc, Arc, Mutex};
+        use tape::record::{Direction, Record};
+        use tape::retention::StorageClass;
+        use tape::shm::{
+            cells::{CellBook, Cells},
+            changes::{Change as ShmChange, Level, Made, Top},
+        };
+        use tape::store::{TapeConfig, TapeWriter};
+        use tape::submission::Submissions;
+        use view::custody::{CatalogReply, CatalogRequest, PinListing};
+        use view::encoding::Encoded;
+        use view::{Act, DecisionRef, GuardSource, OrderIntent, OrderRequest, QuoteGuard};
+
+        let dir = scratch("exec-reactor-guard-dispatch");
+        let _ = fs::remove_dir_all(&dir);
+        let (cfg, listener, server_cfg) = seed(&dir);
+        let run_id = clock::now().wall_ns;
+        let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
+        let stop = StopSignal::new();
+
+        let (fold_handle, ledger) = crate::applier::spawn_custody(
+            Arc::clone(&writer),
+            writer.tap(usize::MAX).expect("tap"),
+            None,
+            &crate::applier::Shared::detached(),
+            Arc::new(crate::latency::LatencyRegistry::new()),
+            stop.clone(),
+        )
+        .expect("spawn custody applier");
+
+        let began = writer
+            .append_durable(Record::Began {
+                run_id,
+                monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0; 32],
+            })
+            .expect("began");
+        let bundle =
+            codec::provenance::load_scoped_bundle(&loopback_sources(), |origin| origin == "kalshi")
+                .expect("loopback bundle");
+        let governor = Arc::new(crate::governor::RateGovernor::new());
+        let _ = governor.configure_from_term_events(&bundle.declarations);
+        for source in bundle.frames {
+            writer
+                .append_with_class(
+                    Record::Frame {
+                        stream_id: 99,
+                        origin: source.origin,
+                        channel: source.channel,
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 200,
+                        payload: source.payload,
+                    },
+                    StorageClass::Permanent,
+                )
+                .expect("bundle frame");
+        }
+        writer
+            .append_durable(Record::Word {
+                said: "EXEC §6.3 guard dispatch drill".to_owned(),
+                at: "2026-12-17T20:30:00Z".to_owned(),
+                given_in: "exec-reactor-drill".to_owned(),
+                acting: vec!["kalshi".to_owned()],
+                withdrawn_bound: None,
+            })
+            .expect("word");
+        let snap_payload = json!({
+            "type": "orderbook_snapshot",
+            "sid": 1,
+            "seq": 1,
+            "msg": {
+                "market_ticker": "KXPIN1",
+                "yes_dollars_fp": [["0.4800", "200.00"]],
+                "no_dollars_fp": [["0.5000", "200.00"]]
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let snap_env = writer
+            .append_with_class(
+                Record::Frame {
+                    stream_id: 7,
+                    origin: "kalshi".to_owned(),
+                    channel: "ws/v2".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 1,
+                    payload: snap_payload,
+                },
+                StorageClass::Permanent,
+            )
+            .expect("book snapshot");
+        let _ = ledger.now(|f| f.view.cut_u64()).expect("synced");
+
+        let cells_path = dir.join("plane2.cells");
+        let cells_writer = Cells::create(&cells_path, run_id).expect("cells");
+        let origin_slot = cells_writer.slot("kalshi", b"", b"").expect("origin slot");
+        assert!(cells_writer.claim(origin_slot, 0));
+        let kxka = Agreement::of(Scoped::of(b"kalshi market", b"KXPIN1"));
+        let kxka_slot = cells_writer
+            .slot("kalshi", kxka.id().registry(), kxka.id().code())
+            .expect("kxka slot");
+        assert!(cells_writer.claim(kxka_slot, 1));
+        let cell_sequence = cells_writer
+            .write(
+                kxka_slot,
+                &CellBook {
+                    book_sequence: 1,
+                    receipt: snap_env.seq.0,
+                    epoch: 0,
+                    wall_ns: snap_env.stamp.wall_ns,
+                    monotonic_ns: snap_env.stamp.monotonic_ns,
+                    stream_id: 7,
+                    bid_scales: (2, 0),
+                    ask_scales: (2, 0),
+                    flags: 0,
+                    bids: &[(48, 200)],
+                    asks: &[(50, 200)],
+                },
+            )
+            .expect("write initial book cell");
+
+        let p3_view = build_plane3_kalshi_view("KXPIN1", "EVPIN1", "SERPIN1");
+        let valid_pin: PinListing = p3_view
+            .view
+            .extract_pin_listing("kalshi", &kxka, [0xABu8; 32], None)
+            .expect("pin docs")
+            .expect("extract pin");
+        let catalog_path = dir.join("catalog");
+        let pin_srv = valid_pin.clone();
+        let kxka_srv = kxka.clone();
+        let catalog_srv = LoopbackCatalog::bind(catalog_path.clone(), move |req| match req {
+            CatalogRequest::Pin { origin, listing, at_least }
+                if origin == "kalshi" && listing == kxka_srv =>
+            {
+                let mut pin = pin_srv.clone();
+                pin.catalog_cut = at_least;
+                CatalogReply::Pinned(Box::new(pin))
+            }
+            CatalogRequest::Pin { .. } => CatalogReply::Unknown {
+                why: "not_in_catalog".to_owned(),
+                cut: 3,
+            },
+            CatalogRequest::Search { .. } => CatalogReply::Found {
+                cut: 3,
+                listings: Vec::new(),
+                complete: Vec::new(),
+            },
+            CatalogRequest::Factors { claims, .. } => CatalogReply::Lowered {
+                cursor: view::custody::SemanticCursor {
+                    epoch: [1; 32],
+                    next: 3,
+                    chain: [2; 32],
+                    revision: 0,
+                    continuation: [0; 32],
+                },
+                complete: claims.is_empty(),
+                digest: [0; 32],
+                form: [0u8; 32],
+                census: Vec::new(),
+                relation: Vec::new(),
+            },
+            CatalogRequest::FactorsSince { from, .. } => CatalogReply::Changes {
+                from,
+                to: view::custody::SemanticCursor { next: 3, ..from },
+                digest: [0; 32],
+                form: [0u8; 32],
+                census: Vec::new(),
+                removed: Vec::new(),
+                replaced: Vec::new(),
+            },
+        })
+        .expect("bind loopback catalog");
+
+        let cut = snap_env.seq.0;
+        let menu = [0x63u8; 32];
+        let mut publication = crate::decisions::grants::Publication::new(
+            None,
+            intake::execution::PolicyOwner {
+                tape: crate::orders::tape_identity(&writer).unwrap().1,
+                epoch: began.seq.0,
+                run: run_id,
+            },
+        );
+        let chain = publication.chain(&writer, cut).expect("decision cut");
+
+        let wire_orders: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let wire_orders_srv = Arc::clone(&wire_orders);
+        let (server_lifetime, shutdown) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            listener.set_nonblocking(true).expect("nb");
+            while matches!(shutdown.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                let stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let server_cfg = Arc::clone(&server_cfg);
+                let wire_orders_srv = Arc::clone(&wire_orders_srv);
+                thread::spawn(move || {
+                    stream.set_nonblocking(false).expect("blocking");
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let conn = ServerConnection::new(server_cfg).expect("srv conn");
+                    let mut tls = StreamOwned::new(conn, stream);
+                    while tls.conn.is_handshaking() {
+                        if tls.conn.complete_io(&mut tls.sock).is_err() {
+                            return;
+                        }
+                    }
+                    while let Some((_method, _target, body)) = read_request(&mut tls) {
+                        let req_json: serde_json::Value = match serde_json::from_slice(&body) {
+                            Ok(v) => v,
+                            Err(_) => json!({}),
+                        };
+                        let cid = match req_json["client_order_id"].as_str() {
+                            Some(s) => s.to_owned(),
+                            None => "ord".to_owned(),
+                        };
+                        wire_orders_srv.lock().unwrap().push(cid.clone());
+                        let payload = json!({
+                            "order_id": format!("exch-{cid}"),
+                            "client_order_id": cid,
+                            "ticker": "KXPIN1",
+                            "fill_count": "5.00",
+                            "remaining_count": "0.00",
+                            "ts_ms": 1797478000000u64
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        if tls.write_all(resp.as_bytes()).is_err() || tls.flush().is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let (exec_reactor, exec_inbox) =
+            super::super::reactor::spawn(stop.clone()).expect("spawn exec reactor");
+        let submissions = Submissions::bind(&dir).expect("bind submissions");
+        let grants = publication.grants.clone();
+        let warmup = Arc::new(super::super::Warmup::default());
+        let boundary = {
+            let writer = Arc::clone(&writer);
+            let ledger = ledger.clone();
+            let creds = Arc::clone(&cfg.credentials);
+            let trust = Arc::clone(&cfg.trust);
+            let host_overrides = cfg.host_overrides.clone();
+            let governor = Arc::clone(&governor);
+            let stop = stop.clone();
+            let planes = PlaneBoundaryConfig {
+                grants,
+                warmup: warmup.clone(),
+                catalog_socket: Some(catalog_path.clone()),
+                cells_path: Some(cells_path.clone()),
+                local_orders: Some(Arc::new(Mutex::new(Some(exec_inbox)))),
+            };
+            thread::spawn(move || {
+                serve_order_boundary_with_planes(
+                    submissions,
+                    writer,
+                    ledger,
+                    creds,
+                    trust,
+                    host_overrides,
+                    None,
+                    governor,
+                    stop,
+                    run_id,
+                    None,
+                    planes,
+                    codec::declared().expect("fixture bindings"),
+                );
+            })
+        };
+
+        let mut preparation = super::super::prepare::Context {
+            warmup,
+            hosts: cfg.host_overrides.clone(),
+            sources: super::super::exercise::Sources::new(cells_path.clone(), run_id),
+            ledger: ledger.clone(),
+            credentials: cfg.credentials.clone(),
+            catalog: super::super::CatalogClient::new(catalog_path.clone(), stop.clone()),
+            stop: stop.clone(),
+            reactor: Some(exec_reactor),
+        };
+
+        let deadline = clock::now().monotonic_ns + 60_000_000_000;
+        let source = GuardSource::Book {
+            origin: "kalshi".into(),
+            listing: kxka.clone(),
+        };
+        let make_read = |seq_cell: u64, cut_ex: u64, stamp: tape::clock::Stamp| view::MarketRead {
+            source: source.clone(),
+            run: run_id,
+            slot: kxka_slot,
+            cell_sequence: seq_cell,
+            cut: cut_ex,
+            stamp: view::Stamp {
+                wall_ns: stamp.wall_ns,
+                monotonic_ns: stamp.monotonic_ns,
+            },
+            epoch: Some(0),
+            stream_id: Some(7),
+            stream_label: None,
+            valid_ns: None,
+            generation: cut,
+            version: menu,
+            max_age_ns: deadline - stamp.monotonic_ns,
+        };
+        let init_read = make_read(cell_sequence, snap_env.seq.0 + 1, snap_env.stamp);
+
+        let make_guarded = |id: &str, low_cents: u64| OrderRequest {
+            client_order_id: id.to_owned(),
+            origin: "kalshi".to_owned(),
+            account: None,
+            act: Act::Enter {
+                listing: kxka.clone(),
+                intent: OrderIntent::BuyLong,
+                quantity: Q::from_u64(5),
+                limit: ratio(50, 100),
+                immediate: false,
+                post_only: true,
+            },
+            deadline_monotonic_ns: deadline,
+            decision: Some(DecisionRef {
+                menu,
+                chain,
+                alternative: 0,
+                cut,
+            }),
+            guards: vec![QuoteGuard {
+                source: source.clone(),
+                low: Some(ratio(low_cents, 100)),
+                high: None,
+            }],
+            contingent: None,
+        };
+
+        let publish_policy = |publication: &mut crate::decisions::grants::Publication,
+                              req: &OrderRequest,
+                              read: &view::MarketRead| {
+            let mut canonical = req.clone();
+            canonical.deadline_monotonic_ns = 0;
+            let ex = view::Exercise {
+                request: req.clone(),
+                reads: vec![read.clone()],
+            };
+            let mut tpl = ex.clone();
+            view::encoding::GrantTrigger::reset(&mut tpl);
+            let mut tpl_bytes = Vec::new();
+            tpl.encode(&mut tpl_bytes);
+            let mut dep_bytes = Vec::new();
+            read.encode(&mut dep_bytes);
+            let mut grant = json!({
+                "cut": cut,
+                "menu": tape::blob::digest_hex(&menu),
+                "chain": tape::blob::digest_hex(&chain),
+                "acts": [{"column": 0}],
+                "orders": [&req.client_order_id],
+                "authorizations": [{
+                    "cut": cut,
+                    "menu": menu,
+                    "chain": chain,
+                    "alternative": 0,
+                    "client_order_id": req.client_order_id,
+                    "pin": req.pin_target(),
+                    "request_sha256": tape::blob::sha256_bytes(&encode_order_req(&canonical)),
+                    "market_sha256": view::MarketRead::commitment(&ex.reads),
+                    "expires_monotonic_ns": req.deadline_monotonic_ns,
+                }],
+            });
+            grant["issuance"] = json!(intake::execution::Issuance {
+                cursor: publication.cursor.clone(),
+                content: tape::blob::sha256_bytes(&serde_json::to_vec(&grant).unwrap()),
+            });
+            let seq = publication
+                .record(
+                    &writer,
+                    Record::EconomicDecision {
+                        cut: tape::record::Seq(cut),
+                        schema: tape::record::ECONOMIC_INLINE_SCHEMA,
+                        payload: serde_json::to_vec(&grant).expect("grant bytes"),
+                    },
+                    &[snap_env.seq],
+                )
+                .expect("publish decision");
+            (seq.0, vec![tpl_bytes], vec![dep_bytes])
+        };
+
+        // Scenario 1: arm Policy 1 (best_bid >= 0.55) inside EXEC with zero decide process.
+        let req1 = make_guarded("exec-guarded-1", 55);
+        let (seq1, tpls1, deps1) = publish_policy(&mut publication, &req1, &init_read);
+        let bad = preparation.prepare(
+            &writer,
+            &publication.grants,
+            super::super::prepare::Request::Prepare {
+                seq: seq1,
+                requests: tpls1.clone(),
+                triggers: Some(vec![vec![0xFF, 0x00, 0x42]]),
+            },
+        );
+        assert!(bad.is_err(), "malformed trigger dependency must be refused");
+
+        let ready1 = preparation
+            .prepare(
+                &writer,
+                &publication.grants,
+                super::super::prepare::Request::Prepare {
+                    seq: seq1,
+                    requests: tpls1,
+                    triggers: Some(deps1),
+                },
+            )
+            .expect("prepare EXEC-owned guarded policy 1");
+        assert_eq!(ready1.ready, vec!["exec-guarded-1"]);
+
+        thread::sleep(Duration::from_millis(60));
+        assert!(
+            wire_orders.lock().unwrap().is_empty(),
+            "order must stay dormant before guard crosses"
+        );
+
+        let cross1_payload = json!({
+            "type": "orderbook_snapshot",
+            "sid": 1,
+            "seq": 2,
+            "msg": {
+                "market_ticker": "KXPIN1",
+                "yes_dollars_fp": [["0.5600", "200.00"]],
+                "no_dollars_fp": [["0.4200", "200.00"]]
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let cross1_env = writer
+            .append_with_class(
+                Record::Frame {
+                    stream_id: 7,
+                    origin: "kalshi".to_owned(),
+                    channel: "ws/v2".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 1,
+                    payload: cross1_payload,
+                },
+                StorageClass::Permanent,
+            )
+            .expect("append crossing book snapshot");
+        let cross1_stamp = cross1_env.stamp;
+        let cross1_receipt = cross1_env.seq.0;
+        let cross1_seq = cells_writer
+            .write(
+                kxka_slot,
+                &CellBook {
+                    book_sequence: 2,
+                    receipt: cross1_receipt,
+                    epoch: 0,
+                    wall_ns: cross1_stamp.wall_ns,
+                    monotonic_ns: cross1_stamp.monotonic_ns,
+                    stream_id: 7,
+                    bid_scales: (2, 0),
+                    ask_scales: (2, 0),
+                    flags: 0,
+                    bids: &[(56, 200)],
+                    asks: &[(58, 200)],
+                },
+            )
+            .expect("write crossing book cell");
+        cells_writer
+            .changes()
+            .publish(
+                Made {
+                    receipt: cross1_receipt,
+                    stream_id: 7,
+                    wall_ns: cross1_stamp.wall_ns,
+                    monotonic_ns: cross1_stamp.monotonic_ns,
+                },
+                &[ShmChange::Book {
+                    slot: kxka_slot,
+                    cell_seq: cross1_seq,
+                    top: Top {
+                        epoch: 0,
+                        held: true,
+                        bid: Some(Level {
+                            price: 56,
+                            quantity: 200,
+                            price_scale: 2,
+                            quantity_scale: 0,
+                        }),
+                        ask: Some(Level {
+                            price: 58,
+                            quantity: 200,
+                            price_scale: 2,
+                            quantity_scale: 0,
+                        }),
+                    },
+                }],
+            )
+            .expect("publish crossing change");
+
+        let wait_start = Instant::now();
+        while wire_orders.lock().unwrap().is_empty() {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "EXEC in-process reactor failed to emit guarded order on SHM crossing"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            *wire_orders.lock().unwrap(),
+            vec!["exec-guarded-1".to_owned()]
+        );
+
+        // Scenario 2 (Adversarial): arm Policy 2 (best_bid >= 0.62), then immediately supersede
+        // with Policy 3 (`triggers: None`) — crossing 0.65 must emit ZERO orders for Policy 2.
+        let read2 = make_read(cross1_seq, cross1_receipt + 1, cross1_stamp);
+        let req2 = make_guarded("exec-guarded-superseded", 62);
+        let (seq2, tpls2, deps2) = publish_policy(&mut publication, &req2, &read2);
+        let ready2 = preparation
+            .prepare(
+                &writer,
+                &publication.grants,
+                super::super::prepare::Request::Prepare {
+                    seq: seq2,
+                    requests: tpls2,
+                    triggers: Some(deps2),
+                },
+            )
+            .expect("prepare EXEC policy 2");
+        assert_eq!(ready2.ready, vec!["exec-guarded-superseded"]);
+
+        // Supersede seq2 with seq3 (a higher-threshold guarded policy at 0.90).
+        let req3 = make_guarded("exec-guarded-3", 90);
+        let (seq3, tpls3, deps3) = publish_policy(&mut publication, &req3, &read2);
+        let ready3 = preparation
+            .prepare(
+                &writer,
+                &publication.grants,
+                super::super::prepare::Request::Prepare {
+                    seq: seq3,
+                    requests: tpls3,
+                    triggers: Some(deps3),
+                },
+            )
+            .expect("supersede EXEC policy 2");
+        assert_eq!(ready3.ready, vec!["exec-guarded-3"]);
+
+        let cross2_stamp = clock::now();
+        let cross2_receipt = cross1_receipt + 1;
+        let cross2_seq = cells_writer
+            .write(
+                kxka_slot,
+                &CellBook {
+                    book_sequence: 3,
+                    receipt: cross2_receipt,
+                    epoch: 0,
+                    wall_ns: cross2_stamp.wall_ns,
+                    monotonic_ns: cross2_stamp.monotonic_ns,
+                    stream_id: 7,
+                    bid_scales: (2, 0),
+                    ask_scales: (2, 0),
+                    flags: 0,
+                    bids: &[(65, 200)],
+                    asks: &[(67, 200)],
+                },
+            )
+            .expect("write superseded crossing cell");
+        cells_writer
+            .changes()
+            .publish(
+                Made {
+                    receipt: cross2_receipt,
+                    stream_id: 7,
+                    wall_ns: cross2_stamp.wall_ns,
+                    monotonic_ns: cross2_stamp.monotonic_ns,
+                },
+                &[ShmChange::Book {
+                    slot: kxka_slot,
+                    cell_seq: cross2_seq,
+                    top: Top {
+                        epoch: 0,
+                        held: true,
+                        bid: Some(Level {
+                            price: 65,
+                            quantity: 200,
+                            price_scale: 2,
+                            quantity_scale: 0,
+                        }),
+                        ask: Some(Level {
+                            price: 67,
+                            quantity: 200,
+                            price_scale: 2,
+                            quantity_scale: 0,
+                        }),
+                    },
+                }],
+            )
+            .expect("publish superseded crossing change");
+
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            *wire_orders.lock().unwrap(),
+            vec!["exec-guarded-1".to_owned()],
+            "superseded EXEC policy must remain disarmed on later crossing"
+        );
+
+        stop.trigger("drill_complete");
+        drop(server_lifetime);
+        let _ = writer.close("drill_complete");
+        boundary.join().expect("join boundary");
+        fold_handle.join().expect("join fold");
+        server.join().expect("join loopback server");
+        drop(preparation);
+        drop(catalog_srv);
+        drop(cells_writer);
+        let _ = fs::remove_file(&cells_path);
+
+        // Cold custody audit must independently support the in-process EXEC-triggered order.
+        let mut auditor = super::super::audit::Auditor::open_custody(
+            &dir,
+            None,
+            tape::blob::BlobStore::for_tape_dir(&dir),
+        )
+        .expect("open custody auditor");
+        let mut findings = Vec::new();
+        while let Some(f) = auditor.judge_next().expect("judge_next") {
+            findings.push(f);
+        }
+        assert!(
+            findings.iter().any(|f| f.client_order_id == "exec-guarded-1"
+                && f.verdict == super::super::audit::Verdict::Supported),
+            "cold custody audit must support exec-guarded-1: {findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|f| f.client_order_id == "exec-guarded-superseded"),
+            "superseded policy must write zero WAL intents"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

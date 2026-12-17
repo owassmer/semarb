@@ -1,11 +1,8 @@
 //! A nonempty decision is staged. Only custody's durable acceptance of its
 //! exact ordered templates can replace a serving portfolio.
-use super::{advance_write, authorized, template, Activation, Handle, Plan};
+use super::{advance_write, authorized, template, Handle, Plan};
 use intake::execution::GrantReady;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::atomic::Ordering,
-};
+use std::collections::{BTreeMap, BTreeSet};
 use tape::{
     clock,
     submission::{PreparedSubmission, Submitter, Unrecorded, WriteFailure, Writing},
@@ -18,6 +15,8 @@ struct Prepare<'a> {
     kind: &'static str,
     seq: u64,
     requests: &'a [Vec<u8>],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    triggers: Option<&'a [Vec<u8>]>,
 }
 
 pub(super) fn membership(
@@ -86,7 +85,12 @@ impl Prepared {
         while !partial.is_empty() {
             partial.retain(|&index| {
                 let cancel = &mut self.cancels[index];
-                !advance_write(&mut cancel.write, &orders[cancel.slot], self.ack.seq, &handle.current)
+                !advance_write(
+                    &mut cancel.write,
+                    &orders[cancel.slot],
+                    self.ack.seq,
+                    &handle.current,
+                )
             });
         }
         let pending: Vec<_> = self
@@ -94,9 +98,9 @@ impl Prepared {
             .drain(..)
             .map(|cancel| {
                 let order = &orders[cancel.slot];
-                let reply = cancel
-                    .write
-                    .and_then(|frame| frame.finish(|| authorized(order, self.ack.seq, &handle.current)));
+                let reply = cancel.write.and_then(|frame| {
+                    frame.finish(|| authorized(order, self.ack.seq, &handle.current))
+                });
                 (order, cancel.started, reply)
             })
             .collect();
@@ -147,23 +151,30 @@ impl Handle {
             kind: "prepare_grant",
             seq,
             requests: templates,
+            triggers: plan.map(|p| p.dependencies.as_slice()),
         })
         .map_err(|e| e.to_string())?;
-        let expiry = requests.iter().map(|r| r.deadline_monotonic_ns).max()
+        let expiry = requests
+            .iter()
+            .map(|r| r.deadline_monotonic_ns)
+            .max()
             .ok_or("empty preparation")?;
         if self.staged != seq || clock::now().monotonic_ns >= expiry {
             return Err("stale preparation".into());
         }
-        // Obtain local order capacity before asking custody to switch.
-        // A local connection failure cannot displace the serving policy.
-        let sockets = (0..requests.len()).map(|_| orders.prepare())
-            .collect::<std::io::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+        // Only immediate cancels travel from decide; guarded entries are watched
+        // and dispatched in-process inside EXEC (`capture::orders::reactor`).
+        let cancel_count = requests
+            .iter()
+            .filter(|order| matches!(order.act, Act::Cancel { .. }))
+            .count();
+        let sockets = (0..cancel_count)
+            .map(|_| orders.prepare())
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
         // Lost replies are ambiguous. Ask for the exact same activation
         // receipt, without recording another decision or changing deadlines.
         let ack = 'receipt: loop {
-            if plan.is_some_and(|p| p.retired.load(Ordering::Acquire)) {
-                return Err("reaction reader retired before preparation".into());
-            }
             if clock::now().monotonic_ns >= expiry {
                 return Err("preparation expired before custody acknowledgement".into());
             }
@@ -177,8 +188,10 @@ impl Handle {
                 }
             }
             match pending.reply() {
-                Ok(receipt) => break serde_json::from_str(&receipt)
-                    .map_err(|e| format!("invalid grant receipt: {e}"))?,
+                Ok(receipt) => {
+                    break serde_json::from_str(&receipt)
+                        .map_err(|e| format!("invalid grant receipt: {e}"))?
+                }
                 Err(Unrecorded::Refused(reason)) => return Err(reason),
                 Err(Unrecorded::Unanswered(_)) => continue,
             }
@@ -195,7 +208,12 @@ impl Handle {
         connections: Vec<PreparedSubmission>,
         orders: &Submitter,
     ) -> Result<Prepared, String> {
-        let super::Publication { cut, seq, policy, payload } = publication;
+        let super::Publication {
+            cut,
+            seq,
+            policy,
+            payload,
+        } = publication;
         if ack.binding.owner.run != self.feed.run() {
             return Err("foreign policy writer".into());
         }
@@ -217,46 +235,24 @@ impl Handle {
             cancels: Vec::new(),
         };
         let mut connections = connections.into_iter();
-        let mut sockets = Vec::with_capacity(requests.len());
-        for request in requests {
-            let column = request
+        for (slot, order) in requests.iter().enumerate() {
+            if !matches!(order.act, Act::Cancel { .. }) {
+                continue;
+            }
+            let column = order
                 .decision
                 .as_ref()
                 .ok_or("missing grant reference")?
                 .alternative;
-            let socket = if columns[&column] && !prepared.unavailable.contains_key(&column) {
-                // Preflight can outlive the local socket deadline. Only
-                // reuse a connection with a live reservation.
-                let connection = match connections.next() {
-                    Some(socket) if !socket.expired() => Ok(socket),
-                    Some(_) | None => orders.prepare(),
-                };
-                match connection {
-                    Ok(socket) => Some(socket),
-                    Err(error) => {
-                        prepared.unavailable.insert(column, error.to_string());
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            sockets.push((column, socket));
-        }
-        for (column, socket) in &sockets {
-            if socket.as_ref().is_some_and(|socket| socket.expired()) {
-                prepared
-                    .unavailable
-                    .insert(*column, "prepared socket expired".into());
+            if !columns[&column] || prepared.unavailable.contains_key(&column) {
+                continue;
             }
-        }
-        let mut remaining = 0;
-        let mut entries = Vec::with_capacity(sockets.len());
-        for (slot, (column, socket)) in sockets.into_iter().enumerate() {
-            let order = &requests[slot];
-            let mut entry = None;
-            if let Some(socket) = socket.filter(|_| !prepared.unavailable.contains_key(&column)) {
-                if matches!(order.act, Act::Cancel { .. }) {
+            let connection = match connections.next() {
+                Some(socket) if !socket.expired() => Ok(socket),
+                Some(_) | None => orders.prepare(),
+            };
+            match connection {
+                Ok(socket) => {
                     let mut bytes = Vec::new();
                     GrantTrigger::write(&mut bytes, seq, slot, order.deadline_monotonic_ns, &[]);
                     let started = clock::now().monotonic_ns;
@@ -266,41 +262,9 @@ impl Handle {
                         started,
                         write,
                     });
-                } else {
-                    entry = Some(socket);
-                    remaining += 1;
                 }
-            }
-            entries.push(entry);
-        }
-        if let Some(plan) = plan {
-            let mut withdrawn = Vec::new();
-            for (region, column) in plan.columns.iter().enumerate() {
-                if !*columns
-                    .get(column)
-                    .ok_or("custody omitted a priced alternative")?
-                    || prepared.unavailable.contains_key(column)
-                {
-                    withdrawn.push(region);
-                }
-            }
-            if plan
-                .activate
-                .try_send(Activation {
-                    seq,
-                    boundary: self.feed.reserved(),
-                    sockets: entries,
-                    remaining,
-                    withdrawn,
-                })
-                .is_err()
-            {
-                for &column in &plan.columns {
-                    if columns[&column] {
-                        prepared.unavailable.entry(column).or_insert_with(|| {
-                            "reaction policy retired before custody readiness".into()
-                        });
-                    }
+                Err(error) => {
+                    prepared.unavailable.insert(column, error.to_string());
                 }
             }
         }

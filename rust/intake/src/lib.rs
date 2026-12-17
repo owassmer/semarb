@@ -12,6 +12,7 @@ pub mod clearing;
 pub mod entry;
 pub mod execution;
 pub mod fold;
+pub mod hot_path;
 pub mod lane;
 pub mod guards;
 pub mod ops;

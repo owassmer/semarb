@@ -14,7 +14,12 @@ use view::Exercise;
 #[serde(tag = "kind", deny_unknown_fields)]
 pub(crate) enum Request {
     #[serde(rename = "prepare_grant")]
-    Prepare { seq: u64, requests: Vec<Vec<u8>> },
+    Prepare {
+        seq: u64,
+        requests: Vec<Vec<u8>>,
+        #[serde(default)]
+        triggers: Option<Vec<Vec<u8>>>,
+    },
 }
 
 pub(crate) struct Context {
@@ -25,6 +30,7 @@ pub(crate) struct Context {
     pub credentials: Arc<Credentials>,
     pub catalog: CatalogClient,
     pub stop: StopSignal,
+    pub reactor: Option<super::reactor::Handle>,
 }
 
 pub(crate) struct Slot {
@@ -956,7 +962,11 @@ impl Context {
         &mut self,
         writer: &TapeWriter,
         grants: &Shared,
-        Request::Prepare { seq, requests }: Request,
+        Request::Prepare {
+            seq,
+            requests,
+            triggers,
+        }: Request,
     ) -> Result<GrantReady, String> {
         let mut templates = Vec::with_capacity(requests.len());
         for bytes in &requests {
@@ -977,6 +987,26 @@ impl Context {
         if let Some(receipt) = receipt {
             return Ok((*receipt).clone());
         }
+        // Compile and prime EXEC's in-process guard policy before touching custody or WAL
+        // so any malformed or stale trigger dependency fails closed without displacing the
+        // currently serving policy.
+        let mut exec_policy = match (self.reactor.is_some(), triggers.as_deref()) {
+            (true, Some(encoded_deps)) => {
+                let (cells_path, run_id, cells) = self
+                    .sources
+                    .cells_reader()
+                    .map_err(str::to_owned)?;
+                super::reactor::PreparedPolicy::compile(
+                    &templates,
+                    &expires,
+                    encoded_deps,
+                    cells,
+                    cells_path,
+                    run_id,
+                )?
+            }
+            (true, None) | (false, Some(_) | None) => None,
+        };
         self.warmup.request(&templates, &expires)?;
         let templates = Arc::new(templates);
         let scan = templates.clone();
@@ -1100,6 +1130,9 @@ impl Context {
         if result.ready.is_empty() {
             return Err("no_executable_grant".into());
         }
+        if let Some(policy) = exec_policy.as_mut() {
+            policy.withdraw_failed(&templates, &result.failed)?;
+        }
         let activation = result.activation()?;
         let receipt = Arc::new(result.clone());
         let _switch = grants.switch.lock().map_err(|_| "decision_publication_lost")?;
@@ -1117,6 +1150,12 @@ impl Context {
         current.rights = Some(rights);
         drop(current);
         drop(prior);
+        if let Some(reactor) = self.reactor.as_ref() {
+            match exec_policy {
+                Some(policy) => reactor.activate(seq, policy)?,
+                None => reactor.supersede(seq),
+            }
+        }
         Ok(result)
     }
 }

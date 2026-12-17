@@ -2,8 +2,7 @@
 //! on the ordered market feed. Slot numbers are local to a file and to its writer run.
 use super::{units, Cursor, Depth, Publication, NO_VALID_TIME};
 use crate::hot_path::{Authorization, Change, Condition, Reactor, Region, State, Trigger};
-use crate::outcome::observation::{int_i128, CELL_PLACES as CELL_SCALE};
-use exact::num::Q;
+use exact::num::{Int, Sign, Q};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use tape::shm::{
@@ -11,6 +10,28 @@ use tape::shm::{
     changes::Made,
 };
 use view::{scoped_key, Act, Decimal64, GuardSource, Key, MarketRead, OrderRequest, QuoteGuard};
+
+// classified(wire_fact): decimal cell precision is twelve fractional digits
+const CELL_SCALE: u8 = 12;
+
+fn int_i128(i: &Int) -> Result<i128, &'static str> {
+    match i {
+        Int::Zero => Ok(0),
+        Int::Of { sign, mag } => {
+            let m = mag.as_mag();
+            // classified(wire_fact): i128 holds at most two 64-bit magnitude limbs
+            if m.limb_len() > 2 {
+                return Err("an integer out of range");
+            }
+            let v = u128::from(m.limb_at(0)) | (u128::from(m.limb_at(1)) << 64);
+            let v = i128::try_from(v).map_err(|_| "an integer out of range")?;
+            Ok(match sign {
+                Sign::Pos => v,
+                Sign::Neg => -v,
+            })
+        }
+    }
+}
 
 mod live;
 pub use live::Live;
@@ -54,6 +75,72 @@ pub struct Dependency {
     pub sequence: u64,
     pub input: Input,
     pub max_age_ns: u64,
+}
+
+impl Dependency {
+    pub fn to_market_read(&self) -> MarketRead {
+        let (stream_label, epoch, valid_ns) = match &self.input {
+            Input::Book { epoch } => (None, Some(*epoch), None),
+            Input::Series {
+                stream_label,
+                valid,
+            } => (
+                Some(stream_label.clone()),
+                None,
+                valid.as_ref().map(|range| *range.start()),
+            ),
+        };
+        MarketRead {
+            source: self.source.clone(),
+            stream_label,
+            run: self.publication.run,
+            slot: self.publication.slot,
+            cell_sequence: self.sequence,
+            epoch,
+            stream_id: self.publication.stream_id,
+            generation: self.publication.generation,
+            version: self.publication.version,
+            cut: self.publication.cut,
+            stamp: self.publication.stamp,
+            valid_ns,
+            max_age_ns: self.max_age_ns,
+        }
+    }
+
+    pub fn from_market_read(read: &MarketRead) -> Result<Self, &'static str> {
+        let input = match &read.source {
+            GuardSource::Book { .. } => match (read.epoch, &read.stream_label) {
+                (Some(epoch), None) => Input::Book { epoch },
+                (Some(_), Some(_)) | (None, Some(_) | None) => {
+                    return Err("malformed market dependency");
+                }
+            },
+            GuardSource::Stream { .. } => match (read.epoch, &read.stream_label) {
+                (None, Some(stream_label)) => Input::Series {
+                    stream_label: stream_label.clone(),
+                    valid: read.valid_ns.map(|lower| lower..=u64::MAX),
+                },
+                (Some(_), Some(_) | None) | (None, None) => {
+                    return Err("malformed market dependency");
+                }
+            },
+        };
+        Ok(Self {
+            source: read.source.clone(),
+            publication: Publication {
+                run: read.run,
+                slot: read.slot,
+                stream_id: read.stream_id,
+                generation: read.generation,
+                version: read.version,
+                cut: read.cut,
+                stamp: read.stamp,
+            },
+            sequence: read.cell_sequence,
+            input,
+            max_age_ns: read.max_age_ns,
+        })
+    }
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]

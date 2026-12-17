@@ -57,6 +57,7 @@ mod broker;
 pub mod catalog;
 mod pins;
 pub(crate) mod prepare;
+pub(crate) mod reactor;
 #[cfg(test)]
 mod drills;
 pub(crate) mod exercise;
@@ -684,6 +685,8 @@ pub struct PlaneBoundaryConfig {
     /// Plane 2 shared-memory book cells file (`<ring>.cells`, `tape::shm::cells::CellsReader`)
     /// for taking-order displayed-liquidity verification when `folded.market.is_apart()`.
     pub cells_path: Option<PathBuf>,
+    /// In-process EXEC guard reactor channel delivering `GrantTrigger`s directly into `OrderInbox`.
+    pub(crate) local_orders: Option<Arc<std::sync::Mutex<Option<reactor::Inbox>>>>,
 }
 
 /// A contingent child order parked inside `capture::orders` until its parent IOC
@@ -736,6 +739,8 @@ struct OrderInbox {
     cancel_target_buf: String,
     /// Reusable wire JSON body buffer for zero-allocation hot guard-cancel rendering.
     cancel_body_buf: Vec<u8>,
+    /// In-process trigger submissions delivered directly by EXEC's `orders-reactor` thread.
+    local_rx: Option<mpsc::Receiver<PendingSubmission>>,
 }
 
 /// One incremental listener implementation for both independent lanes.
@@ -912,7 +917,16 @@ impl OrderInbox {
         }
     }
 
+    fn drain_local(&mut self) {
+        if let Some(rx) = self.local_rx.as_ref() {
+            while let Ok(submission) = rx.try_recv() {
+                self.complete.push_back(submission);
+            }
+        }
+    }
+
     fn wait(&mut self, listener: &Submissions, poll: &WakeablePoll) -> io::Result<()> {
+        self.drain_local();
         let now = Instant::now();
         // classified(measured_machine): fallback poll cadence when waking on timer deadlines
         let mut idle = Duration::from_millis(20).min(self.broker.idle(now));
@@ -1019,6 +1033,7 @@ impl OrderInbox {
                 Err(err) => return Err(err),
             }
         }
+        self.drain_local();
         Ok(())
     }
 
@@ -1191,6 +1206,17 @@ pub fn serve_order_boundary_with_planes(
         },
     };
     let _wake = stop.register_wake(wake.clone());
+    let local_rx = planes
+        .local_orders
+        .as_ref()
+        .and_then(|slot| match slot.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(_) => None,
+        })
+        .map(|inbox| {
+            inbox.attach_wake(wake.clone());
+            inbox.rx
+        });
     let guard_wake = wake.clone();
     ledger.guards().set_wake(Box::new(move || {
         let _ = guard_wake.wake();
@@ -1276,9 +1302,11 @@ pub fn serve_order_boundary_with_planes(
         limit,
         catalog,
         cells_path: planes.cells_path,
+        local_rx,
         ..OrderInbox::default()
     };
     loop {
+        inbox.drain_local();
         while let Some((dispatch, done)) = lane.next() {
             if let Some((conn, guard)) = done.idle {
                 http_pool.put_back(&dispatch.origin, &dispatch.host, dispatch.port, conn, guard);

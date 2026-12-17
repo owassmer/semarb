@@ -1,6 +1,5 @@
 //! Off the reaction lane, match each exercised order to its durable intent
 //! and capture's transport receipt. A socket reply only wakes the reader.
-use super::Timing;
 use intake::transport::{self, WriteOutcome};
 use serde_json::{json, Value};
 use std::{
@@ -209,15 +208,6 @@ enum Event {
         entries: Vec<([u8; 32], u64, String, Leg, bool)>,
         displaced: usize,
     },
-    Trigger {
-        id: String,
-        deadline: u64,
-        crossing: u64,
-        crossing_wall: u64,
-        input: u64,
-        at: u64,
-    },
-    Read,
     Stop,
 }
 
@@ -257,23 +247,13 @@ impl Tracker {
                                 group.ids.push(id.clone());
                                 state.legs.insert(id, leg);
                             }
-                        }
-                        Event::Trigger {
-                            id,
-                            deadline,
-                            crossing,
-                            crossing_wall,
-                            input,
-                            at,
-                        } => {
-                            if let Some(leg) = state.legs.get_mut(&id) {
-                                leg.deadline = leg.deadline.min(deadline);
-                                leg.crossing_ns = crossing;
-                                leg.crossing_wall_ns = crossing_wall;
-                                leg.trigger = Some((input, at));
+                            if !state.legs.is_empty() {
+                                if let Err(reason) = read(&mut reader, &path, &mut state) {
+                                    eprintln!("order transport evidence: {reason}");
+                                }
                             }
                         }
-                        Event::Read | Event::Stop => {
+                        Event::Stop => {
                             if !state.legs.is_empty() {
                                 if let Err(reason) = read(&mut reader, &path, &mut state) {
                                     eprintln!("order transport evidence: {reason}");
@@ -330,19 +310,6 @@ impl Tracker {
         self.send(Event::Qualified { entries, displaced });
     }
 
-    pub(super) fn trigger(&self, request: &OrderRequest, timing: &Timing) {
-        self.send(Event::Trigger {
-            id: request.client_order_id.clone(),
-            deadline: request.deadline_monotonic_ns,
-            crossing: timing.crossing_ns,
-            crossing_wall: timing.crossing_wall_ns,
-            input: timing.newest_input_ns,
-            at: timing.triggered_ns,
-        });
-    }
-    pub(super) fn read(&self) {
-        self.send(Event::Read);
-    }
     pub(super) fn stop(&self) {
         self.send(Event::Stop);
     }

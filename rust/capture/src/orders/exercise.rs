@@ -147,6 +147,17 @@ impl Sources {
         Self { path, run, reader: None }
     }
 
+    pub(super) fn cells_reader(&mut self) -> Result<(&std::path::Path, u64, &mut CellsReader), &'static str> {
+        if self.reader.as_ref().is_none_or(|reader| !reader.current()) {
+            self.reader = Some(CellsReader::open(&self.path).map_err(|_| "missing_market_cells")?);
+        }
+        let reader = self.reader.as_mut().ok_or("missing_market_cells")?;
+        if reader.run() != self.run || !reader.current() {
+            return Err("foreign_market_run");
+        }
+        Ok((&self.path, self.run, reader))
+    }
+
     pub(super) fn bind(&mut self, template: &Exercise) -> Result<Market, &'static str> {
         structure(template)?;
         let request = &template.request;

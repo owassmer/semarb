@@ -28,34 +28,64 @@ const MAX_REPLY_BYTES: usize = 64 * 1024;
 /// Bounded socket I/O timeout so a stalled client can never hang `order-boundary` or shutdown.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+enum ReplyChannel {
+    Socket(UnixStream),
+    Local(Option<std::sync::mpsc::SyncSender<(bool, String)>>),
+}
+
 /// Accepted submission awaiting validation, WAL commit, and explicit acknowledgement reply.
 pub struct PendingSubmission {
     pub payload: Vec<u8>,
     reply_limit: usize,
-    stream: UnixStream,
+    reply: ReplyChannel,
 }
 
 impl PendingSubmission {
+    /// Create an in-process submission without a Unix socket round-trip, delivering the
+    /// admission reply onto an optional bounded channel.
+    pub fn local(
+        payload: Vec<u8>,
+        reply: Option<std::sync::mpsc::SyncSender<(bool, String)>>,
+    ) -> Self {
+        Self {
+            payload,
+            reply_limit: MAX_REPLY_BYTES,
+            reply: ReplyChannel::Local(reply),
+        }
+    }
+
     /// Reply to the submitting client with explicit status (`accepted`) and detail message.
-    pub fn reply(mut self, accepted: bool, detail: &str) -> io::Result<()> {
+    pub fn reply(self, accepted: bool, detail: &str) -> io::Result<()> {
         let (accepted, bytes) = if detail.len() > self.reply_limit {
             (false, "reply_exceeds_maximum_size".as_bytes())
         } else {
             (accepted, detail.as_bytes())
         };
-        if bytes.len() > MAX_REPLY_BYTES {
-            // Large decision replies are written by the preparation worker.
-            // Use the accepted socket's bounded write timeout for backpressure.
-            self.stream.set_nonblocking(false)?;
+        match self.reply {
+            ReplyChannel::Socket(mut stream) => {
+                if bytes.len() > MAX_REPLY_BYTES {
+                    // Large decision replies are written by the preparation worker.
+                    // Use the accepted socket's bounded write timeout for backpressure.
+                    stream.set_nonblocking(false)?;
+                }
+                let len = u32::try_from(bytes.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "reply too long")
+                })?;
+                let mut message = Vec::with_capacity(5 + bytes.len());
+                message.push(u8::from(accepted));
+                message.extend_from_slice(&len.to_le_bytes());
+                message.extend_from_slice(bytes);
+                stream.write_all(&message)?;
+                stream.flush()
+            }
+            ReplyChannel::Local(tx) => {
+                if let Some(tx) = tx {
+                    let text = String::from_utf8_lossy(bytes).into_owned();
+                    let _ = tx.try_send((accepted, text));
+                }
+                Ok(())
+            }
         }
-        let len = u32::try_from(bytes.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "reply too long"))?;
-        let mut message = Vec::with_capacity(5 + bytes.len());
-        message.push(u8::from(accepted));
-        message.extend_from_slice(&len.to_le_bytes());
-        message.extend_from_slice(bytes);
-        self.stream.write_all(&message)?;
-        self.stream.flush()
     }
 }
 
@@ -168,7 +198,7 @@ impl Incoming {
     pub fn reject(self, reason: &str) {
         let _ = PendingSubmission {
             payload: Vec::new(),
-            stream: self.stream,
+            reply: ReplyChannel::Socket(self.stream),
             reply_limit: self.reply_limit,
         }
         .reply(false, reason);
@@ -223,7 +253,7 @@ impl Incoming {
         // Neither listener may wait on a client that stopped reading.
         Ok(Progress::Complete(PendingSubmission {
             payload: self.payload,
-            stream: self.stream,
+            reply: ReplyChannel::Socket(self.stream),
             reply_limit: self.reply_limit,
         }))
     }

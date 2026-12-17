@@ -9,8 +9,8 @@ use exact::name::{Agreement, Party, Quantity};
 use intake::markets::Markets;
 use std::{
     collections::{BTreeSet, HashMap},
-    path::{Path, PathBuf},
-    sync::{mpsc::Sender, Arc},
+    path::Path,
+    sync::Arc,
 };
 use tape::shm::cells::CellsReader;
 use view::{scoped_key, Cell, GuardSource, Key, Market, SocketBook};
@@ -36,8 +36,6 @@ pub(crate) struct Snapshot {
     pub(super) tracker: super::wire::Tracker,
     pub(super) run: u64,
     pub(super) chain: Option<[u8; 32]>,
-    pub(super) feed: PathBuf,
-    pub(super) prepare: Sender<super::Registration>,
     pub(crate) clocks: Arc<view::market::MarketClocks>,
     menu: Option<(u64, [u8; 32])>,
     prices: Arc<HashMap<Source, Result<Priced, &'static str>>>,
@@ -56,14 +54,8 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(super) fn open(
-        ring: &Path,
-        prepare: Sender<super::Registration>,
-        tracker: super::wire::Tracker,
-    ) -> Result<Self, String> {
+    pub(super) fn open(ring: &Path, tracker: super::wire::Tracker) -> Result<Self, String> {
         Ok(Self {
-            feed: ring.with_extension("changes"),
-            prepare,
             tracker,
             chain: None,
             run: CellsReader::open(&ring.with_extension("cells"))
@@ -88,8 +80,6 @@ impl Snapshot {
             tracker: self.tracker.clone(),
             run: self.run,
             chain: self.chain,
-            feed: self.feed.clone(),
-            prepare: self.prepare.clone(),
             clocks: Arc::clone(&self.clocks),
             menu: self.menu,
             prices: Arc::clone(&self.prices),
@@ -424,7 +414,7 @@ mod tests {
         schema::BookExtent,
         unit::{Dimension, UnitSpec},
     };
-    use std::sync::mpsc;
+    use std::path::PathBuf;
     use tape::shm::cells::Cells;
     use view::{encoding::Encoded, Event, Folded, Stamp};
 
@@ -542,9 +532,8 @@ mod tests {
             },
         );
 
-        let (tx, _rx) = mpsc::channel();
         let tracker = super::super::wire::Tracker::inert();
-        let mut snap = Snapshot::open(&ring, tx, tracker).expect("open Snapshot");
+        let mut snap = Snapshot::open(&ring, tracker).expect("open Snapshot");
 
         let mut clock_index = view::market::MarketClockIndex::default();
         let changed = folded.market.take_changed_slots();

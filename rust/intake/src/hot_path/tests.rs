@@ -16,7 +16,7 @@ fn take() -> OrderRequest {
         .expect("populated");
     let origin = frame["origin"].as_str().expect("origin");
     let code = msg["market_ticker"].as_str().expect("ticker");
-    let chain = Sha256::digest(source).into();
+    let chain = sha256_bytes(source);
     OrderRequest {
         origin: origin.to_owned(),
         account: None,
@@ -24,13 +24,13 @@ fn take() -> OrderRequest {
         act: Act::Enter {
             listing: Agreement::of(Scoped::of(origin.as_bytes(), code.as_bytes())),
             intent: OrderIntent::BuyLong,
-            limit: intake::forecast::number(level[0].as_str().expect("price")).expect("decimal"),
-            quantity: intake::forecast::number(level[1].as_str().expect("size")).expect("decimal"),
+            limit: crate::forecast::number(level[0].as_str().expect("price")).expect("decimal"),
+            quantity: crate::forecast::number(level[1].as_str().expect("size")).expect("decimal"),
             immediate: true,
             post_only: false,
         },
         decision: Some(DecisionRef {
-            menu: Sha256::digest(level.to_string()).into(),
+            menu: sha256_bytes(level.to_string().as_bytes()),
             alternative: 0,
             cut: 1,
             chain,
@@ -81,7 +81,7 @@ fn recorded_ladder_projection_and_clock_witness() {
     let mut asks = Vec::new();
     for pair in offers.iter().rev() {
         let number =
-            |v: &Value| intake::forecast::number(v.as_str().expect("text")).expect("decimal");
+            |v: &Value| crate::forecast::number(v.as_str().expect("text")).expect("decimal");
         let price = number(&pair[0]);
         let qty = number(&pair[1]);
         total = total.add(&qty);
@@ -116,14 +116,14 @@ fn recorded_ladder_projection_and_clock_witness() {
         panic!()
     };
     *quantity = total;
-    *limit = intake::forecast::number(offers[0][0].as_str().unwrap()).unwrap();
+    *limit = crate::forecast::number(offers[0][0].as_str().unwrap()).unwrap();
     let depth = Depth::compile(&order).expect("order");
     let publication = Publication {
         run: 7,
         slot: 4,
         stream_id: Some(1),
         generation: 1,
-        version: Sha256::digest(payload.to_string()).into(),
+        version: sha256_bytes(payload.to_string().as_bytes()),
         cut: 2,
         stamp: view::Stamp {
             wall_ns: stamp_ns,
@@ -356,7 +356,7 @@ fn stream_projection_values_each_publication_and_fires_at_the_first_recorded_cro
     {
         let mut fields = line.split(',');
         let valid_ns = fields.next().expect("time").parse::<u64>().unwrap() * 1_000_000;
-        let q = intake::forecast::number(fields.next().expect("value")).unwrap();
+        let q = crate::forecast::number(fields.next().expect("value")).unwrap();
         let (value, scale) = view::decimal_units(&q).unwrap();
         count += 1;
         let monotonic_ns = tape::clock::now().monotonic_ns;
@@ -430,7 +430,7 @@ fn stream_projection_values_each_publication_and_fires_at_the_first_recorded_cro
                 assert_eq!(reads[0].stamp.monotonic_ns, monotonic_ns);
                 assert!(t.deadline_monotonic_ns <= monotonic_ns + reads[0].max_age_ns);
                 assert!(
-                    q.compare(&intake::forecast::number("14163001/300").unwrap())
+                    q.compare(&crate::forecast::number("14163001/300").unwrap())
                         != exact::num::Cmp::Less
                 );
                 assert_eq!(t.reads[0].cut, count + 1);
@@ -441,7 +441,7 @@ fn stream_projection_values_each_publication_and_fires_at_the_first_recorded_cro
         assert_eq!(feed.position(), count);
         let mut change = cursor.series(p, &s, 8, Some(valid_ns..=valid_ns));
         let actual = i64::try_from(change.value.expect("continuous")).unwrap();
-        assert!(intake::liquidity::scaled_i64_to_q(actual, 8).unwrap() == q);
+        assert!(crate::liquidity::scaled_i64_to_q(actual, 8).unwrap() == q);
         if first.is_none() && q.compare(&exact::num::Q::from_u64(47_210)) != exact::num::Cmp::Less {
             first = Some(count + 1);
         }
@@ -511,7 +511,7 @@ fn compiled_reprice(
     };
     order.guards.push(view::QuoteGuard {
         source: source.clone(),
-        low: Some(intake::forecast::number("14163001/300").unwrap()),
+        low: Some(crate::forecast::number("14163001/300").unwrap()),
         high: None,
     });
     let inputs = [Dependency {
@@ -710,7 +710,7 @@ fn publication_binds_real_order_and_zero_column_but_deadline_can_tighten() {
     order.encode(&mut bytes);
     assert_eq!(
         row["request_sha256"],
-        json!(Sha256::digest(&bytes).to_vec())
+        json!(sha256_bytes(&bytes).to_vec())
     );
     let mut decoded = view::encoding::decode_all::<OrderRequest>(&bytes).expect("round trip");
     decoded.deadline_monotonic_ns = 90;

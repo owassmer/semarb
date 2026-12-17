@@ -1,7 +1,7 @@
 //! Decision-side publication and compiled evaluation. No custody or execution authority lives
 //! here: capture checks the recorded grants again, reserves and journals before writing.
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use tape::blob::sha256_bytes;
 use view::{encoding::Encoded, DecisionRef, OrderRequest};
 
 /// Immutable order commitment recorded on the economic decision. The runtime deadline may be
@@ -34,7 +34,7 @@ impl Authorization {
             decision,
             pin: request.pin_target(),
             client_order_id: canonical.client_order_id,
-            request_sha256: Sha256::digest(bytes).into(),
+            request_sha256: sha256_bytes(&bytes),
             expires_monotonic_ns,
         })
     }

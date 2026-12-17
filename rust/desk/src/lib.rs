@@ -4,7 +4,7 @@
 
 pub mod catalog;
 pub mod history;
-pub mod hot_path;
+pub use intake::hot_path;
 pub mod markout;
 pub mod outcome;
 mod publication;

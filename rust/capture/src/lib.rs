@@ -1004,6 +1004,25 @@ fn run_with(
         }
     }
     let warmup = Arc::new(orders::Warmup::default());
+    let (exec_reactor, exec_inbox) = if config.word_path.is_some() {
+        match orders::reactor::spawn(stop.clone()) {
+            Ok((handle, inbox)) => (
+                Some(handle),
+                Some(Arc::new(std::sync::Mutex::new(Some(inbox)))),
+            ),
+            Err(error) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    tape_sink,
+                    &writer,
+                    error,
+                ))
+            }
+        }
+    } else {
+        (None, None)
+    };
     let preparation = config.word_path.as_ref().map(|_| orders::prepare::Context {
         warmup: warmup.clone(),
         hosts: order_hosts.clone(),
@@ -1012,6 +1031,7 @@ fn run_with(
         credentials: Arc::clone(&config.credentials),
         catalog: orders::CatalogClient::new(config.directory.join("catalog"), stop.clone()),
         stop: stop.clone(),
+        reactor: exec_reactor,
     });
     let decision_writer = Arc::clone(&writer);
     let decision_stop = stop.clone();
@@ -1129,6 +1149,7 @@ fn run_with(
             grants,
             catalog_socket: Some(config.directory.join("catalog")),
             cells_path: Some(applier::cells_path(&config.directory, config.bus.as_ref())),
+            local_orders: exec_inbox,
         };
         match thread::Builder::new()
             .name("order-boundary".to_owned())

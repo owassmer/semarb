@@ -1,11 +1,15 @@
 use super::*;
+use desk::hot_path::{Authorization, Region};
 use exact::{
     name::{Agreement, Asset, Party, Quantity, Scoped},
     num::{PosQ, Q},
     schema::{BookExtent, BookLevel},
     unit::{Denominator, Dimension, UnitSpec},
 };
+use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::thread;
 use std::time::{Duration, Instant};
 use tape::{
     shm::{
@@ -17,27 +21,6 @@ use tape::{
 use view::{
     Act, DecisionRef, Event, GuardSource, Market, OrderIntent, OriginState, QuoteGuard, Stamp,
 };
-
-fn prewarmed(socket: &Submissions) -> Incoming {
-    let start = Instant::now();
-    let incoming = loop {
-        if let Some(x) = socket.try_begin().unwrap() {
-            break x;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "conditional order never arrived"
-        );
-        thread::yield_now();
-    };
-    match incoming.advance().unwrap() {
-        Progress::Partial(waiting) => {
-            assert_eq!(waiting.payload_bytes(), 0);
-            waiting
-        }
-        Progress::Complete(_) => panic!("order offered before the crossing"),
-    }
-}
 
 fn receive(mut incoming: Incoming) -> PendingSubmission {
     let start = Instant::now();
@@ -585,7 +568,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     let lane = Submissions::bind_decisions(&dir).unwrap();
     let tape = dir.clone();
     let response = ack.clone();
-    let (templates, incoming, refused_socket) = thread::scope(|scope| {
+    let (templates, trigger_deps) = thread::scope(|scope| {
         let server = scope.spawn(|| {
             let start = Instant::now();
             let request = loop {
@@ -596,7 +579,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
                 thread::yield_now();
             };
             // Lose an answer after receiving the entire prepare frame.
-            // The desk may recover only the identical issuance and templates.
+            // The desk may recover only the identical issuance, templates, and triggers.
             let request = if passive {
                 let original = request.payload.clone();
                 drop(request);
@@ -617,12 +600,12 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
             assert_eq!(message["seq"], 8);
             let templates: Vec<Vec<u8>> =
                 serde_json::from_value(message["requests"].clone()).unwrap();
-            let incoming = prewarmed(&socket);
-            let unused = refuse_peer.then(|| prewarmed(&socket));
+            let trigger_deps: Vec<Vec<u8>> =
+                serde_json::from_value(message["triggers"].clone()).unwrap();
             request
                 .reply(true, &serde_json::to_string(&response).unwrap())
                 .unwrap();
-            (templates, incoming, unused)
+            (templates, trigger_deps)
         });
         let prepared = handle
             .prepare_grant(
@@ -635,29 +618,118 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
             .unwrap();
         assert_eq!(prepared.ack, ack);
         assert!(prepared.unavailable.is_empty());
+        // No Unix sockets are pre-opened by decide for guarded entry orders.
+        assert!(socket.try_begin().unwrap().is_none());
         server.join().unwrap()
     });
     if passive {
         // A later WAL decision is staged but never reaches custody
-        // readiness. Its predecessor must still fire on a new crossing.
+        // readiness. Its predecessor must still remain authorized.
         committed.seq = 9;
         committed.digest = [9; 32];
-        committed.policy = Some(intake::execution::PolicyBinding::successor(
-            &owner, committed.policy, committed.digest,
-        ).unwrap().policy);
+        committed.policy = Some(
+            intake::execution::PolicyBinding::successor(
+                &owner,
+                committed.policy,
+                committed.digest,
+            )
+            .unwrap()
+            .policy,
+        );
         let successor = handle.recorded(2, &committed).unwrap();
         let mut expired = orders.clone();
         expired[0].deadline_monotonic_ns = start;
         let error = handle.prepare_grant(
-            successor, &expired, Some(&plan), &Submitter::decisions(&tape), &Submitter::new(&tape),
+            successor,
+            &expired,
+            Some(&plan),
+            &Submitter::decisions(&tape),
+            &Submitter::new(&tape),
         );
         assert!(matches!(error, Err(reason) if reason == "stale preparation"));
         assert!(authorized(&orders[0], publication.seq, &handle.current));
         publish(1);
     }
-    if let Some(unused) = refused_socket {
-        assert!(matches!(unused.advance(), Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+    // Verify exact EXEC-side reconstruction of `Live` from the wire `prepare_grant`
+    // `requests` (templates) + `triggers` (encoded MarketReads) sent by `decide`.
+    let decoded_deps: Vec<Dependency> = trigger_deps
+        .iter()
+        .map(|raw| {
+            let read: MarketRead = view::encoding::decode_all(raw).unwrap();
+            Dependency::from_market_read(&read).unwrap()
+        })
+        .collect();
+    let mut exec_bindings = Bindings::new(&decoded_deps).unwrap();
+    let mut exec_columns = BTreeMap::<u64, usize>::new();
+    let mut exec_alternatives = Vec::new();
+    let mut exec_regions = Vec::new();
+    let mut exec_dispatches: Vec<Vec<(usize, usize, Vec<u8>)>> = Vec::new();
+    for (slot, (tpl_bytes, orig_req)) in templates.iter().zip(orders.iter()).enumerate() {
+        let mut tpl: Exercise = view::encoding::decode_all(tpl_bytes).unwrap();
+        assert!(tpl
+            .reads
+            .iter()
+            .all(|read| read.cell_sequence == 0 && read.valid_ns.is_none()));
+        tpl.request.deadline_monotonic_ns = orig_req.deadline_monotonic_ns;
+        let conditions = exec_bindings.bind(&tpl.request).unwrap();
+        let (_, reads) = exec_bindings
+            .authorization(&tpl.request.client_order_id)
+            .unwrap();
+        assert_eq!(reads.len(), tpl.reads.len());
+        let auth = Authorization::new(&tpl.request, tpl.request.deadline_monotonic_ns).unwrap();
+        let alt = tpl.request.decision.as_ref().unwrap().alternative;
+        let region_idx = *exec_columns.entry(alt).or_insert_with(|| {
+            let idx = exec_regions.len();
+            exec_alternatives.push(alt);
+            exec_regions.push(Region {
+                orders: Vec::new(),
+                conditions: Vec::new(),
+                certificate: version,
+                valid_from_ns: 0,
+            });
+            exec_dispatches.push(Vec::new());
+            idx
+        });
+        let mut wire = Vec::new();
+        GrantTrigger::prepare(&mut wire, slot, reads.len());
+        exec_dispatches[region_idx].push((slot, reads.len(), wire));
+        exec_regions[region_idx].conditions.extend(conditions);
+        exec_regions[region_idx].orders.push((tpl.request, auth));
     }
+    let mut exec_feed = ChangesReader::open(&ring.with_extension("changes")).unwrap();
+    let mut exec_cells = CellsReader::open(&ring.with_extension("cells")).unwrap();
+    let mut exec_live = exec_bindings
+        .compile(exec_regions)
+        .unwrap()
+        .attach(&mut exec_cells, exec_feed.position())
+        .unwrap();
+    exec_live.prime(&mut exec_cells).unwrap();
+    let failed_cols: BTreeSet<u64> = orders
+        .iter()
+        .filter(|o| ack.failed.contains_key(&o.client_order_id))
+        .map(|o| o.decision.as_ref().unwrap().alternative)
+        .collect();
+    for (region_idx, alt) in exec_alternatives.iter().enumerate() {
+        if failed_cols.contains(alt) {
+            exec_live.withdraw_region(region_idx).unwrap();
+        }
+    }
+    let mut fired: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut emit = |trigger: desk::hot_path::Trigger<'_>, mut reads: &[MarketRead]| {
+        for (slot, read_count, wire) in &mut exec_dispatches[trigger.region] {
+            let (own, rest) = reads.split_at(*read_count);
+            reads = rest;
+            GrantTrigger::bind(wire, 8, trigger.deadline_monotonic_ns, own);
+            fired.push((*slot, wire.clone()));
+        }
+        assert!(reads.is_empty());
+    };
+    exec_live.authorize(&mut emit).unwrap();
+    publish(2);
+    if sweep {
+        publish_depth(6, asks.len());
+    }
+    while exec_live.poll(&mut exec_feed, &mut emit).unwrap() {}
     let decode = |payload: &[u8], slot: usize| {
         let trigger = GrantTrigger::decode(payload).unwrap().unwrap();
         assert_eq!((trigger.seq, trigger.slot), (8, slot));
@@ -670,15 +742,9 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         trigger.apply(&mut exercise).unwrap();
         exercise
     };
-    let second = peer_column
-        .filter(|_| !refuse_peer)
-        .map(|_| prewarmed(&socket));
-    publish(2);
-    if sweep {
-        publish_depth(6, asks.len());
-    }
-    let packet = receive(incoming);
-    let exercise = decode(&packet.payload, 0);
+    let expected_count = if peer_column.is_some() && !refuse_peer { 2 } else { 1 };
+    assert_eq!(fired.len(), expected_count);
+    let exercise = decode(&fired[0].1, fired[0].0);
     let mut expected = order;
     if peer_column == Some(0) {
         expected.deadline_monotonic_ns = orders[1].deadline_monotonic_ns;
@@ -702,66 +768,16 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         grant["market_sha256"],
         json!(MarketRead::commitment(&exercise.reads))
     );
-    if let Some(second) = second {
-        let next = receive(second);
-        let other = decode(&next.payload, 1);
+    if peer_column.is_some() && !refuse_peer {
+        let other = decode(&fired[1].1, fired[1].0);
         assert!(other.request == orders[1]);
         if peer_column == Some(0) {
             assert!(other.reads == exercise.reads[1..]);
         } else {
             assert!(other.reads == exercise.reads);
         }
-        next.reply(false, "second recorded control").unwrap();
     }
-    packet.reply(false, "recorded control").unwrap();
     if peer_column == Some(1) && !refuse_peer {
-        // Hold a real IPC frame mid-write. Its sibling must finish first,
-        // and superseding the cut must retire the prefix without resending.
-        let submitter = Submitter::new(&tape);
-        let blocked = submitter.prepare().unwrap();
-        let _held = prewarmed(&socket);
-        let free = submitter.prepare().unwrap();
-        let ready = prewarmed(&socket);
-        let (tx, packets) = sync_channel(orders.len());
-        let current = AtomicU64::new(8);
-        let mut wide = Vec::new();
-        // Exercise the actual length-prefixed grant wire with enough
-        // witnesses to exceed the Unix socket send buffer.
-        GrantTrigger::write(
-            &mut wide,
-            8,
-            0,
-            orders[0].deadline_monotonic_ns,
-            &exercise.reads.iter().cycle().take(65_536).cloned().collect::<Vec<_>>(),
-        );
-        let stalled = blocked.start(wide, || authorized(&orders[0], 8, &current)).unwrap();
-        assert!(!stalled.complete());
-        let mut sibling = Vec::new();
-        GrantTrigger::write(&mut sibling, 8, 1, orders[1].deadline_monotonic_ns, &exercise.reads);
-        let peer = free.start(sibling, || authorized(&orders[1], 8, &current)).unwrap();
-        for (slot, frame) in [stalled, peer].into_iter().enumerate() {
-            let packet = Dispatch {
-                seq: 8,
-                request: orders[slot].clone(),
-                timing: Timing::default(),
-                slot,
-                read_count: 0,
-                bytes: Vec::new(),
-            };
-            assert!(tx.try_send((packet, Ok(frame))).is_ok());
-        }
-        drop(tx);
-        let mut partial = VecDeque::new();
-        let (peer, frame) = next_write(&packets, &mut partial, &current).unwrap();
-        assert_eq!(peer.slot, 1);
-        assert!(frame.unwrap().complete());
-        assert!(decode(&receive(ready).payload, 1).request == orders[1]);
-        current.fetch_add(1, Ordering::Release);
-        let (first, refused) = next_write(&packets, &mut partial, &current).unwrap();
-        assert_eq!(first.slot, 0);
-        assert!(matches!(refused, Err(WriteFailure::Uncertain(_))));
-        assert!(next_write(&packets, &mut partial, &current).is_none());
-
         let mut cancels = orders.clone();
         for order in &mut cancels {
             order.act = Act::Cancel {
