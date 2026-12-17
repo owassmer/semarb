@@ -3,7 +3,7 @@
 //! checkpoint, the two join there, and decide's own state crosses the receipts it did not take,
 //! stating them. Nothing recorded is replayed, and no crossing is refused for what it held:
 //! custody's own steps since its checkpoint reach the order attribution as they are opened.
-use super::{semantics::TermBoundaries, Follower, Heads, Meaning, Replica, Tally};
+use super::{Follower, Heads, Meaning, Replica, Tally, TermClock};
 use intake::{
     bus::{join::Head, Receipt},
     execution::PolicyOwner,
@@ -175,7 +175,7 @@ pub(super) fn land(
     let (catalog, custody) = (catalog.into_folded().view, custody.into_folded().view);
     let (outcomes, unordered) = JointOutcomes::across(&catalog, &custody, &carried.outcomes, from)?;
     let view = View::from_planes(catalog, custody, outcomes)?;
-    tally.term_clock = TermBoundaries::at(&view);
+    tally.term_clock = TermClock::at(&view);
     if let Some(stamp) = view.last_stamp() {
         tally.through_ns = tally.through_ns.max(stamp.wall_ns);
     }

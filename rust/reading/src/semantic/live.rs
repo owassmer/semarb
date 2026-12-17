@@ -1362,6 +1362,8 @@ struct Taught {
 /// per changed construction in each transition, regardless of its member count.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct DecisionCensus {
+    /// Exclusive receipt cut from which this fold booted (`0` for cut-0 folds).
+    pub origin_cut: u64,
     pub listings: usize,
     pub unread: BTreeMap<String, usize>,
     pub determinations: usize,
@@ -1709,6 +1711,20 @@ impl TermClock {
         }
         changed
     }
+
+    /// Track boundaries on the fast receipt cursor and return whether a boundary was crossed
+    /// together with every affected `(origin, TermScope)` (both crossed boundaries and any
+    /// declared/superseded `ContractSpec` or `TradingClose` terms).
+    pub fn receipt_scopes(&mut self, now: u64, events: &[Event]) -> (bool, Vec<(String, view::TermScope)>) {
+        let mut scopes = self.advance(now);
+        let crossed = !scopes.is_empty();
+        for event in events {
+            if let Event::VenueTermDeclared(term) = event {
+                scopes.extend(self.declare(term));
+            }
+        }
+        (crossed, scopes)
+    }
 }
 
 /// The publication consumed by the current readers of one source. A failed blob
@@ -1725,6 +1741,8 @@ type FixingCache = HashMap<ClaimId, Option<FixingAnchor>>;
 
 /// System One's fold: the hypergraph of every listing's reading, kept current per receipt.
 pub struct SystemOne {
+    /// Exclusive receipt cut from which this fold booted via [`Self::boot_from_view`] (`0` for cut-0 folds).
+    origin_cut: u64,
     pub(super) receipts: usize,
     /// The cut after the last transition whose tick moved the search: what follows it, up to
     /// any other change, publishes the same.
@@ -2071,6 +2089,7 @@ impl SystemOne {
             version: version.to_owned(),
             claims: ClaimTable::default(),
             strings: StringInterner::default(),
+            origin_cut: 0,
             receipts: 0,
             tick_frontier: 0,
             declarations: Default::default(),
@@ -3082,6 +3101,74 @@ impl SystemOne {
                 Ok((vec![each; n], self.version.clone(), Some(false)))
             }
         }
+    }
+
+    pub fn origin_cut(&self) -> u64 {
+        self.origin_cut
+    }
+
+    /// Boot System One from a complete catalog-plane `View` checkpoint at exclusive cut
+    /// `origin_cut` (`origin_cut > 0`, `view.cut_u64() == origin_cut`), preserving any witness
+    /// fixing families already loaded at cut 0 and folding every listing and determination in
+    /// two deterministic batches so live and replay produce byte-identical state.
+    pub fn boot_from_view(&mut self, view: &View, origin_cut: u64) -> Result<(), String> {
+        if origin_cut == 0 {
+            return Err("boot_from_view requires nonzero origin_cut".into());
+        }
+        if self.origin_cut != 0 || self.receipts != 0 || !self.listings.is_empty() {
+            return Err("boot_from_view requires a fresh post-witness fold".into());
+        }
+        if view.cut_u64() != origin_cut {
+            return Err(format!(
+                "boot_from_view cut mismatch: view is at {}, expected origin_cut {origin_cut}",
+                view.cut_u64()
+            ));
+        }
+        self.origin_cut = origin_cut;
+        for term in view.all_structural_venue_terms() {
+            self.term_clock.declare(term);
+        }
+        self.term_clock.at = view.last_stamp().map(|stamp| stamp.wall_ns);
+        let mut listings: Vec<(Mag, exact::name::Agreement)> = Vec::new();
+        for l in view.resolved_listings() {
+            let Some(first) = l.records.first().cloned() else {
+                return Err("a listing the view holds by no record".into());
+            };
+            listings.push((first, l.agreement));
+        }
+        listings.sort_by(|a, b| {
+            by_mag(&a.0, &b.0)
+                .then_with(|| a.1.id().registry().cmp(b.1.id().registry()))
+                .then_with(|| a.1.id().code().cmp(b.1.id().code()))
+        });
+        if !listings.is_empty() {
+            self.batch(|one| {
+                let mut resolver = view.listing_resolver();
+                for (_, agreement) in &listings {
+                    one.declared(&mut resolver, agreement, false)?;
+                }
+                Ok(())
+            })?;
+        }
+        let mut fixes: Vec<(Mag, exact::name::Agreement)> = view
+            .payout_fixes()
+            .values()
+            .map(|fix| (fix.record.clone(), fix.listing.clone()))
+            .collect();
+        fixes.sort_by(|a, b| {
+            by_mag(&a.0, &b.0)
+                .then_with(|| a.1.id().registry().cmp(b.1.id().registry()))
+                .then_with(|| a.1.id().code().cmp(b.1.id().code()))
+        });
+        if !fixes.is_empty() {
+            self.batch(|one| {
+                for (_, agreement) in &fixes {
+                    one.determined(view, agreement)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// Fold a whole view: every listing and every determination in the order of the records that
@@ -4978,6 +5065,7 @@ impl SystemOne {
 
     /// Read the aggregate maintained by each completed transition.
     pub fn decision_census(&mut self) -> &DecisionCensus {
+        self.decision.origin_cut = self.origin_cut;
         self.decision.listings = self.listings.len();
         self.decision.constructions = self.constructions.len();
         self.decision.readings = self.reading_kind.len();

@@ -14,9 +14,11 @@
 //!   its issuer's programs, which every listing read at tick zero reads, and can move the windows
 //!   its issuer's ambiguous groups borrow;
 //! - a served or withdrawn source restates the listings whose reading binds it;
-//! - a venue term restates listings of its origin's registries;
-//! - a tick moves only the groups its watch names ([`TickWatch`]), and any tick of a series the
-//!   search has not seen can move any group.
+//! - a venue term restates only listings matching a `ContractSpec` or `TradingClose` scope
+//!   ([`scope_keys`]); fee, margin, reward, and order-endpoint terms move no meaning;
+//! - a tick moves only the constructions its watch names ([`TickWatch`]): awaited seconds,
+//!   lagging endpoints, and — for an unseen series — only settled-trial endpoints at that second
+//!   plus active/trialed constructions whose texts or documents mention that series identifier.
 
 use super::egraph::{ClaimKey, ClauseId, CoordSpan, LoweredJointRelation};
 use super::observed::{TickKey, TickWatch};
@@ -56,9 +58,6 @@ pub enum Key {
     TickZero(String),
     /// Every listing of an issuer pool whose group's window is ambiguous.
     Ambiguous(String),
-    /// Every listing of the registries that belong to an origin.
-    Origin(String),
-    Everything,
 }
 
 fn scoped(id: &exact::name::Scoped) -> Option<(String, String)> {
@@ -72,64 +71,111 @@ fn name_bytes(id: &exact::name::Scoped) -> view::Key {
     (id.registry().to_vec(), id.code().to_vec())
 }
 
+/// The listing and family keys matched by any `(origin, scope)` pair in `scopes` against `view`.
+/// Uses `view.listed_entities()` to skip non-matching origins and skips full context resolution
+/// on venue-wide (`when.is_empty()`) scopes, matching [`super::live::SystemOne`]'s `ScopeIndex`.
+pub fn scope_keys(view: &View, scopes: &[(String, view::TermScope)], out: &mut Vec<Key>) {
+    let active: Vec<(&str, &view::TermScope)> = scopes
+        .iter()
+        .filter(|(_, scope)| scope.role.is_none())
+        .map(|(origin, scope)| (origin.as_str(), scope))
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    let mut resolver = view.listing_resolver();
+    let mut matched_scopes: Vec<&view::TermScope> = Vec::new();
+    for entity in view.listed_entities() {
+        let Some(encoded) = entity.get(1..) else { continue };
+        let Ok(id) = view::encoding::decode_all::<exact::name::Scoped>(encoded) else { continue };
+        matched_scopes.clear();
+        let mut wildcard = false;
+        for &(origin, scope) in &active {
+            if view::Listing::registry_belongs_to(id.registry(), origin) {
+                if scope.when.is_empty() {
+                    wildcard = true;
+                    break;
+                }
+                matched_scopes.push(scope);
+            }
+        }
+        if !wildcard && matched_scopes.is_empty() {
+            continue;
+        }
+        let agreement = exact::name::Agreement::of(id);
+        let Some((registry, code)) = scoped(agreement.id()) else {
+            continue;
+        };
+        let hits = if wildcard {
+            true
+        } else {
+            let Some((listing, _)) = resolver.listing_with_lineage(&agreement) else { continue };
+            let ctx = view::terms::build_term_context(&code, Some(&listing), &[]);
+            matched_scopes
+                .iter()
+                .any(|scope| view::terms::scope_specificity(scope, None, &ctx).is_some())
+        };
+        if hits {
+            out.push(Key::Listing(ClaimKey { registry, code }));
+            if let Some((family, _)) = super::live::family_of(view, &agreement) {
+                out.push(Key::Family(family));
+            }
+        }
+    }
+}
+
 /// The keys `event`, folded into `view` as the receipt before `cut` (`view.cut_u64() == cut`),
 /// can move. An event the fold reads no meaning from names none.
 pub fn keys_of(view: &View, cut: u64, event: &Event, out: &mut Vec<Key>) {
     if let Event::ListingDeclared { listing: target, .. } | Event::AgreementTerms { agreement: target, .. } = event {
-        {
-            if !view.declaration_changed_at(event, cut) {
-                return;
-            }
-            let Some((registry, code)) = scoped(target.id()) else {
-                out.push(Key::Everything);
-                return;
-            };
-            out.push(Key::Listing(ClaimKey { registry, code }));
-            out.push(Key::Ancestor(name_bytes(target.id())));
-            if let Some((family, _)) = super::live::family_of(view, target) {
-                out.push(Key::Family(family));
-            }
-            if matches!(event, Event::AgreementTerms { .. }) && !view.holds_listing(target) {
-                // An agreement over listings: each listing under it is read again, and a listing
-                // read for the first time joins a family no publication names yet. Every listing
-                // of the origin it belongs to can be a member of that family.
-                out.push(Key::Origin(String::from_utf8_lossy(target.id().registry()).into_owned()));
-            }
+        if !view.declaration_changed_at(event, cut) {
+            return;
+        }
+        out.push(Key::Ancestor(name_bytes(target.id())));
+        let Some((registry, code)) = scoped(target.id()) else {
+            return;
+        };
+        out.push(Key::Listing(ClaimKey { registry, code }));
+        if let Some((family, _)) = super::live::family_of(view, target) {
+            out.push(Key::Family(family));
         }
     } else if let Event::Determination { listing, .. } | Event::SettlementFinalized { listing } = event {
-        {
-            let Some((registry, code)) = scoped(listing.id()) else {
-                out.push(Key::Everything);
-                return;
-            };
-            out.push(Key::Listing(ClaimKey { registry, code }));
-            if let Some((family, pool)) = super::live::family_of(view, listing) {
-                out.push(Key::Family(family));
-                out.push(Key::TickZero(pool.clone()));
-                out.push(Key::Ambiguous(pool));
-            }
+        let Some((registry, code)) = scoped(listing.id()) else {
+            return;
+        };
+        out.push(Key::Listing(ClaimKey { registry, code }));
+        if let Some((family, pool)) = super::live::family_of(view, listing) {
+            out.push(Key::Family(family));
+            out.push(Key::TickZero(pool.clone()));
+            out.push(Key::Ambiguous(pool));
         }
     } else if let Event::SourceServed { source, .. } | Event::SourceUnavailable { source, .. } = event {
-        match scoped(source.id()) {
-            Some(key) => out.push(Key::Source(key)),
-            None => out.push(Key::Everything),
+        if let Some(key) = scoped(source.id()) {
+            out.push(Key::Source(key));
         }
     } else if let Event::VenueTermDeclared(term) = event {
-        out.push(Key::Origin(term.origin.clone()));
+        if matches!(
+            term.rule,
+            view::terms::VenueTermRule::ContractSpec(_)
+                | view::terms::VenueTermRule::TradingClose { .. }
+        ) {
+            scope_keys(view, &[(term.origin.clone(), term.scope.clone())], out);
+        }
     }
 }
 
 /// The keys a publisher tick can move, read against the watch of the publication held: none
-/// where the watch says it moves nothing; everything where it names a series the search has
-/// not seen, which can join any listing's group.
+/// where the watch says it moves nothing; for an unseen series, only groups whose settled trials
+/// end at that second or whose active/trialed claims mention the series identifier.
 pub fn tick_keys(watch: &TickWatch, tick: &TickKey, out: &mut Vec<Key>) {
     let (publisher, id, ms) = tick;
-    if !watch.known.contains(&(publisher.clone(), id.clone())) {
-        out.push(Key::Everything);
-        return;
-    }
     for label in watch.waits.get(tick).into_iter().flatten().chain(watch.lagging.get(ms).into_iter().flatten()) {
         out.push(Key::Construction(label.as_ref().clone()));
+    }
+    if !watch.known.contains(&(publisher.clone(), id.clone())) {
+        for label in watch.endpoints.get(ms).into_iter().flatten().chain(watch.mentioned_constructions(id)) {
+            out.push(Key::Construction(label.as_ref().clone()));
+        }
     }
 }
 
@@ -147,7 +193,6 @@ pub struct Index {
     rows: Vec<(ClaimKey, ClauseId, Depends)>,
     by_key: HashMap<u64, Vec<usize>>,
     by_claim: HashMap<ClaimKey, Vec<usize>>,
-    by_registry: BTreeMap<String, Vec<usize>>,
     /// Each row's joins: the rows of its clause, its coordinate class and its declared factors.
     joins: Vec<Vec<usize>>,
     groups: Vec<Vec<usize>>,
@@ -191,7 +236,6 @@ impl Index {
                 index.by_key.entry(hashed(key)).or_default().push(slot);
             }
             index.by_claim.entry(row.claim.clone()).or_default().push(slot);
-            index.by_registry.entry(row.claim.registry.clone()).or_default().push(slot);
             by_clause.entry(&row.clause).or_default().push(slot);
             // A claim's observation is its class's representative (the lowering finds it), so
             // claims of one class share it; a member stated as itself is joined the same way.
@@ -242,27 +286,24 @@ impl Index {
                 continue;
             }
             match &key {
-                Key::Everything => {
-                    for slot in 0..rows.len() {
-                        mark(slot, &mut marked, &mut pending);
-                    }
-                }
                 Key::Listing(claim) => {
                     for &slot in self.by_claim.get(claim).into_iter().flatten() {
                         mark(slot, &mut marked, &mut pending);
                         let d = &rows[slot].2;
                         keys.push(Key::Family(d.family));
+                        keys.push(Key::Construction(d.construction.clone()));
                         keys.push(Key::TickZero(d.pool.clone()));
                         keys.push(Key::Ambiguous(d.pool.clone()));
                     }
                 }
-                Key::Origin(origin) => {
-                    for (registry, slots) in &self.by_registry {
-                        if view::Listing::registry_belongs_to(registry.as_bytes(), origin) {
-                            for &slot in slots {
-                                mark(slot, &mut marked, &mut pending);
-                            }
-                        }
+                Key::Ancestor(_) => {
+                    for &slot in self.by_key.get(&hashed(&key)).into_iter().flatten() {
+                        mark(slot, &mut marked, &mut pending);
+                        let d = &rows[slot].2;
+                        keys.push(Key::Family(d.family));
+                        keys.push(Key::Construction(d.construction.clone()));
+                        keys.push(Key::TickZero(d.pool.clone()));
+                        keys.push(Key::Ambiguous(d.pool.clone()));
                     }
                 }
                 Key::Family(_) | Key::Construction(_) => {
@@ -273,7 +314,7 @@ impl Index {
                         keys.push(Key::Ambiguous(pool.clone()));
                     }
                 }
-                Key::Ancestor(_) | Key::Source(_) | Key::TickZero(_) | Key::Ambiguous(_) => {
+                Key::Source(_) | Key::TickZero(_) | Key::Ambiguous(_) => {
                     for &slot in self.by_key.get(&hashed(&key)).into_iter().flatten() {
                         mark(slot, &mut marked, &mut pending);
                     }

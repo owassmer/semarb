@@ -299,6 +299,10 @@ impl Split {
         self.follower.folded()
     }
 
+    pub(crate) fn catalog_view(&self) -> &view::View {
+        self.publisher.catalog.view()
+    }
+
     pub(crate) fn take(&mut self, env: &Envelope, tally: &mut Tally) -> Result<[u8; 32], String> {
         if let Record::Began { run_id, .. } = &env.record {
             if self.began.is_some_and(|(_, run)| run == *run_id) {
@@ -340,10 +344,12 @@ impl Split {
             tally.step_published(&applied, self.folded(), self.follower.heads())?;
             // Match catalog::follow_slice, even for an empty transition
             // that advances the catalog clock past a term boundary.
-            if let (crate::Meaning::Reconstruct { reader, .. }, Some(row)) =
-                (&mut tally.meaning, step.catalog.as_ref())
-            {
-                reader.apply_transition(self.publisher.catalog.view(), row.step.transition.events())?;
+            if let Some(row) = step.catalog.as_ref() {
+                tally.meaning.apply_transition(
+                    self.publisher.catalog.view(),
+                    row.step.transition.events(),
+                    None,
+                )?;
             }
         }
         Ok(self.publisher.chain())

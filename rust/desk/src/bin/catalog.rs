@@ -345,11 +345,29 @@ fn serve(options: &Serve) -> Result<(), String> {
                     .map_err(|e| format!("anchor warm catalog at {view_cut}: {e}"))?;
                 (follower, semantics, anchor, Some(chain), cut)
             }
-            factors::root::Restored::Cold { one, reason } => {
-                println!("catalog: starting cold ({reason})");
-                let follower = attach(&ring, &blobs)?;
-                let semantics = factors::Book::from_restored(epoch, *one)?;
-                (follower, semantics, None, None, 0u64)
+            factors::root::Restored::Cold { mut one, reason } => {
+                match factors::root::boot_from_checkpoint(&dir, &blobs, &mut one)? {
+                    Some(factors::root::CheckpointBoot {
+                        replica,
+                        origin_cut,
+                        chain,
+                    }) => {
+                        println!(
+                            "catalog: cold Meaning root ({reason}); booted from ops checkpoint at origin_cut {origin_cut}"
+                        );
+                        let follower = reattach(&ring, *replica)?;
+                        let semantics = factors::Book::from_restored(epoch, *one)?;
+                        let anchor = ops::ReadAnchor::hold(&dir, origin_cut)
+                            .map_err(|e| format!("anchor checkpoint-boot catalog at {origin_cut}: {e}"))?;
+                        (follower, semantics, anchor, Some(chain), 0u64)
+                    }
+                    None => {
+                        println!("catalog: starting cold at cut 0 ({reason})");
+                        let follower = attach(&ring, &blobs)?;
+                        let semantics = factors::Book::from_restored(epoch, *one)?;
+                        (follower, semantics, None, None, 0u64)
+                    }
+                }
             }
         };
     let mut history = History {
@@ -2395,6 +2413,133 @@ mod tests {
             }
         }
         assert!(joined_err.is_some(), "divergent ring chain past permanent-only bridge must fail closed");
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_boot_recovers_mid_tape_without_receipt_zero_and_persists_warm_root_preserving_origin_cut(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "catalog-checkpoint-boot-{}",
+            tape::clock::now().monotonic_ns
+        ));
+        std::fs::create_dir(&root)?;
+        let tape = root.join("tape");
+        recording(&tape)?;
+        let blobs = TapeReader::open(&tape)?.blob_store();
+        let bodies = desk::tape_bodies(blobs.clone());
+        let records: Vec<tape::record::Envelope> = {
+            let mut reader = TapeReader::open(&tape)?;
+            let mut all = Vec::new();
+            while let Some(env) = reader.read_next()? {
+                all.push(env);
+            }
+            all
+        };
+        let split = records.len() / 2;
+        assert!(split > 1 && split < records.len());
+
+        // 1. Fold cold capture through midpoint `split`, emit a catalog ops checkpoint (NO Meaning root),
+        //    then finish folding through end of tape.
+        let mut cold = Capture::start(&tape, blobs.clone())?;
+        let (send, _sent) = mpsc::channel();
+        let (_refuse, refused) = mpsc::channel();
+        let mut repins = Repins { queued: BTreeMap::new(), send, refused, bodies: bodies.clone() };
+        for env in records.iter().take(split) {
+            cold.step(env, &mut repins)?;
+        }
+        cold.store.flush()?;
+        cold.store.checkpoint(&cold.publisher.chain(), &cold.publisher.snapshot()?)?;
+        let expected_origin = cold.follower.view().cut_u64();
+        assert!(expected_origin > 0);
+        for env in records.iter().skip(split) {
+            cold.step(env, &mut repins)?;
+        }
+        cold.store.flush()?;
+        let end_cut = cold.follower.covered();
+        let end_view_cut = cold.follower.view().cut_u64();
+        let end_chain = cold.follower.chain().ok_or("end chain")?;
+
+        let documents = factors::Documents::at(&tape)?;
+        let epoch = documents.epoch(&tape)?;
+        let fresh_id = documents.reader(bodies.clone())?;
+        let root_id = factors::root::Identity::of(epoch, &fresh_id);
+
+        // Empty ops dir (no checkpoint yet) returns Ok(None) cleanly -> cut-0 fallback.
+        let empty_ops = root.join("empty-ops");
+        std::fs::create_dir_all(&empty_ops)?;
+        let mut fresh_empty = documents.reader(bodies.clone())?;
+        assert!(factors::root::boot_from_checkpoint(&empty_ops, &blobs, &mut fresh_empty)?.is_none());
+        assert_eq!(fresh_empty.origin_cut(), 0);
+
+        // 2. With zero Meaning roots present, boot directly from the mid-tape ops checkpoint!
+        let mut one = documents.reader(bodies.clone())?;
+        let boot = factors::root::boot_from_checkpoint(&cold.history.dir, &blobs, &mut one)?
+            .ok_or("expected mid-tape ops checkpoint boot")?;
+        assert_eq!(boot.origin_cut, expected_origin);
+        assert_eq!(one.origin_cut(), expected_origin);
+        assert_eq!(one.decision_census().origin_cut, expected_origin);
+
+        // 3. Reattach at `boot.origin_cut` and tail remaining catalog steps to `end_cut` without receipt 0.
+        let mut follower = reattach(&cold.ring, *boot.replica)?;
+        let mut history = History {
+            dir: cold.history.dir.clone(),
+            tape: tape.clone(),
+            blobs: blobs.clone(),
+            anchor: ops::ReadAnchor::hold(&cold.history.dir, boot.origin_cut)?,
+            repair: None,
+        };
+        let mut book = factors::Book::from_restored(epoch, one)?;
+        let mut reported = std::time::Instant::now();
+        while !follow_slice(&mut follower, &mut history, &mut book, &mut repins, &mut reported)? {}
+        assert_eq!(follower.covered(), end_cut);
+        assert_eq!(follower.chain(), Some(end_chain));
+        assert_eq!(book.one.origin_cut(), expected_origin);
+        assert_eq!(book.one.decision_census().origin_cut, expected_origin);
+        let all_req = CatalogRequest::Factors { claims: Vec::new(), at_least: end_cut };
+        let CatalogReply::Lowered { relation: booted_relation, .. } =
+            book.prepare(&all_req, end_cut, end_chain)?()
+        else {
+            return Err("missing booted relation".into());
+        };
+        let booted_census = book.one.decision_census().clone();
+
+        // 4. Persist a Meaning root from the checkpoint-booted catalog and warm-restore it:
+        //    `origin_cut` and exact Factors/DecisionCensus MUST survive warm restart identically.
+        let raw = reading::semantic::root::write(&book.one);
+        factors::root::write_root_file(
+            &cold.history.dir,
+            root_id,
+            end_cut,
+            end_view_cut,
+            end_chain,
+            &raw,
+            factors::root::MAX_KEPT_ROOTS,
+        )?;
+        let fresh_warm = documents.reader(bodies.clone())?;
+        let factors::root::Restored::Warm { one: warm_one, cut: warm_cut, .. } =
+            factors::root::restore_latest(
+                &cold.history.dir,
+                &blobs,
+                root_id,
+                fresh_warm,
+                &mut || documents.reader(bodies.clone()),
+            )?
+        else {
+            return Err("expected warm restore of checkpoint-booted Meaning root".into());
+        };
+        assert_eq!(warm_cut, end_cut);
+        assert_eq!(warm_one.origin_cut(), expected_origin);
+        let mut warm_book = factors::Book::from_restored(epoch, *warm_one)?;
+        let CatalogReply::Lowered { relation: warm_relation, .. } =
+            warm_book.prepare(&all_req, end_cut, end_chain)?()
+        else {
+            return Err("missing warm relation".into());
+        };
+        assert!(warm_relation == booted_relation, "warm-restored relation must match checkpoint-booted");
+        assert!(*warm_book.one.decision_census() == booted_census, "warm-restored census must preserve origin_cut");
 
         std::fs::remove_dir_all(root)?;
         Ok(())

@@ -30,164 +30,6 @@ use view::{
     encoding::{decode_all, Encoded, Forms},
 };
 
-/// Receipt-clock boundaries of contract specifications and product schedules, retaining each
-/// term's `(origin, TermScope)` so a crossing withholds only the listings matching that scope
-/// instead of `Key::Everything`.
-#[derive(Default)]
-pub(super) struct TermBoundaries {
-    at: Option<u64>,
-    boundaries: BTreeMap<u64, BTreeSet<(String, String)>>,
-    scopes: BTreeMap<(String, String), (view::TermScope, Vec<u64>)>,
-}
-
-fn boundary_ns(instant: &exact::instant::UtcInstant) -> Option<u64> {
-    match instant.ticks_ns() {
-        exact::num::Int::Zero => Some(0),
-        exact::num::Int::Of { sign: exact::num::Sign::Pos, mag } => {
-            let m = mag.as_mag();
-            (m.limb_len() <= 1).then(|| m.limb_at(0))
-        }
-        exact::num::Int::Of { sign: exact::num::Sign::Neg, .. } => None,
-    }
-}
-
-impl TermBoundaries {
-    /// Restore the receipt clock and its forward and reverse boundaries from the effective term
-    /// records held by `view`.
-    pub(super) fn at(view: &view::View) -> Self {
-        let mut clock = Self {
-            at: view.last_stamp().map(|stamp| stamp.wall_ns),
-            ..Self::default()
-        };
-        for term in view.venue_terms().values() {
-            clock.declare(term);
-        }
-        clock
-    }
-
-    fn declare(&mut self, term: &view::VenueTermRecord) {
-        let id = (term.origin.clone(), term.id.clone());
-        if let Some((_, times)) = self.scopes.remove(&id) {
-            for time in times {
-                if let Some(ids) = self.boundaries.get_mut(&time) {
-                    ids.remove(&id);
-                    if ids.is_empty() {
-                        self.boundaries.remove(&time);
-                    }
-                }
-            }
-        }
-        if matches!(
-            term.rule,
-            view::terms::VenueTermRule::ContractSpec(_)
-                | view::terms::VenueTermRule::TradingClose { .. }
-        ) {
-            let mut times = Vec::new();
-            for instant in term.effective_from.iter().chain(&term.effective_until) {
-                let Some(time) = boundary_ns(instant) else { continue };
-                self.boundaries.entry(time).or_default().insert(id.clone());
-                times.push(time);
-            }
-            self.scopes.insert(id, (term.scope.clone(), times));
-        }
-    }
-
-    /// Advance the receipt clock to `now`, return every `(origin, TermScope)` whose effective
-    /// boundary was crossed in either direction, and register any `VenueTermDeclared` in `events`.
-    pub(super) fn receipt(
-        &mut self,
-        now: u64,
-        events: &[view::Event],
-    ) -> Vec<(String, view::TermScope)> {
-        use std::ops::Bound::{Excluded, Included};
-        let before = match self.at {
-            Some(at) => at,
-            None => now,
-        };
-        let crossed = if before == now {
-            Vec::new()
-        } else {
-            self.boundaries
-                .range((Excluded(before.min(now)), Included(before.max(now))))
-                .flat_map(|(_, ids)| ids.iter())
-                .filter_map(|id| {
-                    self.scopes.get(id).map(|(scope, _)| (id.0.clone(), scope.clone()))
-                })
-                .collect()
-        };
-        self.at = Some(now);
-        for event in events {
-            if let view::Event::VenueTermDeclared(term) = event {
-                self.declare(term);
-            }
-        }
-        crossed
-    }
-}
-
-/// Emit the exact withholding keys (`Key::Listing` + `Key::Family`) for every listing in `view`
-/// matched by the crossed `(origin, TermScope)` boundaries, matching `SystemOne::match_scopes`
-/// without ever emitting `Key::Everything`.
-pub(super) fn term_crossing_keys(
-    view: &view::View,
-    crossed: &[(String, view::TermScope)],
-    out: &mut Vec<Key>,
-) {
-    let active: Vec<(&str, &view::TermScope)> = crossed
-        .iter()
-        .filter(|(_, scope)| scope.role.is_none())
-        .map(|(origin, scope)| (origin.as_str(), scope))
-        .collect();
-    if active.is_empty() {
-        return;
-    }
-    let mut resolver = view.listing_resolver();
-    let mut matched_scopes: Vec<&view::TermScope> = Vec::new();
-    for entity in view.listed_entities() {
-        let Some(encoded) = entity.get(1..) else { continue };
-        let Ok(scoped) = decode_all::<exact::name::Scoped>(encoded) else { continue };
-        matched_scopes.clear();
-        let mut wildcard = false;
-        for &(origin, scope) in &active {
-            if view::Listing::registry_belongs_to(scoped.registry(), origin) {
-                if scope.when.is_empty() {
-                    wildcard = true;
-                    break;
-                }
-                matched_scopes.push(scope);
-            }
-        }
-        if !wildcard && matched_scopes.is_empty() {
-            continue;
-        }
-        let agreement = exact::name::Agreement::of(scoped);
-        let (Ok(registry), Ok(code)) = (
-            std::str::from_utf8(agreement.id().registry()),
-            std::str::from_utf8(agreement.id().code()),
-        ) else {
-            continue;
-        };
-        let hits = if wildcard {
-            true
-        } else {
-            let Some((listing, _)) = resolver.listing_with_lineage(&agreement) else { continue };
-            let ctx = view::terms::build_term_context(code, Some(&listing), &[]);
-            matched_scopes
-                .iter()
-                .any(|scope| view::terms::scope_specificity(scope, None, &ctx).is_some())
-        };
-        if hits {
-            out.push(Key::Listing(ClaimKey {
-                registry: registry.to_owned(),
-                code: code.to_owned(),
-            }));
-            if let Some((family, _)) = reading::semantic::live::family_of(view, &agreement) {
-                out.push(Key::Family(family));
-            }
-        }
-    }
-}
-
 /// One change of meaning a receipt carried, by what it can move.
 pub(super) enum Change {
     /// The keys its events name ([`depends::keys_of`]).
@@ -370,21 +212,29 @@ pub(super) enum Selection {
     Live,
     /// Replay of a live decision priced while no catalog publication covered the floor (`null`).
     Blank,
-    /// Replay of a live decision priced from the verified publication at `u64`.
-    Pinned(u64),
+    /// Replay of a live decision priced from the verified publication at `(origin_cut, next)`.
+    Pinned(u64, u64),
+}
+
+pub(super) struct ReconstructReader {
+    pub(super) reader: Box<SystemOne>,
+    pub(super) projection: Option<Box<Publication>>,
 }
 
 pub(super) enum Meaning {
     Reconstruct {
-        reader: Box<SystemOne>,
-        projection: Option<Box<Publication>>,
+        /// Active `SystemOne` readers keyed by `origin_cut` (`0` for cut-0 folds; `C > 0` for
+        /// checkpoint-booted folds). Offline/shadow holds `0`; replay boots and retires each
+        /// cited origin across the exact receipts that need it.
+        readers: BTreeMap<u64, ReconstructReader>,
+        document_pin: Option<[u8; 32]>,
         /// Unpinned, a valuation prices from the reader's own publication at its cut.
         held: Option<Box<Held>>,
         /// Blank publication used when replaying a decision recorded with `semantic_publication: null`.
         blank: Box<Held>,
-        /// Replay: the reader's publication at each receipt a recorded valuation priced from,
-        /// and the one the next valuation reads.
-        pinned: BTreeMap<u64, Box<Held>>,
+        /// Replay: the reader's publication at each `(origin_cut, next)` a recorded valuation
+        /// priced from, and the one the next valuation reads.
+        pinned: BTreeMap<(u64, u64), Box<Held>>,
         selected: Selection,
         next_rev: u64,
     },
@@ -404,9 +254,13 @@ impl Meaning {
 
     pub(super) fn from_reader(reader: SystemOne) -> Result<Self, String> {
         let blank = Box::new(Held::blank(1)?);
+        let document_pin = reader.document_pin();
+        let origin = reader.origin_cut();
+        let mut readers = BTreeMap::new();
+        readers.insert(origin, ReconstructReader { reader: Box::new(reader), projection: None });
         Ok(Self::Reconstruct {
-            reader: Box::new(reader),
-            projection: None,
+            readers,
+            document_pin,
             held: None,
             blank,
             pinned: BTreeMap::new(),
@@ -419,37 +273,134 @@ impl Meaning {
         Self::from_reader(documents.reader(bodies)?)
     }
 
-    /// Replay: hold the reader's publication at `next`, a receipt a recorded valuation priced
-    /// from.
-    pub(super) fn pin(&mut self, next: u64, changes: &Changes) -> Result<(), String> {
-        let Self::Reconstruct { reader, projection, pinned, next_rev, .. } = self else {
-            return Err("only replay pins a publication".into());
+    /// Replay reconstruction: open a cut-0 reader only when at least one cited publication has
+    /// `semantic_origin == 0`, while preserving the tape's `document_pin` for count digests.
+    pub(super) fn reconstruct_replay(
+        documents: &Documents,
+        bodies: reading::corpus::Bodies,
+        need_cut0: bool,
+    ) -> Result<Self, String> {
+        if need_cut0 {
+            return Self::reconstruct(documents, bodies);
+        }
+        let blank = Box::new(Held::blank(1)?);
+        Ok(Self::Reconstruct {
+            readers: BTreeMap::new(),
+            document_pin: documents.digest(),
+            held: None,
+            blank,
+            pinned: BTreeMap::new(),
+            selected: Selection::Live,
+            next_rev: 1,
+        })
+    }
+
+    /// Replay: boot a fresh post-witness `SystemOne` from the exact catalog-plane `view` at
+    /// `origin_cut` (`origin_cut > 0`). Idempotent if already booted at `origin_cut`.
+    pub(super) fn boot_origin(
+        &mut self,
+        origin_cut: u64,
+        view: &view::View,
+        documents: &Documents,
+        bodies: reading::corpus::Bodies,
+    ) -> Result<(), String> {
+        let Self::Reconstruct { readers, .. } = self else {
+            return Err("only replay boots a semantic origin".into());
         };
-        let publication = match projection {
-            Some(publication) => {
-                publication.update(reader)?;
-                publication
-            }
-            None => projection.insert(Box::new(Publication::start(reader)?)),
-        };
-        let rev = next_revision(next_rev)?;
-        let held = Held::new(publication, next, reader.decision_census().clone(), changes, rev)?;
-        pinned.insert(next, Box::new(held));
+        if readers.contains_key(&origin_cut) {
+            return Ok(());
+        }
+        let mut reader = documents.reader(bodies)?;
+        reader.boot_from_view(view, origin_cut)?;
+        readers.insert(origin_cut, ReconstructReader { reader: Box::new(reader), projection: None });
         Ok(())
     }
 
-    /// Replay: the next valuation prices from the publication pinned at `next`, or from the blank
-    /// publication when `next` is `None`.
-    pub(super) fn select(&mut self, next: Option<u64>) -> Result<(), String> {
+    /// Replay: retire any reader whose last cited publication cut has been pinned.
+    pub(super) fn retire_origins(&mut self, through: u64, origin_last_pin: &BTreeMap<u64, u64>) {
+        let Self::Reconstruct { readers, .. } = self else { return };
+        readers.retain(|origin, _| origin_last_pin.get(origin).is_some_and(|&last| last > through));
+    }
+
+    /// Advance every active reconstruction reader whose `origin_cut` satisfies `filter`.
+    pub(super) fn apply_transition<'a>(
+        &mut self,
+        view: &view::View,
+        events: impl IntoIterator<Item = &'a view::Event>,
+        only_origin_zero: Option<bool>,
+    ) -> Result<(), String> {
+        let Self::Reconstruct { readers, .. } = self else {
+            return Ok(());
+        };
+        let matching = readers
+            .keys()
+            .filter(|&&origin| match only_origin_zero {
+                None => true,
+                Some(true) => origin == 0,
+                Some(false) => origin > 0,
+            })
+            .count();
+        if matching == 0 {
+            return Ok(());
+        }
+        if matching == 1 {
+            if let Some((_, entry)) = readers.iter_mut().find(|(&origin, _)| match only_origin_zero {
+                None => true,
+                Some(true) => origin == 0,
+                Some(false) => origin > 0,
+            }) {
+                entry.reader.apply_transition(view, events)?;
+            }
+            return Ok(());
+        }
+        let collected: Vec<&view::Event> = events.into_iter().collect();
+        for (&origin, entry) in readers.iter_mut() {
+            let take = match only_origin_zero {
+                None => true,
+                Some(true) => origin == 0,
+                Some(false) => origin > 0,
+            };
+            if take {
+                entry.reader.apply_transition(view, collected.iter().copied())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replay: hold the reader's publication for `origin` at `next`, a receipt a recorded
+    /// valuation priced from.
+    pub(super) fn pin(&mut self, origin: u64, next: u64, changes: &Changes) -> Result<(), String> {
+        let Self::Reconstruct { readers, pinned, next_rev, .. } = self else {
+            return Err("only replay pins a publication".into());
+        };
+        let entry = readers
+            .get_mut(&origin)
+            .ok_or_else(|| format!("no semantic reader booted at origin {origin} for publication {next}"))?;
+        let publication = match &mut entry.projection {
+            Some(publication) => {
+                publication.update(&mut entry.reader)?;
+                publication
+            }
+            None => entry.projection.insert(Box::new(Publication::start(&mut entry.reader)?)),
+        };
+        let rev = next_revision(next_rev)?;
+        let held = Held::new(publication, next, entry.reader.decision_census().clone(), changes, rev)?;
+        pinned.insert((origin, next), Box::new(held));
+        Ok(())
+    }
+
+    /// Replay: the next valuation prices from the publication pinned at `(origin, cut)`, or from
+    /// the blank publication when `next` is `None`.
+    pub(super) fn select(&mut self, next: Option<(u64, u64)>) -> Result<(), String> {
         let Self::Reconstruct { pinned, selected, blank, next_rev, .. } = self else {
             return Err("only replay selects a pinned publication".into());
         };
         match next {
-            Some(cut) => {
-                if !pinned.contains_key(&cut) {
-                    return Err(format!("no publication pinned at {cut}"));
+            Some((origin, cut)) => {
+                if !pinned.contains_key(&(origin, cut)) {
+                    return Err(format!("no publication pinned at ({origin}, {cut})"));
                 }
-                *selected = Selection::Pinned(cut);
+                *selected = Selection::Pinned(origin, cut);
             }
             None => {
                 if *selected != Selection::Blank {
@@ -464,10 +415,10 @@ impl Meaning {
 
     /// Replay: let go of every pinned publication no valuation reads after `through`
     /// (`last_use` names each one's last), and say the oldest still held.
-    pub(super) fn release(&mut self, through: u64, last_use: &BTreeMap<u64, u64>) -> Option<u64> {
+    pub(super) fn release(&mut self, through: u64, last_use: &BTreeMap<(u64, u64), u64>) -> Option<u64> {
         let Self::Reconstruct { pinned, .. } = self else { return None };
-        pinned.retain(|next, _| last_use.get(next).is_some_and(|at| *at > through));
-        pinned.keys().next().copied()
+        pinned.retain(|key, _| last_use.get(key).is_some_and(|at| *at > through));
+        pinned.keys().map(|&(_, next)| next).min()
     }
 
     /// The publication a valuation at `cut` prices from, less what `changes` after it can move:
@@ -478,25 +429,29 @@ impl Meaning {
             Self::Reconstruct { blank, selected: Selection::Blank, .. } => {
                 Ok((&blank.mirror, &blank.census, None, 0))
             }
-            Self::Reconstruct { pinned, selected: Selection::Pinned(next), next_rev, .. } => {
+            Self::Reconstruct { pinned, selected: Selection::Pinned(origin, next), next_rev, .. } => {
                 let held = pinned
-                    .get_mut(next)
+                    .get_mut(&(*origin, *next))
                     .map(Box::as_mut)
                     .ok_or("the publication a recorded valuation priced from is not pinned")?;
                 held.withhold(changes, next_rev)?;
                 let withheld = held.withheld_claims();
                 Ok((&held.mirror, &held.census, Some(held.next), withheld))
             }
-            Self::Reconstruct { reader, projection, held, selected: Selection::Live, next_rev, .. } => {
-                let publication = match projection {
+            Self::Reconstruct { readers, held, selected: Selection::Live, next_rev, .. } => {
+                let entry = readers
+                    .values_mut()
+                    .next()
+                    .ok_or("no active semantic reader for live reconstruction")?;
+                let publication = match &mut entry.projection {
                     Some(publication) => {
-                        publication.update(reader)?;
+                        publication.update(&mut entry.reader)?;
                         publication
                     }
-                    None => projection.insert(Box::new(Publication::start(reader)?)),
+                    None => entry.projection.insert(Box::new(Publication::start(&mut entry.reader)?)),
                 };
                 let rev = next_revision(next_rev)?;
-                let fresh = Held::new(publication, cut, reader.decision_census().clone(), changes, rev)?;
+                let fresh = Held::new(publication, cut, entry.reader.decision_census().clone(), changes, rev)?;
                 let held = held.insert(Box::new(fresh));
                 held.withhold(changes, next_rev)?;
                 let withheld = held.withheld_claims();
@@ -515,7 +470,7 @@ impl Meaning {
 
     pub(super) fn document_pin(&self) -> Option<[u8; 32]> {
         match self {
-            Self::Reconstruct { reader, .. } => reader.document_pin(),
+            Self::Reconstruct { document_pin, .. } => *document_pin,
             Self::Catalog(subscription) => subscription.document_pin,
         }
     }
@@ -1092,6 +1047,94 @@ pub(super) fn verify_recorded_catalog(
     Ok(())
 }
 
+/// Serve a real mid-tape checkpoint-booted catalog over the Unix socket to `tally`, returning
+/// the exact nonzero `origin_cut` booted from so `decide` records `"semantic_origin"` and
+/// cold `replay()` reproduces the decision byte-for-byte.
+#[cfg(test)]
+pub(super) fn verify_checkpoint_boot_catalog(
+    tape: &Path,
+    ring: &Path,
+    tally: &mut super::Tally,
+) -> Result<u64, String> {
+    use desk::catalog::{Book, Documents};
+    use intake::bus::{Followed, Follower, Replica};
+    use std::os::unix::net::UnixListener;
+    use std::time::Instant;
+
+    let socket = UnixListener::bind(tape.join("catalog")).map_err(|e| e.to_string())?;
+    let blobs = tape::store::TapeReader::open(tape).map_err(|e| e.to_string())?.blob_store();
+    let bodies = desk::tape_bodies(blobs.clone());
+    let documents = Documents::at(tape)?;
+    let epoch = documents.epoch(tape)?;
+    let catalog = intake::ops::plane_ring(ring, intake::Plane::Catalog);
+    let mut prefix = Follower::attach(
+        &catalog,
+        Replica::new_for(Some(intake::Plane::Catalog), Some(blobs)),
+    )
+    .map_err(|e| e.to_string())?;
+    let final_cut = tally.cut;
+
+    // Advance the catalog plane through at least 2 catalog steps (stopping strictly before
+    // `final_cut` so both pre-boot listings and post-boot transitions are exercised), then boot
+    // `SystemOne` directly from that mid-tape `View` instead of receipt 0.
+    let mut steps = 0usize;
+    let mut origin_cut = 0u64;
+    while steps < 2 && prefix.covered() < final_cut {
+        match prefix.poll().map_err(|e| format!("{e:?}"))? {
+            Followed::Step(_) => {
+                steps += 1;
+                origin_cut = prefix.view().cut_u64();
+            }
+            Followed::Level | Followed::Gap { .. } => break,
+        }
+    }
+    if origin_cut == 0 || origin_cut >= final_cut {
+        return Err(format!("expected mid-tape catalog origin in (0, {final_cut}), got {origin_cut}"));
+    }
+    let mut one = documents.reader(bodies)?;
+    one.boot_from_view(prefix.view(), origin_cut)?;
+    let mut book = Book::from_restored(epoch, one)?;
+
+    while prefix.covered() < final_cut {
+        match prefix.poll().map_err(|e| format!("{e:?}"))? {
+            Followed::Step(applied) => {
+                book.one.apply_transition(prefix.view(), &applied.outcome.events)?;
+            }
+            Followed::Level if prefix.covered() >= final_cut => break,
+            Followed::Level | Followed::Gap { .. } => {
+                return Err("missing post-boot catalog fixture receipt".into());
+            }
+        }
+    }
+
+    assert!(tally.semantics_ready(final_cut)?.is_ready());
+    let (mut stream, _) = socket.accept().map_err(|e| e.to_string())?;
+    stream.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    catalog_forms().encode(&mut bytes);
+    write_frame(&mut stream, &bytes).map_err(|e| e.to_string())?;
+
+    let request = frame::<CatalogRequest>(&mut stream)?;
+    let reply = book.prepare(&request, final_cut, prefix.chain().ok_or("catalog chain")?)?();
+    bytes.clear();
+    reply.encode(&mut bytes);
+    write_frame(&mut stream, &bytes).map_err(|e| e.to_string())?;
+
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let ready = tally.semantics_ready(final_cut)?;
+        if ready.updated() {
+            break;
+        }
+        assert!(Instant::now() < until, "subscriber failed to accept checkpoint-booted reply");
+        std::thread::yield_now();
+    }
+    let ev = tally.borrow_evidence(None)?;
+    assert_eq!(ev.semantic_origin, origin_cut);
+    assert_eq!(ev.semantic_publication, Some(final_cut));
+    Ok(origin_cut)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1413,7 +1456,7 @@ mod tests {
                 measured: None,
             }),
         };
-        let mut clock = TermBoundaries::default();
+        let mut clock = reading::semantic::live::TermClock::default();
         let before_events = vec![
             Event::VenueTermDeclared(term),
             Event::ListingDeclared {
@@ -1439,16 +1482,17 @@ mod tests {
         for (i, ev) in before_events.iter().enumerate() {
             folded.apply_delivery(u64::try_from(i).expect("event index"), stamp, ev, true, None);
         }
-        assert!(clock.receipt(boundary_ns - 1, &before_events).is_empty());
+        let (crossed_before, decl_scopes) = clock.receipt_scopes(boundary_ns - 1, &before_events);
+        assert!(!crossed_before);
+        assert_eq!(decl_scopes.len(), 1);
 
         // Crossing `boundary_ns` returns only the crossed Kalshi BTC scope and emits keys only for
-        // `KXBTC-1` (neither `KXETH-1` on Kalshi nor `PM-BTC-1` on PMUS, and never `Key::Everything`).
-        let crossed = clock.receipt(boundary_ns, &[]);
+        // `KXBTC-1` (neither `KXETH-1` on Kalshi nor `PM-BTC-1` on PMUS).
+        let (crossed_now, crossed) = clock.receipt_scopes(boundary_ns, &[]);
+        assert!(crossed_now);
         assert_eq!(crossed.len(), 1);
         let mut keys = Vec::new();
-        term_crossing_keys(&folded.view, &crossed, &mut keys);
-        assert!(!keys.contains(&Key::Everything));
-        assert!(!keys.iter().any(|k| matches!(k, Key::Origin(_))));
+        depends::scope_keys(&folded.view, &crossed, &mut keys);
         assert!(keys.contains(&Key::Listing(ClaimKey {
             registry: "kalshi/market".into(),
             code: "KXBTC-1".into(),
@@ -1464,12 +1508,11 @@ mod tests {
 
         // A venue-wide crossing on Kalshi (`when: []`) hits both Kalshi listings and leaves PMUS intact.
         let mut venue_keys = Vec::new();
-        term_crossing_keys(
+        depends::scope_keys(
             &folded.view,
             &[("kalshi".into(), TermScope { role: None, when: Vec::new() })],
             &mut venue_keys,
         );
-        assert!(!venue_keys.contains(&Key::Everything));
         assert!(venue_keys.contains(&Key::Listing(ClaimKey {
             registry: "kalshi/market".into(),
             code: "KXBTC-1".into(),
@@ -1483,10 +1526,12 @@ mod tests {
             code: "PM-BTC-1".into(),
         })));
 
-        // Restoring from `TermBoundaries::at(&view)` recovers the same boundary for a reverse crossing.
-        let mut restored = TermBoundaries::at(&folded.view);
-        assert!(restored.receipt(boundary_ns - 1, &[]).is_empty());
-        let crossed_after_restore = restored.receipt(boundary_ns, &[]);
-        assert_eq!(crossed_after_restore.len(), 1);
+        // Restoring from `TermClock::at(&view)` recovers the same boundary for a reverse crossing.
+        let mut restored = reading::semantic::live::TermClock::at(&folded.view);
+        let (crossed_at_restore, scopes_at_restore) = restored.receipt_scopes(boundary_ns - 1, &[]);
+        assert!(!crossed_at_restore && scopes_at_restore.is_empty());
+        let (crossed_after_restore, scopes_after_restore) = restored.receipt_scopes(boundary_ns, &[]);
+        assert!(crossed_after_restore);
+        assert_eq!(scopes_after_restore.len(), 1);
     }
 }

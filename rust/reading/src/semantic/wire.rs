@@ -313,9 +313,9 @@ impl Encoded for ReadFixing {
     }
 }
 
-encoded_record!(TickWatch { known, waits, lagging });
+encoded_record!(TickWatch { known, waits, lagging, endpoints, constructions, mentioned });
 encoded_record!(DecisionCensus {
-    listings, unread, determinations, trials, untried, constructions,
+    origin_cut, listings, unread, determinations, trials, untried, constructions,
     explained_constructions, unexplained_constructions, readings,
     without_program, unexplained, refuted_kinds, tick_frontier, watch
 });

@@ -365,17 +365,29 @@ pub fn write_root_file(
     let keep_count = keep.max(1);
     let existing = list_roots(ops_dir).map_err(|e| format!("list roots after write: {e}"))?;
     let mut removed = false;
-    // Only this writer's identity: another build writing beside it (a shadow catalog, or the
-    // catalog it is replacing) keeps its roots until its own writer prunes them.
-    let own = existing
-        .into_iter()
-        .filter(|(_, path)| matches!(read_header(path), Ok(header) if header.identity == identity));
-    for (old_cut, old_path) in own.skip(keep_count) {
-        if old_cut < cut {
-            if let Err(e) = fs::remove_file(&old_path) {
-                eprintln!("catalog: prune old Meaning root {}: {e}", old_path.display());
-            } else {
-                removed = true;
+    let mut kept_own = 0usize;
+    for (old_cut, old_path) in existing {
+        match read_header(&old_path) {
+            Ok(header) if header.identity == identity => {
+                kept_own += 1;
+                if kept_own > keep_count && old_cut < cut {
+                    if let Err(e) = fs::remove_file(&old_path) {
+                        eprintln!("catalog: prune old Meaning root {}: {e}", old_path.display());
+                    } else {
+                        removed = true;
+                    }
+                }
+            }
+            Ok(_) | Err(_) => {
+                // Once the active identity has durably persisted a root, prune superseded
+                // foreign-identity and unreadable roots so retired builds never leak disk.
+                if old_path != final_path {
+                    if let Err(e) = fs::remove_file(&old_path) {
+                        eprintln!("catalog: prune retired Meaning root {}: {e}", old_path.display());
+                    } else {
+                        removed = true;
+                    }
+                }
             }
         }
     }
@@ -470,6 +482,85 @@ fn read_and_verify_payload(path: &Path, header: &Header) -> Result<Vec<u8>, Stri
         ));
     }
     Ok(raw)
+}
+
+/// Outcome of booting a cold `SystemOne` directly from the newest catalog-plane `ops` checkpoint.
+pub struct CheckpointBoot {
+    pub replica: Box<Replica>,
+    pub origin_cut: u64,
+    pub chain: [u8; 32],
+}
+
+/// When no compatible Meaning root exists, boot `one` directly from the newest catalog-plane
+/// `ops` checkpoint in `ops_dir` instead of replaying the tape from receipt 0. Returns `Ok(None)`
+/// when `ops_dir` holds no checkpoint yet (fresh or small tapes fall back to cut 0).
+pub fn boot_from_checkpoint(
+    ops_dir: &Path,
+    blobs: &BlobStore,
+    one: &mut SystemOne,
+) -> Result<Option<CheckpointBoot>, String> {
+    if !ops_dir.is_dir() {
+        return Ok(None);
+    }
+    match ops::stored_forms(ops_dir) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            eprintln!("catalog: cannot inspect ops forms in {}: {e}", ops_dir.display());
+            return Ok(None);
+        }
+    }
+    match ops::opens_through(ops_dir, u64::MAX) {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(e) => {
+            eprintln!("catalog: cannot inspect ops checkpoints in {}: {e}", ops_dir.display());
+            return Ok(None);
+        }
+    }
+    let started = Instant::now();
+    let Some(resumed) = ops::resume_at(ops_dir, Some(blobs.clone()), u64::MAX)
+        .map_err(|e| format!("resume catalog ops checkpoint: {e}"))?
+    else {
+        return Ok(None);
+    };
+    if resumed.publisher.fold().plane() != Some(intake::Plane::Catalog) {
+        return Err("catalog ops checkpoint holds a different plane".into());
+    }
+    let origin_cut = resumed
+        .cut
+        .checked_add(1)
+        .ok_or_else(|| "catalog ops checkpoint cut overflow".to_owned())?;
+    let view_cut = resumed.publisher.view().cut_u64();
+    if view_cut != origin_cut {
+        return Err(format!(
+            "catalog ops checkpoint view_cut {view_cut} differs from origin_cut {origin_cut}"
+        ));
+    }
+    let chain = resumed.steps.chain();
+    if resumed.publisher.chain() != chain {
+        return Err(format!(
+            "catalog ops checkpoint chain differs from steps chain at {origin_cut}"
+        ));
+    }
+    one.boot_from_view(resumed.publisher.view(), origin_cut)?;
+    let replica = Replica::at(
+        resumed.publisher.into_folded(),
+        Some(blobs.clone()),
+        origin_cut,
+        chain,
+    );
+    println!(
+        "catalog: booted System One from ops checkpoint at origin_cut {} ({} listings, {} ms)",
+        origin_cut,
+        one.decision_census().listings,
+        started.elapsed().as_millis()
+    );
+    Ok(Some(CheckpointBoot {
+        replica: Box::new(replica),
+        origin_cut,
+        chain,
+    }))
 }
 
 /// Outcome of attempting warm Meaning-root restoration on startup.
@@ -761,27 +852,38 @@ mod tests {
     }
 
     #[test]
-    fn two_builds_writing_one_directory_each_keep_and_prune_only_their_own_roots() {
+    fn active_build_prunes_superseded_foreign_and_legacy_roots_after_durable_write() {
         let ops = std::env::temp_dir().join(format!("sa-roots-{}", std::process::id()));
         let _ = fs::remove_dir_all(&ops);
-        let (serving, shadow) = (identity(7), identity(9));
-        assert_ne!(serving.tag(), shadow.tag());
-        // The serving catalog writes at the live frontier every interval; the shadow folds
-        // behind it, then reaches the same cuts.
+        let (retired, active) = (identity(7), identity(9));
+        assert_ne!(retired.tag(), active.tag());
         for cut in [100u64, 200, 300, 400, 500] {
-            write_root_file(&ops, serving, cut, cut, [0; 32], b"serving", MAX_KEPT_ROOTS).expect("serving root");
+            write_root_file(&ops, retired, cut, cut, [0; 32], b"retired", MAX_KEPT_ROOTS).expect("retired root");
         }
-        for cut in [50u64, 400, 500] {
-            write_root_file(&ops, shadow, cut, cut, [0; 32], b"shadow", MAX_KEPT_ROOTS).expect("shadow root");
-        }
-        write_root_file(&ops, serving, 600, 600, [0; 32], b"serving", MAX_KEPT_ROOTS).expect("serving root");
+        // Simulate a pre-tag legacy root and a corrupt root left behind by a prior build.
+        let legacy = meaning_dir(&ops).join("root_00000000000000000250.zst");
+        fs::write(&legacy, b"corrupt-legacy").expect("write legacy");
         let by = |who: Identity| -> Vec<u64> {
             list_roots(&ops).expect("list").into_iter()
                 .filter(|(_, path)| matches!(read_header(path), Ok(header) if header.identity == who))
                 .map(|(cut, _)| cut).collect()
         };
-        assert_eq!(by(serving), vec![600, 500, 400]);
-        assert_eq!(by(shadow), vec![500, 400, 50]);
+        assert_eq!(by(retired), vec![500, 400, 300]);
+
+        // Once the active build durably writes its own root, every retired foreign and corrupt root
+        // is pruned so dead builds never accumulate on disk.
+        write_root_file(&ops, active, 600, 600, [1; 32], b"active", MAX_KEPT_ROOTS).expect("active root 600");
+        assert!(by(retired).is_empty(), "retired roots must be pruned after active write");
+        assert!(!legacy.exists(), "unreadable legacy root must be pruned after active write");
+        assert_eq!(by(active), vec![600]);
+        assert_eq!(list_roots(&ops).expect("list").len(), 1);
+
+        // Own identity continues keeping up to MAX_KEPT_ROOTS newest cuts.
+        for cut in [700u64, 800, 900] {
+            write_root_file(&ops, active, cut, cut, [1; 32], b"active", MAX_KEPT_ROOTS).expect("active root");
+        }
+        assert_eq!(by(active), vec![900, 800, 700]);
+        assert_eq!(list_roots(&ops).expect("list").len(), MAX_KEPT_ROOTS);
         fs::remove_dir_all(&ops).expect("cleanup");
     }
 

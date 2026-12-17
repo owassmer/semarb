@@ -3553,3 +3553,211 @@ fn a_real_kalshi_half_cent_tie_identifies_half_up_and_certifies_both_cross_venue
     })?;
     Ok(())
 }
+
+#[test]
+fn depends_scoped_withholding_eliminates_global_kill_switches_and_boot_from_view_matches_read_view(
+) -> Result<(), String> {
+    use exact::name::{Agreement, Quantity, Scoped, Source};
+    use exact::schema::{Param, ParamValue};
+    use reading::semantic::depends::{keys_of, scope_keys, tick_keys, Index};
+    use reading::semantic::live::TermClock;
+
+    let rel1: Vec<(String, u64, String)> = serde_json::from_str(include_str!(
+        "../../../../rows/evidence/fixtures/witness/relayed_20261214T0600Z.json"
+    ))
+    .map_err(|e| e.to_string())?;
+    let brti_ticks: Vec<view::Event> = rel1
+        .iter()
+        .filter(|(id, _, _)| id == "BRTI")
+        .map(|(id, ms, val)| relayed(id, *ms, val))
+        .collect();
+
+    let (mut view, mut one) = folded(REPLY.as_bytes());
+    let seed_stamp = Stamp { monotonic_ns: view.cut_u64(), wall_ns: 1_797_437_000_000_000_000 };
+    let tick_seq = view.cut_u64();
+    for ev in &brti_ticks {
+        view.apply(tick_seq, seed_stamp, ev);
+    }
+    one.apply_transition(&view, &brti_ticks)?;
+    frame(&mut view, &mut one, "kalshi", "rest/series", include_bytes!("../../../../rows/evidence/fixtures/witness/series_KXBTC15M.json"));
+    frame(&mut view, &mut one, "kalshi", "rest/events_settled", include_bytes!("../../../../rows/evidence/fixtures/witness/events_settled_KXBTC15M-26DEC140100.json"));
+
+    let lowered = one.lowered()?;
+    let census = one.decision_census().clone();
+    let index = Index::of(&lowered);
+    let kxhighny_claims: BTreeSet<ClaimKey> = lowered
+        .claims
+        .iter()
+        .filter(|c| c.claim.code.split_once('-').map(|(p, _)| p) == Some("KXHIGHNY"))
+        .map(|c| c.claim.clone())
+        .collect();
+    let kxbtc_claims: BTreeSet<ClaimKey> = lowered
+        .claims
+        .iter()
+        .filter(|c| c.claim.code.split_once('-').map(|(p, _)| p) == Some("KXBTC15M"))
+        .map(|c| c.claim.clone())
+        .collect();
+    assert!(!kxhighny_claims.is_empty() && !kxbtc_claims.is_empty());
+
+    // 1. Non-ContractSpec / non-TradingClose VenueTermDeclared (e.g. fee/margin/reward) emits 0 keys
+    //    and withholds 0 claims (no venue-wide Origin kill-switch).
+    let non_spec_term = view
+        .venue_terms()
+        .values()
+        .find(|t| {
+            t.origin == "kalshi"
+                && !matches!(
+                    t.rule,
+                    view::terms::VenueTermRule::ContractSpec(_)
+                        | view::terms::VenueTermRule::TradingClose { .. }
+                )
+        })
+        .ok_or("expected real non-ContractSpec kalshi VenueTermRecord")?
+        .clone();
+    let mut clock = TermClock::at(&view);
+    let non_spec_ev = view::Event::VenueTermDeclared(non_spec_term);
+    let (crossed_fee, fee_scopes) = clock.receipt_scopes(seed_stamp.wall_ns + 1, std::slice::from_ref(&non_spec_ev));
+    assert!(!crossed_fee && fee_scopes.is_empty(), "non-ContractSpec term must not trigger TermClock scopes");
+    let mut fee_keys = Vec::new();
+    keys_of(&view, view.cut_u64(), &non_spec_ev, &mut fee_keys);
+    assert!(fee_keys.is_empty(), "non-ContractSpec VenueTermDeclared must emit 0 depend keys");
+    let (moved_fee, _) = index.moved(&fee_keys);
+    assert!(moved_fee.is_empty(), "fee/margin/reward VenueTermDeclared must withhold 0 claims");
+
+    // 2. Unseen unrelated publisher series tick emits 0 keys and withholds 0 claims (no Key::Everything).
+    let mut unrelated_tick_keys = Vec::new();
+    tick_keys(
+        &census.watch,
+        &(b"unseen-publisher".to_vec(), "UNRELATED_SERIES_999".to_owned(), 1_797_999_999_000),
+        &mut unrelated_tick_keys,
+    );
+    assert!(unrelated_tick_keys.is_empty(), "unrelated unseen series must emit 0 depend keys");
+    let (moved_unrelated, _) = index.moved(&unrelated_tick_keys);
+    assert!(moved_unrelated.is_empty());
+
+    // 3. Adversarial soundness: an unseen rival publisher emitting "BRTI" MUST withhold BRTI
+    //    constructions (via watch.mentioned_constructions) while keeping KXHIGHNY untouched!
+    let mut rival_keys = Vec::new();
+    tick_keys(
+        &census.watch,
+        &(b"other publisher".to_vec(), "BRTI".to_owned(), 1_797_999_999_000),
+        &mut rival_keys,
+    );
+    let (moved_rival, _) = index.moved(&rival_keys);
+    assert!(
+        kxbtc_claims.iter().all(|c| moved_rival.contains(c)),
+        "rival BRTI publisher must withhold all KXBTC15M claims"
+    );
+    assert!(
+        kxhighny_claims.is_disjoint(&moved_rival),
+        "rival BRTI publisher must not withhold unrelated KXHIGHNY claims"
+    );
+
+    // 4. Non-UTF-8 ids never trigger global withholding.
+    let bad_agreement = Agreement::of(Scoped::of(b"kalshi", &[0xff, 0xfe]));
+    let bad_source = Source::of(Scoped::of(b"issuer", &[0xff, 0xfe]));
+    let non_utf8_events = [
+        view::Event::AgreementTerms { agreement: bad_agreement.clone(), params: Vec::new() },
+        view::Event::SettlementFinalized { listing: bad_agreement.clone() },
+        view::Event::SourceUnavailable {
+            source: bad_source,
+            status_code: 404,
+            detail: "not found".to_owned(),
+            observed_utc: None,
+        },
+    ];
+    let bad_cut = view.cut_u64();
+    let mut bad_keys = Vec::new();
+    for ev in &non_utf8_events {
+        view.apply(bad_cut, seed_stamp, ev);
+    }
+    for ev in &non_utf8_events {
+        keys_of(&view, bad_cut, ev, &mut bad_keys);
+    }
+    let (moved_bad, _) = index.moved(&bad_keys);
+    assert!(moved_bad.is_empty(), "non-UTF-8 ids with no descendants must withhold 0 claims");
+
+    // 5. Parent AgreementTerms withholds ONLY its descendants/family, never unrelated series on the same origin.
+    let btc_parent = lowered
+        .claims
+        .iter()
+        .find(|c| kxbtc_claims.contains(&c.claim))
+        .and_then(|c| c.depends.ancestors.first().cloned())
+        .ok_or("KXBTC15M claim must have a parent ancestor")?;
+    let parent_ag = Agreement::of(Scoped::of(&btc_parent.0, &btc_parent.1));
+    let parent_ev = view::Event::AgreementTerms {
+        agreement: parent_ag,
+        params: vec![Param {
+            quantity: Quantity::of(Scoped::of(b"kalshi", b"test_note")),
+            value: ParamValue::Quantity {
+                quantity: Quantity::of(Scoped::of(b"kalshi/note", b"updated")),
+            },
+        }],
+    };
+    let parent_cut = view.cut_u64();
+    view.apply(parent_cut, seed_stamp, &parent_ev);
+    let mut parent_keys = Vec::new();
+    keys_of(&view, parent_cut, &parent_ev, &mut parent_keys);
+    let (moved_parent, _) = index.moved(&parent_keys);
+    assert!(
+        kxbtc_claims.iter().all(|c| moved_parent.contains(c)),
+        "parent AgreementTerms must withhold its descendants and family"
+    );
+    assert!(
+        kxhighny_claims.is_disjoint(&moved_parent),
+        "parent AgreementTerms must not wipe unrelated KXHIGHNY claims on the same origin"
+    );
+
+    // 6. Scoped ContractSpec VenueTermDeclared + TermClock crossing withholds ONLY matching listings.
+    let mut scoped_spec = view
+        .all_structural_venue_terms()
+        .find(|t| matches!(t.rule, view::terms::VenueTermRule::ContractSpec(_)))
+        .ok_or("expected recorded ContractSpec")?
+        .clone();
+    scoped_spec.origin = "kalshi".to_owned();
+    scoped_spec.id = "test_scoped_kxhighny".to_owned();
+    let target_code = kxhighny_claims.iter().next().ok_or("one kxhighny claim")?.code.clone();
+    scoped_spec.scope = view::TermScope {
+        role: None,
+        when: vec![view::TermCondition {
+            term: "listing_code".to_owned(),
+            values: vec![target_code.clone()],
+        }],
+    };
+    let boundary_ns = seed_stamp.wall_ns + 1_000;
+    scoped_spec.effective_from = Some(view::terms::utc_from_wall_ns(boundary_ns));
+    scoped_spec.effective_until = None;
+    let spec_ev = view::Event::VenueTermDeclared(scoped_spec);
+    let (crossed_before, decl_scopes) = clock.receipt_scopes(boundary_ns - 1, &[spec_ev]);
+    assert!(!crossed_before && !decl_scopes.is_empty());
+    let (crossed_at, crossed_scopes) = clock.receipt_scopes(boundary_ns, &[]);
+    assert!(crossed_at && !crossed_scopes.is_empty());
+    let mut spec_keys = Vec::new();
+    scope_keys(&view, &crossed_scopes, &mut spec_keys);
+    let (moved_spec, _) = index.moved(&spec_keys);
+    assert!(
+        moved_spec.iter().any(|c| c.code == target_code),
+        "scoped ContractSpec crossing must withhold targeted listing"
+    );
+    assert!(
+        kxbtc_claims.is_disjoint(&moved_spec),
+        "scoped ContractSpec crossing must not withhold unrelated KXBTC15M claims"
+    );
+
+    // 7. SystemOne::boot_from_view matches read_view identically, carries origin_cut, and fails closed
+    //    on zero, mismatched, or repeated boot.
+    let origin = view.cut_u64();
+    let mut booted = SystemOne::new("system-one test")?;
+    assert!(booted.boot_from_view(&view, 0).is_err(), "zero origin_cut must fail closed");
+    assert!(booted.boot_from_view(&view, origin + 1).is_err(), "mismatched origin_cut must fail closed");
+    booted.boot_from_view(&view, origin)?;
+    assert_eq!(booted.origin_cut(), origin);
+    assert_eq!(booted.decision_census().origin_cut, origin);
+    assert!(booted.boot_from_view(&view, origin).is_err(), "second boot_from_view must fail closed");
+
+    let mut via_read = SystemOne::new("system-one test")?;
+    via_read.read_view(&view)?;
+    assert_eq!(via_read.origin_cut(), 0);
+    assert_eq!(via_read.decision_census().origin_cut, 0);
+    same_relation(&booted.lowered()?, &via_read.lowered()?)
+}

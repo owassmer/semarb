@@ -156,6 +156,24 @@ pub(super) struct Candidates {
     point_observation: bool,
 }
 
+/// Deterministic 64-bit hash of a token string for compact `TickWatch` reverse lookup.
+fn token_hash(token: &str) -> u64 {
+    use sha2::{Digest, Sha256};
+    const PREFIX_BYTES: usize = std::mem::size_of::<u64>();
+    let digest = Sha256::digest(token.as_bytes());
+    let mut prefix = [0u8; PREFIX_BYTES];
+    prefix.copy_from_slice(&digest[..PREFIX_BYTES]);
+    u64::from_le_bytes(prefix)
+}
+
+/// The exact and normalized-spelling hashes `register_series` checks for `id`.
+pub(super) fn mention_hashes(id: &str) -> (u64, u64) {
+    let exact = token_hash(id);
+    let spelled = spelling(id);
+    let norm = if spelled.is_empty() { exact } else { token_hash(&spelled) };
+    (exact, norm)
+}
+
 /// An identifier's spelling: its letters and digits, in capitals, whatever separates them.
 fn spelling(id: &str) -> String {
     let mut out = String::with_capacity(id.len());
@@ -973,6 +991,16 @@ pub struct TickWatch {
     /// Each end second of a group whose windows lack a series the search tracks: the
     /// constructions of those groups.
     pub lagging: BTreeMap<i64, BTreeSet<Arc<String>>>,
+    /// Each end second of any group that already holds a candidate-window search: a newly
+    /// arriving unseen series at this second can enter that group's `retry_series`.
+    pub endpoints: BTreeMap<i64, BTreeSet<Arc<String>>>,
+    /// Deduplicated construction names referenced by `mentioned`.
+    pub constructions: Vec<Arc<String>>,
+    /// Deterministic 64-bit hashes of tokens (and their spellings) mentioned by listings or
+    /// governing documents of groups with an active reading or trial whose attribution is
+    /// not already `Multiple`. An unseen series whose id matches a hash can move only those
+    /// constructions.
+    pub mentioned: BTreeMap<u64, Vec<u32>>,
 }
 
 impl TickWatch {
@@ -982,6 +1010,23 @@ impl TickWatch {
         !self.known.contains(&(publisher.clone(), id.clone()))
             || self.waits.contains_key(key)
             || self.lagging.contains_key(ms)
+    }
+
+    /// Constructions whose active/trialed groups mention `id` or its normalized spelling.
+    pub fn mentioned_constructions<'a>(&'a self, id: &str) -> impl Iterator<Item = &'a Arc<String>> {
+        let (exact, norm) = mention_hashes(id);
+        let first = self.mentioned.get(&exact).into_iter().flatten();
+        let second = (norm != exact)
+            .then(|| self.mentioned.get(&norm))
+            .flatten()
+            .into_iter()
+            .flatten();
+        first.chain(second).filter_map(|&idx| {
+            let Ok(i) = usize::try_from(idx) else {
+                return None;
+            };
+            self.constructions.get(i)
+        })
     }
 }
 
@@ -1094,7 +1139,77 @@ impl Observed {
                 (!constructions.is_empty()).then_some((*ms, constructions))
             })
             .collect();
-        TickWatch { known, waits, lagging }
+        let endpoints = self.by_endpoint.iter()
+            .filter_map(|(ms, keys)| {
+                let constructions: BTreeSet<Arc<String>> = keys.iter()
+                    .filter(|key| self.groups.get(*key).is_some_and(|g| g.windows.is_some()))
+                    .map(|key| Arc::clone(&key.0))
+                    .collect();
+                (!constructions.is_empty()).then_some((*ms, constructions))
+            })
+            .collect();
+        let mut constructions: Vec<Arc<String>> = Vec::new();
+        let mut construction_ids: HashMap<Arc<String>, u32> = HashMap::new();
+        let mut mentioned: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        for (group_key, group) in &self.groups {
+            if group.reads.is_none() && group.tried.is_empty() {
+                continue;
+            }
+            let Some(members) = self.members.get(group_key) else {
+                continue;
+            };
+            let mut group_idx: Option<u32> = None;
+            for &claim in members {
+                let Some(stated) = self.listings.get(&claim) else {
+                    continue;
+                };
+                if matches!(stated.attribution, Attribution::Multiple) {
+                    continue;
+                }
+                let idx = match group_idx {
+                    Some(idx) => idx,
+                    None => {
+                        let next = match construction_ids.get(&group_key.0) {
+                            Some(&existing) => existing,
+                            None => {
+                                let Ok(id) = u32::try_from(constructions.len()) else {
+                                    continue;
+                                };
+                                constructions.push(Arc::clone(&group_key.0));
+                                construction_ids.insert(Arc::clone(&group_key.0), id);
+                                id
+                            }
+                        };
+                        group_idx = Some(next);
+                        next
+                    }
+                };
+                for token in &stated.tokens {
+                    let (exact, norm) = mention_hashes(token);
+                    mentioned.entry(exact).or_default().push(idx);
+                    if norm != exact {
+                        mentioned.entry(norm).or_default().push(idx);
+                    }
+                }
+                for doc_id in &stated.doc_ids {
+                    for (tok, spelled_tok) in self.doc_refs.get(doc_id).into_iter().flatten() {
+                        let exact = token_hash(tok);
+                        mentioned.entry(exact).or_default().push(idx);
+                        if !spelled_tok.is_empty() {
+                            let norm = token_hash(spelled_tok);
+                            if norm != exact {
+                                mentioned.entry(norm).or_default().push(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ids in mentioned.values_mut() {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        TickWatch { known, waits, lagging, endpoints, constructions, mentioned }
     }
 
     /// Whether `claim`'s group is one of its issuer's ambiguous groups: one whose window is read
