@@ -3122,6 +3122,9 @@ fn factor_over(
     }))
 }
 
+#[path = "root/egraph.rs"]
+mod root;
+
 #[cfg(test)]
 mod tests {
     use super::*;

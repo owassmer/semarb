@@ -846,6 +846,68 @@ fn a_live_store_keeps_only_what_a_restart_reads() {
     }
 }
 
+#[test]
+fn snapshots_and_all_steps_prunes_snapshots_while_keeping_every_segment_from_cut_zero() {
+    let records = records();
+    let total = records.len();
+    // Three ledger segments (checkpoints at 500 and 1,200 end segments) plus a later carry at 1,800.
+    let stops = [Stop {
+        tape: scratch("keep-steps"),
+        last: total - 2,
+        checkpoints: vec![500, 1_200],
+        carries: vec![1_800],
+        from_store: false,
+        keep: Keep::Every,
+    }];
+    let folded = straight(&records, &stops);
+    let tape = &stops[0].tape;
+    let dir = store_dir(tape, &BUILD);
+    let held_ledger = segment_names(&dir, "ledger");
+    let held_market = segment_names(&dir, "market");
+    assert!(held_ledger.len() >= 3, "the store holds {held_ledger:?}");
+
+    let keep = Keep::SnapshotsAndAllSteps(std::num::NonZeroU16::new(2).expect("non-zero"));
+    let written = advance(&dir, None, NonZeroU64::MIN, keep, &mut |_| {}).expect("the checkpointer");
+    assert_eq!(written.iter().map(|built| built.cut).collect::<Vec<_>>(), vec![records[1_800].seq.0]);
+
+    // Snapshots prune cleanly to the newest 2 (1,200 and 1,800; 500 is removed).
+    let mut snaps = Vec::new();
+    for entry in fs::read_dir(&dir).expect("read store dir") {
+        let name = entry.expect("dir entry").file_name().into_string().expect("utf8 filename");
+        // classified(wire_fact): "checkpoint_" prefix length
+        const SNAP_PREFIX_LEN: usize = 11;
+        if name.len() > SNAP_PREFIX_LEN && &name.as_bytes()[..SNAP_PREFIX_LEN] == b"checkpoint_" {
+            snaps.push(name);
+        }
+    }
+    assert_eq!(snaps.len(), 2, "expected 2 kept snapshots, found {snaps:?}");
+
+    // Zero stream segments are pruned and no `pruned` marker is written.
+    assert!(!dir.join("pruned").exists(), "SnapshotsAndAllSteps must never write pruned");
+    assert_eq!(segment_names(&dir, "ledger"), held_ledger, "every ledger segment from cut 0 survives");
+    assert_eq!(segment_names(&dir, "market"), held_market, "every market segment from cut 0 survives");
+
+    // Full history remains readable straight from receipt 0 with exact chain & step parity.
+    let mut steps = Steps::open_store(&dir).expect("open store from cut 0");
+    let mut position = 0usize;
+    while let Some(published) = steps.next_step().expect("read step") {
+        assert!(
+            published.step == folded.steps[position] && published.chain == folded.chains[position],
+            "step at {position} differs from straight fold"
+        );
+        position += 1;
+    }
+    assert!(
+        position == total - 1 && steps.ended().is_none(),
+        "read {position} of {}, ended={:?}",
+        total - 1,
+        steps.ended()
+    );
+    for stop in stops {
+        let _ = fs::remove_dir_all(stop.tape);
+    }
+}
+
 /// Each plane of the desk keeps a store of its own under its build's, and its checkpoints are built
 /// from that store alone, as the whole fold's are: the custody plane's store stops at 500 with a
 /// carried checkpoint there; the catalog plane's, which keeps every checkpoint, goes on to 1,200

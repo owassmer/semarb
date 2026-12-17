@@ -1,0 +1,717 @@
+//! Content-addressed durable persistence for System One's Meaning root
+//! (`reading::semantic::root`, CONSTITUTION §VIII.1).
+//!
+//! Each root file `<catalog_ops_dir>/meaning/root_<cut:020>.zst` starts with a fixed 232-byte
+//! uncompressed authenticated header followed by a zstd-compressed `reading::semantic::root::write`
+//! payload:
+//!
+//! - `magic` (`16` B): `"SEMARB_MROOT_V01"`
+//! - `code_identity` (`32` B): build-time SHA-256 over `reading/src`, `view/src`, `exact/src`
+//! - `form` (`32` B): `reading::semantic::root::form()`
+//! - `epoch` (`32` B): tape source + documents edition epoch
+//! - `cut0_digest` (`32` B): SHA-256 of post-witness cut-0 `root::write(fresh)`
+//! - `cut` (`8` B LE): exclusive receipt frontier (`follower.covered()`)
+//! - `view_cut` (`8` B LE): last catalog step's exclusive cut (`follower.view().cut_u64()`)
+//! - `chain` (`32` B): catalog publisher chain through `view_cut` / `cut`
+//! - `payload_sha256` (`32` B): SHA-256 of the uncompressed `root::write` bytes
+//! - `raw_len` (`8` B LE): exact uncompressed byte length of the `root::write` payload
+//!
+//! Keeping the header uncompressed lets `catalog identity` and warm startup validate compatibility
+//! in microseconds without decompressing gigabytes. Background persistence offloads SHA-256,
+//! zstd compression, `sync_all`, atomic rename, directory sync, and pruning to a dedicated writer
+//! thread so serving never stalls on disk I/O.
+
+use intake::{bus::Replica, ops};
+use reading::semantic::{live::SystemOne, root as semantic_root};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    thread::{self, JoinHandle},
+    time::Instant,
+};
+use tape::{blob::BlobStore, segment::sync_parent_dir};
+
+/// Subdirectory under `<catalog_ops_dir>` holding persisted Meaning roots.
+pub const DIR: &str = "meaning";
+
+/// Fixed file format magic prefix.
+const MAGIC: &[u8; 16] = b"SEMARB_MROOT_V01";
+// classified(wire_fact): SHA-256 digest length in bytes
+const DIGEST_BYTES: usize = 32;
+// classified(wire_fact): little-endian u64 width in bytes
+const U64_BYTES: usize = 8;
+// classified(wire_fact): 16 magic + 6*32 digests + 3*8 u64 = 232 bytes
+const HEADER_BYTES: usize = MAGIC.len() + DIGEST_BYTES * 6 + U64_BYTES * 3;
+// classified(estimated_band): cap initial decompression preallocation at 16 MiB; larger validated roots grow up to header.raw_len
+const MAX_INITIAL_DECODE_CAP: usize = 16 << 20;
+
+// classified(estimated_band): zstd level 3 balances ~300 MB/s compression speed with ~5-8x ratio on semantic roots
+const ZSTD_LEVEL: i32 = 3;
+
+// classified(estimated_band): keep 3 newest roots so crash/unflushed-tail fallback always has a prior compatible root within bounded disk
+pub const MAX_KEPT_ROOTS: usize = 3;
+
+/// Compatibility tuple binding a Meaning root to the exact semantic build, schema, tape epoch,
+/// and post-witness cut-0 state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub code_identity: [u8; 32],
+    pub form: [u8; 32],
+    pub epoch: [u8; 32],
+    pub cut0_digest: [u8; 32],
+}
+
+impl Identity {
+    /// Compute the compatibility identity for this build and `fresh` (opened at cut 0 after
+    /// witness folding).
+    pub fn of(epoch: [u8; 32], fresh: &SystemOne) -> Self {
+        Self {
+            code_identity: semantic_root::code_identity(),
+            form: semantic_root::form(),
+            epoch,
+            cut0_digest: semantic_root::cut0_digest(fresh),
+        }
+    }
+}
+
+/// Authenticated 232-byte uncompressed header stored ahead of the zstd payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub identity: Identity,
+    pub cut: u64,
+    pub view_cut: u64,
+    pub chain: [u8; 32],
+    pub payload_sha256: [u8; 32],
+    pub raw_len: u64,
+}
+
+impl Header {
+    fn encode(&self) -> [u8; HEADER_BYTES] {
+        let mut buf = [0u8; HEADER_BYTES];
+        let mut off = 0usize;
+        let mut put = |slice: &[u8]| {
+            buf[off..off + slice.len()].copy_from_slice(slice);
+            off += slice.len();
+        };
+        put(MAGIC);
+        put(&self.identity.code_identity);
+        put(&self.identity.form);
+        put(&self.identity.epoch);
+        put(&self.identity.cut0_digest);
+        put(&self.cut.to_le_bytes());
+        put(&self.view_cut.to_le_bytes());
+        put(&self.chain);
+        put(&self.payload_sha256);
+        put(&self.raw_len.to_le_bytes());
+        debug_assert_eq!(off, HEADER_BYTES);
+        buf
+    }
+
+    fn decode(buf: &[u8; HEADER_BYTES]) -> Result<Self, String> {
+        if &buf[..MAGIC.len()] != MAGIC {
+            return Err("invalid Meaning root magic".into());
+        }
+        let mut off = MAGIC.len();
+        let take_32 = |off: &mut usize| -> [u8; DIGEST_BYTES] {
+            let mut out = [0u8; DIGEST_BYTES];
+            out.copy_from_slice(&buf[*off..*off + DIGEST_BYTES]);
+            *off += DIGEST_BYTES;
+            out
+        };
+        let take_u64 = |off: &mut usize| -> u64 {
+            let mut out = [0u8; U64_BYTES];
+            out.copy_from_slice(&buf[*off..*off + U64_BYTES]);
+            *off += U64_BYTES;
+            u64::from_le_bytes(out)
+        };
+        let identity = Identity {
+            code_identity: take_32(&mut off),
+            form: take_32(&mut off),
+            epoch: take_32(&mut off),
+            cut0_digest: take_32(&mut off),
+        };
+        let cut = take_u64(&mut off);
+        let view_cut = take_u64(&mut off);
+        let chain = take_32(&mut off);
+        let payload_sha256 = take_32(&mut off);
+        let raw_len = take_u64(&mut off);
+        debug_assert_eq!(off, HEADER_BYTES);
+        Ok(Self {
+            identity,
+            cut,
+            view_cut,
+            chain,
+            payload_sha256,
+            raw_len,
+        })
+    }
+}
+
+/// Directory storing persisted Meaning roots beside a catalog `ops` store.
+pub fn meaning_dir(ops_dir: &Path) -> PathBuf {
+    ops_dir.join(DIR)
+}
+
+/// Lowercase hex encoding for 32-byte digests in JSON and logs.
+pub fn hex32(bytes: &[u8; 32]) -> String {
+    // classified(wire_fact): lowercase hexadecimal alphabet
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() + bytes.len());
+    for &b in bytes {
+        // classified(wire_fact): high 4-bit nibble
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        // classified(wire_fact): low 4-bit nibble
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+fn parse_root_filename(name: &str) -> Option<u64> {
+    // classified(wire_fact): "root_" filename prefix length
+    const PREFIX_LEN: usize = 5;
+    // classified(wire_fact): zero-padded u64 decimal width in root filename
+    const DIGITS_LEN: usize = 20;
+    // classified(wire_fact): ".zst" filename suffix length
+    const SUFFIX_LEN: usize = 4;
+    // classified(wire_fact): base-10 positional radix
+    const DECIMAL_RADIX: u64 = 10;
+    const TOTAL_LEN: usize = PREFIX_LEN + DIGITS_LEN + SUFFIX_LEN;
+    let bytes = name.as_bytes();
+    if bytes.len() != TOTAL_LEN
+        || &bytes[..PREFIX_LEN] != b"root_"
+        || &bytes[PREFIX_LEN + DIGITS_LEN..] != b".zst"
+    {
+        return None;
+    }
+    let mut cut = 0u64;
+    for &b in &bytes[PREFIX_LEN..PREFIX_LEN + DIGITS_LEN] {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        cut = cut.checked_mul(DECIMAL_RADIX)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(cut)
+}
+
+/// List all persisted `root_<cut:020>.zst` files in `dir`, newest cut first.
+pub fn list_roots(ops_dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
+    let dir = meaning_dir(ops_dir);
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(cut) = parse_root_filename(name) {
+            found.push((cut, path));
+        }
+    }
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
+    Ok(found)
+}
+
+/// Read and parse only the 232-byte uncompressed header of a root file.
+pub fn read_header(path: &Path) -> Result<Header, String> {
+    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut buf = [0u8; HEADER_BYTES];
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("read header {}: {e}", path.display()))?;
+    Header::decode(&buf)
+}
+
+/// Metadata summary of a compatible persisted root for `catalog identity`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompatibleRoot {
+    pub path: PathBuf,
+    pub header: Header,
+}
+
+fn identity_mismatch(expected: &Identity, found: &Identity) -> &'static str {
+    if found.code_identity != expected.code_identity {
+        "code_identity"
+    } else if found.form != expected.form {
+        "form"
+    } else if found.epoch != expected.epoch {
+        "epoch"
+    } else {
+        "cut0_digest"
+    }
+}
+
+/// Check whether `ops_dir` has the checkpoints or unpruned steps needed to reach `cut`.
+fn ops_can_open(ops_dir: &Path, cut: u64) -> bool {
+    if matches!(ops::opens_through(ops_dir, cut), Ok(true)) {
+        return true;
+    }
+    !ops_dir.join("pruned").exists() && ops::Steps::open_store(ops_dir).is_ok()
+}
+
+/// Fast metadata-only scan for the newest Meaning root matching `identity` whose `ops` store can
+/// reconstruct its paired `View` replica. Used by `catalog identity`.
+pub fn find_compatible(ops_dir: &Path, identity: Identity) -> Result<Option<CompatibleRoot>, String> {
+    let roots = list_roots(ops_dir).map_err(|e| format!("list meaning roots: {e}"))?;
+    for (file_cut, path) in roots {
+        let Ok(header) = read_header(&path) else {
+            continue;
+        };
+        if header.cut != file_cut || header.cut == 0 || header.view_cut == 0 || header.view_cut > header.cut {
+            continue;
+        }
+        if header.identity != identity {
+            continue;
+        }
+        if !ops_can_open(ops_dir, header.cut) {
+            continue;
+        }
+        return Ok(Some(CompatibleRoot { path, header }));
+    }
+    Ok(None)
+}
+
+/// Write a single Meaning root atomically (`tmp` -> zstd stream -> `sync_all` -> `rename` ->
+/// `sync_parent_dir`) and prune older roots beyond `keep`.
+pub fn write_root_file(
+    ops_dir: &Path,
+    identity: Identity,
+    cut: u64,
+    view_cut: u64,
+    chain: [u8; 32],
+    raw: &[u8],
+    keep: usize,
+) -> Result<(PathBuf, u64), String> {
+    if cut == 0 || view_cut == 0 || view_cut > cut {
+        return Err(format!("invalid Meaning root cut={cut} view_cut={view_cut}"));
+    }
+    let dir = meaning_dir(ops_dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let payload_sha256: [u8; 32] = Sha256::digest(raw).into();
+    let raw_len = u64::try_from(raw.len()).map_err(|_| "Meaning root exceeds u64 bytes".to_owned())?;
+    let header = Header {
+        identity,
+        cut,
+        view_cut,
+        chain,
+        payload_sha256,
+        raw_len,
+    };
+    let final_path = dir.join(format!("root_{cut:020}.zst"));
+    let tmp_path = dir.join(format!(".root_{cut:020}.{}.zst.tmp", std::process::id()));
+    let write_res = (|| -> io::Result<u64> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(&header.encode())?;
+        {
+            let mut encoder = zstd::stream::Encoder::new(&mut file, ZSTD_LEVEL)?;
+            encoder.include_checksum(true)?;
+            encoder.write_all(raw)?;
+            encoder.finish()?;
+        }
+        file.sync_all()?;
+        let compressed_bytes = file.metadata()?.len();
+        Ok(compressed_bytes)
+    })();
+    let compressed_bytes = match write_res {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("write {}: {err}", tmp_path.display()));
+        }
+    };
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("rename {} -> {}: {err}", tmp_path.display(), final_path.display()));
+    }
+    sync_parent_dir(&final_path).map_err(|e| format!("sync {}: {e}", dir.display()))?;
+
+    let keep_count = keep.max(1);
+    let existing = list_roots(ops_dir).map_err(|e| format!("list roots after write: {e}"))?;
+    let mut removed = false;
+    for (old_cut, old_path) in existing.into_iter().skip(keep_count) {
+        if old_cut < cut {
+            if let Err(e) = fs::remove_file(&old_path) {
+                eprintln!("catalog: prune old Meaning root {}: {e}", old_path.display());
+            } else {
+                removed = true;
+            }
+        }
+    }
+    if removed {
+        let _ = sync_parent_dir(&final_path);
+    }
+    Ok((final_path, compressed_bytes))
+}
+
+/// Reconstruct the paired catalog-plane `Replica` at `(cut, view_cut, chain)` from `ops_dir`
+/// without decoding raw tape receipts. Fails closed on any chain or `view_cut` mismatch.
+fn reconstruct_replica(
+    ops_dir: &Path,
+    blobs: &BlobStore,
+    cut: u64,
+    view_cut: u64,
+    chain: [u8; 32],
+) -> Result<Replica, String> {
+    let replica = match ops::open_through(ops_dir, Some(blobs.clone()), cut, |_, _| Ok(())) {
+        Ok(Some(opened)) => opened.replica,
+        Ok(None) => {
+            let mut steps = ops::Steps::open_store(ops_dir)
+                .map_err(|e| format!("no ops checkpoint before {cut} and store cannot open from 0: {e}"))?;
+            let mut replica = Replica::new_for(Some(intake::Plane::Catalog), Some(blobs.clone()));
+            while let Some(published) = steps
+                .next_step()
+                .map_err(|e| format!("read ops step before {cut}: {e}"))?
+            {
+                if published.step.cut() >= cut {
+                    break;
+                }
+                replica
+                    .advance(&published.step)
+                    .map_err(|e| format!("apply ops step {}: {e:?}", published.step.cut()))?;
+            }
+            replica
+        }
+        Err(e) => return Err(format!("open ops through {cut}: {e}")),
+    };
+    if replica.view().cut_u64() != view_cut {
+        return Err(format!(
+            "ops view_cut {} differs from Meaning root view_cut {view_cut} at cut {cut}",
+            replica.view().cut_u64()
+        ));
+    }
+    if replica.chain() != Some(chain) {
+        return Err(format!(
+            "ops chain differs from Meaning root chain {} at cut {cut}",
+            hex32(&chain)
+        ));
+    }
+    Ok(Replica::at(
+        replica.into_folded(),
+        Some(blobs.clone()),
+        cut,
+        chain,
+    ))
+}
+
+fn read_and_verify_payload(path: &Path, header: &Header) -> Result<Vec<u8>, String> {
+    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut skip = [0u8; HEADER_BYTES];
+    file.read_exact(&mut skip)
+        .map_err(|e| format!("read header {}: {e}", path.display()))?;
+    let expected_len = usize::try_from(header.raw_len)
+        .map_err(|_| "Meaning root raw_len does not fit usize".to_owned())?;
+    let limit = header
+        .raw_len
+        .checked_add(1)
+        .ok_or_else(|| "Meaning root raw_len overflow".to_owned())?;
+    let mut decoder = zstd::stream::Decoder::new(file)
+        .map_err(|e| format!("zstd decoder {}: {e}", path.display()))?;
+    let mut raw = Vec::with_capacity(expected_len.min(MAX_INITIAL_DECODE_CAP));
+    decoder
+        .by_ref()
+        .take(limit)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("decompress {}: {e}", path.display()))?;
+    if raw.len() != expected_len {
+        return Err(format!(
+            "decompressed length {} differs from header raw_len {}",
+            raw.len(),
+            header.raw_len
+        ));
+    }
+    let actual_sha: [u8; 32] = Sha256::digest(&raw).into();
+    if actual_sha != header.payload_sha256 {
+        return Err(format!(
+            "payload sha256 mismatch: expected {}, got {}",
+            hex32(&header.payload_sha256),
+            hex32(&actual_sha)
+        ));
+    }
+    Ok(raw)
+}
+
+/// Outcome of attempting warm Meaning-root restoration on startup.
+pub enum Restored {
+    /// Restored both `View` replica (from `ops`) and `SystemOne` (from the Meaning root) at one
+    /// verified `(cut, view_cut, chain)`.
+    Warm {
+        replica: Box<Replica>,
+        one: Box<SystemOne>,
+        cut: u64,
+        view_cut: u64,
+        chain: [u8; 32],
+        path: PathBuf,
+    },
+    /// No compatible & pairable Meaning root existed; proceed cold with `one`.
+    Cold {
+        one: Box<SystemOne>,
+        reason: String,
+    },
+}
+
+/// Scan `<ops_dir>/meaning/root_*.zst` newest-first, restoring the newest compatible root whose
+/// header, payload digest, `SystemOne` state, and paired catalog `ops` replica all verify cleanly.
+/// Never fails startup on corrupt/stale roots; logs each rejected candidate and falls back to the
+/// next older root or cold recovery.
+pub fn restore_latest(
+    ops_dir: &Path,
+    blobs: &BlobStore,
+    identity: Identity,
+    fresh: SystemOne,
+    make_fresh: &mut dyn FnMut() -> Result<SystemOne, String>,
+) -> Result<Restored, String> {
+    let roots = match list_roots(ops_dir) {
+        Ok(roots) => roots,
+        Err(e) => {
+            return Ok(Restored::Cold {
+                one: Box::new(fresh),
+                reason: format!("cannot scan meaning dir: {e}"),
+            });
+        }
+    };
+    if roots.is_empty() {
+        return Ok(Restored::Cold {
+            one: Box::new(fresh),
+            reason: "no persisted Meaning root found".into(),
+        });
+    }
+
+    let mut fresh_slot = Some(fresh);
+    let mut last_reason = String::from("no compatible Meaning root");
+    for (file_cut, path) in roots {
+        let header = match read_header(&path) {
+            Ok(h) => h,
+            Err(why) => {
+                eprintln!("catalog: skipping Meaning root {}: {why}", path.display());
+                last_reason = why;
+                continue;
+            }
+        };
+        if header.cut != file_cut || header.cut == 0 || header.view_cut == 0 || header.view_cut > header.cut {
+            let why = format!(
+                "inconsistent header cut={} view_cut={} for filename cut={file_cut}",
+                header.cut, header.view_cut
+            );
+            eprintln!("catalog: skipping Meaning root {}: {why}", path.display());
+            last_reason = why;
+            continue;
+        }
+        if header.identity != identity {
+            let field = identity_mismatch(&identity, &header.identity);
+            let why = format!("{field} mismatch");
+            eprintln!("catalog: skipping Meaning root {}: {why}", path.display());
+            last_reason = why;
+            continue;
+        }
+        let started = Instant::now();
+        let replica = match reconstruct_replica(ops_dir, blobs, header.cut, header.view_cut, header.chain) {
+            Ok(r) => r,
+            Err(why) => {
+                eprintln!("catalog: skipping Meaning root {}: {why}", path.display());
+                last_reason = why;
+                continue;
+            }
+        };
+        let raw = match read_and_verify_payload(&path, &header) {
+            Ok(bytes) => bytes,
+            Err(why) => {
+                eprintln!("catalog: skipping Meaning root {}: {why}", path.display());
+                last_reason = why;
+                continue;
+            }
+        };
+        let candidate_fresh = match fresh_slot.take() {
+            Some(one) => one,
+            None => make_fresh()?,
+        };
+        match semantic_root::read(candidate_fresh, &raw) {
+            Ok(one) => {
+                println!(
+                    "catalog: restored Meaning root {} at cut {} (view_cut {}, {} raw bytes, {} ms)",
+                    path.display(),
+                    header.cut,
+                    header.view_cut,
+                    raw.len(),
+                    started.elapsed().as_millis()
+                );
+                return Ok(Restored::Warm {
+                    replica: Box::new(replica),
+                    one: Box::new(one),
+                    cut: header.cut,
+                    view_cut: header.view_cut,
+                    chain: header.chain,
+                    path,
+                });
+            }
+            Err(why) => {
+                eprintln!("catalog: skipping Meaning root {}: {why}", path.display());
+                last_reason = why;
+            }
+        }
+    }
+
+    let one = match fresh_slot.take() {
+        Some(one) => one,
+        None => make_fresh()?,
+    };
+    Ok(Restored::Cold {
+        one: Box::new(one),
+        reason: last_reason,
+    })
+}
+
+struct PendingRoot {
+    cut: u64,
+    view_cut: u64,
+    chain: [u8; 32],
+    raw: Vec<u8>,
+}
+
+struct ClearOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Background writer thread that compresses, hashes, syncs, renames, and prunes Meaning roots
+/// off the catalog serving thread.
+pub struct RootWriter {
+    tx: Option<mpsc::SyncSender<PendingRoot>>,
+    busy: Arc<AtomicBool>,
+    handle: Option<JoinHandle<Result<(), String>>>,
+}
+
+/// Borrowed snapshot arguments for a synchronous shutdown Meaning root flush.
+pub struct RootSnapshot<'a> {
+    pub cut: u64,
+    pub view_cut: u64,
+    pub chain: [u8; 32],
+    pub one: &'a SystemOne,
+}
+
+impl RootWriter {
+    pub fn spawn(ops_dir: PathBuf, identity: Identity, keep: usize) -> Result<Self, String> {
+        let (tx, rx) = mpsc::sync_channel::<PendingRoot>(1);
+        let busy = Arc::new(AtomicBool::new(false));
+        let worker_busy = Arc::clone(&busy);
+        let handle = thread::Builder::new()
+            .name("catalog-meaning-root".to_owned())
+            .spawn(move || -> Result<(), String> {
+                let mut last_err: Result<(), String> = Ok(());
+                for job in rx {
+                    let _guard = ClearOnDrop(Arc::clone(&worker_busy));
+                    let started = Instant::now();
+                    let raw_len = job.raw.len();
+                    match write_root_file(
+                        &ops_dir,
+                        identity,
+                        job.cut,
+                        job.view_cut,
+                        job.chain,
+                        &job.raw,
+                        keep,
+                    ) {
+                        Ok((path, compressed)) => {
+                            println!(
+                                "catalog: wrote Meaning root {} at cut {} (view_cut {}, {} -> {} bytes, {} ms)",
+                                path.display(),
+                                job.cut,
+                                job.view_cut,
+                                raw_len,
+                                compressed,
+                                started.elapsed().as_millis()
+                            );
+                            last_err = Ok(());
+                        }
+                        Err(why) => {
+                            eprintln!("catalog: failed to write Meaning root at cut {}: {why}", job.cut);
+                            last_err = Err(why);
+                        }
+                    }
+                }
+                last_err
+            })
+            .map_err(|e| format!("spawn Meaning root writer thread: {e}"))?;
+        Ok(Self {
+            tx: Some(tx),
+            busy,
+            handle: Some(handle),
+        })
+    }
+
+    /// Submit a non-blocking periodic snapshot if the writer thread is idle. Returns `true` when
+    /// queued (serializing `root::write(one)` only when the writer is actually free).
+    pub fn try_submit(
+        &self,
+        cut: u64,
+        view_cut: u64,
+        chain: [u8; 32],
+        one: &SystemOne,
+    ) -> bool {
+        if cut == 0 || view_cut == 0 || view_cut > cut {
+            return false;
+        }
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let started = Instant::now();
+        let raw = semantic_root::write(one);
+        let write_ms = started.elapsed().as_millis();
+        match tx.try_send(PendingRoot {
+            cut,
+            view_cut,
+            chain,
+            raw,
+        }) {
+            Ok(()) => {
+                println!(
+                    "catalog: queued Meaning root at cut {} ({} ms encode)",
+                    cut, write_ms
+                );
+                true
+            }
+            Err(_) => {
+                self.busy.store(false, Ordering::Release);
+                false
+            }
+        }
+    }
+
+    /// Synchronously flush a final Meaning root at `(cut, view_cut, chain)` (waiting for any
+    /// in-flight background write first) and join the writer thread before shutdown.
+    pub fn flush_and_join(mut self, final_cut: Option<RootSnapshot<'_>>) -> Result<(), String> {
+        if let Some(snap) = final_cut {
+            if snap.cut > 0 && snap.view_cut > 0 && snap.view_cut <= snap.cut {
+                if let Some(tx) = &self.tx {
+                    let raw = semantic_root::write(snap.one);
+                    tx.send(PendingRoot {
+                        cut: snap.cut,
+                        view_cut: snap.view_cut,
+                        chain: snap.chain,
+                        raw,
+                    })
+                    .map_err(|_| "Meaning root writer thread exited unexpectedly".to_owned())?;
+                }
+            }
+        }
+        self.tx = None;
+        match self.handle.take() {
+            Some(handle) => match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err("Meaning root writer thread panicked".to_owned()),
+            },
+            None => Ok(()),
+        }
+    }
+}

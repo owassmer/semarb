@@ -132,7 +132,7 @@ impl ScalarRun {
 }
 /// Only the bucket selector is cached. Equality covers the complete pool
 /// and every ordered term, even for two distinct families in one bucket.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct FamilyKey(String, Terms, u64);
 
 impl Hash for FamilyKey {
@@ -2354,6 +2354,7 @@ impl SystemOne {
     /// Record every change of the lowered relation from now on, for a consumer that takes them
     /// from its first transition; otherwise they are recorded from the first take.
     pub fn track_changes(&mut self) {
+        let _ = self.graph.take_changed();
         self.graph.track_changes();
         self.changed_trials.clear();
         self.changed_terms.clear();
@@ -5084,6 +5085,9 @@ fn basis_source(basis: &WallAuthority) -> String {
         WallAuthority::Inferred { kind, .. } => kind.clone(),
     }
 }
+
+#[path = "root/live.rs"]
+mod root;
 
 #[cfg(test)]
 mod tests {

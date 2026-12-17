@@ -312,8 +312,8 @@ struct Stated {
     percentages: BTreeSet<u64>,
     /// Each distinct token of the listing's own text shares the allocation in the reverse index.
     tokens: Box<[Arc<str>]>,
-    /// Shared governing document addresses (`Arc::as_ptr(doc).addr()`) indexed in `doc_claims`.
-    doc_addrs: Vec<usize>,
+    /// Shared governing document content digests (`doc.digest`) indexed in `doc_claims`.
+    doc_ids: Vec<[u8; 32]>,
     /// The retained documents whose proposals entered its candidates, by digest.
     documents: Vec<String>,
     /// The group defined by the words alone survives a later rival publisher.
@@ -616,7 +616,7 @@ fn revise_mentions(
     }
 }
 
-type DocEntry = (Arc<super::native::DocumentProposals>, Vec<(String, String)>);
+type DocEntry = Vec<(String, String)>;
 type DocMatches = (u64, Vec<(String, Vec<u8>)>);
 
 /// A series' values, one at each whole second it was stated, and the runs of consecutive seconds
@@ -783,14 +783,14 @@ pub struct Observed {
     pub(super) mention_work: Work,
     /// Bumped whenever a new series publisher is registered so per-document match caches refresh.
     ids_version: u64,
-    /// Shared governing document proposals indexed once per unique document (preventing ABA via Arc).
-    doc_refs: HashMap<usize, DocEntry>,
-    /// Reverse index from governing document tokens to the unique document addresses carrying them.
-    doc_mentions: HashMap<Arc<str>, BTreeSet<usize>>,
-    /// Listings citing each shared governing document address.
-    doc_claims: HashMap<usize, BTreeSet<ClaimKey>>,
-    /// Cached `(id, publisher)` matches per document address at `ids_version`.
-    doc_matches: HashMap<usize, DocMatches>,
+    /// Shared governing document token spellings indexed once per unique document digest.
+    doc_refs: HashMap<[u8; 32], DocEntry>,
+    /// Reverse index from governing document tokens to the unique document digests carrying them.
+    doc_mentions: HashMap<Arc<str>, BTreeSet<[u8; 32]>>,
+    /// Listings citing each shared governing document digest.
+    doc_claims: HashMap<[u8; 32], BTreeSet<ClaimKey>>,
+    /// Cached `(id, publisher)` matches per document digest at `ids_version`.
+    doc_matches: HashMap<[u8; 32], DocMatches>,
     unrestricted: BTreeSet<GroupKey>,
     // Every possible final second of an unrestricted determination. A
     // newly encountered series cannot affect a trial without this tick.
@@ -1132,8 +1132,8 @@ impl Observed {
     }
 
     fn register_document(&mut self, doc: &Arc<super::native::DocumentProposals>) {
-        let addr = Arc::as_ptr(doc).addr();
-        if self.doc_refs.contains_key(&addr) {
+        let id = doc.digest;
+        if self.doc_refs.contains_key(&id) {
             return;
         }
         let mut spelled_tokens = Vec::with_capacity(doc.candidates.tokens.len());
@@ -1142,18 +1142,18 @@ impl Observed {
                 Some((shared, _)) => Arc::clone(shared),
                 None => Arc::from(token.as_str()),
             };
-            self.doc_mentions.entry(key).or_default().insert(addr);
+            self.doc_mentions.entry(key).or_default().insert(id);
             spelled_tokens.push((token.clone(), spelling(token)));
         }
-        self.doc_refs.insert(addr, (Arc::clone(doc), spelled_tokens));
+        self.doc_refs.insert(id, spelled_tokens);
     }
 
-    fn ensure_doc_matches(&mut self, addr: usize) {
-        if self.doc_matches.get(&addr).is_some_and(|(ver, _)| *ver == self.ids_version) {
+    fn ensure_doc_matches(&mut self, doc_id: [u8; 32]) {
+        if self.doc_matches.get(&doc_id).is_some_and(|(ver, _)| *ver == self.ids_version) {
             return;
         }
         let mut found: BTreeSet<(String, Vec<u8>)> = BTreeSet::new();
-        if let Some((_, spelled_tokens)) = self.doc_refs.get(&addr) {
+        if let Some(spelled_tokens) = self.doc_refs.get(&doc_id) {
             for (token, spelled_tok) in spelled_tokens {
                 let exact = self.ids.get_key_value(token.as_str()).map(|(id, _)| id.as_str());
                 let by_spelling = self
@@ -1169,7 +1169,7 @@ impl Observed {
                 }
             }
         }
-        self.doc_matches.insert(addr, (self.ids_version, found.into_iter().collect()));
+        self.doc_matches.insert(doc_id, (self.ids_version, found.into_iter().collect()));
     }
 
     fn register_series(&mut self, id: &str, publisher: &[u8]) {
@@ -1276,12 +1276,9 @@ impl Observed {
                 None => Arc::from(word),
             })
             .collect();
-        let mut doc_addrs: Vec<usize> = documents
-            .iter()
-            .map(|d| Arc::as_ptr(d).addr())
-            .collect();
-        doc_addrs.sort_unstable();
-        doc_addrs.dedup();
+        let mut doc_ids: Vec<[u8; 32]> = documents.iter().map(|d| d.digest).collect();
+        doc_ids.sort_unstable();
+        doc_ids.dedup();
         for doc in documents {
             self.register_document(doc);
         }
@@ -1290,8 +1287,8 @@ impl Observed {
         // choose among.
         let mut attribution = Attribution::NoMatch;
         if !self.ids.is_empty() {
-            for &addr in &doc_addrs {
-                self.ensure_doc_matches(addr);
+            for &doc_id in &doc_ids {
+                self.ensure_doc_matches(doc_id);
             }
             let mut written: BTreeSet<(&str, &[u8])> = BTreeSet::new();
             for token in &tokens {
@@ -1304,8 +1301,8 @@ impl Observed {
                     }
                 }
             }
-            for &addr in &doc_addrs {
-                if let Some((_, matches)) = self.doc_matches.get(&addr) {
+            for &doc_id in &doc_ids {
+                if let Some((_, matches)) = self.doc_matches.get(&doc_id) {
                     for (id, publisher) in matches {
                         written.insert((id.as_str(), publisher.as_slice()));
                     }
@@ -1334,7 +1331,7 @@ impl Observed {
                 .chain(documents.iter().flat_map(|d| &d.candidates.percentages).copied())
                 .collect(),
             tokens,
-            doc_addrs: doc_addrs.clone(),
+            doc_ids: doc_ids.clone(),
             documents: {
                 let mut digests: Vec<[u8; 32]> = Vec::new();
                 for doc in documents {
@@ -1359,10 +1356,10 @@ impl Observed {
         // A listing read into another group takes its trial with it: out of the one it was
         // counted in here, and in again when its determination is next folded.
         let key = stated.group_key().clone();
-        let mut before_docs: Vec<usize> = Vec::new();
+        let mut before_docs: Vec<[u8; 32]> = Vec::new();
         if let Some(previous) = self.listings.get(claim) {
             let old = previous.group_key().clone();
-            before_docs.clone_from(&previous.doc_addrs);
+            before_docs.clone_from(&previous.doc_ids);
             if previous.pool != pool {
                 if let Some(members) = self.by_pool.get_mut(&previous.pool) {
                     members.remove(claim);
@@ -1372,17 +1369,17 @@ impl Observed {
                 self.leave(&old, claim);
             }
         }
-        if before_docs != doc_addrs {
-            for addr in &before_docs {
-                if !doc_addrs.contains(addr) {
-                    if let Some(claims) = self.doc_claims.get_mut(addr) {
+        if before_docs != doc_ids {
+            for doc_id in &before_docs {
+                if !doc_ids.contains(doc_id) {
+                    if let Some(claims) = self.doc_claims.get_mut(doc_id) {
                         claims.remove(claim);
                     }
                 }
             }
-            for &addr in &doc_addrs {
-                if !before_docs.contains(&addr) {
-                    self.doc_claims.entry(addr).or_default().insert(claim.clone());
+            for &doc_id in &doc_ids {
+                if !before_docs.contains(&doc_id) {
+                    self.doc_claims.entry(doc_id).or_default().insert(claim.clone());
                 }
             }
         }
@@ -1404,8 +1401,8 @@ impl Observed {
     pub fn withdrawn(&mut self, claim: &ClaimKey) {
         if let Some(previous) = self.listings.remove(claim) {
             revise_mentions(&mut self.mentions, &mut self.mention_work, claim, &previous.tokens, &[]);
-            for addr in &previous.doc_addrs {
-                if let Some(claims) = self.doc_claims.get_mut(addr) {
+            for doc_id in &previous.doc_ids {
+                if let Some(claims) = self.doc_claims.get_mut(doc_id) {
                     claims.remove(claim);
                 }
             }
@@ -2397,6 +2394,9 @@ impl Observed {
     }
 }
 
+#[path = "root/observed.rs"]
+mod root;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2523,7 +2523,7 @@ mod tests {
                 u64::try_from(close).expect("a positive instant") * 1_000_000,
             ), close)],
             wholes: BTreeSet::from([60]), percentages: BTreeSet::new(),
-            tokens: Box::default(), doc_addrs: Vec::new(), documents: Vec::new(), attribution: Attribution::NoMatch, point_observation: false,
+            tokens: Box::default(), doc_ids: Vec::new(), documents: Vec::new(), attribution: Attribution::NoMatch, point_observation: false,
         });
         observed.determined(&claim, &value, 2);
         observed.settle();
@@ -2568,7 +2568,7 @@ mod tests {
                 u64::try_from(close).unwrap() * 1_000_000,
             ), close)],
             wholes: BTreeSet::from([60]), percentages: BTreeSet::new(),
-            tokens: Box::default(), doc_addrs: Vec::new(), documents: Vec::new(),
+            tokens: Box::default(), doc_ids: Vec::new(), documents: Vec::new(),
             attribution: Attribution::NoMatch, point_observation: false,
         };
         observed.listings.insert(claim.clone(), stated);
@@ -2834,7 +2834,7 @@ mod tests {
                 wholes: BTreeSet::from([60]),
                 percentages: BTreeSet::new(),
                 tokens: Box::default(),
-                doc_addrs: Vec::new(),
+                doc_ids: Vec::new(),
                 documents: Vec::new(),
                 attribution: Attribution::Unique(Box::new((series.clone(), key))),
                 point_observation: false,
@@ -2918,7 +2918,7 @@ mod tests {
                 wholes: BTreeSet::from([1, 60]),
                 percentages: BTreeSet::new(),
                 tokens: Box::default(),
-                doc_addrs: Vec::new(),
+                doc_ids: Vec::new(),
                 documents: Vec::new(),
                 attribution: Attribution::Unique(Box::new((brti, k_brti))),
                 point_observation: false,
@@ -2946,7 +2946,7 @@ mod tests {
                 wholes: BTreeSet::from([1, 60]),
                 percentages: BTreeSet::new(),
                 tokens: Box::default(),
-                doc_addrs: Vec::new(),
+                doc_ids: Vec::new(),
                 documents: Vec::new(),
                 attribution: Attribution::Unique(Box::new((ust, k_ust))),
                 point_observation: false,
@@ -2969,6 +2969,7 @@ mod tests {
         let mut candidates = Candidates::default();
         candidates.add_layer("Settled by CF Benchmarks ETHUSD_RTI over 60 seconds.", std::iter::once(0..52));
         let doc = Arc::new(DocumentProposals {
+            digest: [0xAB; 32],
             spans: vec![
                 DocumentSpan {
                     model: [1; 32],
@@ -3029,9 +3030,8 @@ mod tests {
 
         // 4. Withdrawing A cleans doc_claims without disturbing B.
         observed.withdrawn(&a);
-        let addr = Arc::as_ptr(&doc).addr();
-        assert!(!observed.doc_claims[&addr].contains(&a));
-        assert!(observed.doc_claims[&addr].contains(&b));
+        assert!(!observed.doc_claims[&doc.digest].contains(&a));
+        assert!(observed.doc_claims[&doc.digest].contains(&b));
     }
 
     #[test]
@@ -3055,7 +3055,7 @@ mod tests {
             wholes: BTreeSet::from([60]),
             percentages: BTreeSet::new(),
             tokens: Box::default(),
-            doc_addrs: Vec::new(),
+            doc_ids: Vec::new(),
             documents: Vec::new(),
             attribution: Attribution::NoMatch,
             point_observation: false,
@@ -3176,6 +3176,7 @@ mod tests {
         point_candidates.add_classification(OBSERVATION_SAMPLING_TASK, &point_opts);
         assert!(point_candidates.point_observation);
         let point_doc = Arc::new(super::super::native::DocumentProposals {
+            digest: [7u8; 32],
             spans: Vec::new(),
             links: Vec::new(),
             classifications: vec![super::super::native::DocumentClassification {

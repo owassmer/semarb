@@ -38,5 +38,6 @@ pub mod witness;
 pub mod model;
 pub mod publication;
 pub mod relation;
+pub mod root;
 pub mod shard;
 pub mod wire;

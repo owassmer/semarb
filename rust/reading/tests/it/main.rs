@@ -13,6 +13,7 @@ mod live;
 mod outcome;
 mod pdf_geometry;
 mod reader_depth;
+mod root;
 mod rules_and_pdfs;
 mod semantic;
 mod semantic_index;

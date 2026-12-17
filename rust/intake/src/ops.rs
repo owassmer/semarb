@@ -1112,6 +1112,10 @@ pub enum Keep {
     /// of those checkpoints on: a live tape's store, whose readers open a frontier another,
     /// slower store bounds, and take a minute to open it while newer checkpoints are written.
     Last(std::num::NonZeroU16),
+    /// The newest `n` checkpoints and carried checkpoints, while retaining every ledger and market
+    /// step segment from receipt 0 without writing [`PRUNED`]: keeps View snapshot disk bounded
+    /// while letting cold or shadow catalog rebuilds stream compact stored steps from cut 0.
+    SnapshotsAndAllSteps(std::num::NonZeroU16),
     /// Every one, so a reader starts at any of them ([`resume_at`]): an archived tape's store,
     /// read in shards.
     Every,
@@ -1122,8 +1126,16 @@ impl Keep {
     fn kept(self) -> Option<usize> {
         match self {
             Keep::Newest => Some(1),
-            Keep::Last(n) => Some(usize::from(n.get())),
+            Keep::Last(n) | Keep::SnapshotsAndAllSteps(n) => Some(usize::from(n.get())),
             Keep::Every => None,
+        }
+    }
+
+    /// Whether pruning older checkpoints also prunes earlier stream segments and marks [`PRUNED`].
+    fn prunes_steps(self) -> bool {
+        match self {
+            Keep::Newest | Keep::Last(_) => true,
+            Keep::SnapshotsAndAllSteps(_) | Keep::Every => false,
         }
     }
 }
@@ -1131,6 +1143,9 @@ impl Keep {
 /// The oldest checkpoint a store keeping a number of them ([`Keep::kept`]) still holds once the
 /// one at `cut` is written: its segments from the one holding that checkpoint on are kept.
 fn oldest_kept(dir: &Path, keep: Keep, cut: u64) -> io::Result<Option<u64>> {
+    if !keep.prunes_steps() {
+        return Ok(None);
+    }
     let Some(kept) = keep.kept() else { return Ok(None) };
     let held = checkpoints(dir)?;
     let oldest = held.iter().rev().take(kept).next_back().map(|(at, _)| (*at).min(cut));

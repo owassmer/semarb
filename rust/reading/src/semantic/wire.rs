@@ -103,10 +103,36 @@ impl Drop for Holding {
     }
 }
 
+thread_local! {
+    /// While a System One root is written: every program a use names, so the root states each
+    /// once, ahead of the uses ([`super::root`]).
+    static COLLECTED: RefCell<Option<BTreeMap<[u8; 32], Program>>> = const { RefCell::new(None) };
+}
+
+/// What `write` returns, with every program it wrote a use of, by digest.
+pub(super) fn collecting_programs<T>(write: impl FnOnce() -> T) -> (T, BTreeMap<[u8; 32], Program>) {
+    let before = COLLECTED.with(|c| c.borrow_mut().replace(BTreeMap::new()));
+    let written = write();
+    let collected = COLLECTED.with(|c| std::mem::replace(&mut *c.borrow_mut(), before));
+    let programs = collected.expect("collecting_programs holds the map it installed");
+    (written, programs)
+}
+
+/// What `read` returns, every use of a program it reads resolved against `table`.
+pub(super) fn holding_programs<T>(table: BTreeMap<[u8; 32], Program>, read: impl FnOnce() -> T) -> T {
+    let _holding = Holding::hold(table);
+    read()
+}
+
 /// A use of a program: its digest, read back as the program its lowering's table holds under
 /// it. A digest the table lacks is refused, and so is a program read outside a lowering.
 impl Encoded for Program {
     fn encode(&self, out: &mut Vec<u8>) {
+        COLLECTED.with(|c| {
+            if let Some(collected) = c.borrow_mut().as_mut() {
+                collected.entry(*self.id()).or_insert_with(|| self.clone());
+            }
+        });
         self.id().encode(out);
     }
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {

@@ -7,7 +7,7 @@
 //!         [--stop-file PATH] [--floor BYTES] [--blob-dir PATH] [--word PATH]
 //!         [--bus RING_PATH=BYTES] [--ops-carry RECEIPTS]
 //! capture checkpoint TAPE_DIR --ops RECEIPTS [--plane custody|market|catalog]
-//!         [--keep newest|every|N] [--blob-dir PATH]
+//!         [--keep newest|every|N] [--keep-steps] [--blob-dir PATH]
 //! capture verify TAPE_DIR [--plane custody] [--blob-dir PATH]
 //! ```
 //!
@@ -49,7 +49,7 @@ const USAGE: &str = "capture DIRECTORY [--public ORIGIN]... [--key ORIGIN=ID_VAR
                      [--host ORIGIN=HOST]... [--server CHANNEL=HOST]... \
                      [--tws VERSIONS,MINIMUM,CLIENT_ID] [--tws-demand PATH] [--tws-exclude-publisher NAME] [--stop-file PATH] \
                      [--floor BYTES] [--blob-dir PATH] [--word PATH]\n                     [--bus RING_PATH=BYTES] [--ops-carry RECEIPTS] [--thread-cpus ROLE=CPUS;...]\n\
-                     capture checkpoint TAPE_DIR --ops RECEIPTS [--plane custody|market|catalog] [--keep newest|every|N] [--blob-dir PATH]\n\
+                     capture checkpoint TAPE_DIR --ops RECEIPTS [--plane custody|market|catalog] [--keep newest|every|N] [--keep-steps] [--blob-dir PATH]\n\
                      capture verify TAPE_DIR [--plane custody] [--blob-dir PATH]";
 
 const DEFAULT_FLOOR: u64 = 1_000_000_000;
@@ -273,8 +273,13 @@ fn checkpoint(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut every = None;
     let mut plane = None;
     let mut keep = Keep::Newest;
+    let mut keep_steps = false;
     let mut blob_dir = None;
     while let Some(flag) = args.next() {
+        if flag == "--keep-steps" {
+            keep_steps = true;
+            continue;
+        }
         let val = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
             "--ops" => every = Some(receipts("--ops", &val)?),
@@ -297,6 +302,13 @@ fn checkpoint(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--blob-dir" => blob_dir = Some(PathBuf::from(val)),
             other => return Err(format!("unknown flag {other:?}; {USAGE}")),
         }
+    }
+    if keep_steps {
+        keep = match keep {
+            Keep::Last(n) => Keep::SnapshotsAndAllSteps(n),
+            Keep::Newest => Keep::SnapshotsAndAllSteps(std::num::NonZeroU16::MIN),
+            Keep::Every | Keep::SnapshotsAndAllSteps(_) => keep,
+        };
     }
     let every = every.ok_or_else(|| format!("capture checkpoint needs --ops RECEIPTS; {USAGE}"))?;
     let started = std::time::Instant::now();

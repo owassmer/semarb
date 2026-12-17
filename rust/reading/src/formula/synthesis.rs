@@ -725,3 +725,7 @@ pub fn rank_questions(
     }
     Ok(best)
 }
+
+#[path = "root/synthesis.rs"]
+mod root;
+

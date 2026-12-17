@@ -24,6 +24,9 @@ view = { path = "../view" }
 xml-rs = "0.8.29"
 zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 
+[build-dependencies]
+sha2 = "0.10"
+
 [dev-dependencies]
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 codec = { path = "../codec" }

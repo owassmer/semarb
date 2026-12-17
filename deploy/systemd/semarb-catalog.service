@@ -16,8 +16,10 @@ UMask=0077
 EnvironmentFile=/data/operating/config/capture.env
 # A catalog can serve while custody is still restoring its own checkpoint.
 TimeoutStartSec=infinity
+TimeoutStopSec=90
 ExecStartPre=/opt/semarb/current/catalog wait --ring ${SEMARB_RING}
-ExecStart=/opt/semarb/current/catalog serve --tape ${SEMARB_TAPE} --ring ${SEMARB_RING}
+ExecStart=/opt/semarb/current/catalog serve --tape ${SEMARB_TAPE} --ring ${SEMARB_RING} --stop-file ${SEMARB_TAPE}/stop.catalog
+ExecStop=/bin/sh -c 'touch "$$SEMARB_TAPE/stop.catalog" || exit 1; [ -n "$$1" ] && tail --pid="$$1" -f /dev/null; rm -f "$$SEMARB_TAPE/stop.catalog"' stop "$MAINPID"
 Restart=on-failure
 RestartSec=10s
 StandardOutput=append:/data/operating/catalog.log

@@ -62,6 +62,7 @@ use crate::source::OccurrenceSource;
 use crate::source::OrderFeeInputs;
 use crate::source::PostingInputs;
 use crate::state::SharedResourceKey;
+use crate::state::SourceResolution;
 use crate::state::keeper::Delivery;
 use crate::state::keeper::Executions;
 use crate::state::keeper::Managed;
@@ -74,6 +75,8 @@ use crate::state::keeper::Window;
 use crate::terms::BrokerageSessionSpec;
 use crate::terms::{AccountRole, AccountRoute, CapitalEnvironmentSpec};
 use crate::terms::CashHistorySpec;
+use crate::terms::FixingRounding;
+use exact::amount::NearestRule;
 use crate::terms::CellRange;
 use crate::terms::ContractDiscoveryQuery;
 use crate::terms::ContractSpecRule;
@@ -856,7 +859,7 @@ macro_rules! array {
         )+
     };
 }
-array!(u64; 3, SourceVersion; 2);
+array!(u64; 3, u32; 3, usize; 5, SourceVersion; 2);
 
 impl<K: Encoded + Ord, V: Encoded> Encoded for BTreeMap<K, V> {
     fn encode(&self, out: &mut Vec<u8>) {
@@ -909,6 +912,87 @@ impl<T: Encoded + Ord> Encoded for BTreeSet<T> {
     }
     fn form(form: &mut Form) {
         form.word("set(");
+        form.of::<T>();
+        form.word(")");
+    }
+}
+
+/// A hash map: the bytes of the `BTreeMap` of the same entries, its keys in order, so how a map
+/// is held changes no state's bytes.
+impl<K: Encoded + Ord + std::hash::Hash, V: Encoded> Encoded for std::collections::HashMap<K, V> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let mut entries: Vec<(&K, &V)> = self.iter().collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        put_len(entries.len(), out);
+        for (key, value) in entries {
+            key.encode(out);
+            value.encode(out);
+        }
+    }
+    fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        Ok(BTreeMap::<K, V>::decode(input)?.into_iter().collect())
+    }
+    fn form(form: &mut Form) {
+        BTreeMap::<K, V>::form(form);
+    }
+}
+
+/// A hash set: the bytes of the `BTreeSet` of the same items, in order.
+impl<T: Encoded + Ord + std::hash::Hash> Encoded for std::collections::HashSet<T> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let mut items: Vec<&T> = self.iter().collect();
+        items.sort_unstable();
+        put_len(items.len(), out);
+        for item in items {
+            item.encode(out);
+        }
+    }
+    fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        Ok(BTreeSet::<T>::decode(input)?.into_iter().collect())
+    }
+    fn form(form: &mut Form) {
+        BTreeSet::<T>::form(form);
+    }
+}
+
+/// A cell of a value that is copied out: the bytes of the value it holds.
+impl<T: Encoded + Copy> Encoded for std::cell::Cell<T> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.get().encode(out);
+    }
+    fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        Ok(std::cell::Cell::new(T::decode(input)?))
+    }
+    fn form(form: &mut Form) {
+        form.of::<T>();
+    }
+}
+
+/// Shared text: the bytes of a `String` of the same text.
+impl Encoded for Arc<str> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_bytes(self.as_bytes(), out);
+    }
+    fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        Ok(Arc::from(String::decode(input)?))
+    }
+    fn form(form: &mut Form) {
+        String::form(form);
+    }
+}
+
+/// A half-open range: its start, then its end.
+impl<T: Encoded> Encoded for std::ops::Range<T> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.start.encode(out);
+        self.end.encode(out);
+    }
+    fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        let start = T::decode(input)?;
+        Ok(start..T::decode(input)?)
+    }
+    fn form(form: &mut Form) {
+        form.word("range(");
         form.of::<T>();
         form.word(")");
     }
@@ -1541,6 +1625,18 @@ choice!(Q {
 });
 record!(RecordedLiquidityReservation { cut, uses, solicitation });
 record!(SourceVersion { source, digest });
+record!(FixingRounding { places, mode });
+choice!(NearestRule {
+    0 => HalfUp,
+    1 => HalfEven,
+    2 => TieOpen,
+});
+choice!(SourceResolution {
+    0 => Active { version, record, has_body, revision_count },
+    1 => NormativeConflict { competing },
+    2 => Unavailable { status_code, detail },
+    3 => Unacquired,
+});
 record!(Delivery { origin, account, report });
 record!(Param { quantity, value });
 record!(Leg { instrument, sign, ratio });

@@ -66,11 +66,11 @@ use view::{
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
-/// The socket's name in the tape's directory.
+/// The default socket's name in the tape's directory.
 const SOCKET: &str = "catalog";
 
-/// Its name while it is bound and given its mode, before it is published.
-const STAGING: &str = ".catalog";
+// classified(estimated_band): periodic Meaning root persistence cadence matching ops checkpoint spacing
+const ROOT_FLUSH_INTERVAL: Duration = Duration::from_secs(300);
 
 // classified(estimated_band): how long a request may wait behind folding; at the fold's ~6k records/s on an opening walk (0536Z, train-1) a slice is about a hundred records
 const SLICE: Duration = Duration::from_millis(20);
@@ -114,7 +114,7 @@ impl Asked {
     }
 }
 
-const USAGE: &str = "catalog serve --tape DIR --ring FILE [--blob-dir DIR]\ncatalog wait --ring FILE";
+const USAGE: &str = "catalog serve --tape DIR --ring FILE [--blob-dir DIR] [--socket NAME] [--ready-file PATH] [--stop-file PATH]\ncatalog identity --tape DIR [--blob-dir DIR]\ncatalog wait --ring FILE";
 
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
@@ -122,6 +122,7 @@ fn main() -> Result<(), String> {
     let rest: Vec<String> = args.collect();
     match command.as_deref() {
         Some("serve") => serve(&Serve::parse(&rest)?),
+        Some("identity") => identity_cmd(&IdentityArgs::parse(&rest)?),
         Some("wait") => desk::startup::wait(flags(&rest)?, &[intake::Plane::Catalog]),
         Some(other) => Err(format!("unknown command {other}: {USAGE}")),
         None => Err(USAGE.to_owned()),
@@ -148,10 +149,27 @@ fn none_left(fields: &BTreeMap<String, String>) -> Result<(), String> {
     Err(format!("unknown arguments: {:?}", fields.keys()))
 }
 
+fn validate_socket_name(name: &str) -> Result<(), String> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || name == "."
+        || name == ".."
+        || bytes.first() == Some(&b'.')
+        || bytes.contains(&b'/')
+        || bytes.contains(&0)
+    {
+        return Err(format!("invalid --socket name {name:?}"));
+    }
+    Ok(())
+}
+
 struct Serve {
     tape: PathBuf,
     ring: PathBuf,
     blob_dir: Option<PathBuf>,
+    socket: String,
+    ready_file: Option<PathBuf>,
+    stop_file: Option<PathBuf>,
 }
 
 impl Serve {
@@ -160,13 +178,124 @@ impl Serve {
         let tape = PathBuf::from(fields.remove("--tape").ok_or("missing --tape")?);
         let ring = PathBuf::from(fields.remove("--ring").ok_or("missing --ring")?);
         let blob_dir = fields.remove("--blob-dir").map(PathBuf::from);
+        let socket = match fields.remove("--socket") {
+            Some(name) => {
+                validate_socket_name(&name)?;
+                name
+            }
+            None => SOCKET.to_owned(),
+        };
+        let ready_file = fields.remove("--ready-file").map(PathBuf::from);
+        let stop_file = fields.remove("--stop-file").map(PathBuf::from);
         none_left(&fields)?;
         Ok(Self {
             tape,
             ring,
             blob_dir,
+            socket,
+            ready_file,
+            stop_file,
         })
     }
+}
+
+struct IdentityArgs {
+    tape: PathBuf,
+    blob_dir: Option<PathBuf>,
+}
+
+impl IdentityArgs {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut fields = flags(args)?;
+        let tape = PathBuf::from(fields.remove("--tape").ok_or("missing --tape")?);
+        let blob_dir = fields.remove("--blob-dir").map(PathBuf::from);
+        none_left(&fields)?;
+        Ok(Self { tape, blob_dir })
+    }
+}
+
+fn identity_json(tape: &Path, blob_dir: Option<&PathBuf>) -> Result<serde_json::Value, String> {
+    let dir = ops::plane_dir(tape, &ops::identity(), intake::Plane::Catalog);
+    let blobs = blob_store(tape, blob_dir)?;
+    let bodies = desk::tape_bodies(blobs);
+    let documents = factors::Documents::at(tape)?;
+    let epoch = documents.epoch(tape)?;
+    let fresh = documents.reader(bodies)?;
+    let id = factors::root::Identity::of(epoch, &fresh);
+    let compatible = factors::root::find_compatible(&dir, id)?;
+    let compatible_root = compatible.map(|found| {
+        serde_json::json!({
+            "path": found.path.display().to_string(),
+            "cut": found.header.cut,
+            "view_cut": found.header.view_cut,
+            "chain": factors::root::hex32(&found.header.chain),
+            "raw_len": found.header.raw_len,
+        })
+    });
+    Ok(serde_json::json!({
+        "code_identity": factors::root::hex32(&id.code_identity),
+        "form": factors::root::hex32(&id.form),
+        "epoch": factors::root::hex32(&id.epoch),
+        "cut0_digest": factors::root::hex32(&id.cut0_digest),
+        "compatible_root": compatible_root,
+    }))
+}
+
+fn identity_cmd(options: &IdentityArgs) -> Result<(), String> {
+    let report = identity_json(&options.tape, options.blob_dir.as_ref())?;
+    let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    println!("{text}");
+    Ok(())
+}
+
+struct ReadyNotice<'a> {
+    cut: u64,
+    view_cut: u64,
+    chain: [u8; 32],
+    id: factors::root::Identity,
+    claims: usize,
+    socket_path: &'a Path,
+}
+
+fn write_ready_file(path: &Path, notice: &ReadyNotice<'_>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid --ready-file path {}", path.display()))?;
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    let payload = serde_json::json!({
+        "cut": notice.cut,
+        "view_cut": notice.view_cut,
+        "chain": factors::root::hex32(&notice.chain),
+        "code_identity": factors::root::hex32(&notice.id.code_identity),
+        "form": factors::root::hex32(&notice.id.form),
+        "epoch": factors::root::hex32(&notice.id.epoch),
+        "cut0_digest": factors::root::hex32(&notice.id.cut0_digest),
+        "claims": notice.claims,
+        "socket": notice.socket_path.display().to_string(),
+    });
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
+    let write_res = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.write_all(b"\n")?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {}: {err}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {} -> {}: {err}", tmp.display(), path.display()));
+    }
+    tape::segment::sync_parent_dir(path).map_err(|e| format!("sync {}: {e}", path.display()))?;
+    Ok(())
 }
 
 /// The store the tape's governing bodies are read from: the tape's own, or `--blob-dir` where
@@ -180,6 +309,13 @@ fn blob_store(tape: &Path, blob_dir: Option<&PathBuf>) -> Result<BlobStore, Stri
 }
 
 fn serve(options: &Serve) -> Result<(), String> {
+    if let Some(stop_path) = &options.stop_file {
+        match fs::remove_file(stop_path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("clear stale stop file {}: {e}", stop_path.display())),
+        }
+    }
     let tape = &options.tape;
     let dir = ops::plane_dir(tape, &ops::identity(), intake::Plane::Catalog);
     let ring = ops::plane_ring(&options.ring, intake::Plane::Catalog);
@@ -187,17 +323,52 @@ fn serve(options: &Serve) -> Result<(), String> {
     let bodies = desk::tape_bodies(blobs.clone());
     let mut identity = ring_identity(&ring)?;
     let mut checked = identity;
-    let mut follower = attach(&ring, &blobs)?;
-    let mut semantics = factors::Book::open(tape, bodies.clone())?;
-    let epoch = semantics.epoch();
-    let mut history = History { dir, tape: tape.clone(), blobs, anchor: None, repair: None };
-    let listener = bind(tape)?;
+    let documents = factors::Documents::at(tape)?;
+    let epoch = documents.epoch(tape)?;
+    let fresh = documents.reader(bodies.clone())?;
+    let root_id = factors::root::Identity::of(epoch, &fresh);
+    let (mut follower, mut semantics, initial_anchor, warm_chain, mut last_root_cut) =
+        match factors::root::restore_latest(&dir, &blobs, root_id, fresh, &mut || {
+            documents.reader(bodies.clone())
+        })? {
+            factors::root::Restored::Warm {
+                replica,
+                one,
+                cut,
+                view_cut,
+                chain,
+                ..
+            } => {
+                let follower = reattach(&ring, *replica)?;
+                let semantics = factors::Book::from_restored(epoch, *one)?;
+                let anchor = ops::ReadAnchor::hold(&dir, view_cut)
+                    .map_err(|e| format!("anchor warm catalog at {view_cut}: {e}"))?;
+                (follower, semantics, anchor, Some(chain), cut)
+            }
+            factors::root::Restored::Cold { one, reason } => {
+                println!("catalog: starting cold ({reason})");
+                let follower = attach(&ring, &blobs)?;
+                let semantics = factors::Book::from_restored(epoch, *one)?;
+                (follower, semantics, None, None, 0u64)
+            }
+        };
+    let mut history = History {
+        dir: dir.clone(),
+        tape: tape.clone(),
+        blobs,
+        anchor: initial_anchor,
+        repair: None,
+    };
+    let root_writer =
+        factors::root::RootWriter::spawn(dir, root_id, factors::root::MAX_KEPT_ROOTS)?;
+    let socket_path = tape.join(&options.socket);
+    let listener = bind(tape, &options.socket)?;
     let (asks, asked) = mpsc::channel::<Asked>();
     thread::Builder::new()
         .name("catalog-listen".to_owned())
         .spawn(move || listen(&listener, &asks))
         .map_err(|e| format!("the listening thread: {e}"))?;
-    println!("catalog: serving {} from catalog ring {}", tape.join(SOCKET).display(), ring.display());
+    println!("catalog: serving {} from catalog ring {}", socket_path.display(), ring.display());
     let (send, sending) = mpsc::channel::<(Key, Vec<u8>)>();
     let (refuse, refused) = mpsc::channel::<Key>();
     let pins_to = Submitter::pins(tape);
@@ -211,9 +382,37 @@ fn serve(options: &Serve) -> Result<(), String> {
         refused,
         bodies: bodies.clone(),
     };
+    if let Some(chain) = warm_chain {
+        repins.all(follower.view(), chain)?;
+    }
     let mut held = Held::default();
     let mut reported = Instant::now();
+    let mut last_root_flush = Instant::now();
+    let mut ready_written = false;
     loop {
+        if options.stop_file.as_ref().is_some_and(|path| path.exists()) {
+            let final_cut = if history.repair.is_none() {
+                follower.chain().and_then(|chain| {
+                    let cut = follower.covered();
+                    let view_cut = follower.view().cut_u64();
+                    (cut > 0 && view_cut > 0).then_some(factors::root::RootSnapshot {
+                        cut,
+                        view_cut,
+                        chain,
+                        one: &semantics.one,
+                    })
+                })
+            } else {
+                None
+            };
+            let stopped_at = final_cut.as_ref().map(|snap| snap.cut);
+            root_writer.flush_and_join(final_cut)?;
+            match stopped_at {
+                Some(cut) => println!("catalog: flushed Meaning root and stopped cleanly at cut {cut}"),
+                None => println!("catalog: stopped cleanly before reaching a persistable live cut"),
+            }
+            return Ok(());
+        }
         let current = ring_identity(&ring)?;
         if current != checked {
             if factors::Documents::at(tape)?.epoch(tape)? != epoch {
@@ -231,6 +430,38 @@ fn serve(options: &Serve) -> Result<(), String> {
         let caught_up = follow_slice(&mut follower, &mut history, &mut semantics, &mut repins, &mut reported)?;
         if ring_identity(&ring)? != checked || (checked != identity && history.repair.is_none()) {
             continue;
+        }
+        if caught_up && history.repair.is_none() && follower.covered() >= follower.resumes_at() {
+            if let Some(chain) = follower.chain() {
+                let cut = follower.covered();
+                let view_cut = follower.view().cut_u64();
+                if !ready_written {
+                    if let Some(ready_path) = &options.ready_file {
+                        let claims = follower.view().resolved_listings().count();
+                        write_ready_file(
+                            ready_path,
+                            &ReadyNotice {
+                                cut,
+                                view_cut,
+                                chain,
+                                id: root_id,
+                                claims,
+                                socket_path: &socket_path,
+                            },
+                        )?;
+                        println!("catalog: wrote ready file {} at cut {cut}", ready_path.display());
+                    }
+                    ready_written = true;
+                }
+                if cut > last_root_cut
+                    && view_cut > 0
+                    && (last_root_cut == 0 || last_root_flush.elapsed() >= ROOT_FLUSH_INTERVAL)
+                    && root_writer.try_submit(cut, view_cut, chain, &semantics.one)
+                {
+                    last_root_cut = cut;
+                    last_root_flush = Instant::now();
+                }
+            }
         }
         // Answer what was asked meanwhile, from the view as it stands, and what was held for a
         // receipt the fold has now taken.
@@ -798,11 +1029,11 @@ fn route<'a>(
     })
 }
 
-/// The `catalog` socket in the tape's directory, published ready: bound under a staging name,
-/// given mode 0600, then renamed into place, so a client never finds the name with no listener
-/// behind it or with a wider mode.
-fn bind(tape: &Path) -> Result<UnixListener, String> {
-    let staging = tape.join(STAGING);
+/// The named socket in the tape's directory, published ready: bound under a staging name
+/// (`.<socket_name>`), given mode 0600, then renamed into place, so a client never finds the name
+/// with no listener behind it or with a wider mode, and a shadow socket never touches `catalog`.
+fn bind(tape: &Path, socket_name: &str) -> Result<UnixListener, String> {
+    let staging = tape.join(format!(".{socket_name}"));
     match fs::remove_file(&staging) {
         Ok(()) => (),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -811,7 +1042,8 @@ fn bind(tape: &Path) -> Result<UnixListener, String> {
     let listener = UnixListener::bind(&staging).map_err(|e| format!("bind {}: {e}", staging.display()))?;
     fs::set_permissions(&staging, fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("{}: {e}", staging.display()))?;
-    fs::rename(&staging, tape.join(SOCKET)).map_err(|e| format!("publish {}: {e}", tape.join(SOCKET).display()))?;
+    let target = tape.join(socket_name);
+    fs::rename(&staging, &target).map_err(|e| format!("publish {}: {e}", target.display()))?;
     Ok(listener)
 }
 
@@ -1454,7 +1686,7 @@ mod tests {
         // Over the socket: the forms first, then each request answered in order.
         let socket_dir = root.join("served");
         std::fs::create_dir(&socket_dir)?;
-        let listener = bind(&socket_dir)?;
+        let listener = bind(&socket_dir, super::SOCKET)?;
         let (asks, asked) = mpsc::channel::<Asked>();
         let _listening = thread::spawn(move || listen(&listener, &asks));
         let mut client = UnixStream::connect(socket_dir.join(super::SOCKET))?;
@@ -1575,6 +1807,376 @@ mod tests {
         );
         let named_back: Vec<Key> = refused.try_iter().collect();
         assert!(named_back == vec![second], "a pin capture refuses is named back, and only it");
+        Ok(())
+    }
+
+    #[test]
+    fn warm_meaning_root_restart_matches_cold_fold_and_rejects_corrupt_or_mismatched_roots(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "catalog-meaning-root-{}",
+            tape::clock::now().monotonic_ns
+        ));
+        std::fs::create_dir(&root)?;
+        let tape = root.join("tape");
+        recording(&tape)?;
+        let blobs = TapeReader::open(&tape)?.blob_store();
+        let bodies = desk::tape_bodies(blobs.clone());
+        let records: Vec<tape::record::Envelope> = {
+            let mut reader = TapeReader::open(&tape)?;
+            let mut all = Vec::new();
+            while let Some(env) = reader.read_next()? {
+                all.push(env);
+            }
+            all
+        };
+        let split = records.len() / 2;
+        assert!(split > 1 && split < records.len());
+
+        // 1. Fold uninterrupted cold catalog to midpoint `split`, checkpoint + write Meaning root,
+        //    then continue cold catalog all the way through the end of the tape.
+        let mut cold = Capture::start(&tape, blobs.clone())?;
+        let (send, _sent) = mpsc::channel();
+        let (_refuse, refused) = mpsc::channel();
+        let mut repins = Repins { queued: BTreeMap::new(), send, refused, bodies: bodies.clone() };
+        for env in records.iter().take(split) {
+            cold.step(env, &mut repins)?;
+        }
+        cold.store.flush()?;
+        cold.store.checkpoint(&cold.publisher.chain(), &cold.publisher.snapshot()?)?;
+        let mid_cut = cold.follower.covered();
+        let mid_view_cut = cold.follower.view().cut_u64();
+        let mid_chain = cold.follower.chain().ok_or("mid chain")?;
+        let documents = factors::Documents::at(&tape)?;
+        let epoch = documents.epoch(&tape)?;
+        let fresh_for_id = documents.reader(bodies.clone())?;
+        let root_id = factors::root::Identity::of(epoch, &fresh_for_id);
+
+        // Write a Meaning root via the background RootWriter and wait for clean flush_and_join.
+        let writer = factors::root::RootWriter::spawn(
+            cold.history.dir.clone(),
+            root_id,
+            factors::root::MAX_KEPT_ROOTS,
+        )?;
+        writer.flush_and_join(Some(factors::root::RootSnapshot {
+            cut: mid_cut,
+            view_cut: mid_view_cut,
+            chain: mid_chain,
+            one: &cold.book.one,
+        }))?;
+
+        // Finish folding the rest of the tape on the uninterrupted cold catalog, capturing a
+        // genuine sparse market-only tail (`view_cut < cut`) right before `Record::Stopped`.
+        let mid_req = CatalogRequest::Factors { claims: Vec::new(), at_least: mid_cut };
+        let cold_mid_reply = cold.book.prepare(&mid_req, mid_cut, mid_chain)?();
+        let mut cold_sub = reading::semantic::wire::Subscriber::attach(&cold_mid_reply, epoch, mid_cut, mid_chain)?;
+        let mut sparse_tail: Option<(u64, u64, [u8; 32], Vec<u8>)> = None;
+        for env in records.iter().skip(split) {
+            cold.step(env, &mut repins)?;
+            if sparse_tail.is_none() && cold.follower.view().cut_u64() < cold.follower.covered() {
+                cold.store.flush()?;
+                let sc = cold.follower.covered();
+                let sv = cold.follower.view().cut_u64();
+                let sch = cold.follower.chain().ok_or("sparse chain")?;
+                sparse_tail = Some((sc, sv, sch, reading::semantic::root::write(&cold.book.one)));
+            }
+        }
+        cold.store.flush()?;
+        let (sparse_cut, sparse_view_cut, sparse_chain, sparse_root_bytes) =
+            sparse_tail.ok_or("fixture tape includes a market-only sparse tail")?;
+        let end_cut = cold.follower.covered();
+        let end_chain = cold.follower.chain().ok_or("end chain")?;
+        let cold_since = cold.book.prepare(
+            &CatalogRequest::FactorsSince { from: cold_sub.cursor(), at_least: end_cut },
+            end_cut,
+            end_chain,
+        )?();
+        cold_sub.advance(&cold_since, end_cut, end_chain)?;
+        let cold_full_req = CatalogRequest::Factors { claims: Vec::new(), at_least: end_cut };
+        let CatalogReply::Lowered { relation: cold_relation, .. } = cold.book.prepare(&cold_full_req, end_cut, end_chain)?() else {
+            return Err("missing cold relation".into());
+        };
+        let cold_census = cold.book.one.decision_census().clone();
+        let cold_root_bytes = reading::semantic::root::write(&cold.book.one);
+
+        // 2a. Warm-restart a brand-new catalog from the persisted Meaning root at `mid_cut`
+        //     with direct ring attach (in-ring catch-up through `end_cut`).
+        let fresh = documents.reader(bodies.clone())?;
+        let restored = factors::root::restore_latest(
+            &cold.history.dir,
+            &blobs,
+            root_id,
+            fresh,
+            &mut || documents.reader(bodies.clone()),
+        )?;
+        let factors::root::Restored::Warm { replica, one, cut, view_cut, chain, path } = restored else {
+            return Err("expected warm Meaning root restore".into());
+        };
+        assert_eq!((cut, view_cut, chain), (mid_cut, mid_view_cut, mid_chain));
+        let mut warm_book = factors::Book::from_restored(epoch, *one)?;
+        let warm_mid_reply = warm_book.prepare(&mid_req, mid_cut, mid_chain)?();
+        let mut warm_sub = reading::semantic::wire::Subscriber::attach(&warm_mid_reply, epoch, mid_cut, mid_chain)?;
+        let mut warm_follower = reattach(&cold.ring, *replica)?;
+        let mut warm_history = History {
+            dir: cold.history.dir.clone(),
+            tape: tape.clone(),
+            blobs: blobs.clone(),
+            anchor: None,
+            repair: None,
+        };
+        let mut reported = std::time::Instant::now();
+        while !follow_slice(&mut warm_follower, &mut warm_history, &mut warm_book, &mut repins, &mut reported)? {}
+        assert_eq!(warm_follower.covered(), end_cut);
+        assert_eq!(warm_follower.chain(), Some(end_chain));
+
+        let warm_since = warm_book.prepare(
+            &CatalogRequest::FactorsSince { from: warm_sub.cursor(), at_least: end_cut },
+            end_cut,
+            end_chain,
+        )?();
+        warm_sub.advance(&warm_since, end_cut, end_chain)?;
+        let CatalogReply::Lowered { relation: warm_relation, .. } = warm_book.prepare(&cold_full_req, end_cut, end_chain)?() else {
+            return Err("missing warm relation".into());
+        };
+        assert!(warm_relation == cold_relation, "warm-restarted Factors bytes match cold fold");
+        assert!(
+            reading::semantic::wire::relation_bytes(warm_sub.publication().snapshot())
+                == reading::semantic::wire::relation_bytes(cold_sub.publication().snapshot()),
+            "warm-restarted FactorsSince subscriber matches cold fold"
+        );
+        assert!(*warm_book.one.decision_census() == cold_census, "warm census matches cold");
+
+        // 2b. Lapped-ring warm restart (simulating a capture restart / ring wrap past `mid_cut`):
+        //     `History::begin` streams only the tail `mid_cut..end_cut` from `ops::Steps` with
+        //     zero raw tape decoding, and reaches exact Factors & DecisionCensus parity.
+        let lapped_ring = root.join("lapped.ring");
+        let mut preamble = Vec::new();
+        (forms(), false, Some(ops::plane_name(intake::Plane::Catalog).to_owned())).encode(&mut preamble);
+        // classified(test_fixture): ring slot capacity for lapped-ring warm restart check
+        const LAPPED_RING_CAP: u64 = 65_536;
+        let _idle = tape::shm::RingWriter::create(&lapped_ring, LAPPED_RING_CAP, 3, end_cut, &preamble)?;
+        let factors::root::Restored::Warm { replica: lapped_replica, one: lapped_one, .. } =
+            factors::root::restore_latest(
+                &cold.history.dir,
+                &blobs,
+                root_id,
+                documents.reader(bodies.clone())?,
+                &mut || documents.reader(bodies.clone()),
+            )?
+        else {
+            return Err("expected second warm restore for lapped-ring check".into());
+        };
+        let mut lapped_book = factors::Book::from_restored(epoch, *lapped_one)?;
+        let mut lapped_follower = reattach(&lapped_ring, *lapped_replica)?;
+        let mut lapped_history = History {
+            dir: cold.history.dir.clone(),
+            tape: tape.clone(),
+            blobs: blobs.clone(),
+            anchor: None,
+            repair: None,
+        };
+        while !follow_slice(&mut lapped_follower, &mut lapped_history, &mut lapped_book, &mut repins, &mut reported)? {}
+        assert_eq!(lapped_follower.covered(), end_cut);
+        assert_eq!(lapped_follower.chain(), Some(end_chain));
+        let CatalogReply::Lowered { relation: lapped_relation, .. } =
+            lapped_book.prepare(&cold_full_req, end_cut, end_chain)?()
+        else {
+            return Err("missing lapped relation".into());
+        };
+        assert!(lapped_relation == cold_relation, "lapped-ring warm restore matches cold fold");
+        assert!(*lapped_book.one.decision_census() == cold_census, "lapped-ring warm census matches cold");
+
+        // 2c. Sparse-tail persistence & restore (`sparse_view_cut < sparse_cut`):
+        //     write root at the market-only tail and warm-restore directly from it.
+        let (newer_path, _) = factors::root::write_root_file(
+            &cold.history.dir,
+            root_id,
+            sparse_cut,
+            sparse_view_cut,
+            sparse_chain,
+            &sparse_root_bytes,
+            factors::root::MAX_KEPT_ROOTS,
+        )?;
+        let factors::root::Restored::Warm { cut: tail_cut, view_cut: tail_view_cut, chain: tail_chain, one: tail_one, .. } =
+            factors::root::restore_latest(
+                &cold.history.dir,
+                &blobs,
+                root_id,
+                documents.reader(bodies.clone())?,
+                &mut || documents.reader(bodies.clone()),
+            )?
+        else {
+            return Err("expected warm restore at sparse tail frontier".into());
+        };
+        assert_eq!((tail_cut, tail_view_cut, tail_chain), (sparse_cut, sparse_view_cut, sparse_chain));
+        assert!(
+            reading::semantic::root::write(&tail_one) == sparse_root_bytes,
+            "sparse-tail restored Meaning root matches written root byte-for-byte"
+        );
+
+        // 3. Adversarial controls:
+        //    (a) Corrupted newer root falls back automatically to the valid older root at `mid_cut`.
+        let mut corrupt = std::fs::read(&newer_path)?;
+        *corrupt.last_mut().ok_or("empty root file")? ^= 0xff;
+        std::fs::write(&newer_path, &corrupt)?;
+        let fallback = factors::root::restore_latest(
+            &cold.history.dir,
+            &blobs,
+            root_id,
+            documents.reader(bodies.clone())?,
+            &mut || documents.reader(bodies.clone()),
+        )?;
+        match fallback {
+            factors::root::Restored::Warm { cut, path: chosen, .. } => {
+                assert_eq!(cut, mid_cut, "corrupt newest root fell back to prior valid root");
+                assert_eq!(chosen, path);
+            }
+            factors::root::Restored::Cold { reason, .. } => {
+                return Err(format!("expected fallback to valid older root, got cold: {reason}").into());
+            }
+        }
+        std::fs::remove_file(&newer_path)?;
+
+        //    (b) Mismatched code_identity and cut0_digest each fail closed to Cold.
+        let mut wrong_code = root_id;
+        wrong_code.code_identity[0] ^= 1;
+        assert!(matches!(
+            factors::root::restore_latest(
+                &cold.history.dir,
+                &blobs,
+                wrong_code,
+                documents.reader(bodies.clone())?,
+                &mut || documents.reader(bodies.clone()),
+            )?,
+            factors::root::Restored::Cold { .. }
+        ));
+        let mut wrong_cut0 = root_id;
+        wrong_cut0.cut0_digest[0] ^= 1;
+        assert!(matches!(
+            factors::root::restore_latest(
+                &cold.history.dir,
+                &blobs,
+                wrong_cut0,
+                documents.reader(bodies.clone())?,
+                &mut || documents.reader(bodies.clone()),
+            )?,
+            factors::root::Restored::Cold { .. }
+        ));
+
+        //    (c) Mismatched chain in header fails closed to Cold.
+        std::fs::remove_file(&path)?;
+        let mut wrong_chain = mid_chain;
+        wrong_chain[0] ^= 1;
+        factors::root::write_root_file(
+            &cold.history.dir,
+            root_id,
+            mid_cut,
+            mid_view_cut,
+            wrong_chain,
+            &cold_root_bytes,
+            factors::root::MAX_KEPT_ROOTS,
+        )?;
+        assert!(matches!(
+            factors::root::restore_latest(
+                &cold.history.dir,
+                &blobs,
+                root_id,
+                documents.reader(bodies.clone())?,
+                &mut || documents.reader(bodies.clone()),
+            )?,
+            factors::root::Restored::Cold { .. }
+        ));
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shadow_socket_isolation_ready_file_and_identity_json_contract(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "catalog-shadow-cli-{}",
+            tape::clock::now().monotonic_ns
+        ));
+        std::fs::create_dir(&root)?;
+        let tape = root.join("tape");
+        recording(&tape)?;
+
+        // Shadow socket binds cleanly without touching or unlinking live `tape/catalog`.
+        let live_listener = bind(&tape, super::SOCKET)?;
+        let shadow_listener = bind(&tape, "catalog.shadow")?;
+        assert!(tape.join(super::SOCKET).exists(), "live socket untouched");
+        assert!(tape.join("catalog.shadow").exists(), "shadow socket created");
+        let _live_conn = UnixStream::connect(tape.join(super::SOCKET))?;
+        let _shadow_conn = UnixStream::connect(tape.join("catalog.shadow"))?;
+        drop((live_listener, shadow_listener));
+
+        // Invalid socket names fail closed.
+        for bad in ["", ".", "..", ".hidden", "sub/catalog"] {
+            assert!(super::validate_socket_name(bad).is_err(), "accepted bad socket {bad:?}");
+        }
+
+        // `catalog identity` reports null compatible_root before any root is persisted,
+        // and reports exact metadata once a compatible Meaning root exists beside the ops store.
+        let before = super::identity_json(&tape, None)?;
+        assert!(before["compatible_root"].is_null());
+        assert_eq!(before["code_identity"].as_str().map(str::len), Some(64));
+        assert_eq!(before["form"].as_str().map(str::len), Some(64));
+        assert_eq!(before["epoch"].as_str().map(str::len), Some(64));
+        assert_eq!(before["cut0_digest"].as_str().map(str::len), Some(64));
+
+        let blobs = TapeReader::open(&tape)?.blob_store();
+        let bodies = desk::tape_bodies(blobs.clone());
+        let ops_dir = ops::plane_dir(&tape, &ops::identity(), intake::Plane::Catalog);
+        let mut store = ops::Store::open_dir(&ops_dir, 0)?;
+        let mut publisher = Publisher::new(Fold::exact_with_blob_store(blobs.clone()).for_plane(intake::Plane::Catalog));
+        let mut reader = TapeReader::open(&tape)?;
+        while let Some(env) = reader.read_next()? {
+            if let Some(step) = publisher.take(&env)? {
+                let count = ops::Counted::of(publisher.fold().count(), &step.step.receipt);
+                store.append(&step, count)?;
+            }
+        }
+        store.flush()?;
+        let documents = factors::Documents::at(&tape)?;
+        let epoch = documents.epoch(&tape)?;
+        let fresh = documents.reader(bodies)?;
+        let id = factors::root::Identity::of(epoch, &fresh);
+        let raw = reading::semantic::root::write(&fresh);
+        let cut = publisher.taken();
+        let view_cut = publisher.view().cut_u64();
+        let chain = publisher.chain();
+        factors::root::write_root_file(&ops_dir, id, cut, view_cut, chain, &raw, factors::root::MAX_KEPT_ROOTS)?;
+
+        let after = super::identity_json(&tape, None)?;
+        assert_eq!(after["compatible_root"]["cut"].as_u64(), Some(cut));
+        assert_eq!(after["compatible_root"]["view_cut"].as_u64(), Some(view_cut));
+        assert_eq!(
+            after["compatible_root"]["chain"].as_str(),
+            Some(factors::root::hex32(&chain).as_str())
+        );
+
+        // Ready file is written atomically with every agreed field.
+        let ready = root.join("shadow.ready.json");
+        super::write_ready_file(
+            &ready,
+            &super::ReadyNotice {
+                cut,
+                view_cut,
+                chain,
+                id,
+                claims: publisher.view().resolved_listings().count(),
+                socket_path: &tape.join("catalog.shadow"),
+            },
+        )?;
+        let parsed: Value = serde_json::from_slice(&std::fs::read(&ready)?)?;
+        assert_eq!(parsed["cut"].as_u64(), Some(cut));
+        assert_eq!(parsed["view_cut"].as_u64(), Some(view_cut));
+        assert_eq!(parsed["chain"].as_str(), Some(factors::root::hex32(&chain).as_str()));
+        assert_eq!(parsed["code_identity"].as_str(), before["code_identity"].as_str());
+        assert_eq!(parsed["claims"].as_u64(), Some(u64::try_from(publisher.view().resolved_listings().count())?));
+
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 }

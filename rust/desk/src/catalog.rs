@@ -39,6 +39,7 @@ pub fn read_frame(stream: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
 }
 
 mod documents;
+pub mod root;
 pub use documents::Documents;
 
 pub type Reply = Box<dyn FnOnce() -> CatalogReply + Send>;
@@ -62,12 +63,16 @@ impl Book {
     pub fn open(tape: &std::path::Path, bodies: reading::corpus::Bodies) -> Result<Self, String> {
         let documents = Documents::at(tape)?;
         let epoch = documents.epoch(tape)?;
-        use std::io::Read;
+        let one = documents.reader(bodies)?;
+        Self::from_restored(epoch, one)
+    }
+
+    /// Build a semantic publication book from an already-opened or warm-restored `SystemOne`.
+    pub fn from_restored(epoch: [u8; 32], mut one: SystemOne) -> Result<Self, String> {
         let mut generation = [0; 32];
         std::fs::File::open("/dev/urandom")
             .and_then(|mut file| file.read_exact(&mut generation))
             .map_err(|error| format!("semantic publisher generation: {error}"))?;
-        let mut one = documents.reader(bodies)?;
         let kept = Publication::start(&mut one)?;
         Ok(Self {
             epoch,

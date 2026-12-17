@@ -109,7 +109,7 @@ def test_checkpoint_units_cover_the_two_operating_stores_at_their_host_spacing()
     for name, args in (
         # Both stores promote every carried snapshot: a reader that falls behind or restarts
         # resumes from a checkpoint seconds old, never from receipt 0 of a fresh tape.
-        ("semarb-checkpoint", "--plane catalog --ops ${SEMARB_OPS_CARRY} --keep 5"),
+        ("semarb-checkpoint", "--plane catalog --ops ${SEMARB_OPS_CARRY} --keep 5 --keep-steps"),
         ("semarb-custody-checkpoint", "--plane custody --ops ${SEMARB_OPS_CARRY} --keep 5"),
     ):
         oneshot = (repo / f"deploy/systemd/{name}.service").read_text().splitlines()

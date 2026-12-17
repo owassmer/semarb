@@ -851,6 +851,9 @@ impl<K: Ord + Clone, M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Families<K,
     }
 }
 
+#[path = "root/family.rs"]
+mod root;
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

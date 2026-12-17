@@ -53,6 +53,7 @@ pub struct DocumentClassification {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct DocumentProposals {
+    pub digest: [u8; 32],
     pub spans: Vec<DocumentSpan>,
     pub links: Vec<DocumentEvidence>,
     pub classifications: Vec<DocumentClassification>,
@@ -368,6 +369,7 @@ impl Index {
         self.bound.insert(
             document,
             Arc::new(DocumentProposals {
+                digest: document,
                 spans,
                 links: evidence,
                 classifications: Vec::new(),
@@ -435,6 +437,7 @@ impl Index {
         }
         self.partition_shards.remove(&key_hex);
         let bound = Arc::new(DocumentProposals {
+            digest: key,
             spans: Vec::new(),
             links: Vec::new(),
             classifications,
@@ -477,6 +480,9 @@ pub fn open_with_witness(
     }
     Ok(one)
 }
+
+#[path = "root/native.rs"]
+mod root;
 
 #[cfg(test)]
 mod tests {
