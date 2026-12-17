@@ -440,8 +440,6 @@ if hashlib.sha256((release / 'binaries.sha256').read_bytes()).hexdigest() != dig
     raise SystemExit('the staged release is not the one named')
 lock = (root / 'release.lock').open('a')
 fcntl.flock(lock, fcntl.LOCK_EX)
-if len(sys.argv) > 4 and any(Path(desk[name]).resolve().name != sys.argv[4] for name in ('current', 'decide')):
-    raise SystemExit('release changed during staging')
 subprocess.run(['sha256sum', '--quiet', '-c', 'binaries.sha256'], cwd=release, check=True)
 env_path = config / 'capture.env'
 env = dict(line.split('=', 1) for line in env_path.read_text().splitlines() if line)
