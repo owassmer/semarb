@@ -304,6 +304,7 @@ pub struct MenuState {
     // retain the union of all publications until a successful menu cut.
     pending_books: BTreeSet<usize>,
     pending: BTreeSet<usize>,
+    pending_drivers: BTreeSet<Name>,
     pending_series: BTreeSet<(Key, Key)>,
     pending_listings: BTreeSet<Key>,
     lost_parent: bool,
@@ -332,6 +333,8 @@ pub struct MenuDelta {
     pub cut: u64,
     pub revision: u64,
     pub changed_slots: BTreeSet<usize>,
+    pub changed_slot_names: BTreeMap<usize, Name>,
+    pub changed_drivers: BTreeSet<Name>,
     pub changed_series: BTreeSet<(Key, Key)>,
     pub changed_listings: BTreeSet<Key>,
     pub changed_claims: BTreeSet<Name>,
@@ -464,6 +467,16 @@ impl MenuState {
         for removed in displaced.values() {
             mark(removed);
         }
+        let changed_slots = std::mem::take(&mut self.pending);
+        let changed_slot_names = changed_slots
+            .iter()
+            .filter_map(|&slot| {
+                self.names
+                    .get(slot)
+                    .and_then(|name| name.as_ref())
+                    .map(|name| (slot, name.clone()))
+            })
+            .collect();
         self.delta = MenuDelta {
             issued: Some(issued),
             parent: (self.delta.revision != 0 && !self.lost_parent).then_some(self.delta.cut),
@@ -471,7 +484,9 @@ impl MenuState {
             changed_listings: std::mem::take(&mut self.pending_listings),
             cut,
             revision,
-            changed_slots: std::mem::take(&mut self.pending),
+            changed_slots,
+            changed_slot_names,
+            changed_drivers: std::mem::take(&mut self.pending_drivers),
             changed_claims: changed,
             positions,
         };
@@ -549,6 +564,7 @@ impl MenuState {
             self.lost_parent = true;
             self.courses.clear();
             self.names.clear();
+            self.pending_drivers.clear();
             self.solicited = Solicited::default();
             self.by_account.clear();
         }
@@ -582,6 +598,7 @@ impl MenuState {
         }
         self.pending_listings.extend(snapshot.listings.iter().cloned());
         self.pending_series.extend(snapshot.series.iter().cloned());
+        self.pending_drivers.extend(snapshot.changed_drivers.iter().cloned());
         self.invalidated.0.insert("resolutions", invalid.len() - before);
         for slot in invalid {
             self.retire(slot);
@@ -686,6 +703,7 @@ mod tests {
         let unfunded = step(&mut projector, &fold, &funds);
         assert!(!unfunded.books.contains_key(&name));
         assert!(unfunded.drivers.cell(&name).is_some());
+        assert!(unfunded.changed_drivers.contains(&name));
         drop(unfunded);
         funds.pools.push(PoolAccount {
             origin: "coinbase".into(), account: "account".into(), asset,
@@ -693,13 +711,31 @@ mod tests {
         });
         // The new account alone, with no new tick, admits the book and binds its course.
         let funded = step(&mut projector, &fold, &funds);
+        assert!(funded.changed_drivers.contains(&name));
         let projected = &funded.books[&name];
+        let slot = projected.slot;
         let accounts = projected.resolution.as_ref().unwrap().accounts.as_ref().unwrap();
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].0, "account");
         assert!(accounts[0].1.is_ok());
         assert!(funded.changed.contains_key(&name));
         assert!(funded.drivers.cell(&name).is_none());
+        let at = fold.view().last_stamp().unwrap();
+        let mut menu_state = MenuState::default();
+        menu_state.update_books(&funded, &mut reading::outcome::Compiler::default(), &funds, at).unwrap();
+        menu_state.publish(&[], at).unwrap();
+        drop(funded);
+        // Removing funding withdraws the book from `snapshot.index` while emitting its slot in
+        // `changed_slots` and preserving its `Name` in `changed_slot_names` and `changed_drivers`.
+        funds.pools.clear();
+        let withdrawn = step(&mut projector, &fold, &funds);
+        assert!(withdrawn.index.cell_at(slot).is_none());
+        assert!(withdrawn.changed_drivers.contains(&name));
+        menu_state.update_books(&withdrawn, &mut reading::outcome::Compiler::default(), &funds, at).unwrap();
+        menu_state.publish(&[], at).unwrap();
+        assert!(menu_state.delta().changed_slots.contains(&slot));
+        assert_eq!(menu_state.delta().changed_slot_names.get(&slot), Some(&name));
+        assert!(menu_state.delta().changed_drivers.contains(&name));
     }
 
     #[test]

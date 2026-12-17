@@ -10,7 +10,7 @@
 //! with its connection's publications, not only its own, so those two are stated afresh for every
 //! projected book.
 use super::{
-    activity::{interval_active_at, Activity, SeriesKey},
+    activity::{Activity, SeriesKey, TriggerSnapshot},
     depth, resting, BookIndex, Count, FillIndex, FillLaws, Fills, Key, Kind, RoundTrips,
     Statistics,
 };
@@ -91,12 +91,14 @@ struct BookEvidence {
 }
 
 /// A book's clock and coverage at the cut: the window's events and observed nanoseconds,
-/// post-jump conditional exposures for triggered series, the instant it was last confirmed,
-/// and its route's measured delay.
+/// factored observation bounds plus sparse post-jump event counts for triggered series,
+/// the instant it was last confirmed, and its route's measured delay.
 #[derive(Clone, PartialEq, Eq)]
 struct Clock {
     span: Option<(u64, u64)>,
-    cond: Box<[(SeriesKey, (u64, u64))]>,
+    active_bounds: Option<(u64, u64)>,
+    banked_windows: Box<[(u64, u64, u64)]>,
+    cond_events: Box<[(u32, u64)]>,
     observed_ns: Option<u64>,
     rtt_ns: Option<u64>,
 }
@@ -119,7 +121,7 @@ pub struct FillEvidence {
     books: BTreeMap<Name, Arc<BookEvidence>>,
     clocks: BTreeMap<Name, Clock>,
     routes: RoundTrips,
-    triggers: Arc<BTreeMap<SeriesKey, Vec<(u64, u64)>>>,
+    triggers: Arc<TriggerSnapshot>,
     prints: BTreeMap<Name, Arc<PrintEvidence>>,
     flow: resting::FlowClock,
     kinds: Arc<BTreeMap<Kind, Count>>,
@@ -140,7 +142,7 @@ impl Fills {
         routes: &RoundTrips,
     ) -> FillEvidence {
         let books = &snapshot.index;
-        let triggers = Arc::new(self.activity.trigger_windows());
+        let triggers = Arc::new(self.activity.trigger_snapshot());
         let mut next = FillEvidence {
             cut: snapshot.cut,
             books: BTreeMap::new(),
@@ -194,12 +196,14 @@ fn clock_of(
     books: &BookIndex,
     routes: &RoundTrips,
     name: &Name,
-    triggers: &BTreeMap<SeriesKey, Vec<(u64, u64)>>,
+    triggers: &TriggerSnapshot,
 ) -> Clock {
-    let (span, cond) = activity.span_and_cond_for(name, books, triggers);
+    let cond = activity.book_cond_evidence(name, books, triggers);
     Clock {
-        span,
-        cond,
+        span: cond.span,
+        active_bounds: cond.active_bounds,
+        banked_windows: cond.banked_windows,
+        cond_events: cond.cond_events,
         observed_ns: books.observed(name),
         rtt_ns: routes.measured(&name.0),
     }
@@ -219,21 +223,13 @@ impl Reads for FillEvidence {
         let levels = self.books.get(name).and_then(|b| b.levels.clone());
         match self.clocks.get(name) {
             Some(clock) => {
-                let triggered = if streams.is_empty() || clock.cond.is_empty() {
-                    None
-                } else {
-                    depth::worst_triggered(streams.iter().filter_map(|series_key| {
-                        let intervals = self.triggers.get(series_key)?;
-                        if !interval_active_at(intervals, now) {
-                            return None;
-                        }
-                        clock
-                            .cond
-                            .iter()
-                            .find(|(k, _)| k == series_key)
-                            .map(|(_, exp)| *exp)
-                    }))
-                };
+                let triggered = self.triggers.worst_triggered(
+                    clock.active_bounds,
+                    &clock.banked_windows,
+                    &clock.cond_events,
+                    streams,
+                    now,
+                );
                 depth::Read::of(levels, clock.span, triggered, clock.observed_ns, clock.rtt_ns, now)
             }
             None => depth::Read::of(levels, None, None, None, None, now),

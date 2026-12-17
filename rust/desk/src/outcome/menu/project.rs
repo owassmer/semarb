@@ -96,6 +96,8 @@ pub struct PricingSnapshot {
     /// Books whose entry changed since the previous snapshot, entered or left included, with
     /// their market slot.
     pub(super) changed: BTreeMap<Name, usize>,
+    /// Non-acting driver books whose cell entered, moved or left since the previous snapshot.
+    pub(super) changed_drivers: BTreeSet<Name>,
     /// Listings whose declarations changed since the previous snapshot.
     pub(super) listings: BTreeSet<Key>,
     /// Published series whose clock changed since the previous snapshot.
@@ -164,8 +166,8 @@ impl Drivers {
         self.books.insert(name, Arc::new(driver));
     }
 
-    fn remove(&mut self, name: &Name) {
-        let Some(old) = self.books.remove(name) else { return };
+    fn remove(&mut self, name: &Name) -> bool {
+        let Some(old) = self.books.remove(name) else { return false };
         self.slots.remove(&old.slot);
         if let Some(slots) = self.by_key.get_mut(&name.1) {
             slots.remove(&old.slot);
@@ -173,6 +175,7 @@ impl Drivers {
                 self.by_key.remove(&name.1);
             }
         }
+        true
     }
 
     /// A driver's cell.
@@ -229,6 +232,7 @@ impl PricingSnapshot {
             cut,
             books: Arc::default(),
             changed: BTreeMap::new(),
+            changed_drivers: BTreeSet::new(),
             listings: BTreeSet::new(),
             series: BTreeSet::new(),
             excluded: BTreeMap::new(),
@@ -257,6 +261,7 @@ impl PricingSnapshot {
             cut: view.cut_u64(),
             books: Arc::default(),
             changed: BTreeMap::new(),
+            changed_drivers: BTreeSet::new(),
             listings: BTreeSet::new(),
             series: BTreeSet::new(),
             excluded: BTreeMap::new(),
@@ -378,6 +383,7 @@ pub struct Projector {
     readers: BTreeMap<Key, BTreeSet<Name>>,
     claims: Arc<BTreeMap<Name, Arc<ClaimTerms>>>,
     drivers: Arc<Drivers>,
+    changed_drivers: BTreeSet<Name>,
     solicited: BTreeMap<Name, Result<Arc<Resolution>, String>>,
     depth: view::liquidity::DepthIndex,
     pools: Vec<(String, String, Key, exact::num::Q, exact::num::Q)>,
@@ -440,7 +446,7 @@ impl Projector {
             .collect();
         invalid.extend(exposed.iter().cloned());
         let acting: BTreeSet<&str> = bankroll.pools.iter().map(|p| p.origin.as_str()).collect();
-        let Self { books, index, changed, excluded, excluded_counts, readers, by_origin, drivers, term_cache, .. } = self;
+        let Self { books, index, changed, changed_drivers, excluded, excluded_counts, readers, by_origin, drivers, term_cache, .. } = self;
         let books = Arc::make_mut(books);
         let index = Arc::make_mut(index);
         let drivers = Arc::make_mut(drivers);
@@ -448,7 +454,8 @@ impl Projector {
         let mut resolver = view.listing_resolver();
         for name in invalid {
             // A book at an origin the desk does not trade is observation's driver.
-            drivers.remove(&name);
+            let had_driver = drivers.remove(&name);
+            let mut has_driver = false;
             if !acting.contains(name.0.as_str()) && !exposed.contains(&name) {
                 let agreement = exact::name::Agreement::of(exact::name::Scoped::of(&name.1 .0, &name.1 .1));
                 if let Some(slot) = view.market.slot(&name.0, &agreement) {
@@ -456,8 +463,12 @@ impl Projector {
                     if cell.book.is_some() || cell.top.is_some() {
                         let listing = view.listing(&agreement).map(Arc::new);
                         drivers.insert(name.clone(), Driver { slot, cell: Arc::new(cell.clone()), listing });
+                        has_driver = true;
                     }
                 }
+            }
+            if had_driver || has_driver {
+                changed_drivers.insert(name.clone());
             }
             let entry = Self::entry(view, &mut resolver, &name, &exposed, &acting, &resolve, books, &bankroll, &utc, term_cache);
             match entry {
@@ -495,6 +506,7 @@ impl Projector {
             cut: view.cut_u64(),
             books: Arc::clone(&self.books),
             changed: std::mem::take(&mut self.changed),
+            changed_drivers: std::mem::take(&mut self.changed_drivers),
             listings: std::mem::take(&mut self.listings),
             series: std::mem::take(&mut self.series),
             excluded,
@@ -849,6 +861,7 @@ impl Projector {
                 Arc::make_mut(&mut self.books).clear();
                 self.index = Arc::default();
                 self.drivers = Arc::default();
+                self.changed_drivers.clear();
                 self.readers.clear();
                 self.by_origin.clear();
                 self.excluded.clear();

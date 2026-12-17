@@ -202,15 +202,33 @@ impl State {
             declarations.clone_from(change.declarations);
             market_keys.extend(declarations.iter().cloned());
             for slot in change.slots {
-                let cell = cut
-                    .view
-                    .cell_at(*slot)
-                    .ok_or("changed slot outside frozen market")?;
-                let key = scoped_key(cell.listing.id());
-                if let Some(users) = self.books.get(&(cell.origin.clone(), key.clone())) {
+                if let Some(cell) = cut.view.cell_at(*slot) {
+                    let key = scoped_key(cell.listing.id());
+                    let name = (cell.origin.clone(), key.clone());
+                    if let Some(users) = self.books.get(&name) {
+                        affected.extend(users.iter().cloned());
+                    }
+                    market_keys.insert(key);
+                } else if let Some(name) = change.menu.changed_slot_names.get(slot) {
+                    if let Some(users) = self.books.get(name) {
+                        affected.extend(users.iter().cloned());
+                    }
+                    market_keys.insert(name.1.clone());
+                } else {
+                    return Err("changed slot outside frozen market".into());
+                }
+            }
+            for name in &change.menu.changed_drivers {
+                if let Some(users) = self.books.get(name) {
                     affected.extend(users.iter().cloned());
                 }
-                market_keys.insert(key);
+                market_keys.insert(name.1.clone());
+            }
+            for name in change.names {
+                if let Some(users) = self.books.get(name) {
+                    affected.extend(users.iter().cloned());
+                }
+                market_keys.insert(name.1.clone());
             }
             for (party, q) in &sources {
                 if party.0 == PUBLISHER {
@@ -941,5 +959,122 @@ pub(super) fn check_replay(
         }
         prior = Some(live.delta.revision);
         last_size = size;
+    }
+}
+
+#[test]
+fn removed_changed_slot_retires_via_delta_name_while_unknown_slot_errors() {
+    use crate::outcome::menu::{MenuDelta, PricingSnapshot};
+    use crate::outcome::observation::plans::{Changes, Revision};
+    use reading::semantic::publication;
+    let empty_fold = view::Folded::default();
+    let snapshot = PricingSnapshot::of_market(&empty_fold).unwrap();
+    let head = Head::new(&exact::num::Q::zero());
+    let lowered = LoweredJointRelation::default();
+    let scoped = Scoped {
+        cut: 0,
+        chain: [0u8; 32],
+        menus: Vec::new(),
+        refusals: BTreeMap::new(),
+        timing: BTreeMap::new(),
+    };
+    let issued = Stamp {
+        wall_ns: 1_000_000_000,
+        monotonic_ns: 1_000_000_000,
+    };
+    let name: Name = ("kalshi".into(), (b"kalshi market".to_vec(), b"EMPTY-BOOK".to_vec()));
+    let removed_slot: usize = 42;
+    let empty_streams = BTreeSet::new();
+    let empty_decls = BTreeSet::new();
+    let empty_names = BTreeSet::new();
+    let semantic = publication::Delta::default();
+    let mut delta = MenuDelta::default();
+    delta.changed_slots.insert(removed_slot);
+    delta.changed_slot_names.insert(removed_slot, name);
+    let changes = Changes {
+        menu: &delta,
+        semantic: &semantic,
+        current: Revision {
+            cut: 1,
+            menu: 2,
+            semantics: 0,
+        },
+        parent_cut: Some(0),
+        parent_semantics: Some(0),
+        names: &empty_names,
+        slots: &delta.changed_slots,
+        streams: &empty_streams,
+        declarations: &empty_decls,
+    };
+    let cut = Cut {
+        lowered: &lowered,
+        scoped: &scoped,
+        view: &snapshot,
+        issued,
+        changes: Some(&changes),
+    };
+    let mut state = State::default();
+    let ok = state.update(
+        &head,
+        &cut,
+        Snapshot {
+            menu_changed: true,
+            listings: Default::default(),
+            active: Arc::default(),
+            touched: BTreeSet::new(),
+            projection: Default::default(),
+            refusals: BTreeMap::new(),
+        },
+        1_000,
+        false,
+        &mut BTreeMap::new(),
+    );
+    if let Err(why) = ok {
+        panic!("removed projected slot named by MenuDelta must not fail: {why}");
+    }
+
+    // Adversarial control: an unmapped slot absent from both snapshot and MenuDelta still errors.
+    let mut bad_delta = MenuDelta::default();
+    bad_delta.changed_slots.insert(removed_slot);
+    let bad_changes = Changes {
+        menu: &bad_delta,
+        semantic: &semantic,
+        current: Revision {
+            cut: 2,
+            menu: 3,
+            semantics: 0,
+        },
+        parent_cut: Some(1),
+        parent_semantics: Some(0),
+        names: &empty_names,
+        slots: &bad_delta.changed_slots,
+        streams: &empty_streams,
+        declarations: &empty_decls,
+    };
+    let bad_cut = Cut {
+        lowered: &lowered,
+        scoped: &scoped,
+        view: &snapshot,
+        issued,
+        changes: Some(&bad_changes),
+    };
+    let err = state.update(
+        &head,
+        &bad_cut,
+        Snapshot {
+            menu_changed: true,
+            listings: Default::default(),
+            active: Arc::default(),
+            touched: BTreeSet::new(),
+            projection: Default::default(),
+            refusals: BTreeMap::new(),
+        },
+        1_000,
+        false,
+        &mut BTreeMap::new(),
+    );
+    match err {
+        Err(why) => assert_eq!(why, "changed slot outside frozen market"),
+        Ok(_) => panic!("unmapped removed slot must still fail"),
     }
 }
