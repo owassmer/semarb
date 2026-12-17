@@ -194,6 +194,10 @@ pub(super) fn land(
         tally.gaps.push((from, to));
         tally.reset_market = true;
         tally.semantic_next = tally.semantic_next.max(to);
+        // The changes of meaning across the crossed receipts were never taken: a publication
+        // priced from covers them.
+        tally.changes.clear();
+        tally.floor = tally.floor.max(to);
         eprintln!(
             "decide live: crossed receipts {from}..{to} to the stores' frontier {frontier} in {:.1}s \
              ({unordered} held outcomes whose last statement the planes did not order)",

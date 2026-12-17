@@ -975,6 +975,9 @@ pub struct LoweredClaim {
     /// The fixing it pays on, where the fold reads one: the published series and the operators
     /// its venue's recorded values reproduce (`observed`). Stated by the fold at lowering.
     pub observation_term: Option<crate::semantic::observed::ReadFixing>,
+    /// What its meaning rests on, by the keys an event of evidence names
+    /// ([`crate::semantic::depends`]). Stated by the fold at lowering.
+    pub depends: crate::semantic::depends::Depends,
 }
 
 /// The joint resolutions a set of claims admits, and what establishes it. Certified authorities
@@ -2826,6 +2829,7 @@ impl CredalEGraph {
                             programs: alternatives.iter().map(|a| a.program.clone()).collect(),
                             reading,
                             observation_term: None,
+                            depends: Default::default(),
                         });
                     }
                     HyperEdgeKind::ResolutionFactor {

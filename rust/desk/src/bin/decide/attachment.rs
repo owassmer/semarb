@@ -331,9 +331,9 @@ impl Storage {
         tally.heads = Some(root.heads);
         tally.reset_market = true;
         tally.semantic_next = root.semantic_next;
-        // No tick before the root's cut was taken here: a publication priced from covers them.
-        tally.ticks.clear();
-        tally.ticks_floor = source.cut;
+        // No change before the root's cut was taken here: a publication priced from covers them.
+        tally.changes.clear();
+        tally.floor = source.cut;
         tally.prediction = prediction;
         // Market reads after the root are not replayed. Only when the cells
         // have moved past it do the observations that spanned it stop.

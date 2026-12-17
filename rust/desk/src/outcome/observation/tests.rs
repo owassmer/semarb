@@ -1527,6 +1527,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
             program: Program::new(bin_graph),
         },
         observation_term: None,
+        depends: Default::default(),
     };
     let bin_regions = evaluate_claim_regions(&bin_claim)
         .expect("eval binary")
@@ -1582,6 +1583,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
             program: Program::new(range_graph),
         },
         observation_term: None,
+        depends: Default::default(),
     };
     let range_regions = evaluate_claim_regions(&range_claim)
         .expect("eval range")

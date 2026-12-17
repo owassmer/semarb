@@ -21,6 +21,7 @@ use crate::semantic::egraph::{
     LoweredJointRelation, LoweredReading, LoweredWall, NormativeOutcome, Unlowered, WallAuthority,
 };
 use crate::semantic::graph::ByteSpan;
+use crate::semantic::depends::Depends;
 use crate::semantic::live::{DecisionCensus, SystemOne};
 use crate::semantic::observed::{ReadFixing, TickWatch};
 
@@ -66,7 +67,9 @@ encoded_record!(LoweredClaim {
     programs,
     reading,
     observation_term,
+    depends,
 });
+encoded_record!(Depends { family, pool, construction, ancestors, sources, tick_zero, ambiguous });
 encoded_record!(JointFactor { declared_by, claims, observation, allowed, authorities });
 encoded_record!(LoweredWall { clause, edge, coords, predicate, authority });
 encoded_choice!(Unlowered {
@@ -380,6 +383,9 @@ pub struct Subscriber {
     cursor: SemanticCursor,
     census: DecisionCensus,
     publication: super::publication::Publication,
+    /// The clauses every change taken since the last [`Subscriber::take_changed`] replaced;
+    /// none after a whole snapshot, which replaced everything.
+    changed: Option<BTreeSet<ClauseId>>,
 }
 
 impl Subscriber {
@@ -413,7 +419,14 @@ impl Subscriber {
             cursor: *cursor,
             census: census_of(census)?,
             publication: super::publication::Publication::attach(next, cursor.revision, relation_of(relation, form)?)?,
+            changed: None,
         })
+    }
+
+    /// The clauses the changes taken since the last call replaced, for a holder that mirrors
+    /// this publication; none where a whole snapshot replaced everything since.
+    pub fn take_changed(&mut self) -> Option<BTreeSet<ClauseId>> {
+        self.changed.replace(BTreeSet::new())
     }
 
     pub fn advance(
@@ -437,6 +450,9 @@ impl Subscriber {
             return Err("conflicting census at the same receipt".into());
         }
         self.publication.advance(from.next, next, to.revision, &scope, relation_of(replaced, form)?)?;
+        if let Some(changed) = &mut self.changed {
+            changed.extend(scope);
+        }
         self.census = census;
         self.cursor = *to;
         Ok(())

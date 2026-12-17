@@ -53,6 +53,7 @@ use exact::num::{Cmp, Int, Mag, PosMag, PosQ, Q, Sign};
 use exact::schema::ParamValue;
 use exact::unit::{Denominator, Dimension};
 use sha2::{Digest, Sha256};
+use super::depends::Depends;
 use view::{Event, Listing, PayoutFix, SourceResolution, View};
 
 use crate::align::tokens;
@@ -567,6 +568,34 @@ fn intern(
     let name = *names.entry(name).or_insert(next);
     let next = values.len();
     (name, *values.entry(value).or_insert(next))
+}
+
+/// A family's name: the digest of its issuer pool and the categorical terms its listings share
+/// ([`Read::family`]), each length-prefixed.
+fn family_digest(pool: &str, terms: &[Symbol]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(pool.len().to_le_bytes());
+    hasher.update(pool.as_bytes());
+    for term in terms {
+        hasher.update(term.0.len().to_le_bytes());
+        hasher.update(term.0.as_bytes());
+        hasher.update(term.1.len().to_le_bytes());
+        hasher.update(term.1.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+/// The family of the listing `agreement` names, as the fold reads it from what `view` holds now:
+/// its name ([`family_digest`]) and its issuer pool. Read by the fold's own reading of a
+/// declaration, so a holder of a publication names the family exactly as the fold that will
+/// restate it does. None where the fold reads no claim of it.
+pub fn family_of(view: &View, agreement: &exact::name::Agreement) -> Option<([u8; 32], String)> {
+    let (current, _) = crate::outcome::CurrentListing::resolve(view, agreement)?;
+    let mut scope = ScopeIndex::default();
+    match read(view, current.listing(), &mut scope, &mut None, &mut |_, _| (0, 0)) {
+        Ok(read) => Some((family_digest(&read.pool, &read.terms), read.pool)),
+        Err(_) => None,
+    }
 }
 
 /// Read a listing's declaration, its declared parameters and values held under their ids by
@@ -1315,7 +1344,7 @@ struct Taught {
 
 /// The counts carried on a decision. Construction contributions move once
 /// per changed construction in each transition, regardless of its member count.
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct DecisionCensus {
     pub listings: usize,
     pub unread: BTreeMap<String, usize>,
@@ -2291,6 +2320,34 @@ impl SystemOne {
         }
         for claim in &mut lowered.claims {
             claim.observation_term = self.observation_term(&claim.claim);
+            claim.depends = self.depends_of(&claim.claim);
+        }
+    }
+
+    /// What `claim`'s meaning rests on, as this fold holds it ([`Depends`]): its family, pool and
+    /// construction, every agreement it is declared under (its declared parents and the ancestors
+    /// it inherits terms from), every source its reading binds, and whether it reads its issuer's
+    /// programs at tick zero or its group's window from its issuer's identified windows. Each
+    /// moves only where the listing is restated, so a published row states it as the fold does.
+    fn depends_of(&self, claim: &ClaimKey) -> Depends {
+        let Some(listed) = self.listings.get(claim) else {
+            return Depends::default();
+        };
+        let read = &listed.read;
+        let mut ancestors: Vec<view::Key> = read.parents.iter()
+            .map(|(registry, code)| (registry.as_bytes().to_vec(), code.as_bytes().to_vec()))
+            .collect();
+        ancestors.extend(self.hidden.get(claim).into_iter().flat_map(|hidden| hidden.iter().cloned()));
+        ancestors.sort();
+        ancestors.dedup();
+        Depends {
+            family: family_digest(&read.pool, &read.terms),
+            pool: read.pool.clone(),
+            construction: listed.construction.as_ref().clone(),
+            ancestors,
+            sources: read.dependencies.clone(),
+            tick_zero: self.at_tick_zero.contains_key(claim),
+            ambiguous: self.observed.ambiguous_listing(claim),
         }
     }
 

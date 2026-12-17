@@ -1,13 +1,23 @@
 //! Pricing subscribes to the catalog. Only offline reconstruction interprets
 //! the receipt stream. A socket reply is provisional until its exact prefix
 //! matches the independently applied evidence, including sparse tails.
+//!
+//! A valuation prices from the publication it holds ([`Held`]) and never waits for a newer
+//! one: every claim a change of meaning taken after the held publication can move is withheld
+//! from it by name ([`reading::semantic::depends`]), and every other claim publishes the same at
+//! the valuation's cut. A newer publication is asked for in the background and, once paired
+//! with the evidence, replaces the held one.
 
 use desk::catalog::{read_frame, write_frame, Documents};
 use reading::semantic::{
+    depends::{self, Index, Key},
+    egraph::{ClaimKey, ClauseId, LoweredJointRelation},
     live::{DecisionCensus, SystemOne},
+    observed::TickKey,
     publication::Publication,
     wire::Subscriber,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::{
     collections::VecDeque,
     os::unix::net::UnixStream,
@@ -20,45 +30,247 @@ use view::{
     encoding::{decode_all, Encoded, Forms},
 };
 
+/// One change of meaning a receipt carried, by what it can move.
+pub(super) enum Change {
+    /// The keys its events name ([`depends::keys_of`]).
+    Keys(Vec<Key>),
+    /// A publisher tick: what it moves is read against the watch of the publication held
+    /// ([`depends::tick_keys`]).
+    Tick(TickKey),
+}
+
+/// The changes of meaning taken after a cut, each by the cut after its receipt.
+pub(super) type Changes = VecDeque<(u64, Change)>;
+
+impl Change {
+    /// Whether it can move anything the publication whose watch is `watch` states.
+    pub(super) fn moves(&self, watch: &reading::semantic::observed::TickWatch) -> bool {
+        match self {
+            Change::Keys(keys) => !keys.is_empty(),
+            Change::Tick(tick) => watch.matters(tick),
+        }
+    }
+}
+
+/// The publication a valuation prices from: the verified publication through `next`, its
+/// census, and its rows less every claim a change of meaning taken after `next` can move, each
+/// withheld by name. Live and replay hold the same rows for the same publication and changes.
+pub(super) struct Held {
+    next: u64,
+    census: DecisionCensus,
+    index: Index,
+    mirror: Publication,
+    withheld: BTreeSet<ClauseId>,
+    claims: BTreeSet<ClaimKey>,
+    /// Every change through this cut is withheld.
+    applied: u64,
+    revision: u64,
+}
+
+fn keys_after<'a>(census: &DecisionCensus, changes: impl Iterator<Item = &'a (u64, Change)>) -> Vec<Key> {
+    let mut keys = Vec::new();
+    for (_, change) in changes {
+        match change {
+            Change::Keys(named) => keys.extend(named.iter().cloned()),
+            Change::Tick(tick) => depends::tick_keys(&census.watch, tick, &mut keys),
+        }
+    }
+    keys
+}
+
+impl Held {
+    /// Hold `base`, verified through `next`, withholding what every change after it can move.
+    pub(super) fn new(base: &Publication, next: u64, census: DecisionCensus, changes: &Changes) -> Result<Held, String> {
+        let index = Index::of(base.snapshot());
+        let after = changes.iter().filter(|(cut, _)| *cut > next);
+        let (claims, withheld) = index.moved(&keys_after(&census, after));
+        let applied = changes.back().map(|(cut, _)| *cut).filter(|cut| *cut > next).into_iter().fold(next, u64::max);
+        let mirror = Publication::attach(1, 1, depends::without(base.snapshot(), &withheld))?;
+        Ok(Held { next, census, index, mirror, withheld, claims, applied, revision: 1 })
+    }
+
+    /// Hold `base` instead, verified through `next`: the publication this one's base became by
+    /// replacing `changed` (every clause, where none is named).
+    pub(super) fn rebase(
+        &mut self,
+        base: &Publication,
+        changed: Option<BTreeSet<ClauseId>>,
+        next: u64,
+        census: DecisionCensus,
+        changes: &Changes,
+    ) -> Result<(), String> {
+        let Some(mut scope) = changed else {
+            *self = Held::new(base, next, census, changes)?;
+            return Ok(());
+        };
+        let index = Index::of(base.snapshot());
+        let after = changes.iter().filter(|(cut, _)| *cut > next);
+        let (claims, withheld) = index.moved(&keys_after(&census, after));
+        scope.extend(self.withheld.iter().cloned());
+        scope.extend(withheld.iter().cloned());
+        if !scope.is_empty() {
+            let replaced = depends::without(&base.project(&scope), &withheld);
+            let to = self.revision.checked_add(1).ok_or("held revision overflow")?;
+            if let Err(why) = self.mirror.advance(self.revision, to, to, &scope, replaced) {
+                // A mirror that cannot take the change exactly is built again whole.
+                eprintln!("decide: held publication rebuilt whole: {why}");
+                *self = Held::new(base, next, census, changes)?;
+                return Ok(());
+            }
+            self.revision = to;
+        }
+        self.applied = changes.back().map(|(cut, _)| *cut).filter(|cut| *cut > next).into_iter().fold(next, u64::max);
+        self.next = next;
+        self.census = census;
+        self.index = index;
+        self.withheld = withheld;
+        self.claims = claims;
+        Ok(())
+    }
+
+    /// Withhold what every change taken since the last call can move.
+    pub(super) fn withhold(&mut self, changes: &Changes) -> Result<(), String> {
+        let from = self.applied.max(self.next);
+        let fresh = changes.iter().filter(|(cut, _)| *cut > from);
+        let keys = keys_after(&self.census, fresh);
+        if let Some(&(last, _)) = changes.back() {
+            self.applied = self.applied.max(last);
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let (claims, clauses) = self.index.moved(&keys);
+        let more: BTreeSet<ClauseId> = clauses.difference(&self.withheld).cloned().collect();
+        self.claims.extend(claims);
+        if more.is_empty() {
+            return Ok(());
+        }
+        let to = self.revision.checked_add(1).ok_or("held revision overflow")?;
+        self.mirror.advance(self.revision, to, to, &more, LoweredJointRelation::default())?;
+        self.revision = to;
+        self.withheld.extend(more);
+        Ok(())
+    }
+
+    /// The receipt the held publication is next to take.
+    pub(super) fn next(&self) -> u64 {
+        self.next
+    }
+
+    /// The watch of the held publication's search ([`reading::semantic::observed::TickWatch`]).
+    pub(super) fn watch(&self) -> &reading::semantic::observed::TickWatch {
+        &self.census.watch
+    }
+
+    /// Every claim of the held publication withheld.
+    #[cfg(test)]
+    pub(super) fn withheld_set(&self) -> &BTreeSet<ClaimKey> {
+        &self.claims
+    }
+
+    /// How many claims of the held publication are withheld.
+    pub(super) fn withheld_claims(&self) -> usize {
+        self.claims.len()
+    }
+}
+
 pub(super) enum Meaning {
     Reconstruct {
         reader: Box<SystemOne>,
         projection: Option<Box<Publication>>,
+        /// Unpinned, a valuation prices from the reader's own publication at its cut.
+        held: Option<Box<Held>>,
+        /// Replay: the reader's publication at each receipt a recorded valuation priced from,
+        /// and the one the next valuation reads.
+        pinned: BTreeMap<u64, Box<Held>>,
+        selected: Option<u64>,
     },
     Catalog(Box<Subscription>),
 }
 
 impl Meaning {
-    /// A valuation asking for a proof fixes its ledger cut until it knows
-    /// the actual reply frontier. Then join exactly through that frontier.
-    /// A proof behind the current cut still has to pass Subscription::ready.
+    /// A valuation never holds its ledger cut for a reply. A reply ahead of the
+    /// fold is paired once the fold reaches its frontier.
     pub(super) fn valuation_limit(&self, cut: u64, published: u64) -> u64 {
         let Self::Catalog(subscription) = self else { return published };
         match &subscription.stage {
-            Stage::Receiving => cut,
             Stage::Pairing(root) => published.min(cut.max(root.cursor().next)),
-            Stage::Detached | Stage::Verified(_) => published,
+            Stage::Detached | Stage::Receiving | Stage::Verified(_) => published,
         }
-    }
-
-    /// Whether a catalog request is in flight and `valuation_limit` is intentionally holding
-    /// the ledger cut until its reply arrives.
-    pub(super) fn awaiting_catalog(&self) -> bool {
-        matches!(self, Self::Catalog(subscription) if matches!(subscription.stage, Stage::Receiving))
-    }
-
-    /// Stop at the first real dependency not covered by the last answer.
-    /// Outstanding replies carry their own bound in valuation_limit.
-    pub(super) fn needs_update(&self, required: u64) -> bool {
-        matches!(self, Self::Catalog(subscription)
-            if matches!(&subscription.stage, Stage::Verified(root) if root.cursor().next < required))
     }
 
     pub(super) fn reconstruct(documents: &Documents, bodies: reading::corpus::Bodies) -> Result<Self, String> {
         Ok(Self::Reconstruct {
             reader: Box::new(documents.reader(bodies)?),
             projection: None,
+            held: None,
+            pinned: BTreeMap::new(),
+            selected: None,
         })
+    }
+
+    /// Replay: hold the reader's publication at `next`, a receipt a recorded valuation priced
+    /// from.
+    pub(super) fn pin(&mut self, next: u64, changes: &Changes) -> Result<(), String> {
+        let Self::Reconstruct { reader, projection, pinned, .. } = self else {
+            return Err("only replay pins a publication".into());
+        };
+        let publication = match projection {
+            Some(publication) => {
+                publication.update(reader)?;
+                publication
+            }
+            None => projection.insert(Box::new(Publication::start(reader)?)),
+        };
+        let held = Held::new(publication, next, reader.decision_census().clone(), changes)?;
+        pinned.insert(next, Box::new(held));
+        Ok(())
+    }
+
+    /// Replay: the next valuation prices from the publication pinned at `next`.
+    pub(super) fn select(&mut self, next: u64) -> Result<(), String> {
+        let Self::Reconstruct { pinned, selected, .. } = self else {
+            return Err("only replay selects a pinned publication".into());
+        };
+        if !pinned.contains_key(&next) {
+            return Err(format!("no publication pinned at {next}"));
+        }
+        *selected = Some(next);
+        Ok(())
+    }
+
+    /// Replay: let go of every pinned publication no valuation reads after `through`
+    /// (`last_use` names each one's last), and say the oldest still held.
+    pub(super) fn release(&mut self, through: u64, last_use: &BTreeMap<u64, u64>) -> Option<u64> {
+        let Self::Reconstruct { pinned, .. } = self else { return None };
+        pinned.retain(|next, _| last_use.get(next).is_some_and(|at| *at > through));
+        pinned.keys().next().copied()
+    }
+
+    /// The publication a valuation at `cut` prices from, less what `changes` after it can move:
+    /// its rows, its census, the receipt it is next to take and how many claims it withholds.
+    pub(super) fn priced(&mut self, cut: u64, changes: &Changes) -> Result<(&Publication, &DecisionCensus, u64, usize), String> {
+        let held = match self {
+            Self::Reconstruct { pinned, selected: Some(next), .. } => pinned.get_mut(next)
+                .map(Box::as_mut)
+                .ok_or("the publication a recorded valuation priced from is not pinned")?,
+            Self::Reconstruct { reader, projection, held, selected: None, .. } => {
+                let publication = match projection {
+                    Some(publication) => {
+                        publication.update(reader)?;
+                        publication
+                    }
+                    None => projection.insert(Box::new(Publication::start(reader)?)),
+                };
+                let fresh = Held::new(publication, cut, reader.decision_census().clone(), changes)?;
+                held.insert(Box::new(fresh))
+            }
+            Self::Catalog(subscription) => subscription.held.as_deref_mut()
+                .ok_or("no verified semantic publication for this evidence")?,
+        };
+        held.withhold(changes)?;
+        let withheld = held.withheld_claims();
+        Ok((&held.mirror, &held.census, held.next, withheld))
     }
 
     pub(super) fn document_pin(&self) -> Option<[u8; 32]> {
@@ -79,26 +291,6 @@ impl Meaning {
 
     pub(super) fn subscribe(tape: &Path) -> Result<Self, String> {
         Ok(Self::Catalog(Box::new(Subscription::open(tape)?)))
-    }
-
-    pub(super) fn read(&mut self, required: u64) -> Result<(&Publication, &DecisionCensus), String> {
-        match self {
-            Self::Reconstruct { reader, projection } => {
-                let publication = match projection {
-                    Some(publication) => {
-                        publication.update(reader)?;
-                        publication
-                    }
-                    None => projection.insert(Box::new(Publication::start(reader)?)),
-                };
-                Ok((publication, reader.decision_census()))
-            }
-            Self::Catalog(subscription) => {
-                let subscriber = subscription.verified(required)
-                    .ok_or("no verified semantic publication for this evidence")?;
-                Ok((subscriber.publication(), subscriber.decision_census()))
-            }
-        }
     }
 }
 
@@ -123,7 +315,14 @@ pub(super) struct Subscription {
     // Nonzero while an in-flight request predates a jump: any reply whose cursor
     // precedes this floor is superseded and discarded rather than paired.
     stale_before: u64,
+    /// The publication valuations price from while a newer one is asked for.
+    pub(super) held: Option<Box<Held>>,
 }
+
+// The most chain witnesses one request in flight keeps. A reply older than the oldest kept is
+// superseded and asked for again from a later receipt.
+// classified(measured_machine): about five minutes of joined ledger steps at the ~29k/s measured on probe-2 (tape 20261217T051931Z), 40 bytes each
+const MOST_WITNESSES: usize = 8 << 20;
 
 impl Subscription {
     fn open(tape: &Path) -> Result<Self, String> {
@@ -172,6 +371,7 @@ impl Subscription {
             stage: Stage::Detached,
             links: VecDeque::new(),
             stale_before: 0,
+            held: None,
         })
     }
 
@@ -180,6 +380,15 @@ impl Subscription {
             self.links.clear();
         }
         self.links.push_back((next, chain));
+        if self.links.len() > MOST_WITNESSES {
+            // The fold ran far past the request in flight: keep the newer half, and let a reply
+            // older than what is kept be superseded rather than paired.
+            let drop = self.links.len() - (MOST_WITNESSES >> 1);
+            self.links.drain(..drop);
+            if let Some(&(first, _)) = self.links.front() {
+                self.stale_before = self.stale_before.max(first);
+            }
+        }
     }
 
     /// Replace the witness table after `decide` jumps across unfollowed receipts. Any in-flight
@@ -216,17 +425,80 @@ impl Subscription {
         }
     }
 
-    /// The verified publication covering `required`: the receipt it is next to take, and its
-    /// census.
-    pub(super) fn verified_census(&self, required: u64) -> Option<(u64, &DecisionCensus)> {
-        self.verified(required).map(|root| (root.cursor().next, root.decision_census()))
+    /// Take a reply that arrived, and pair it with the evidence once the fold covers its
+    /// frontier. True where this call verified a publication through `floor` or later: one a
+    /// valuation can price from.
+    pub(super) fn poll(&mut self, covered: u64, floor: u64) -> Result<bool, String> {
+        if matches!(self.stage, Stage::Receiving) {
+            match self.response.try_recv() {
+                Ok(snapshot) => self.stage = Stage::Pairing(snapshot),
+                Err(TryRecvError::Empty) => return Ok(false),
+                Err(TryRecvError::Disconnected) => return Err("semantic reader stopped".into()),
+            }
+        }
+        if let Stage::Pairing(root) = &self.stage {
+            if root.cursor().next > covered {
+                return Ok(false);
+            }
+        }
+        match std::mem::replace(&mut self.stage, Stage::Detached) {
+            Stage::Pairing(root) if root.cursor().next < self.stale_before => {
+                // Superseded by a jump, or by witnesses dropped while it was in flight.
+                self.stale_before = 0;
+                Ok(false)
+            }
+            Stage::Pairing(root) => {
+                self.stale_before = 0;
+                if !self.pair(root.cursor())? {
+                    return Err("catalog prefix predates requested witness".into());
+                }
+                self.retain_latest();
+                let fresh = root.cursor().next >= floor;
+                self.stage = Stage::Verified(root);
+                Ok(fresh)
+            }
+            stage @ (Stage::Detached | Stage::Receiving | Stage::Verified(_)) => {
+                self.stage = stage;
+                Ok(false)
+            }
+        }
     }
 
-    fn verified(&self, required: u64) -> Option<&Subscriber> {
-        match &self.stage {
-            Stage::Verified(root) if root.cursor().next >= required => Some(root),
-            Stage::Detached | Stage::Receiving | Stage::Pairing(_) | Stage::Verified(_) => None,
+    /// Whether no request is in flight or waiting to be paired.
+    pub(super) fn idle(&self) -> bool {
+        matches!(self.stage, Stage::Detached | Stage::Verified(_))
+    }
+
+    /// The verified publication, for the holder to take before it continues a request, and
+    /// what the holder holds.
+    pub(super) fn verified_mut(&mut self) -> Option<(&mut Subscriber, &mut Option<Box<Held>>)> {
+        match &mut self.stage {
+            Stage::Verified(root) => Some((root, &mut self.held)),
+            Stage::Detached | Stage::Receiving | Stage::Pairing(_) => None,
         }
+    }
+
+    /// Ask for a publication through at least `at_least`, continuing from the verified one.
+    /// A reply covers at least `at_least`, so only the last witness at or before it, and every
+    /// one after, can pair it.
+    pub(super) fn request(&mut self, at_least: u64) -> Result<(), String> {
+        let prior = match std::mem::replace(&mut self.stage, Stage::Detached) {
+            Stage::Verified(root) => Some(root),
+            Stage::Detached => None,
+            stage @ (Stage::Receiving | Stage::Pairing(_)) => {
+                self.stage = stage;
+                return Err("concurrent semantic requests".into());
+            }
+        };
+        let before = self.links.partition_point(|(next, _)| *next <= at_least);
+        if let Some(keep) = before.checked_sub(1) {
+            self.links.drain(..keep);
+        }
+        let oldest = self.links.front().ok_or("missing catalog chain witness")?.0;
+        let at_least = at_least.max(oldest);
+        self.request.try_send((at_least, prior)).map_err(|_| "semantic reader unavailable")?;
+        self.stage = Stage::Receiving;
+        Ok(())
     }
 
     fn pair(&self, cursor: SemanticCursor) -> Result<bool, String> {
@@ -240,55 +512,6 @@ impl Subscription {
             return Err(format!("catalog disagrees with receipt chain at {}", cursor.next));
         }
         Ok(true)
-    }
-
-    pub(super) fn ready(&mut self, required: u64, covered: u64) -> Result<bool, String> {
-        if matches!(self.stage, Stage::Receiving) {
-            match self.response.try_recv() {
-                Ok(snapshot) => self.stage = Stage::Pairing(snapshot),
-                Err(TryRecvError::Empty) => return Ok(false),
-                Err(TryRecvError::Disconnected) => return Err("semantic reader stopped".into()),
-            }
-        }
-        if let Stage::Pairing(root) = &self.stage {
-            if root.cursor().next > covered {
-                return Ok(false);
-            }
-        }
-        if self.verified(required).is_some() {
-            return Ok(true);
-        }
-        let prior = match std::mem::replace(&mut self.stage, Stage::Detached) {
-            Stage::Pairing(root) if root.cursor().next < self.stale_before => {
-                self.stale_before = 0;
-                None
-            }
-            Stage::Pairing(root) => {
-                self.stale_before = 0;
-                if !self.pair(root.cursor())? {
-                    return Err("catalog prefix predates requested witness".into());
-                }
-                self.retain_latest();
-                if root.cursor().next >= required {
-                    self.stage = Stage::Verified(root);
-                    return Ok(true);
-                }
-                // A later change arrived during decode. Reuse the verified
-                // parent for FactorsSince, never for a stale valuation.
-                Some(root)
-            }
-            Stage::Verified(root) => Some(root),
-            Stage::Detached => None,
-            Stage::Receiving => return Err("concurrent semantic requests".into()),
-        };
-        // The publisher can be rebuilding a much older prefix. Wait once
-        // for the needed change and a prefix we can actually pair. Do not
-        // move this target on unrelated market traffic during the request.
-        let oldest = self.links.front().ok_or("missing catalog chain witness")?.0;
-        let at_least = required.max(oldest);
-        self.request.try_send((at_least, prior)).map_err(|_| "semantic reader unavailable")?;
-        self.stage = Stage::Receiving;
-        Ok(false)
     }
 }
 
@@ -348,6 +571,48 @@ fn receive(
     }
 }
 
+/// Each row's bytes, sorted: a relation as a set of rows, whatever order its holder keeps.
+#[cfg(test)]
+fn canonical(relation: &LoweredJointRelation) -> Vec<Vec<Vec<u8>>> {
+    fn rows<T: Encoded>(items: &[T]) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = items.iter().map(|item| {
+            let mut bytes = Vec::new();
+            item.encode(&mut bytes);
+            bytes
+        }).collect();
+        out.sort();
+        out
+    }
+    let mut classes = Vec::new();
+    relation.coordinate_classes.encode(&mut classes);
+    vec![
+        vec![classes], rows(&relation.claims), rows(&relation.factors), rows(&relation.credal_factors),
+        rows(&relation.walls), rows(&relation.credal_walls), rows(&relation.normative_programs),
+        rows(&relation.unlowered),
+    ]
+}
+
+/// Each claim's rows, sorted bytes, with the agreement counts of inferred authorities left out:
+/// a held publication states those as it counted them ([`Held`]).
+#[cfg(test)]
+fn rows_by_claim(relation: &LoweredJointRelation) -> BTreeMap<ClaimKey, Vec<Vec<u8>>> {
+    use reading::semantic::egraph::WallAuthority;
+    let mut out: BTreeMap<ClaimKey, Vec<Vec<u8>>> = BTreeMap::new();
+    for row in &relation.claims {
+        let mut row = row.clone();
+        if let Some(WallAuthority::Inferred { pairs, disagreements, .. }) = &mut row.basis {
+            (*pairs, *disagreements) = (0, 0);
+        }
+        let mut bytes = Vec::new();
+        row.encode(&mut bytes);
+        out.entry(row.claim.clone()).or_default().push(bytes);
+    }
+    for rows in out.values_mut() {
+        rows.sort();
+    }
+    out
+}
+
 /// The ordinary consumer must reject an authentic old projection, issue a
 /// continuation from it and use the paired result for the recorded decision.
 #[cfg(test)]
@@ -368,8 +633,6 @@ pub(super) fn verify_recorded_catalog(
     let mut book = Book::open(tape, desk::tape_bodies(blobs))?;
     let final_cut = tally.cut;
     assert!(tally.semantic_next > 1);
-    // Ask at the opening receipt. The rest of the recorded evidence
-    // overtakes its reply while it is in flight.
     let Meaning::Catalog(subscription) = &mut tally.meaning else {
         return Err("expected a live subscription".into());
     };
@@ -378,15 +641,24 @@ pub(super) fn verify_recorded_catalog(
         return Err("missing first catalog fixture receipt".into());
     };
     book.one.apply_transition(prefix.view(), &first.outcome.events)?;
+    // Holding nothing, ask at the opening receipt. The rest of the recorded evidence overtakes
+    // the reply while it is in flight, and the fold never waits for it.
     subscription.observe(1, first.chain);
-    assert!(!subscription.ready(1, 1)?);
+    assert!(subscription.held.is_none());
+    assert!(!tally.semantics_ready(1)?);
+    let Meaning::Catalog(subscription) = &mut tally.meaning else {
+        return Err("expected a live subscription".into());
+    };
+    assert!(matches!(subscription.stage, Stage::Receiving));
     subscription.observe(latest.0, latest.1);
-    assert_eq!(tally.meaning.valuation_limit(1, final_cut), 1);
+    assert_eq!(tally.meaning.valuation_limit(1, final_cut), final_cut);
     let (mut stream, _) = socket.accept().map_err(|e| e.to_string())?;
     stream.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     catalog_forms().encode(&mut bytes);
     write_frame(&mut stream, &bytes).map_err(|e| e.to_string())?;
+    let mut opening = None;
+    let mut withheld_at_opening = None;
     for through in [1, final_cut] {
         let request = frame::<CatalogRequest>(&mut stream)?;
         assert_eq!(request.at_least(), through);
@@ -399,18 +671,29 @@ pub(super) fn verify_recorded_catalog(
             }
         }
         let reply = book.prepare(&request, through, prefix.chain().ok_or("catalog chain")?)?();
+        if through == 1 {
+            opening = Some(book.one.lowered()?);
+        }
         bytes.clear();
         reply.encode(&mut bytes);
         write_frame(&mut stream, &bytes).map_err(|e| e.to_string())?;
-        let Meaning::Catalog(subscription) = &mut tally.meaning else {
-            return Err("expected a live subscription".into());
-        };
         let until = Instant::now() + Duration::from_secs(10);
-        while matches!(subscription.stage, Stage::Receiving) {
-            assert!(!subscription.ready(tally.semantic_next, through - 1)?);
+        loop {
+            // Until the reply is paired, a valuation prices from what it held before: nothing
+            // at the opening, the opening publication after it.
+            assert_eq!(tally.semantics_ready(through - 1)?, through == final_cut);
+            let Meaning::Catalog(subscription) = &mut tally.meaning else {
+                return Err("expected a live subscription".into());
+            };
+            if !matches!(subscription.stage, Stage::Receiving) {
+                break;
+            }
             assert!(Instant::now() < until, "subscriber failed to decode the recorded reply");
             std::thread::yield_now();
         }
+        let Meaning::Catalog(subscription) = &mut tally.meaning else {
+            return Err("expected a live subscription".into());
+        };
         let Stage::Pairing(candidate) = &subscription.stage else {
             return Err("catalog reply exposed before its prefix".into());
         };
@@ -437,15 +720,35 @@ pub(super) fn verify_recorded_catalog(
         assert!(super::needs_ledger_poll(bound, final_cut + 1, through - 1));
         assert!(!super::needs_ledger_poll(bound, final_cut + 1, through));
         assert!(super::needs_ledger_poll(bound, through, through));
-        assert_eq!(tally.semantics_ready(final_cut)?, through == final_cut);
+        assert!(tally.semantics_ready(final_cut)?);
+        let (meaning, changes) = (&mut tally.meaning, &tally.changes);
+        let (held, _, next, _) = meaning.priced(final_cut, changes)?;
+        assert_eq!(next, through);
+        let priced: BTreeSet<ClaimKey> = held.snapshot().claims.iter().map(|row| row.claim.clone()).collect();
         if through == 1 {
-            assert!(tally.borrow_evidence(None).is_err());
+            let Meaning::Catalog(subscription) = &tally.meaning else {
+                return Err("expected a live subscription".into());
+            };
+            let set = subscription.held.as_ref().ok_or("nothing held")?.withheld_set().clone();
+            assert!(priced.is_disjoint(&set));
+            withheld_at_opening = Some(set);
         }
     }
-    let (projection, census) = tally.meaning.read(tally.semantic_next)?;
+    // The opening publication less what every later change can move: every claim the recording
+    // restates after the opening is withheld, and every other one publishes at the final cut
+    // exactly what it published at the opening.
+    let withheld = withheld_at_opening.ok_or("nothing held at the opening")?;
+    let before = rows_by_claim(opening.as_ref().ok_or("no opening lowering")?);
+    let after = rows_by_claim(&book.one.lowered()?);
+    for (claim, rows) in &before {
+        assert!(withheld.contains(claim) || after.get(claim) == Some(rows),
+            "{claim:?} moved after the opening and was not withheld");
+    }
+    let (meaning, changes) = (&mut tally.meaning, &tally.changes);
+    let (projection, census, next, withheld) = meaning.priced(final_cut, changes)?;
+    assert_eq!((next, withheld), (final_cut, 0));
     assert!(census == book.one.decision_census());
-    assert!(reading::semantic::wire::relation_bytes(projection.snapshot())
-        == reading::semantic::wire::relation_bytes(&book.one.lowered()?));
+    assert!(canonical(projection.snapshot()) == canonical(&book.one.lowered()?));
     assert!(tally.semantics_ready(final_cut)?);
     assert_eq!(tally.meaning.valuation_limit(final_cut, final_cut + 1), final_cut + 1);
     // Challenge the authenticated reply with the same sparse coverage
@@ -511,12 +814,13 @@ mod tests {
             stage: Stage::Detached,
             links: VecDeque::new(),
             stale_before: 0,
+            held: None,
         };
 
         // 1. Before jump: observe 100 and start an in-flight catalog request at 100.
         assert!(!matches!(sub.stage, Stage::Receiving));
         sub.observe(100, [0x10; 32]);
-        assert!(!sub.ready(100, 100).expect("issue pre-jump request"));
+        sub.request(100).expect("issue pre-jump request");
         assert!(matches!(sub.stage, Stage::Receiving));
         assert_eq!(req_rx.try_recv().expect("pre-jump request").0, 100);
 
@@ -527,26 +831,28 @@ mod tests {
         // 3. Stale pre-jump reply at 251 (with its own historical chain) arrives: must NOT fail
         // with "catalog disagrees with receipt chain at 251", must discard and re-request at 1271.
         res_tx.send(snapshot_at(epoch, 251, [0x99; 32])).expect("deliver stale reply");
-        assert!(!sub.ready(1271, 1271).expect("discard stale pre-jump reply"));
+        assert!(!sub.poll(1271, 0).expect("discard stale pre-jump reply"));
+        assert!(sub.idle());
+        sub.request(1271).expect("ask again after the jump");
         let (at_least, prior) = req_rx.try_recv().expect("post-jump request");
         assert_eq!(at_least, 1271);
         assert!(prior.is_none(), "discarded pre-jump reply must not become a verified parent");
 
         // 4. Adversarial: a reply at 1271 with a forged chain MUST still fail closed.
         res_tx.send(snapshot_at(epoch, 1271, [0xFF; 32])).expect("deliver forged reply");
-        let forged = sub.ready(1271, 1271).expect_err("forged post-jump chain must fail");
+        let forged = sub.poll(1271, 0).expect_err("forged post-jump chain must fail");
         assert!(forged == "catalog disagrees with receipt chain at 1271", "unexpected: {forged}");
 
         // 5. Re-issue after resetting to Detached and deliver an authentic post-jump reply: succeeds.
-        assert!(!sub.ready(1271, 1271).expect("re-issue after forged rejection"));
+        sub.request(1271).expect("re-issue after forged rejection");
         assert_eq!(req_rx.try_recv().expect("re-issued request").0, 1271);
         res_tx.send(snapshot_at(epoch, 1271, [0x21; 32])).expect("deliver valid post-jump reply");
-        assert!(sub.ready(1271, 1271).expect("authentic post-jump reply verifies"));
+        assert!(sub.poll(1271, 0).expect("authentic post-jump reply verifies"));
         assert!(!matches!(sub.stage, Stage::Receiving));
 
         // 6. Adversarial: without a jump (stale_before == 0), a reply predating links[0] fails closed.
         sub.stage = Stage::Pairing(snapshot_at(epoch, 1100, [0x15; 32]));
-        let predates = sub.ready(1271, 1271).expect_err("unexplained old prefix must fail");
+        let predates = sub.poll(1271, 0).expect_err("unexplained old prefix must fail");
         assert!(predates == "catalog prefix predates requested witness", "unexpected: {predates}");
     }
 }

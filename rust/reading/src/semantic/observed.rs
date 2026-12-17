@@ -939,12 +939,16 @@ pub fn tick_key(event: &Event) -> Option<TickKey> {
 /// Which ticks can move the search, as it stands: a tick of a series it has not yet tracked, a
 /// tick at a second some window waits on, or a tick at an end second of a group whose windows
 /// lack a series the search tracks. Every other tick only adds a value no window yet reads, and
-/// so changes nothing the search publishes. A watch never misses a tick that moves the search.
+/// so changes nothing the search publishes. A watch never misses a tick that moves the search,
+/// and names the construction of every group a tick it can move is read by.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TickWatch {
     pub known: BTreeSet<(Vec<u8>, String)>,
-    pub waits: BTreeSet<TickKey>,
-    pub lagging: BTreeSet<i64>,
+    /// Each (series, second) some window waits on: the constructions of the groups waiting.
+    pub waits: BTreeMap<TickKey, BTreeSet<Arc<String>>>,
+    /// Each end second of a group whose windows lack a series the search tracks: the
+    /// constructions of those groups.
+    pub lagging: BTreeMap<i64, BTreeSet<Arc<String>>>,
 }
 
 impl TickWatch {
@@ -952,8 +956,8 @@ impl TickWatch {
     pub fn matters(&self, key: &TickKey) -> bool {
         let (publisher, id, ms) = key;
         !self.known.contains(&(publisher.clone(), id.clone()))
-            || self.waits.contains(key)
-            || self.lagging.contains(ms)
+            || self.waits.contains_key(key)
+            || self.lagging.contains_key(ms)
     }
 }
 
@@ -1045,19 +1049,33 @@ impl Observed {
             .flat_map(|(id, publishers)| publishers.iter().map(move |p| (p.clone(), id.clone())))
             .collect();
         let waits = self.waiting.iter()
-            .flat_map(|(series, times)| times.keys().map(move |ms| {
-                (series.publisher.clone(), series.id.clone(), *ms)
+            .flat_map(|(series, times)| times.iter().map(move |(ms, keys)| {
+                let constructions = keys.iter().map(|key| Arc::clone(&key.0)).collect();
+                ((series.publisher.clone(), series.id.clone(), *ms), constructions)
             }))
             .collect();
         let lagging = self.by_endpoint.iter()
-            .filter(|(_, keys)| keys.iter().any(|key| {
-                self.groups.get(key).and_then(|g| g.windows.as_ref())
-                    .is_some_and(|windows| windows.series.len() < self.paths.len()
-                        || windows.series.iter().any(|series| !self.paths.contains_key(series)))
-            }))
-            .map(|(ms, _)| *ms)
+            .filter_map(|(ms, keys)| {
+                let constructions: BTreeSet<Arc<String>> = keys.iter()
+                    .filter(|key| self.groups.get(*key).and_then(|g| g.windows.as_ref())
+                        .is_some_and(|windows| windows.series.len() < self.paths.len()
+                            || windows.series.iter().any(|series| !self.paths.contains_key(series))))
+                    .map(|key| Arc::clone(&key.0))
+                    .collect();
+                (!constructions.is_empty()).then_some((*ms, constructions))
+            })
             .collect();
         TickWatch { known, waits, lagging }
+    }
+
+    /// Whether `claim`'s group is one of its issuer's ambiguous groups: one whose window is read
+    /// from the windows its issuer's other groups identify, and moves when one of those does.
+    pub(super) fn ambiguous_listing(&self, claim: &ClaimKey) -> bool {
+        let Some(stated) = self.listings.get(claim) else { return false };
+        let key = stated.group_key();
+        self.groups.get(key).is_some_and(|group| {
+            self.ambiguous.get(&group.pool).is_some_and(|keys| keys.contains(key))
+        })
     }
 
     fn register_document(&mut self, doc: &Arc<super::native::DocumentProposals>) {

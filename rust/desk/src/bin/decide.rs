@@ -88,7 +88,7 @@ mod pulse;
 mod reaction;
 #[path = "decide/semantics.rs"]
 mod semantics;
-use semantics::Meaning;
+use semantics::{Change, Changes, Meaning};
 
 /// Match `capture`'s multi-threaded allocator so `decide live`'s 3 threads (Ring-Tip, Decider,
 /// Tally) free across threads without glibc arena retention (~40% lower RSS on live tapes).
@@ -651,6 +651,8 @@ struct EvidenceRef<'a> {
     cut: u64,
     gaps: &'a [(u64, u64)],
     semantic_next: u64,
+    /// The receipt the publication priced from is next to take.
+    semantic_publication: u64,
     seed_digest: Option<[u8; 32]>,
     lowered: &'a Arc<LoweredJointRelation>,
     semantic_delta: &'a Delta,
@@ -679,6 +681,7 @@ impl Evidence {
             gaps: &self.gaps,
             heads: self.heads,
             semantic_next: self.semantic_next,
+            semantic_publication: self.semantic_publication,
             seed_digest: self.seed_digest,
             lowered: &self.lowered,
             semantic_delta: &self.semantic_delta,
@@ -1061,6 +1064,7 @@ fn prepare_at(
         "gaps": evidence.gaps,
         "counts": hex(&evidence.digest),
         "semantic_next": evidence.semantic_next,
+        "semantic_publication": evidence.semantic_publication,
         "seed": evidence.seed_digest.map(|d| hex(&d)),
     });
     if let Some(heads) = evidence.heads {
@@ -1852,6 +1856,8 @@ struct Evidence {
     /// Ring ranges recovered from durable history, without dropping their evidence.
     gaps: Vec<(u64, u64)>,
     semantic_next: u64,
+    /// The receipt the publication priced from is next to take.
+    semantic_publication: u64,
     seed_digest: Option<[u8; 32]>,
     lowered: Arc<LoweredJointRelation>,
     semantic_delta: Arc<Delta>,
@@ -1893,15 +1899,12 @@ struct Tally {
     policy_run: Option<(u64, u64)>,
     meaning: Meaning,
     semantic_next: u64,
-    /// Each publisher tick taken since the publication priced from, by the cut after it: a tick
-    /// moves the catalog's search only where its watch says so ([`TickWatch`]), and then a
-    /// valuation waits for a publication that covers it. Ticks change no other meaning.
-    ///
-    /// [`TickWatch`]: reading::semantic::observed::TickWatch
-    ticks: std::collections::VecDeque<(u64, reading::semantic::observed::TickKey)>,
-    /// The cut before which this process took no tick (it attached there): a publication
-    /// priced from covers it.
-    ticks_floor: u64,
+    /// Each change of meaning taken after the publication priced from, by the cut after its
+    /// receipt: what it can move is withheld from that publication ([`semantics::Held`]).
+    changes: Changes,
+    /// The cut before which this process took no change (it attached or landed there): a
+    /// publication priced from covers it.
+    floor: u64,
     prediction: prediction::State,
     last_fill_evidence: Arc<FillEvidence>,
     sleeves: SleeveLedger,
@@ -1927,6 +1930,9 @@ impl Tally {
         Self::new(Meaning::Reconstruct {
             reader: Box::new(reading::semantic::native::open("decide", bodies, None)?),
             projection: None,
+            held: None,
+            pinned: BTreeMap::new(),
+            selected: None,
         })
     }
 
@@ -1938,8 +1944,8 @@ impl Tally {
             policy_run: None,
             meaning,
             semantic_next: 0,
-            ticks: std::collections::VecDeque::new(),
-            ticks_floor: 0,
+            changes: Changes::new(),
+            floor: 0,
             prediction: prediction::State::new()?,
             last_fill_evidence: Arc::default(),
             sleeves: SleeveLedger::new(),
@@ -2044,9 +2050,19 @@ impl Tally {
         if crossed || step.events.iter().any(|event| semantic_event(view, step.cut, event)) {
             self.semantic_next = self.cut;
         }
-        if let Meaning::Catalog(_) = &self.meaning {
-            for key in step.events.iter().filter_map(reading::semantic::observed::tick_key) {
-                self.ticks.push_back((self.cut, key));
+        if self.cut > self.floor {
+            let mut keys = Vec::new();
+            if crossed {
+                keys.push(reading::semantic::depends::Key::Everything);
+            }
+            for event in &step.events {
+                reading::semantic::depends::keys_of(view, step.cut, event, &mut keys);
+            }
+            if !keys.is_empty() {
+                self.changes.push_back((self.cut, Change::Keys(keys)));
+            }
+            for tick in step.events.iter().filter_map(reading::semantic::observed::tick_key) {
+                self.changes.push_back((self.cut, Change::Tick(tick)));
             }
         }
         Ok(())
@@ -2097,6 +2113,9 @@ impl Tally {
     /// A valuation prices from a verified publication covering every other change of meaning,
     /// and every tick after it that its watch says moves the search. A tick it covers, or one
     /// that moves nothing, holds nothing back.
+    /// Whether a valuation can price now: from the publication held, with what every change
+    /// taken after it can move withheld. A verified reply replaces the held publication; a change
+    /// after it that can move something asks for a newer one. Neither waits.
     fn semantics_ready(&mut self, covered: u64) -> Result<bool, String> {
         if !self.catalog_observed() {
             return Ok(false);
@@ -2104,23 +2123,37 @@ impl Tally {
         let Meaning::Catalog(subscription) = &mut self.meaning else {
             return Ok(true);
         };
-        let mut required = self.semantic_next.max(self.ticks_floor);
-        loop {
-            if !subscription.ready(required, covered)? {
-                return Ok(false);
-            }
-            let (next, census) = subscription.verified_census(required)
-                .ok_or("a ready subscription without its publication")?;
-            self.ticks.retain(|(cut, _)| *cut > next);
-            let moving = self.ticks.iter()
-                .filter(|(_, key)| census.watch.matters(key))
-                .map(|(cut, _)| *cut)
-                .max();
-            match moving {
-                Some(cut) => required = cut,
-                None => return Ok(true),
+        if subscription.poll(covered, self.floor)? {
+            let (root, held) = subscription.verified_mut().ok_or("a verified reply without its publication")?;
+            let next = root.cursor().next;
+            let changed = root.take_changed();
+            let census = root.decision_census().clone();
+            self.changes.retain(|(cut, _)| *cut > next);
+            match held.as_deref_mut() {
+                Some(held) => held.rebase(root.publication(), changed, next, census, &self.changes)?,
+                None => {
+                    *held = Some(Box::new(semantics::Held::new(
+                        root.publication(), next, census, &self.changes,
+                    )?));
+                }
             }
         }
+        if subscription.held.as_ref().is_some_and(|held| held.next() < self.floor) {
+            subscription.held = None;
+        }
+        if subscription.idle() {
+            let after = subscription.held.as_ref().map(|held| held.next()).into_iter().fold(self.floor, u64::max);
+            let wanted = match &subscription.held {
+                Some(held) => self.changes.iter()
+                    .find(|(cut, change)| *cut > after && change.moves(held.watch()))
+                    .map(|(cut, _)| *cut),
+                None => Some(after.max(1)),
+            };
+            if let Some(at_least) = wanted {
+                subscription.request(at_least)?;
+            }
+        }
+        Ok(subscription.held.is_some())
     }
 
 
@@ -2169,9 +2202,12 @@ impl Tally {
         h.finalize().into()
     }
 
-    fn census(census: &reading::semantic::live::DecisionCensus, pin: Option<[u8; 32]>) -> Value {
+    fn census(census: &reading::semantic::live::DecisionCensus, pin: Option<[u8; 32]>, withheld: usize) -> Value {
         json!({
             "document_manifest_sha256": pin.map(|id| hex(&id)),
+            // Claims of the publication priced from that a later change of meaning can move,
+            // each refused by name until a publication covering that change is held.
+            "withheld": withheld,
             "listings": census.listings,
             "unread": census.unread,
             "determinations": census.determinations,
@@ -2200,17 +2236,13 @@ impl Tally {
         let digest = self.digest_with_routes(&routes);
         let before = Instant::now();
         let pin = self.meaning.document_pin();
-        let (publication, census) = self.meaning.read(self.semantic_next)?;
-        // The frontier the evidence states: the last change of meaning, ticks that moved the
-        // search included. Live reads the same as replay: nothing between the publication priced
-        // from and this cut moved the search (`semantics_ready`).
-        let frontier = self.semantic_next.max(census.tick_frontier);
+        let (publication, census, published, withheld) = self.meaning.priced(self.cut, &self.changes)?;
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
             eprintln!("meaning {}", json!({
                 "cut": self.cut, "seconds": before.elapsed().as_secs_f64(), "work": publication.profile(),
             }));
         }
-        let census = Self::census(census, pin);
+        let census = Self::census(census, pin, withheld);
         let lowered = publication.snapshot();
         Ok(EvidenceRef {
             cursor: None,
@@ -2222,7 +2254,8 @@ impl Tally {
             cut: self.cut,
             gaps: &self.gaps,
             heads: self.heads,
-            semantic_next: frontier,
+            semantic_next: self.semantic_next,
+            semantic_publication: published,
             seed_digest: self.seed_digest,
             lowered,
             semantic_delta: publication.delta(),
@@ -2257,9 +2290,8 @@ impl Tally {
         let routes = self.prediction.round_trips();
         let digest = self.digest_with_routes(&routes);
         let pin = self.meaning.document_pin();
-        let (publication, census) = self.meaning.read(self.semantic_next)?;
-        let frontier = self.semantic_next.max(census.tick_frontier);
-        let census = Self::census(census, pin);
+        let (publication, census, published, withheld) = self.meaning.priced(self.cut, &self.changes)?;
+        let census = Self::census(census, pin, withheld);
         let lowered = Arc::clone(publication.snapshot());
         let fills = match live {
             Some((snapshot, reset)) => {
@@ -2276,7 +2308,8 @@ impl Tally {
             cut: self.cut,
             gaps: self.gaps.clone(),
             heads: self.heads,
-            semantic_next: frontier,
+            semantic_next: self.semantic_next,
+            semantic_publication: published,
             seed_digest: self.seed_digest,
             lowered,
             semantic_delta: Arc::clone(publication.delta()),
@@ -3181,12 +3214,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             {
                 Followed::Step(applied) => {
                     tally.step_published(&applied, follower.folded(), follower.heads())?;
-                    // A market burst can carry the raw publisher minutes
-                    // ahead of interpretation. Ask immediately for the first
-                    // missing witness, then join through the reply itself.
-                    if tally.catalog_observed() && tally.meaning.needs_update(tally.semantic_next) {
-                        through = tally.cut;
-                    }
                     chain = applied.chain;
                     wake.pending = true;
                 }
@@ -3233,7 +3260,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         // beats following ([`jump::Landed::beaten_by`]).
         if submitter_idle
             && portfolio.searching.is_none()
-            && !tally.meaning.awaiting_catalog()
             && asked_stores.elapsed() >= jump::ASK_EVERY
         {
             asked_stores = Instant::now();
@@ -3634,6 +3660,8 @@ struct Cited {
     at: u64,
     gaps: Vec<(u64, u64)>,
     semantic_next: u64,
+    /// The receipt the publication it priced from was next to take.
+    semantic_publication: u64,
     counts: String,
     replay_after: Option<usize>,
 }
@@ -3784,6 +3812,11 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
         if semantic_next > at {
             return Err(format!("future semantic evidence at {cut}"));
         }
+        let semantic_publication = evidence.get("semantic_publication").and_then(Value::as_u64)
+            .ok_or_else(|| format!("decision at {cut} names no publication it priced from"))?;
+        if semantic_publication > at {
+            return Err(format!("future semantic publication at {cut}"));
+        }
         if stated.len() < gaps.len() || stated[..gaps.len()] != gaps[..] {
             return Err(format!(
                 "the decision at {cut} states gaps its predecessors' do not begin"
@@ -3809,6 +3842,7 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
                 market: evidence.get("market").cloned(),
                 gaps: stated,
                 semantic_next,
+                semantic_publication,
                 counts: counts.to_owned(),
                 replay_after,
             },
@@ -3851,13 +3885,28 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     for (&key, citation) in &cited {
         last_use.insert(citation.at, key);
     }
-    let mut read: BTreeMap<u64, Evidence> = BTreeMap::new();
+    // Each receipt a recorded valuation's publication was next to take: replay holds the
+    // reader's publication there, and withholds what the changes after it can move. Each is
+    // let go after the last valuation that priced from it.
+    let pins: BTreeSet<u64> = cited.values().map(|citation| citation.semantic_publication).collect();
+    let mut needed: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut pin_use: BTreeMap<u64, u64> = BTreeMap::new();
+    for citation in cited.values() {
+        needed.entry(citation.at).or_default().insert(citation.semantic_publication);
+        let last = pin_use.entry(citation.semantic_publication).or_default();
+        *last = (*last).max(citation.at);
+    }
+    let mut read: BTreeMap<(u64, u64), Evidence> = BTreeMap::new();
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
     let mut fold = Intake::with_blob_store(reader.blob_store());
     let mut compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(reader.blob_store())));
     let mut ledger = Ledger::default();
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     let mut tally = Tally::for_tape(&tape, desk::tape_bodies(reader.blob_store()))?;
+    // No change before the first publication a recorded valuation priced from is read.
+    if let Some(&first) = pins.first() {
+        tally.floor = first;
+    }
     if let Some(expected_seed) = &cited_seed {
         let seed_file = state_path
             .as_ref()
@@ -3895,8 +3944,24 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 Some(replay) => replay.folded(),
                 None => fold.folded(),
             };
+            if pins.contains(&seq) && tally.cut == seq {
+                tally.meaning.pin(seq, &tally.changes)?;
+            }
             if last_use.get(&seq).is_some_and(|key| key.0 > seq || next.is_some()) {
-                read.insert(seq, tally.evidence()?);
+                for &pin in needed.get(&seq).into_iter().flatten() {
+                    if let std::collections::btree_map::Entry::Vacant(slot) = read.entry((seq, pin)) {
+                        tally.meaning.select(pin)?;
+                        slot.insert(tally.evidence()?);
+                    }
+                }
+                // Changes before the oldest publication still to be read from are read by none.
+                if let Some(oldest) = tally.meaning.release(seq, &pin_use) {
+                    tally.changes.retain(|(cut, _)| *cut > oldest);
+                    tally.floor = tally.floor.max(oldest);
+                } else if let Some(&upcoming) = pins.range(seq + 1..).next() {
+                    tally.changes.clear();
+                    tally.floor = tally.floor.max(upcoming);
+                }
             }
             let Some((key, bytes)) = next else { break };
             let cut = &key.0;
@@ -3911,14 +3976,16 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 market,
                 gaps: stated,
                 semantic_next,
+                semantic_publication,
                 counts,
                 replay_after,
             } = citation.ok_or("a decision without its evidence")?;
-            let evidence = read.get(at).ok_or_else(|| {
+            let evidence = read.get(&(*at, *semantic_publication)).ok_or_else(|| {
                 format!("the evidence the decision at {cut} cites was never read")
             })?;
             if evidence.gaps != *stated
                 || evidence.semantic_next != *semantic_next
+                || evidence.semantic_publication != *semantic_publication
                 || hex(&evidence.digest) != *counts
             {
                 return Err(format!(
@@ -3986,7 +4053,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             activations.verify(*cut, key.1, &made.requests)?;
             ledger.note(&made.equity, &made.at_ns);
             if last_use.get(at) == Some(*key) {
-                read.remove(at);
+                read.retain(|(cut, _), _| cut != at);
             }
             checked += 1;
             pending.next();
