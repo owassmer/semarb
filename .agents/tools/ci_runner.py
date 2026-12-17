@@ -2195,10 +2195,10 @@ def in_integration_detail(tip: str) -> dict[str, Any]:
 
 
 def already_in_integration_candidate(job: dict[str, Any]) -> bool:
-    """A branch job asking for a per-commit verdict, without --force."""
+    """A branch job asking for a per-commit verdict, or a pre-gate, without --force."""
     return (
         int(job.get("priority", 1)) >= 1
-        and str(job.get("mode", "fast")) in PER_COMMIT_MODES
+        and str(job.get("mode", "fast")) in (*PER_COMMIT_MODES, PREGATE_MODE)
         and not bool(job.get("force", False))
     )
 

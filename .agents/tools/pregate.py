@@ -30,6 +30,8 @@ INTEGRATION = "integration/one-state"
 WINDOW_S = 3 * 60 * 60
 # The newest branches only: gate-1 has one slot, and a land of any of them supersedes the rest.
 PER_PASS = 3
+# A commit younger than this is left for its own land, which a worker usually sends at once.
+SETTLE_S = 120
 
 
 def git(*args: str) -> subprocess.CompletedProcess[str]:
@@ -50,6 +52,8 @@ def candidates(now: float, submitted: dict[str, str]) -> list[tuple[str, str]]:
         branch, sha, at = fields
         if now - int(at) > WINDOW_S:
             break
+        if now - int(at) < SETTLE_S:
+            continue
         if submitted.get(branch) == sha:
             continue
         if git("merge-base", "--is-ancestor", sha, INTEGRATION).returncode == 0:
