@@ -91,6 +91,7 @@ impl Control {
     }
 }
 
+#[cfg(test)]
 struct Frozen {
     heads: Heads,
     source: SeedSource,
@@ -102,6 +103,7 @@ struct Frozen {
     prediction: prediction::Frozen,
 }
 
+#[cfg(test)]
 impl Frozen {
     fn pin(
         follower: &Follower,
@@ -226,6 +228,136 @@ impl Storage {
         Ok(Some((id, root)))
     }
 
+    /// Stream the live state directly into immutable 64 MiB content-addressed pages
+    /// without cloning `view::Market` or `tally.prediction` (`obs`/`panel`/`fills`/`rewards`)
+    /// onto the heap, eliminating the ~9 GiB background checkpoint RSS spike.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_live(
+        &self,
+        follower: &Follower,
+        tally: &Tally,
+        feed: &market::Feed,
+        ledger: &Ledger,
+        full_observations: bool,
+        empirical: String,
+        issued: Option<IssuanceReceipt>,
+    ) -> Result<Root, String> {
+        let cut = tally.cut;
+        let retained = feed.retain()?;
+        let policy_run = tally
+            .policy_run
+            .ok_or("decision checkpoint outside a policy run")?;
+        if cut == 0
+            || tally.checkpoint.is_some()
+            || follower.view().cut_u64() != cut
+            || policy_run.0 >= cut
+            || policy_run.1 != retained.position().0
+            || tally.prediction.next() != cut
+            || tally.semantic_next > cut
+            || tally.prediction.market_cursor() != Some(retained.position())
+        {
+            return Err("unpaired receipt, market or prediction at decision checkpoint".into());
+        }
+        let heads = follower.heads();
+        if tally.heads != Some(heads) || heads.next() != cut {
+            return Err("decision checkpoint has different publication heads".into());
+        }
+        let source = SeedSource {
+            first_ns: tally.first_ns,
+            through_ns: tally.through_ns,
+            cut,
+            chain: follower.chain().ok_or("unverified ledger prefix")?,
+            market: Some(retained.position()),
+            parent: tally.seed_digest,
+        };
+        let control_data = Control {
+            feed: retained,
+            policy_run,
+            sleeves: tally.sleeves.clone(),
+            gaps: tally.gaps.clone(),
+            opening: ledger
+                .opening
+                .iter()
+                .map(|(k, q)| (k.clone(), format_ratio(q)))
+                .collect(),
+            first_ns: ledger.first_ns.as_ref().map(format_ratio),
+        };
+        let mut control = Writer::new(&self.store);
+        serde_json::to_writer(&mut control, &control_data).map_err(invalid)?;
+        let control = control.finish().map_err(invalid)?;
+        drop(control_data);
+
+        let mut market = Writer::new(&self.store);
+        {
+            let mut bytes = Vec::new();
+            follower.folded().market.encode(&mut bytes);
+            market.write_all(&bytes).map_err(invalid)?;
+        }
+        {
+            let outcomes = follower.view().joint_outcomes()?;
+            let mut bytes = Vec::new();
+            outcomes.encode(&mut bytes);
+            drop(outcomes);
+            market.write_all(&bytes).map_err(invalid)?;
+        }
+        let market = market.finish().map_err(invalid)?;
+
+        let mut prediction = Writer::new(&self.store);
+        tally.prediction.write_checkpoint(&mut prediction)?;
+        let prediction = prediction.finish().map_err(invalid)?;
+
+        Ok(Root {
+            heads,
+            identity: self.identity(full_observations),
+            source,
+            empirical,
+            issued,
+            semantic_next: tally.semantic_next,
+            parent_through_ns: tally.parent_through_ns,
+            control,
+            market,
+            prediction,
+        })
+    }
+
+    fn commit_root(&self, root: Root) -> Result<(), String> {
+        let id = self
+            .store
+            .put(&serde_json::to_vec(&root).map_err(invalid)?)
+            .map_err(invalid)?;
+        let dir = self.store.root();
+        let staging = dir.join("next");
+        let mut out = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&staging)
+            .map_err(invalid)?;
+        out.write_all(&id)
+            .and_then(|()| out.sync_all())
+            .map_err(invalid)?;
+        // Readers pin the old head through verification. Only this off-core
+        // writer can wait for them, never a valuation or an order.
+        let fence = File::open(dir).map_err(invalid)?;
+        fence.lock().map_err(invalid)?;
+        let _old = self.head()?;
+        fs::rename(staging, dir.join("current")).map_err(invalid)?;
+        fence.sync_all().map_err(invalid)?;
+        // Sweep every blob page in the attachment store not referenced by the
+        // new root, reclaiming both superseded roots and any orphaned pages
+        // left behind by a previous OOM or crash-interrupted write.
+        let keep: BTreeSet<String> = root
+            .pages()
+            .copied()
+            .chain([id])
+            .map(|digest| tape::blob::digest_hex(&digest))
+            .collect();
+        reclaim_unreferenced_blobs(dir, &keep).map_err(invalid)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn write(
         &self,
         frozen: Frozen,
@@ -237,8 +369,6 @@ impl Storage {
         serde_json::to_writer(&mut control, &frozen.control).map_err(invalid)?;
         let control = control.finish().map_err(invalid)?;
         drop(frozen.control);
-        // Serialize and immediately drop each large structure in turn so
-        // peak heap during background checkpointing stays minimal.
         let mut market = Writer::new(&self.store);
         {
             let mut bytes = Vec::new();
@@ -268,30 +398,7 @@ impl Storage {
             market,
             prediction: prediction.finish().map_err(invalid)?,
         };
-        let id = self.store.put(&serde_json::to_vec(&root).map_err(invalid)?).map_err(invalid)?;
-        let dir = self.store.root();
-        let staging = dir.join("next");
-        let mut out = OpenOptions::new().create(true).truncate(true).write(true)
-            .mode(0o600).open(&staging).map_err(invalid)?;
-        out.write_all(&id).and_then(|()| out.sync_all()).map_err(invalid)?;
-        // Readers pin the old head through verification. Only this off-core
-        // writer can wait for them, never a valuation or an order.
-        let fence = File::open(dir).map_err(invalid)?;
-        fence.lock().map_err(invalid)?;
-        let _old = self.head()?;
-        fs::rename(staging, dir.join("current")).map_err(invalid)?;
-        fence.sync_all().map_err(invalid)?;
-        // Sweep every blob page in the attachment store not referenced by the
-        // new root, reclaiming both superseded roots and any orphaned pages
-        // left behind by a previous OOM or crash-interrupted write.
-        let keep: BTreeSet<String> = root
-            .pages()
-            .copied()
-            .chain([id])
-            .map(|digest| tape::blob::digest_hex(&digest))
-            .collect();
-        reclaim_unreferenced_blobs(dir, &keep).map_err(invalid)?;
-        Ok(())
+        self.commit_root(root)
     }
 
     /// decide's own state as its last decision left it: prediction, attribution, policy run and
@@ -461,11 +568,22 @@ impl Attachment {
                 .is_none_or(|since| since.elapsed() >= CHECKPOINT_INTERVAL);
         if due {
             if let Some((seed, issued)) = self.pending.take() {
-                let state = Frozen::pin(follower, tally, feed, ledger)?;
+                let root = self.storage.stage_live(
+                    follower,
+                    tally,
+                    feed,
+                    ledger,
+                    follower.full_observations(),
+                    seed,
+                    Some(issued),
+                )?;
                 let storage = self.storage.clone();
-                let full = follower.full_observations();
-                self.writer = Some(thread::Builder::new().name("desk-checkpoint".into())
-                    .spawn(move || storage.write(state, full, seed, Some(issued))).map_err(invalid)?);
+                self.writer = Some(
+                    thread::Builder::new()
+                        .name("desk-checkpoint".into())
+                        .spawn(move || storage.commit_root(root))
+                        .map_err(invalid)?,
+                );
             }
         }
         Ok(())
@@ -671,6 +789,24 @@ pub(super) fn verify_recorded_attachment(
         active.sleeves.observe_receipt(&stage(&cursor, "next", [1; 32]), tally.cut, active.policy_run)?;
     }
     save(pin()?)?;
+    // Zero-clone streaming parity control: `stage_live` + `commit_root` must produce
+    // the exact same Root digest and page digests as `Frozen::pin` + `write`.
+    let (frozen_id, _) = storage.head()?.expect("frozen root");
+    let streamed_root = storage.stage_live(
+        follower,
+        tally,
+        feed,
+        &ledger,
+        follower.full_observations(),
+        seed.digest.clone(),
+        None,
+    )?;
+    storage.commit_root(streamed_root)?;
+    let (streamed_id, _) = storage.head()?.expect("streamed root");
+    assert_eq!(
+        streamed_id, frozen_id,
+        "zero-clone stage_live must produce byte-identical Root and page digests"
+    );
     // Orphan-blob reclamation control: stray pages left behind by an OOM-killed
     // prior write must be removed on the next committed attachment while every
     // referenced page survives.

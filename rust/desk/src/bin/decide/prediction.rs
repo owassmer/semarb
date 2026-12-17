@@ -13,8 +13,10 @@ pub struct State {
     market: Option<(u64, u64)>,
 }
 
+#[cfg(test)]
 pub struct Frozen(State);
 
+#[cfg(test)]
 impl Frozen {
     pub fn write_checkpoint(&self, writer: impl Write) -> Result<(), String> {
         self.0.write_checkpoint(writer)
@@ -173,6 +175,7 @@ impl State {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn freeze(&self) -> Frozen {
         Frozen(Self {
             obs: self.obs.clone(),
