@@ -19,6 +19,7 @@
 mod ast_audit;
 mod formal;
 mod test_cache;
+mod test_inputs;
 mod test_reach;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -2334,7 +2335,17 @@ fn run_test_lane(
     // test, from each test's reach, a release gate binary by binary. The record never fails a gate:
     // where it cannot be read or kept, every test runs.
     let t_inputs = Instant::now();
-    let cache = match test_cache::TestCache::from_env(&paths.repo_root, gate_build == GateBuild::Land) {
+    // A land gate traces what each test reads (test_inputs.rs) where the runner asks it to
+    // (`SEMARB_XTASK_TRACE_INPUTS=1`) and strace is installed. strace stops a process at each file
+    // call, which a test that bounds its own time can fail by (capture's fold of 320,000 frames
+    // makes 1.9 M of them: 6-13 s untraced, 100 s traced), so it is off until the trace stops
+    // nothing; untraced, a test's key holds every runtime input of the tree.
+    let strace = match (gate_build, env::var("SEMARB_XTASK_TRACE_INPUTS").as_deref()) {
+        (GateBuild::Land, Ok("1")) => find_executable(&paths.path_env, "strace"),
+        (GateBuild::Land, Ok(_) | Err(_)) | (GateBuild::Release, _) => None,
+    };
+    let trace_dir = scratch.join("trace");
+    let cache = match test_cache::TestCache::from_env(&paths.repo_root, gate_build == GateBuild::Land, strace.is_some()) {
         Ok(cache) => cache,
         Err(why) => {
             eprintln!("semarb test cache: off for this gate: {why}");
@@ -2402,7 +2413,27 @@ fn run_test_lane(
             if runs_nothing {
                 return (Ok(String::new()), t.elapsed().as_millis());
             }
-            let mut nextest = Command::new(&paths.cargo_bin);
+            let traced = match (&strace, &planned) {
+                (Some(strace), Planned::Tests(_)) => {
+                    if let Err(err) = fs::create_dir_all(&trace_dir) {
+                        return (Err(format!("failed to create {}: {err}", trace_dir.display())), t.elapsed().as_millis());
+                    }
+                    Some(strace)
+                }
+                (Some(_), Planned::Binaries(_) | Planned::Off) | (None, _) => None,
+            };
+            let mut nextest = match traced {
+                // File and process calls only, filtered in the kernel; every path whole; every
+                // descriptor named by its path; a file per process.
+                Some(strace) => {
+                    let mut cmd = Command::new(strace);
+                    cmd.args(["-f", "--seccomp-bpf", "-qq", "-s", "4096", "-y", "-e", "trace=%file,%process", "-e", "signal=none", "-ff", "-o"])
+                        .arg(trace_dir.join("t"))
+                        .arg(&paths.cargo_bin);
+                    cmd
+                }
+                None => Command::new(&paths.cargo_bin),
+            };
             nextest
                 .current_dir(&paths.rust_dir)
                 .env("PATH", &paths.path_env)
@@ -2517,16 +2548,43 @@ fn run_test_lane(
                 Ok(nx) => nx.as_str(),
                 Err(failure) => failure.as_str(),
             };
+            let read = if cache.traced() {
+                let mut by_path = BTreeMap::new();
+                if let Some(binaries) = listed_json["rust-binaries"].as_object() {
+                    for (binary_id, entry) in binaries {
+                        if let Some(path) = entry["binary-path"].as_str() {
+                            by_path.insert(path.to_owned(), binary_id.clone());
+                        }
+                    }
+                }
+                let mut roots = vec![paths.repo_root.clone()];
+                if let Some(target) = listed_json["rust-build-meta"]["target-directory"].as_str() {
+                    roots.push(PathBuf::from(target));
+                }
+                roots.extend(test_cache::input_roots());
+                let read = test_inputs::read(&trace_dir, &by_path, &roots);
+                // The traces are read once; they are large and the scratch is memory.
+                if let Err(err) = fs::remove_dir_all(&trace_dir) {
+                    eprintln!("semarb test lane: the traces at {} stay: {err}", trace_dir.display());
+                }
+                Some(read)
+            } else {
+                None
+            };
             let recorded = match cache
                 .revalidate_tests(&paths.repo_root, plan)
                 .and_then(|()| head())
-                .and_then(|head| cache.record_tests(plan, output, &head))
-            {
+                .and_then(|head| match &read {
+                    Some(Ok(inputs)) => cache.record_tests(plan, output, &head, Some(inputs)),
+                    Some(Err(why)) => Err(format!("the tests' reads could not be read: {why}")),
+                    None => cache.record_tests(plan, output, &head, None),
+                }) {
                 Ok(recorded) => json!(recorded),
                 Err(why) => json!({ "not_recorded": why }),
             };
             let summary = json!({
                 "per_test": true,
+                "traced": cache.traced(),
                 "tests": plan.tests,
                 "ran": plan.run.values().map(BTreeSet::len).sum::<usize>(),
                 "cached": plan.cached.len(),

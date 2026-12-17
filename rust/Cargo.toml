@@ -189,6 +189,10 @@ inherits = "release"
 opt-level = 0
 incremental = true
 codegen-units = 256
+# Every test binary keeps its symbol table: the land gate finds each test's own function in it.
+# Cargo strips debug information from a binary none of whose units keeps any (`exact` keeps none),
+# and gate-1's linker (mold 1.10.1) strips the symbol table with it.
+strip = "none"
 
 [profile.land.package."*"]
 opt-level = 3

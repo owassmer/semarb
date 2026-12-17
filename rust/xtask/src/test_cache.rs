@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::test_inputs::{self, Access, Inputs};
 use crate::test_reach::Reaches;
 use crate::{run_checked, sha256_bytes, sha256_file};
 
@@ -29,7 +30,14 @@ const INPUT_ENV: [&str; 3] = [
 /// The record, in a directory of its own.
 pub(crate) struct TestCache {
     dir: PathBuf,
+    /// Every runtime input of the tree (see [`inputs_digest`]): a binary's key, and a test's where
+    /// its reads are not traced.
     inputs: String,
+    /// The verifier, the test runner and the runtime input variables: a traced test's key, whose
+    /// record states the inputs it read.
+    global: String,
+    /// Whether the tests' reads are traced (see test_inputs.rs).
+    traced: bool,
     ttl: Duration,
 }
 
@@ -81,7 +89,7 @@ pub(crate) struct TestPlan {
 }
 
 impl TestCache {
-    pub(crate) fn from_env(repo_root: &Path, land: bool) -> Result<Option<TestCache>, String> {
+    pub(crate) fn from_env(repo_root: &Path, land: bool, traced: bool) -> Result<Option<TestCache>, String> {
         let root = if land {
             env::var_os("SEMARB_XTASK_TEST_CACHE")
         } else {
@@ -95,10 +103,13 @@ impl TestCache {
         };
         fs::create_dir_all(&dir)
             .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
-        let inputs = inputs_digest(repo_root)?;
+        // A traced gate keys its tests by what they read, not by the tree.
+        let inputs = if traced { String::new() } else { inputs_digest(repo_root)? };
         Ok(Some(TestCache {
             dir,
             inputs,
+            global: global_digest()?,
+            traced,
             ttl: TTL,
         }))
     }
@@ -108,8 +119,14 @@ impl TestCache {
         TestCache {
             dir: dir.to_path_buf(),
             inputs: inputs.to_owned(),
+            global: inputs.to_owned(),
+            traced: false,
             ttl,
         }
+    }
+
+    pub(crate) fn traced(&self) -> bool {
+        self.traced
     }
 
     pub(crate) fn revalidate(&self, repo_root: &Path, metadata: &Value, plan: &Plan) -> Result<(), String> {
@@ -193,6 +210,7 @@ impl TestCache {
             .ok_or("the binaries metadata names no target directory")?;
         let suites = listing["rust-suites"].as_object().ok_or("the test list has no rust-suites")?;
         let mut executables: BTreeMap<PathBuf, String> = BTreeMap::new();
+        let mut memo = std::collections::HashMap::new();
         let mut plan = TestPlan::default();
         for (binary_id, suite) in suites {
             let entry = &metadata["rust-binaries"][binary_id.as_str()];
@@ -217,18 +235,27 @@ impl TestCache {
                     }
                 };
                 let mut hasher = Sha256::new();
-                hasher.update(b"semarb test verification v1\n");
-                for part in [binary_id.as_str(), test.as_str(), reach.digest.as_str(), context] {
-                    hasher.update(part.len().to_le_bytes());
-                    hasher.update(part.as_bytes());
+                if self.traced {
+                    // What the test reads is in its record, checked at lookup.
+                    hasher.update(b"semarb test verification v2\n");
+                    for part in [binary_id.as_str(), test.as_str(), reach.digest.as_str(), context, self.global.as_str()] {
+                        hasher.update(part.len().to_le_bytes());
+                        hasher.update(part.as_bytes());
+                    }
+                } else {
+                    hasher.update(b"semarb test verification v1\n");
+                    for part in [binary_id.as_str(), test.as_str(), reach.digest.as_str(), context] {
+                        hasher.update(part.len().to_le_bytes());
+                        hasher.update(part.as_bytes());
+                    }
+                    if reach.spawns {
+                        let package = entry["package-id"].as_str().ok_or("no package-id")?;
+                        hasher.update(package_executables(metadata, target_dir, package, &mut executables)?.as_bytes());
+                    }
+                    hasher.update(self.inputs.as_bytes());
                 }
-                if reach.spawns {
-                    let package = entry["package-id"].as_str().ok_or("no package-id")?;
-                    hasher.update(package_executables(metadata, target_dir, package, &mut executables)?.as_bytes());
-                }
-                hasher.update(self.inputs.as_bytes());
                 let key = hex(hasher);
-                match self.lookup_test(&key) {
+                match self.lookup_test(&key, &mut memo) {
                     Ok(Some(head)) => plan.cached.push(CachedTest { binary_id: binary_id.clone(), test: test.clone(), head }),
                     Ok(None) => {
                         runs.insert(test.clone());
@@ -253,8 +280,11 @@ impl TestCache {
 
     /// The inputs are those the plan was made under, and every binary is the one it planned.
     pub(crate) fn revalidate_tests(&self, repo_root: &Path, plan: &TestPlan) -> Result<(), String> {
-        if inputs_digest(repo_root)? != self.inputs {
+        if !self.traced && inputs_digest(repo_root)? != self.inputs {
             return Err("verification inputs changed while testing".into());
+        }
+        if global_digest()? != self.global {
+            return Err("the verifier, the test runner or the runtime input variables changed while testing".into());
         }
         for (binary_id, (path, identity)) in &plan.binaries {
             if file_identity(path)? != *identity {
@@ -266,9 +296,12 @@ impl TestCache {
 
     /// Record each test of the plan that passed in `output`, alone: a test runs in a process of its
     /// own, so a pass stands whatever its neighbours did. Returns how many it recorded.
-    pub(crate) fn record_tests(&self, plan: &TestPlan, output: &str, head: &str) -> Result<usize, String> {
+    /// A traced gate records each test with the inputs its trace shows, digested now; a test the
+    /// trace does not show ran unseen and is not recorded.
+    pub(crate) fn record_tests(&self, plan: &TestPlan, output: &str, head: &str, traced: Option<&Inputs>) -> Result<usize, String> {
         let dir = self.dir.join("tests");
         fs::create_dir_all(&dir).map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
+        let mut memo = std::collections::HashMap::new();
         let mut recorded = 0;
         for (binary_id, tests) in passed_tests_by_binary(output) {
             let Some(planned) = plan.run.get(&binary_id) else { continue };
@@ -277,7 +310,22 @@ impl TestCache {
                     continue;
                 }
                 let Some(key) = plan.keys.get(&(binary_id.clone(), test.clone())) else { continue };
-                let evidence = json!({ "key": key, "binary_id": binary_id, "test": test, "head": head });
+                let read = match (self.traced, traced) {
+                    (false, _) => Value::Null,
+                    (true, Some(inputs)) => match inputs.get(&(binary_id.clone(), test.clone())) {
+                        Some(paths) => {
+                            let mut lines = Vec::new();
+                            for (path, access) in paths {
+                                let digest = test_inputs::digest(path, *access, &mut memo)?;
+                                lines.push(test_inputs::line(path, *access, &digest));
+                            }
+                            Value::Array(lines)
+                        }
+                        None => continue,
+                    },
+                    (true, None) => continue,
+                };
+                let evidence = json!({ "key": key, "binary_id": binary_id, "test": test, "head": head, "inputs": read });
                 let record = json!({ "sha256": sha256_bytes(evidence.to_string().as_bytes()), "evidence": evidence });
                 let path = dir.join(format!("{key}.json"));
                 let staged = dir.join(format!(".{key}.{}.tmp", std::process::id()));
@@ -289,7 +337,7 @@ impl TestCache {
         Ok(recorded)
     }
 
-    fn lookup_test(&self, key: &str) -> Result<Option<String>, String> {
+    fn lookup_test(&self, key: &str, memo: &mut std::collections::HashMap<(PathBuf, Access), String>) -> Result<Option<String>, String> {
         let path = self.dir.join("tests").join(format!("{key}.json"));
         if !path.is_file() || !self.fresh(&path) {
             return Ok(None);
@@ -299,6 +347,19 @@ impl TestCache {
         let evidence = &value["evidence"];
         if evidence["key"] != key || value["sha256"] != sha256_bytes(evidence.to_string().as_bytes()) {
             return Err(format!("{} has a different verification commitment", path.display()));
+        }
+        if self.traced {
+            // The record stands only where every input it read is as it was.
+            let inputs = evidence["inputs"].as_array().ok_or_else(|| format!("{} states no inputs", path.display()))?;
+            for input in inputs {
+                let (Some(file), Some(access), Some(digest)) = (input[0].as_str(), input[1].as_str(), input[2].as_str()) else {
+                    return Err(format!("{} states an input that is no input", path.display()));
+                };
+                let access = Access::parse(access).ok_or_else(|| format!("{} states an unknown access", path.display()))?;
+                if test_inputs::digest(Path::new(file), access, memo)? != digest {
+                    return Ok(None);
+                }
+            }
         }
         match evidence["head"].as_str() {
             Some(head) => Ok(Some(head.to_owned())),
@@ -558,6 +619,29 @@ fn inputs_digest(repo_root: &Path) -> Result<String, String> {
             let root = PathBuf::from(value);
             hasher.update(root.as_os_str().as_encoded_bytes());
             hasher.update(input_tree(&root)?);
+        }
+        hasher.update(b"\n");
+    }
+    Ok(hex(hasher))
+}
+
+/// The directories the runtime input variables name: a traced test's reads under them are inputs.
+pub(crate) fn input_roots() -> Vec<PathBuf> {
+    INPUT_ENV.iter().filter_map(env::var_os).filter(|v| !v.is_empty()).map(PathBuf::from).collect()
+}
+
+/// The verifier, the test runner, and the runtime input variables' names and values.
+fn global_digest() -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    let verifier = env::current_exe().map_err(|err| err.to_string())?;
+    hasher.update(sha256_file(&verifier)?);
+    let nextest = crate::find_executable(&env::var("PATH").map_err(|e| e.to_string())?, "cargo-nextest")
+        .ok_or("missing cargo-nextest")?;
+    hasher.update(sha256_file(Path::new(&nextest))?);
+    for name in INPUT_ENV {
+        hasher.update(name.as_bytes());
+        if let Some(value) = env::var_os(name) {
+            hasher.update(value.as_encoded_bytes());
         }
         hasher.update(b"\n");
     }
