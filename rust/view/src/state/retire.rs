@@ -290,6 +290,32 @@ impl View {
         self.retirement.pinned.insert(key.clone());
     }
 
+    /// Whether calling [`Self::retire_ended`] at `cut` would mutate any persistent retirement or
+    /// names-table state (retire an ended or ready waiting listing, or trigger `compact_names`).
+    pub(super) fn has_pending_retirement(&self, cut: u64) -> bool {
+        if cut <= self.retirement.swept || self.retirement.custody_receipt == Some(cut) {
+            return false;
+        }
+        if self.retirement.ended.first().is_some_and(|(at, _)| *at < cut) {
+            return true;
+        }
+        if !self.retirement.projected
+            && self
+                .retirement
+                .waiting
+                .keys()
+                .any(|origin| self.accounts_stated(origin))
+        {
+            return true;
+        }
+        let held = u64::try_from(self.names.len()).expect("a count fits u64");
+        let live = u64::try_from(self.listings.len()).expect("a count fits u64");
+        let doubled = held / 2 >= self.retirement.names_kept.max(1);
+        let turned_over =
+            self.retirement.retired_since_kept > 0 && self.retirement.retired_since_kept >= live;
+        doubled || turned_over
+    }
+
     /// Retire the listings that ended at receipts before `cut`, once per receipt: each one not
     /// pinned, whose origin is not in custody or whose origin's accounts have stated their first
     /// inventory and histories; the others of an origin in custody wait for that.

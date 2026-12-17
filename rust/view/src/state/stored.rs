@@ -182,6 +182,57 @@ impl Names {
         }
     }
 
+    pub(crate) fn find_name(&self, id: &Scoped) -> Option<Name> {
+        Some(Name {
+            registry: self.find(id.registry())?,
+            code: self.find(id.code())?,
+        })
+    }
+
+    fn find_encoded<T: Encoded>(&self, value: &T, scratch: &mut Vec<u8>) -> Option<u32> {
+        scratch.clear();
+        value.encode(scratch);
+        self.find(scratch)
+    }
+
+    pub(crate) fn find_leg_with(&self, leg: &Leg, scratch: &mut Vec<u8>) -> Option<StoredLeg> {
+        Some(StoredLeg {
+            instrument: self.find_name(leg.instrument.id())?,
+            sign: leg.sign,
+            ratio: self.find_encoded(&leg.ratio, scratch)?,
+        })
+    }
+
+    fn find_value_with(&self, value: &ParamValue, scratch: &mut Vec<u8>) -> Option<Value> {
+        Some(match value {
+            ParamValue::Scalar { value } => Value::Scalar(self.find_encoded(value, scratch)?),
+            ParamValue::Instant { value } => Value::Instant(self.find_encoded(value, scratch)?),
+            ParamValue::Asset { asset } => Value::Asset(self.find_name(asset.id())?),
+            ParamValue::Quantity { quantity } => Value::Quantity(self.find_name(quantity.id())?),
+            ParamValue::Flag { value } => Value::Flag(*value),
+            ParamValue::Legs { items } => {
+                let mut legs = Vec::with_capacity(items.len());
+                for leg in items {
+                    legs.push(self.find_leg_with(leg, scratch)?);
+                }
+                Value::Legs(legs.into_boxed_slice())
+            }
+            ParamValue::Agreement { agreement } => Value::Agreement(self.find_name(agreement.id())?),
+            ParamValue::Source { source } => Value::Source(self.find_name(source.id())?),
+            ParamValue::Inline { source, text } => Value::Inline {
+                source: self.find_name(source.id())?,
+                text: self.find(text.bytes())?,
+            },
+        })
+    }
+
+    pub(crate) fn find_param_with(&self, param: &Param, scratch: &mut Vec<u8>) -> Option<StoredParam> {
+        Some(StoredParam {
+            quantity: self.find_name(param.quantity.id())?,
+            value: self.find_value_with(&param.value, scratch)?,
+        })
+    }
+
     pub(crate) fn param(&self, param: &StoredParam) -> Param {
         Param {
             quantity: Quantity::of(self.scoped(param.quantity)),

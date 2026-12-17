@@ -713,8 +713,6 @@ impl Event {
     /// field, so a field added to a declaration changes its digest without anyone remembering
     /// to include it.
     pub fn declares(&self) -> Option<(Vec<u8>, [u8; 32])> {
-        use crate::encoding::Encoded;
-        use sha2::Digest as _;
         let (kind, id) = match self {
             Event::ListingDeclared { listing, .. } => (b'L', listing.id()),
             Event::AgreementTerms { agreement, .. } => (b'A', agreement.id()),
@@ -748,9 +746,17 @@ impl Event {
             | Event::ForecastIssued { .. } => return None,
         };
         let entity = declaration_key(kind, id);
+        Some((entity, self.declaration_digest()))
+    }
+
+    /// SHA-256 digest of this event's canonical byte encoding, used by [`Self::declares`] and
+    /// unchanged-declaration elision without recomputing [`declaration_key`].
+    pub(crate) fn declaration_digest(&self) -> [u8; 32] {
+        use crate::encoding::Encoded;
+        use sha2::Digest as _;
         let mut said = Vec::new();
         self.encode(&mut said);
-        Some((entity, sha2::Sha256::digest(&said).into()))
+        sha2::Sha256::digest(&said).into()
     }
 }
 

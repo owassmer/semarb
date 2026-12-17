@@ -1237,6 +1237,11 @@ impl Rewards {
         match Program::read_inner(view, &spec, params) {
             Ok(Some(program)) => {
                 self.refused.remove(&key);
+                if matches!(program.period, Period::RecurringLocalDay { until: None, .. }) {
+                    let waiting = self.waiting.entry(program.market.clone()).or_default();
+                    waiting.retain(|(id, _, _)| id != &key);
+                    waiting.push((key.clone(), agreement.clone(), params.to_vec()));
+                }
                 self.state(key, program);
             }
             Ok(None) => {

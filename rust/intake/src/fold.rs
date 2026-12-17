@@ -2214,17 +2214,21 @@ impl Fold {
                                 stats.events += u64::try_from(decoded.len()).expect("len fits u64");
                                 let mut applied_any = false;
                                 let mut numbered = Vec::new();
-                                for (ev, header) in decoded.iter().zip(headers) {
-                                    if keep(ev) && (!self.folded.view.is_custody_only() || self.folded.view.keeps_in_custody(ev)) {
-                                        self.folded.apply_delivery(cut, stamp, ev, delivery.sequenced, delivery.sending_wall_ns);
+                                let mut emitted = Vec::with_capacity(decoded.len());
+                                for (ev, header) in decoded.into_iter().zip(headers) {
+                                    if keep(&ev) && (!self.folded.view.is_custody_only() || self.folded.view.keeps_in_custody(&ev)) {
+                                        if self.folded.view.is_unchanged_declaration(cut, &ev) {
+                                            continue;
+                                        }
+                                        self.folded.apply_delivery(cut, stamp, &ev, delivery.sequenced, delivery.sending_wall_ns);
                                         self.ops.push(Op::Apply {
-                                            event: if header { source_header(ev) } else { ev.clone() },
+                                            event: if header { source_header(&ev) } else { ev.clone() },
                                             sequenced: delivery.sequenced,
                                             sending_wall_ns: delivery.sending_wall_ns,
                                         });
                                         applied_any = true;
-                                        if self.publications && !self.folded.view.is_custody_only() && account.is_empty() && matches!(ev, Event::SourceServed { .. }) && decode_error.is_none() {
-                                            let result=decode_publication(ev,cut,stamp).and_then(|release| {
+                                        if self.publications && !self.folded.view.is_custody_only() && account.is_empty() && matches!(&ev, Event::SourceServed { .. }) && decode_error.is_none() {
+                                            let result=decode_publication(&ev,cut,stamp).and_then(|release| {
                                                 for row in release.observations {
                                                     let row=std::sync::Arc::new(row);
                                                     let recorded=self.folded.view.record_observation(row.clone());
@@ -2242,6 +2246,7 @@ impl Fold {
                                             }
                                         }
                                     }
+                                    emitted.push(ev);
                                 }
                                 for event in &numbered {
                                     if keep(event) && (!self.folded.view.is_custody_only() || self.folded.view.keeps_in_custody(event)) {
@@ -2250,7 +2255,7 @@ impl Fold {
                                     }
                                 }
                                 stats.events+=u64::try_from(numbered.len()).expect("release count");
-                                decoded.extend(numbered);
+                                emitted.extend(numbered);
                                 if compile_accounting {
                                     let compiled = codec::accounting::compile_pending(&self.folded.view);
                                     stats.events +=
@@ -2261,12 +2266,12 @@ impl Fold {
                                             applied_any = true;
                                         }
                                     }
-                                    decoded.extend(compiled);
+                                    emitted.extend(compiled);
                                 }
                                     if !applied_any {
                                         advance(&mut self.folded.view, &mut self.ops, cut, stamp);
                                     }
-                                    events.extend(decoded);
+                                    events.extend(emitted);
                                 }
                                 Err(err) => {
                                     retire_stream_books(&mut self.folded, &mut self.ops, cut, stamp, origin, *stream_id);
@@ -2937,6 +2942,274 @@ mod tests {
             proj_h.view().account_evidence_lineages().is_empty(),
             "take_projected filtering AccountSourceServed must not retain raw bodies in RAM"
         );
+    }
+
+    #[test]
+    fn unchanged_standing_declarations_elide_ops_while_preserving_exact_view_and_mutations() {
+        use view::encoding::Encoded;
+        let page = |title_a: &str, subtitle_b: &str| -> Vec<u8> {
+            serde_json::json!({
+                "cursor": "",
+                "events": [{
+                    "event_ticker": "KXBTCD-26DEC1717",
+                    "series_ticker": "KXBTCD",
+                    "title": title_a,
+                    "sub_title": "Bitcoin price at 5pm EST",
+                    "mutually_exclusive": false,
+                    "markets": [
+                        {
+                            "ticker": "KXBTCD-26DEC1717-T95000",
+                            "event_ticker": "KXBTCD-26DEC1717",
+                            "market_type": "binary",
+                            "title": "Bitcoin above 95000",
+                            "subtitle": "$95,000 or above",
+                            "status": "active",
+                            "open_time": "2026-12-17T00:00:00Z",
+                            "close_time": "2026-12-17T22:00:00Z",
+                            "expiration_time": "2026-12-17T22:05:00Z",
+                            "latest_expiration_time": "2026-12-17T22:05:00Z",
+                            "rules_primary": "If the CF Benchmarks Bitcoin Real Time Index is at or above 95000, this market resolves to Yes.",
+                            "rules_secondary": "Standard Kalshi crypto settlement rules apply across all contracts in this series.",
+                            "notional_value_dollars": "1.0000",
+                            "price_ranges": [{"start": "0.0000", "end": "1.0000", "step": "0.0100"}]
+                        },
+                        {
+                            "ticker": "KXBTCD-26DEC1717-T96000",
+                            "event_ticker": "KXBTCD-26DEC1717",
+                            "market_type": "binary",
+                            "title": "Bitcoin above 96000",
+                            "subtitle": subtitle_b,
+                            "status": "active",
+                            "open_time": "2026-12-17T00:00:00Z",
+                            "close_time": "2026-12-17T22:00:00Z",
+                            "expiration_time": "2026-12-17T22:05:00Z",
+                            "latest_expiration_time": "2026-12-17T22:05:00Z",
+                            "rules_primary": "If the CF Benchmarks Bitcoin Real Time Index is at or above 96000, this market resolves to Yes.",
+                            "rules_secondary": "Standard Kalshi crypto settlement rules apply across all contracts in this series.",
+                            "notional_value_dollars": "1.0000",
+                            "price_ranges": [{"start": "0.0000", "end": "1.0000", "step": "0.0100"}]
+                        }
+                    ]
+                }]
+            })
+            .to_string()
+            .into_bytes()
+        };
+        let env = |seq: u64, payload: Vec<u8>| Envelope {
+            seq: Seq(seq),
+            stamp: Stamp {
+                wall_ns: 1_797_400_000_000_000_000 + seq * 1_000_000_000,
+                monotonic_ns: 1000 + seq * 1_000_000_000,
+            },
+            record: Record::Frame {
+                stream_id: 1,
+                origin: "kalshi".to_owned(),
+                channel: "rest/events_open".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 200,
+                payload,
+            },
+        };
+        let encode_view = |v: &view::View| {
+            let mut out = Vec::new();
+            v.encode(&mut out);
+            out
+        };
+        let encode_transition = |t: &view::Transition| {
+            let mut out = Vec::new();
+            t.encode(&mut out);
+            out
+        };
+        let vstamp = |s: Stamp| view::Stamp {
+            wall_ns: s.wall_ns,
+            monotonic_ns: s.monotonic_ns,
+        };
+
+        let mut fold = Fold::declared().expect("checked-in declarations");
+        fold.load_default_venue_terms().expect("venue terms");
+        let codecs = fold.codecs().clone();
+        // Direct-apply reference View that never elides anything.
+        let mut reference = fold.folded.clone();
+
+        let p0 = page("Bitcoin price on Dec 17?", "$96,000 or above");
+        let e0 = env(1, p0.clone());
+        let out0 = fold.take(&e0);
+        assert!(out0.decode_error.is_none());
+        let apply_count_0 = out0
+            .transition
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::Apply { .. }))
+            .count();
+        assert_eq!(apply_count_0, 3, "initial page must emit 1 event + 2 market Op::Apply ops");
+        let bytes_0 = encode_transition(&out0.transition).len();
+        for ev in codecs.decode("kalshi", "rest/events_open", "", 1, &p0).unwrap() {
+            reference.apply(1, vstamp(e0.stamp), &ev);
+        }
+        assert_eq!(encode_view(fold.view()), encode_view(&reference.view));
+
+        // Positive control 1a: the first repeat after doubling the names table lets exactly 1 op
+        // run `retire_ended` -> `compact_names` (updating `names_kept`), eliding the other 2 ops
+        // on the same page while matching direct `View::apply` bit-for-bit.
+        let e1 = env(2, p0.clone());
+        let out1 = fold.take(&e1);
+        assert!(out1.decode_error.is_none());
+        let apply_count_1 = out1
+            .transition
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::Apply { .. }))
+            .count();
+        assert_eq!(
+            apply_count_1, 1,
+            "names-table doubling runs compact_names on event 0 and elides the other 2 unchanged ops"
+        );
+        for ev in codecs.decode("kalshi", "rest/events_open", "", 1, &p0).unwrap() {
+            reference.apply(2, vstamp(e1.stamp), &ev);
+        }
+        assert_eq!(encode_view(fold.view()), encode_view(&reference.view));
+
+        // Positive control 1b: steady-state identical page elides 100% of Op::Apply ops (>95% byte
+        // reduction) and preserves exact View bytes.
+        let e1b = env(3, p0.clone());
+        let out1b = fold.take(&e1b);
+        assert!(out1b.decode_error.is_none());
+        let apply_count_1b = out1b
+            .transition
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::Apply { .. }))
+            .count();
+        assert_eq!(apply_count_1b, 0, "steady-state unchanged page must emit 0 Op::Apply ops");
+        assert!(out1b.events.is_empty(), "steady-state unchanged page must emit 0 events");
+        let bytes_1b = encode_transition(&out1b.transition).len();
+        assert!(
+            bytes_1b * 20 < bytes_0,
+            "unchanged transition must shrink >95%: initial={bytes_0}, repeat={bytes_1b}"
+        );
+        for ev in codecs.decode("kalshi", "rest/events_open", "", 1, &p0).unwrap() {
+            reference.apply(3, vstamp(e1b.stamp), &ev);
+        }
+        assert_eq!(encode_view(fold.view()), encode_view(&reference.view));
+
+        // Positive control 2: mutating 1 field of 1 market emits ONLY that 1 market Op::Apply.
+        let p2 = page("Bitcoin price on Dec 17?", "$96,000.00 or above");
+        let e2 = env(4, p2.clone());
+        let out2 = fold.take(&e2);
+        assert!(out2.decode_error.is_none());
+        let apply_ops_2: Vec<_> = out2.transition.events().collect();
+        assert_eq!(apply_ops_2.len(), 1, "only the 1 mutated market may emit Op::Apply");
+        assert!(matches!(
+            apply_ops_2[0],
+            Event::ListingDeclared { listing, .. } if listing.id().code() == b"KXBTCD-26DEC1717-T96000"
+        ));
+        for ev in codecs.decode("kalshi", "rest/events_open", "", 1, &p2).unwrap() {
+            reference.apply(4, vstamp(e2.stamp), &ev);
+        }
+        assert_eq!(encode_view(fold.view()), encode_view(&reference.view));
+
+        // Adversarial control 1: A -> B -> A revert must emit Op::Apply and restore A.
+        let e3 = env(5, p0.clone());
+        let out3 = fold.take(&e3);
+        assert!(out3.decode_error.is_none());
+        assert_eq!(
+            out3.transition.ops.iter().filter(|op| matches!(op, Op::Apply { .. })).count(),
+            1,
+            "reverting A -> B -> A must emit Op::Apply for the reverted market"
+        );
+        for ev in codecs.decode("kalshi", "rest/events_open", "", 1, &p0).unwrap() {
+            reference.apply(5, vstamp(e3.stamp), &ev);
+        }
+        assert_eq!(encode_view(fold.view()), encode_view(&reference.view));
+
+        // Adversarial control 2: pinning a listing via an account event without pinning its parent
+        // agreement must prevent elision until the parent agreement is pinned.
+        let mkt_a = exact::name::Agreement::of(exact::name::Scoped::of(
+            b"kalshi market",
+            b"KXBTCD-26DEC1717-T95000",
+        ));
+        let evt = exact::name::Agreement::of(exact::name::Scoped::of(
+            b"kalshi event",
+            b"KXBTCD-26DEC1717",
+        ));
+        let pin_ev = Event::AccountTerms {
+            replace_scope: false,
+            origin: "kalshi".to_owned(),
+            account: "acct".to_owned(),
+            scope: mkt_a.clone(),
+            params: Vec::new(),
+        };
+        fold.folded.apply(5, vstamp(e3.stamp), &pin_ev);
+        reference.apply(5, vstamp(e3.stamp), &pin_ev);
+        assert!(fold.view().is_pinned(&mkt_a) && !fold.view().is_pinned(&evt));
+        let e4 = env(6, p0.clone());
+        let out4 = fold.take(&e4);
+        assert_eq!(
+            out4.transition.ops.iter().filter(|op| matches!(op, Op::Apply { .. })).count(),
+            1,
+            "pinned listing with unpinned parent must not be elided"
+        );
+        assert!(fold.view().is_pinned(&evt), "applying pinned listing must propagate pin to parent");
+        for ev in codecs.decode("kalshi", "rest/events_open", "", 1, &p0).unwrap() {
+            reference.apply(6, vstamp(e4.stamp), &ev);
+        }
+        assert_eq!(encode_view(fold.view()), encode_view(&reference.view));
+        // Once `evt` is pinned, the next restatement propagates the pin up one more hop to
+        // `evt`'s parent `series` (`AgreementTerms(evt)` -> 1 op), and after that all 3 elide!
+        let series = exact::name::Agreement::of(exact::name::Scoped::of(
+            b"kalshi series",
+            b"KXBTCD",
+        ));
+        assert!(!fold.view().is_pinned(&series));
+        let e5 = env(7, p0.clone());
+        let out5 = fold.take(&e5);
+        assert_eq!(
+            out5.transition.ops.iter().filter(|op| matches!(op, Op::Apply { .. })).count(),
+            1,
+            "pinned event with unpinned series parent must propagate pin to series"
+        );
+        assert!(fold.view().is_pinned(&series), "applying pinned event must pin its parent series");
+        for ev in codecs.decode("kalshi", "rest/events_open", "", 1, &p0).unwrap() {
+            reference.apply(7, vstamp(e5.stamp), &ev);
+        }
+        assert_eq!(encode_view(fold.view()), encode_view(&reference.view));
+        // Now that the full market -> event -> series chain is pinned, restatement elides to 0 ops!
+        let e5b = env(8, p0.clone());
+        let out5b = fold.take(&e5b);
+        assert_eq!(
+            out5b.transition.ops.iter().filter(|op| matches!(op, Op::Apply { .. })).count(),
+            0,
+            "once full parent chain is pinned, unchanged restatement elides to 0 ops"
+        );
+        for ev in codecs.decode("kalshi", "rest/events_open", "", 1, &p0).unwrap() {
+            reference.apply(8, vstamp(e5b.stamp), &ev);
+        }
+        assert_eq!(encode_view(fold.view()), encode_view(&reference.view));
+
+        // Adversarial control 3: a pending retirement queued at < cut must still run at cut
+        // (matching direct View::apply bit-for-bit) while remaining unchanged events on the
+        // same page elide once `retire_ended(cut)` has swept `cut`.
+        let ended_listing = exact::name::Agreement::of(exact::name::Scoped::of(
+            b"public market",
+            b"TEMP-ENDED-1",
+        ));
+        let end_ev = Event::SettlementFinalized { listing: ended_listing.clone() };
+        fold.folded.apply(8, vstamp(e5b.stamp), &end_ev);
+        reference.apply(8, vstamp(e5b.stamp), &end_ev);
+        assert!(!fold.view().is_retired(&ended_listing));
+        let e6 = env(9, p0.clone());
+        let out6 = fold.take(&e6);
+        assert!(fold.view().is_retired(&ended_listing), "pending retirement must still execute at cut 9");
+        assert_eq!(
+            out6.transition.ops.iter().filter(|op| matches!(op, Op::Apply { .. })).count(),
+            1,
+            "only the first event runs retire_ended(9); the other 2 unchanged events on the same page elide"
+        );
+        for ev in codecs.decode("kalshi", "rest/events_open", "", 1, &p0).unwrap() {
+            reference.apply(9, vstamp(e6.stamp), &ev);
+        }
+        assert_eq!(encode_view(fold.view()), encode_view(&reference.view));
     }
 }
 

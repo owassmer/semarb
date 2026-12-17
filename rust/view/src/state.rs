@@ -2471,6 +2471,110 @@ impl View {
         last.and_then(record_cut).is_none_or(|record| record >= cut)
     }
 
+    /// Whether applying `event` at `cut` would leave every persistent field of this view
+    /// unchanged (after advancing `(cut, stamp)`).
+    ///
+    /// Covers standing declarations (`ListingDeclared` and `AgreementTerms`) restated identically
+    /// by periodic whole-set REST crawls: skipping `Op::Apply` for them eliminates redundant
+    /// catalog ring/ops-ledger writes while preserving exact `View::encode()`, `Op::OpenSet`,
+    /// retirement, and pin propagation semantics.
+    pub fn is_unchanged_declaration(&self, cut: u64, event: &Event) -> bool {
+        let (kind, target) = if let Event::ListingDeclared { listing, .. } = event {
+            (b'L', listing)
+        } else if let Event::AgreementTerms { agreement, .. } = event {
+            (b'A', agreement)
+        } else {
+            return false;
+        };
+        if self.has_pending_retirement(cut) {
+            return false;
+        }
+        let entity = crate::event::declaration_key(kind, target.id());
+        let Some(prev_digest) = self.declared.get(&entity) else {
+            return false;
+        };
+        if *prev_digest != event.declaration_digest() {
+            return false;
+        }
+        if self.restates_retired(event) {
+            return true;
+        }
+        let key = scoped_key(target.id());
+        let mut scratch = Vec::new();
+        if let Event::ListingDeclared {
+            listing,
+            constituting_source,
+            params,
+            legs,
+        } = event
+        {
+            let Some(existing) = self.listings.get(&key) else {
+                return false;
+            };
+            if self.names.find_name(constituting_source.id())
+                != Some(existing.constituting_source)
+            {
+                return false;
+            }
+            for p in params {
+                let Some(stored) = self.names.find_param_with(p, &mut scratch) else {
+                    return false;
+                };
+                if !existing.params.contains(&stored) {
+                    return false;
+                }
+            }
+            if !legs.is_empty() {
+                if existing.legs.len() != legs.len() {
+                    return false;
+                }
+                for (expected, incoming) in existing.legs.iter().zip(legs) {
+                    if self.names.find_leg_with(incoming, &mut scratch).as_ref() != Some(expected)
+                    {
+                        return false;
+                    }
+                }
+            }
+            if self.is_pinned(listing) {
+                for p in params {
+                    if let ParamValue::Agreement { agreement } = &p.value {
+                        if !self.is_pinned(agreement) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        if let Event::AgreementTerms { agreement, params } = event {
+            let Some(entry) = self.agreements.get(&key) else {
+                return false;
+            };
+            if entry.records.is_empty() {
+                return false;
+            }
+            for p in params {
+                let Some(stored) = self.names.find_param_with(p, &mut scratch) else {
+                    return false;
+                };
+                if !entry.params.contains(&stored) {
+                    return false;
+                }
+            }
+            if self.is_pinned(agreement) {
+                for p in params {
+                    if let ParamValue::Agreement { agreement: parent } = &p.value {
+                        if !self.is_pinned(parent) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        false
+    }
+
     pub fn record_decision_receipt(&mut self, seq: u64, valuation: u64) {
         self.decision_receipt = Some((seq, valuation));
     }
@@ -2721,12 +2825,12 @@ impl View {
                         let changed = existing.constituting_source != source
                             || stated.iter().any(|p| !existing.params.contains(p))
                             || (!stated_legs.is_empty() && existing.legs != stated_legs);
-                        existing.constituting_source = source;
-                        stored::upsert(&mut existing.params, stated);
-                        if !stated_legs.is_empty() {
-                            existing.legs = stated_legs;
-                        }
                         if changed {
+                            existing.constituting_source = source;
+                            stored::upsert(&mut existing.params, stated);
+                            if !stated_legs.is_empty() {
+                                existing.legs = stated_legs;
+                            }
                             self.depth_events.listing(cut, key.clone());
                             push_unique_record(&mut existing.records, rec_mag);
                         }
@@ -2766,12 +2870,14 @@ impl View {
                 let changed = stated.iter().any(|p| !entry.params.contains(p));
                 // A question revision replaces all coordinates parsed from that
                 // question, including when the new wording omits a precise time.
-                if changed && params.iter().any(|p| p.quantity.id().code() == b"question") {
-                    if let Some(question_time) = question_time {
-                        entry.params.retain(|p| p.quantity.code != question_time);
+                if changed {
+                    if params.iter().any(|p| p.quantity.id().code() == b"question") {
+                        if let Some(question_time) = question_time {
+                            entry.params.retain(|p| p.quantity.code != question_time);
+                        }
                     }
+                    stored::upsert(&mut entry.params, stated);
                 }
-                stored::upsert(&mut entry.params, stated);
                 if changed || entry.records.is_empty() {
                     push_unique_record(&mut entry.records, rec_mag);
                 }

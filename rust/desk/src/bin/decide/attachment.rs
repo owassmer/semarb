@@ -267,7 +267,9 @@ impl Storage {
         fence.lock_shared().map_err(invalid)?;
         let Some((_, root)) = self.head()? else { return Ok(None) };
         let source = root.source;
-        if root.identity != self.identity(full_observations)
+        let expected = self.identity(full_observations);
+        if root.identity.epoch != expected.epoch
+            || root.identity.ledger != expected.ledger
             || source.cut == 0 || source.first_ns > source.through_ns
             || root.semantic_next > source.cut
             || root.parent_through_ns.is_some_and(|at| at >= source.first_ns)
@@ -280,8 +282,14 @@ impl Storage {
         // The confirmation and compact counts can become durable before
         // this writer publishes its root. Never pair a prior full image
         // with a later decision. Recovery verifies the recorded reads.
+        // An in-place release upgrade on the same recording restarts capture
+        // onto a new writer run with a new binary digest (`code`), so a prior
+        // run's attachment cannot be reused and decide re-lands cleanly.
         if source.market.is_some_and(|(run, _)| run != writer) {
             return Ok(None);
+        }
+        if root.identity != expected {
+            return Err(invalid("wrong recording, release, forms, clock or empirical parent"));
         }
         // Custody may have issued decisions after this root. Their custody
         // facts reach the restored state through the catalog and custody
@@ -612,6 +620,41 @@ pub(super) fn verify_recorded_attachment(
     other = storage.clone();
     other.code[0] ^= 1;
     assert!(restore(&other).is_err());
+    // In-place release upgrade on the same recording: capture restarted onto a new writer run
+    // alongside a new `decide` binary digest (`code`), so `restore` cleanly returns `Ok(None)`
+    // instead of crashing `decide`, while a foreign recording (`epoch`) is still rejected.
+    {
+        let live = Follower::attach(ring, Replica::new(blobs.clone())).map_err(invalid)?;
+        let upgraded_writer = live.writer().wrapping_add(1);
+        let mut state = Tally::new(Meaning::subscribe(tape)?)?;
+        let restored = other.restore(
+            ring,
+            upgraded_writer,
+            live.full_observations(),
+            &mut state,
+            Some(&seed),
+            None,
+        )?;
+        assert!(
+            restored.is_none(),
+            "upgraded decide release with a restarted capture writer must fall back to Ok(None)"
+        );
+        let mut wrong_epoch = other.clone();
+        wrong_epoch.epoch[0] ^= 1;
+        assert!(
+            wrong_epoch
+                .restore(
+                    ring,
+                    upgraded_writer,
+                    live.full_observations(),
+                    &mut state,
+                    Some(&seed),
+                    None,
+                )
+                .is_err(),
+            "wrong recording epoch must still error even when capture writer changed"
+        );
+    }
     let (_, root) = storage.head()?.expect("saved root");
     let page = storage.store.path_for(&root.prediction[0]);
     let mut bytes = fs::read(&page).map_err(invalid)?;
