@@ -1329,6 +1329,10 @@ pub struct DecisionCensus {
     pub without_program: usize,
     pub unexplained: usize,
     pub refuted_kinds: usize,
+    /// The cut after the last tick that moved the search.
+    pub tick_frontier: u64,
+    /// The ticks that can move the search from here.
+    pub watch: super::observed::TickWatch,
 }
 
 fn reason_count(counts: &mut BTreeMap<String, usize>, reason: String, add: bool) {
@@ -1674,6 +1678,9 @@ struct Readers {
 /// System One's fold: the hypergraph of every listing's reading, kept current per receipt.
 pub struct SystemOne {
     pub(super) receipts: usize,
+    /// The cut after the last transition whose tick moved the search: what follows it, up to
+    /// any other change, publishes the same.
+    tick_frontier: u64,
     pub(super) declarations: super::egraph::Work,
     pub(super) construction_search: super::egraph::Work,
     pub(super) text_keys: super::egraph::Work,
@@ -2013,6 +2020,7 @@ impl SystemOne {
         Ok(Self {
             version: version.to_owned(),
             receipts: 0,
+            tick_frontier: 0,
             declarations: Default::default(),
             construction_search: Default::default(),
             text_keys: Default::default(),
@@ -2619,7 +2627,9 @@ impl SystemOne {
     ) -> Result<(), String> {
         let view = resolver.view();
         if let Event::StreamTick { .. } = event {
-            self.observed.tick(event);
+            if self.observed.tick(event) {
+                self.tick_frontier = view.cut_u64();
+            }
             return Ok(());
         }
         if let Event::ListingDeclared { listing: target, .. }
@@ -4715,6 +4725,8 @@ impl SystemOne {
         self.decision.constructions = self.constructions.len();
         self.decision.readings = self.reading_kind.len();
         self.decision.determinations = self.decision.trials + self.untried.len();
+        self.decision.tick_frontier = self.tick_frontier;
+        self.decision.watch = self.observed.watch();
         &self.decision
     }
 

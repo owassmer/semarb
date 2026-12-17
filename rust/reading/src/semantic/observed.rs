@@ -881,8 +881,34 @@ impl Group {
 
 /// Only the publisher's own statement for a whole second can update a
 /// fixing. Use the identical test on the decision and interpretation lanes.
-pub fn recognizes_tick(event: &Event) -> bool {
-    tick_value(event).is_some()
+/// A recognized tick by what the search reads of it: the series' publisher, its identifier and
+/// the whole second it states.
+pub type TickKey = (Vec<u8>, String, i64);
+
+/// The tick a search reads from `event`, where it reads one.
+pub fn tick_key(event: &Event) -> Option<TickKey> {
+    tick_value(event).map(|(publisher, id, ms, _)| (publisher.to_vec(), id.to_owned(), ms))
+}
+
+/// Which ticks can move the search, as it stands: a tick of a series it has not yet tracked, a
+/// tick at a second some window waits on, or a tick at an end second of a group whose windows
+/// lack a series the search tracks. Every other tick only adds a value no window yet reads, and
+/// so changes nothing the search publishes. A watch never misses a tick that moves the search.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TickWatch {
+    pub known: BTreeSet<(Vec<u8>, String)>,
+    pub waits: BTreeSet<TickKey>,
+    pub lagging: BTreeSet<i64>,
+}
+
+impl TickWatch {
+    /// Whether the tick `key` can move the search this watch was taken from.
+    pub fn matters(&self, key: &TickKey) -> bool {
+        let (publisher, id, ms) = key;
+        !self.known.contains(&(publisher.clone(), id.clone()))
+            || self.waits.contains(key)
+            || self.lagging.contains(ms)
+    }
 }
 
 /// Values publishers stated for whole seconds, recorded before the tape: each series by its
@@ -925,29 +951,61 @@ impl Observed {
         Ok(())
     }
 
-    /// The first value stated for each second is the one kept.
-    pub fn tick(&mut self, event: &Event) {
-        if let Some((publisher, id, ms, value)) = tick_value(event) {
-            self.record(Series { publisher: publisher.to_vec(), id: id.to_owned() }, ms, value);
+    /// The first value stated for each second is the one kept. Says whether the tick moved the
+    /// search: whether it named a series not yet tracked, or made a group's windows stale.
+    pub fn tick(&mut self, event: &Event) -> bool {
+        match tick_value(event) {
+            Some((publisher, id, ms, value)) => {
+                self.record(Series { publisher: publisher.to_vec(), id: id.to_owned() }, ms, value)
+            }
+            None => false,
         }
     }
 
-    fn record(&mut self, series: Series, ms: i64, value: &Q) {
+    fn record(&mut self, series: Series, ms: i64, value: &Q) -> bool {
+        let mut moved = false;
         let Series { id, publisher } = &series;
         if !self.ids.get(id).is_some_and(|publishers| publishers.contains(publisher)) {
             self.register_series(id, publisher);
+            moved = true;
         }
         for key in self.by_endpoint.get(&ms).into_iter().flatten() {
             if self.groups.get(key).and_then(|g| g.windows.as_ref())
                 .is_some_and(|windows| windows.series.binary_search(&series).is_err())
             {
                 self.stale.insert(key.clone());
+                moved = true;
             }
         }
         if let Some(keys) = self.waiting.get_mut(&series).and_then(|times| times.remove(&ms)) {
             self.stale.extend(keys);
+            moved = true;
         }
         self.paths.entry(series).or_default().keep_first(ms, value);
+        moved
+    }
+
+    /// The ticks that can move the search as it stands ([`TickWatch`]). An end second is watched
+    /// for any series where its group's windows can lack one the search tracks: where they hold
+    /// fewer series than it tracks, or one it does not.
+    pub fn watch(&self) -> TickWatch {
+        let known = self.ids.iter()
+            .flat_map(|(id, publishers)| publishers.iter().map(move |p| (p.clone(), id.clone())))
+            .collect();
+        let waits = self.waiting.iter()
+            .flat_map(|(series, times)| times.keys().map(move |ms| {
+                (series.publisher.clone(), series.id.clone(), *ms)
+            }))
+            .collect();
+        let lagging = self.by_endpoint.iter()
+            .filter(|(_, keys)| keys.iter().any(|key| {
+                self.groups.get(key).and_then(|g| g.windows.as_ref())
+                    .is_some_and(|windows| windows.series.len() < self.paths.len()
+                        || windows.series.iter().any(|series| !self.paths.contains_key(series)))
+            }))
+            .map(|(ms, _)| *ms)
+            .collect();
+        TickWatch { known, waits, lagging }
     }
 
     fn register_document(&mut self, doc: &Arc<super::native::DocumentProposals>) {
@@ -2007,6 +2065,66 @@ mod tests {
                 assert_eq!(x.cmp(y), a.cmp(b));
             }
         }
+    }
+
+    #[test]
+    fn a_watch_names_every_tick_that_moves_the_search_and_passes_the_rest() {
+        let rows: Vec<(String, i64, String)> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/kalshi_relayed_cf_benchmarks_values.json"
+        )).expect("relayed prices");
+        let close = 1_797_228_000_000_i64;
+        let last = close - MS_PER_S;
+        let publisher = b"cf benchmarks".to_vec();
+        let mut observed = Observed::default();
+        let mut moved = 0;
+        let mut passed = 0;
+        // Each tick taken as the fold takes it: the watch taken just before it says it matters
+        // wherever it moves the search.
+        let mut take = |observed: &mut Observed, id: &str, ms: i64, decimal: &str| {
+            let key = (publisher.clone(), id.to_owned(), ms);
+            let watched = observed.watch().matters(&key);
+            let value = crate::quantity::quantity(decimal).expect("printed price");
+            let series = Series { publisher: publisher.clone(), id: id.to_owned() };
+            if observed.record(series, ms, &value) {
+                assert!(watched, "a tick of {id} at {ms} moved the search unwatched");
+                moved += 1;
+            } else if !watched {
+                passed += 1;
+            }
+        };
+        let (brti, others): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(id, _, _)| id == "BRTI");
+        for (id, ms, decimal) in &others {
+            take(&mut observed, id, *ms, decimal);
+        }
+        // A listing that names no series is tried against every series tracked so far.
+        let value = crate::quantity::quantity("47432.19").expect("reported settlement");
+        let claim = ClaimKey { registry: "kalshi".into(), code: "KXBTCD".into() };
+        let key = GroupKey(Arc::new("relayed indices".into()), Arc::from(""));
+        observed.listings.insert(claim.clone(), Stated {
+            pool: "kalshi".into(), construction: key.0.clone(), word_group: key.clone(),
+            instants: vec![("close".into(), view::terms::utc_from_wall_ns(
+                u64::try_from(close).expect("a positive instant") * 1_000_000,
+            ), close)],
+            wholes: BTreeSet::from([60]), percentages: BTreeSet::new(),
+            tokens: Box::default(), doc_addrs: Vec::new(), documents: Vec::new(), attribution: Attribution::NoMatch,
+        });
+        observed.determined(&claim, &value, 2);
+        observed.settle();
+        // A series the search has not tracked arrives: its first tick, its ticks at the group's
+        // end seconds, and the second its window waits on move the search; the rest pass.
+        let held = brti.iter().find(|(_, ms, _)| *ms == last).expect("the last second").clone();
+        for (id, ms, decimal) in brti.iter().filter(|(_, ms, _)| *ms != last) {
+            take(&mut observed, id, *ms, decimal);
+            observed.settle();
+        }
+        take(&mut observed, &held.0, held.1, &held.2);
+        observed.settle();
+        // Known series ticking again at seconds no window waits on and no lagging group ends at.
+        for (id, ms, decimal) in &others {
+            take(&mut observed, id, *ms + 3_600_000, decimal);
+        }
+        assert!(moved > 0, "no tick moved the search");
+        assert!(passed > others.len() / 2, "{passed} ticks passed of {} known", others.len());
     }
 
     #[test]
