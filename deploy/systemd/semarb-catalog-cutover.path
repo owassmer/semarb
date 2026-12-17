@@ -1,0 +1,11 @@
+# The shadow catalog states it has reached the live ring: move the serving catalog onto its build.
+# Placed by the release as /etc/systemd/system/semarb-catalog-cutover.path.
+[Unit]
+Description=SemArb catalog cutover once the shadow catalog is live
+
+[Path]
+PathExists=/data/operating/catalog-next.ready
+Unit=semarb-catalog-cutover.service
+
+[Install]
+WantedBy=multi-user.target

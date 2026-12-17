@@ -57,6 +57,7 @@
     "handoff.py": "deploy/handoff.py",
     "desk_health.py": "deploy/desk_health.py",
     "fetch_secrets.py": "deploy/fetch_secrets.py",
+    "catalog_cutover.py": "deploy/catalog_cutover.py",
     "recorder.py": ".agents/tools/recorder.py",
     "first_contact.sh": "deploy/first_contact.sh"
   },
@@ -137,6 +138,8 @@
           "semarb-checkpoint.service",
           "semarb-custody-checkpoint.service",
           "semarb-catalog.service",
+          "semarb-catalog-shadow.service",
+          "semarb-catalog-cutover.service",
           "semarb-order-audit.service",
           "semarb-desk-health.service",
           "semarb-recorder.service"

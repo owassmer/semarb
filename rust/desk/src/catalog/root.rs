@@ -1,7 +1,8 @@
 //! Content-addressed durable persistence for System One's Meaning root
 //! (`reading::semantic::root`, CONSTITUTION §VIII.1).
 //!
-//! Each root file `<catalog_ops_dir>/meaning/root_<cut:020>.zst` starts with a fixed 232-byte
+//! Each root file `<catalog_ops_dir>/meaning/root_<tag>_<cut:020>.zst` (`tag`: [`Identity::tag`]; a
+//! legacy `root_<cut:020>.zst` still reads) starts with a fixed 232-byte
 //! uncompressed authenticated header followed by a zstd-compressed `reading::semantic::root::write`
 //! payload:
 //!
@@ -56,6 +57,8 @@ const ZSTD_LEVEL: i32 = 3;
 
 // classified(estimated_band): keep 3 newest roots so crash/unflushed-tail fallback always has a prior compatible root within bounded disk
 pub const MAX_KEPT_ROOTS: usize = 3;
+// classified(wire_fact): eight bytes of the identity digest, sixteen hex digits, name a root's build
+const TAG_BYTES: usize = 8;
 
 /// Compatibility tuple binding a Meaning root to the exact semantic build, schema, tape epoch,
 /// and post-witness cut-0 state.
@@ -77,6 +80,18 @@ impl Identity {
             epoch,
             cut0_digest: semantic_root::cut0_digest(fresh),
         }
+    }
+
+    /// What a root's file name says of the build that wrote it: the first [`TAG_BYTES`] bytes of
+    /// SHA-256 over the four fields, in hex. A shadow catalog and the serving one write roots of
+    /// different identities into one directory during a cutover; each prunes only its own.
+    pub fn tag(&self) -> String {
+        let mut hasher = Sha256::new();
+        for part in [&self.code_identity, &self.form, &self.epoch, &self.cut0_digest] {
+            hasher.update(part);
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        hex32(&digest).chars().take(TAG_BYTES + TAG_BYTES).collect()
     }
 }
 
@@ -173,24 +188,39 @@ pub fn hex32(bytes: &[u8; 32]) -> String {
 }
 
 fn parse_root_filename(name: &str) -> Option<u64> {
-    // classified(wire_fact): "root_" filename prefix length
-    const PREFIX_LEN: usize = 5;
     // classified(wire_fact): zero-padded u64 decimal width in root filename
     const DIGITS_LEN: usize = 20;
-    // classified(wire_fact): ".zst" filename suffix length
-    const SUFFIX_LEN: usize = 4;
     // classified(wire_fact): base-10 positional radix
     const DECIMAL_RADIX: u64 = 10;
-    const TOTAL_LEN: usize = PREFIX_LEN + DIGITS_LEN + SUFFIX_LEN;
-    let bytes = name.as_bytes();
-    if bytes.len() != TOTAL_LEN
-        || &bytes[..PREFIX_LEN] != b"root_"
-        || &bytes[PREFIX_LEN + DIGITS_LEN..] != b".zst"
-    {
+    // The grammar is `root_<tag>_<cut>.zst`, or `root_<cut>.zst` for a root written before
+    // identities named their files: cut at each separator and compare whole tokens.
+    let (stem, extension) = name.split_once('.')?;
+    if extension != "zst" {
+        return None;
+    }
+    let mut tokens = stem.split('_');
+    if tokens.next()? != "root" {
+        return None;
+    }
+    let first = tokens.next()?;
+    let digits = match tokens.next() {
+        None => first,
+        Some(digits)
+            if first.len() == TAG_BYTES + TAG_BYTES
+                && first.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            digits
+        }
+        Some(_) => return None,
+    };
+    if tokens.next().is_some() {
+        return None;
+    }
+    if digits.len() != DIGITS_LEN {
         return None;
     }
     let mut cut = 0u64;
-    for &b in &bytes[PREFIX_LEN..PREFIX_LEN + DIGITS_LEN] {
+    for b in digits.bytes() {
         if !b.is_ascii_digit() {
             return None;
         }
@@ -199,7 +229,7 @@ fn parse_root_filename(name: &str) -> Option<u64> {
     Some(cut)
 }
 
-/// List all persisted `root_<cut:020>.zst` files in `dir`, newest cut first.
+/// List every persisted root file in `dir`, of any identity, newest cut first.
 pub fn list_roots(ops_dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     let dir = meaning_dir(ops_dir);
     if !dir.is_dir() {
@@ -303,8 +333,9 @@ pub fn write_root_file(
         payload_sha256,
         raw_len,
     };
-    let final_path = dir.join(format!("root_{cut:020}.zst"));
-    let tmp_path = dir.join(format!(".root_{cut:020}.{}.zst.tmp", std::process::id()));
+    let tag = identity.tag();
+    let final_path = dir.join(format!("root_{tag}_{cut:020}.zst"));
+    let tmp_path = dir.join(format!(".root_{tag}_{cut:020}.{}.zst.tmp", std::process::id()));
     let write_res = (|| -> io::Result<u64> {
         let mut file = File::create(&tmp_path)?;
         file.write_all(&header.encode())?;
@@ -334,7 +365,12 @@ pub fn write_root_file(
     let keep_count = keep.max(1);
     let existing = list_roots(ops_dir).map_err(|e| format!("list roots after write: {e}"))?;
     let mut removed = false;
-    for (old_cut, old_path) in existing.into_iter().skip(keep_count) {
+    // Only this writer's identity: another build writing beside it (a shadow catalog, or the
+    // catalog it is replacing) keeps its roots until its own writer prunes them.
+    let own = existing
+        .into_iter()
+        .filter(|(_, path)| matches!(read_header(path), Ok(header) if header.identity == identity));
+    for (old_cut, old_path) in own.skip(keep_count) {
         if old_cut < cut {
             if let Err(e) = fs::remove_file(&old_path) {
                 eprintln!("catalog: prune old Meaning root {}: {e}", old_path.display());
@@ -713,5 +749,48 @@ impl RootWriter {
             },
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity(seed: u8) -> Identity {
+        Identity { code_identity: [seed; 32], form: [1; 32], epoch: [2; 32], cut0_digest: [3; 32] }
+    }
+
+    #[test]
+    fn two_builds_writing_one_directory_each_keep_and_prune_only_their_own_roots() {
+        let ops = std::env::temp_dir().join(format!("sa-roots-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ops);
+        let (serving, shadow) = (identity(7), identity(9));
+        assert_ne!(serving.tag(), shadow.tag());
+        // The serving catalog writes at the live frontier every interval; the shadow folds
+        // behind it, then reaches the same cuts.
+        for cut in [100u64, 200, 300, 400, 500] {
+            write_root_file(&ops, serving, cut, cut, [0; 32], b"serving", MAX_KEPT_ROOTS).expect("serving root");
+        }
+        for cut in [50u64, 400, 500] {
+            write_root_file(&ops, shadow, cut, cut, [0; 32], b"shadow", MAX_KEPT_ROOTS).expect("shadow root");
+        }
+        write_root_file(&ops, serving, 600, 600, [0; 32], b"serving", MAX_KEPT_ROOTS).expect("serving root");
+        let by = |who: Identity| -> Vec<u64> {
+            list_roots(&ops).expect("list").into_iter()
+                .filter(|(_, path)| matches!(read_header(path), Ok(header) if header.identity == who))
+                .map(|(cut, _)| cut).collect()
+        };
+        assert_eq!(by(serving), vec![600, 500, 400]);
+        assert_eq!(by(shadow), vec![500, 400, 50]);
+        fs::remove_dir_all(&ops).expect("cleanup");
+    }
+
+    #[test]
+    fn a_root_named_before_identities_named_files_still_reads() {
+        assert_eq!(parse_root_filename("root_00000000000000000042.zst"), Some(42));
+        assert_eq!(parse_root_filename("root_0123456789abcdef_00000000000000000042.zst"), Some(42));
+        assert_eq!(parse_root_filename("root_0123456789abcdeg_00000000000000000042.zst"), None);
+        assert_eq!(parse_root_filename("root_0123_00000000000000000042.zst"), None);
+        assert_eq!(parse_root_filename(".root_0123456789abcdef_00000000000000000042.1.zst.tmp"), None);
     }
 }
