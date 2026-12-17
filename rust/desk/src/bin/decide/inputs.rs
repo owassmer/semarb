@@ -18,8 +18,7 @@ struct Modes {
 }
 
 struct Native {
-    origin: String,
-    listing: Key,
+    key: Book,
     socket: Option<usize>,
     revision: u64,
     observed: Option<u64>,
@@ -136,7 +135,7 @@ impl Index {
     ) -> Result<usize, String> {
         self.visited += 1;
         let hit_last = match self.last {
-            Some(idx) if self.rows[idx].origin == origin && self.rows[idx].listing == *listing => {
+            Some(idx) if self.rows[idx].key.0 == origin && self.rows[idx].key.1 == *listing => {
                 Some(idx)
             }
             Some(_) | None => None,
@@ -153,8 +152,7 @@ impl Index {
                     None => {
                         let idx = self.rows.len();
                         self.rows.push(Native {
-                            origin: origin.to_owned(),
-                            listing: listing.clone(),
+                            key: (origin.to_owned(), listing.clone()),
                             socket: None,
                             revision: 0,
                             observed: None,
@@ -173,9 +171,10 @@ impl Index {
             }
         };
         if self.rows[row_idx].dirty {
-            let key = (origin.to_owned(), listing.clone());
-            let socket = books.clocks.continuity(&key).map(|sock| {
-                let s_key = (origin.to_owned(), sock);
+            // Share a socket clock only where the venue sequences deliveries on the stream;
+            // unsequenced books (e.g. Polymarket US ws/markets) stand strictly on their own stamp.
+            let socket = books.clocks.shared_clock(&self.rows[row_idx].key).map(|sock| {
+                let s_key = (self.rows[row_idx].key.0.clone(), sock);
                 match self.socket_ids.get(&s_key) {
                     Some(&id) => id,
                     None => {
@@ -198,21 +197,20 @@ impl Index {
         }
         let row = &mut self.rows[row_idx];
         if row.revision != self.revision {
-            let mut read = || {
-                self.reads += 1;
-                let key = (origin.to_owned(), listing.clone());
-                books.observed(&key)
-            };
             row.observed = match row.socket {
                 Some(sid) => match self.socket_obs[sid] {
                     Some(obs) => obs,
                     None => {
-                        let obs = read();
+                        self.reads += 1;
+                        let obs = books.observed(&row.key);
                         self.socket_obs[sid] = Some(obs);
                         obs
                     }
                 },
-                None => read(),
+                None => {
+                    self.reads += 1;
+                    books.observed(&row.key)
+                }
             };
             row.is_obs = is_obs();
             row.alone = Modes::default();

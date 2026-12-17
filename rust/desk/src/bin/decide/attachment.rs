@@ -17,6 +17,7 @@ use std::{
     io::{self, BufReader, Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
+    sync::mpsc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -25,11 +26,32 @@ use view::encoding::{decode_all, Encoded};
 
 #[path = "attachment/pages.rs"]
 mod pages;
-use pages::{Digest, Reader, Writer};
+#[cfg(test)]
+use pages::Writer;
+use pages::{ChannelWriter, Digest, Reader};
 
 const FORM: &str = "semarb/decision-attachment/4";
 // classified(measured_machine): minimum wall-clock spacing between periodic background checkpoints so fsync bursts never starve hot-path pricing
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(300);
+// classified(measured_machine): bounded channel depth for pipelined 64 MiB checkpoint pages (<= 320 MiB peak in-flight memory)
+const PIPELINE_DEPTH: usize = 4;
+
+enum StreamMsg {
+    Control(Vec<u8>),
+    Market(Vec<u8>),
+    Prediction(Vec<u8>),
+    Commit(Box<RootShell>),
+}
+
+struct RootShell {
+    heads: Heads,
+    identity: Identity,
+    source: SeedSource,
+    empirical: String,
+    issued: Option<IssuanceReceipt>,
+    semantic_next: u64,
+    parent_through_ns: Option<u64>,
+}
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct Identity {
@@ -228,11 +250,12 @@ impl Storage {
         Ok(Some((id, root)))
     }
 
-    /// Stream the live state directly into immutable 64 MiB content-addressed pages
-    /// without cloning `view::Market` or `tally.prediction` (`obs`/`panel`/`fills`/`rewards`)
-    /// onto the heap, eliminating the ~9 GiB background checkpoint RSS spike.
+    /// Stream live checkpoint state directly in bounded `64 MiB` pages onto the
+    /// off-thread `desk-checkpoint` worker without deep-cloning `view::Market`,
+    /// `JointOutcomes`, or `prediction::State` (eliminating both the `+8.87 GB`
+    /// checkpoint clone OOM spike and fold-thread SHA-256/`fsync` stalls).
     #[allow(clippy::too_many_arguments)]
-    fn stage_live(
+    fn stream_live(
         &self,
         follower: &Follower,
         tally: &Tally,
@@ -241,7 +264,7 @@ impl Storage {
         full_observations: bool,
         empirical: String,
         issued: Option<IssuanceReceipt>,
-    ) -> Result<Root, String> {
+    ) -> Result<JoinHandle<Result<(), String>>, String> {
         let cut = tally.cut;
         let retained = feed.retain()?;
         let policy_run = tally
@@ -282,31 +305,7 @@ impl Storage {
                 .collect(),
             first_ns: ledger.first_ns.as_ref().map(format_ratio),
         };
-        let mut control = Writer::new(&self.store);
-        serde_json::to_writer(&mut control, &control_data).map_err(invalid)?;
-        let control = control.finish().map_err(invalid)?;
-        drop(control_data);
-
-        let mut market = Writer::new(&self.store);
-        {
-            let mut bytes = Vec::new();
-            follower.folded().market.encode(&mut bytes);
-            market.write_all(&bytes).map_err(invalid)?;
-        }
-        {
-            let outcomes = follower.view().joint_outcomes()?;
-            let mut bytes = Vec::new();
-            outcomes.encode(&mut bytes);
-            drop(outcomes);
-            market.write_all(&bytes).map_err(invalid)?;
-        }
-        let market = market.finish().map_err(invalid)?;
-
-        let mut prediction = Writer::new(&self.store);
-        tally.prediction.write_checkpoint(&mut prediction)?;
-        let prediction = prediction.finish().map_err(invalid)?;
-
-        Ok(Root {
+        let shell = RootShell {
             heads,
             identity: self.identity(full_observations),
             source,
@@ -314,10 +313,102 @@ impl Storage {
             issued,
             semantic_next: tally.semantic_next,
             parent_through_ns: tally.parent_through_ns,
-            control,
-            market,
-            prediction,
-        })
+        };
+        let (tx, rx) = mpsc::sync_channel::<StreamMsg>(PIPELINE_DEPTH);
+        let storage = self.clone();
+        let handle = thread::Builder::new()
+            .name("desk-checkpoint".into())
+            .spawn(move || storage.persist_stream(rx))
+            .map_err(invalid)?;
+
+        let stream_result = (|| -> Result<(), String> {
+            let mut control = ChannelWriter::new(&tx, StreamMsg::Control);
+            serde_json::to_writer(&mut control, &control_data).map_err(invalid)?;
+            control.finish().map_err(invalid)?;
+            drop(control_data);
+
+            let mut market = ChannelWriter::new(&tx, StreamMsg::Market);
+            {
+                let mut bytes = Vec::new();
+                follower.folded().market.encode(&mut bytes);
+                market.write_all(&bytes).map_err(invalid)?;
+            }
+            {
+                let outcomes = follower.view().joint_outcomes()?;
+                let mut bytes = Vec::new();
+                outcomes.encode(&mut bytes);
+                drop(outcomes);
+                market.write_all(&bytes).map_err(invalid)?;
+            }
+            market.finish().map_err(invalid)?;
+
+            let mut prediction = ChannelWriter::new(&tx, StreamMsg::Prediction);
+            tally.prediction.write_checkpoint(&mut prediction)?;
+            prediction.finish().map_err(invalid)?;
+
+            tx.send(StreamMsg::Commit(Box::new(shell)))
+                .map_err(|_| invalid("checkpoint writer stopped"))?;
+            Ok(())
+        })();
+        drop(tx);
+        if let Err(stream_err) = stream_result {
+            if let Ok(Err(worker_err)) = handle.join() {
+                return Err(worker_err);
+            }
+            return Err(stream_err);
+        }
+        Ok(handle)
+    }
+
+    fn persist_stream(&self, rx: mpsc::Receiver<StreamMsg>) -> Result<(), String> {
+        let started = Instant::now();
+        let mut control = Vec::new();
+        let mut market = Vec::new();
+        let mut prediction = Vec::new();
+        for msg in rx {
+            match msg {
+                StreamMsg::Control(bytes) => {
+                    control.push(self.store.put_staged(&bytes).map_err(invalid)?);
+                }
+                StreamMsg::Market(bytes) => {
+                    market.push(self.store.put_staged(&bytes).map_err(invalid)?);
+                }
+                StreamMsg::Prediction(bytes) => {
+                    prediction.push(self.store.put_staged(&bytes).map_err(invalid)?);
+                }
+                StreamMsg::Commit(shell) => {
+                    let shell = *shell;
+                    let cut = shell.source.cut;
+                    let all_pages: Vec<Digest> = control
+                        .iter()
+                        .chain(&market)
+                        .chain(&prediction)
+                        .copied()
+                        .collect();
+                    let page_count = all_pages.len();
+                    self.store.sync_staged(&all_pages).map_err(invalid)?;
+                    let root = Root {
+                        heads: shell.heads,
+                        identity: shell.identity,
+                        source: shell.source,
+                        empirical: shell.empirical,
+                        issued: shell.issued,
+                        semantic_next: shell.semantic_next,
+                        parent_through_ns: shell.parent_through_ns,
+                        control,
+                        market,
+                        prediction,
+                    };
+                    self.commit_root(root)?;
+                    eprintln!(
+                        "decide checkpoint: cut={cut} pages={page_count} persist_secs={:.3}",
+                        started.elapsed().as_secs_f64()
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        Err(invalid("checkpoint stream closed before commit"))
     }
 
     fn commit_root(&self, root: Root) -> Result<(), String> {
@@ -568,7 +659,8 @@ impl Attachment {
                 .is_none_or(|since| since.elapsed() >= CHECKPOINT_INTERVAL);
         if due {
             if let Some((seed, issued)) = self.pending.take() {
-                let root = self.storage.stage_live(
+                let started = Instant::now();
+                let handle = self.storage.stream_live(
                     follower,
                     tally,
                     feed,
@@ -577,13 +669,17 @@ impl Attachment {
                     seed,
                     Some(issued),
                 )?;
-                let storage = self.storage.clone();
-                self.writer = Some(
-                    thread::Builder::new()
-                        .name("desk-checkpoint".into())
-                        .spawn(move || storage.commit_root(root))
-                        .map_err(invalid)?,
+                eprintln!(
+                    "decide checkpoint: cut={} stream_secs={:.3}",
+                    tally.cut,
+                    started.elapsed().as_secs_f64()
                 );
+                if force {
+                    handle.join().map_err(|_| invalid("writer stopped"))??;
+                    self.last_written = Some(Instant::now());
+                } else {
+                    self.writer = Some(handle);
+                }
             }
         }
         Ok(())
@@ -789,23 +885,25 @@ pub(super) fn verify_recorded_attachment(
         active.sleeves.observe_receipt(&stage(&cursor, "next", [1; 32]), tally.cut, active.policy_run)?;
     }
     save(pin()?)?;
-    // Zero-clone streaming parity control: `stage_live` + `commit_root` must produce
+    // Zero-clone pipelined streaming parity control: `stream_live` must produce
     // the exact same Root digest and page digests as `Frozen::pin` + `write`.
     let (frozen_id, _) = storage.head()?.expect("frozen root");
-    let streamed_root = storage.stage_live(
-        follower,
-        tally,
-        feed,
-        &ledger,
-        follower.full_observations(),
-        seed.digest.clone(),
-        None,
-    )?;
-    storage.commit_root(streamed_root)?;
+    storage
+        .stream_live(
+            follower,
+            tally,
+            feed,
+            &ledger,
+            follower.full_observations(),
+            seed.digest.clone(),
+            None,
+        )?
+        .join()
+        .map_err(|_| invalid("writer stopped"))??;
     let (streamed_id, _) = storage.head()?.expect("streamed root");
     assert_eq!(
         streamed_id, frozen_id,
-        "zero-clone stage_live must produce byte-identical Root and page digests"
+        "zero-clone pipelined stream_live must produce byte-identical Root and page digests"
     );
     // Orphan-blob reclamation control: stray pages left behind by an OOM-killed
     // prior write must be removed on the next committed attachment while every

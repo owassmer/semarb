@@ -97,6 +97,18 @@ impl MarketClocks {
         Some((stream, epoch))
     }
 
+    /// The connection `(stream, epoch)` whose newest publication this book
+    /// borrows as its clock. `None` for unsequenced or streamless books,
+    /// whose clock is their own publication stamp.
+    pub fn shared_clock(&self, key: &BookKey) -> Option<(u64, u64)> {
+        let stamp = self.stamp(key)?;
+        if !stamp.sequenced {
+            return None;
+        }
+        let (_, stream, epoch) = stamp.socket(&key.0)?;
+        Some((stream, epoch))
+    }
+
     /// Only the selected publication may borrow its socket's continuity.
     pub fn publication(
         &self,

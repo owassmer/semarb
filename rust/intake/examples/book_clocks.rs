@@ -45,7 +45,7 @@ fn main() -> Result<(), String> {
         *out.entry(cell.origin.clone()).or_default().entry("levels".to_owned()).or_default()
             .entry(displayed.to_owned()).or_default() += 1;
         let key = (cell.origin.clone(), view::scoped_key(cell.listing.id()));
-        let carrier = match clocks.continuity(&key) {
+        let carrier = match clocks.shared_clock(&key) {
             Some(_) => "connection",
             None => "own stamp",
         };

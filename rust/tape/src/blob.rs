@@ -144,6 +144,37 @@ impl BlobStore {
     /// ancestry: another writer may have renamed it before finishing its own directory sync.
     /// If an existing file is corrupt or wrong-sized, atomically heals it with the verified bytes.
     pub fn put(&self, bytes: &[u8]) -> io::Result<[u8; 32]> {
+        self.put_inner(bytes, true)
+    }
+
+    /// Atomically write, flush, and rename `bytes` under its SHA-256 digest without syncing
+    /// ancestor directories on every call. Call [`Self::sync_staged`] on all staged digests
+    /// before publishing any durable root referencing them.
+    pub fn put_staged(&self, bytes: &[u8]) -> io::Result<[u8; 32]> {
+        self.put_inner(bytes, false)
+    }
+
+    /// Synchronize the touched shard directories, blob root, and ancestor directories once
+    /// after a batch of [`Self::put_staged`] writes, establishing the same crash durability
+    /// barrier as per-blob [`Self::put`] before publishing a root reference.
+    pub fn sync_staged(&self, digests: &[[u8; 32]]) -> io::Result<()> {
+        if digests.is_empty() {
+            return Ok(());
+        }
+        let mut shards = std::collections::BTreeSet::new();
+        for digest in digests {
+            let hex = digest_hex(digest);
+            shards.insert(hex[..2].to_owned());
+        }
+        for shard in &shards {
+            flush_process(&File::open(self.root.join(shard))?)?;
+        }
+        flush_process(&File::open(&self.root)?)?;
+        sync_blob_ancestors(&self.root)?;
+        Ok(())
+    }
+
+    fn put_inner(&self, bytes: &[u8], sync_ancestors: bool) -> io::Result<[u8; 32]> {
         let digest = sha256_bytes(bytes);
         let expected_len = u64::try_from(bytes.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "blob length exceeds u64"))?;
@@ -152,7 +183,9 @@ impl BlobStore {
             if let Ok((existing_sha, existing_len)) = hash_file(&final_path) {
                 if existing_sha == digest && existing_len == expected_len {
                     flush_process(&File::open(&final_path)?)?;
-                    sync_blob_ancestors(&final_path)?;
+                    if sync_ancestors {
+                        sync_blob_ancestors(&final_path)?;
+                    }
                     return Ok(digest);
                 }
             }
@@ -178,7 +211,9 @@ impl BlobStore {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
-        sync_blob_ancestors(&final_path)?;
+        if sync_ancestors {
+            sync_blob_ancestors(&final_path)?;
+        }
         Ok(digest)
     }
 
@@ -315,6 +350,13 @@ mod tests {
         fs::remove_file(&path).expect("remove blob");
         assert!(!store.has_blob(&digest, None));
         assert!(store.get_verified(&digest).is_err());
+
+        // Batch staged persistence + single sync_staged barrier matches put bit-for-bit.
+        let d1 = store.put_staged(b"staged-page-one").expect("put_staged 1");
+        let d2 = store.put_staged(b"staged-page-two").expect("put_staged 2");
+        store.sync_staged(&[d1, d2]).expect("sync_staged");
+        assert_eq!(store.get_verified(&d1).expect("get d1"), b"staged-page-one");
+        assert_eq!(store.get_verified(&d2).expect("get d2"), b"staged-page-two");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -998,7 +998,7 @@ fn prepare_at(
                     .require_current_inner(&context, &leg.origin, &leg.listing, observed, leg, joint, known_obs, maker_sides)
                     .map_err(|why| {
                         let key = (leg.origin.clone(), leg.listing.clone());
-                        let carrier = match (&leg.quote, books.clocks.continuity(&key)) {
+                        let carrier = match (&leg.quote, books.clocks.shared_clock(&key)) {
                             (Some(_), _) => "quote",
                             (None, Some(_)) => "connection",
                             (None, None) => "own stamp",
@@ -2068,6 +2068,7 @@ impl Tally {
                 return Err(format!("ledger at {}, evidence at {}", view.cut_u64(), self.cut));
             }
             subscription.observe(self.cut, heads.catalog.chain);
+            subscription.prune_changes(&mut self.changes);
         }
         if self.checkpoint.as_ref().is_some_and(|c| c.seed.source.cut <= self.cut) {
             let Checkpoint { seed, full_observations, .. } =
@@ -2197,6 +2198,7 @@ impl Tally {
         if subscription.held.as_ref().is_some_and(|held| held.next() < self.floor) {
             updated |= subscription.clear_held()?;
         }
+        subscription.prune_changes(&mut self.changes);
         if subscription.idle() {
             let after = subscription.held.as_ref().map(|held| held.next()).into_iter().fold(self.floor, u64::max);
             let wanted = match &subscription.held {
@@ -6398,6 +6400,112 @@ mod tests {
             input_refusal(why(), "kalshi", "connection", Some(u64::MAX)),
             "order evidence expired at decision cut at kalshi, connection, quiet under 34359738368 s",
         );
+    }
+
+    /// Two books sharing an unsequenced socket (e.g. Polymarket US ws/markets) MUST stand on
+    /// their own stamps in `inputs::Index` regardless of visitation order: a quiet sibling must
+    /// never expire a fresh book (liveness), and a fresh sibling must never admit a stale book
+    /// (soundness). Only a sequenced socket shares `socket_obs` across sibling books.
+    #[test]
+    fn unsequenced_socket_books_never_share_observed_clock_in_inputs_index() {
+        use desk::outcome::menu::MenuDelta;
+        use exact::name::Scoped as NScoped;
+
+        let q = |n: u64, d: u64| Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(d).unwrap());
+        let mut folded = Folded::default();
+        let publish = |f: &mut Folded, cut: u64, ns: u64, origin: &str, reg: &[u8], code: &[u8], stream_id: u64, sequence: Option<u64>| {
+            f.apply(cut, view::Stamp { monotonic_ns: ns, wall_ns: ns }, &view::Event::BookSnapshot {
+                origin: origin.into(),
+                stream_id,
+                listing: Agreement::of(NScoped::of(reg, code)),
+                extent: exact::schema::BookExtent::Full,
+                bids: vec![exact::schema::BookLevel { price: q(50, 100), qty: Q::from_u64(10) }],
+                asks: vec![exact::schema::BookLevel { price: q(52, 100), qty: Q::from_u64(10) }],
+                sequence,
+            });
+        };
+        let window = validity_ns(true);
+        let at = 1 + window * 20;
+        let fresh_ns = at - 10;
+        // Same unsequenced socket (stream_id = 33, sequence = None): one stale, one fresh.
+        publish(&mut folded, 1, 1, "polymarket-us", b"polymarket-us market", b"PMUS-STALE", 33, None);
+        publish(&mut folded, 2, fresh_ns, "polymarket-us", b"polymarket-us market", b"PMUS-FRESH", 33, None);
+        // Same sequenced socket (stream_id = 7, sequence = Some): one quiet, one busy.
+        publish(&mut folded, 3, 1, "kalshi", b"kalshi market", b"KX-QUIET", 7, Some(1));
+        publish(&mut folded, 4, fresh_ns, "kalshi", b"kalshi market", b"KX-BUSY", 7, Some(2));
+
+        let books = BookIndex::at(&folded);
+        let stale_key: Key = (b"polymarket-us market".to_vec(), b"PMUS-STALE".to_vec());
+        let fresh_key: Key = (b"polymarket-us market".to_vec(), b"PMUS-FRESH".to_vec());
+        let quiet_key: Key = (b"kalshi market".to_vec(), b"KX-QUIET".to_vec());
+        let busy_key: Key = (b"kalshi market".to_vec(), b"KX-BUSY".to_vec());
+
+        // Carrier reflects shared_clock: "own stamp" for unsequenced PMUS, "connection" for sequenced Kalshi.
+        assert_eq!(books.clocks.shared_clock(&("polymarket-us".into(), stale_key.clone())), None);
+        assert_eq!(books.clocks.shared_clock(&("polymarket-us".into(), fresh_key.clone())), None);
+        assert_eq!(books.clocks.shared_clock(&("kalshi".into(), quiet_key.clone())), Some((7, 0)));
+        assert_eq!(books.clocks.shared_clock(&("kalshi".into(), busy_key.clone())), Some((7, 0)));
+
+        let mut delta = MenuDelta::default();
+        delta.revision = 1;
+
+        // Order 1 (liveness): stale PMUS book visited FIRST must NOT expire fresh PMUS sibling.
+        let mut idx_sf = inputs::Index::default();
+        idx_sf.begin(|_| None, &delta);
+        let mut seen_stale = None;
+        let stale_res = idx_sf.check(("polymarket-us", &stale_key), &books, true, true, true, |obs| {
+            seen_stale = obs;
+            current_at(obs.expect("stale obs"), at, true).map(|()| 0)
+        });
+        assert!(stale_res.is_err(), "stale unsequenced PMUS book must expire");
+        assert_eq!(seen_stale, Some(1));
+
+        let mut seen_fresh = None;
+        let fresh_res = idx_sf.check(("polymarket-us", &fresh_key), &books, true, true, true, |obs| {
+            seen_fresh = obs;
+            current_at(obs.expect("fresh obs"), at, true).map(|()| 1)
+        });
+        assert_eq!(fresh_res, Ok(1), "fresh unsequenced PMUS book must NOT inherit stale sibling clock");
+        assert_eq!(seen_fresh, Some(fresh_ns));
+
+        // Order 2 (soundness): fresh PMUS book visited FIRST must NOT admit stale PMUS sibling.
+        let mut idx_fs = inputs::Index::default();
+        idx_fs.begin(|_| None, &delta);
+        let mut seen_fresh_2 = None;
+        assert_eq!(
+            idx_fs.check(("polymarket-us", &fresh_key), &books, true, true, true, |obs| {
+                seen_fresh_2 = obs;
+                current_at(obs.expect("fresh obs"), at, true).map(|()| 0)
+            }),
+            Ok(0)
+        );
+        assert_eq!(seen_fresh_2, Some(fresh_ns));
+        let mut seen_stale_2 = None;
+        let stale_res_2 = idx_fs.check(("polymarket-us", &stale_key), &books, true, true, true, |obs| {
+            seen_stale_2 = obs;
+            current_at(obs.expect("stale obs"), at, true).map(|()| 1)
+        });
+        assert!(stale_res_2.is_err(), "stale unsequenced PMUS book must NOT inherit fresh sibling clock");
+        assert_eq!(seen_stale_2, Some(1));
+
+        // Sequenced socket: quiet and busy Kalshi siblings DO share one cached socket clock (1 read).
+        let mut idx_seq = inputs::Index::default();
+        idx_seq.begin(|_| None, &delta);
+        assert_eq!(
+            idx_seq.check(("kalshi", &quiet_key), &books, true, true, true, |obs| {
+                assert_eq!(obs, Some(fresh_ns));
+                current_at(obs.expect("seq obs"), at, true).map(|()| 0)
+            }),
+            Ok(0)
+        );
+        assert_eq!(
+            idx_seq.check(("kalshi", &busy_key), &books, true, true, true, |obs| {
+                assert_eq!(obs, Some(fresh_ns));
+                current_at(obs.expect("seq obs"), at, true).map(|()| 1)
+            }),
+            Ok(1)
+        );
+        assert_eq!(idx_seq.reads, 1, "sequenced siblings share a single socket clock read");
     }
 
     #[test]

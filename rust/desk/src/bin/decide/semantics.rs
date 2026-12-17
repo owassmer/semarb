@@ -523,6 +523,20 @@ impl Subscription {
         }
     }
 
+    /// While no catalog publication is held, drop queued semantic changes at or
+    /// below `self.stale_before`: every verified reply accepted by [`Self::poll`]
+    /// must cover at least `stale_before`, and [`Self::accept_verified`] discards
+    /// all changes at or below the reply's frontier. When `held.is_some()` or
+    /// `stale_before == 0`, retain every change intact.
+    pub(super) fn prune_changes(&self, changes: &mut Changes) {
+        if self.held.is_some() || self.stale_before == 0 {
+            return;
+        }
+        while changes.front().is_some_and(|&(cut, _)| cut <= self.stale_before) {
+            changes.pop_front();
+        }
+    }
+
     /// Replace the witness table after `decide` jumps across unfollowed receipts. Any in-flight
     /// or awaiting reply predating the new opened prefix is superseded instead of paired against
     /// a discontinuous pre-jump link.
@@ -1071,5 +1085,55 @@ mod tests {
         assert_eq!(cut5, Some(500));
         assert!(p5.delta().revision > rev_blank_1);
         assert_eq!(p5.delta().parent, None);
+    }
+
+    #[test]
+    fn prune_changes_bounds_unheld_history_without_dropping_held_withholding() {
+        let epoch = [11; 32];
+        let (req_tx, req_rx) = mpsc::sync_channel(4);
+        let (res_tx, res_rx) = mpsc::sync_channel(4);
+        let mut sub = Subscription {
+            epoch,
+            document_pin: None,
+            request: req_tx,
+            response: res_rx,
+            stage: Stage::Detached,
+            links: VecDeque::new(),
+            stale_before: 0,
+            held: None,
+            blank: Box::new(Held::blank(1).expect("blank")),
+            next_rev: 1,
+        };
+        let mut changes = Changes::new();
+        for cut in [10u64, 50, 100, 150, 200] {
+            changes.push_back((cut, Change::Keys(vec![reading::semantic::depends::Key::Everything])));
+        }
+        // Without stale_before raised (Stage::Detached or fresh in-flight request),
+        // nothing is dropped so opening-receipt continuations still see all changes.
+        sub.observe(100, [0x10; 32]);
+        sub.prune_changes(&mut changes);
+        assert_eq!(changes.len(), 5);
+
+        // Unheld + in-flight stale_before raised to 160 (e.g. witness-window overflow or jump):
+        // entries <= 160 cannot be needed by any future accepted reply, while > 160 survive.
+        sub.request(100).expect("request 100");
+        let _ = req_rx.try_recv().expect("recv 100");
+        sub.stale_before = 160;
+        sub.prune_changes(&mut changes);
+        let remaining: Vec<u64> = changes.iter().map(|&(cut, _)| cut).collect();
+        assert_eq!(remaining, vec![200]);
+
+        // Once a catalog publication is held at 200, prune_changes must NEVER discard
+        // later changes needed for live withholding after held.next().
+        sub.observe(200, [0x20; 32]);
+        res_tx.send(snapshot_at(epoch, 200, [0x20; 32])).expect("deliver 200");
+        assert!(sub.poll(200, 0).expect("poll 200"));
+        sub.accept_verified(&mut changes).expect("accept 200");
+        assert!(sub.held.is_some());
+        changes.push_back((210, Change::Keys(vec![reading::semantic::depends::Key::Everything])));
+        sub.stale_before = 250;
+        sub.prune_changes(&mut changes);
+        let held_remaining: Vec<u64> = changes.iter().map(|&(cut, _)| cut).collect();
+        assert_eq!(held_remaining, vec![210]);
     }
 }

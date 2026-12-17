@@ -1932,6 +1932,8 @@ mod tests {
         assert_eq!(clocks.observed(&key("busy unsequenced")), Some(40));
         assert_eq!(clocks.continuity(&key("quiet sequenced")), Some((7, 0)));
         assert_eq!(clocks.continuity(&key("quiet unsequenced")), Some((9, 0)));
+        assert_eq!(clocks.shared_clock(&key("quiet sequenced")), Some((7, 0)));
+        assert_eq!(clocks.shared_clock(&key("quiet unsequenced")), None);
     }
 
     #[test]
