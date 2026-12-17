@@ -70,6 +70,20 @@ const LAST_HOUR: u32 = 23;
 const LAST_MIN_SEC: u32 = 59;
 // classified(wire_fact): retention is kept on a grid of 2^-16, rounded down
 const GRID: u64 = 65_536;
+// classified(wire_fact): IEEE-754 binary64 significand precision in bits
+const F64_MANTISSA_BITS: u32 = 53;
+// classified(wire_fact): IEEE-754 binary64 explicit fraction bits
+const F64_FRAC_BITS: u32 = 52;
+// classified(wire_fact): IEEE-754 binary64 exponent bit mask (11 bits)
+const F64_EXP_MASK: u64 = 0x7ff;
+// classified(wire_fact): IEEE-754 binary64 exponent bias
+const F64_EXP_BIAS: i64 = 1023;
+// classified(wire_fact): IEEE-754 binary64 minimum normal exponent
+const F64_MIN_EXP: i64 = -1022;
+// classified(wire_fact): conservative binary64 normal shift floor preventing subnormal underflow
+const F64_MIN_NORMAL_SHIFT: i64 = -1000;
+// classified(wire_fact): number of spread_tier buckets (None, Some(0), Some(1), Some(2))
+const SPREAD_BUCKETS: usize = 4;
 
 /// When a reward period runs: either a single `[start, end)` window or a recurring per-local-day
 /// pool in an IANA time zone (midnight to midnight local time each day from `since` onward).
@@ -1021,6 +1035,28 @@ use super::observation::revisions::{Cursor, Revisions};
 
 type RetentionIndex = std::sync::Arc<BTreeMap<Cohort, Retention>>;
 
+pub(super) type ProfileCurve = Vec<(Q, Q, Q)>;
+pub(super) type OriginProfiles = [[[ProfileCurve; SPREAD_BUCKETS]; 2]; 2];
+
+fn spread_bucket(spread: Option<u8>) -> usize {
+    match spread {
+        None => 0,
+        Some(0) => 1,
+        Some(1) => 2,
+        Some(_) => 3,
+    }
+}
+
+fn bucket_spread(idx: usize) -> Option<u8> {
+    match idx {
+        0 => None,
+        1 => Some(0),
+        2 => Some(1),
+        // classified(measured_machine): bucket 3 holds wide spread tier 2 (> 10 ticks)
+        _ => Some(2),
+    }
+}
+
 
 mod candidates;
 mod pricing;
@@ -1060,10 +1096,184 @@ fn on_grid(q: &Q) -> u64 {
     word(&clipped.mul(&Q::from_u64(GRID)).floored().floor).expect("a share of one on the grid")
 }
 
+fn pow2_f64(exp: i64) -> Option<f64> {
+    if !(F64_MIN_EXP..=F64_EXP_BIAS).contains(&exp) {
+        return None;
+    }
+    let biased = match u64::try_from(F64_EXP_BIAS + exp) {
+        Ok(bits) => bits,
+        Err(_) => return None,
+    };
+    Some(f64::from_bits(biased << F64_FRAC_BITS))
+}
+
+fn normalize_interval(lo: f64, hi: f64, exp: i64) -> Option<(f64, f64, i64)> {
+    if !hi.is_finite() || hi <= 0.0 || !lo.is_finite() || lo < 0.0 || lo > hi {
+        return None;
+    }
+    let raw_exp = match i64::try_from((hi.to_bits() >> F64_FRAC_BITS) & F64_EXP_MASK) {
+        Ok(bits) => bits,
+        Err(_) => return None,
+    };
+    if raw_exp == 0 {
+        return None;
+    }
+    let shift = raw_exp - F64_EXP_BIAS;
+    let scale = pow2_f64(-shift)?;
+    let n_lo = lo * scale;
+    let n_hi = hi * scale;
+    if n_lo > 0.0 && n_lo < f64::MIN_POSITIVE {
+        return None;
+    }
+    let n_exp = exp.checked_add(shift)?;
+    Some((n_lo, n_hi, n_exp))
+}
+
+// Exact binary-scaled enclosure lo * 2^exp <= m <= hi * 2^exp with hi in [1, 2).
+// Handles arbitrarily many limbs without binary64 overflow.
+fn mag_interval(m: &Mag) -> Option<(f64, f64, i64)> {
+    let n = m.limb_len();
+    if n == 0 {
+        return None;
+    }
+    let top = m.limb_at(n - 1);
+    if top == 0 {
+        return None;
+    }
+    let top_bits = LIMB_BITS - top.leading_zeros();
+    let lower_limbs = match u64::try_from(n - 1) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let bit_len = lower_limbs
+        .checked_mul(u64::from(LIMB_BITS))?
+        .checked_add(u64::from(top_bits))?;
+    if bit_len <= u64::from(F64_MANTISSA_BITS) {
+        let v = u64_to_f64(top);
+        return normalize_interval(v, v, 0);
+    }
+    let shift = bit_len - u64::from(F64_MANTISSA_BITS);
+    let (top53, has_tail) = if top_bits >= F64_MANTISSA_BITS {
+        let r = top_bits - F64_MANTISSA_BITS;
+        let masked = r > 0 && (top & ((1u64 << r) - 1)) != 0;
+        let tail = masked || (0..(n - 1)).any(|i| m.limb_at(i) != 0);
+        (top >> r, tail)
+    } else {
+        let need = F64_MANTISSA_BITS - top_bits;
+        let low = m.limb_at(n - 2);
+        let r = LIMB_BITS - need;
+        let masked = (low & ((1u64 << r) - 1)) != 0;
+        let tail = masked || (0..(n - 2)).any(|i| m.limb_at(i) != 0);
+        ((top << need) | (low >> r), tail)
+    };
+    let lo = u64_to_f64(top53);
+    let hi = if has_tail { u64_to_f64(top53 + 1) } else { lo };
+    let exp = match i64::try_from(shift) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    normalize_interval(lo, hi, exp)
+}
+
+fn posq_interval(size: &PosQ) -> Option<(f64, f64, i64)> {
+    let (n_lo, n_hi, n_exp) = mag_interval(size.numer().as_mag())?;
+    let (d_lo, d_hi, d_exp) = mag_interval(size.denom().as_mag())?;
+    let r_lo = (n_lo / d_hi).next_down().max(0.0);
+    let r_hi = (n_hi / d_lo).next_up();
+    let r_exp = n_exp.checked_sub(d_exp)?;
+    normalize_interval(r_lo, r_hi, r_exp)
+}
+
+fn sign_of_sum_interval<const N: usize>(terms: [(Sign, &[&Q]); N]) -> Option<Cmp> {
+    let mut parsed: [Option<(Sign, f64, f64, i64)>; N] = [None; N];
+    let mut max_exp: Option<i64> = None;
+    for (slot, (mut sign, factors)) in parsed.iter_mut().zip(terms) {
+        let mut lo = 1.0_f64;
+        let mut hi = 1.0_f64;
+        let mut exp = 0_i64;
+        let mut zero = false;
+        for factor in factors {
+            let Q::Of { sign: direction, size } = factor else {
+                zero = true;
+                break;
+            };
+            sign = sign.times(*direction);
+            let (f_lo, f_hi, f_exp) = posq_interval(size)?;
+            let next_lo = (lo * f_lo).next_down().max(0.0);
+            let next_hi = (hi * f_hi).next_up();
+            let next_exp = exp.checked_add(f_exp)?;
+            (lo, hi, exp) = normalize_interval(next_lo, next_hi, next_exp)?;
+        }
+        if !zero {
+            max_exp = Some(match max_exp {
+                Some(cur) => cur.max(exp),
+                None => exp,
+            });
+            *slot = Some((sign, lo, hi, exp));
+        }
+    }
+    let Some(base_exp) = max_exp else {
+        return Some(Cmp::Equal);
+    };
+    let mut pos_lo = 0.0_f64;
+    let mut pos_hi = 0.0_f64;
+    let mut neg_lo = 0.0_f64;
+    let mut neg_hi = 0.0_f64;
+    let tiny_hi = pow2_f64(F64_MIN_NORMAL_SHIFT)?;
+    for entry in parsed.into_iter().flatten() {
+        let (sign, lo, hi, exp) = entry;
+        let (t_lo, t_hi) = match exp.checked_sub(base_exp) {
+            Some(delta) if delta >= F64_MIN_NORMAL_SHIFT => {
+                let scale = pow2_f64(delta)?;
+                let s_lo = lo * scale;
+                let s_hi = hi * scale;
+                if s_lo > 0.0 && s_lo < f64::MIN_POSITIVE {
+                    return None;
+                }
+                (s_lo, s_hi)
+            }
+            Some(_) | None => (0.0, tiny_hi),
+        };
+        let (sum_lo, sum_hi) = match sign {
+            Sign::Pos => (&mut pos_lo, &mut pos_hi),
+            Sign::Neg => (&mut neg_lo, &mut neg_hi),
+        };
+        *sum_lo = if *sum_lo == 0.0 {
+            t_lo
+        } else if t_lo == 0.0 {
+            *sum_lo
+        } else {
+            (*sum_lo + t_lo).next_down().max(0.0)
+        };
+        *sum_hi = if *sum_hi == 0.0 {
+            t_hi
+        } else {
+            (*sum_hi + t_hi).next_up()
+        };
+    }
+    if !(pos_lo.is_finite() && pos_hi.is_finite() && neg_lo.is_finite() && neg_hi.is_finite()) {
+        return None;
+    }
+    if pos_lo > neg_hi {
+        Some(Cmp::Greater)
+    } else if pos_hi < neg_lo {
+        Some(Cmp::Less)
+    } else {
+        None
+    }
+}
+
 // Only the ordering matters here. Discounting through a deep ladder can leave a
-// rate with thousands of digits. Clear the positive denominators in the entire
-// comparison once, avoiding repeated Euclidean reductions of hypothetical payouts.
+// rate with thousands of digits. Screen with a certified binary-scaled interval
+// first, and clear denominators exactly whenever intervals overlap or tie.
 fn sign_of_sum<const N: usize>(terms: [(Sign, &[&Q]); N]) -> Cmp {
+    if let Some(decided) = sign_of_sum_interval(terms) {
+        return decided;
+    }
+    sign_of_sum_exact(terms)
+}
+
+fn sign_of_sum_exact<const N: usize>(terms: [(Sign, &[&Q]); N]) -> Cmp {
     let products = terms.map(|(mut sign, factors)| {
         let mut numer = Mag::one();
         let mut denom = Mag::one();
@@ -2029,7 +2239,67 @@ impl Rewards {
         let same_counts = index.counts.as_ref().is_some_and(|old|
             Arc::ptr_eq(old, &self.kinds) || *old == self.kinds
         );
-        let score_batch = |batch: &[(usize, Vec<usize>)], confidence: &mut BTreeMap<Kind, (Q, Q)>| -> BatchOutcome {
+        let mut job_origins: BTreeSet<String> = BTreeSet::new();
+        for (m_idx, alt_indices) in &jobs {
+            if let Some(&first_alt) = alt_indices.first() {
+                let origin = &scoped.menus[*m_idx].alternatives[first_alt].legs[0].origin;
+                if !job_origins.contains(origin) {
+                    job_origins.insert(origin.clone());
+                }
+            }
+        }
+        let mut profiles: BTreeMap<String, OriginProfiles> = BTreeMap::new();
+        let mut profile_unchanged: BTreeMap<String, [[[bool; SPREAD_BUCKETS]; 2]; 2]> =
+            BTreeMap::new();
+        for origin in job_origins {
+            let mut origin_curves: OriginProfiles = Default::default();
+            let mut origin_same = [[[false; SPREAD_BUCKETS]; 2]; 2];
+            let prior_origin = index.profiles.get(&origin);
+            for buy_idx in 0..2 {
+                let buy = buy_idx == 1;
+                for tail_idx in 0..2 {
+                    let tail_price = tail_idx == 1;
+                    for spread_idx in 0..SPREAD_BUCKETS {
+                        let spread = bucket_spread(spread_idx);
+                        let mut curve = Vec::with_capacity(horizons.len());
+                        for (octave, _, hours) in &horizons {
+                            let kind = Kind {
+                                origin: origin.clone(),
+                                buy,
+                                octave: *octave,
+                                tail_price,
+                                spread_tier: spread,
+                            };
+                            let group = self.retention.get(&kind.cohort());
+                            let cohort = match group {
+                                Some(group) => group.total,
+                                None => Trials::default(),
+                            };
+                            let (local, windows, fills) = match self.kinds.get(&kind) {
+                                Some(count) => {
+                                    let local = group
+                                        .and_then(|g| g.spreads.get(&kind.spread_tier))
+                                        .ok_or("reward window absent from retention index")?;
+                                    (*local, count.windows, count.filled)
+                                }
+                                None => (Trials::default(), 0, 0),
+                            };
+                            let adverse = up(adverse_contact(kind.tail_price, *hours, windows, fills));
+                            let retention = down(local.band(cohort.siblings(local, RETENTION)).0);
+                            let default_accrued = Q::one().sub(&adverse).mul(&retention);
+                            curve.push((adverse, retention, default_accrued));
+                        }
+                        origin_same[buy_idx][tail_idx][spread_idx] = same_counts
+                            || prior_origin
+                                .is_some_and(|old| old[buy_idx][tail_idx][spread_idx] == curve);
+                        origin_curves[buy_idx][tail_idx][spread_idx] = curve;
+                    }
+                }
+            }
+            profiles.insert(origin.clone(), origin_curves);
+            profile_unchanged.insert(origin, origin_same);
+        }
+        let score_batch = |batch: &[(usize, Vec<usize>)], _: &mut ()| -> BatchOutcome {
             let mut scoring = Scoring::default();
             let mut laws = Vec::new();
             let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
@@ -2163,13 +2433,19 @@ impl Rewards {
                         continue;
                     }
                     let tail_price = is_tail_price(&leg.limit, &tick);
+                    let buy_idx = usize::from(buy);
+                    let tail_idx = usize::from(tail_price);
+                    let spread_idx = spread_bucket(spread);
+                    let same_profile = profile_unchanged
+                        .get(leg.origin.as_str())
+                        .is_some_and(|same| same[buy_idx][tail_idx][spread_idx]);
                     let contact = contact_of(leg, menu.at);
                     let single = match active.as_slice() {
                         [(_, _, left, credited)] => Some((left, credited)),
                         _ => None,
                     };
                     let retained = single.and_then(|(left, credited)| {
-                        previous.filter(|old| same_counts && old.contact == contact
+                        previous.filter(|old| same_profile && old.contact == contact
                             && old.reserve == reserve && old.retains(&rates[0], left))
                             .map(|old| old.winner.clone().map(|mut winner| {
                                 winner.release.clone_from(credited);
@@ -2181,51 +2457,30 @@ impl Rewards {
                         best
                     } else {
                         scoring.searches += 1;
+                        let curve = &profiles
+                            .get(leg.origin.as_str())
+                            .ok_or("reward origin missing precomputed confidence curve")?
+                            [buy_idx][tail_idx][spread_idx];
                         let mut best: Option<Horizon> = None;
-                        for (octave, seconds, hours) in &horizons {
+                        for (h_idx, (_, seconds, _)) in horizons.iter().enumerate() {
                             if active
                                 .iter()
                                 .all(|(_, _, left, _)| left.compare(seconds) == Cmp::Less)
                             {
                                 break;
                             }
-                            let kind = Kind {
-                                origin: leg.origin.clone(),
-                                buy,
-                                octave: *octave,
-                                tail_price,
-                                spread_tier: spread,
-                            };
-                            let (adverse, retention) = match confidence.entry(kind) {
-                                std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
-                                std::collections::btree_map::Entry::Vacant(entry) => {
-                                    let kind = entry.key();
-                                    let group = self.retention.get(&kind.cohort());
-                                    let cohort = match group {
-                                        Some(group) => group.total,
-                                        None => Trials::default(),
-                                    };
-                                    let (local, windows, fills) = match self.kinds.get(kind) {
-                                        Some(count) => {
-                                            let local = group.and_then(|g| g.spreads.get(&kind.spread_tier))
-                                                .ok_or("reward window absent from retention index")?;
-                                            (*local, count.windows, count.filled)
-                                        }
-                                        None => (Trials::default(), 0, 0),
-                                    };
-                                    let adverse = up(adverse_contact(kind.tail_price, *hours, windows, fills));
-                                    let retention = down(local.band(cohort.siblings(local, RETENTION)).0);
-                                    entry.insert((adverse, retention)).clone()
-                                }
-                            };
+                            let (adverse, retention, default_accrued) = &curve[h_idx];
                             // Any contact depletes retained credit. The same
                             // public flow that can fill a passive quote must also
                             // widen its adverse execution envelope.
-                            let fill_most = match &contact {
-                                Some(bound) => adverse.max(bound),
-                                None => adverse,
+                            let custom_accrued;
+                            let (fill_most, accrued) = match &contact {
+                                Some(bound) if bound.compare(adverse) == Cmp::Greater => {
+                                    custom_accrued = Q::one().sub(bound).mul(retention);
+                                    (bound, &custom_accrued)
+                                }
+                                Some(_) | None => (adverse, default_accrued),
                             };
-                            let accrued = Q::one().sub(&fill_most).mul(&retention);
                             let mut total_rate = Q::zero();
                             let mut asset: Option<Key> = None;
                             let mut release: Option<Q> = Some(Q::zero());
@@ -2233,7 +2488,7 @@ impl Rewards {
                                 if left.compare(seconds) == Cmp::Less {
                                     continue;
                                 }
-                                if !clears_minimum(rate, &accrued, left, &program.minimum_payout) {
+                                if !clears_minimum(rate, accrued, left, &program.minimum_payout) {
                                     continue;
                                 }
                                 match &asset {
@@ -2252,9 +2507,9 @@ impl Rewards {
                             };
                             let candidate = Horizon {
                                 rate: total_rate,
-                                lower: accrued,
+                                lower: accrued.clone(),
                                 seconds: seconds.clone(),
-                                fill: fill_most,
+                                fill: fill_most.clone(),
                                 asset,
                                 release,
                             };
@@ -2338,6 +2593,7 @@ impl Rewards {
         }
         index.retained_searches = retained;
         index.counts = Some(Arc::clone(&self.kinds));
+        index.profiles = profiles;
         index.scores = next;
         Ok((CredalSet { laws }, refusals))
     }
@@ -3352,6 +3608,201 @@ mod tests {
             chosen_21_full == q(30, 1_000),
             "when 0.021 is full past target, 0.030 takes priority ahead of queue at identical $0.03 reserve"
         );
+    }
+
+    #[test]
+    fn sign_of_sum_interval_prescreen_matches_exact_across_huge_rationals_and_ties() {
+        // Build a 3,000+ bit discounted rational whose numerator and denominator both exceed f64::MAX
+        // (where naive mag_f64(n) / mag_f64(d) would produce NaN).
+        let base = q(99, 100);
+        let mut huge = Q::one();
+        for _ in 0..800 {
+            huge = huge.mul(&base);
+        }
+        let slightly_bigger = huge.mul(&q(10_001, 10_000));
+        let slightly_smaller = huge.mul(&q(9_999, 10_000));
+        let tiny_eps = {
+            let mut e = Q::one();
+            let half = q(1, 2);
+            for _ in 0..200 {
+                e = e.mul(&half);
+            }
+            e
+        };
+        let deep_tiny = {
+            let mut e = Q::one();
+            let half = q(1, 2);
+            for _ in 0..1_100 {
+                e = e.mul(&half);
+            }
+            e
+        };
+        let huge_plus_eps = huge.add(&tiny_eps);
+        let huge_minus_eps = huge.sub(&tiny_eps);
+        let reserve = q(7, 10);
+        let fill_a = q(3, 17);
+        let fill_b = q(4, 19);
+        let secs = Q::from_u64(64);
+        let lower = q(123_456_789, 200_000_000);
+
+        // Positive controls: huge rationals strictly separated are decided by the interval prescreen.
+        let sep_pos = [
+            (Sign::Pos, &[&slightly_bigger, &lower, &secs][..]),
+            (Sign::Neg, &[&huge, &lower, &secs][..]),
+        ];
+        assert!(sign_of_sum_interval(sep_pos) == Some(Cmp::Greater));
+        assert!(sign_of_sum(sep_pos) == sign_of_sum_exact(sep_pos));
+
+        let sep_neg = [
+            (Sign::Pos, &[&slightly_smaller, &lower, &secs][..]),
+            (Sign::Neg, &[&huge, &lower, &secs][..]),
+        ];
+        assert!(sign_of_sum_interval(sep_neg) == Some(Cmp::Less));
+        assert!(sign_of_sum(sep_neg) == sign_of_sum_exact(sep_neg));
+
+        // Adversarial controls: exact ties and ultra-tiny perturbations (below binary64 precision)
+        // fall back cleanly to sign_of_sum_exact and return the exact order.
+        let exact_tie = [
+            (Sign::Pos, &[&huge, &lower, &secs][..]),
+            (Sign::Neg, &[&fill_a, &reserve][..]),
+            (Sign::Neg, &[&huge, &lower, &secs][..]),
+            (Sign::Pos, &[&fill_a, &reserve][..]),
+        ];
+        assert!(sign_of_sum_interval(exact_tie).is_none());
+        assert!(sign_of_sum(exact_tie) == Cmp::Equal);
+
+        let near_tie_gt = [
+            (Sign::Pos, &[&huge_plus_eps, &lower, &secs][..]),
+            (Sign::Neg, &[&huge, &lower, &secs][..]),
+        ];
+        assert!(sign_of_sum_interval(near_tie_gt).is_none());
+        assert!(sign_of_sum(near_tie_gt) == Cmp::Greater);
+        assert!(sign_of_sum(near_tie_gt) == sign_of_sum_exact(near_tie_gt));
+
+        let near_tie_lt = [
+            (Sign::Pos, &[&huge_minus_eps, &lower, &secs][..]),
+            (Sign::Neg, &[&huge, &lower, &secs][..]),
+        ];
+        assert!(sign_of_sum_interval(near_tie_lt).is_none());
+        assert!(sign_of_sum(near_tie_lt) == Cmp::Less);
+        assert!(sign_of_sum(near_tie_lt) == sign_of_sum_exact(near_tie_lt));
+
+        // Deep delta (< -1000 binary exponent difference) + zero factors + 4-term Horizon comparisons.
+        let one = Q::one();
+        let zero = Q::zero();
+        let deep_terms = [
+            (Sign::Pos, &[&one, &secs][..]),
+            (Sign::Pos, &[&deep_tiny][..]),
+            (Sign::Neg, &[&one, &secs][..]),
+        ];
+        assert!(sign_of_sum(deep_terms) == Cmp::Greater);
+        assert!(sign_of_sum(deep_terms) == sign_of_sum_exact(deep_terms));
+
+        let zeros = [(Sign::Pos, &[&zero, &huge][..]), (Sign::Neg, &[&zero][..])];
+        assert!(sign_of_sum_interval(zeros) == Some(Cmp::Equal));
+        assert!(sign_of_sum(zeros) == Cmp::Equal);
+
+        let four_term = [
+            (Sign::Pos, &[&lower, &slightly_bigger, &secs][..]),
+            (Sign::Neg, &[&fill_a, &reserve][..]),
+            (Sign::Neg, &[&lower, &huge, &secs][..]),
+            (Sign::Pos, &[&fill_b, &reserve][..]),
+        ];
+        assert!(sign_of_sum(four_term) == sign_of_sum_exact(four_term));
+    }
+
+    #[test]
+    fn per_profile_retention_survives_unrelated_count_updates_and_invalidates_own_profile() {
+        use crate::outcome::{
+            menu::AdmissionDelta,
+            tests::{decision::one_quote, eth_market},
+        };
+        let (fold, listing, _, _, _, ask, bid) = eth_market();
+        let mut view = Folded { view: fold.view().clone(), market: Default::default() };
+        let mut rewards = Rewards::default();
+        let mut maintained = RewardIndex::default();
+        let mut prog = program(1000, q(1, 2), Q::zero(), false, None);
+        prog.market = scoped_key(listing.id());
+        prog.minimum_payout = Q::zero();
+        rewards.state(market(), prog);
+
+        let (scoped, bankroll, leg) = one_quote(10);
+        let bankroll = Arc::new(bankroll);
+        let quote_buy = leg.side == Side::Buy;
+        let wall1 = 2 * NS_PER_SECOND;
+        view.market.snapshot(
+            &leg.origin, 1, &listing, exact::schema::BookExtent::Full,
+            &[level(bid.clone(), 1000)], &[level(ask.clone(), 1000)], None,
+            view::OriginState { epoch: 0, in_maintenance: false }, false, None, 1,
+            view::Stamp { wall_ns: wall1, monotonic_ns: wall1 }, None,
+        );
+        let edit1 = AdmissionDelta {
+            parent: None, revision: 1, len: scoped.menus.len(), changed: [0].into(),
+        };
+        let snap1 = crate::outcome::menu::PricingSnapshot::cold(
+            &view, Arc::clone(&bankroll), view::Stamp { wall_ns: wall1, monotonic_ns: wall1 },
+        ).unwrap();
+        rewards.laws(&snap1, &scoped, &Default::default(), &Q::from_u64(wall1), &edit1, &mut maintained).unwrap();
+
+        // 1. Mutate counts on the OPPOSITE side (unrelated profile): maintained must still retain!
+        let mut kinds = (**rewards.kinds()).clone();
+        kinds.insert(
+            Kind {
+                origin: leg.origin.clone(),
+                buy: !quote_buy,
+                octave: 0,
+                tail_price: false,
+                spread_tier: Some(0),
+            },
+            Count { first: 1, windows: 100, filled: 5, retained: 90 * u128::from(GRID) },
+        );
+        rewards.replace_counts(Arc::new(kinds.clone())).unwrap();
+        let wall2 = 3 * NS_PER_SECOND;
+        let edit2 = AdmissionDelta {
+            parent: Some(1), revision: 2, len: scoped.menus.len(), changed: Default::default(),
+        };
+        let snap2 = crate::outcome::menu::PricingSnapshot::cold(
+            &view, Arc::clone(&bankroll), view::Stamp { wall_ns: wall2, monotonic_ns: wall2 },
+        ).unwrap();
+        let (kept, kept_ref) = rewards.laws(&snap2, &scoped, &Default::default(), &Q::from_u64(wall2), &edit2, &mut maintained).unwrap();
+        let mut cold = RewardIndex::default();
+        let (exp, exp_ref) = rewards.laws(&snap2, &scoped, &Default::default(), &Q::from_u64(wall2), &edit2, &mut cold).unwrap();
+        assert_eq!(kept_ref, exp_ref);
+        assert!(maintained.retained_searches > 0, "unrelated profile update must keep horizon winner retained");
+        assert!(maintained.scores == cold.scores);
+        assert_eq!(kept.laws.len(), exp.laws.len());
+
+        // 2. Adversarial control: mutate counts on the quote's OWN side across all spread tiers so
+        // its cohort retention changes -> maintained must NOT retain and must still match cold!
+        for spread in [None, Some(0), Some(1), Some(2)] {
+            for tail in [false, true] {
+                kinds.insert(
+                    Kind {
+                        origin: leg.origin.clone(),
+                        buy: quote_buy,
+                        octave: 0,
+                        tail_price: tail,
+                        spread_tier: spread,
+                    },
+                    Count { first: 2, windows: 200, filled: 10, retained: 185 * u128::from(GRID) },
+                );
+            }
+        }
+        rewards.replace_counts(Arc::new(kinds)).unwrap();
+        let wall3 = 4 * NS_PER_SECOND;
+        let edit3 = AdmissionDelta {
+            parent: Some(2), revision: 3, len: scoped.menus.len(), changed: Default::default(),
+        };
+        let snap3 = crate::outcome::menu::PricingSnapshot::cold(
+            &view, bankroll, view::Stamp { wall_ns: wall3, monotonic_ns: wall3 },
+        ).unwrap();
+        let (recomp, recomp_ref) = rewards.laws(&snap3, &scoped, &Default::default(), &Q::from_u64(wall3), &edit3, &mut maintained).unwrap();
+        let mut cold3 = RewardIndex::default();
+        let (exp3, exp3_ref) = rewards.laws(&snap3, &scoped, &Default::default(), &Q::from_u64(wall3), &edit3, &mut cold3).unwrap();
+        assert_eq!(recomp_ref, exp3_ref);
+        assert_eq!(maintained.retained_searches, 0, "own-profile change must invalidate retained horizon");
+        assert!(maintained.scores == cold3.scores);
+        assert_eq!(recomp.laws.len(), exp3.laws.len());
     }
 }
 

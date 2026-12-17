@@ -181,6 +181,10 @@ impl DepthEvents {
         self.record(cut, Change::Listing(key));
     }
 
+    pub(crate) fn lifecycle(&mut self, cut: u64, key: Key) {
+        self.record(cut, Change::Lifecycle(key));
+    }
+
     pub(crate) fn agreement(&mut self, cut: u64, key: Key) {
         self.record(cut, Change::Agreement(key));
     }
@@ -204,8 +208,7 @@ impl DepthEvents {
     pub(crate) fn observe(&mut self, cut: u64, event: &crate::Event) {
         use crate::Event;
         let change = match event {
-            Event::LifecycleSignal { target, .. }
-            | Event::Determination {
+            Event::Determination {
                 listing: target, ..
             }
             | Event::SettlementFinalized { listing: target } => {
@@ -256,6 +259,7 @@ impl DepthEvents {
             // dependent book resolutions.
             Event::ListingDeclared { .. }
             | Event::AgreementTerms { .. }
+            | Event::LifecycleSignal { .. }
             | Event::VenueTermDeclared(_)
             | Event::SourceServed { .. }
             | Event::SourceUnavailable { .. }

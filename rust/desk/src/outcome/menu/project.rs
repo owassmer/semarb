@@ -39,12 +39,21 @@ pub struct Resolution {
 }
 
 /// Whether the listing stands open for trading, as the view states it at the cut.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub(super) struct Standing {
     payout_fixed: bool,
     lifecycle: Option<LifecycleRecord>,
     /// The desk holds the listing.
     pub(super) held: bool,
+}
+
+impl PartialEq for Standing {
+    fn eq(&self, other: &Self) -> bool {
+        self.payout_fixed == other.payout_fixed
+            && self.held == other.held
+            && self.lifecycle.as_ref().map(|l| (l.kind, &l.effective_at))
+                == other.lifecycle.as_ref().map(|l| (l.kind, &l.effective_at))
+    }
 }
 
 impl Standing {

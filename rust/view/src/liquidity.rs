@@ -1877,6 +1877,56 @@ mod tests {
     }
 
     #[test]
+    fn open_set_and_lifecycle_restatements_emit_menu_changes_only_on_transitions() {
+        let mut f = setup(false);
+        let a = agreement("OPEN_A");
+        let b = agreement("OPEN_B");
+        let a_key = scoped_key(a.id());
+        let b_key = scoped_key(b.id());
+
+        // 1. First open-set walk records both new members.
+        let c0 = f.cut_u64();
+        f.view.state_open_set("kalshi", "rest/markets", "/markets", &[a.clone(), b.clone()], Some(c0), c0);
+        f.apply(c0, stamp(c0), &Event::LifecycleSignal {
+            origin: "kalshi".into(), target: a.clone(), kind: LifecycleKind::Activated,
+            detail: "active".into(), effective_at: None,
+        });
+        let init = f.menu_changes_since(c0).unwrap();
+        assert!(init.listings.contains(&a_key) && init.listings.contains(&b_key));
+        assert!(init.lifecycle.contains(&a_key));
+
+        // 2. Routine open-set restatement + identical lifecycle restatement emit ZERO menu changes.
+        let c1 = f.cut_u64();
+        f.view.state_open_set("kalshi", "rest/markets", "/markets", &[a.clone(), b.clone()], Some(c1), c1);
+        f.apply(c1, stamp(c1), &Event::LifecycleSignal {
+            origin: "kalshi".into(), target: a.clone(), kind: LifecycleKind::Activated,
+            detail: "active".into(), effective_at: None,
+        });
+        let quiet = f.menu_changes_since(c1).unwrap();
+        assert!(quiet.listings.is_empty(), "restated open-set members must not dirty listings");
+        assert!(quiet.lifecycle.is_empty(), "restated identical lifecycle must not dirty lifecycle");
+
+        // 3. Adversarial controls: a member leaving the walk, a closed member re-entering, and a
+        // lifecycle transition ALL emit menu changes immediately.
+        let c2 = f.cut_u64();
+        f.view.state_open_set("kalshi", "rest/markets", "/markets", std::slice::from_ref(&a), Some(c2), c2);
+        f.apply(c2, stamp(c2), &Event::LifecycleSignal {
+            origin: "kalshi".into(), target: a.clone(), kind: LifecycleKind::Halted,
+            detail: "halted".into(), effective_at: None,
+        });
+        let left = f.menu_changes_since(c2).unwrap();
+        assert!(!left.listings.contains(&a_key));
+        assert!(left.listings.contains(&b_key), "omitted member leaving open set must dirty listing");
+        assert!(left.lifecycle.contains(&a_key), "lifecycle transition must dirty lifecycle");
+
+        let c3 = f.cut_u64();
+        f.view.state_open_set("kalshi", "rest/markets", "/markets", &[a, b], Some(c3), c3);
+        let reopened = f.menu_changes_since(c3).unwrap();
+        assert!(!reopened.listings.contains(&a_key));
+        assert!(reopened.listings.contains(&b_key), "re-opened member must dirty listing");
+    }
+
+    #[test]
     fn a_quiet_canonical_book_invalidates_its_alias_at_the_effective_halt() {
         let mut f = setup(true);
         let mut index = DepthIndex::default();

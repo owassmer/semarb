@@ -2106,9 +2106,11 @@ impl View {
             .or_default();
         for listing in stated {
             let key = scoped_key(listing.id());
-            self.depth_events.listing(cut, key.clone());
-            set.closed.remove(&key);
-            set.members.insert(key, (listing.clone(), cut));
+            let was_closed = set.closed.remove(&key).is_some();
+            let was_member = set.members.insert(key.clone(), (listing.clone(), cut)).is_some();
+            if was_closed || !was_member {
+                self.depth_events.listing(cut, key);
+            }
         }
         if let Some(began) = completes {
             let (kept, left): (BTreeMap<_, _>, BTreeMap<_, _>) =
@@ -3176,18 +3178,26 @@ impl View {
                         }
                     }
                 }
-                self.lifecycle_signals
-                    .entry(key.clone())
-                    .or_default()
-                    .push(LifecycleRecord {
-                        origin: origin.clone(),
-                        target: target.clone(),
-                        kind: *kind,
-                        detail: detail.clone(),
-                        effective_at: effective_at.clone(),
-                        stamp,
-                        cut,
-                    });
+                let records = self.lifecycle_signals.entry(key.clone()).or_default();
+                let lifecycle_changed = !records.iter().rev().find(|r| r.origin == *origin).is_some_and(
+                    |prev| {
+                        prev.kind == *kind
+                            && prev.detail == *detail
+                            && prev.effective_at == *effective_at
+                    },
+                );
+                records.push(LifecycleRecord {
+                    origin: origin.clone(),
+                    target: target.clone(),
+                    kind: *kind,
+                    detail: detail.clone(),
+                    effective_at: effective_at.clone(),
+                    stamp,
+                    cut,
+                });
+                if lifecycle_changed {
+                    self.depth_events.lifecycle(cut, key);
+                }
             }
             Event::ClockReading {
                 authority,
