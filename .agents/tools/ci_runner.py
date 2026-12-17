@@ -44,10 +44,20 @@ INTEGRATION_REF = "refs/heads/integration/one-state"
 LAND_MODE = "land"
 LAND_WT = CI_ROOT / "land-wt"
 HOLDS_DIR = CI_ROOT / "holds"
+# A deploy's request for a release gate that the merge queue's own release gate of the same tip is
+# already running: the running gate then finishes for it instead of giving way to a land.
+CLAIMS_DIR = CI_ROOT / "claims"
 # A land job whose green candidate could not move integration because the tip moved during its
 # gate (a push by hand) is replayed again on the new tip, this many times at most.
 LAND_ATTEMPTS = 3
 QUEUE_COMMITTER = {"GIT_COMMITTER_NAME": "SemArb merge queue", "GIT_COMMITTER_EMAIL": "merge-queue@semarb.invalid"}
+# The merge queue's release gate of integration's new tip (see follow_with_release): ranked behind
+# every land and giving way to one, so a land never waits on a release build.
+AUTO_RELEASE = "auto_release"
+# A pre-gate: a branch's newest commit, replayed onto the tip and checked by the land gate in the
+# gate's own checkout and target while nothing else is queued (see run_pregate_job), so the land
+# that follows finds its tests' results recorded and its build warm. It gives way to any other job.
+PREGATE_MODE = "pregate"
 # Per-commit verdict modes. A branch job in one of these modes whose content is already in
 # integration is dropped; release-gate and build-bin jobs name an exact commit's artifacts and stay.
 PER_COMMIT_MODES = ("fast", "release")
@@ -1034,13 +1044,19 @@ def yield_branch_to_release(job, stop, lanes):
     """
     artifact = (job.get("mode") == "release-gate" and not job.get("merge")
                 and not job.get("force") and int(job.get("priority", 1)) >= 1)
-    if not stop.enabled or not (artifact or already_in_integration_candidate(job)):
+    pregate = bool(job.get(PREGATE_MODE))
+    if not stop.enabled or not (artifact or pregate or already_in_integration_candidate(job)):
         return None
     while wait(lanes, timeout=1).not_done and stop.reason is None:
+        # The merge queue's own release gate gives way to any land, until a deploy claims it.
+        gives_way = bool(job.get(AUTO_RELEASE)) and not (CLAIMS_DIR / str(job["sha"])).exists()
         for _, queued in _read_queue():
             urgent = (queued.get("mode") == "release-gate" and queued.get("merge")
                       and queue_rank(queued)[0] < 0)
-            if (urgent or is_next_land(queued)) and held_by(queued) is None:
+            land = gives_way and verdict_mode_key(queued) == LAND_MODE
+            # A pre-gate is speculative: whatever else is asked for goes first.
+            anything = pregate and verdict_mode_key(queued) != PREGATE_MODE
+            if (urgent or land or anything or is_next_land(queued)) and held_by(queued) is None:
                 if stop.stop(f"yield to release {queued['sha']}"):
                     return queued["sha"]
                 return None
@@ -1192,7 +1208,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                         successor = release_successor(job)
                         if successor and stop.stop(f"superseded by {successor}"):
                             return drop_job(None, job, "superseded", {"by": successor})
-                elif mode == "release-gate":
+                elif mode == "release-gate" or job.get(PREGATE_MODE):
                     waiting = yield_branch_to_release(job, stop, [f_gate, f_py])
                     if waiting:
                         raise ReleaseWaiting(waiting)
@@ -1279,6 +1295,7 @@ def run_ci_job(job: dict[str, Any]) -> dict[str, Any]:
                     else {"advanced": False, "reason": "the release gate is red"}
                 )
             atomic_write_json(VERDICTS_DIR / mode / f"{sha}.json", verdict)
+            (CLAIMS_DIR / sha).unlink(missing_ok=True)
             return verdict
 
         if mode == "build-bin":
@@ -1839,6 +1856,37 @@ def run_per_commit_job(job: dict[str, Any]) -> dict[str, Any]:
     return verdict
 
 
+def run_pregate_job(job: dict[str, Any]) -> dict[str, Any]:
+    """Pre-gate a branch's commit: replay it onto the integration tip, as a land would, and run the
+    land gate on the result in the gate's own checkout and target, so its tests' passes are
+    recorded under the keys the land will look up (a test's key holds the paths its binary was
+    built at) and the target holds its build. Nothing moves; the verdict, under the submitted
+    commit, names the commit checked (`tested_as`) and the tip. A change already in integration,
+    or one that does not apply, is not checked."""
+    sha = str(job["sha"])
+    tip = integration_tip()
+    started = utc_now()
+    if tip and (adds_nothing_to(tip, sha) or sha == tip):
+        return drop_job(None, job, "in-integration", in_integration_detail(tip))
+    # The candidate keeps a ref, which the gate's checkout fetches it by.
+    replay = replay_onto_tip(sha, tip) if tip else {"ok": True, "candidate": sha, "replayed": 0}
+    context = {"base_tip": tip, "replayed": replay.get("replayed", 0)}
+    if not replay.get("ok") or replay.get("empty"):
+        verdict = {
+            "sha": sha, "mode": PREGATE_MODE, "status": "FAIL", "exit_code": 1,
+            "started_utc": started, "finished_utc": utc_now(), "wall_ms": 0,
+            "reason": "does not apply to the tip" if not replay.get("ok") else "adds nothing the queue ahead of it lacks",
+            "replay": replay, **context,
+        }
+        atomic_write_json(VERDICTS_DIR / PREGATE_MODE / f"{sha}.json", verdict)
+        return verdict
+    candidate = str(replay["candidate"])
+    checked = run_ci_job({**job, "sha": candidate, "mode": LAND_GATE_MODE, PREGATE_MODE: True, "merge": False})
+    verdict = {**checked, **context, "sha": sha, "mode": PREGATE_MODE, "tested_as": candidate}
+    atomic_write_json(VERDICTS_DIR / PREGATE_MODE / f"{sha}.json", verdict)
+    return verdict
+
+
 LAND_BATCH_MAX = 8
 
 
@@ -1950,7 +1998,7 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
         commit = chain[k - 1][1]
         if commit not in gated:
             gated[commit] = run_ci_job({
-                "sha": commit, "mode": "release-gate", "merge": False,
+                "sha": commit, "mode": LAND_GATE_MODE, "merge": False,
                 "land_candidate": True, "priority": 0, "all_lanes": all_lanes,
                 "force": any(job.get("force") for job, _, _ in chain[:k]),
                 "published_ns": published[commit],
@@ -2014,7 +2062,7 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
                     "replayed": replayed,
                     "landed_as": chain[green - 1][1],
                     "integration": integ,
-                    "gate_verdict": str(VERDICTS_DIR / "release-gate" / f"{chain[green - 1][1]}.json"),
+                    "gate_verdict": str(VERDICTS_DIR / LAND_GATE_MODE / f"{chain[green - 1][1]}.json"),
                 },
             )
         elif position == red:
@@ -2029,14 +2077,34 @@ def run_land_batch(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any] | Non
                     "base_tip": tip,
                     "candidate": candidate,
                     "replayed": replayed,
-                    "reason": f"the release gate is red with this change and green on {before}",
-                    "gate_verdict": str(VERDICTS_DIR / "release-gate" / f"{candidate}.json"),
+                    "reason": f"the land gate is red with this change and green on {before}",
+                    "gate_verdict": str(VERDICTS_DIR / LAND_GATE_MODE / f"{candidate}.json"),
                 },
             )
         else:
             _requeue_land(job)
             results[str(job["sha"])] = None
+    new_tip = integration_tip()
+    if new_tip and new_tip != tip:
+        follow_with_release(new_tip)
     return results
+
+
+def follow_with_release(tip: str) -> dict[str, Any] | None:
+    """Queue the release gate of integration's new tip `tip`: the shipping binaries built and tested
+    in the release profile and published, as `deploy/release.py stage` takes them. It ranks behind
+    every land and gives way to one that arrives while it runs (yield_branch_to_release), so a land
+    never waits on a release build; a newer tip's release gate supersedes a queued older one, and a
+    deploy that asks for this tip's release gate joins it and keeps it running."""
+    if not tip:
+        return None
+    for path, data in _read_queue():
+        if data.get(AUTO_RELEASE) and data.get("sha") != tip:
+            drop_job(path, data, "superseded", {"by": tip})
+    return enqueue_job({
+        "sha": tip, "mode": "release-gate", "priority": 1, AUTO_RELEASE: True,
+        "ref": INTEGRATION_REF, "submitted_by": "merge queue",
+    })
 
 
 def run_land_job(job: dict[str, Any]) -> dict[str, Any] | None:
@@ -2240,6 +2308,10 @@ def enqueue_job(job_payload: dict[str, Any]) -> dict[str, Any]:
             if active.get("sha") != sha or verdict_mode_key(active) != mode_key:
                 continue
             if all(not job_payload.get(flag) or active.get(flag) for flag in ("merge", "all_lanes")):
+                if active.get(AUTO_RELEASE) and not job_payload.get(AUTO_RELEASE):
+                    # A deploy waits on it now: it no longer gives way to lands.
+                    CLAIMS_DIR.mkdir(parents=True, exist_ok=True)
+                    (CLAIMS_DIR / sha).write_text(utc_now() + "\n", encoding="utf-8")
                 return {"state": "running", "job_id": active_path.stem, "sha": sha, "mode": mode_key}
     if verdict_path.is_file() and (force or job_payload.get("all_lanes")):
         verdict_path.unlink(missing_ok=True)
@@ -2296,6 +2368,12 @@ def queue_rank(data: dict[str, Any]) -> tuple[int, int]:
     on 14 Dec while every new land entered ahead of them (room #2622)."""
     if is_next_land(data):
         return (-2, 0)
+    # The merge queue's release gate of a new tip follows every land.
+    if data.get(AUTO_RELEASE):
+        return (1, 0)
+    # A pre-gate takes only the time nothing else wants.
+    if verdict_mode_key(data) == PREGATE_MODE:
+        return (3, 0)
     # A requested urgent integration release outranks a branch requesting
     # binaries. Both carry release-gate, including ordinary priority-2 builds.
     if data.get("mode") == "release-gate" and data.get("merge") and int(data.get("priority", 1)) < 0:
@@ -2636,6 +2714,8 @@ def daemon_loop(idle_exit_s: int) -> int:
                 try:
                     if mode_key in PER_COMMIT_MODES:
                         run_per_commit_job(job)
+                    elif mode_key == PREGATE_MODE:
+                        run_pregate_job(job)
                     else:
                         run_ci_job(job)
                 except ReleaseWaiting as waiting:
@@ -2663,7 +2743,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_enqueue = sub.add_parser("enqueue", help="Enqueue a commit SHA and print status JSON")
     p_enqueue.add_argument("sha")
-    p_enqueue.add_argument("--mode", choices=("fast", "release", "release-gate", "build-bin", LAND_MODE), default="fast")
+    p_enqueue.add_argument("--mode", choices=("fast", "release", "release-gate", "build-bin", LAND_MODE, PREGATE_MODE), default="fast")
     p_enqueue.add_argument("--bin-name", default="")
     p_enqueue.add_argument("--bin-kind", choices=("bin", "example"), default="bin")
     p_enqueue.add_argument("--package", default="")

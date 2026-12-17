@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::test_reach::Reaches;
 use crate::{run_checked, sha256_bytes, sha256_file};
 
 /// How long a recorded pass stands.
@@ -48,6 +49,35 @@ pub(crate) struct Plan {
     pub(crate) cached: Vec<CachedBinary>,
     pub(crate) unkeyed: BTreeMap<String, String>,
     pub(crate) keys: BTreeMap<String, String>,
+}
+
+/// A test a record answers for, and the commit whose gate ran it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedTest {
+    pub(crate) binary_id: String,
+    pub(crate) test: String,
+    pub(crate) head: String,
+}
+
+/// What a land gate runs, test by test ([`TestCache::plan_tests`]): a test runs unless a passing
+/// run recorded the same key, which binds the test's own name, the digest of every workspace item
+/// it reaches in the objects its binary was linked from (test_reach.rs), the gate's toolchain and
+/// profile, the tree's runtime inputs and, where it reaches `std::process`, its package's
+/// executables. A test whose key cannot be made runs, and is not recorded.
+#[derive(Debug, Default)]
+pub(crate) struct TestPlan {
+    /// Each binary's tests to run.
+    pub(crate) run: BTreeMap<String, BTreeSet<String>>,
+    /// The binaries every one of whose tests runs: the filter names the binary alone.
+    pub(crate) whole: BTreeSet<String>,
+    pub(crate) cached: Vec<CachedTest>,
+    pub(crate) unkeyed: BTreeMap<String, String>,
+    pub(crate) keys: BTreeMap<(String, String), String>,
+    /// Each binary's path and its file's identity as planned (device, inode, length, modification
+    /// time): a binary relinked while its tests run voids the plan. Its keys come from the objects
+    /// it was linked from, not from its bytes, so its identity is what the plan depends on.
+    pub(crate) binaries: BTreeMap<String, (PathBuf, String)>,
+    pub(crate) tests: usize,
 }
 
 impl TestCache {
@@ -150,29 +180,130 @@ impl TestCache {
         hasher.update(sha256_file(Path::new(binary_path))?.as_bytes());
         hasher.update(b"\n");
         let package = entry["package-id"].as_str().ok_or("no package-id")?;
-        if let Some(listed) = metadata["rust-build-meta"]["non-test-binaries"][package].as_array() {
-            let mut own: Vec<(String, PathBuf)> = Vec::new();
-            for exe in listed {
-                let (Some(name), Some(rel)) = (exe["name"].as_str(), exe["path"].as_str()) else {
-                    return Err(format!("{package} lists an executable with no name or path"));
-                };
-                own.push((name.to_owned(), Path::new(target_dir).join(rel)));
-            }
-            own.sort();
-            for (name, path) in own {
-                let digest = match executables.get(&path) {
-                    Some(digest) => digest.clone(),
-                    None => {
-                        let digest = sha256_file(&path)?;
-                        executables.insert(path.clone(), digest.clone());
-                        digest
-                    }
-                };
-                hasher.update(format!("{name}={digest}\n").as_bytes());
-            }
-        }
+        hasher.update(package_executables(metadata, target_dir, package, executables)?.as_bytes());
         hasher.update(self.inputs.as_bytes());
         Ok(hex(hasher))
+    }
+
+    /// Each test the test list `listing` names, keyed from its reach in `reaches` and looked up.
+    pub(crate) fn plan_tests(&self, metadata: &Value, listing: &Value, reaches: &Reaches, context: &str) -> Result<TestPlan, String> {
+        self.collect()?;
+        let target_dir = metadata["rust-build-meta"]["target-directory"]
+            .as_str()
+            .ok_or("the binaries metadata names no target directory")?;
+        let suites = listing["rust-suites"].as_object().ok_or("the test list has no rust-suites")?;
+        let mut executables: BTreeMap<PathBuf, String> = BTreeMap::new();
+        let mut plan = TestPlan::default();
+        for (binary_id, suite) in suites {
+            let entry = &metadata["rust-binaries"][binary_id.as_str()];
+            let path = PathBuf::from(entry["binary-path"].as_str().ok_or_else(|| format!("{binary_id} has no binary-path"))?);
+            let identity = file_identity(&path)?;
+            plan.binaries.insert(binary_id.clone(), (path, identity));
+            let cases = suite["testcases"].as_object().ok_or_else(|| format!("{binary_id} lists no testcases"))?;
+            let mut runs = BTreeSet::new();
+            let mut listed = 0usize;
+            for (test, case) in cases {
+                // An ignored test is not run by the gate, and is neither run nor recorded here.
+                if case["ignored"] == true {
+                    continue;
+                }
+                listed += 1;
+                let reach = match reaches.get(binary_id).and_then(|per| per.get(test)) {
+                    Some(Some(reach)) => reach,
+                    Some(None) | None => {
+                        runs.insert(test.clone());
+                        plan.unkeyed.insert(format!("{binary_id} {test}"), "no root of the test is a workspace item".into());
+                        continue;
+                    }
+                };
+                let mut hasher = Sha256::new();
+                hasher.update(b"semarb test verification v1\n");
+                for part in [binary_id.as_str(), test.as_str(), reach.digest.as_str(), context] {
+                    hasher.update(part.len().to_le_bytes());
+                    hasher.update(part.as_bytes());
+                }
+                if reach.spawns {
+                    let package = entry["package-id"].as_str().ok_or("no package-id")?;
+                    hasher.update(package_executables(metadata, target_dir, package, &mut executables)?.as_bytes());
+                }
+                hasher.update(self.inputs.as_bytes());
+                let key = hex(hasher);
+                match self.lookup_test(&key) {
+                    Ok(Some(head)) => plan.cached.push(CachedTest { binary_id: binary_id.clone(), test: test.clone(), head }),
+                    Ok(None) => {
+                        runs.insert(test.clone());
+                    }
+                    Err(why) => {
+                        runs.insert(test.clone());
+                        plan.unkeyed.insert(format!("{binary_id} {test}"), why);
+                    }
+                }
+                plan.keys.insert((binary_id.clone(), test.clone()), key);
+            }
+            plan.tests += listed;
+            if !runs.is_empty() {
+                if runs.len() == listed {
+                    plan.whole.insert(binary_id.clone());
+                }
+                plan.run.insert(binary_id.clone(), runs);
+            }
+        }
+        Ok(plan)
+    }
+
+    /// The inputs are those the plan was made under, and every binary is the one it planned.
+    pub(crate) fn revalidate_tests(&self, repo_root: &Path, plan: &TestPlan) -> Result<(), String> {
+        if inputs_digest(repo_root)? != self.inputs {
+            return Err("verification inputs changed while testing".into());
+        }
+        for (binary_id, (path, identity)) in &plan.binaries {
+            if file_identity(path)? != *identity {
+                return Err(format!("{binary_id} changed while testing"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Record each test of the plan that passed in `output`, alone: a test runs in a process of its
+    /// own, so a pass stands whatever its neighbours did. Returns how many it recorded.
+    pub(crate) fn record_tests(&self, plan: &TestPlan, output: &str, head: &str) -> Result<usize, String> {
+        let dir = self.dir.join("tests");
+        fs::create_dir_all(&dir).map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
+        let mut recorded = 0;
+        for (binary_id, tests) in passed_tests_by_binary(output) {
+            let Some(planned) = plan.run.get(&binary_id) else { continue };
+            for test in tests {
+                if !planned.contains(&test) {
+                    continue;
+                }
+                let Some(key) = plan.keys.get(&(binary_id.clone(), test.clone())) else { continue };
+                let evidence = json!({ "key": key, "binary_id": binary_id, "test": test, "head": head });
+                let record = json!({ "sha256": sha256_bytes(evidence.to_string().as_bytes()), "evidence": evidence });
+                let path = dir.join(format!("{key}.json"));
+                let staged = dir.join(format!(".{key}.{}.tmp", std::process::id()));
+                fs::write(&staged, record.to_string()).map_err(|err| format!("failed to write {}: {err}", staged.display()))?;
+                fs::rename(&staged, &path).map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+                recorded += 1;
+            }
+        }
+        Ok(recorded)
+    }
+
+    fn lookup_test(&self, key: &str) -> Result<Option<String>, String> {
+        let path = self.dir.join("tests").join(format!("{key}.json"));
+        if !path.is_file() || !self.fresh(&path) {
+            return Ok(None);
+        }
+        let text = fs::read_to_string(&path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+        let value: Value = serde_json::from_str(&text).map_err(|err| format!("{} is no record: {err}", path.display()))?;
+        let evidence = &value["evidence"];
+        if evidence["key"] != key || value["sha256"] != sha256_bytes(evidence.to_string().as_bytes()) {
+            return Err(format!("{} has a different verification commitment", path.display()));
+        }
+        match evidence["head"].as_str() {
+            Some(head) => Ok(Some(head.to_owned())),
+            None => Err(format!("{} names no commit", path.display())),
+        }
     }
 
     /// Record every binary this gate ran, with the tests that passed in it, from the output of a
@@ -278,17 +409,88 @@ impl TestCache {
 
     /// Remove the records past the TTL, so the directory holds what can still be used.
     fn collect(&self) -> Result<(), String> {
-        let entries = fs::read_dir(&self.dir)
-            .map_err(|err| format!("failed to read {}: {err}", self.dir.display()))?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension() == Some(OsStr::new("json")) && !self.fresh(&path) {
-                fs::remove_file(&path)
-                    .map_err(|err| format!("failed to remove {}: {err}", path.display()))?;
+        for dir in [self.dir.clone(), self.dir.join("tests")] {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(format!("failed to read {}: {err}", dir.display())),
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension() == Some(OsStr::new("json")) && !self.fresh(&path) {
+                    fs::remove_file(&path)
+                        .map_err(|err| format!("failed to remove {}: {err}", path.display()))?;
+                }
             }
         }
         Ok(())
     }
+}
+
+/// A file's identity on its filesystem: device, inode, length and modification time.
+fn file_identity(path: &Path) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(format!("{}:{}:{}:{}.{}", meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
+}
+
+/// The executables of `package`, by name and digest, one line each.
+fn package_executables(
+    metadata: &Value,
+    target_dir: &str,
+    package: &str,
+    executables: &mut BTreeMap<PathBuf, String>,
+) -> Result<String, String> {
+    let mut out = String::new();
+    if let Some(listed) = metadata["rust-build-meta"]["non-test-binaries"][package].as_array() {
+        let mut own: Vec<(String, PathBuf)> = Vec::new();
+        for exe in listed {
+            let (Some(name), Some(rel)) = (exe["name"].as_str(), exe["path"].as_str()) else {
+                return Err(format!("{package} lists an executable with no name or path"));
+            };
+            own.push((name.to_owned(), Path::new(target_dir).join(rel)));
+        }
+        own.sort();
+        for (name, path) in own {
+            let digest = match executables.get(&path) {
+                Some(digest) => digest.clone(),
+                None => {
+                    let digest = sha256_file(&path)?;
+                    executables.insert(path.clone(), digest.clone());
+                    digest
+                }
+            };
+            out.push_str(&format!("{name}={digest}\n"));
+        }
+    }
+    Ok(out)
+}
+
+/// The nextest filter that runs exactly the plan's tests: a binary all of whose tests run by its
+/// id, another by its id and each test's exact name. A name the filter grammar cannot hold whole
+/// (a parenthesis, a comma or a space) runs its whole binary.
+pub(crate) fn filterset(plan: &TestPlan) -> String {
+    let plain = |name: &str| !name.chars().any(|c| matches!(c, '(' | ')' | ',') || c.is_whitespace());
+    let mut terms = Vec::new();
+    for (binary_id, tests) in &plan.run {
+        if plan.whole.contains(binary_id) || !plain(binary_id) || !tests.iter().all(|test| plain(test)) {
+            terms.push(format!("binary_id(={binary_id})"));
+        } else {
+            let names: Vec<String> = tests.iter().map(|test| format!("test(={test})")).collect();
+            terms.push(format!("(binary_id(={binary_id}) & ({}))", names.join(" | ")));
+        }
+    }
+    terms.join(" | ")
+}
+
+/// One line per test the per-test record answers for, as [`cached_lines`] writes them.
+pub(crate) fn cached_test_lines(cached: &[CachedTest]) -> String {
+    let mut out = String::new();
+    for test in cached {
+        let head: String = test.head.chars().take(12).collect();
+        out.push_str(&format!("        PASS [cached from {head}] {} {}\n", test.binary_id, test.test));
+    }
+    out
 }
 
 /// `metadata` with only the binaries this gate runs: nextest runs what it lists.

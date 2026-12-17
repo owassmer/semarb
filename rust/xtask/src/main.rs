@@ -19,6 +19,7 @@
 mod ast_audit;
 mod formal;
 mod test_cache;
+mod test_reach;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -27,7 +28,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -2110,14 +2111,15 @@ fn nextest_config_file(paths: &Paths, scratch: &Path) -> Result<PathBuf, String>
 /// with no incremental state, so the binaries it publishes are the ones its tests ran.
 ///
 /// A land gate (the runner sets `SEMARB_XTASK_GATE_LAND=1`) checks a change before it lands and
-/// publishes nothing, so it compiles incrementally, in 256 codegen units per crate: rustc reuses
-/// every unit whose inputs the change left alone. LLVM codegen was 80-90% of each workspace
-/// crate's compile on the 8-vCPU gate-1 (eee0d0d6: codec 10.6 s front-end, 35.7 s codegen;
-/// capture 6.4 s and 52.9 s), and without incremental state every gate generated it again for
-/// the changed crate and every crate after it. The settings are the release profile's in every
-/// other respect (opt-level, overflow checks, no debug assertions), so a test sees the code the
-/// release compiles, and clippy's release lints read the same `cfg`. The binaries that ship get
-/// their own release gate before a release is staged (`deploy/release.py stage`).
+/// publishes nothing, so it builds in the `land` profile (rust/Cargo.toml): the release profile's
+/// semantics (overflow checks on, debug assertions off, the release `cfg`), compiled incrementally
+/// into 256 units per crate with the workspace's own crates unoptimized, so a change recompiles
+/// only the units it touched and generates no optimized code for them. Its workspace crates are
+/// compiled by `clippy-driver` with the clippy lane's `-D warnings`: the build that makes the tests
+/// is the lint, of the same targets `--all-targets` reads (lib, bins, tests, and the examples,
+/// built beside the run), in one front end instead of two. It runs each test whose key no passing
+/// run recorded (test_cache.rs, test_reach.rs). The binaries that ship get their own release gate
+/// before a release is staged (`deploy/release.py stage`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GateBuild {
     Release,
@@ -2141,11 +2143,105 @@ impl GateBuild {
                 cmd.env("CARGO_INCREMENTAL", "0");
             }
             Self::Land => {
-                cmd.env("CARGO_INCREMENTAL", "1")
-                    .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "256");
+                cmd.env("CARGO_INCREMENTAL", "1");
             }
         }
     }
+
+    /// The cargo profile the test lane builds in.
+    fn profile(self) -> &'static str {
+        match self {
+            Self::Release => "release",
+            Self::Land => "land",
+        }
+    }
+
+    /// A land gate's build of the workspace's crates through `driver` (`clippy-driver`), with the
+    /// clippy lane's arguments, as `cargo clippy -- -D warnings` passes them.
+    fn lint(self, cmd: &mut Command, driver: Option<&Path>) {
+        if let (Self::Land, Some(driver)) = (self, driver) {
+            cmd.env("RUSTC_WORKSPACE_WRAPPER", driver)
+                .env("CLIPPY_ARGS", "-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__");
+        }
+    }
+}
+
+/// The toolchain's `clippy-driver`: the one `cargo clippy` would run, in the toolchain the
+/// workspace pins.
+fn clippy_driver(paths: &Paths) -> Result<PathBuf, String> {
+    let sysroot = run_checked(
+        Command::new("rustc")
+            .current_dir(&paths.rust_dir)
+            .env("PATH", &paths.path_env)
+            .args(["--print", "sysroot"]),
+        "rustc --print sysroot",
+    )?;
+    let driver = Path::new(sysroot.trim()).join("bin").join("clippy-driver");
+    if !driver.is_file() {
+        return Err(format!("the land gate lints with {}, which is not installed", driver.display()));
+    }
+    Ok(driver)
+}
+
+/// What the record answers for in one gate: a land gate's tests, a release gate's binaries, or
+/// nothing, where there is no record or it cannot be read.
+enum Planned {
+    Tests(test_cache::TestPlan),
+    Binaries(test_cache::Plan),
+    Off,
+}
+
+/// A land gate's plan, test by test: every test of every binary the build listed (nextest's test
+/// list, read from the binaries it built), each one's reach in the objects the build compiled, and
+/// the record looked up. The key's context is the toolchain, the profile and the flags the build
+/// compiled with.
+#[allow(clippy::too_many_arguments)]
+fn plan_by_test(
+    paths: &Paths,
+    accel: &CiAccel,
+    cache: &test_cache::TestCache,
+    listed_json: &Value,
+    binaries_metadata: &Path,
+    cargo_metadata: &Path,
+    nextest_config: &Path,
+    gate_build: GateBuild,
+    rustc_v: &str,
+) -> Result<test_cache::TestPlan, String> {
+    let mut list = Command::new(&paths.cargo_bin);
+    list.current_dir(&paths.rust_dir)
+        .env("PATH", &paths.path_env)
+        .args(["nextest", "list", "--message-format", "json", "--binaries-metadata"])
+        .arg(binaries_metadata)
+        .arg("--cargo-metadata")
+        .arg(cargo_metadata)
+        .arg("--config-file")
+        .arg(nextest_config);
+    accel.apply(&mut list);
+    let t = Instant::now();
+    let listing: Value = serde_json::from_str(&run_checked(&mut list, "workspace test list")?)
+        .map_err(|err| format!("the test list is no JSON: {err}"))?;
+    eprintln!("semarb test lane: tests listed in {:.1} s", t.elapsed().as_secs_f64());
+    let target = listed_json["rust-build-meta"]["target-directory"]
+        .as_str()
+        .ok_or("the binaries metadata names no target directory")?;
+    let profile_dir = Path::new(target).join(gate_build.profile());
+    let flags = match env::var_os("RUSTFLAGS") {
+        Some(flags) => flags.to_string_lossy().into_owned(),
+        None => "(no RUSTFLAGS)".to_owned(),
+    };
+    let context = format!(
+        "{}\nprofile {}, linted by clippy-driver\nRUSTFLAGS {flags}\nlinker {}\n",
+        rustc_v.trim(),
+        gate_build.profile(),
+        accel.summary_json()
+    );
+    let t = Instant::now();
+    let (reaches, items) = test_reach::reach_all(&profile_dir, &listing, &context)?;
+    eprintln!("semarb test lane: {items} compiled items read, every test's reach in {:.1} s", t.elapsed().as_secs_f64());
+    let t = Instant::now();
+    let plan = cache.plan_tests(listed_json, &listing, &reaches, &context);
+    eprintln!("semarb test lane: tests keyed and looked up in {:.1} s", t.elapsed().as_secs_f64());
+    plan
 }
 
 /// The gate's test lane:
@@ -2163,6 +2259,7 @@ impl GateBuild {
 ///    runs only the test binaries no passing run recorded with the same bytes, package
 ///    executables and runtime inputs (see test_cache.rs), and reports the others' passes under the
 ///    commit whose gate ran them; a release gate runs every one.
+#[allow(clippy::too_many_arguments)]
 fn run_test_lane(
     paths: &Paths,
     scratch: &Path,
@@ -2170,6 +2267,8 @@ fn run_test_lane(
     cores: usize,
     skip_repro_build: bool,
     gate_build: GateBuild,
+    driver: Option<&Path>,
+    rustc_v: &str,
 ) -> Result<TestLaneOut, String> {
     let t0 = Instant::now();
     // The test build and shipping binary checks finish before nextest starts. Let it
@@ -2185,6 +2284,7 @@ fn run_test_lane(
         .env("PATH", &paths.path_env)
         .env("CARGO_BUILD_JOBS", &lane_jobs);
     gate_build.apply(&mut build);
+    gate_build.lint(&mut build, driver);
     build
         .args([
             "nextest",
@@ -2195,7 +2295,8 @@ fn run_test_lane(
             "--lib",
             "--bins",
             "--tests",
-            "--release",
+            "--cargo-profile",
+            gate_build.profile(),
             "--locked",
             "--offline",
             "--timings",
@@ -2208,43 +2309,11 @@ fn run_test_lane(
         .arg(&nextest_config);
     accel.apply(&mut build);
     let listed = run_checked(&mut build, "workspace release test build")?;
+    eprintln!("semarb test lane: built in {:.1} s", t0.elapsed().as_secs_f64());
     fs::write(&binaries_metadata, &listed)
         .map_err(|err| format!("failed to write {}: {err}", binaries_metadata.display()))?;
-    // Reuse passes only for the exact executable and verified runtime inputs.
-    // The record never fails a gate: where it cannot be read or kept, every binary runs.
-    let cache = match test_cache::TestCache::from_env(&paths.repo_root, gate_build == GateBuild::Land) {
-        Ok(cache) => cache,
-        Err(why) => {
-            eprintln!("semarb test cache: off for this gate: {why}");
-            None
-        }
-    };
-    let planned = match &cache {
-        Some(cache) => match serde_json::from_str::<Value>(&listed)
-            .map_err(|err| format!("the test build's binary list is no JSON: {err}"))
-            .and_then(|listed_json| {
-                let plan = cache.plan(&listed_json)?;
-                let run_metadata = scratch.join("nextest-binaries-run.json");
-                fs::write(
-                    &run_metadata,
-                    test_cache::metadata_to_run(&listed_json, &plan.to_run).to_string(),
-                )
-                .map_err(|err| format!("failed to write {}: {err}", run_metadata.display()))?;
-                Ok((plan, run_metadata))
-            }) {
-            Ok(planned) => Some(planned),
-            Err(why) => {
-                eprintln!("semarb test cache: every binary runs: {why}");
-                None
-            }
-        },
-        None => None,
-    };
-    let (plan, run_metadata) = match planned {
-        Some((plan, run_metadata)) => (Some(plan), run_metadata),
-        None => (None, binaries_metadata.clone()),
-    };
-    let runs_nothing = plan.as_ref().is_some_and(|plan| plan.to_run.is_empty());
+    let listed_json: Value = serde_json::from_str(&listed)
+        .map_err(|err| format!("the test build's binary list is no JSON: {err}"))?;
     let mut metadata = Command::new(&paths.cargo_bin);
     metadata
         .current_dir(&paths.rust_dir)
@@ -2261,7 +2330,63 @@ fn run_test_lane(
     let metadata_json = run_checked(&mut metadata, "cargo metadata")?;
     fs::write(&cargo_metadata, metadata_json)
         .map_err(|err| format!("failed to write {}: {err}", cargo_metadata.display()))?;
+    // Reuse passes only for the exact executable and verified runtime inputs: a land gate test by
+    // test, from each test's reach, a release gate binary by binary. The record never fails a gate:
+    // where it cannot be read or kept, every test runs.
+    let t_inputs = Instant::now();
+    let cache = match test_cache::TestCache::from_env(&paths.repo_root, gate_build == GateBuild::Land) {
+        Ok(cache) => cache,
+        Err(why) => {
+            eprintln!("semarb test cache: off for this gate: {why}");
+            None
+        }
+    };
+    eprintln!("semarb test lane: runtime inputs read in {:.1} s", t_inputs.elapsed().as_secs_f64());
+    let run_metadata = scratch.join("nextest-binaries-run.json");
+    let planned = match &cache {
+        None => Planned::Off,
+        Some(cache) => {
+            let plan = if gate_build == GateBuild::Land {
+                plan_by_test(
+                    paths,
+                    accel,
+                    cache,
+                    &listed_json,
+                    &binaries_metadata,
+                    &cargo_metadata,
+                    &nextest_config,
+                    gate_build,
+                    rustc_v,
+                )
+                .map(Planned::Tests)
+            } else {
+                cache.plan(&listed_json).map(Planned::Binaries)
+            };
+            match plan.and_then(|plan| {
+                let to_run: BTreeSet<String> = match &plan {
+                    Planned::Tests(plan) => plan.run.keys().cloned().collect(),
+                    Planned::Binaries(plan) => plan.to_run.clone(),
+                    Planned::Off => BTreeSet::new(),
+                };
+                fs::write(&run_metadata, test_cache::metadata_to_run(&listed_json, &to_run).to_string())
+                    .map_err(|err| format!("failed to write {}: {err}", run_metadata.display()))?;
+                Ok(plan)
+            }) {
+                Ok(plan) => plan,
+                Err(why) => {
+                    eprintln!("semarb test cache: every test runs: {why}");
+                    Planned::Off
+                }
+            }
+        }
+    };
+    let (runs_nothing, filter, run_metadata) = match &planned {
+        Planned::Tests(plan) => (plan.run.is_empty(), Some(test_cache::filterset(plan)), run_metadata),
+        Planned::Binaries(plan) => (plan.to_run.is_empty(), None, run_metadata),
+        Planned::Off => (false, None, binaries_metadata.clone()),
+    };
     let build_ms = t0.elapsed().as_millis();
+    eprintln!("semarb test lane: planned at {:.1} s", t0.elapsed().as_secs_f64());
 
     let t_bins = Instant::now();
     let release_binaries = if skip_repro_build || gate_build == GateBuild::Land {
@@ -2295,6 +2420,9 @@ fn run_test_lane(
                     "--final-status-level",
                     "fail",
                 ]);
+            if let Some(filter) = &filter {
+                nextest.arg("-E").arg(filter);
+            }
             accel.apply(&mut nextest);
             (
                 run_checked_combined(&mut nextest, "workspace release nextest"),
@@ -2309,6 +2437,7 @@ fn run_test_lane(
                 .env("PATH", &paths.path_env)
                 .env("CARGO_BUILD_JOBS", &lane_jobs);
             gate_build.apply(&mut doctests);
+            gate_build.lint(&mut doctests, driver);
             doctests
                 .args([
                     "test",
@@ -2316,15 +2445,41 @@ fn run_test_lane(
                     "--workspace",
                     "--exclude",
                     "xtask",
-                    "--release",
+                    "--profile",
+                    gate_build.profile(),
                     "--locked",
                     "--offline",
                 ]);
             accel.apply(&mut doctests);
-            (
-                run_checked(&mut doctests, "workspace release doctests"),
-                t.elapsed().as_millis(),
-            )
+            let doc = run_checked(&mut doctests, "workspace release doctests");
+            // A land gate lints the examples as it lints the rest: built by the same driver in the
+            // same target, after the doctests release the target's lock.
+            let doc = match (gate_build, doc) {
+                (GateBuild::Land, Ok(doc_out)) => {
+                    let mut examples = Command::new(&paths.cargo_bin);
+                    examples
+                        .current_dir(&paths.rust_dir)
+                        .env("PATH", &paths.path_env)
+                        .env("CARGO_BUILD_JOBS", &lane_jobs);
+                    gate_build.apply(&mut examples);
+                    gate_build.lint(&mut examples, driver);
+                    examples.args([
+                        "build",
+                        "--workspace",
+                        "--exclude",
+                        "xtask",
+                        "--examples",
+                        "--profile",
+                        gate_build.profile(),
+                        "--locked",
+                        "--offline",
+                    ]);
+                    accel.apply(&mut examples);
+                    run_checked(&mut examples, "workspace examples, linted").map(|ex| format!("{doc_out}\n{ex}"))
+                }
+                (GateBuild::Land | GateBuild::Release, doc) => doc,
+            };
+            (doc, t.elapsed().as_millis())
         });
         (
             h_run
@@ -2337,48 +2492,88 @@ fn run_test_lane(
     });
     let (run_out, run_ms) = run?;
     let (doc_out, doc_ms) = doc?;
+    eprintln!(
+        "semarb test lane: tests ran in {:.1} s, doctests{} in {:.1} s",
+        Duration::from_millis(u64::try_from(run_ms).map_err(|e| e.to_string())?).as_secs_f64(),
+        match gate_build {
+            GateBuild::Land => " and linted examples",
+            GateBuild::Release => "",
+        },
+        Duration::from_millis(u64::try_from(doc_ms).map_err(|e| e.to_string())?).as_secs_f64(),
+    );
     // What the record holds and what this gate adds to it: the runner reads the summary line, and
     // the gate's own checks read a reused pass as the line its recording run printed.
     let mut reused = String::new();
-    if let (Some(cache), Some(plan)) = (&cache, &plan) {
-        let metadata = serde_json::from_str(&listed).map_err(|err| err.to_string())?;
-        cache.revalidate(&paths.repo_root, &metadata, plan)?;
-        let recorded = match run_checked(
+    let head = || -> Result<String, String> {
+        run_checked(
             Command::new("git").current_dir(&paths.repo_root).args(["rev-parse", "HEAD"]),
             "git rev-parse HEAD",
         )
-        .and_then(|head| match &run_out {
-            Ok(nx) => cache.record(plan, nx, head.trim()),
-            Err(failure) => {
-                let mut list = Command::new(&paths.cargo_bin);
-                list.current_dir(&paths.rust_dir)
-                    .env("PATH", &paths.path_env)
-                    .args(["nextest", "list", "--message-format", "json", "--binaries-metadata"])
-                    .arg(&run_metadata)
-                    .arg("--cargo-metadata")
-                    .arg(&cargo_metadata)
-                    .arg("--config-file")
-                    .arg(&nextest_config);
-                accel.apply(&mut list);
-                let listed = run_checked(&mut list, "workspace release test cases")?;
-                let suites = serde_json::from_str(&listed).map_err(|err| err.to_string())?;
-                cache.completed(plan, failure, &suites, head.trim())
-            }
-        }) {
-            Ok(recorded) => json!(recorded),
-            Err(why) => json!({ "not_recorded": why }),
-        };
-        let summary = json!({
-            "binaries": plan.to_run.len() + plan.cached.len(),
-            "ran": plan.to_run.len(),
-            "cached": plan.cached.len(),
-            "unkeyed": plan.unkeyed,
-            "recorded": recorded,
-            "cached_binaries": plan.cached.iter().map(|b| b.binary_id.clone()).collect::<Vec<_>>(),
-            "inputs_sha256": cache.inputs(),
-            "nodes": plan.keys,
-        });
-        reused = format!("semarb test cache: {summary}\n{}", test_cache::cached_lines(&plan.cached));
+        .map(|head| head.trim().to_owned())
+    };
+    match (&cache, &planned) {
+        (Some(cache), Planned::Tests(plan)) => {
+            let output = match &run_out {
+                Ok(nx) => nx.as_str(),
+                Err(failure) => failure.as_str(),
+            };
+            let recorded = match cache
+                .revalidate_tests(&paths.repo_root, plan)
+                .and_then(|()| head())
+                .and_then(|head| cache.record_tests(plan, output, &head))
+            {
+                Ok(recorded) => json!(recorded),
+                Err(why) => json!({ "not_recorded": why }),
+            };
+            let summary = json!({
+                "per_test": true,
+                "tests": plan.tests,
+                "ran": plan.run.values().map(BTreeSet::len).sum::<usize>(),
+                "cached": plan.cached.len(),
+                "binaries_run": plan.run.len(),
+                "unkeyed": plan.unkeyed,
+                "recorded": recorded,
+                "inputs_sha256": cache.inputs(),
+            });
+            reused = format!("semarb test cache: {summary}\n{}", test_cache::cached_test_lines(&plan.cached));
+        }
+        (Some(cache), Planned::Binaries(plan)) => {
+            let metadata = serde_json::from_str(&listed).map_err(|err| err.to_string())?;
+            cache.revalidate(&paths.repo_root, &metadata, plan)?;
+            let recorded = match head().and_then(|head| match &run_out {
+                Ok(nx) => cache.record(plan, nx, &head),
+                Err(failure) => {
+                    let mut list = Command::new(&paths.cargo_bin);
+                    list.current_dir(&paths.rust_dir)
+                        .env("PATH", &paths.path_env)
+                        .args(["nextest", "list", "--message-format", "json", "--binaries-metadata"])
+                        .arg(&run_metadata)
+                        .arg("--cargo-metadata")
+                        .arg(&cargo_metadata)
+                        .arg("--config-file")
+                        .arg(&nextest_config);
+                    accel.apply(&mut list);
+                    let listed = run_checked(&mut list, "workspace release test cases")?;
+                    let suites = serde_json::from_str(&listed).map_err(|err| err.to_string())?;
+                    cache.completed(plan, failure, &suites, &head)
+                }
+            }) {
+                Ok(recorded) => json!(recorded),
+                Err(why) => json!({ "not_recorded": why }),
+            };
+            let summary = json!({
+                "binaries": plan.to_run.len() + plan.cached.len(),
+                "ran": plan.to_run.len(),
+                "cached": plan.cached.len(),
+                "unkeyed": plan.unkeyed,
+                "recorded": recorded,
+                "cached_binaries": plan.cached.iter().map(|b| b.binary_id.clone()).collect::<Vec<_>>(),
+                "inputs_sha256": cache.inputs(),
+                "nodes": plan.keys,
+            });
+            reused = format!("semarb test cache: {summary}\n{}", test_cache::cached_lines(&plan.cached));
+        }
+        (None, _) | (Some(_), Planned::Off) => {}
     }
     match (run_out, doc_out) {
         (Ok(nx), Ok(doc)) => Ok(TestLaneOut {
@@ -2443,10 +2638,19 @@ fn cmd_gate_inner(
     }
     let (profile_tx, profile_rx) = std::sync::mpsc::channel::<Result<(Value, String), String>>();
     let rustc_ref: &str = &rustc_v;
+    // A land gate lints in its test build (see GateBuild::lint); a release gate in its clippy lane.
+    let driver = match gate_build {
+        GateBuild::Land => Some(clippy_driver(paths)?),
+        GateBuild::Release => None,
+    };
+    let driver_ref = driver.as_deref();
     let accel_ref = &accel;
     let (lane_clippy_ms, tests, checks, formal) = thread::scope(|scope| {
         let h_clippy = scope.spawn(|| -> Result<u128, String> {
             let t0 = Instant::now();
+            if gate_build == GateBuild::Land {
+                return Ok(0);
+            }
             let clippy_jobs = (cores / 4).max(2).to_string();
             let clippy_target = xtask_clippy_dir(paths);
             // Clippy checks without generating code and finishes well before the test lane, so it
@@ -2476,7 +2680,7 @@ fn cmd_gate_inner(
         });
 
         let h_tests =
-            scope.spawn(|| run_test_lane(paths, scratch, &accel, cores, skip_repro_build, gate_build));
+            scope.spawn(|| run_test_lane(paths, scratch, &accel, cores, skip_repro_build, gate_build, driver_ref, rustc_ref));
 
         let h_checks = scope.spawn(move || -> Result<ChecksLaneOut, String> {
             let t0 = Instant::now();
@@ -2650,7 +2854,7 @@ fn cmd_gate_inner(
         "ci_acceleration": accel.summary_json(),
         "gate_build": match gate_build {
             GateBuild::Release => "release: the shipping binaries' target, non-incremental",
-            GateBuild::Land => "land: incremental, 256 codegen units, no shipping binaries",
+            GateBuild::Land => "land: the land profile, incremental, linted by clippy-driver in the test build, each test keyed by its reach, no shipping binaries",
         },
         "roadmap_lock": checks.roadmap_lock,
         "ast_audit": checks.ast_audit,
@@ -2733,6 +2937,7 @@ fn main() -> ExitCode {
                 Ok(())
             })
         }
+        Some("reach") => test_reach::cmd(&args[1..]),
         Some("gate") => {
             let mut skip_lean = false;
             let mut skip_repro = false;

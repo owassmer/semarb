@@ -9,7 +9,9 @@ Replaces tar+scp+rm-rf syncs and 8 private full builds with one git-backed seria
   python3 .agents/tools/ci.py --detach                 # push + enqueue and return immediately
   python3 .agents/tools/ci.py --all-lanes              # run every lane to its end (default: a red lane stops the others)
   python3 .agents/tools/ci.py --land                   # land HEAD: replay it onto integration/one-state, run the
-                                                       # release gate on the result, and move integration to it on green
+                                                       # land gate on the result (incremental, linted in its build,
+                                                       # each test whose reach changed) and move integration to it on
+                                                       # green; the release gate of the new tip follows, behind lands
   python3 .agents/tools/ci.py --land --next            # the release lane (integrator): gate HEAD alone, ahead of every
                                                        # queued job, after only the job already running
   python3 .agents/tools/ci.py queue                    # the queue in the order the runner takes it, with holds
@@ -467,7 +469,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--land",
         action="store_true",
-        help="Land this commit: replay it onto integration/one-state, run the release gate, move integration on green",
+        help="Land this commit: replay it onto integration/one-state, run the land gate, move integration on green (the new tip's release gate follows)",
     )
     parser.add_argument(
         "--next",
@@ -490,6 +492,11 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=None,
         help="Queue priority (0=integration, 1=build-bin, 2=branch)",
+    )
+    parser.add_argument(
+        "--pregate",
+        action="store_true",
+        help="Pre-gate this commit in gate-1's idle time: the land gate on it replayed onto the tip, giving way to any other job; nothing moves (implies --detach)",
     )
     parser.add_argument("--detach", action="store_true", help="Enqueue and return immediately without waiting")
     parser.add_argument("--status", action="store_true", help="Check verdict/queue status without enqueuing")
@@ -556,8 +563,12 @@ def main(argv: list[str] | None = None) -> int:
         mode = (
             "land"
             if args.land
+            else "pregate"
+            if args.pregate
             else "release-gate" if args.release_gate else ("release" if args.release else "fast")
         )
+        if args.pregate:
+            args.detach = True
         status_mode = mode
         ref_arg = args.target
 
@@ -589,6 +600,8 @@ def main(argv: list[str] | None = None) -> int:
             prio = 0
         elif is_build:
             prio = 1
+        elif args.pregate:
+            prio = 3
         else:
             prio = 2
     submitter = detect_submitter(repo, ref_arg)

@@ -175,6 +175,27 @@ opt-level = 3
 [profile.ci.package.aws-lc-rs]
 opt-level = 3
 
+# The land gate's build (`xtask gate` with `SEMARB_XTASK_GATE_LAND=1`): every check of the release
+# gate on the release profile's semantics (overflow checks on, debug assertions off, the release
+# `cfg`), compiled incrementally into 256 units per crate with the workspace's own crates
+# unoptimized, so a change recompiles only the units it touched and generates no optimized code
+# for them. The dependencies, which a change does not recompile, and `reading`, whose tests run
+# its model, are optimized as in release. Replayed on real commits with 8 cores (c971bb19 ->
+# cd38dbaa, 553dd36e -> 619d1aec, 619d1aec -> c971bb19): 160, 142 and 85 s, against 355, 218 and
+# 160 s at opt-level 1 and 472 s (the first) incremental at opt-level 3. Nothing it builds ships:
+# the release gate builds what ships in the release profile.
+[profile.land]
+inherits = "release"
+opt-level = 0
+incremental = true
+codegen-units = 256
+
+[profile.land.package."*"]
+opt-level = 3
+
+[profile.land.package.reading]
+opt-level = 3
+
 # For every crate but `exact`, which states its own, stricter table. What these crates may not
 # call is in `clippy.toml` beside this file.
 [workspace.lints.rust]

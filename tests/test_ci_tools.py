@@ -873,13 +873,14 @@ def _fake_gate(runner, mirror: Path, gates: list, *, red_if_tree_has: str = "", 
     """A land gate that is red exactly when the commit's tree holds `red_if_tree_has`."""
 
     def fake_run_ci_job(job):
-        assert job["mode"] == "release-gate" and job["merge"] is False
+        # A land candidate is checked by the land gate; the release gate follows the new tip.
+        assert job["mode"] == runner.LAND_GATE_MODE and job["merge"] is False
         gates.append(job["sha"])
         if on_gate is not None:
             on_gate()
         names = _git(mirror, "ls-tree", "--name-only", job["sha"]).split()
         red = bool(red_if_tree_has) and red_if_tree_has in names
-        return {"sha": job["sha"], "mode": "release-gate", "status": "FAIL" if red else "PASS", "exit_code": 1 if red else 0, "lanes": {}}
+        return {"sha": job["sha"], "mode": runner.LAND_GATE_MODE, "status": "FAIL" if red else "PASS", "exit_code": 1 if red else 0, "lanes": {}}
 
     return fake_run_ci_job
 
@@ -924,7 +925,7 @@ def test_land_job_moves_integration_only_on_a_green_gate_and_retries_when_the_ti
 
     monkeypatch.setattr(runner, "run_ci_job", _fake_gate(runner, mirror, gates, on_gate=push_by_hand))
     assert runner.run_land_job(job) is None
-    requeued = [json.loads(p.read_text(encoding="utf-8")) for p in (tmp_path / "queue").glob("*.json")]
+    requeued = [d for d in (json.loads(p.read_text(encoding="utf-8")) for p in (tmp_path / "queue").glob("*.json")) if not d.get("auto_release")]
     assert len(requeued) == 1 and requeued[0]["attempt"] == 2 and requeued[0]["submitted_utc"] == job["submitted_utc"]
 
     moved_tip = runner.integration_tip()
@@ -954,6 +955,123 @@ def test_a_green_batch_lands_every_change_on_one_gate(tmp_path: Path, monkeypatc
     assert [out[s]["candidate"] for s in shas] == _git(mirror, "rev-list", "--reverse", f"{w['tip']}..{top}").split()
 
 
+def _auto_releases(tmp_path: Path) -> list:
+    return [
+        data for data in (json.loads(p.read_text(encoding="utf-8")) for p in (tmp_path / "queue").glob("*.json"))
+        if data.get("auto_release")
+    ]
+
+
+def test_a_landed_tip_gets_its_release_gate_behind_every_land_and_a_newer_tip_supersedes_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    w = _land_world(tmp_path, monkeypatch)
+    runner, mirror = w["runner"], w["mirror"]
+    gates: list[str] = []
+    monkeypatch.setattr(runner, "run_ci_job", _fake_gate(runner, mirror, gates))
+    first = _branch(w, "work/r1", {"r1.txt": "1\n"})
+    runner.run_land_batch(_land_jobs(first))
+    tip1 = runner.integration_tip()
+    queued = _auto_releases(tmp_path)
+    assert [(q["sha"], q["mode"], q["ref"]) for q in queued] == [(tip1, "release-gate", runner.INTEGRATION_REF)]
+    # Behind a land, ahead of a branch check.
+    assert runner.queue_rank({"mode": "land", "priority": 0}) < runner.queue_rank(queued[0])
+    assert runner.queue_rank(queued[0]) < runner.queue_rank({"mode": "fast", "priority": 2})
+    second = _branch(w, "work/r2", {"r2.txt": "2\n"})
+    runner.run_land_batch(_land_jobs(second))
+    tip2 = runner.integration_tip()
+    assert tip2 != tip1 and [q["sha"] for q in _auto_releases(tmp_path)] == [tip2]
+    # A red land moves nothing and queues no release gate.
+    red = _branch(w, "work/r3", {"c.txt": "red\n"})
+    monkeypatch.setattr(runner, "run_ci_job", _fake_gate(runner, mirror, gates, red_if_tree_has="c.txt"))
+    runner.run_land_batch(_land_jobs(red))
+    assert runner.integration_tip() == tip2 and [q["sha"] for q in _auto_releases(tmp_path)] == [tip2]
+
+
+def test_the_queues_release_gate_gives_way_to_a_land_until_a_deploy_claims_it(tmp_path, monkeypatch):
+    runner = _load("ci_runner")
+    monkeypatch.setattr(runner, "QUEUE_DIR", tmp_path / "queue")
+    monkeypatch.setattr(runner, "HOLDS_DIR", tmp_path / "holds")
+    monkeypatch.setattr(runner, "CLAIMS_DIR", tmp_path / "claims")
+    monkeypatch.setattr(runner, "IN_PROGRESS_DIR", tmp_path / "in_progress")
+    monkeypatch.setattr(runner, "already_in_integration_candidate", lambda job: False)
+    (tmp_path / "queue").mkdir()
+    (tmp_path / "in_progress").mkdir()
+    release = {"sha": "c" * 40, "mode": "release-gate", "priority": 1, "auto_release": True}
+    runner.atomic_write_json(tmp_path / "in_progress" / "release.json", release)
+    land = {"sha": "d" * 40, "mode": "land", "priority": 0}
+    runner.atomic_write_json(tmp_path / "queue" / "land.json", land)
+    stop = runner.LaneStop(enabled=True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        lane = pool.submit(runner.run_step, _sh("sleep 20"), cwd=tmp_path, env=os.environ.copy(),
+                           log_path=tmp_path / "build.log", stop=stop)
+        assert runner.yield_branch_to_release(release, stop, [lane]) == land["sha"]
+        assert lane.result(timeout=5)["stopped"] == stop.reason
+    # A deploy's request for the same release gate joins it, and from then on it keeps running.
+    staging = {"sha": release["sha"], "mode": "release-gate", "priority": 0}
+    assert runner.enqueue_job(staging)["state"] == "running"
+    assert (tmp_path / "claims" / release["sha"]).exists()
+    stop = runner.LaneStop(enabled=True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        lane = pool.submit(runner.run_step, _sh("sleep 2"), cwd=tmp_path, env=os.environ.copy(),
+                           log_path=tmp_path / "build2.log", stop=stop)
+        assert runner.yield_branch_to_release(release, stop, [lane]) is None
+        assert lane.result(timeout=10)["exit_code"] == 0
+
+
+def test_a_pregate_checks_the_change_as_it_would_land_moves_nothing_and_takes_only_idle_time(
+    tmp_path: Path, monkeypatch
+) -> None:
+    w = _land_world(tmp_path, monkeypatch)
+    runner, mirror = w["runner"], w["mirror"]
+    checked: list[dict] = []
+
+    def fake_run_ci_job(job):
+        checked.append(job)
+        return {"sha": job["sha"], "mode": job["mode"], "status": "PASS", "exit_code": 0, "lanes": {}}
+
+    monkeypatch.setattr(runner, "run_ci_job", fake_run_ci_job)
+    sha = _branch(w, "work/p1", {"p1.txt": "1\n"})
+    tip = runner.integration_tip()
+    verdict = runner.run_pregate_job({"sha": sha, "mode": "pregate", "priority": 3, "submitted_by": "work/p1@wt"})
+    # The land gate, on the change replayed onto the tip, flagged as a pre-gate; integration stays.
+    assert [(j["mode"], j["pregate"], j["merge"]) for j in checked] == [(runner.LAND_GATE_MODE, True, False)]
+    assert verdict["tested_as"] == checked[0]["sha"] and _git(mirror, "rev-parse", f"{verdict['tested_as']}^") == tip
+    assert runner.integration_tip() == tip and verdict["mode"] == "pregate" and verdict["sha"] == sha
+    saved = json.loads((tmp_path / "verdicts" / "pregate" / f"{sha}.json").read_text(encoding="utf-8"))
+    assert saved["tested_as"] == verdict["tested_as"]
+    # A change integration already holds is not checked.
+    dropped = runner.run_pregate_job({"sha": tip, "mode": "pregate", "priority": 3, "submitted_by": "work/p2@wt"})
+    assert len(checked) == 1 and dropped["reason"] == "in-integration"
+    # It ranks behind everything, a branch check included.
+    assert runner.queue_rank({"mode": "fast", "priority": 2}) < runner.queue_rank({"mode": "pregate", "priority": 3})
+
+
+def test_a_pregate_gives_way_to_any_other_job(tmp_path, monkeypatch):
+    runner = _load("ci_runner")
+    monkeypatch.setattr(runner, "QUEUE_DIR", tmp_path / "queue")
+    monkeypatch.setattr(runner, "HOLDS_DIR", tmp_path / "holds")
+    (tmp_path / "queue").mkdir()
+    pregate = {"sha": "e" * 40, "mode": runner.LAND_GATE_MODE, "pregate": True, "priority": 3}
+    other = {"sha": "f" * 40, "mode": "fast", "priority": 2}
+    runner.atomic_write_json(tmp_path / "queue" / "other.json", other)
+    stop = runner.LaneStop(enabled=True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        lane = pool.submit(runner.run_step, _sh("sleep 20"), cwd=tmp_path, env=os.environ.copy(),
+                           log_path=tmp_path / "build.log", stop=stop)
+        assert runner.yield_branch_to_release(pregate, stop, [lane]) == other["sha"]
+        assert lane.result(timeout=5)["stopped"] == stop.reason
+    # Another pre-gate is no reason to stop.
+    (tmp_path / "queue" / "other.json").unlink()
+    runner.atomic_write_json(tmp_path / "queue" / "another.json", {"sha": "a" * 40, "mode": "pregate", "priority": 3})
+    stop = runner.LaneStop(enabled=True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        lane = pool.submit(runner.run_step, _sh("sleep 2"), cwd=tmp_path, env=os.environ.copy(),
+                           log_path=tmp_path / "build2.log", stop=stop)
+        assert runner.yield_branch_to_release(pregate, stop, [lane]) is None
+        assert lane.result(timeout=10)["exit_code"] == 0
+
+
 def test_a_red_batch_lands_what_precedes_the_first_red_change_and_requeues_what_follows(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -971,7 +1089,7 @@ def test_a_red_batch_lands_what_precedes_the_first_red_change_and_requeues_what_
     landed = out[shas[0]]["landed_as"]
     assert runner.integration_tip() == landed == out[shas[2]]["candidate"]
     assert "green on integration" in out[shas[3]]["reason"]
-    requeued = [json.loads(p.read_text(encoding="utf-8")) for p in (tmp_path / "queue").glob("*.json")]
+    requeued = [d for d in (json.loads(p.read_text(encoding="utf-8")) for p in (tmp_path / "queue").glob("*.json")) if not d.get("auto_release")]
     assert [j["sha"] for j in requeued] == [shas[4]] and requeued[0]["submitted_utc"] == "2026-12-14T05:00:04Z"
     assert "attempt" not in requeued[0]
 
