@@ -540,6 +540,126 @@ fn revise_mentions(
 type DocEntry = (Arc<super::native::DocumentProposals>, Vec<(String, String)>);
 type DocMatches = (u64, Vec<(String, Vec<u8>)>);
 
+/// A series' values, one at each whole second it was stated, and the runs of consecutive seconds
+/// they make: each run by its first second, holding its last. A window is whole exactly where one
+/// run holds it, which the runs answer at once, however long the window or the history before it.
+#[derive(Default)]
+pub(super) struct Path {
+    values: BTreeMap<i64, Q>,
+    runs: BTreeMap<i64, i64>,
+}
+
+impl Path {
+    /// Keep `value` at `ms` where none is held there: the first value stated for a second is kept.
+    fn keep_first(&mut self, ms: i64, value: &Q) {
+        if let std::collections::btree_map::Entry::Vacant(held) = self.values.entry(ms) {
+            held.insert(value.clone());
+            self.join(ms);
+        }
+    }
+
+    /// Hold `value` at `ms`, in place of any held there, and say what was.
+    #[cfg(test)]
+    pub(super) fn insert(&mut self, ms: i64, value: Q) -> Option<Q> {
+        let held = self.values.insert(ms, value);
+        if held.is_none() {
+            self.join(ms);
+        }
+        held
+    }
+
+    /// Take the value at `ms` out, splitting the run that held it.
+    #[cfg(test)]
+    pub(super) fn remove(&mut self, ms: &i64) -> Option<Q> {
+        let held = self.values.remove(ms)?;
+        if let Some((&first, &last)) = self.runs.range(..=*ms).next_back() {
+            self.runs.remove(&first);
+            if first < *ms {
+                self.runs.insert(first, *ms - MS_PER_S);
+            }
+            if *ms < last {
+                self.runs.insert(*ms + MS_PER_S, last);
+            }
+        }
+        Some(held)
+    }
+
+    /// A second newly held joins the run ending just before it and the one starting just after.
+    fn join(&mut self, ms: i64) {
+        let before = self.runs.range(..ms).next_back()
+            .and_then(|(&first, &last)| (last.checked_add(MS_PER_S) == Some(ms)).then_some(first));
+        let after = ms.checked_add(MS_PER_S).and_then(|next| self.runs.remove(&next));
+        let first = match before {
+            Some(first) => first,
+            None => ms,
+        };
+        let last = match after {
+            Some(last) => last,
+            None => ms,
+        };
+        self.runs.insert(first, last);
+    }
+
+    /// The run holding `ms`: its first and last seconds.
+    fn run_at(&self, ms: i64) -> Option<(i64, i64)> {
+        let (&first, &last) = self.runs.range(..=ms).next_back()?;
+        (last >= ms).then_some((first, last))
+    }
+
+    /// Whether every second from `first` to `last` is held.
+    fn covers(&self, first: i64, last: i64) -> bool {
+        self.run_at(first).is_some_and(|(_, end)| end >= last)
+    }
+
+    /// Going back from `last` no further than `first`, the latest second not held: `last` itself
+    /// where it is not held, else the one before the earliest held second of its run in that range
+    /// (as walking the held seconds back from `last` reaches it).
+    fn latest_missing(&self, first: i64, last: i64) -> i64 {
+        let Some((start, _)) = self.run_at(last) else {
+            return last;
+        };
+        let reached = start.max(first);
+        match reached.checked_sub(MS_PER_S) {
+            Some(before) => before,
+            None => reached,
+        }
+    }
+
+    pub(super) fn get(&self, ms: &i64) -> Option<&Q> {
+        self.values.get(ms)
+    }
+
+    pub(super) fn contains_key(&self, ms: &i64) -> bool {
+        self.values.contains_key(ms)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub(super) fn range(&self, held: std::ops::RangeInclusive<i64>) -> std::collections::btree_map::Range<'_, i64, Q> {
+        self.values.range(held)
+    }
+
+    #[cfg(test)]
+    pub(super) fn first_key_value(&self) -> Option<(&i64, &Q)> {
+        self.values.first_key_value()
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_key_value(&self) -> Option<(&i64, &Q)> {
+        self.values.last_key_value()
+    }
+}
+
+impl IntoIterator for Path {
+    type Item = (i64, Q);
+    type IntoIter = std::collections::btree_map::IntoIter<i64, Q>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.values.into_iter()
+    }
+}
+
 /// A window statistic's terms beside its series: the span it is taken over, the window's length,
 /// closure and trim, and the extreme a running statistic takes.
 type Statistic = (Span, u64, Closure, u64, Option<bool>);
@@ -551,7 +671,7 @@ pub struct Observed {
     /// the first stated for it and is never removed, so a statistic taken over whole windows is
     /// final: every trial reads it again without the arithmetic.
     statistics: std::cell::RefCell<HashMap<Series, BTreeMap<Statistic, Q>>>,
-    paths: BTreeMap<Series, BTreeMap<i64, Q>>,
+    paths: BTreeMap<Series, Path>,
     /// The publishers of each series identifier tracked.
     ids: BTreeMap<String, BTreeSet<Vec<u8>>>,
     /// Each tracked identifier by its spelling: its letters and digits, in capitals. A text that
@@ -688,7 +808,10 @@ fn tie_mode<'a>(places: u32, pairs: impl Iterator<Item = (&'a Q, &'a Q)>) -> Nea
 
 /// The sum of the values `path` holds from `first` to `last`, where it holds `count` of them: the
 /// window is whole. `None` where it holds another number.
-fn whole_sum(path: &BTreeMap<i64, Q>, first: i64, last: i64, count: u64) -> Option<Q> {
+fn whole_sum(path: &Path, first: i64, last: i64, count: u64) -> Option<Q> {
+    if !path.covers(first, last) {
+        return None;
+    }
     let mut sum = Q::zero();
     let mut found = 0u64;
     for (_, value) in path.range(first..=last) {
@@ -824,7 +947,7 @@ impl Observed {
         if let Some(keys) = self.waiting.get_mut(&series).and_then(|times| times.remove(&ms)) {
             self.stale.extend(keys);
         }
-        self.paths.entry(series).or_default().entry(ms).or_insert_with(|| value.clone());
+        self.paths.entry(series).or_default().keep_first(ms, value);
     }
 
     fn register_document(&mut self, doc: &Arc<super::native::DocumentProposals>) {
@@ -1124,7 +1247,10 @@ impl Observed {
             return None;
         }
         // Every value held is at a whole second, so the window is whole where as many values
-        // lie in it as it has seconds.
+        // lie in it as it has seconds: where one run of held seconds holds it.
+        if !path.covers(first, last) {
+            return None;
+        }
         if shape.trim > 0 {
             let mut values: Vec<_> = path.range(first..=last).map(|(_, value)| value).collect();
             if u64::try_from(values.len()) != Ok(count) {
@@ -1171,7 +1297,13 @@ impl Observed {
         let (first, last) = shape.bounds(span)?;
         let required = last.checked_sub(first)? / MS_PER_S;
         let Ok(required) = usize::try_from(required.checked_add(1)?) else { return None };
-        if required > self.paths.get(series)?.len() {
+        let path = self.paths.get(series)?;
+        if required > path.len() {
+            return None;
+        }
+        // From a whole second each evaluation's window is the last one moved a second on, so the
+        // windows overlap or meet, and every one of them is whole exactly where their union is.
+        if span.0.rem_euclid(MS_PER_S) == 0 && !path.covers(first, last) {
             return None;
         }
         if shape.trim > 0 {
@@ -1182,7 +1314,6 @@ impl Observed {
         // where the value entering is held, and its sum is the last sum with the one value out
         // and the other in. Every mean divides its sum by the same count, so the extreme mean is
         // the extreme sum over that count: the mean `Self::mean` states for that window.
-        let path = self.paths.get(series)?;
         let Ok(held) = u64::try_from(path.len()) else {
             return None;
         };
@@ -1530,15 +1661,7 @@ impl Observed {
                     continue;
                 }
                 let Some(mean) = self.statistic(&series[i], span, shape) else {
-                    let mut at = last;
-                    for (&second, _) in self.paths[&series[i]].range(first..=last).rev() {
-                        if second != at {
-                            break;
-                        }
-                        let Some(previous) = at.checked_sub(MS_PER_S) else { break };
-                        at = previous;
-                    }
-                    missing.insert((i, at));
+                    missing.insert((i, self.paths[&series[i]].latest_missing(first, last)));
                     continue;
                 };
                 held_any = true;
@@ -1772,7 +1895,7 @@ impl Observed {
     pub fn census(&self) -> ObservedCensus {
         let mut c = ObservedCensus {
             series: self.paths.len(),
-            values: self.paths.values().map(BTreeMap::len).sum(),
+            values: self.paths.values().map(Path::len).sum(),
             groups: self.groups.len(),
             tick_zero_settled: self.tick_zero.clone(),
             ..ObservedCensus::default()
@@ -2011,6 +2134,79 @@ mod tests {
             value = if running.maximum { value.max(&next) } else { value.min(&next) };
         }
         Some(value)
+    }
+
+    #[test]
+    fn runs_answer_what_walking_the_held_seconds_answers() {
+        let rows: Vec<(String, i64, String)> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/kalshi_relayed_cf_benchmarks_values.json"
+        )).expect("relayed prices");
+        let seconds: Vec<(i64, Q)> = rows.into_iter().filter(|(id, _, _)| id == "BRTI")
+            .map(|(_, ms, decimal)| (ms, crate::quantity::quantity(&decimal).expect("printed price")))
+            .collect();
+        let (from, to) = (seconds[0].0 - 3 * MS_PER_S, seconds[seconds.len() - 1].0 + 3 * MS_PER_S);
+        // What the search walked before: the held seconds, back from `last`, no further than `first`.
+        let walked = |path: &Path, first: i64, last: i64| {
+            let mut at = last;
+            for (&second, _) in path.range(first..=last).rev() {
+                if second != at {
+                    break;
+                }
+                at -= MS_PER_S;
+            }
+            at
+        };
+        let check = |path: &Path| {
+            let mut runs = BTreeMap::new();
+            let mut open: Option<(i64, i64)> = None;
+            for (&ms, _) in path.range(from..=to) {
+                open = match open {
+                    Some((first, last)) if last + MS_PER_S == ms => Some((first, ms)),
+                    Some((first, last)) => { runs.insert(first, last); Some((ms, ms)) }
+                    None => Some((ms, ms)),
+                };
+            }
+            if let Some((first, last)) = open {
+                runs.insert(first, last);
+            }
+            assert_eq!(path.runs, runs, "runs as the held seconds make them");
+            let mut first = from;
+            while first <= to {
+                let mut last = first;
+                while last <= to {
+                    let whole = (first..=last).step_by(1000).all(|ms| path.contains_key(&ms));
+                    assert_eq!(path.covers(first, last), whole, "{first}..={last}");
+                    assert_eq!(path.latest_missing(first, last), walked(path, first, last), "{first}..={last}");
+                    last += MS_PER_S;
+                }
+                first += MS_PER_S;
+            }
+        };
+        // Stated in a shuffled order, then seconds taken out and stated again, the runs and
+        // every answer are those of the seconds held each time.
+        let mut path = Path::default();
+        let mut order: Vec<usize> = (0..seconds.len()).collect();
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        for i in (1..order.len()).rev() {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            order.swap(i, usize::try_from(state >> 33).expect("a 31-bit index") % (i + 1));
+        }
+        for (n, &i) in order.iter().enumerate() {
+            let (ms, value) = &seconds[i];
+            path.keep_first(*ms, value);
+            if n % 7 == 0 {
+                check(&path);
+            }
+        }
+        check(&path);
+        for &i in order.iter().step_by(5) {
+            path.remove(&seconds[i].0).expect("a held second");
+            check(&path);
+        }
+        for &i in order.iter().step_by(10) {
+            path.insert(seconds[i].0, seconds[i].1.clone());
+        }
+        check(&path);
     }
 
     #[test]
