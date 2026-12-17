@@ -13,7 +13,6 @@ encoded_record!(Windows { series, series_index, shapes });
 encoded_record!(Trials { held, refuted });
 encoded_record!(Stated { pool, construction, instants, wholes, percentages, tokens, doc_ids, documents, word_group, attribution, point_observation });
 encoded_record!(Forecast { pool, mean, places, disagreement });
-encoded_record!(Mention { claim, hash });
 impl Encoded for GroupKey {
     fn encode(&self, out: &mut Vec<u8>) { Encoded::encode(&self.0, out); Encoded::encode(&self.1, out); }
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> { Ok(GroupKey(Encoded::decode(input)?, Encoded::decode(input)?)) }

@@ -20,6 +20,7 @@
 //!   architecturally permutation-invariant subgraph composition, and established-pair
 //!   semantic equivalence / intervention contrast.
 
+pub(crate) mod claim_table;
 pub mod depends;
 pub mod determination;
 pub mod egraph;

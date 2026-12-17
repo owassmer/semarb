@@ -26,9 +26,8 @@
 //! counts. A term states the window the venue's values reproduce; what a venue does where the
 //! series has no value in the window is in no term here.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::hash::{Hash, Hasher};
 
 use exact::amount::{decimal_quantum, NearestRule, Rounding};
 use exact::instant::UtcInstant;
@@ -38,7 +37,8 @@ use exact::schema::ParamValue;
 use view::terms::{Fixing, FixingRounding, Operator, PublishedSeries};
 use view::{Event, Listing};
 
-use crate::semantic::egraph::{ClaimKey, WallAuthority, Work};
+use crate::semantic::claim_table::{ClaimId, StringInterner};
+use crate::semantic::egraph::{WallAuthority, Work};
 
 /// The registry a publisher's key is in, as a fixing and a relayed tick both name it.
 const PUBLISHER: &[u8] = b"publisher";
@@ -303,7 +303,7 @@ impl Eq for GroupKey {}
 
 /// What a listing states that a term can bind.
 struct Stated {
-    pool: String,
+    pool: Arc<str>,
     construction: Arc<String>,
     /// The instants it declares, by parameter, each once: one declared twice differently is none.
     instants: Vec<(String, UtcInstant, i64)>,
@@ -494,7 +494,7 @@ struct Group {
     /// Distinct releases counted in this group: `ReleaseKey -> (listing count, any window held)`.
     releases: BTreeMap<ReleaseKey, (u64, bool)>,
     endpoints: BTreeSet<i64>,
-    pool: String,
+    pool: Arc<str>,
     /// Every candidate window, once the group's first trial has stated them.
     windows: Option<Windows>,
     /// The decimal places its stated values write.
@@ -508,7 +508,7 @@ struct Group {
     /// Whether its trials leave its term alone (false: its issuer's groups chose among several).
     identified: bool,
     /// Each listing whose determination is counted in it: the value stated and its places.
-    tried: BTreeMap<ClaimKey, (Q, u32)>,
+    tried: BTreeMap<ClaimId, (Q, u32)>,
 }
 
 /// How many groups the search has left in each state.
@@ -538,48 +538,26 @@ pub struct ObservedCensus {
 /// A forecast frozen before the first trial. An amended determination can
 /// change its score, but cannot substitute a later forecast for it.
 struct Forecast {
-    pool: String,
+    pool: Arc<str>,
     mean: Q,
     places: Option<u32>,
     disagreement: Option<bool>,
 }
 
-// One listing often contributes hundreds of distinct tokens. Hash its
-// name once across their postings. Equality still compares both full strings.
-#[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct Mention {
-    claim: ClaimKey,
-    hash: u64,
-}
-
-impl Mention {
-    fn new(claim: &ClaimKey) -> Self {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        claim.hash(&mut hasher);
-        Self { claim: claim.clone(), hash: hasher.finish() }
-    }
-}
-
-impl Hash for Mention {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash);
-    }
-}
-
-type Mentions = std::collections::HashMap<Arc<str>, std::collections::HashSet<Arc<Mention>>>;
+/// Reverse token index keyed by shared token text and dense 4-byte `ClaimId`s.
+type Mentions = HashMap<Arc<str>, HashSet<ClaimId>>;
 
 /// Both slices are the distinct tokens collected in lexical order by
 /// listed. Walk them once, leaving every surviving reverse edge in place.
 fn revise_mentions(
     index: &mut Mentions,
     work: &mut Work,
-    claim: &ClaimKey,
+    claim: ClaimId,
     before: &[Arc<str>],
     after: &[Arc<str>],
 ) {
     let mut old = before.iter().peekable();
     let mut new = after.iter().peekable();
-    let mut shared = None;
     loop {
         use std::cmp::Ordering;
         let order = match (old.peek(), new.peek()) {
@@ -599,8 +577,7 @@ fn revise_mentions(
             Ordering::Less => {
                 let token = old.next().expect("a departed token");
                 let claims = index.get_mut(token).expect("a held mention");
-                let name = shared.get_or_insert_with(|| Arc::new(Mention::new(claim)));
-                claims.remove(name.as_ref());
+                claims.remove(&claim);
                 if claims.is_empty() {
                     index.remove(token);
                 }
@@ -608,8 +585,7 @@ fn revise_mentions(
             }
             Ordering::Greater => {
                 let token = new.next().expect("a new token");
-                let name = shared.get_or_insert_with(|| Arc::new(Mention::new(claim)));
-                index.entry(token.clone()).or_default().insert(name.clone());
+                index.entry(token.clone()).or_default().insert(claim);
                 work.recomputed += 1;
             }
         }
@@ -756,19 +732,19 @@ pub struct Observed {
     /// Each tracked identifier by its spelling: its letters and digits, in capitals. A text that
     /// writes `ETHUSDRTI` writes CF Benchmarks' `ETHUSD_RTI`.
     spelled: BTreeMap<String, BTreeSet<String>>,
-    listings: BTreeMap<ClaimKey, Stated>,
+    listings: BTreeMap<ClaimId, Stated>,
     groups: BTreeMap<GroupKey, Group>,
     /// For each issuer, each term its groups read and how many of them read it.
-    pool_terms: BTreeMap<String, BTreeMap<PoolTerm, usize>>,
-    forecasts: BTreeMap<ClaimKey, Option<Forecast>>,
-    tick_zero: BTreeMap<String, (u64, u64)>,
+    pool_terms: BTreeMap<Arc<str>, BTreeMap<PoolTerm, usize>>,
+    forecasts: BTreeMap<ClaimId, Option<Forecast>>,
+    tick_zero: BTreeMap<Arc<str>, (u64, u64)>,
     /// The group each listing's determination is counted in.
-    trialed: BTreeMap<ClaimKey, GroupKey>,
+    trialed: BTreeMap<ClaimId, GroupKey>,
     /// The listings of each group, determined or not: those whose fixing its term states.
-    members: BTreeMap<GroupKey, BTreeSet<ClaimKey>>,
+    members: BTreeMap<GroupKey, BTreeSet<ClaimId>>,
     /// For each issuer, each window its groups' trials identified alone, and how many such groups
     /// read it: what a group left with several windows is read by.
-    identified: BTreeMap<String, BTreeMap<Shape, usize>>,
+    identified: BTreeMap<Arc<str>, BTreeMap<Shape, usize>>,
     /// Groups left with several windows, to read again once an issuer's identified windows
     /// change.
     revisit: BTreeSet<GroupKey>,
@@ -788,17 +764,17 @@ pub struct Observed {
     /// Reverse index from governing document tokens to the unique document digests carrying them.
     doc_mentions: HashMap<Arc<str>, BTreeSet<[u8; 32]>>,
     /// Listings citing each shared governing document digest.
-    doc_claims: HashMap<[u8; 32], BTreeSet<ClaimKey>>,
+    doc_claims: HashMap<[u8; 32], BTreeSet<ClaimId>>,
     /// Cached `(id, publisher)` matches per document digest at `ids_version`.
     doc_matches: HashMap<[u8; 32], DocMatches>,
     unrestricted: BTreeSet<GroupKey>,
     // Every possible final second of an unrestricted determination. A
     // newly encountered series cannot affect a trial without this tick.
     by_endpoint: BTreeMap<i64, BTreeSet<GroupKey>>,
-    ambiguous: BTreeMap<String, BTreeSet<GroupKey>>,
+    ambiguous: BTreeMap<Arc<str>, BTreeSet<GroupKey>>,
     changed_groups: BTreeSet<GroupKey>,
-    changed_pools: BTreeSet<String>,
-    by_pool: BTreeMap<String, BTreeSet<ClaimKey>>,
+    changed_pools: BTreeSet<Arc<str>>,
+    by_pool: BTreeMap<Arc<str>, BTreeSet<ClaimId>>,
     // A window cannot complete until this particular missing tick arrives.
     waiting: BTreeMap<Series, BTreeMap<i64, BTreeSet<GroupKey>>>,
 }
@@ -1123,8 +1099,8 @@ impl Observed {
 
     /// Whether `claim`'s group is one of its issuer's ambiguous groups: one whose window is read
     /// from the windows its issuer's other groups identify, and moves when one of those does.
-    pub(super) fn ambiguous_listing(&self, claim: &ClaimKey) -> bool {
-        let Some(stated) = self.listings.get(claim) else { return false };
+    pub(super) fn ambiguous_listing(&self, claim: ClaimId) -> bool {
+        let Some(stated) = self.listings.get(&claim) else { return false };
         let key = stated.group_key();
         self.groups.get(key).is_some_and(|group| {
             self.ambiguous.get(&group.pool).is_some_and(|keys| keys.contains(key))
@@ -1172,22 +1148,35 @@ impl Observed {
         self.doc_matches.insert(doc_id, (self.ids_version, found.into_iter().collect()));
     }
 
+    /// Re-deduplicate shared pool `Arc<str>` allocations after restoring from a Meaning root.
+    pub(super) fn reintern_strings(&mut self, strings: &mut StringInterner) {
+        for stated in self.listings.values_mut() {
+            strings.intern_shared(&mut stated.pool);
+        }
+        for group in self.groups.values_mut() {
+            strings.intern_shared(&mut group.pool);
+        }
+        for forecast in self.forecasts.values_mut().flatten() {
+            strings.intern_shared(&mut forecast.pool);
+        }
+    }
+
     fn register_series(&mut self, id: &str, publisher: &[u8]) {
         let spelled = spelling(id);
-        let mut affected: Vec<ClaimKey> = self
+        let mut affected: Vec<ClaimId> = self
             .mentions
             .get(id)
             .into_iter()
             .flatten()
             .chain(self.mentions.get(spelled.as_str()).into_iter().flatten())
-            .map(|mention| mention.claim.clone())
+            .copied()
             .chain(
                 self.doc_mentions
                     .get(id)
                     .into_iter()
                     .flatten()
                     .chain(self.doc_mentions.get(spelled.as_str()).into_iter().flatten())
-                    .flat_map(|addr| self.doc_claims.get(addr).into_iter().flatten().cloned()),
+                    .flat_map(|doc_id| self.doc_claims.get(doc_id).into_iter().flatten().copied()),
             )
             .collect();
         affected.sort_unstable();
@@ -1195,8 +1184,8 @@ impl Observed {
         self.ids.entry(id.to_owned()).or_default().insert(publisher.to_vec());
         self.spelled.entry(spelled).or_default().insert(id.to_owned());
         self.ids_version += 1;
-        for claim in &affected {
-            let stated = self.listings.get_mut(claim).expect("a mention names a listing");
+        for claim in affected {
+            let stated = self.listings.get_mut(&claim).expect("a mention names a listing");
             if matches!(stated.attribution, Attribution::Multiple) {
                 continue;
             }
@@ -1204,28 +1193,15 @@ impl Observed {
             stated.attribution.add(&stated.construction, id, publisher);
             let next = stated.group_key().to_owned();
             self.leave(&old, claim);
-            self.members.entry(next.clone()).or_default().insert(claim.clone());
-            if let Some(trial) = self.groups.get_mut(&old).and_then(|g| g.tried.remove(claim)) {
-                self.trialed.insert(claim.clone(), next.clone());
-                self.groups.entry(next.clone()).or_default().tried.insert(claim.clone(), trial);
+            self.members.entry(next.clone()).or_default().insert(claim);
+            if let Some(trial) = self.groups.get_mut(&old).and_then(|g| g.tried.remove(&claim)) {
+                self.trialed.insert(claim, next.clone());
+                self.groups.entry(next.clone()).or_default().tried.insert(claim, trial);
                 self.stale.insert(old);
                 self.stale.insert(next.clone());
             }
             self.changed_groups.insert(next);
         }
-    }
-
-    /// A listing declared or amended: what it states that a term can bind.
-    pub fn listed(
-        &mut self,
-        claim: &ClaimKey,
-        pool: &str,
-        construction: &str,
-        text: &str,
-        numerals: &[(Q, std::ops::Range<usize>)],
-        listing: &Listing,
-    ) {
-        self.listed_with_documents(claim,pool,&Arc::new(construction.to_owned()),text,numerals,listing,&[]);
     }
 
     /// The original declaration supplies the word group. The document can
@@ -1234,8 +1210,8 @@ impl Observed {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn listed_with_documents(
         &mut self,
-        claim: &ClaimKey,
-        pool: &str,
+        claim: ClaimId,
+        pool: &Arc<str>,
         construction: &Arc<String>,
         text: &str,
         numerals: &[(Q, std::ops::Range<usize>)],
@@ -1321,7 +1297,7 @@ impl Observed {
         }
         let additional = wholes.len() - declared;
         let stated = Stated {
-            pool: pool.to_owned(),
+            pool: Arc::clone(pool),
             construction: Arc::clone(construction),
             instants,
             wholes,
@@ -1357,12 +1333,12 @@ impl Observed {
         // counted in here, and in again when its determination is next folded.
         let key = stated.group_key().clone();
         let mut before_docs: Vec<[u8; 32]> = Vec::new();
-        if let Some(previous) = self.listings.get(claim) {
+        if let Some(previous) = self.listings.get(&claim) {
             let old = previous.group_key().clone();
             before_docs.clone_from(&previous.doc_ids);
-            if previous.pool != pool {
+            if previous.pool != *pool {
                 if let Some(members) = self.by_pool.get_mut(&previous.pool) {
-                    members.remove(claim);
+                    members.remove(&claim);
                 }
             }
             if old != key {
@@ -1373,50 +1349,50 @@ impl Observed {
             for doc_id in &before_docs {
                 if !doc_ids.contains(doc_id) {
                     if let Some(claims) = self.doc_claims.get_mut(doc_id) {
-                        claims.remove(claim);
+                        claims.remove(&claim);
                     }
                 }
             }
             for &doc_id in &doc_ids {
                 if !before_docs.contains(&doc_id) {
-                    self.doc_claims.entry(doc_id).or_default().insert(claim.clone());
+                    self.doc_claims.entry(doc_id).or_default().insert(claim);
                 }
             }
         }
-        self.by_pool.entry(pool.to_owned()).or_default().insert(claim.clone());
-        self.members.entry(key.clone()).or_default().insert(claim.clone());
-        let moved = self.trialed.get(claim).is_some_and(|k| k != &key);
-        let before: &[Arc<str>] = match self.listings.get(claim) {
+        self.by_pool.entry(Arc::clone(pool)).or_default().insert(claim);
+        self.members.entry(key.clone()).or_default().insert(claim);
+        let moved = self.trialed.get(&claim).is_some_and(|k| k != &key);
+        let before: &[Arc<str>] = match self.listings.get(&claim) {
             Some(previous) => &previous.tokens,
             None => &[],
         };
         revise_mentions(&mut self.mentions, &mut self.mention_work, claim, before, &stated.tokens);
-        self.listings.insert(claim.clone(), stated);
+        self.listings.insert(claim, stated);
         if moved {
             self.retract(claim);
         }
         additional
     }
 
-    pub fn withdrawn(&mut self, claim: &ClaimKey) {
-        if let Some(previous) = self.listings.remove(claim) {
+    pub(super) fn withdrawn(&mut self, claim: ClaimId) {
+        if let Some(previous) = self.listings.remove(&claim) {
             revise_mentions(&mut self.mentions, &mut self.mention_work, claim, &previous.tokens, &[]);
             for doc_id in &previous.doc_ids {
                 if let Some(claims) = self.doc_claims.get_mut(doc_id) {
-                    claims.remove(claim);
+                    claims.remove(&claim);
                 }
             }
             if let Some(members) = self.by_pool.get_mut(&previous.pool) {
-                members.remove(claim);
+                members.remove(&claim);
             }
             self.leave(previous.group_key(), claim);
         }
         self.retract(claim);
     }
 
-    fn leave(&mut self, key: &GroupKey, claim: &ClaimKey) {
+    fn leave(&mut self, key: &GroupKey, claim: ClaimId) {
         if let Some(set) = self.members.get_mut(key) {
-            set.remove(claim);
+            set.remove(&claim);
             if set.is_empty() {
                 self.members.remove(key);
             }
@@ -1591,19 +1567,19 @@ impl Observed {
     /// A listing's determination stated a number, written with `decimals` places: a trial of
     /// every window of its group, counted once for the group the listing is in.
     /// Says whether the one term its group reads changed, so its listings are stated again.
-    pub fn determined(&mut self, claim: &ClaimKey, value: &Q, decimals: u32) -> bool {
-        let Some(stated) = self.listings.get(claim) else {
+    pub(super) fn determined(&mut self, claim: ClaimId, value: &Q, decimals: u32) -> bool {
+        let Some(stated) = self.listings.get(&claim) else {
             return false;
         };
         let key = stated.group_key().to_owned();
         // Counted already in this group with this value: nothing new. Counted elsewhere, or with
         // a value since revised: taken out and tried again.
-        let counted = self.trialed.get(claim).map(|k| {
+        let counted = self.trialed.get(&claim).map(|k| {
             *k == key
                 && self
                     .groups
                     .get(k)
-                    .and_then(|g| g.tried.get(claim))
+                    .and_then(|g| g.tried.get(&claim))
                     .is_some_and(|(v, d)| v == value && *d == decimals)
         });
         match counted {
@@ -1611,26 +1587,26 @@ impl Observed {
             Some(false) => self.retract(claim),
             None => {}
         }
-        let Some(stated) = self.listings.get(claim) else {
+        let Some(stated) = self.listings.get(&claim) else {
             return false;
         };
-        if !self.forecasts.contains_key(claim) {
+        if !self.forecasts.contains_key(&claim) {
             let prediction = if self.groups.get(&key).is_some_and(|g| g.reads.is_some()) {
                 None
             } else {
                 self.among_its_issuers(stated).and_then(|(series, (shape, places))| {
                     let mean = self.statistic(&series, shape.span(stated)?, &shape)?;
-                    Some(Forecast { pool: stated.pool.clone(), mean, places, disagreement: None })
+                    Some(Forecast { pool: Arc::clone(&stated.pool), mean, places, disagreement: None })
                 })
             };
-            self.forecasts.insert(claim.clone(), prediction);
+            self.forecasts.insert(claim, prediction);
         }
-        if let Some(Some(prediction)) = self.forecasts.get_mut(claim) {
+        if let Some(Some(prediction)) = self.forecasts.get_mut(&claim) {
             if prediction.pool == stated.pool {
                 let missed = !rounds_to(&prediction.mean, value, prediction.places);
                 prediction.disagreement = Some(missed);
-                self.changed_pools.insert(stated.pool.clone());
-                let entry = self.tick_zero.entry(stated.pool.clone()).or_default();
+                self.changed_pools.insert(Arc::clone(&stated.pool));
+                let entry = self.tick_zero.entry(Arc::clone(&stated.pool)).or_default();
                 entry.0 += 1;
                 entry.1 += u64::from(missed);
             }
@@ -1663,18 +1639,18 @@ impl Observed {
         let before = self.groups.get(&key).map(|g| (g.reads.clone(), g.identified));
         if new_decimal {
             if let Some(group) = self.groups.get_mut(&key) {
-                group.tried.insert(claim.clone(), (value.clone(), decimals));
+                group.tried.insert(claim, (value.clone(), decimals));
             }
-            self.trialed.insert(claim.clone(), key.clone());
+            self.trialed.insert(claim, key.clone());
             self.stale.insert(key.clone());
             self.search_again(&key);
             return before != self.groups.get(&key).map(|g| (g.reads.clone(), g.identified));
         }
         let evaluated = self.trial(&key, claim, value, decimals);
         if let Some(group) = self.groups.get_mut(&key) {
-            group.tried.insert(claim.clone(), (value.clone(), decimals));
+            group.tried.insert(claim, (value.clone(), decimals));
         }
-        self.trialed.insert(claim.clone(), key.clone());
+        self.trialed.insert(claim, key.clone());
         if !evaluated {
             return false;
         }
@@ -1685,8 +1661,8 @@ impl Observed {
     /// The fixing a listing's own group reads, as a name equal exactly where two listings'
     /// fixings are (series, window, rounding and the instant the window ends at), with the
     /// trials the group's term was held to. None for a listing read only among its issuer's.
-    pub fn own_fixing(&self, claim: &ClaimKey) -> Option<(String, u64)> {
-        let stated = self.listings.get(claim)?;
+    pub(super) fn own_fixing(&self, claim: ClaimId) -> Option<(String, u64)> {
+        let stated = self.listings.get(&claim)?;
         let group = self.groups.get(stated.group_key())?;
         let (series, (shape, places)) = group.reads.as_ref()?;
         let span = shape.span(stated)?;
@@ -1702,10 +1678,10 @@ impl Observed {
 
     /// Take a listing's trial out of the group it was counted in: the group's windows are
     /// searched again from its other listings' trials, and a group left with none is gone.
-    pub(super) fn retract(&mut self, claim: &ClaimKey) {
-        if let Some(Some(prediction)) = self.forecasts.get_mut(claim) {
+    pub(super) fn retract(&mut self, claim: ClaimId) {
+        if let Some(Some(prediction)) = self.forecasts.get_mut(&claim) {
             if let Some(missed) = prediction.disagreement.take() {
-                self.changed_pools.insert(prediction.pool.clone());
+                self.changed_pools.insert(Arc::clone(&prediction.pool));
                 if let Some(score) = self.tick_zero.get_mut(&prediction.pool) {
                     score.0 -= 1;
                     score.1 -= u64::from(missed);
@@ -1715,11 +1691,11 @@ impl Observed {
                 }
             }
         }
-        let Some(key) = self.trialed.remove(claim) else {
+        let Some(key) = self.trialed.remove(&claim) else {
             return;
         };
         if let Some(group) = self.groups.get_mut(&key) {
-            group.tried.remove(claim);
+            group.tried.remove(&claim);
             self.changed_groups.insert(key.clone());
             self.stale.insert(key);
         }
@@ -1753,7 +1729,7 @@ impl Observed {
         }
         group.determinations = 0;
         group.unheld = 0;
-        for (other, (value, decimals)) in &rest {
+        for (&other, (value, decimals)) in &rest {
             self.trial(key, other, value, *decimals);
         }
         let empty = rest.is_empty();
@@ -1882,14 +1858,14 @@ impl Observed {
 
     /// Search every stale or incrementally updated group: the listings of each whose term changed,
     /// to state again.
-    pub fn settle(&mut self) -> Vec<ClaimKey> {
+    pub(super) fn settle(&mut self) -> Vec<ClaimId> {
         let mut out = Vec::new();
         while let Some(key) = self.stale.first().cloned() {
             let before = self.groups.get(&key).map(|g| (g.reads.clone(), g.identified));
             self.search_again(&key);
             let after = self.groups.get(&key).map(|g| (g.reads.clone(), g.identified));
             if before != after {
-                out.extend(self.members.get(&key).into_iter().flatten().cloned());
+                out.extend(self.members.get(&key).into_iter().flatten().copied());
             }
         }
         while let Some(key) = self.retry_series.keys().next().cloned() {
@@ -1898,7 +1874,7 @@ impl Observed {
             self.refresh(&key);
             let after = self.groups.get(&key).map(|g| (g.reads.clone(), g.identified));
             if before != after {
-                out.extend(self.members.get(&key).into_iter().flatten().cloned());
+                out.extend(self.members.get(&key).into_iter().flatten().copied());
             }
         }
         // Groups left with several windows, read again by their issuer's identified windows:
@@ -1908,16 +1884,16 @@ impl Observed {
             self.refresh(&key);
             let after = self.groups.get(&key).map(|g| (g.reads.clone(), g.identified));
             if before != after {
-                out.extend(self.members.get(&key).into_iter().flatten().cloned());
+                out.extend(self.members.get(&key).into_iter().flatten().copied());
             }
         }
         for key in std::mem::take(&mut self.changed_groups) {
-            out.extend(self.members.get(&key).into_iter().flatten().cloned());
+            out.extend(self.members.get(&key).into_iter().flatten().copied());
         }
         for pool in std::mem::take(&mut self.changed_pools) {
-            for claim in self.by_pool.get(&pool).into_iter().flatten() {
+            for &claim in self.by_pool.get(&pool).into_iter().flatten() {
                 if self.own_fixing(claim).is_none() {
-                    out.push(claim.clone());
+                    out.push(claim);
                 }
             }
         }
@@ -1928,14 +1904,14 @@ impl Observed {
     /// stated at its first trial: each series its listing names (every tracked series where it
     /// names none), ended at each instant it declares, as long as each whole number its text
     /// writes, at either closure.
-    fn trial(&mut self, key: &GroupKey, claim: &ClaimKey, value: &Q, decimals: u32) -> bool {
+    fn trial(&mut self, key: &GroupKey, claim: ClaimId, value: &Q, decimals: u32) -> bool {
         if self.stale.contains(key) {
             self.search_again(key);
         } else if self.retry_series.contains_key(key) {
             self.apply_retry_series(key);
             self.refresh(key);
         }
-        let Some(stated) = self.listings.get(claim) else {
+        let Some(stated) = self.listings.get(&claim) else {
             return false;
         };
         if stated.series().is_none() {
@@ -2161,8 +2137,8 @@ impl Observed {
 
     /// A listing's fixing: its group's term at its own instant, or at tick zero the one term of
     /// its issuer's that its declaration binds.
-    pub fn term(&self, claim: &ClaimKey, reader_version: &str) -> Option<ReadFixing> {
-        let stated = self.listings.get(claim)?;
+    pub(super) fn term(&self, claim: ClaimId, reader_version: &str) -> Option<ReadFixing> {
+        let stated = self.listings.get(&claim)?;
         let own = self.groups.get(stated.group_key()).and_then(|g| g.reads.clone().map(|r| (g, r)));
         let (series, (shape, rounding), basis) = match own {
             Some((group, (series, term))) => {
@@ -2298,8 +2274,8 @@ impl Observed {
     }
 
     /// The uniquely identified fixing of `claim`'s own group, when `group.identified == true`.
-    pub fn claim_identified(&self, claim: &ClaimKey) -> Option<IdentifiedGroup> {
-        let stated = self.listings.get(claim)?;
+    pub(super) fn claim_identified(&self, claim: ClaimId) -> Option<IdentifiedGroup> {
+        let stated = self.listings.get(&claim)?;
         let key = stated.group_key();
         let group = self.groups.get(key)?;
         if !group.identified {
@@ -2369,7 +2345,11 @@ impl Observed {
             series: self.paths.len(),
             values: self.paths.values().map(Path::len).sum(),
             groups: self.groups.len(),
-            tick_zero_settled: self.tick_zero.clone(),
+            tick_zero_settled: self
+                .tick_zero
+                .iter()
+                .map(|(pool, score)| (pool.as_ref().to_owned(), *score))
+                .collect(),
             ..ObservedCensus::default()
         };
         for g in self.groups.values() {
@@ -2422,10 +2402,7 @@ mod tests {
             "../../tests/fixtures/kalshi_kxhighny_markets_reply.json"
         )).unwrap();
         let markets = reply["markets"].as_array().unwrap();
-        let claim = |n: usize| ClaimKey {
-            registry: "kalshi market".into(),
-            code: markets[n]["ticker"].as_str().unwrap().into(),
-        };
+        let claim = |n: u32| ClaimId::from_raw(n);
         let words = |n: usize, field: &str| markets[n][field].as_str().unwrap()
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .filter(|s| !s.is_empty()).map(Arc::<str>::from)
@@ -2435,18 +2412,18 @@ mod tests {
         let revised = words(0, "title");
         let mut index = Mentions::new();
         let mut work = Work::default();
-        let mut held = BTreeMap::<ClaimKey, Vec<Arc<str>>>::new();
+        let mut held = BTreeMap::<ClaimId, Vec<Arc<str>>>::new();
         for (key, after) in [
             (claim(0), &a), (claim(1), &b), (claim(0), &a),
             (claim(0), &revised), (claim(0), &Vec::new()), (claim(1), &Vec::new()),
         ] {
-            let before = std::mem::replace(held.entry(key.clone()).or_default(), after.clone());
+            let before = std::mem::replace(held.entry(key).or_default(), after.clone());
             let prior = work;
-            revise_mentions(&mut index, &mut work, &key, &before, after);
+            revise_mentions(&mut index, &mut work, key, &before, after);
             let mut cold = Mentions::new();
-            for (name, tokens) in &held {
+            for (&name, tokens) in &held {
                 for token in tokens {
-                    cold.entry(token.clone()).or_default().insert(Arc::new(Mention::new(name)));
+                    cold.entry(token.clone()).or_default().insert(name);
                 }
             }
             assert_eq!(index, cold);
@@ -2457,12 +2434,6 @@ mod tests {
         }
         assert!(work.reused > 0 && work.invalidated > 0);
         assert!(index.is_empty());
-        let left = Mention::new(&claim(0));
-        let right = Mention { claim: claim(1), hash: left.hash };
-        let mut collision = std::collections::HashSet::from([left, right]);
-        assert!(collision.remove(&Mention::new(&claim(0))));
-        assert_eq!(collision.len(), 1);
-        assert_eq!(collision.iter().next().unwrap().claim, claim(1));
     }
 
     #[test]
@@ -2515,17 +2486,17 @@ mod tests {
         }
         // A listing that names no series is tried against every series tracked so far.
         let value = crate::quantity::quantity("47432.19").expect("reported settlement");
-        let claim = ClaimKey { registry: "kalshi".into(), code: "KXBTCD".into() };
+        let claim = ClaimId::from_raw(0);
         let key = GroupKey(Arc::new("relayed indices".into()), Arc::from(""));
-        observed.listings.insert(claim.clone(), Stated {
-            pool: "kalshi".into(), construction: key.0.clone(), word_group: key.clone(),
+        observed.listings.insert(claim, Stated {
+            pool: Arc::from("kalshi"), construction: key.0.clone(), word_group: key.clone(),
             instants: vec![("close".into(), view::terms::utc_from_wall_ns(
                 u64::try_from(close).expect("a positive instant") * 1_000_000,
             ), close)],
             wholes: BTreeSet::from([60]), percentages: BTreeSet::new(),
             tokens: Box::default(), doc_ids: Vec::new(), documents: Vec::new(), attribution: Attribution::NoMatch, point_observation: false,
         });
-        observed.determined(&claim, &value, 2);
+        observed.determined(claim, &value, 2);
         observed.settle();
         // A series the search has not tracked arrives: its first tick, its ticks at the group's
         // end seconds, and the second its window waits on move the search; the rest pass.
@@ -2560,10 +2531,10 @@ mod tests {
         }
         let brti = Series { publisher: b"cf benchmarks".to_vec(), id: "BRTI".into() };
         let value = crate::quantity::quantity("47432.19").expect("reported settlement");
-        let claim = ClaimKey { registry: "kalshi".into(), code: "KXBTCD".into() };
+        let claim = ClaimId::from_raw(0);
         let key = &GroupKey(Arc::new("relayed indices".into()), Arc::from(""));
         let stated = Stated {
-            pool: "kalshi".into(), construction: key.0.clone(), word_group: key.clone(),
+            pool: Arc::from("kalshi"), construction: key.0.clone(), word_group: key.clone(),
             instants: vec![("close".into(), view::terms::utc_from_wall_ns(
                 u64::try_from(close).unwrap() * 1_000_000,
             ), close)],
@@ -2571,10 +2542,10 @@ mod tests {
             tokens: Box::default(), doc_ids: Vec::new(), documents: Vec::new(),
             attribution: Attribution::NoMatch, point_observation: false,
         };
-        observed.listings.insert(claim.clone(), stated);
+        observed.listings.insert(claim, stated);
         let mut path = observed.paths.remove(&brti).unwrap();
         let tick = path.remove(&last).unwrap();
-        observed.determined(&claim, &value, 2);
+        observed.determined(claim, &value, 2);
         assert!(observed.groups[key].survivors().is_empty());
         for (at, price) in path {
             observed.record(brti.clone(), at, &price);
@@ -2615,7 +2586,7 @@ mod tests {
         assert_eq!(observed.groups[key].trials(&brti, &expected[0].1.0), 1);
         // Two other recorded series round to zero at this precision.
         // A correction must restore those candidates and withdraw BRTI.
-        observed.determined(&claim, &Q::zero(), 2);
+        observed.determined(claim, &Q::zero(), 2);
         let revised = exhaustive(&observed, &Q::zero());
         assert!(!revised.is_empty() && revised.iter().all(|(series, _)| series != &brti));
         assert_eq!(observed.groups[key].survivors(), revised);
@@ -2819,11 +2790,11 @@ mod tests {
             // Add a distinct tick at close_ms so (T-60, T] differs from [T-60, T).
             observed.record(series.clone(), close_ms, &q("50000.00"));
         };
-        let list = |observed: &mut Observed, code: &str, close_ms: i64| {
-            let claim = ClaimKey { registry: "kalshi market".into(), code: code.into() };
+        let list = |observed: &mut Observed, id: u32, close_ms: i64| {
+            let claim = ClaimId::from_raw(id);
             let key = GroupKey(Arc::new("btc-15m".into()), Arc::from("\u{0}series BRTI"));
             let stated = Stated {
-                pool: "kalshi".into(),
+                pool: Arc::from("kalshi"),
                 construction: key.0.clone(),
                 word_group: GroupKey(key.0.clone(), Arc::from("\u{0}construction")),
                 instants: vec![(
@@ -2839,7 +2810,7 @@ mod tests {
                 attribution: Attribution::Unique(Box::new((series.clone(), key))),
                 point_observation: false,
             };
-            observed.listings.insert(claim.clone(), stated);
+            observed.listings.insert(claim, stated);
             claim
         };
 
@@ -2848,9 +2819,9 @@ mod tests {
         // rounds to 43800.01 at 2 dp).
         let t1 = 1_797_400_000_000_i64;
         make_window(&mut observed, t1, "43800.00", "43800.59");
-        let c1 = list(&mut observed, "KXBTC15M-1", t1);
-        observed.determined(&c1, &q("43800.01"), 2);
-        let r1 = observed.term(&c1, "test").expect("compiled");
+        let c1 = list(&mut observed, 1, t1);
+        observed.determined(c1, &q("43800.01"), 2);
+        let r1 = observed.term(c1, "test").expect("compiled");
         assert!(r1.basis.as_ref().is_some_and(WallAuthority::certified));
         assert_eq!(
             FixingRounding::split_fixing(&r1.fixing).unwrap().1,
@@ -2862,9 +2833,9 @@ mod tests {
         let t2 = 1_797_414_300_000_i64;
         // 59 ticks of 43813.78 + 1 tick of 43814.08 => exact mean = 43813.7850.
         make_window(&mut observed, t2, "43813.78", "43814.08");
-        let c2 = list(&mut observed, "KXBTC15M-2", t2);
-        assert!(observed.determined(&c2, &q("43813.79"), 2));
-        let r2 = observed.term(&c2, "test").expect("half_up");
+        let c2 = list(&mut observed, 2, t2);
+        assert!(observed.determined(c2, &q("43813.79"), 2));
+        let r2 = observed.term(c2, "test").expect("half_up");
         assert!(r2.basis.as_ref().is_some_and(WallAuthority::certified));
         assert_eq!(
             FixingRounding::split_fixing(&r2.fixing).unwrap().1,
@@ -2874,9 +2845,9 @@ mod tests {
         // 3. Adversarial: a conflicting even-digit tie going down immediately retracts back to TieOpen.
         let t3 = 1_797_415_200_000_i64;
         make_window(&mut observed, t3, "44495.14", "44495.44");
-        let c3 = list(&mut observed, "KXBTC15M-3", t3);
-        assert!(observed.determined(&c3, &q("44495.14"), 2));
-        let r3 = observed.term(&c3, "test").expect("retracted to tie_open");
+        let c3 = list(&mut observed, 3, t3);
+        assert!(observed.determined(c3, &q("44495.14"), 2));
+        let r3 = observed.term(c3, "test").expect("retracted to tie_open");
         assert_eq!(
             FixingRounding::split_fixing(&r3.fixing).unwrap().1,
             Some(FixingRounding { places: 2, mode: NearestRule::TieOpen })
@@ -2906,12 +2877,12 @@ mod tests {
             observed.record(brti.clone(), t - 60_000 + i * MS_PER_S, &v);
         }
         observed.record(brti.clone(), t, &q("43100.00"));
-        let c_brti = ClaimKey { registry: "kalshi market".into(), code: "KXBTC-1".into() };
+        let c_brti = ClaimId::from_raw(0);
         let k_brti = GroupKey(Arc::new("btc".into()), Arc::from("\u{0}series BRTI"));
         observed.listings.insert(
-            c_brti.clone(),
+            c_brti,
             Stated {
-                pool: "kalshi".into(),
+                pool: Arc::from("kalshi"),
                 construction: k_brti.0.clone(),
                 word_group: GroupKey(k_brti.0.clone(), Arc::from("\u{0}construction")),
                 instants: vec![("close".into(), view::terms::utc_from_wall_ns(u64::try_from(t).unwrap() * 1_000_000), t)],
@@ -2924,8 +2895,8 @@ mod tests {
                 point_observation: false,
             },
         );
-        observed.determined(&c_brti, &q("43001.17"), 2);
-        assert!(observed.term(&c_brti, "test").expect("btc").basis.as_ref().is_some_and(WallAuthority::certified));
+        observed.determined(c_brti, &q("43001.17"), 2);
+        assert!(observed.term(c_brti, "test").expect("btc").basis.as_ref().is_some_and(WallAuthority::certified));
 
         // Flat-minute Treasury yield where 1s and 60s both reproduce 4.85954: borrows issuer's
         // 60s window, so basis MUST stay WallAuthority::Inferred (never certified Γ).
@@ -2934,12 +2905,12 @@ mod tests {
         for i in 0..=60i64 {
             observed.record(ust.clone(), t - 60_000 + i * MS_PER_S, &flat);
         }
-        let c_ust = ClaimKey { registry: "kalshi market".into(), code: "KX10YRRATE15M-1".into() };
+        let c_ust = ClaimId::from_raw(1);
         let k_ust = GroupKey(Arc::new("ust10y".into()), Arc::from("\u{0}series InterestRate.US10Y"));
         observed.listings.insert(
-            c_ust.clone(),
+            c_ust,
             Stated {
-                pool: "kalshi".into(),
+                pool: Arc::from("kalshi"),
                 construction: k_ust.0.clone(),
                 word_group: GroupKey(k_ust.0.clone(), Arc::from("\u{0}construction")),
                 instants: vec![("close".into(), view::terms::utc_from_wall_ns(u64::try_from(t).unwrap() * 1_000_000), t)],
@@ -2952,9 +2923,9 @@ mod tests {
                 point_observation: false,
             },
         );
-        observed.determined(&c_ust, &flat, 5);
+        observed.determined(c_ust, &flat, 5);
         observed.settle();
-        let read = observed.term(&c_ust, "test").expect("borrowed");
+        let read = observed.term(c_ust, "test").expect("borrowed");
         assert!(
             matches!(read.basis, Some(WallAuthority::Inferred { .. })),
             "borrowed flat-minute window must be Inferred, never Compiled/certified"
@@ -3008,14 +2979,15 @@ mod tests {
         };
         let mut observed = Observed::default();
         let construction = Arc::new("eth-15m".to_owned());
-        let a = ClaimKey { registry: "kalshi market".into(), code: "KXETH-A".into() };
-        let b = ClaimKey { registry: "kalshi market".into(), code: "KXETH-B".into() };
+        let pool: Arc<str> = Arc::from("kalshi");
+        let a = ClaimId::from_raw(0);
+        let b = ClaimId::from_raw(1);
         let listing_a = make_listing(b"KXETH-A");
         let listing_b = make_listing(b"KXETH-B");
         let docs = vec![Arc::clone(&doc)];
 
         // 1. Listing A arrives BEFORE the series tick (series appears ONLY in shared PDF, not listing text).
-        observed.listed_with_documents(&a, "kalshi", &construction, "Will ETH finish above strike?", &[], &listing_a, &docs);
+        observed.listed_with_documents(a, &pool, &construction, "Will ETH finish above strike?", &[], &listing_a, &docs);
         assert!(observed.listings[&a].series().is_none());
         assert_eq!(observed.listings[&a].documents, vec![hex_digest(&[0xAB; 32])]);
 
@@ -3025,11 +2997,11 @@ mod tests {
         assert_eq!(observed.listings[&a].series(), Some(&series));
 
         // 3. Listing B arrives AFTER series arrival -> cached doc_matches attributes Listing B immediately.
-        observed.listed_with_documents(&b, "kalshi", &construction, "Will ETH finish above strike?", &[], &listing_b, &docs);
+        observed.listed_with_documents(b, &pool, &construction, "Will ETH finish above strike?", &[], &listing_b, &docs);
         assert_eq!(observed.listings[&b].series(), Some(&series));
 
         // 4. Withdrawing A cleans doc_claims without disturbing B.
-        observed.withdrawn(&a);
+        observed.withdrawn(a);
         assert!(!observed.doc_claims[&doc.digest].contains(&a));
         assert!(observed.doc_claims[&doc.digest].contains(&b));
     }
@@ -3044,7 +3016,7 @@ mod tests {
         let key = GroupKey(Arc::new("unrestricted-ladder".into()), Arc::from(""));
 
         let make_stated = |close_ms: i64| Stated {
-            pool: "kalshi".into(),
+            pool: Arc::from("kalshi"),
             construction: key.0.clone(),
             word_group: key.clone(),
             instants: vec![(
@@ -3073,12 +3045,12 @@ mod tests {
         // Interleave strikes from close1 and close2 alphabetically so single-release caching misses.
         let mut claims = Vec::new();
         for strike in 0..10u32 {
-            let c1 = ClaimKey { registry: "kalshi".into(), code: format!("S{strike:02}-A") };
-            let c2 = ClaimKey { registry: "kalshi".into(), code: format!("S{strike:02}-B") };
-            inc.listings.insert(c1.clone(), make_stated(close1));
-            inc.listings.insert(c2.clone(), make_stated(close2));
-            inc.determined(&c1, &q("43001.17"), 2);
-            inc.determined(&c2, &q("43102.25"), 2);
+            let c1 = ClaimId::from_raw(strike + strike);
+            let c2 = ClaimId::from_raw(strike + strike + 1);
+            inc.listings.insert(c1, make_stated(close1));
+            inc.listings.insert(c2, make_stated(close2));
+            inc.determined(c1, &q("43001.17"), 2);
+            inc.determined(c2, &q("43102.25"), 2);
             claims.push((c1, close1, q("43001.17")));
             claims.push((c2, close2, q("43102.25")));
         }
@@ -3123,8 +3095,8 @@ mod tests {
                 cold.record(series.clone(), ms, val);
             }
         }
-        for (claim, close_ms, val) in &claims {
-            cold.listings.insert(claim.clone(), make_stated(*close_ms));
+        for &(claim, close_ms, ref val) in &claims {
+            cold.listings.insert(claim, make_stated(close_ms));
             cold.determined(claim, val, 2);
         }
         cold.settle();
@@ -3215,14 +3187,15 @@ mod tests {
             records: Vec::new(),
             obligations: Vec::new(),
         };
-        let c1 = ClaimKey { registry: "kalshi market".into(), code: "KXGOLD-1".into() };
-        let c2 = ClaimKey { registry: "kalshi market".into(), code: "KXGOLD-2".into() };
+        let pool: Arc<str> = Arc::from("kalshi");
+        let c1 = ClaimId::from_raw(0);
+        let c2 = ClaimId::from_raw(1);
         let construction = Arc::new("kalshi | gold-threshold".to_owned());
         let text = "Metals.XAU/USD closing price over 60 seconds";
         let numerals = vec![(q("60"), 34..36)];
         let added = observed.listed_with_documents(
-            &c1,
-            "kalshi",
+            c1,
+            &pool,
             &construction,
             text,
             &numerals,
@@ -3232,18 +3205,18 @@ mod tests {
         assert_eq!(added, 1, "verified point-observation classification adds 1s candidate");
         // Second listing arrives without a per-instance shard (new date/strike); group retains 1s.
         observed.listed_with_documents(
-            &c2,
-            "kalshi",
+            c2,
+            &pool,
             &construction,
             text,
             &numerals,
             &make_listing(t2),
             &[],
         );
-        observed.determined(&c1, &q("2651.25"), 2);
-        observed.determined(&c2, &q("2659.80"), 2);
+        observed.determined(c1, &q("2651.25"), 2);
+        observed.determined(c2, &q("2659.80"), 2);
         observed.settle();
-        let read = observed.term(&c2, "test").expect("compiled 1s fixing");
+        let read = observed.term(c2, "test").expect("compiled 1s fixing");
         assert!(read.basis.as_ref().is_some_and(WallAuthority::certified));
         assert!(
             read.fixing.operators[0].params.get(&(b"parameter".to_vec(), b"seconds".to_vec()))

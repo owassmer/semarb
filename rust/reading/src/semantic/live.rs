@@ -66,6 +66,7 @@ use crate::archive::Prior;
 use crate::outcome::{Compiler, CurrentListing, Settlement};
 use crate::quantity::quantity;
 use crate::safetensors::hex;
+use crate::semantic::claim_table::{ClaimId, ClaimTable, StringInterner};
 use crate::semantic::determination::{port_name, ports, program_edges, Port, READING_TASK, TASK};
 use crate::semantic::egraph::{
     exact_credal_weights, Allowed, ClaimKey, ClauseId, CoordSpan, CredalAlternative, CredalEGraph,
@@ -133,7 +134,7 @@ impl ScalarRun {
 /// Only the bucket selector is cached. Equality covers the complete pool
 /// and every ordered term, even for two distinct families in one bucket.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct FamilyKey(String, Terms, u64);
+struct FamilyKey(Arc<str>, Terms, u64);
 
 impl Hash for FamilyKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -170,7 +171,7 @@ fn exclusions<'a>(signature: &'a Signature, key: &TextFamily) -> Option<&'a [Ran
 }
 
 struct Verbatim {
-    key: String,
+    key: Arc<str>,
     signature: Signature,
     reused: bool,
 }
@@ -310,8 +311,8 @@ impl PartialOrd for Declared {
 /// What a listing's declaration says that the fold reads.
 #[derive(Clone, PartialEq, Eq)]
 struct Read {
-    claim: ClaimKey,
-    pool: String,
+    claim: ClaimId,
+    pool: Arc<str>,
     /// The categorical terms it declares: (parameter, value), sorted.
     terms: Terms,
     terms_hash: u64,
@@ -335,7 +336,7 @@ struct Read {
     dependencies: Vec<(String, String)>,
     /// The legs it declares it is a combination of, in the venue's order: each leg's listing,
     /// and whether the combination takes its paying side.
-    legs: Vec<(ClaimKey, bool)>,
+    legs: Vec<(ClaimId, bool)>,
     /// Every value it declares that is no categorical term, agreement or text, by its parameter's
     /// name, each as the id the fold holds it under ([`intern`]): what a slot of one of its texts
     /// may write.
@@ -379,7 +380,7 @@ struct Candidates {
     uniform: std::sync::OnceLock<Arc<[CredalAlternative]>>,
 }
 
-type Applicable = BTreeMap<String, BTreeMap<Vec<Slot>, Arc<Candidates>>>;
+type Applicable = BTreeMap<Arc<str>, BTreeMap<Vec<Slot>, Arc<Candidates>>>;
 
 /// A coordinate the governing text writes: the parameter, its value, and the span that writes
 /// it (a number's first numeral, an outcome's own text).
@@ -592,10 +593,26 @@ fn family_digest(pool: &str, terms: &[Symbol]) -> [u8; 32] {
 pub fn family_of(view: &View, agreement: &exact::name::Agreement) -> Option<([u8; 32], String)> {
     let (current, _) = crate::outcome::CurrentListing::resolve(view, agreement)?;
     let mut scope = ScopeIndex::default();
-    match read(view, current.listing(), &mut scope, &mut None, &mut |_, _| (0, 0)) {
-        Ok(read) => Some((family_digest(&read.pool, &read.terms), read.pool)),
+    let mut last = None;
+    let mut claims = ClaimTable::default();
+    let mut strings = StringInterner::default();
+    let mut env = ReadEnv {
+        symbols: &mut scope,
+        last: &mut last,
+        claims: &mut claims,
+        strings: &mut strings,
+    };
+    match read(view, current.listing(), &mut env, &mut |_, _| (0, 0)) {
+        Ok(read) => Some((family_digest(&read.pool, &read.terms), read.pool.as_ref().to_owned())),
         Err(_) => None,
     }
+}
+
+struct ReadEnv<'a> {
+    symbols: &'a mut ScopeIndex,
+    last: &'a mut Option<ScalarRun>,
+    claims: &'a mut ClaimTable,
+    strings: &'a mut StringInterner,
 }
 
 /// Read a listing's declaration, its declared parameters and values held under their ids by
@@ -603,14 +620,14 @@ pub fn family_of(view: &View, agreement: &exact::name::Agreement) -> Option<([u8
 fn read(
     view: &View,
     listing: &Listing,
-    symbols: &mut ScopeIndex,
-    last: &mut Option<ScalarRun>,
+    env: &mut ReadEnv<'_>,
     intern: &mut dyn FnMut(String, Vec<Declared>) -> (usize, usize),
 ) -> Result<Read, Unread> {
     let (registry, code) = scoped(listing.agreement.id())?;
-    let claim = ClaimKey { registry, code };
-    symbols.record(&claim, listing);
-    let mut ordered = symbols.ordered.iter().rev();
+    let claim_key = ClaimKey { registry, code };
+    let claim = env.claims.intern(&claim_key);
+    env.symbols.record(claim, &claim_key.code, listing);
+    let mut ordered = env.symbols.ordered.iter().rev();
     let (source_registry, source_code) = scoped(listing.constituting_source.id())?;
     let mut terms = Vec::new();
     let mut parents = Vec::new();
@@ -621,7 +638,7 @@ fn read(
     let mut roles = BTreeMap::new();
     let mut groupings = BTreeSet::new();
     let mut named = Vec::new();
-    let prior = last.as_ref().filter(|run| run.matches(listing));
+    let prior = env.last.as_ref().filter(|run| run.matches(listing));
     for p in &listing.params {
         if prior.is_some() && matches!(p.value, ParamValue::Scalar { .. }) {
             continue;
@@ -718,13 +735,11 @@ fn read(
     let mut legs = Vec::with_capacity(listing.legs.len());
     for leg in &listing.legs {
         let (leg_registry, leg_code) = scoped(leg.instrument.id())?;
-        legs.push((
-            ClaimKey {
-                registry: leg_registry,
-                code: leg_code,
-            },
-            leg.sign == Sign::Pos,
-        ));
+        let leg_id = env.claims.intern(&ClaimKey {
+            registry: leg_registry,
+            code: leg_code,
+        });
+        legs.push((leg_id, leg.sign == Sign::Pos));
     }
     terms.sort();
     terms.dedup();
@@ -780,13 +795,14 @@ fn read(
         let sorted = Arc::new(scalars);
         let ids = (!ids.is_empty()).then(|| Arc::new(ids));
         if let (Some(ordered), Some(ids)) = (ordered, &ids) {
-            *last = Some(ScalarRun { ordered, sorted: Arc::clone(&sorted), ids: Arc::clone(ids) });
+            *env.last = Some(ScalarRun { ordered, sorted: Arc::clone(&sorted), ids: Arc::clone(ids) });
         }
         (sorted, ids)
     };
+    let pool = env.strings.intern(&format!("{source_registry} {source_code}"));
     Ok(Read {
         claim,
-        pool: format!("{source_registry} {source_code}"),
+        pool,
         terms: terms.into(),
         terms_hash: selector.finish(),
         parents,
@@ -818,7 +834,7 @@ const ALLOWED_LEG_MISSES: &str = "allowed_leg_misses";
 /// that many legs miss. The program reads `leg{i}`, the payout of leg `i`. Every one of 101,299
 /// settled Kalshi combinations with all legs settled paid by this law (14 December 2026), the
 /// 491 with a fractionally settled leg included.
-fn combination_program(legs: &[(ClaimKey, bool)], misses: &Q, key: FlowKey, evidence: Vec<PassageText>) -> Result<Graph, String> {
+fn combination_program(legs: &[(ClaimId, bool)], misses: &Q, key: FlowKey, evidence: Vec<PassageText>) -> Result<Graph, String> {
     let c = |q: Q| E::Const { value: q };
     let hit = |i: usize, yes: bool| -> ValueExpr {
         let leg = E::Input {
@@ -1067,10 +1083,10 @@ struct Construction {
     /// Complete the form for each distinct parent sequence without rehashing the terms.
     form_prefix: Sha256,
     /// The issuer whose programs it adds to.
-    pool: String,
+    pool: Arc<str>,
     space: Option<VersionSpace>,
     unexplained: Option<String>,
-    members: BTreeSet<ClaimKey>,
+    members: BTreeSet<ClaimId>,
     /// Names alone need not distinguish word slots from numeric ones.
     offers: BTreeMap<PortLayout, usize>,
     /// The numerals every listing of it writes, by their bytes: the only literals its programs
@@ -1078,10 +1094,10 @@ struct Construction {
     /// literal.
     literals: Option<BTreeSet<Vec<u8>>>,
     /// Its determinations, by record, for a rebuild when one is revised.
-    trials: BTreeMap<(Record, ClaimKey), Trial>,
+    trials: BTreeMap<(Record, ClaimId), Trial>,
     /// No declared program of this construction is certified while a trial
     /// fails to reproduce its settlement (D4).
-    failures: BTreeMap<ClaimKey, ValidationFailure>,
+    failures: BTreeMap<ClaimId, ValidationFailure>,
     /// How many of its family's coordinates its text writes, and which of them any of its
     /// programs reads: its strikes, kept as its programs change.
     slots: usize,
@@ -1202,7 +1218,7 @@ impl Listed {
     /// preserves equality. Cache only the programs, never another listing's spans or scores.
     fn applicable(
         &self,
-        pools: &BTreeMap<String, Vec<(Program, usize)>>,
+        pools: &BTreeMap<Arc<str>, Vec<(Program, usize)>>,
         cache: &mut Applicable,
     ) -> Result<Arc<Candidates>, String> {
         let Some(pool) = pools.get(&self.read.pool) else {
@@ -1377,20 +1393,20 @@ fn reason_count(counts: &mut BTreeMap<String, usize>, reason: String, add: bool)
 }
 
 fn set_reason<T: std::fmt::Debug + Eq>(
-    reasons: &mut BTreeMap<ClaimKey, T>,
+    reasons: &mut BTreeMap<ClaimId, T>,
     counts: &mut BTreeMap<String, usize>,
-    claim: &ClaimKey,
+    claim: ClaimId,
     next: Option<T>,
 ) {
-    if reasons.get(claim) == next.as_ref() {
+    if reasons.get(&claim) == next.as_ref() {
         return;
     }
-    if let Some(old) = reasons.remove(claim) {
+    if let Some(old) = reasons.remove(&claim) {
         reason_count(counts, format!("{old:?}"), false);
     }
     if let Some(why) = next {
         reason_count(counts, format!("{why:?}"), true);
-        reasons.insert(claim.clone(), why);
+        reasons.insert(claim, why);
     }
 }
 
@@ -1465,7 +1481,7 @@ pub struct LiveCensus {
 
 struct ScopeGroup {
     context: Terms,
-    members: BTreeSet<Arc<ClaimKey>>,
+    members: BTreeSet<ClaimId>,
 }
 
 impl ScopeGroup {
@@ -1493,15 +1509,15 @@ struct ScopeIndex {
     // In reverse declaration order, before overrides. A shared inherited
     // suffix can survive any revision to the native prefix.
     ordered: Vec<Symbol>,
-    codes: BTreeMap<String, BTreeSet<Arc<ClaimKey>>>,
-    memberships: BTreeMap<Arc<ClaimKey>, ScopeMembership>,
+    codes: BTreeMap<String, BTreeSet<ClaimId>>,
+    memberships: BTreeMap<ClaimId, ScopeMembership>,
     identifiers: HashMap<Terms, usize>,
     groups: BTreeMap<usize, ScopeGroup>,
     next: usize,
 }
 
 impl ScopeIndex {
-    fn record(&mut self, claim: &ClaimKey, listing: &Listing) {
+    fn record(&mut self, claim: ClaimId, default_code: &str, listing: &Listing) {
         let mut count = 0;
         for (name, value) in view::terms::symbolic_fields(listing).rev() {
             let i = count;
@@ -1524,15 +1540,15 @@ impl ScopeIndex {
         context.dedup_by(|a, b| a.0 == b.0);
         let code = match context.binary_search_by(|field| field.0.as_str().cmp("listing_code")) {
             Ok(slot) => context.remove(slot).1.clone(),
-            Err(_) => claim.code.clone(),
+            Err(_) => default_code.to_owned(),
         };
         let context: Terms = context.into();
-        if let Some(previous) = self.memberships.get(claim) {
+        if let Some(previous) = self.memberships.get(&claim) {
             if previous.code == code && self.groups[&previous.group].context == context {
                 return;
             }
             if let Some(group) = self.groups.get_mut(&previous.group) {
-                group.members.remove(claim);
+                group.members.remove(&claim);
                 if group.members.is_empty() {
                     self.identifiers.remove(&group.context);
                     for field in group.context.iter() {
@@ -1547,13 +1563,12 @@ impl ScopeIndex {
                 }
             }
             if let Some(members) = self.codes.get_mut(&previous.code) {
-                members.remove(claim);
+                members.remove(&claim);
                 if members.is_empty() {
                     self.codes.remove(&previous.code);
                 }
             }
         }
-        let claim = Arc::new(claim.clone());
         let id = *self.identifiers.entry(context).or_insert_with_key(|context| {
             let id = self.next;
             self.next += 1;
@@ -1566,20 +1581,20 @@ impl ScopeIndex {
             });
             id
         });
-        self.groups.get_mut(&id).expect("indexed scope").members.insert(claim.clone());
-        self.codes.entry(code.clone()).or_default().insert(claim.clone());
+        self.groups.get_mut(&id).expect("indexed scope").members.insert(claim);
+        self.codes.entry(code.clone()).or_default().insert(claim);
         self.memberships.insert(claim, ScopeMembership { code, group: id });
     }
 
-    fn matching(&self, scope: &view::TermScope, affected: &mut BTreeSet<Arc<ClaimKey>>) {
+    fn matching(&self, scope: &view::TermScope, affected: &mut BTreeSet<ClaimId>) {
         if let Some(code) = scope.when.iter().find(|c| c.term == "listing_code") {
             for value in &code.values {
-                for claim in self.codes.get(value).into_iter().flatten() {
-                    let member = &self.memberships[claim];
+                for &claim in self.codes.get(value).into_iter().flatten() {
+                    let member = &self.memberships[&claim];
                     let mut context = self.groups[&member.group].projected(scope);
                     context.insert(code.term.clone(), member.code.clone());
                     if view::terms::scope_specificity(scope, None, &context).is_some() {
-                        affected.insert(claim.clone());
+                        affected.insert(claim);
                     }
                 }
             }
@@ -1592,7 +1607,7 @@ impl ScopeIndex {
         });
         let Some(condition) = smallest else {
             if scope.role.is_none() {
-                affected.extend(self.memberships.keys().cloned());
+                affected.extend(self.memberships.keys().copied());
             }
             return;
         };
@@ -1601,7 +1616,7 @@ impl ScopeIndex {
             for id in self.fields.get(&field).into_iter().flatten() {
                 let group = &self.groups[id];
                 if view::terms::scope_specificity(scope, None, &group.projected(scope)).is_some() {
-                    affected.extend(group.members.iter().cloned());
+                    affected.extend(group.members.iter().copied());
                 }
             }
         }
@@ -1701,8 +1716,12 @@ impl TermClock {
 struct Readers {
     resolution: SourceResolution,
     retry: bool,
-    claims: BTreeSet<Arc<ClaimKey>>,
+    claims: BTreeSet<ClaimId>,
 }
+
+type ParentValueCounts = (u64, BTreeMap<String, u64>);
+type FixingAnchor = (Arc<str>, Arc<WallAuthority>);
+type FixingCache = HashMap<ClaimId, Option<FixingAnchor>>;
 
 /// System One's fold: the hypergraph of every listing's reading, kept current per receipt.
 pub struct SystemOne {
@@ -1714,28 +1733,30 @@ pub struct SystemOne {
     pub(super) construction_search: super::egraph::Work,
     pub(super) text_keys: super::egraph::Work,
     version: String,
+    claims: ClaimTable,
+    strings: StringInterner,
     graph: CredalEGraph,
     term_clock: TermClock,
     scope_index: BTreeMap<String, ScopeIndex>,
-    listings: BTreeMap<ClaimKey, Listed>,
-    unread: BTreeMap<ClaimKey, Unread>,
+    listings: BTreeMap<ClaimId, Listed>,
+    unread: BTreeMap<ClaimId, Unread>,
     // Inheritance follows even shadowed links. These extra edges invalidate
     // terms without making the ancestor a sibling grouping for inference.
-    hidden: BTreeMap<ClaimKey, Ancestors>,
-    cohorts: BTreeMap<Ancestors, BTreeSet<ClaimKey>>,
+    hidden: BTreeMap<ClaimId, Ancestors>,
+    cohorts: BTreeMap<Ancestors, BTreeSet<ClaimId>>,
     inheritors: BTreeMap<view::Key, BTreeSet<Ancestors>>,
     constructions: BTreeMap<Label, Construction>,
     decision: DecisionCensus,
     recount: BTreeSet<Label>,
     authority_counts: BTreeMap<String, (u64, u64)>,
     /// The listings whose governing text is each clause.
-    by_clause: BTreeMap<ClauseId, BTreeSet<ClaimKey>>,
-    combinations_by_leg: BTreeMap<ClaimKey, BTreeSet<ClaimKey>>,
+    by_clause: BTreeMap<ClauseId, BTreeSet<ClaimId>>,
+    combinations_by_leg: BTreeMap<ClaimId, BTreeSet<ClaimId>>,
     /// Every declared text, filed in its family: one text of the listings of one form.
-    aligned: Families<TextFamily, Arc<ClaimKey>, usize, usize>,
+    aligned: Families<TextFamily, ClaimId, usize, usize>,
     /// Without a strike, all slots name the observation. If all pairs
     /// are provably alignable, every member therefore retains every byte.
-    whole_text: BTreeMap<TextFamily, BTreeSet<Arc<ClaimKey>>>,
+    whole_text: BTreeMap<TextFamily, BTreeSet<ClaimId>>,
     /// Every parameter name a listing has declared a value under, by the id its families key
     /// pairings by ([`intern`]).
     names: BTreeMap<String, usize>,
@@ -1745,60 +1766,60 @@ pub struct SystemOne {
     /// For each text family, which of its slots name what its listings observe.
     observing: BTreeMap<TextFamily, Vec<bool>>,
     /// The listings under each agreement.
-    under: BTreeMap<Parent, BTreeSet<ClaimKey>>,
+    under: BTreeMap<Parent, BTreeSet<ClaimId>>,
     /// The first listing read of each verbatim observation and under each (issuer, agreement).
-    verbatim: BTreeMap<String, ClaimKey>,
+    verbatim: BTreeMap<Arc<str>, ClaimId>,
     /// The first listing read on each fixing.
-    fixed_on: BTreeMap<String, ClaimKey>,
-    fixing_of: BTreeMap<ClaimKey, String>,
+    fixed_on: BTreeMap<Arc<str>, ClaimId>,
+    fixing_of: BTreeMap<ClaimId, Arc<str>>,
     /// The authority each listing's fixing last carried when its edges were stated: a change
     /// (such as a borrowed-window family gaining a separating settlement and promoting from
     /// `Inferred` to `Compiled`) detaches the anchor so every peer listing on that fixing restates
     /// its `CoordinateUnify` edge immediately.
-    fixing_basis: BTreeMap<ClaimKey, WallAuthority>,
+    fixing_basis: BTreeMap<ClaimId, Arc<WallAuthority>>,
     /// Claims whose fixing or fixing authority may have changed since `restate` last inspected them.
-    fixing_dirty: HashSet<ClaimKey>,
+    fixing_dirty: HashSet<ClaimId>,
     /// The verbatim observation each listing was last read with: a change to one of its families
     /// restates it only where it moves that.
-    verbatim_of: BTreeMap<ClaimKey, String>,
+    verbatim_of: BTreeMap<ClaimId, Arc<str>>,
     /// What each of those observations was computed from beyond the listing's fixed texts
     /// ([`SystemOne::verbatim_signature`]): a realignment that leaves it as it was moves nothing.
-    verbatim_signed: BTreeMap<ClaimKey, SignedText>,
-    anchors: BTreeMap<(String, Parent), ClaimKey>,
+    verbatim_signed: BTreeMap<ClaimId, SignedText>,
+    anchors: BTreeMap<(Arc<str>, Parent), ClaimId>,
     /// For each issuer and kind of agreement: settled pairs under one agreement, and how many
     /// stated two values.
-    counts: BTreeMap<(String, String), (u64, u64)>,
+    counts: BTreeMap<(Arc<str>, String), (u64, u64)>,
     changed_trials: BTreeSet<String>,
     // A learned fixing is stated beside the graph. Its authority can
     // change even when a lone claim has no unification edge to update.
-    changed_terms: BTreeSet<ClaimKey>,
-    changed_parents: BTreeSet<(String, String)>,
-    changed_pools: BTreeSet<String>,
+    changed_terms: BTreeSet<ClaimId>,
+    changed_parents: BTreeSet<(Arc<str>, String)>,
+    changed_pools: BTreeSet<Arc<str>>,
     /// Under each (issuer, agreement): how many of its listings are settled, and how many stated
     /// each value.
-    stated_under: BTreeMap<(String, Parent), (u64, BTreeMap<String, u64>)>,
+    stated_under: BTreeMap<(Arc<str>, Parent), ParentValueCounts>,
     /// The listings of each issuer and kind of agreement, so a kind refuted or newly supported
     /// restates its unifications.
-    kinds: BTreeMap<(String, String), BTreeSet<ClaimKey>>,
-    untried: BTreeMap<ClaimKey, Untried>,
+    kinds: BTreeMap<(Arc<str>, String), BTreeSet<ClaimId>>,
+    untried: BTreeMap<ClaimId, Untried>,
     /// Each family's active pairings and independent outcome names.
     families: HashMap<FamilyKey, Family>,
     /// The declared path's compiler: each listing's terms as the desk compiles them.
     compiler: Compiler,
     /// Why a listing's declared terms compile it no program.
-    undeclared: BTreeMap<ClaimKey, String>,
+    undeclared: BTreeMap<ClaimId, Arc<str>>,
     /// The reader that weighs readings between two or more programs, where there is one.
     reader: Option<Box<dyn Weigh + Send>>,
     /// The reader's weights, by the layers read and the alternatives weighed.
     weighed: BTreeMap<String, Vec<Q>>,
     /// The constructions of each issuer.
-    pools: BTreeMap<String, BTreeSet<Label>>,
+    pools: BTreeMap<Arc<str>, BTreeSet<Label>>,
     /// Every distinct program each issuer pays by, with how many of its constructions hold it:
     /// kept as constructions' programs change, never recounted from them.
-    pool_programs: BTreeMap<String, Vec<(Program, usize)>>,
+    pool_programs: BTreeMap<Arc<str>, Vec<(Program, usize)>>,
     /// Issuers whose ordered alternatives may have changed in this receipt.
     /// The pre-receipt order matters when two programs bind to one target.
-    prior_pools: BTreeMap<String, Vec<Program>>,
+    prior_pools: BTreeMap<Arc<str>, Vec<Program>>,
     /// Distinct readable issuer programs for each slot alias pattern, in pool order.
     applicable: Applicable,
     /// Every program the fold holds, each in one allocation however many readings, pools,
@@ -1816,21 +1837,21 @@ pub struct SystemOne {
     naming: BTreeMap<(String, String), Readers>,
     /// The programs each listing was read as at tick zero, among its issuer's, before anything
     /// settled it.
-    at_tick_zero: BTreeMap<ClaimKey, Arc<[Program]>>,
+    at_tick_zero: BTreeMap<ClaimId, Arc<[Program]>>,
     /// For each issuer: settled listings once read at tick zero, and how many settled on an
     /// award none of the programs they were read as pays.
-    tick_zero: BTreeMap<String, (u64, u64)>,
+    tick_zero: BTreeMap<Arc<str>, (u64, u64)>,
     /// How each listing is read now: at tick zero among its issuer's programs, and whether a
     /// reader weighed it.
-    reading_kind: BTreeMap<ClaimKey, (bool, Option<bool>)>,
+    reading_kind: BTreeMap<ClaimId, (bool, Option<bool>)>,
     /// Listings read at tick zero none of whose issuer's programs reads their texts.
-    without_candidates: BTreeSet<ClaimKey>,
+    without_candidates: BTreeSet<ClaimId>,
     /// Lessons not yet taken, kept only for a consumer that takes them (`keeping`), how many
     /// each task has taught, and the determinations taught.
     lessons: Vec<(view::Key, Lesson)>,
     keeping: bool,
     taught: BTreeMap<String, usize>,
-    taught_records: BTreeSet<(ClaimKey, Record)>,
+    taught_records: BTreeSet<(ClaimId, Record)>,
     /// While a transition's events fold together: the clauses to restate once at its end.
     deferred: Option<PendingRestatement>,
     /// While a transition's events fold together: the constructions whose programs are searched
@@ -1888,7 +1909,7 @@ struct Family {
     /// The label includes every categorical term, potentially thousands.
     /// Within this exact family only the ordered coordinate names vary.
     labels: BTreeMap<Vec<String>, Arc<String>>,
-    members: BTreeSet<ClaimKey>,
+    members: BTreeSet<ClaimId>,
     // A single distinct value cannot witness two pairs. When a second appears,
     // build the full witness counts once, including earlier counterexamples.
     // The first vector itself is the witness until a distinct vector arrives.
@@ -1939,7 +1960,7 @@ impl Family {
 
     /// A place needs two distinct pairs. If the numeric layout moves, regroup words once
     /// against the new tuples, using the declarations held even for retired siblings.
-    fn tally(&mut self, read: &Read, add: bool, listings: &BTreeMap<ClaimKey, Listed>) -> bool {
+    fn tally(&mut self, read: &Read, add: bool, listings: &BTreeMap<ClaimId, Listed>) -> bool {
         let before: Vec<_> = self.words.keys().cloned().collect();
         let mut activate = BTreeSet::new();
         if add && !self.scalars.as_ref().is_some_and(|last| Arc::ptr_eq(last, &read.scalars)) {
@@ -2048,6 +2069,8 @@ impl SystemOne {
         }
         Ok(Self {
             version: version.to_owned(),
+            claims: ClaimTable::default(),
+            strings: StringInterner::default(),
             receipts: 0,
             tick_frontier: 0,
             declarations: Default::default(),
@@ -2230,13 +2253,21 @@ impl SystemOne {
     }
 
     pub fn document_evidence(&self, claim: &ClaimKey) -> impl Iterator<Item = &DocumentEvidence> {
-        self.listings.get(claim).into_iter()
-            .flat_map(|listed| &listed.binding.documents).flat_map(|doc| &doc.links)
+        self.claims
+            .get(claim)
+            .and_then(|id| self.listings.get(&id))
+            .into_iter()
+            .flat_map(|listed| &listed.binding.documents)
+            .flat_map(|doc| &doc.links)
     }
 
     pub fn document_spans(&self, claim: &ClaimKey) -> impl Iterator<Item = &DocumentSpan> {
-        self.listings.get(claim).into_iter()
-            .flat_map(|listed| &listed.binding.documents).flat_map(|doc| &doc.spans)
+        self.claims
+            .get(claim)
+            .and_then(|id| self.listings.get(&id))
+            .into_iter()
+            .flat_map(|listed| &listed.binding.documents)
+            .flat_map(|doc| &doc.spans)
     }
 
     pub fn graph(&self) -> &CredalEGraph {
@@ -2254,29 +2285,32 @@ impl SystemOne {
     /// claims of combinations. The catalog handles a full snapshot separately.
     pub fn factor_scope(&self, claims: &[exact::name::Agreement]) -> Result<BTreeSet<ClauseId>, String> {
         let mut scope = BTreeSet::new();
-        let mut pending = Vec::new();
+        let mut pending: Vec<ClaimId> = Vec::new();
         for claim in claims {
             let (registry, code) = scoped(claim.id()).map_err(|e| format!("claim identity: {e:?}"))?;
             let key = ClaimKey { registry, code };
-            if !self.listings.contains_key(&key) {
-                return Err(format!("no reading for {key:?} at this cut: {:?}", self.unread.get(&key)));
+            let Some(id) = self.claims.get(&key) else {
+                return Err(format!("no reading for {key:?} at this cut: None"));
+            };
+            if !self.listings.contains_key(&id) {
+                return Err(format!("no reading for {key:?} at this cut: {:?}", self.unread.get(&id)));
             }
-            pending.push(key);
+            pending.push(id);
         }
         let mut expanded = BTreeSet::new();
         while !pending.is_empty() {
-            for key in pending.drain(..) {
-                if let Some(listed) = self.listings.get(&key) {
+            for id in pending.drain(..) {
+                if let Some(listed) = self.listings.get(&id) {
                     scope.insert(listed.read.clause()?);
                 }
             }
             self.graph.connected(&mut scope);
             for clause in &scope {
                 if expanded.insert(clause.clone()) {
-                    for key in self.by_clause.get(clause).into_iter().flatten() {
-                        pending.extend(self.combinations_by_leg.get(key).into_iter().flatten().cloned());
-                        if let Some(listed) = self.listings.get(key) {
-                            pending.extend(listed.read.legs.iter().map(|(leg, _)| leg.clone()));
+                    for &id in self.by_clause.get(clause).into_iter().flatten() {
+                        pending.extend(self.combinations_by_leg.get(&id).into_iter().flatten().copied());
+                        if let Some(listed) = self.listings.get(&id) {
+                            pending.extend(listed.read.legs.iter().map(|&(leg, _)| leg));
                         }
                     }
                 }
@@ -2330,24 +2364,27 @@ impl SystemOne {
     /// programs at tick zero or its group's window from its issuer's identified windows. Each
     /// moves only where the listing is restated, so a published row states it as the fold does.
     fn depends_of(&self, claim: &ClaimKey) -> Depends {
-        let Some(listed) = self.listings.get(claim) else {
+        let Some(id) = self.claims.get(claim) else {
+            return Depends::default();
+        };
+        let Some(listed) = self.listings.get(&id) else {
             return Depends::default();
         };
         let read = &listed.read;
         let mut ancestors: Vec<view::Key> = read.parents.iter()
             .map(|(registry, code)| (registry.as_bytes().to_vec(), code.as_bytes().to_vec()))
             .collect();
-        ancestors.extend(self.hidden.get(claim).into_iter().flat_map(|hidden| hidden.iter().cloned()));
+        ancestors.extend(self.hidden.get(&id).into_iter().flat_map(|hidden| hidden.iter().cloned()));
         ancestors.sort();
         ancestors.dedup();
         Depends {
             family: family_digest(&read.pool, &read.terms),
-            pool: read.pool.clone(),
+            pool: read.pool.as_ref().to_owned(),
             construction: listed.construction.as_ref().clone(),
             ancestors,
             sources: read.dependencies.clone(),
-            tick_zero: self.at_tick_zero.contains_key(claim),
-            ambiguous: self.observed.ambiguous_listing(claim),
+            tick_zero: self.at_tick_zero.contains_key(&id),
+            ambiguous: self.observed.ambiguous_listing(id),
         }
     }
 
@@ -2369,10 +2406,12 @@ impl SystemOne {
         previous: &super::publication::Delta,
     ) -> Result<super::publication::Patch, String> {
         let mut scope = self.graph.take_changed();
-        for claim in std::mem::take(&mut self.changed_terms) {
+        for claim_id in std::mem::take(&mut self.changed_terms) {
+            let claim = self.claims.key(claim_id);
             let key = (claim.registry.as_bytes().to_vec(), claim.code.as_bytes().to_vec());
+            let term = self.observation_term_id(claim_id);
             for row in previous.readings(&key) {
-                if !scope.contains(&row.clause) && row.observation_term != self.observation_term(&claim) {
+                if !scope.contains(&row.clause) && row.observation_term != term {
                     scope.insert(row.clause.clone());
                 }
             }
@@ -2549,6 +2588,7 @@ impl SystemOne {
         self.documents.work = saved_work;
         self.documents.windows = saved_windows;
         fold?;
+        self.claims = std::mem::take(&mut read.claims);
         self.observed = std::mem::take(&mut read.observed);
         Ok(())
     }
@@ -2557,10 +2597,10 @@ impl SystemOne {
     /// listing on one series, window and instant whatever venue lists it or how it rounds, and
     /// what establishes that fixing. None where the fold reads no fixing for it or nothing yet
     /// establishes the one it reads.
-    fn fixing_anchor(&self, claim: &ClaimKey) -> Option<(String, WallAuthority)> {
+    fn fixing_anchor(&mut self, claim: ClaimId) -> Option<(Arc<str>, Arc<WallAuthority>)> {
         use view::encoding::Encoded as _;
-        let read = self.observation_term(claim)?;
-        let basis = read.basis?;
+        let read = self.observation_term_id(claim)?;
+        let basis = Arc::new(read.basis?);
         let raw_ops = match view::terms::FixingRounding::split_fixing(&read.fixing) {
             Ok((ops, _)) => ops,
             Err(_) => read.fixing.operators.clone(),
@@ -2569,24 +2609,29 @@ impl SystemOne {
         read.fixing.series.encode(&mut bytes);
         let operators: Vec<_> = raw_ops.iter().map(|o| (o.op.clone(), o.params.clone())).collect();
         operators.encode(&mut bytes);
-        let key = hex(&Sha256::digest(&bytes).into());
+        let key = self.strings.intern(&hex(&Sha256::digest(&bytes).into()));
         Some((key, basis))
+    }
+
+    fn observation_term_id(&self, claim: ClaimId) -> Option<crate::semantic::observed::ReadFixing> {
+        self.listings.get(&claim).and_then(|listed| listed.binding.fixing.as_deref()).cloned()
+            .or_else(|| self.observed.term(claim, &self.version))
     }
 
     /// The fixing a listing pays on, where the fold reads one, whether or not it is read as a
     /// program: what [`Self::lowered`] states on its claim.
     pub fn observation_term(&self, claim: &ClaimKey) -> Option<crate::semantic::observed::ReadFixing> {
-        self.listings.get(claim).and_then(|listed| listed.binding.fixing.as_deref()).cloned()
-            .or_else(|| self.observed.term(claim, &self.version))
+        let id = self.claims.get(claim)?;
+        self.observation_term_id(id)
     }
 
     /// Every listed claim's verbatim inline governing text layer and its exact SHA-256 digest
     /// (matching [`crate::semantic::native::Index::verify_inline`]).
     pub fn inline_texts_by_claim(&self) -> BTreeMap<ClaimKey, ([u8; 32], String)> {
         let mut out = BTreeMap::new();
-        for (claim, listed) in &self.listings {
+        for (&claim_id, listed) in &self.listings {
             let key: [u8; 32] = Sha256::digest(listed.read.text.as_bytes()).into();
-            out.insert(claim.clone(), (key, listed.read.text.clone()));
+            out.insert(self.claims.key(claim_id).clone(), (key, listed.read.text.clone()));
         }
         out
     }
@@ -2601,7 +2646,8 @@ impl SystemOne {
         &self,
         claim: &ClaimKey,
     ) -> Option<crate::semantic::observed::IdentifiedGroup> {
-        self.observed.claim_identified(claim)
+        let id = self.claims.get(claim)?;
+        self.observed.claim_identified(id)
     }
 
     /// Diagnostic breakdown of every observation group in `Observed`.
@@ -2689,7 +2735,7 @@ impl SystemOne {
         view: &View,
         source: &exact::name::Source,
         retry: bool,
-        affected: &mut BTreeSet<Arc<ClaimKey>>,
+        affected: &mut BTreeSet<ClaimId>,
     ) {
         let Ok(key) = scoped(source.id()) else { return };
         let Some(readers) = self.naming.get_mut(&key) else { return };
@@ -2699,21 +2745,25 @@ impl SystemOne {
         }
         readers.resolution = resolution;
         readers.retry = false;
-        affected.extend(readers.claims.iter().cloned());
+        affected.extend(readers.claims.iter().copied());
     }
 
     fn refresh_readers(
         &mut self,
         resolver: &mut view::ListingResolver<'_>,
         scopes: &[(String, view::TermScope)],
-        affected: &mut BTreeSet<Arc<ClaimKey>>,
+        affected: &mut BTreeSet<ClaimId>,
     ) -> Result<(), String> {
         let view = resolver.view();
         if !scopes.is_empty() {
             self.match_scopes(scopes, affected);
         }
-        for claim in std::mem::take(affected) {
-            if let Some(agreement) = self.agreement_of(view, &claim) {
+        let mut pending: Vec<ClaimId> = std::mem::take(affected).into_iter().collect();
+        if pending.len() > 1 {
+            pending.sort_by(|&a, &b| self.claims.key(a).cmp(self.claims.key(b)));
+        }
+        for claim in pending {
+            if let Some(agreement) = self.agreement_of(view, claim) {
                 self.declared(resolver, &agreement, true)?;
             }
         }
@@ -2723,7 +2773,7 @@ impl SystemOne {
     fn match_scopes(
         &self,
         scopes: &[(String, view::TermScope)],
-        affected: &mut BTreeSet<Arc<ClaimKey>>,
+        affected: &mut BTreeSet<ClaimId>,
     ) {
         for (registry, index) in &self.scope_index {
             for (origin, scope) in scopes {
@@ -2743,7 +2793,7 @@ impl SystemOne {
         &mut self,
         resolver: &mut view::ListingResolver<'_>,
         event: &Event,
-        resolved: &mut BTreeSet<ClaimKey>,
+        resolved: &mut BTreeSet<ClaimId>,
     ) -> Result<(), String> {
         let view = resolver.view();
         if let Event::StreamTick { .. } = event {
@@ -2764,30 +2814,36 @@ impl SystemOne {
                 }
             }
             let key = name_bytes(target.id());
-            let mut affected = BTreeSet::new();
+            let mut affected: BTreeSet<ClaimId> = BTreeSet::new();
             if let Ok(parent) = scoped(target.id()) {
                 if let Some(children) = self.under.get(&parent) {
-                    affected.extend(children.iter().cloned());
+                    affected.extend(children.iter().copied());
                 }
             }
             if let Some(groups) = self.inheritors.get(&key) {
                 for group in groups {
-                    affected.extend(self.cohorts[group].iter().cloned());
+                    affected.extend(self.cohorts[group].iter().copied());
                 }
             }
             if matches!(event, Event::ListingDeclared { .. }) || view.holds_listing(target) {
                 let (registry, code) = scoped(target.id())
                     .map_err(|why| format!("a listing whose name is not UTF-8: {why:?}"))?;
-                if resolved.insert(ClaimKey { registry, code }) {
+                let id = self.claims.intern(&ClaimKey { registry, code });
+                if resolved.insert(id) {
                     self.declared(resolver, target, false)?;
                 }
             }
-            for claim in affected {
-                if claim.registry.as_bytes() == key.0 && claim.code.as_bytes() == key.1 {
+            let mut ordered: Vec<ClaimId> = affected.into_iter().collect();
+            if ordered.len() > 1 {
+                ordered.sort_by(|&a, &b| self.claims.key(a).cmp(self.claims.key(b)));
+            }
+            for claim_id in ordered {
+                let claim_key = self.claims.key(claim_id);
+                if claim_key.registry.as_bytes() == key.0 && claim_key.code.as_bytes() == key.1 {
                     continue;
                 }
-                if let Some(agreement) = self.agreement_of(view, &claim) {
-                    if resolved.insert(claim) {
+                if let Some(agreement) = self.agreement_of(view, claim_id) {
+                    if resolved.insert(claim_id) {
                         self.declared(resolver, &agreement, false)?;
                     }
                 }
@@ -2878,12 +2934,12 @@ impl SystemOne {
 
     /// Keep intermediate programs and their order available to each settlement's
     /// teaching step. Compare the alternatives of other claims only at publication.
-    fn pool_shift(&mut self, pool: &str, before: &[Program], after: &[Program]) {
-        let held = self.pool_programs.entry(pool.to_owned()).or_default();
+    fn pool_shift(&mut self, pool: &Arc<str>, before: &[Program], after: &[Program]) {
+        let held = self.pool_programs.entry(Arc::clone(pool)).or_default();
         if before.is_empty() && after.is_empty() {
             return;
         }
-        self.prior_pools.entry(pool.to_owned())
+        self.prior_pools.entry(Arc::clone(pool))
             .or_insert_with(|| held.iter().map(|(g, _)| g.clone()).collect());
         let mut changed = false;
         for g in before {
@@ -2915,7 +2971,7 @@ impl SystemOne {
     /// same readings. A member change already restates its own clause.
     fn changed_readings(
         &self,
-        pool: &str,
+        pool: &Arc<str>,
         before: &[Program],
         touched: &mut BTreeSet<ClauseId>,
     ) -> Result<(), String> {
@@ -2964,7 +3020,7 @@ impl SystemOne {
 
     /// The clauses of every listing of an issuer read at tick zero: those of its constructions
     /// no determination has given a program, to restate when its programs or its counts change.
-    fn tick_zero_clauses(&self, pool: &str) -> Result<BTreeSet<ClauseId>, String> {
+    fn tick_zero_clauses(&self, pool: &Arc<str>) -> Result<BTreeSet<ClauseId>, String> {
         let mut out = BTreeSet::new();
         for name in self.pools.get(pool).into_iter().flatten() {
             let Some(c) = self.constructions.get(name) else {
@@ -2993,7 +3049,7 @@ impl SystemOne {
     /// whether a reader weighed them.
     fn weights(
         &mut self,
-        claim: &ClaimKey,
+        claim: ClaimId,
         programs: &[Program],
     ) -> Result<(Vec<Q>, String, Option<bool>), String> {
         let n = programs.len();
@@ -3003,7 +3059,7 @@ impl SystemOne {
         match &self.reader {
             Some(reader) => {
                 let version = reader.version();
-                let listed = &self.listings[claim];
+                let listed = &self.listings[&claim];
                 let bodies = listed.bodies();
                 let alternatives = programs.iter().map(|g| listed.edges(g)).collect::<Result<Vec<_>, _>>()?;
                 let layers: Vec<&String> = bodies.keys().collect();
@@ -3072,21 +3128,22 @@ impl SystemOne {
 
     /// The agreement a claim names, where the view holds its listing: asked of the view without
     /// resolving the listing, whose lineage a walk's restatements make long.
-    fn agreement_of(&self, view: &View, claim: &ClaimKey) -> Option<exact::name::Agreement> {
+    fn agreement_of(&self, view: &View, claim: ClaimId) -> Option<exact::name::Agreement> {
+        let key = self.claims.key(claim);
         let agreement = exact::name::Agreement::of(exact::name::Scoped::of(
-            claim.registry.as_bytes(),
-            claim.code.as_bytes(),
+            key.registry.as_bytes(),
+            key.code.as_bytes(),
         ));
         view.holds_listing(&agreement).then_some(agreement)
     }
 
-    fn inherit_membership(&mut self, claim: &ClaimKey, hidden: Vec<view::Key>) {
-        if let Some(old) = self.hidden.get(claim) {
+    fn inherit_membership(&mut self, claim: ClaimId, hidden: Vec<view::Key>) {
+        if let Some(old) = self.hidden.get(&claim) {
             if old.as_ref() == hidden {
                 return;
             }
             let members = self.cohorts.get_mut(old).expect("the listing's inherited terms");
-            members.remove(claim);
+            members.remove(&claim);
             if members.is_empty() {
                 self.cohorts.remove(old);
                 for parent in old.iter() {
@@ -3098,7 +3155,7 @@ impl SystemOne {
                     }
                 }
             }
-            self.hidden.remove(claim);
+            self.hidden.remove(&claim);
         }
         if hidden.is_empty() {
             return;
@@ -3113,8 +3170,8 @@ impl SystemOne {
                 key
             }
         };
-        self.cohorts.entry(Arc::clone(&group)).or_default().insert(claim.clone());
-        self.hidden.insert(claim.clone(), group);
+        self.cohorts.entry(Arc::clone(&group)).or_default().insert(claim);
+        self.hidden.insert(claim, group);
     }
 
     /// Update the pairings on declaration, amendment and withdrawal. Restate siblings when
@@ -3126,12 +3183,13 @@ impl SystemOne {
         publication_changed: bool,
     ) -> Result<(), String> {
         let view = resolver.view();
-        let claim = match scoped(agreement.id()) {
+        let claim_key = match scoped(agreement.id()) {
             Ok((registry, code)) => ClaimKey { registry, code },
             Err(why) => {
                 return Err(format!("a listing whose name is not UTF-8: {why:?}"));
             }
         };
+        let claim = self.claims.intern(&claim_key);
         self.declarations.visited += 1;
         // The listing as the view holds it, made once: read here, and restated with it below.
         let (held, lineage) = match CurrentListing::from_batch(resolver, agreement) {
@@ -3140,13 +3198,19 @@ impl SystemOne {
         };
         let mut fresh = match held.as_ref().map(CurrentListing::listing) {
             Some(listing) => {
-                let index = self.scope_index.entry(claim.registry.clone()).or_default();
-                match read(view, listing, index, &mut self.scalar_run, &mut |name, value| {
+                let index = self.scope_index.entry(claim_key.registry.clone()).or_default();
+                let mut read_env = ReadEnv {
+                    symbols: index,
+                    last: &mut self.scalar_run,
+                    claims: &mut self.claims,
+                    strings: &mut self.strings,
+                };
+                match read(view, listing, &mut read_env, &mut |name, value| {
                     intern(&mut self.names, &mut self.values, name, value)
                 }) {
                     Ok(r) => Some(r),
                     Err(why) => {
-                        set_reason(&mut self.unread, &mut self.decision.unread, &claim, Some(why));
+                        set_reason(&mut self.unread, &mut self.decision.unread, claim, Some(why));
                         None
                     }
                 }
@@ -3175,13 +3239,13 @@ impl SystemOne {
         // View visits each ancestor once. Index a repeated inherited set once for
         // the whole cohort, retaining the exact ancestry of every member.
         hidden.sort_unstable();
-        self.inherit_membership(&claim, hidden);
+        self.inherit_membership(claim, hidden);
         if let Some(previous) = self.listings.get(&claim) {
             if Some(&previous.read) == fresh.as_ref() {
                 self.declarations.unchanged += 1;
                 if publication_changed {
                     let same = fresh.map(|read| (read, previous.written.clone()));
-                    return self.restate_listing(view, agreement, &claim, same, held);
+                    return self.restate_listing(view, agreement, claim, same, held);
                 }
                 return Ok(());
             }
@@ -3211,13 +3275,17 @@ impl SystemOne {
             if family.tally(read, true, &self.listings) && !moved.contains(&key) {
                 moved.push(key);
             }
-            family.members.insert(claim.clone());
+            family.members.insert(claim);
         }
-        let mut newly: BTreeSet<ClaimKey> = BTreeSet::new();
+        let mut newly_set: BTreeSet<ClaimId> = BTreeSet::new();
         for key in &moved {
             if let Some(family) = self.families.get(key) {
-                newly.extend(family.members.iter().filter(|m| **m != claim).cloned());
+                newly_set.extend(family.members.iter().filter(|&&m| m != claim).copied());
             }
+        }
+        let mut newly: Vec<ClaimId> = newly_set.into_iter().collect();
+        if newly.len() > 1 {
+            newly.sort_by(|&a, &b| self.claims.key(a).cmp(self.claims.key(b)));
         }
         let fresh = match fresh {
             Some(read) => {
@@ -3228,22 +3296,22 @@ impl SystemOne {
         };
         // An identical read already returned above.
         if fresh.is_some() || self.listings.contains_key(&claim) {
-            self.restate_listing(view, agreement, &claim, fresh, held)?;
+            self.restate_listing(view, agreement, claim, fresh, held)?;
         }
         // Every other listing of a family whose constructions name other coordinates now: its
         // written numbers again, from what it was read with. Nothing it declares is counted
         // again, so no layout moves and nothing recurses; a listing the view states otherwise
         // now is read again by its own declaration.
         for member in newly {
-            self.rewritten(view, &member)?;
+            self.rewritten(view, member)?;
         }
         Ok(())
     }
 
     /// A listing whose family's constructions name other coordinates now: its written numbers
     /// under the layout as it stands, restated where they changed.
-    fn rewritten(&mut self, view: &View, claim: &ClaimKey) -> Result<(), String> {
-        let Some(listed) = self.listings.get(claim) else {
+    fn rewritten(&mut self, view: &View, claim: ClaimId) -> Result<(), String> {
+        let Some(listed) = self.listings.get(&claim) else {
             return Ok(());
         };
         let written = self.families[&listed.read.family()].written(&listed.read);
@@ -3260,7 +3328,7 @@ impl SystemOne {
     fn bind(&mut self, current: &CurrentListing<'_>, read: &Read) -> Result<Binding, String> {
         let view = current.view();
         let listing = current.listing();
-        let claim = &read.claim;
+        let claim = read.claim;
         let mut documents = Vec::new();
         let governing = self.governing_pages(view, read, &mut documents)?;
         if let Some(inline) = self.documents.verify_inline(&read.text)? {
@@ -3269,7 +3337,7 @@ impl SystemOne {
             }
         }
         if self.documents.pin.is_some() {
-            let previous = self.listings.get(claim).map(|l| &l.binding.documents);
+            let previous = self.listings.get(&claim).map(|l| &l.binding.documents);
             let work = &mut self.documents.work;
             work.visited += 1;
             if previous == Some(&documents) {
@@ -3320,11 +3388,12 @@ impl SystemOne {
         };
         let declared = match compiled {
             Ok((program, authority)) => {
-                self.undeclared.remove(claim);
+                self.undeclared.remove(&claim);
                 Some((self.programs.intern(program), authority))
             }
             Err(why) => {
-                self.undeclared.insert(claim.clone(), why);
+                let shared_why = self.strings.intern(&why);
+                self.undeclared.insert(claim, shared_why);
                 None
             }
         };
@@ -3346,14 +3415,14 @@ impl SystemOne {
         Ok(Binding { declared, fixing, combination, governing, documents, evidence })
     }
 
-    fn rebind(&mut self, claim: &ClaimKey, binding: Binding) -> Result<(), String> {
-        let listed = self.listings.get_mut(claim).ok_or("missing publication reader")?;
+    fn rebind(&mut self, claim: ClaimId, binding: Binding) -> Result<(), String> {
+        let listed = self.listings.get_mut(&claim).ok_or("missing publication reader")?;
         let previous = std::mem::replace(&mut listed.binding, binding);
         let changed = previous.declared != listed.binding.declared;
         // A source can change the named observation while leaving every
         // payout program intact. Publish that coordinate on its own.
         if previous.fixing != listed.binding.fixing {
-            self.fixing_dirty.insert(claim.clone());
+            self.fixing_dirty.insert(claim);
             self.graph.restore_changed(BTreeSet::from([listed.read.clause()?]));
         }
         if !changed && previous.combination == listed.binding.combination
@@ -3375,17 +3444,16 @@ impl SystemOne {
         &mut self,
         view: &View,
         agreement: &exact::name::Agreement,
-        claim: &ClaimKey,
+        claim: ClaimId,
         fresh: Option<(Read, Vec<Written>)>,
         held: Option<CurrentListing<'_>>,
     ) -> Result<(), String> {
-        let shared = Arc::new(claim.clone());
-        let before = self.listings.get(claim).map(|listed| &listed.read.dependencies);
+        let before = self.listings.get(&claim).map(|listed| &listed.read.dependencies);
         let after = fresh.as_ref().map(|(read, _)| &read.dependencies);
         if before != after {
             for source in before.into_iter().flatten() {
                 if let Some(readers) = self.naming.get_mut(source) {
-                    readers.claims.remove(claim);
+                    readers.claims.remove(&claim);
                     if readers.claims.is_empty() {
                         self.naming.remove(source);
                     }
@@ -3402,7 +3470,7 @@ impl SystemOne {
                         claims: BTreeSet::new(),
                     }
                 });
-                readers.claims.insert(Arc::clone(&shared));
+                readers.claims.insert(claim);
             }
         }
         let fresh = match fresh {
@@ -3410,7 +3478,7 @@ impl SystemOne {
                 let listing = held.or_else(|| CurrentListing::resolve(view, agreement).map(|(l, _)| l))
                     .ok_or("a listing read that the view does not hold")?;
                 let binding = self.bind(&listing, &read)?;
-                if self.listings.get(claim).is_some_and(|old| {
+                if self.listings.get(&claim).is_some_and(|old| {
                     old.read == read && old.written == written && old.binding.documents == binding.documents
                         && old.binding.combination.is_some() == binding.combination.is_some()
                 }) {
@@ -3419,14 +3487,14 @@ impl SystemOne {
                 Some((read, written, listing, binding))
             }
             None => {
-                self.undeclared.remove(claim);
+                self.undeclared.remove(&claim);
                 None
             }
         };
         let mut touched: BTreeSet<ClauseId> = BTreeSet::new();
         let mut rebuild: BTreeSet<String> = BTreeSet::new();
-        self.fixing_dirty.insert(claim.clone());
-        if let Some(previous) = self.listings.remove(claim) {
+        self.fixing_dirty.insert(claim);
+        if let Some(previous) = self.listings.remove(&claim) {
             // A new edition can add or withdraw a duration while leaving
             // this claim in the same series group with the same settlement.
             if fresh.as_ref().is_some_and(|(_,_,_,b)| b.documents != previous.binding.documents) {
@@ -3444,15 +3512,15 @@ impl SystemOne {
                     touched.extend(incident);
                 }
             }
-            self.verbatim_signed.remove(claim);
+            self.verbatim_signed.remove(&claim);
             let clause = previous.read.clause()?;
             if let Some(set) = self.by_clause.get_mut(&clause) {
-                set.remove(claim);
+                set.remove(&claim);
             }
             touched.insert(clause);
             for key in previous.families() {
                 if let Some(ids) = self.whole_text.get_mut(&key) {
-                    if !ids.remove(claim) {
+                    if !ids.remove(&claim) {
                         return Err("a declaration missing from its text family".into());
                     }
                     if ids.is_empty() {
@@ -3460,12 +3528,12 @@ impl SystemOne {
                     }
                     continue;
                 }
-                let delta = self.aligned.remove(&key, claim)?;
+                let delta = self.aligned.remove(&key, &claim)?;
                 touched.extend(self.realigned(&key, &delta)?);
             }
             for p in &previous.read.parents {
-                let anchor = (previous.read.pool.clone(), p.clone());
-                if self.anchors.get(&anchor) == Some(claim) {
+                let anchor = (Arc::clone(&previous.read.pool), p.clone());
+                if self.anchors.get(&anchor) == Some(&claim) {
                     self.anchors.remove(&anchor);
                     for other in self.under.get(p).into_iter().flatten() {
                         if let Some(sibling) = self.listings.get(other) {
@@ -3476,25 +3544,25 @@ impl SystemOne {
                     }
                 }
                 if let Some(set) = self.under.get_mut(p) {
-                    set.remove(claim);
+                    set.remove(&claim);
                 }
-                if let Some(set) = self.kinds.get_mut(&(previous.read.pool.clone(), p.0.clone())) {
-                    set.remove(claim);
+                if let Some(set) = self.kinds.get_mut(&(Arc::clone(&previous.read.pool), p.0.clone())) {
+                    set.remove(&claim);
                 }
             }
-            for (leg, _) in &previous.read.legs {
-                if let Some(combinations) = self.combinations_by_leg.get_mut(leg) {
-                    combinations.remove(claim);
+            for &(leg, _) in &previous.read.legs {
+                if let Some(combinations) = self.combinations_by_leg.get_mut(&leg) {
+                    combinations.remove(&claim);
                     if combinations.is_empty() {
-                        self.combinations_by_leg.remove(leg);
+                        self.combinations_by_leg.remove(&leg);
                     }
                 }
             }
             self.changing(&previous.construction);
             if let Some(c) = self.constructions.get_mut(previous.construction.as_str()) {
-                c.members.remove(claim);
+                c.members.remove(&claim);
                 count(&mut c.offers, PortLayout::of(&previous.written), false);
-                if c.failures.remove(claim).is_some() {
+                if c.failures.remove(&claim).is_some() {
                     for m in &c.members {
                         if let Some(l) = self.listings.get(m) {
                             touched.insert(l.read.clause()?);
@@ -3503,7 +3571,7 @@ impl SystemOne {
                 }
                 let before = c.trials.len();
                 if let Some((record, _, _)) = previous.determined {
-                    c.trials.remove(&(Record(record), claim.clone()));
+                    c.trials.remove(&(Record(record), claim));
                 }
                 if c.members.is_empty() {
                     let gone: Vec<Program> = c.programs().to_vec();
@@ -3519,9 +3587,9 @@ impl SystemOne {
         }
         if fresh.is_none() {
             self.observed.withdrawn(claim);
-            self.reading_kind.remove(claim);
-            self.without_candidates.remove(claim);
-            self.at_tick_zero.remove(claim);
+            self.reading_kind.remove(&claim);
+            self.without_candidates.remove(&claim);
+            self.at_tick_zero.remove(&claim);
         }
         if let Some((read, written, listing, binding)) = fresh {
             set_reason(&mut self.unread, &mut self.decision.unread, claim, None);
@@ -3539,27 +3607,27 @@ impl SystemOne {
                 listing.listing(), &binding.documents,
             );
             let clause = read.clause()?;
-            self.by_clause.entry(clause.clone()).or_default().insert(claim.clone());
-            for (leg, _) in &read.legs {
-                self.combinations_by_leg.entry(leg.clone()).or_default().insert(claim.clone());
+            self.by_clause.entry(clause.clone()).or_default().insert(claim);
+            for &(leg, _) in &read.legs {
+                self.combinations_by_leg.entry(leg).or_default().insert(claim);
             }
             touched.insert(clause);
             for p in &read.parents {
-                self.under.entry(p.clone()).or_default().insert(claim.clone());
+                self.under.entry(p.clone()).or_default().insert(claim);
                 self.kinds
-                    .entry((read.pool.clone(), p.0.clone()))
+                    .entry((Arc::clone(&read.pool), p.0.clone()))
                     .or_default()
-                    .insert(claim.clone());
+                    .insert(claim);
             }
             self.changing(&construction);
-            let pool = self.pools.entry(read.pool.clone()).or_default();
+            let pool = self.pools.entry(Arc::clone(&read.pool)).or_default();
             if !pool.contains(construction.as_str()) {
                 pool.insert(Label(Arc::clone(&construction)));
             }
             if !self.constructions.contains_key(construction.as_str()) {
                 self.constructions.insert(Label(Arc::clone(&construction)), Construction {
                     form_prefix: Sha256::new().chain_update(construction.as_bytes()).chain_update([0]),
-                    pool: read.pool.clone(),
+                    pool: Arc::clone(&read.pool),
                     space: None,
                     unexplained: None,
                     members: BTreeSet::new(),
@@ -3581,7 +3649,7 @@ impl SystemOne {
                 .constructions
                 .get_mut(construction.as_str())
                 .ok_or("a construction just made")?;
-            c.members.insert(claim.clone());
+            c.members.insert(claim);
             count(&mut c.offers, PortLayout::of(&written), true);
             let shared_literals = match &c.literals {
                 Some(prev) => prev.intersection(&numerals).cloned().collect(),
@@ -3600,7 +3668,7 @@ impl SystemOne {
             let fields = read.fields.clone();
             let scalar_fields = read.scalar_fields.clone();
             self.listings.insert(
-                claim.clone(),
+                claim,
                 Listed {
                     read,
                     written,
@@ -3619,14 +3687,14 @@ impl SystemOne {
                 if no_strike && self.aligned.family(&key).is_none()
                     && (text.len() < bound || tokens(&text).len() < bound)
                 {
-                    self.whole_text.entry(key).or_default().insert(Arc::clone(&shared));
+                    self.whole_text.entry(key).or_default().insert(claim);
                     continue;
                 }
                 self.align_whole(&key)?;
                 let delta = self.aligned.add_shared(
                     key.clone(),
                     Member {
-                        id: Arc::clone(&shared),
+                        id: claim,
                         text,
                         fields: fields.clone(),
                     },
@@ -3645,13 +3713,14 @@ impl SystemOne {
     }
 
     fn determined(&mut self, view: &View, agreement: &exact::name::Agreement) -> Result<(), String> {
-        let claim = match scoped(agreement.id()) {
+        let claim_key = match scoped(agreement.id()) {
             Ok((registry, code)) => ClaimKey { registry, code },
             Err(why) => return Err(format!("a listing whose name is not UTF-8: {why:?}")),
         };
-        if !self.listings.contains_key(&claim) {
+        let existing = self.claims.get(&claim_key);
+        if !existing.is_some_and(|id| self.listings.contains_key(&id)) {
             // Declared before this fold began, or never: read what the view holds now.
-            if view.holds_listing(agreement) && !self.unread.contains_key(&claim) {
+            if view.holds_listing(agreement) && !existing.is_some_and(|id| self.unread.contains_key(&id)) {
                 return self.declared(&mut view.listing_resolver(), agreement, false);
             }
             return Ok(());
@@ -3663,10 +3732,10 @@ impl SystemOne {
     // into or out of complete validation changes the authority of its siblings.
     fn validate_declaration(
         &mut self,
-        claim: &ClaimKey,
+        claim: ClaimId,
         touched: &mut BTreeSet<ClauseId>,
     ) -> Result<(), String> {
-        let listed = &self.listings[claim];
+        let listed = &self.listings[&claim];
         let (_, trial, _) = listed.determined.as_ref().ok_or("missing settlement trial")?;
         let failure = if let Some((program, _)) = &listed.binding.declared {
             // A venue may publish a word outcome and later serve terms
@@ -3686,9 +3755,9 @@ impl SystemOne {
         let c = self.constructions.get_mut(listed.construction.as_str()).ok_or("a listing's construction not held")?;
         let certified = c.failures.is_empty();
         if let Some(failure) = failure {
-            c.failures.insert(claim.clone(), failure);
+            c.failures.insert(claim, failure);
         } else {
-            c.failures.remove(claim);
+            c.failures.remove(&claim);
         }
         if certified != c.failures.is_empty() {
             for member in &c.members {
@@ -3707,10 +3776,11 @@ impl SystemOne {
         mut touched: BTreeSet<ClauseId>,
         mut rebuild: BTreeSet<String>,
     ) -> Result<(), String> {
-        let claim = match scoped(agreement.id()) {
+        let claim_key = match scoped(agreement.id()) {
             Ok((registry, code)) => ClaimKey { registry, code },
             Err(why) => return Err(format!("a listing whose name is not UTF-8: {why:?}")),
         };
+        let claim = self.claims.intern(&claim_key);
         let Some(fix) = view.payout_fix(agreement) else {
             self.rebuild_all(rebuild, &mut touched)?;
             return self.restate(&touched);
@@ -3719,7 +3789,7 @@ impl SystemOne {
         if listed.binding.combination.is_some() {
             // Read exactly by its legs' function: its determination tries no program over its
             // text and teaches no reading of it. Counted, by why.
-            set_reason(&mut self.untried, &mut self.decision.untried, &claim, Some(Untried::Combination));
+            set_reason(&mut self.untried, &mut self.decision.untried, claim, Some(Untried::Combination));
             if let Some(l) = self.listings.get(&claim) {
                 touched.insert(l.read.clause()?);
             }
@@ -3734,17 +3804,17 @@ impl SystemOne {
         let (new_trial, stated) = match made {
             Ok(t) => t,
             Err(why) => {
-                set_reason(&mut self.untried, &mut self.decision.untried, &claim, Some(why));
+                set_reason(&mut self.untried, &mut self.decision.untried, claim, Some(why));
                 if let Some((record, _, stated)) = previous {
                     self.pair_evidence(&read, &stated, false, &mut touched)?;
-                    self.observed.retract(&claim);
+                    self.observed.retract(claim);
                     touched.insert(read.clause()?);
                     if let Some(l) = self.listings.get_mut(&claim) {
                         l.determined = None;
                     }
                     self.changing(&construction);
                     if let Some(c) = self.constructions.get_mut(construction.as_str()) {
-                        c.trials.remove(&(Record(record), claim.clone()));
+                        c.trials.remove(&(Record(record), claim));
                         c.failures.remove(&claim);
                     }
                     rebuild.insert(construction.as_ref().clone());
@@ -3753,7 +3823,7 @@ impl SystemOne {
                 return self.restate(&touched);
             }
         };
-        set_reason(&mut self.untried, &mut self.decision.untried, &claim, None);
+        set_reason(&mut self.untried, &mut self.decision.untried, claim, None);
         if let Some((_, old, old_stated)) = &previous {
             if *old == new_trial && *old_stated == stated {
                 self.rebuild_all(rebuild, &mut touched)?;
@@ -3762,7 +3832,7 @@ impl SystemOne {
         }
         if let Some((_, _, old_stated)) = &previous {
             self.pair_evidence(&read, old_stated, false, &mut touched)?;
-            self.observed.retract(&claim);
+            self.observed.retract(claim);
         }
         if let Some(l) = self.listings.get_mut(&claim) {
             l.determined = Some((fix.record.clone(), new_trial.clone(), stated.clone()));
@@ -3775,14 +3845,14 @@ impl SystemOne {
                 None => 0,
             };
             if let Ok(places) = u32::try_from(places) {
-                if self.observed.determined(&claim, value, places) {
+                if self.observed.determined(claim, value, places) {
                     // Its group reads another fixing, or its first: every listing of its
                     // construction is stated again, with the observation that fixing names.
                     if let Some(c) = self.constructions.get(construction.as_str()) {
-                        for member in &c.members {
-                            if let Some(l) = self.listings.get(member) {
+                        for &member in &c.members {
+                            if let Some(l) = self.listings.get(&member) {
                                 touched.insert(l.read.clause()?);
-                                self.fixing_dirty.insert(member.clone());
+                                self.fixing_dirty.insert(member);
                             }
                         }
                     }
@@ -3790,16 +3860,16 @@ impl SystemOne {
             }
         }
         self.changing(&construction);
-        self.validate_declaration(&claim, &mut touched)?;
+        self.validate_declaration(claim, &mut touched)?;
         let c = self
             .constructions
             .get_mut(construction.as_str())
             .ok_or("a listing's construction not held")?;
         if let Some((record, _, _)) = &previous {
-            c.trials.remove(&(Record(record.clone()), claim.clone()));
+            c.trials.remove(&(Record(record.clone()), claim));
         }
         c.trials
-            .insert((Record(fix.record.clone()), claim.clone()), new_trial.clone());
+            .insert((Record(fix.record.clone()), claim), new_trial.clone());
         let mut narrowed: Option<(Vec<Program>, Vec<bool>)> = None;
         if previous.is_some() || rebuild.contains(construction.as_str()) {
             rebuild.insert(construction.as_ref().clone());
@@ -3873,16 +3943,16 @@ impl SystemOne {
         // ones its texts mean. A listing read at tick zero is counted against what it settled on.
         if self
             .taught_records
-            .insert((claim.clone(), Record(fix.record.clone())))
+            .insert((claim, Record(fix.record.clone())))
         {
             if let Some((alternatives, admitted)) = narrowed {
-                self.teach_narrowing(&claim, &fix.record, &new_trial, alternatives, &admitted)?;
+                self.teach_narrowing(claim, &fix.record, &new_trial, alternatives, &admitted)?;
             }
-            self.teach_reading(&claim, &fix.record, &new_trial)?;
+            self.teach_reading(claim, &fix.record, &new_trial)?;
             if let Some(read_as) = self.at_tick_zero.remove(&claim) {
                 let paid = read_as.iter().any(|g| pays(g, &new_trial));
-                let entry = self.tick_zero.entry(read.pool.clone()).or_insert((0, 0));
-                self.changed_pools.insert(read.pool.clone());
+                let entry = self.tick_zero.entry(Arc::clone(&read.pool)).or_insert((0, 0));
+                self.changed_pools.insert(Arc::clone(&read.pool));
                 let first = entry.0 == 0;
                 entry.0 += 1;
                 if !paid {
@@ -3987,12 +4057,20 @@ impl SystemOne {
         let before: Vec<Program> = c.programs().to_vec();
         c.space = None;
         c.unexplained = None;
+        let mut ordered: Vec<(&Record, ClaimId, &Trial)> = c
+            .trials
+            .iter()
+            .map(|((record, claim), t)| (record, *claim, t))
+            .collect();
+        ordered.sort_by(|(ra, ca, _), (rb, cb, _)| {
+            ra.cmp(rb).then_with(|| self.claims.key(*ca).cmp(self.claims.key(*cb)))
+        });
         let mut first = true;
-        for ((_, claim), t) in &c.trials {
+        for (_, claim, t) in ordered {
             if first {
                 let listed = self
                     .listings
-                    .get(claim)
+                    .get(&claim)
                     .ok_or("a trial of a listing not read")?;
                 let keys: Vec<FlowKey> = t.awards.keys().cloned().collect();
                 match source_of(&listed.read, &listed.written, c.literals.as_ref()) {
@@ -4044,13 +4122,13 @@ impl SystemOne {
     /// ones that would have paid otherwise. Programs reading alike over its texts are one.
     fn teach_narrowing(
         &mut self,
-        claim: &ClaimKey,
+        claim: ClaimId,
         record: &Mag,
         trial: &Trial,
         alternatives: Vec<Program>,
         admitted: &[bool],
     ) -> Result<(), String> {
-        let Some(listed) = self.listings.get(claim) else {
+        let Some(listed) = self.listings.get(&claim) else {
             return Ok(());
         };
         if alternatives.len() != admitted.len() {
@@ -4068,8 +4146,9 @@ impl SystemOne {
         if candidates.len() < 2 {
             return Ok(());
         }
+        let claim_key = self.claims.key(claim);
         let supervision = derive_supervision(
-            format!("{TASK}:{} {}", claim.registry, claim.code),
+            format!("{TASK}:{} {}", claim_key.registry, claim_key.code),
             TASK.into(),
             &candidates,
             &[ObservedHistory {
@@ -4099,11 +4178,11 @@ impl SystemOne {
     /// nothing.
     fn teach_reading(
         &mut self,
-        claim: &ClaimKey,
+        claim: ClaimId,
         record: &Mag,
         trial: &Trial,
     ) -> Result<(), String> {
-        let Some(listed) = self.listings.get(claim) else {
+        let Some(listed) = self.listings.get(&claim) else {
             return Ok(());
         };
         let candidates = listed.applicable(&self.pool_programs, &mut self.applicable)?;
@@ -4113,8 +4192,9 @@ impl SystemOne {
         if programs.len() < 2 || !compatible.contains(&true) || !compatible.contains(&false) {
             return Ok(());
         }
+        let claim_key = self.claims.key(claim);
         let choice = GraphChoice {
-            id: format!("{READING_TASK}:{} {}", claim.registry, claim.code),
+            id: format!("{READING_TASK}:{} {}", claim_key.registry, claim_key.code),
             task: READING_TASK.into(),
             alternatives: programs.iter().map(|g| listed.edges(g)).collect::<Result<_, _>>()?,
             compatible,
@@ -4134,7 +4214,7 @@ impl SystemOne {
 
     fn teach(
         &mut self,
-        claim: &ClaimKey,
+        claim: ClaimId,
         evidence: Mag,
         record: &Mag,
         choice: GraphChoice,
@@ -4151,9 +4231,10 @@ impl SystemOne {
             bodies,
             construction,
         } = taught;
+        let claim_key = self.claims.key(claim);
         let key = (
-            claim.registry.as_bytes().to_vec(),
-            claim.code.as_bytes().to_vec(),
+            claim_key.registry.as_bytes().to_vec(),
+            claim_key.code.as_bytes().to_vec(),
         );
         self.lessons.push((key, Lesson {
             evidence,
@@ -4188,7 +4269,7 @@ impl SystemOne {
             return Vec::new();
         };
         // The strikes of its construction, by the ids their names are held under.
-        let strikes: BTreeSet<usize> = match family.ids().find_map(|c| self.listings.get(&**c)) {
+        let strikes: BTreeSet<usize> = match family.ids().find_map(|c| self.listings.get(c)) {
             Some(l) => self
                 .strike_names(&l.construction)
                 .iter()
@@ -4209,17 +4290,16 @@ impl SystemOne {
     /// may have moved: whose spans kept from that family are not the ones they were last read with.
     /// Only that family changed, so only its part of each signature is compared, and the family and
     /// which of its slots name the observation are looked up once.
-    fn rekeyed(&mut self, key: &TextFamily, members: &[Arc<ClaimKey>]) -> Result<BTreeSet<ClauseId>, String> {
+    fn rekeyed(&mut self, key: &TextFamily, members: &[ClaimId]) -> Result<BTreeSet<ClauseId>, String> {
         let family = self.aligned.family(key);
         let observing = self.observing.get(key);
         let mut touched = BTreeSet::new();
-        for member in members {
-            let m = member.as_ref();
-            let Some(listed) = self.listings.get(m) else {
+        for &m in members {
+            let Some(listed) = self.listings.get(&m) else {
                 continue;
             };
-            let now = kept_spans(family.and_then(|f| f.fills(m)), observing);
-            if let Some(signed) = self.verbatim_signed.get_mut(m) {
+            let now = kept_spans(family.and_then(|f| f.fills(&m)), observing);
+            if let Some(signed) = self.verbatim_signed.get_mut(&m) {
                 if exclusions(&signed.signature, key) == now.as_deref() {
                     continue;
                 }
@@ -4238,18 +4318,18 @@ impl SystemOne {
     fn realigned(
         &mut self,
         key: &TextFamily,
-        delta: &FamilyDelta<Arc<ClaimKey>, usize>,
+        delta: &FamilyDelta<ClaimId, usize>,
     ) -> Result<BTreeSet<ClauseId>, String> {
         let reshaped = match &delta.template {
             TemplateChange::Same => false,
             TemplateChange::Now(_) | TemplateChange::Gone => true,
         };
         let observing = self.observing_of(key);
-        let members: Vec<Arc<ClaimKey>> = match self.aligned.family(key) {
+        let members: Vec<ClaimId> = match self.aligned.family(key) {
             Some(family) if reshaped || self.observing.get(key) != Some(&observing) => {
-                family.ids().cloned().collect()
+                family.ids().copied().collect()
             }
-            Some(_) | None => delta.fills.keys().cloned().collect(),
+            Some(_) | None => delta.fills.keys().copied().collect(),
         };
         if self.aligned.family(key).is_some() {
             self.observing.insert(key.clone(), observing);
@@ -4265,7 +4345,7 @@ impl SystemOne {
     fn align_whole(&mut self, key: &TextFamily) -> Result<(), String> {
         let Some(members) = self.whole_text.remove(key) else { return Ok(()) };
         for id in members {
-            let listed = self.listings.get(&*id).ok_or("a text without its listing")?;
+            let listed = self.listings.get(&id).ok_or("a text without its listing")?;
             let (_, text) = listed.read.texts.iter().filter(|(name, _)| name == &key.1)
                 .nth(key.2).ok_or("a declaration without its indexed text")?;
             self.aligned.add_shared(
@@ -4281,7 +4361,7 @@ impl SystemOne {
     /// the observation, every listing of it to restate.
     fn reobserve(&mut self, key: &TextFamily) -> Result<BTreeSet<ClauseId>, String> {
         if let Some(ids) = self.whole_text.get(key) {
-            let first = ids.first().and_then(|id| self.listings.get(&**id))
+            let first = ids.first().and_then(|id| self.listings.get(id))
                 .ok_or("a text family without a declaration")?;
             if self.constructions[first.construction.as_str()].strikes.is_empty() {
                 return Ok(BTreeSet::new());
@@ -4296,7 +4376,7 @@ impl SystemOne {
         if self.observing.get(key) == Some(&observing) {
             return Ok(BTreeSet::new());
         }
-        let members: Vec<_> = family.ids().cloned().collect();
+        let members: Vec<ClaimId> = family.ids().copied().collect();
         self.observing.insert(key.clone(), observing);
         self.rekeyed(key, &members)
     }
@@ -4305,24 +4385,24 @@ impl SystemOne {
     /// new edges are stated. While that identity stands, its texts and form
     /// are fixed. Only the exact ordered spans excluded from each text can
     /// affect the hash. None (unaligned) differs from an empty exclusion.
-    fn verbatim(&self, claim: &ClaimKey, listed: &Listed) -> Verbatim {
+    fn verbatim(&self, claim: ClaimId, listed: &Listed) -> Verbatim {
         let texts = families_of(listed.form, &listed.read);
         let mut signature = Signature::new();
         for (family, _) in &texts {
-            if self.whole_text.get(family).is_some_and(|ids| ids.contains(claim)) {
+            if self.whole_text.get(family).is_some_and(|ids| ids.contains(&claim)) {
                 continue;
             }
             let kept = kept_spans(
-                self.aligned.family(family).and_then(|f| f.fills(claim)),
+                self.aligned.family(family).and_then(|f| f.fills(&claim)),
                 self.observing.get(family),
             );
             if !kept.as_ref().is_some_and(Vec::is_empty) {
                 signature.insert(family.clone(), kept);
             }
         }
-        if let Some(key) = self.verbatim_of.get(claim) {
-            if self.verbatim_signed.get(claim).is_some_and(|old| old.signature == signature) {
-                return Verbatim { key: key.clone(), signature, reused: true };
+        if let Some(key) = self.verbatim_of.get(&claim) {
+            if self.verbatim_signed.get(&claim).is_some_and(|old| old.signature == signature) {
+                return Verbatim { key: Arc::clone(key), signature, reused: true };
             }
         }
         let mut key = Sha256::new();
@@ -4346,34 +4426,55 @@ impl SystemOne {
                     key.update(rest);
                 }
                 None => {
-                    key.update(claim.registry.len().to_le_bytes());
-                    key.update(claim.registry.as_bytes());
-                    key.update(claim.code.len().to_le_bytes());
-                    key.update(claim.code.as_bytes());
+                    let claim_key = self.claims.key(claim);
+                    key.update(claim_key.registry.len().to_le_bytes());
+                    key.update(claim_key.registry.as_bytes());
+                    key.update(claim_key.code.len().to_le_bytes());
+                    key.update(claim_key.code.as_bytes());
                 }
             }
         }
         let d: [u8; 32] = key.finalize().into();
-        Verbatim { key: hex(&d), signature, reused: false }
+        Verbatim { key: Arc::from(hex(&d)), signature, reused: false }
     }
 
     /// An anchor leaving its class invalidates every edge to the old span.
-    fn detach_anchor(&mut self, claim: &ClaimKey) -> bool {
+    fn detach_anchor(&mut self, claim: ClaimId) -> bool {
         let mut removed = false;
-        if let Some(key) = self.verbatim_of.remove(claim) {
-            if self.verbatim.get(&key) == Some(claim) {
+        if let Some(key) = self.verbatim_of.remove(&claim) {
+            if self.verbatim.get(&key) == Some(&claim) {
                 self.verbatim.remove(&key);
                 removed = true;
             }
         }
-        self.fixing_basis.remove(claim);
-        if let Some(key) = self.fixing_of.remove(claim) {
-            if self.fixed_on.get(&key) == Some(claim) {
+        self.fixing_basis.remove(&claim);
+        if let Some(key) = self.fixing_of.remove(&claim) {
+            if self.fixed_on.get(&key) == Some(&claim) {
                 self.fixed_on.remove(&key);
                 removed = true;
             }
         }
         removed
+    }
+
+    /// Re-deduplicate shared `Arc<str>` allocations after restoring from a Meaning root.
+    pub(super) fn reintern_strings(&mut self) {
+        for listed in self.listings.values_mut() {
+            self.strings.intern_shared(&mut listed.read.pool);
+        }
+        for c in self.constructions.values_mut() {
+            self.strings.intern_shared(&mut c.pool);
+        }
+        for key in self.fixing_of.values_mut() {
+            self.strings.intern_shared(key);
+        }
+        for key in self.verbatim_of.values_mut() {
+            self.strings.intern_shared(key);
+        }
+        for why in self.undeclared.values_mut() {
+            self.strings.intern_shared(why);
+        }
+        self.observed.reintern_strings(&mut self.strings);
     }
 
     /// State again every listing of each clause: its reading, the numbers its text writes, and
@@ -4387,7 +4488,7 @@ impl SystemOne {
         // fixing changed are stated again with the rest.
         let mut settled = clauses.clone();
         for claim in self.observed.settle() {
-            self.fixing_dirty.insert(claim.clone());
+            self.fixing_dirty.insert(claim);
             if let Some(l) = self.listings.get(&claim) {
                 settled.insert(l.read.clause()?);
                 if self.graph.tracking && l.binding.fixing.is_none() {
@@ -4401,34 +4502,41 @@ impl SystemOne {
         // Keep the exact result across anchor removal. Detaching anchors
         // does not change the alignment, text, or construction of a claim.
         let mut checked = BTreeMap::new();
-        let mut fixing_cache: HashMap<ClaimKey, Option<(String, WallAuthority)>> = HashMap::new();
+        let mut fixing_cache: FixingCache = HashMap::new();
         for clause in &settled {
-            for claim in self.by_clause.get(clause).into_iter().flatten() {
-                let Some(listed) = self.listings.get(claim) else { continue };
-                let changed = self.verbatim_signed.get(claim).is_some_and(|s| s.dirty)
-                    && self.verbatim_of.get(claim).is_some_and(|old| {
+            let clause_members: Vec<ClaimId> = self
+                .by_clause
+                .get(clause)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+            for claim in clause_members {
+                let Some(listed) = self.listings.get(&claim) else { continue };
+                let changed = self.verbatim_signed.get(&claim).is_some_and(|s| s.dirty)
+                    && self.verbatim_of.get(&claim).is_some_and(|old| {
                         let now = self.verbatim(claim, listed);
                         let changed = *old != now.key;
-                        checked.insert(claim.clone(), now);
+                        checked.insert(claim, now);
                         changed
                     });
-                let fixing_moved = if self.fixing_dirty.remove(claim) {
+                let fixing_moved = if self.fixing_dirty.remove(&claim) {
                     let fixing = self.fixing_anchor(claim);
-                    let moved = self.fixing_of.get(claim) != fixing.as_ref().map(|(key, _)| key)
-                        || self.fixing_basis.get(claim) != fixing.as_ref().map(|(_, basis)| basis);
-                    fixing_cache.insert(claim.clone(), fixing);
+                    let moved = self.fixing_of.get(&claim) != fixing.as_ref().map(|(key, _)| key)
+                        || self.fixing_basis.get(&claim) != fixing.as_ref().map(|(_, basis)| basis);
+                    fixing_cache.insert(claim, fixing);
                     moved
                 } else {
                     false
                 };
                 if changed || fixing_moved {
-                    moved.push((claim.clone(), clause.clone()));
+                    moved.push((claim, clause.clone()));
                 }
             }
         }
         let mut incident = BTreeSet::new();
         for (claim, clause) in moved {
-            if self.detach_anchor(&claim) {
+            if self.detach_anchor(claim) {
                 incident.insert(clause);
             }
         }
@@ -4438,18 +4546,21 @@ impl SystemOne {
         // Every clause's edges, then one delta: the graph walks each component they touch once.
         let mut deltas = Vec::with_capacity(clauses.len());
         for clause in clauses {
-            let members: Vec<ClaimKey> = self
+            let mut members: Vec<ClaimId> = self
                 .by_clause
                 .get(clause)
                 .into_iter()
                 .flatten()
-                .cloned()
+                .copied()
                 .collect();
+            if members.len() > 1 {
+                members.sort_by(|&a, &b| self.claims.key(a).cmp(self.claims.key(b)));
+            }
             let mut edges: Vec<HyperEdge> = Vec::new();
             let mut seen_written: HashSet<CoordSpan> = HashSet::new();
             for claim in members {
                 self.edges_of(
-                    &claim,
+                    claim,
                     &mut edges,
                     &mut seen_written,
                     &mut fixing_cache,
@@ -4482,27 +4593,32 @@ impl SystemOne {
 
     fn edges_of(
         &mut self,
-        claim: &ClaimKey,
+        claim: ClaimId,
         edges: &mut Vec<HyperEdge>,
         seen_written: &mut HashSet<CoordSpan>,
-        fixing_cache: &mut HashMap<ClaimKey, Option<(String, WallAuthority)>>,
+        fixing_cache: &mut FixingCache,
         checked: Option<Verbatim>,
     ) -> Result<(), String> {
-        self.reading_kind.remove(claim);
-        self.without_candidates.remove(claim);
-        let Some(listed) = self.listings.get(claim) else {
+        self.reading_kind.remove(&claim);
+        self.without_candidates.remove(&claim);
+        let Some(listed) = self.listings.get(&claim) else {
             return Ok(());
         };
+        let claim_key = Arc::clone(self.claims.arc(claim));
         // A combination: what it pays is a function of the legs it declares, by the venue's own
         // declaration. That function is its whole reading: it is read as no program over its
         // texts, at tick zero or after.
         if let Some(program) = &listed.binding.combination {
-            let mut claims: Vec<ClaimKey> = listed.read.legs.iter().map(|(leg, _)| leg.clone()).collect();
-            claims.push(claim.clone());
-            let distinct: BTreeSet<&ClaimKey> = claims.iter().collect();
-            if distinct.len() == claims.len() {
+            let mut leg_ids: Vec<ClaimId> = listed.read.legs.iter().map(|&(leg, _)| leg).collect();
+            leg_ids.push(claim);
+            let distinct: BTreeSet<ClaimId> = leg_ids.iter().copied().collect();
+            if distinct.len() == leg_ids.len() {
+                let claims: Vec<ClaimKey> = leg_ids
+                    .iter()
+                    .map(|&id| self.claims.key(id).clone())
+                    .collect();
                 edges.push(HyperEdge {
-                    id: format!("combination {} {}", claim.registry, claim.code),
+                    id: format!("combination {} {}", claim_key.registry, claim_key.code),
                     stratum: Stratum::CorpusDeclaration,
                     kind: HyperEdgeKind::ResolutionFactor {
                         claims,
@@ -4588,13 +4704,13 @@ impl SystemOne {
             let offered = listed.offered();
             for program in programs.iter() {
                 if let Some(missing) = program.ports().iter().find(|port| !offered.contains_key(**port)) {
-                    return Err(format!("{} {} lacks program input {missing}", claim.registry, claim.code));
+                    return Err(format!("{} {} lacks program input {missing}", claim_key.registry, claim_key.code));
                 }
             }
         }
         if programs.is_empty() {
             if tick_zero {
-                self.without_candidates.insert(claim.clone());
+                self.without_candidates.insert(claim);
             }
             return Ok(());
         }
@@ -4631,11 +4747,11 @@ impl SystemOne {
             }
             (alternatives, weighed)
         };
-        self.reading_kind.insert(claim.clone(), (tick_zero, weighed));
+        self.reading_kind.insert(claim, (tick_zero, weighed));
         if tick_zero && undetermined {
-            self.at_tick_zero.insert(claim.clone(), programs.clone());
+            self.at_tick_zero.insert(claim, programs.clone());
         }
-        let id = |what: &str| format!("{what} {} {}", claim.registry, claim.code);
+        let id = |what: &str| format!("{what} {} {}", claim_key.registry, claim_key.code);
         edges.push(HyperEdge {
             id: match citation {
                 Some(hash) => format!("{} native {hash}", id("reading")),
@@ -4643,14 +4759,14 @@ impl SystemOne {
             },
             stratum: Stratum::NormativeConsequence,
             kind: HyperEdgeKind::NormativeReading {
-                claim: claim.clone(),
+                claim: (*claim_key).clone(),
                 construction: shared,
                 basis,
                 coords: coords.clone(),
                 alternatives,
             },
         });
-        let Some(listed) = self.listings.get(claim) else {
+        let Some(listed) = self.listings.get(&claim) else {
             return Ok(());
         };
         for (k, (_, coordinate, _)) in listed.written.iter().enumerate() {
@@ -4676,31 +4792,33 @@ impl SystemOne {
         // Every text/template/observing edit goes through rekeyed. A
         // determination or a program change alone leaves these bytes intact.
         self.text_keys.visited += 1;
-        let current = self.verbatim_of.get(claim).filter(|_| {
-            self.verbatim_signed.get(claim).is_some_and(|s| !s.dirty)
+        let current = self.verbatim_of.get(&claim).filter(|_| {
+            self.verbatim_signed.get(&claim).is_some_and(|s| !s.dirty)
         });
         let key = if let Some(key) = current {
             self.text_keys.reused += 1;
             self.text_keys.unchanged += 1;
-            key.clone()
+            Arc::clone(key)
         } else {
             let Verbatim { key, signature, reused } = match checked {
                 Some(now) => now,
                 None => self.verbatim(claim, listed),
             };
+            let key = self.strings.intern(&key);
             self.text_keys.recomputed += usize::from(!reused);
             self.text_keys.reused += usize::from(reused);
-            self.text_keys.invalidated += usize::from(!reused && self.verbatim_signed.contains_key(claim));
-            self.text_keys.unchanged += usize::from(reused || self.verbatim_of.get(claim) == Some(&key));
-            self.verbatim_of.insert(claim.clone(), key.clone());
-            self.verbatim_signed.insert(claim.clone(), SignedText { signature, dirty: false });
+            self.text_keys.invalidated += usize::from(!reused && self.verbatim_signed.contains_key(&claim));
+            self.text_keys.unchanged += usize::from(reused || self.verbatim_of.get(&claim) == Some(&key));
+            self.verbatim_of.insert(claim, Arc::clone(&key));
+            self.verbatim_signed.insert(claim, SignedText { signature, dirty: false });
             key
         };
-        let anchor = self.verbatim.entry(key).or_insert_with(|| claim.clone()).clone();
-        if anchor != *claim {
+        let anchor = *self.verbatim.entry(key).or_insert(claim);
+        if anchor != claim {
             if let Some(a) = self.listings.get(&anchor) {
                 let left = a.read.coords(&a.written)?.first().ok_or("an anchor with no observation")?.clone();
                 if left != observation {
+                    let listed = self.listings.get(&claim).ok_or("a listing just read")?;
                     edges.push(HyperEdge {
                         id: id("verbatim observation"),
                         stratum: Stratum::DefinitionalEquality,
@@ -4721,45 +4839,45 @@ impl SystemOne {
         // constructions. Where both fixings are certified (a venue's terms, or terms compiled from
         // the listing's own words), the join is certified; where either is induced from recorded
         // values, it is credal, counted on the trials that term was held to.
-        let claim_fixing = match fixing_cache.get(claim) {
+        let claim_fixing = match fixing_cache.get(&claim) {
             Some(cached) => cached.clone(),
-            None if self.fixing_dirty.remove(claim) => {
+            None if self.fixing_dirty.remove(&claim) => {
                 let computed = self.fixing_anchor(claim);
-                fixing_cache.insert(claim.clone(), computed.clone());
+                fixing_cache.insert(claim, computed.clone());
                 computed
             }
             None => self
                 .fixing_of
-                .get(claim)
-                .and_then(|key| self.fixing_basis.get(claim).map(|basis| (key.clone(), basis.clone()))),
+                .get(&claim)
+                .and_then(|key| self.fixing_basis.get(&claim).map(|basis| (Arc::clone(key), Arc::clone(basis)))),
         };
         if let Some((fixing, basis)) = claim_fixing {
-            self.fixing_of.insert(claim.clone(), fixing.clone());
-            self.fixing_basis.insert(claim.clone(), basis.clone());
-            let anchor = self.fixed_on.entry(fixing.clone()).or_insert_with(|| claim.clone()).clone();
-            if anchor != *claim {
+            self.fixing_of.insert(claim, Arc::clone(&fixing));
+            self.fixing_basis.insert(claim, Arc::clone(&basis));
+            let anchor = *self.fixed_on.entry(Arc::clone(&fixing)).or_insert(claim);
+            if anchor != claim {
                 let anchored = match fixing_cache.get(&anchor) {
-                    Some(cached) => cached.as_ref().map(|(_, b)| b.clone()),
+                    Some(cached) => cached.as_ref().map(|(_, b)| Arc::clone(b)),
                     None => match self.fixing_basis.get(&anchor) {
-                        Some(basis) => Some(basis.clone()),
+                        Some(basis) => Some(Arc::clone(basis)),
                         None => {
-                            let computed = self.fixing_anchor(&anchor);
-                            let basis = computed.as_ref().map(|(_, b)| b.clone());
-                            fixing_cache.insert(anchor.clone(), computed);
+                            let computed = self.fixing_anchor(anchor);
+                            let basis = computed.as_ref().map(|(_, b)| Arc::clone(b));
+                            fixing_cache.insert(anchor, computed);
                             basis
                         }
                     },
                 };
                 if let (Some(a), Some(anchored)) = (self.listings.get(&anchor), anchored) {
                     let left = a.read.coords(&a.written)?.first().ok_or("an anchor with no observation")?.clone();
-                    let listed = self.listings.get(claim).ok_or("a listing just read")?;
+                    let listed = self.listings.get(&claim).ok_or("a listing just read")?;
                     let authority = if anchored.certified() && basis.certified() {
                         Some((Stratum::DefinitionalEquality, WallAuthority::Compiled {
                             compiler: format!("{} one fixing", self.version),
-                            evidence: vec![fixing.clone(), basis_source(&anchored), basis_source(&basis)],
+                            evidence: vec![fixing.as_ref().to_owned(), basis_source(&anchored), basis_source(&basis)],
                         }))
                     } else {
-                        let pairs = [&anchored, &basis].iter().filter_map(|b| match b {
+                        let pairs = [anchored.as_ref(), basis.as_ref()].iter().filter_map(|b| match b {
                             WallAuthority::Inferred { pairs, .. } => Some(*pairs),
                             WallAuthority::VenueEnforced { .. } | WallAuthority::Compiled { .. } => None,
                         }).min();
@@ -4786,37 +4904,46 @@ impl SystemOne {
         // Choose the anchor from the whole receipt, before counting any
         // unifications. Within one cut, declaration order carries no evidence.
         // Keep that witness until withdrawn so later pages need no rewrites.
-        let listed = self.listings.get(claim).ok_or("a listing just read")?;
+        let listed = self.listings.get(&claim).ok_or("a listing just read")?;
         for p in &listed.read.parents {
-            let Some(&(pairs, disagreements)) = self.counts.get(&(listed.read.pool.clone(), p.0.clone())) else {
+            let Some(&(pairs, disagreements)) = self.counts.get(&(Arc::clone(&listed.read.pool), p.0.clone())) else {
                 continue;
             };
             if pairs == 0 || disagreements > 0 {
                 continue;
             }
-            let anchor = match self.anchors.entry((listed.read.pool.clone(), p.clone())) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            let anchor = match self.anchors.entry((Arc::clone(&listed.read.pool), p.clone())) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     // A declared leg function has no text observation. Its
                     // membership still carries inheritance and withdrawals,
                     // but cannot witness what its siblings observe.
-                    let Some(first) = self.under.get(p).into_iter().flatten().find(|member| {
-                        self.listings.get(*member).is_some_and(|l| {
-                            l.read.pool == listed.read.pool && l.binding.combination.is_none()
+                    // Choose the lexicographically smallest ClaimKey so declaration arrival order
+                    // never biases anchor selection (`ACCEPTANCE.md` D1).
+                    let Some(&first) = self
+                        .under
+                        .get(p)
+                        .into_iter()
+                        .flatten()
+                        .filter(|member| {
+                            self.listings.get(*member).is_some_and(|l| {
+                                l.read.pool == listed.read.pool && l.binding.combination.is_none()
+                            })
                         })
-                    }) else {
+                        .min_by(|&&a, &&b| self.claims.key(a).cmp(self.claims.key(b)))
+                    else {
                         if listed.binding.combination.is_some() {
                             continue;
                         }
                         return Err("a parent agreement without its indexed member".into());
                     };
-                    entry.insert(first.clone())
+                    *entry.insert(first)
                 }
             };
-            if *anchor == *claim {
+            if anchor == claim {
                 continue;
             }
-            let Some(a) = self.listings.get(&*anchor) else {
+            let Some(a) = self.listings.get(&anchor) else {
                 continue;
             };
             let left = a.read.coords(&a.written)?.first().ok_or("an anchor with no observation")?.clone();
@@ -4824,7 +4951,7 @@ impl SystemOne {
                 continue;
             }
             edges.push(HyperEdge {
-                id: format!("observation under {} {} of {} {}", p.0, p.1, claim.registry, claim.code),
+                id: format!("observation under {} {} of {} {}", p.0, p.1, claim_key.registry, claim_key.code),
                 stratum: Stratum::NormativeConsequence,
                 kind: HyperEdgeKind::CoordinateUnify {
                     left,
@@ -4901,7 +5028,11 @@ impl SystemOne {
         for why in self.unreadable_governing.values() {
             *c.unreadable_governing.entry(why.clone()).or_default() += 1;
         }
-        c.tick_zero_settled = self.tick_zero.clone();
+        c.tick_zero_settled = self
+            .tick_zero
+            .iter()
+            .map(|(pool, score)| (pool.as_ref().to_owned(), *score))
+            .collect();
         c.lessons = self.taught.clone();
         for k in self.constructions.values() {
             c.constructions += 1;
@@ -4934,7 +5065,7 @@ impl SystemOne {
             .map(|f| f.unaligned())
             .sum();
         for why in self.undeclared.values() {
-            *c.undeclared.entry(why.clone()).or_default() += 1;
+            *c.undeclared.entry(why.as_ref().to_owned()).or_default() += 1;
         }
         c.observed = self.observed.census();
         c
@@ -4947,7 +5078,8 @@ impl SystemOne {
     /// many.
     pub fn placements(&self) -> Result<Vec<Placement<'_>>, String> {
         let mut out = Vec::with_capacity(self.listings.len());
-        for (claim, listed) in &self.listings {
+        for (&claim_id, listed) in &self.listings {
+            let claim = self.claims.key(claim_id);
             let Some(construction) = self.constructions.get(listed.construction.as_str()) else {
                 return Err(format!(
                     "{}:{} is read under {}, which the fold does not hold",
@@ -4966,6 +5098,7 @@ impl SystemOne {
                 determined: listed.determined.is_some(),
             });
         }
+        out.sort_by(|a, b| a.claim.cmp(b.claim));
         Ok(out)
     }
 
@@ -5002,7 +5135,7 @@ impl SystemOne {
                 .map(|(name, (_, _, declaring, writing))| (name, declaring, writing))
                 .collect();
             out.push(FamilyCoordinates {
-                pool: pool.as_str(),
+                pool: pool.as_ref(),
                 terms: family.census_terms.get_or_init(|| terms.iter().map(|pair| pair.as_ref().clone()).collect()),
                 listings: held.len(),
                 members: family.members.len(),
@@ -5095,8 +5228,8 @@ mod tests {
 
     #[test]
     fn equal_family_hashes_still_require_the_same_terms() {
-        let first = FamilyKey("pool".to_owned(), Arc::from([Arc::new(("a".to_owned(), "true".to_owned()))]), 0);
-        let other = FamilyKey("pool".to_owned(), Arc::from([Arc::new(("a".to_owned(), "false".to_owned()))]), 0);
+        let first = FamilyKey(Arc::from("pool"), Arc::from([Arc::new(("a".to_owned(), "true".to_owned()))]), 0);
+        let other = FamilyKey(Arc::from("pool"), Arc::from([Arc::new(("a".to_owned(), "false".to_owned()))]), 0);
         let families = HashMap::from([(first.clone(), 1), (other.clone(), 2)]);
         assert_eq!(families[&first], 1);
         assert_eq!(families[&other], 2);
@@ -5117,8 +5250,11 @@ mod tests {
         let mut ids = |n, v| intern(&mut names, &mut values, n, v);
         let mut symbols = ScopeIndex::default();
         let mut last = None;
-        let original = read(&view, &listing, &mut symbols, &mut last, &mut ids).unwrap();
-        let repeated = read(&view, &listing, &mut symbols, &mut last, &mut ids).unwrap();
+        let mut claims = ClaimTable::default();
+        let mut strings = StringInterner::default();
+        let mut env = ReadEnv { symbols: &mut symbols, last: &mut last, claims: &mut claims, strings: &mut strings };
+        let original = read(&view, &listing, &mut env, &mut ids).unwrap();
+        let repeated = read(&view, &listing, &mut env, &mut ids).unwrap();
         assert!(Arc::ptr_eq(&original.scalars, &repeated.scalars));
         assert!(Arc::ptr_eq(original.scalar_fields.as_ref().unwrap(), repeated.scalar_fields.as_ref().unwrap()));
         let mut scalar = listing.params.iter().find(|p| matches!(p.value, ParamValue::Scalar { .. })).unwrap().clone();
@@ -5126,7 +5262,7 @@ mod tests {
         instant.quantity = scalar.quantity.clone();
         scalar.value = ParamValue::Scalar { value: Q::one() };
         listing.params.push(scalar);
-        let duplicate = read(&view, &listing, &mut symbols, &mut last, &mut ids).unwrap();
+        let duplicate = read(&view, &listing, &mut env, &mut ids).unwrap();
         assert!(duplicate != original);
         let distinct = duplicate.scalars.windows(2).find(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1)
             .expect("two distinct values of the same recorded field");
@@ -5137,13 +5273,17 @@ mod tests {
         family.tally(&original, true, &BTreeMap::new());
         assert!(family.first.is_some());
         assert!(family.varying.contains(&distinct[0].0));
-        assert!(duplicate == read(&view, &listing, &mut symbols, &mut None, &mut ids).unwrap());
+        let mut fresh_last = None;
+        let mut fresh_env = ReadEnv { symbols: env.symbols, last: &mut fresh_last, claims: env.claims, strings: env.strings };
+        assert!(duplicate == read(&view, &listing, &mut fresh_env, &mut ids).unwrap());
         listing.params.push(instant);
-        let mixed = read(&view, &listing, &mut symbols, &mut last, &mut ids).unwrap();
+        let mixed = read(&view, &listing, &mut env, &mut ids).unwrap();
         assert!(mixed != duplicate);
-        assert!(mixed == read(&view, &listing, &mut symbols, &mut None, &mut ids).unwrap());
+        let mut fresh_last2 = None;
+        let mut fresh_env2 = ReadEnv { symbols: env.symbols, last: &mut fresh_last2, claims: env.claims, strings: env.strings };
+        assert!(mixed == read(&view, &listing, &mut fresh_env2, &mut ids).unwrap());
         listing.params.pop();
-        assert!(duplicate == read(&view, &listing, &mut symbols, &mut last, &mut ids).unwrap());
+        assert!(duplicate == read(&view, &listing, &mut env, &mut ids).unwrap());
     }
 
     #[test]
@@ -5179,8 +5319,9 @@ mod tests {
         eager.restate(&changed)?;
         let same = |one: &SystemOne, eager: &SystemOne| -> Result<(), String> {
             assert_eq!(one.graph().canonical_digest()?, eager.graph().canonical_digest()?);
-            for (claim, listed) in &one.listings {
-                assert_eq!(one.verbatim(claim, listed).key, eager.verbatim(claim, &eager.listings[claim]).key);
+            for (&claim, listed) in &one.listings {
+                let eager_claim = eager.claims.get(one.claims.key(claim)).expect("same claim in eager");
+                assert_eq!(one.verbatim(claim, listed).key, eager.verbatim(eager_claim, &eager.listings[&eager_claim]).key);
             }
             Ok(())
         };
@@ -5221,8 +5362,8 @@ mod tests {
         sibling["event_ticker"] = event.clone().into();
         let code = sibling["ticker"].as_str().unwrap().to_owned();
         apply(&codec::declared_frame("kalshi", "rest/markets", "", 1, &serde_json::to_vec(&reply).unwrap()).unwrap())?;
-        let anchor = one.anchors.iter().find(|((_, parent), _)| parent.1 == event).ok_or("event observation")?.1;
-        assert_eq!(anchor.code, code);
+        let anchor_id = *one.anchors.iter().find(|((_, parent), _)| parent.1 == event).ok_or("event observation")?.1;
+        assert_eq!(one.claims.key(anchor_id).code, code);
         assert_eq!(one.census().combination_factors, 2);
         Ok(())
     }
@@ -5234,13 +5375,16 @@ mod tests {
         let recorded = include_bytes!("../../tests/fixtures/kalshi_kxhighny_markets_reply.json");
         let events = codec::declared_frame("kalshi", "rest/markets", "", 1, recorded)
             .expect("recorded markets");
+        let mut claims = ClaimTable::default();
         let mut rows = Vec::new();
         let mut view = view::Folded::default();
         for event in &events {
             let Event::ListingDeclared { listing, .. } = event else { continue };
             view.apply(0, view::Stamp { monotonic_ns: 0, wall_ns: 1_797_134_400_000_000_000 }, event);
             let (registry, code) = scoped(listing.id()).map_err(|_| "listing")?;
-            rows.push((ClaimKey { registry, code }, view.listing(listing).ok_or("held")?));
+            let key = ClaimKey { registry, code };
+            let id = claims.intern(&key);
+            rows.push((id, key, view.listing(listing).ok_or("held")?));
         }
         assert_eq!(rows.len(), 120);
         let mut index = ScopeIndex::default();
@@ -5248,30 +5392,36 @@ mod tests {
             term: term.to_owned(), values: vec![value.to_owned()],
         };
         let flag = condition("can_close_early", "true");
-        let code = condition("listing_code", &rows[0].0.code);
+        let code = condition("listing_code", &rows[0].1.code);
         let alias = condition("listing_code", "false");
         let cases = [vec![], vec![flag.clone()], vec![code.clone()], vec![alias.clone()],
             vec![code.clone(), alias.clone()], vec![alias, flag.clone()], vec![flag, code]];
-        let prior = rows[0].1.params.clone();
+        let prior = rows[0].2.params.clone();
         for override_code in [false, true, false] {
-            rows[0].1.params.clone_from(&prior);
+            rows[0].2.params.clone_from(&prior);
             if override_code {
                 for name in ["listing_code", "can_close_early"] {
-                    rows[0].1.params.push(Param {
+                    rows[0].2.params.push(Param {
                         quantity: Quantity::of(Scoped::of(b"term", name.as_bytes())),
                         value: ParamValue::Flag { value: false },
                     });
                 }
             }
-            for (key, listing) in &rows {
-                index.record(key, listing);
+            for (id, key, listing) in &rows {
+                index.record(*id, &key.code, listing);
             }
             assert!(index.groups.len() < rows.len());
             let mut names = BTreeMap::new();
             let mut values = BTreeMap::new();
             let mut interned = |n, v| intern(&mut names, &mut values, n, v);
-            let shared = read(&view, &rows[0].1, &mut index, &mut None, &mut interned).unwrap();
-            let separate = read(&view, &rows[0].1, &mut ScopeIndex::default(), &mut None, &mut interned).unwrap();
+            let mut strings = StringInterner::default();
+            let mut last_a = None;
+            let mut env_a = ReadEnv { symbols: &mut index, last: &mut last_a, claims: &mut claims, strings: &mut strings };
+            let shared = read(&view, &rows[0].2, &mut env_a, &mut interned).unwrap();
+            let mut separate_index = ScopeIndex::default();
+            let mut last_b = None;
+            let mut env_b = ReadEnv { symbols: &mut separate_index, last: &mut last_b, claims: &mut claims, strings: &mut strings };
+            let separate = read(&view, &rows[0].2, &mut env_b, &mut interned).unwrap();
             assert!(shared == separate);
             assert_eq!(shared.construction(&[]), separate.construction(&[]));
             for group in index.groups.values() {
@@ -5284,9 +5434,9 @@ mod tests {
                 let scope = view::TermScope { role: None, when: when.clone() };
                 let mut found = BTreeSet::new();
                 index.matching(&scope, &mut found);
-                let exact: BTreeSet<_> = rows.iter().filter_map(|(key, listing)| {
+                let exact: BTreeSet<ClaimId> = rows.iter().filter_map(|(id, key, listing)| {
                     let terms = view::terms::build_term_context(&key.code, Some(listing), &[]);
-                    view::terms::scope_specificity(&scope, None, &terms).map(|_| Arc::new(key.clone()))
+                    view::terms::scope_specificity(&scope, None, &terms).map(|_| *id)
                 }).collect();
                 assert!(found == exact);
             }
@@ -5294,7 +5444,7 @@ mod tests {
         // Distinct malformed byte names map to one lossy scope name.
         // A declaration still cannot read the source as UTF-8. The final
         // assignment, then an explicit extra tag, override in that order.
-        let (key, listing) = &mut rows[0];
+        let (id, key, listing) = &mut rows[0];
         listing.params.push(Param {
             quantity: Quantity::of(Scoped::of(b"term", b"symbol_\xfe")),
             value: ParamValue::Flag { value: true },
@@ -5305,14 +5455,17 @@ mod tests {
         });
         let mut names = BTreeMap::new();
         let mut values = BTreeMap::new();
-        let result = read(&view, listing, &mut index, &mut None, &mut |n, v| intern(&mut names, &mut values, n, v));
+        let mut strings = StringInterner::default();
+        let mut last_c = None;
+        let mut env_c = ReadEnv { symbols: &mut index, last: &mut last_c, claims: &mut claims, strings: &mut strings };
+        let result = read(&view, listing, &mut env_c, &mut |n, v| intern(&mut names, &mut values, n, v));
         assert!(matches!(result, Err(Unread::NotUtf8)));
         let name = "symbol_\u{fffd}";
         let scope = view::TermScope { role: None, when: vec![condition(name, "value_\u{fffd}")] };
         let mut found = BTreeSet::new();
         index.matching(&scope, &mut found);
         assert_eq!(found.len(), 1);
-        assert!(found.contains(&*key));
+        assert!(found.contains(id));
         let tags = [(name.to_owned(), "explicit".to_owned())];
         assert_eq!(view::terms::build_term_context(&key.code, Some(listing), &tags)[name], "explicit");
         Ok(())
@@ -5355,7 +5508,7 @@ mod tests {
         let family = one.constructions.values_mut().find(|c| c.members.len() == 4)
             .ok_or("one four-member construction")?;
         assert_eq!(family.coordinates, ["cap strike", "floor strike"]);
-        let pool = family.pool.clone();
+        let pool = Arc::clone(&family.pool);
         for key in family.members.iter().take(2) {
             let l = one.listings.get_mut(key).ok_or("bucket")?;
             let (_, word, span) = l.read.outcome().ok_or("recorded subtitle")?;
@@ -5384,9 +5537,9 @@ mod tests {
         assert!(changed == expected);
         let mut readings = Vec::new();
         let mut predictions = Vec::new();
-        let keys: Vec<_> = one.listings.keys().cloned().collect();
-        for key in &keys {
-            one.listings.get_mut(key).expect("bucket").binding.declared = None;
+        let keys: Vec<ClaimId> = one.listings.keys().copied().collect();
+        for &key in &keys {
+            one.listings.get_mut(&key).expect("bucket").binding.declared = None;
             let mut edges = Vec::new();
             let mut seen_written = HashSet::new();
             let mut fixing_cache = HashMap::new();
@@ -5396,7 +5549,7 @@ mod tests {
                     assert_eq!(alternatives.len(), 1);
                     assert!(alternatives[0].program == numeric && alternatives[0].weight == Q::one());
                     readings.push(alternatives);
-                    predictions.push(Arc::clone(&one.at_tick_zero[key]));
+                    predictions.push(Arc::clone(&one.at_tick_zero[&key]));
                 }
             }
         }
@@ -5405,7 +5558,7 @@ mod tests {
         assert!(Arc::ptr_eq(&predictions[0], &predictions[1]));
         changed.clear();
         one.pool_shift(&pool, std::slice::from_ref(&numeric), &[]);
-        for key in &keys {
+        for &key in &keys {
             let mut edges = Vec::new();
             let mut seen_written = HashSet::new();
             let mut fixing_cache = HashMap::new();
@@ -5415,6 +5568,58 @@ mod tests {
         assert!(readings[0][0].program == numeric && predictions[0][0] == numeric);
         one.changed_readings(&pool, &[numeric], &mut changed)?;
         assert!(changed == expected);
+        Ok(())
+    }
+
+    #[test]
+    fn interned_claim_ids_preserve_order_invariant_lowering_and_anchor_selection() -> Result<(), String> {
+        use view::encoding::Encoded as _;
+        let recorded = include_bytes!("../../tests/fixtures/kalshi_kxhighny_markets_reply.json");
+        let events = codec::declared_frame("kalshi", "rest/markets", "", 1, recorded)
+            .expect("recorded markets");
+        let (mut listings, determinations): (Vec<_>, Vec<_>) = events
+            .into_iter()
+            .partition(|event| matches!(event, Event::ListingDeclared { .. }));
+        let run = |listing_order: &[Event]| -> Result<SystemOne, String> {
+            let mut view = view::Folded::default();
+            let mut one = SystemOne::new("order-invariant-intern")?;
+            let mut apply = |batch: &[Event]| -> Result<(), String> {
+                let seq = view.cut_u64();
+                let stamp = view::Stamp { monotonic_ns: seq, wall_ns: 1_797_134_400_000_000_000 };
+                for event in batch {
+                    view.apply(seq, stamp, event);
+                }
+                one.apply_transition(&view, batch)
+            };
+            let dir = codec::terms::locate_sources_dir().expect("declarations");
+            for f in codec::provenance::load_scoped_bundle(&dir, |_| false).expect("sources").frames {
+                apply(&codec::declared_frame(&f.origin, &f.channel, "", 1, &f.payload).expect("declaration"))?;
+            }
+            apply(listing_order)?;
+            apply(&determinations)?;
+            Ok(one)
+        };
+        let mut forward = run(&listings)?;
+        listings.reverse();
+        let mut reversed = run(&listings)?;
+
+        // Arrival order assigns distinct internal ClaimIds, yet lowered relation, census, and
+        // placement order remain 100% identical.
+        let sample_key = forward.placements()?.first().ok_or("at least one placement")?.claim.clone();
+        assert_ne!(
+            forward.claims.get(&sample_key),
+            reversed.claims.get(&sample_key),
+            "reversed arrival assigns distinct ClaimId"
+        );
+        let mut fwd_bytes = Vec::new();
+        forward.lowered()?.encode(&mut fwd_bytes);
+        let mut rev_bytes = Vec::new();
+        reversed.lowered()?.encode(&mut rev_bytes);
+        assert!(fwd_bytes == rev_bytes, "lowered relation must be invariant under ClaimId arrival order");
+        assert!(*forward.decision_census() == *reversed.decision_census());
+        let fwd_places: Vec<_> = forward.placements()?.into_iter().map(|p| (p.claim.clone(), p.construction.to_owned(), p.determined)).collect();
+        let rev_places: Vec<_> = reversed.placements()?.into_iter().map(|p| (p.claim.clone(), p.construction.to_owned(), p.determined)).collect();
+        assert!(fwd_places == rev_places);
         Ok(())
     }
 }

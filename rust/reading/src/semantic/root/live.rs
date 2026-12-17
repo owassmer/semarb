@@ -11,8 +11,8 @@ use view::encoding::{Encoded, Form, Input, Malformed};
 use view::{encoded_choice, encoded_record};
 
 encoded_record!(SystemOne {
-    receipts, tick_frontier, declarations, construction_search, text_keys, version, graph, term_clock, scope_index, listings, unread, hidden, cohorts, inheritors, constructions, decision, recount, authority_counts, by_clause, combinations_by_leg, aligned, whole_text, names, values, scalar_run, observing, under, verbatim, fixed_on, fixing_of, fixing_basis, fixing_dirty, verbatim_of, verbatim_signed, anchors, counts, changed_trials, changed_terms, changed_parents, changed_pools, stated_under, kinds, untried, families, undeclared, weighed, pools, pool_programs, prior_pools, applicable, pages, documents, unreadable_governing, naming, at_tick_zero, tick_zero, reading_kind, without_candidates, lessons, keeping, taught, taught_records, deferred, rebuilds, observed;
-    derived compiler, reader, bodies, programs
+    receipts, tick_frontier, declarations, construction_search, text_keys, version, claims, graph, term_clock, scope_index, listings, unread, hidden, cohorts, inheritors, constructions, decision, recount, authority_counts, by_clause, combinations_by_leg, aligned, whole_text, names, values, scalar_run, observing, under, verbatim, fixed_on, fixing_of, fixing_basis, fixing_dirty, verbatim_of, verbatim_signed, anchors, counts, changed_trials, changed_terms, changed_parents, changed_pools, stated_under, kinds, untried, families, undeclared, weighed, pools, pool_programs, prior_pools, applicable, pages, documents, unreadable_governing, naming, at_tick_zero, tick_zero, reading_kind, without_candidates, lessons, keeping, taught, taught_records, deferred, rebuilds, observed;
+    derived strings, compiler, reader, bodies, programs
 });
 
 encoded_choice!(Coordinate {
@@ -29,7 +29,7 @@ encoded_record!(Family { terms, scalars, labels, members, first, varying, pairs,
 impl Encoded for FamilyKey {
     fn encode(&self, out: &mut Vec<u8>) { Encoded::encode(&self.0, out); Encoded::encode(&self.1, out); Encoded::encode(&self.2, out); }
     fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> { Ok(FamilyKey(Encoded::decode(input)?, Encoded::decode(input)?, Encoded::decode(input)?)) }
-    fn form(form: &mut Form) { form.record(std::any::type_name::<Self>(), vec![("0", <String as Encoded>::form), ("1", <Terms as Encoded>::form), ("2", <u64 as Encoded>::form)]); }
+    fn form(form: &mut Form) { form.record(std::any::type_name::<Self>(), vec![("0", <Arc<str> as Encoded>::form), ("1", <Terms as Encoded>::form), ("2", <u64 as Encoded>::form)]); }
 }
 encoded_record!(Listed { read, written, construction, form, determined, binding });
 encoded_record!(Occurrences { declarations, written });
@@ -79,6 +79,8 @@ impl SystemOne {
         if self.version != fresh.version {
             return Err(format!("the root states version {} and the fold opens {}", self.version, fresh.version));
         }
+        self.claims.rebuild_index();
+        self.reintern_strings();
         self.documents = std::mem::take(&mut self.documents).with_edition_of(fresh.documents)?;
         self.compiler = fresh.compiler;
         self.reader = fresh.reader;
