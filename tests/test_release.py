@@ -357,7 +357,7 @@ def test_both_activations_replace_running_and_dormant_recorders_with_one_service
 
     for script in (release.START, release.UPGRADE):
         assert release.START_FOLLOWERS in script
-        exec(release.START_FOLLOWERS, dict(units=tmp_path, release=ROOT / 'deploy', sh=sh))
+        exec(release.START_FOLLOWERS, dict(units=tmp_path, release=ROOT / 'deploy', sh=sh, restart=None))
     assert calls[1] == ('systemctl', 'disable', '--now', 'semarb-recorder@live.service',
                         'semarb-recorder@old.service')
     assert not (tmp_path / 'semarb-recorder@.service').exists()
@@ -471,3 +471,67 @@ def test_recorded_holds_must_advance_and_belong_to_this_process(tmp_path):
     assert health.assess(rows, started, now, limit)[0] == "discontinuous"
     rows[-1]["recorded"] = {"Err": "closed"}
     assert health.assess(rows, started, now, limit)[0] == "recording_failed"
+
+
+HOST = json.loads((ROOT / "deploy/hosts/ashburn.json").read_text())
+CURRENT, DECIDE = HOST["desk"]["current"], HOST["desk"]["decide"]
+BINARIES = {binary["name"] for binary in HOST["binaries"]}
+CAPTURE_BINARY = {"semarb-capture.service", "semarb-checkpoint.service", "semarb-custody-checkpoint.service"}
+
+
+def restarted(current=(), decide=None, edited=None):
+    units = {path.name: path.read_bytes() for path in (ROOT / "deploy/systemd").iterdir()}
+    installed = dict(units)
+    if edited:
+        installed[edited] = b"[Unit]\n"
+    changed = {CURRENT: set(current), DECIDE: set(current if decide is None else decide)}
+    return release.units_to_restart(units, installed, changed, BINARIES)
+
+
+def test_an_upgrade_restarts_only_the_units_whose_release_inputs_changed():
+    assert restarted() == set()
+    assert restarted(["decide"]) == {"semarb-desk.service"}
+    assert restarted(["catalog"]) == {"semarb-catalog.service"}
+    assert restarted(["capture"]) == CAPTURE_BINARY
+    assert restarted(["start_capture.py"]) == {"semarb-capture.service"}
+    assert restarted(["recorder.py"]) == {"semarb-recorder.service"}
+    assert restarted(["desk_health.py"]) == {"semarb-desk-health.service"}
+    # A helper the manager runs only on reload or stop is read when it runs.
+    assert restarted(["handoff.py"]) == set()
+    # Every release binary finds rows/sources beside itself (codec terms.rs).
+    assert restarted(["rows/sources/kalshi.json"]) == CAPTURE_BINARY | {
+        "semarb-catalog.service", "semarb-order-audit.service", "semarb-desk.service"}
+    assert restarted(edited="semarb-catalog.service") == {"semarb-catalog.service"}
+    assert restarted(edited="semarb-checkpoint.timer") == {"semarb-checkpoint.timer"}
+    # `release.py desk` already moved decide to this build: the upgrade leaves it running.
+    assert restarted(["decide", "catalog"], decide=[]) == {"semarb-catalog.service"}
+
+
+def test_an_upgrade_restarts_no_catalog_into_a_cold_replay_unless_told():
+    root = {"compatible_root": {"cut": 9, "chain": "ab"}}
+    assert release.cold_catalog_refusal(root, {"published": 1_159_954_175}) is None
+    refusal = release.cold_catalog_refusal({"compatible_root": None}, {"published": 1_159_954_175})
+    assert "1159954175 receipts" in refusal and "--cold-catalog" in refusal
+    assert "--cold-catalog" in release.cold_catalog_refusal({"compatible_root": None}, None)
+    script = release.UPGRADE
+    asked = script.index("'identity', '--tape'")
+    assert script.index("'--cold-catalog' not in sys.argv[4:]") < asked
+    assert asked < script.index("os.replace(staged, current)")
+    assert asked < script.index("sh('systemctl', 'restart', 'semarb-capture')")
+    assert "cold_catalog" in inspect.getsource(release.main)
+
+
+def test_a_fresh_tape_restarts_every_follower_and_an_upgrade_only_those_chosen(tmp_path):
+    def run(restart):
+        calls = []
+        exec(release.START_FOLLOWERS, dict(units=tmp_path, release=ROOT / "deploy", restart=restart,
+                                           sh=lambda *argv, **k: calls.append(argv) or ""))
+        return [call for call in calls if call[1] == "restart"]
+
+    everything = run(None)
+    assert len(everything) == 1 and "semarb-catalog" in everything[0] and "semarb-desk" in everything[0]
+    assert run({"semarb-catalog.service"}) == [("systemctl", "restart", "semarb-catalog")]
+    assert run(set()) == []
+    assert "restart = None" in release.START and "restart = units_to_restart(" in release.UPGRADE
+    assert release.UPGRADE.index("if 'semarb-capture.service' in restart:") < release.UPGRADE.index(
+        "sh('systemctl', 'restart', 'semarb-capture')")

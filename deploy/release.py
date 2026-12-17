@@ -56,6 +56,57 @@ def manifest(files: dict[str, bytes]) -> bytes:
                    for name in sorted(files)).encode()
 
 
+def units_to_restart(units, installed, changed, binaries):
+    """The units an upgrade on the same tape restarts: each whose unit file changed, or whose
+    running process reads a release file that changed. Everything else keeps running.
+
+    `units` and `installed` map each unit file name to its bytes in the new release and as
+    installed now. `changed` maps each release link the units name (the host's `current` and
+    `decide`) to the release names that differ between the release it names now and the new one.
+    What a process reads is what its ExecStart and ExecStartPre lines name under a link; a helper
+    the manager runs on reload or stop is read when it runs. Every release binary also reads
+    rows/, since it finds rows/sources beside itself (codec terms.rs), and a unit handed the
+    release itself runs its launcher, which pins capture and rows/ (start_capture.py). A timer
+    restarts only for its own file: the job it starts reads the release when it runs."""
+    restart = set()
+    for name, text in units.items():
+        if installed.get(name) != text:
+            restart.add(name)
+            continue
+        if name.endswith('.timer'):
+            continue
+        reads = set()
+        for line in text.decode().splitlines():
+            key, _, command = line.partition('=')
+            if key.strip() not in ('ExecStart', 'ExecStartPre'):
+                continue
+            for word in command.split():
+                for link in changed:
+                    if word == link:
+                        reads |= {(link, 'capture'), (link, 'rows/')}
+                    elif word.startswith(link + '/'):
+                        path = word[len(link) + 1:]
+                        reads.add((link, path))
+                        if path in binaries:
+                            reads.add((link, 'rows/'))
+        if any(path == read or (read.endswith('/') and path.startswith(read))
+               for link, read in reads for path in changed[link]):
+            restart.add(name)
+    return restart
+
+
+def cold_catalog_refusal(identity, heartbeat):
+    """Why an upgrade must not restart the catalog, or None. Without a Meaning root its new
+    build can restore (`catalog identity`), a restarted catalog folds the tape from its first
+    receipt and serves no System One claim until it reaches the live ring."""
+    if identity.get('compatible_root') is not None:
+        return None
+    receipts = heartbeat.get('published') if heartbeat else None
+    return ('the new catalog has no compatible Meaning root on this tape, so a restart replays '
+            f"{'every' if receipts is None else receipts} receipts cold before it serves System One "
+            'claims again: start a fresh tape, or pass --cold-catalog to accept the replay')
+
+
 def run(argv, *, stdin: bytes | None = None, check: bool = True) -> str:
     done = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE, check=False)
     if check and done.returncode != 0:
@@ -231,7 +282,11 @@ followers = sorted([unit.stem for unit in (release / 'systemd').glob('*.service'
                     if unit.stem != 'semarb-capture' and unit.stem not in timed]
                    + [timer.name for timer in (release / 'systemd').glob('*.timer')])
 sh('systemctl', 'enable', 'semarb-capture', *followers)
-sh('systemctl', 'restart', *followers)
+# A new tape starts every follower; an upgrade restarts only the units it chose (`restart`).
+chosen = [unit for unit in followers
+          if restart is None or (unit if unit.endswith('.timer') else unit + '.service') in restart]
+if chosen:
+    sh('systemctl', 'restart', *chosen)
 """
 
 # Runs on the desk as root: a new tape, its configuration, the launcher's check, the units.
@@ -397,6 +452,7 @@ else:
     # Every later start names this tape by its first envelope.
     mandate_path.write_text(json.dumps(dict(mandate, tape=str(tape), tape_sha256=first), sort_keys=True))
     (config / 'capture.env').write_text(environment(f'--mandate {mandate_path} --mandate-sha256 {sha256(mandate_path)}'))
+restart = None
 """ + START_FOLLOWERS + r"""
 former_store = None
 if first is not None and former_tape is not None and former_tape != tape and (former_tape / 'ops').is_dir():
@@ -427,7 +483,7 @@ print(json.dumps({'tape': str(tape), 'first_envelope': first, 'bus': bus, 'word'
 
 # Runs on the desk as root: the tape capture records moves to another staged release.
 UPGRADE = r"""
-import fcntl, hashlib, json, os, re, subprocess, sys, time
+import fcntl, hashlib, json, os, re, runpy, subprocess, sys, time
 from pathlib import Path
 host, sha, digest = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
 desk = host['desk']
@@ -451,11 +507,37 @@ def first_envelopes(text):
 before = first_envelopes(log.read_bytes())
 if not before:
     raise SystemExit(f'capture never stated the first envelope of {tape}')
+# Restart only what this release changes for a running unit (units_to_restart), decided
+# before anything moves, so a refusal leaves the desk exactly as it was.
+def manifest_of(directory):
+    pairs = (line.partition('  ') for line in (directory / 'binaries.sha256').read_text().splitlines())
+    return {name: want for want, _, name in pairs}
+new = manifest_of(release)
+changed = {}
+for link in (desk['current'], desk['decide']):
+    old = manifest_of(Path(link).resolve(strict=True)) if Path(link).exists() else {}
+    changed[link] = {name for name in old.keys() | new.keys() if old.get(name) != new.get(name)}
+shipped = {unit.name: unit.read_bytes()
+           for unit in [*(release / 'systemd').glob('*.service'), *(release / 'systemd').glob('*.timer')]}
+installed = {name: (units / name).read_bytes() if (units / name).is_file() else None for name in shipped}
+restart = units_to_restart(shipped, installed, changed, {binary['name'] for binary in host['binaries']})
+if 'semarb-catalog.service' in restart and '--cold-catalog' not in sys.argv[4:]:
+    identity = json.loads(subprocess.run([str(release / 'catalog'), 'identity', '--tape', tape],
+                                         stdout=subprocess.PIPE, check=True).stdout)
+    beat = runpy.run_path(str(release / 'desk_health.py'))['latest_heartbeat'](root / 'desk.err')
+    refusal = cold_catalog_refusal(identity, beat)
+    if refusal:
+        raise SystemExit(refusal)
+launched = {k: v for k, v in env.items() if k != 'SEMARB_RELEASE_SHA256'}
 env['SEMARB_RELEASE_SHA256'] = digest
 env['SEMARB_OPS'] = str(host['ops']['receipts'])
 env['SEMARB_OPS_CARRY'] = str(host['ops']['carry'])
 env['SEMARB_THREAD_CPUS'] = ';'.join(f'{role}={cpus}' for role, cpus in host['cores']['threads']['roles'].items()) if 'cores' in host else ''
 env_path.write_text(''.join(f'{k}={v}\n' for k, v in env.items()))
+# What capture's launcher is started with is capture's input too; the release digest it
+# states names whichever release it was started from.
+if {k: v for k, v in env.items() if k != 'SEMARB_RELEASE_SHA256'} != launched:
+    restart.add('semarb-capture.service')
 """ + RETIRE_TIMERS + r"""
 current = Path(desk['current'])
 staged = current.with_name(current.name + '.next')
@@ -477,21 +559,23 @@ for unit in sorted([*(release / 'systemd').glob('*.service'), *(release / 'syste
     target.write_bytes(unit.read_bytes())
     target.chmod(0o644)
 sh('systemctl', 'daemon-reload')
-mark = log.stat().st_size
-sh('systemctl', 'restart', 'semarb-capture')
-deadline = time.monotonic() + 180
-stated = []
-while not stated and time.monotonic() < deadline:
-    time.sleep(1)
-    with log.open('rb') as f:
-        f.seek(mark)
-        stated = first_envelopes(f.read())
-if not stated:
-    raise SystemExit('capture did not state its tape after the upgrade: ' + sh('tail', '-n', '15', str(root / 'capture.err'), check=False)[-1200:])
-if stated[0] != before[-1]:
-    raise SystemExit(f'the tape states another first envelope: {stated[0]} after {before[-1]}')
+stated = [before[-1]]
+if 'semarb-capture.service' in restart:
+    mark = log.stat().st_size
+    sh('systemctl', 'restart', 'semarb-capture')
+    deadline = time.monotonic() + 180
+    stated = []
+    while not stated and time.monotonic() < deadline:
+        time.sleep(1)
+        with log.open('rb') as f:
+            f.seek(mark)
+            stated = first_envelopes(f.read())
+    if not stated:
+        raise SystemExit('capture did not state its tape after the upgrade: ' + sh('tail', '-n', '15', str(root / 'capture.err'), check=False)[-1200:])
+    if stated[0] != before[-1]:
+        raise SystemExit(f'the tape states another first envelope: {stated[0]} after {before[-1]}')
 """ + START_FOLLOWERS + r"""
-print(json.dumps({'tape': tape, 'release': sha, 'first_envelope': stated[0],
+print(json.dumps({'tape': tape, 'release': sha, 'first_envelope': stated[0], 'restarted': sorted(restart),
                   'units': {unit: sh('systemctl', 'is-active', unit, check=False).strip()
                             for unit in ['semarb-capture', *followers]}}))
 """
@@ -735,6 +819,10 @@ def main() -> int:
             sub.add_argument('sha')
         if name in ('upgrade', 'desk'):
             sub.add_argument('--manifest', required=True, help='the manifest digest stage printed')
+        if name == 'upgrade':
+            sub.add_argument('--cold-catalog', action='store_true',
+                             help='restart a changed catalog that has no compatible Meaning root, '
+                                  'replaying the tape cold')
         if name == 'start':
             sub.add_argument('--manifest', required=True, help='the manifest digest stage printed')
             sub.add_argument('--said', required=True)
@@ -756,7 +844,10 @@ def main() -> int:
         print(on_desk(host, START, json.dumps(host), args.sha, args.manifest, json.dumps(mandate), args.genesis).strip())
         print(on_desk(host, PLACE, json.dumps(host)).strip())
     elif args.command == 'upgrade':
-        print(on_desk(host, UPGRADE, json.dumps(host), args.sha, args.manifest).strip())
+        # The desk decides what to restart with this file's own definitions of it.
+        script = inspect.getsource(units_to_restart) + inspect.getsource(cold_catalog_refusal) + UPGRADE
+        cold_catalog = ['--cold-catalog'] if args.cold_catalog else []
+        print(on_desk(host, script, json.dumps(host), args.sha, args.manifest, *cold_catalog).strip())
         print(on_desk(host, PLACE, json.dumps(host)).strip())
     elif args.command == 'desk':
         print(on_desk(host, DESK, json.dumps(host), args.sha, args.manifest).strip())
