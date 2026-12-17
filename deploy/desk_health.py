@@ -171,6 +171,38 @@ def assess(rows, started_ns, now_ns, max_age_ns):
     return "advancing", last
 
 
+# The desk unit's instances (semarb-desk@.service): one writes, the other is idle or a standby.
+INSTANCES = ("semarb-desk@a", "semarb-desk@b")
+
+
+def enabled_for_boot(unit):
+    done = subprocess.run(["systemctl", "is-enabled", f"{unit}.service"], stdout=subprocess.PIPE, text=True)
+    return done.stdout.strip() == "enabled"
+
+
+def writer(tape, proc=Path("/proc"), enabled=enabled_for_boot):
+    """The desk instance that owns the tape: the holder of decide's lock on the tape directory
+    (decide/handoff.rs own(); capture locks a file inside it, not the directory), else the
+    instance enabled for boot, which a handoff moves to the instance it promotes, else the first."""
+    st = os.stat(tape)
+    held = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+    for line in (proc / "locks").read_text().splitlines():
+        fields = line.split()
+        if len(fields) < 6 or fields[1] != "FLOCK" or fields[5] != held:
+            continue
+        try:
+            cgroup = (proc / fields[4] / "cgroup").read_text()
+        except FileNotFoundError:
+            continue
+        for unit in INSTANCES:
+            if f"/{unit}.service" in cgroup:
+                return unit
+    for unit in INSTANCES:
+        if enabled(unit):
+            return unit
+    return INSTANCES[0]
+
+
 def show(name):
     fields = ("MainPID", "ActiveState", "ExecMainStartTimestampMonotonic", "NRestarts")
     out = subprocess.check_output(["systemctl", "show", name, "--property=" + ",".join(fields)], text=True)
@@ -233,9 +265,10 @@ def publication_rings_present(stem):
 
 
 def inspect_desk(root, tape, max_age_ns, recover):
-    desk = show("semarb-desk")
+    unit = writer(tape)
+    desk = show(unit)
     capture = show("semarb-capture")
-    status = dict(tape=str(tape), desk=desk, capture=capture)
+    status = dict(tape=str(tape), unit=unit, desk=desk, capture=capture)
     if any(s["ActiveState"] != "active" or s["MainPID"] == "0" for s in (desk, capture)):
         return dict(status, health="inactive")
     config = root / "config"
@@ -306,7 +339,7 @@ def inspect_desk(root, tape, max_age_ns, recover):
         if not dumped_since(root, desk["MainPID"], STACK_EVERY_S):
             status["stacks"] = dump_stacks(root, desk["MainPID"], "stalled")
         return dict(status, recovery="already_attempted")
-    if (show("semarb-desk") != desk or show("semarb-capture") != capture
+    if (show(unit) != desk or show("semarb-capture") != capture
             or report.stat().st_mtime_ns != before.st_mtime_ns):
         return dict(status, recovery="progress_during_check")
     staged = attempted.with_suffix(".tmp")
@@ -314,7 +347,7 @@ def inspect_desk(root, tape, max_age_ns, recover):
     staged.replace(attempted)
     # The restart destroys the stalled process: its stacks are the only evidence of why.
     stacks = dump_stacks(root, desk["MainPID"], "restart")
-    subprocess.run(["systemctl", "try-restart", "semarb-desk"], check=True)
+    subprocess.run(["systemctl", "try-restart", unit], check=True)
     return dict(status, recovery="restarted_desk", stacks=stacks)
 
 

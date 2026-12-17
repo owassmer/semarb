@@ -1,4 +1,5 @@
 """Stack evidence from a stalled decide, taken before any restart replaces the process."""
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -41,7 +42,7 @@ def test_a_recent_dump_of_the_same_process_is_not_repeated(tmp_path):
 
 def test_every_restart_dumps_stacks_first():
     source = Path(desk_health.__file__).read_text()
-    restart = source.index('subprocess.run(["systemctl", "try-restart", "semarb-desk"]')
+    restart = source.index('subprocess.run(["systemctl", "try-restart", unit]')
     assert source.rindex('dump_stacks(root, desk["MainPID"], "restart")', 0, restart) > 0
 
 
@@ -101,3 +102,23 @@ def test_a_decide_still_taking_publications_is_never_restarted():
     observed = source.index('identity = [Path("/proc/sys/kernel/random/boot_id")')
     assert 'beat.get("cut") if beat else None]' in source[observed:observed + 400]
     assert source.index('beat = latest_heartbeat(root / "desk.err")') < observed
+
+
+def test_the_writer_is_the_desk_instance_holding_the_tape_directorys_lock(tmp_path):
+    tape = tmp_path / "tape"
+    tape.mkdir()
+    st = os.stat(tape)
+    held = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+    proc = tmp_path / "proc"
+    for pid, unit in ((41, "semarb-capture.service"), (42, "semarb-desk@b.service"), (43, "semarb-desk@a.service")):
+        (proc / str(pid)).mkdir(parents=True)
+        (proc / str(pid) / "cgroup").write_text(f"0::/system.slice/{unit}\n")
+    # Capture locks its own LOCK file; a waiter (->) holds nothing.
+    (proc / "locks").write_text(f"1: FLOCK  ADVISORY  WRITE 41 {held}9 0 EOF\n"
+                                f"2: FLOCK  ADVISORY  WRITE 42 {held} 0 EOF\n"
+                                f"2: -> FLOCK  ADVISORY  WRITE 43 {held} 0 EOF\n")
+    assert desk_health.writer(tape, proc=proc, enabled=lambda unit: False) == "semarb-desk@b"
+    # Nobody holds it (the desk is down): the instance enabled for boot, else the first.
+    (proc / "locks").write_text("")
+    assert desk_health.writer(tape, proc=proc, enabled=lambda unit: unit == "semarb-desk@b") == "semarb-desk@b"
+    assert desk_health.writer(tape, proc=proc, enabled=lambda unit: False) == "semarb-desk@a"

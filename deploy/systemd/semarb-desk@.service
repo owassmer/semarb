@@ -2,7 +2,11 @@
 # decides at every cut it has caught up to, records each decision (holding included) on the
 # decision lane, and sends the orders of each act on capture's submission socket, citing the
 # decision by its menu, its column, the bus chain and the cut. Placed by the release as
-# /etc/systemd/system/semarb-desk.service.
+# /etc/systemd/system/semarb-desk@.service and run as instance a or b, one writer at a time: each
+# instance is a cgroup with its own memory bound, so a standby warmed beside the writer by
+# `release.py desk` (deploy/handoff.py) is bounded by its own instance and never takes the
+# writer's. The writer is the instance holding decide's lock on the tape directory; the one
+# enabled for boot is the one that held it last.
 #
 # decide runs from a link of its own (/opt/semarb/decide), which a release points with
 # /opt/semarb/current and `release.py desk` points alone, so a release that changes only decide
@@ -13,7 +17,7 @@
 # custody boundary under the word. A decision is a pure function of the tape up to its cut, so
 # `decide replay --tape TAPE` re-runs every recorded decision and holds its bytes to the record.
 [Unit]
-Description=SemArb desk decisions on the operating tape
+Description=SemArb desk decisions on the operating tape (instance %i)
 After=semarb-capture.service
 Requires=semarb-capture.service
 
@@ -35,9 +39,10 @@ Environment=SEMARB_DESK_PROFILE=1
 # to one capture run. The wait exits on publication, shutdown or a read error.
 TimeoutStartSec=infinity
 ExecStartPre=/opt/semarb/decide/decide wait --ring ${SEMARB_RING}
-ExecStart=/opt/semarb/decide/decide live --ring ${SEMARB_RING} --tape ${SEMARB_TAPE} --report /data/operating/desk-decisions.jsonl
-NotifyAccess=all
-ExecReload=/usr/bin/python3 -IS /opt/semarb/decide/handoff.py %n ${MAINPID} /opt/semarb/decide/decide ${SEMARB_TAPE} ${SEMARB_RING} /data/operating/desk-decisions.jsonl
+# A standby is started with SEMARB_DESK_STANDBY=--standby ENDPOINT from a runtime drop-in the
+# handoff writes and removes (with OOMScoreAdjust=1000 and Restart=no while it is one); a writer
+# is started without it.
+ExecStart=/opt/semarb/decide/decide live --ring ${SEMARB_RING} --tape ${SEMARB_TAPE} --report /data/operating/desk-decisions.jsonl $SEMARB_DESK_STANDBY
 Restart=on-failure
 RestartSec=10s
 StandardOutput=append:/data/operating/desk.log

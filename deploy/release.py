@@ -248,9 +248,9 @@ with tempfile.TemporaryDirectory(dir=releases) as scratch:
 print(json.dumps({'release': str(final), 'files': len(named)}))
 '''
 
-# Stop and disable obsolete timers before replacing the release link. The
-# previous release manifest limits retirement to jobs installed by this desk.
-RETIRE_TIMERS = r"""
+# Stop and disable obsolete timers and services before replacing the release link. The
+# previous release manifest limits retirement to units installed by this desk.
+RETIRE_UNITS = r"""
 previous_units = Path(desk['current']) / 'systemd'
 for old in sorted(previous_units.glob('*.timer')):
     if (release / 'systemd' / old.name).exists():
@@ -263,6 +263,17 @@ for old in sorted(previous_units.glob('*.timer')):
     if not (release / 'systemd' / service.name).exists() and (service.exists() or service.is_symlink()):
         sh('systemctl', 'stop', service.name)
         service.unlink(missing_ok=True)
+# A service the new release no longer ships (semarb-desk.service, which became the template
+# semarb-desk@.service) stops, and its unit and its drop-ins go.
+timer_jobs = {old.stem for old in previous_units.glob('*.timer')}
+for old in sorted(previous_units.glob('*.service')):
+    if old.stem in timer_jobs or (release / 'systemd' / old.name).exists():
+        continue
+    service = units / old.name
+    if service.exists() or service.is_symlink():
+        sh('systemctl', 'disable', '--now', service.name)
+        service.unlink(missing_ok=True)
+    shutil.rmtree(units / (old.name + '.d'), ignore_errors=True)
 """
 
 # Both activation paths transfer all unfinished tapes to the singleton before
@@ -277,14 +288,26 @@ if template.exists():
         sh('systemctl', 'disable', '--now', *sorted(instances))
     template.unlink()
     sh('systemctl', 'daemon-reload')
+def instance(stem):
+    # A template (semarb-desk@) runs one writer at a time, as instance a or b: the one enabled
+    # for boot, which a handoff moves to the instance it promotes, else a.
+    if not stem.endswith('@'):
+        return stem
+    for name in (stem + 'a', stem + 'b'):
+        if sh('systemctl', 'is-enabled', name, check=False).strip() == 'enabled':
+            return name
+    return stem + 'a'
+def unit_file(follower):
+    if follower.endswith('.timer'):
+        return follower
+    return follower.split('@')[0] + '@.service' if '@' in follower else follower + '.service'
 timed = {timer.stem for timer in (release / 'systemd').glob('*.timer')}
-followers = sorted([unit.stem for unit in (release / 'systemd').glob('*.service')
+followers = sorted([instance(unit.stem) for unit in (release / 'systemd').glob('*.service')
                     if unit.stem != 'semarb-capture' and unit.stem not in timed]
                    + [timer.name for timer in (release / 'systemd').glob('*.timer')])
 sh('systemctl', 'enable', 'semarb-capture', *followers)
 # A new tape starts every follower; an upgrade restarts only the units it chose (`restart`).
-chosen = [unit for unit in followers
-          if restart is None or (unit if unit.endswith('.timer') else unit + '.service') in restart]
+chosen = [unit for unit in followers if restart is None or unit_file(unit) in restart]
 if chosen:
     sh('systemctl', 'restart', *chosen)
 """
@@ -362,7 +385,7 @@ def environment(mandate_args):
 (config / 'capture.env').write_text(environment(''))
 (config / 'recorder.env').write_text(
     f"SEMARB_TAPES_ARCHIVE={host['bucket']['tapes']}\nSEMARB_BLOB_ARCHIVE={host['bucket']['blobs']}\n")
-""" + RETIRE_TIMERS + r"""
+""" + RETIRE_UNITS + r"""
 current = Path(desk['current'])
 staged = current.with_name(current.name + '.next')
 if staged.is_symlink():
@@ -483,7 +506,7 @@ print(json.dumps({'tape': str(tape), 'first_envelope': first, 'bus': bus, 'word'
 
 # Runs on the desk as root: the tape capture records moves to another staged release.
 UPGRADE = r"""
-import fcntl, hashlib, json, os, re, runpy, subprocess, sys, time
+import fcntl, hashlib, json, os, re, runpy, shutil, subprocess, sys, time
 from pathlib import Path
 host, sha, digest = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
 desk = host['desk']
@@ -538,7 +561,7 @@ env_path.write_text(''.join(f'{k}={v}\n' for k, v in env.items()))
 # states names whichever release it was started from.
 if {k: v for k, v in env.items() if k != 'SEMARB_RELEASE_SHA256'} != launched:
     restart.add('semarb-capture.service')
-""" + RETIRE_TIMERS + r"""
+""" + RETIRE_UNITS + r"""
 current = Path(desk['current'])
 staged = current.with_name(current.name + '.next')
 if staged.is_symlink():
@@ -633,7 +656,9 @@ sh('systemctl', 'daemon-reload')
 placed = {}
 for plane in cores['planes']:
     for unit in plane['units']:
-        names = [line.split()[0] for line in sh('systemctl', 'list-units', '--no-legend', '--plain', '--state=active', unit, check=False).splitlines() if line.strip()]
+        # A template's drop-in covers every instance; its running instances take the CPUs now.
+        pattern = unit.replace('@.', '@*.')
+        names = [line.split()[0] for line in sh('systemctl', 'list-units', '--no-legend', '--plain', '--state=active', pattern, check=False).splitlines() if line.strip()]
         for name in names:
             sh('systemctl', 'set-property', '--runtime', name, f"AllowedCPUs={plane['cpus']}")
             if plane.get('batch'):
@@ -669,6 +694,8 @@ if sh('systemctl', 'is-active', 'semarb-capture', check=False).strip() != 'activ
     raise SystemExit('no capture is recording, so there is no ring to follow: start a release instead')
 if not link.is_symlink():
     raise SystemExit(f'{link} is not a link yet: the next start or upgrade places it')
+if not (Path(desk['units']) / 'semarb-desk@.service').is_file():
+    raise SystemExit('decide runs as instances of semarb-desk@.service: upgrade to a release that installs it first')
 before = link.resolve(strict=True)
 for directory in (before, release):
     subprocess.run(['sha256sum', '--quiet', '-c', 'binaries.sha256'], cwd=directory, check=True)
@@ -687,10 +714,17 @@ def point(target):
     staged.symlink_to(target)
     os.replace(staged, link)
 def switch_and_check(target, warm):
+    writer = health['writer'](tape)
     if warm:
-        sh('systemctl', 'reload', 'semarb-desk')
+        # The idle instance warms beside the writer, bounded by its own cgroup (handoff.py).
+        standby = writer[:-1] + ('b' if writer.endswith('a') else 'a')
+        done = subprocess.run(['python3', '-IS', str(target / 'handoff.py'), writer, standby, str(tape),
+                               str(root / 'desk-decisions.jsonl')],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if done.returncode:
+            raise RuntimeError('standby handoff refused: ' + done.stdout.decode()[-600:])
     else:
-        sh('systemctl', 'restart', 'semarb-desk')
+        sh('systemctl', 'restart', writer)
     deadline = time.monotonic() + 240
     pid = None
     while True:
@@ -721,7 +755,7 @@ except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessErr
     refused = str(error)
 if refused is not None:
     point(before)
-    current_pid = health['show']('semarb-desk')['MainPID']
+    current_pid = health['show'](health['writer'](tape))['MainPID']
     if old_pid != '0' and old_pid == current_pid:
         raise SystemExit(f'standby rejected before transfer, prior writer retained: {refused}')
     try:

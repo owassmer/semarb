@@ -121,7 +121,7 @@
       },
       {
         "units": [
-          "semarb-desk.service"
+          "semarb-desk@.service"
         ],
         "cpus": "7-8,19-20"
       },

@@ -93,7 +93,7 @@ def test_the_desk_follows_the_ring_by_its_path_not_by_captures_bus_argument():
     """capture takes its bus as PATH=BYTES; a follower takes the path. The start script states
     both, and the desk unit reads the path."""
     repo = Path(__file__).resolve().parent.parent
-    unit = (repo / "deploy/systemd/semarb-desk.service").read_text()
+    unit = (repo / "deploy/systemd/semarb-desk@.service").read_text()
     assert "--ring ${SEMARB_RING}" in unit and "SEMARB_BUS" not in unit
     assert "'SEMARB_RING': ring," in release.START and "'SEMARB_BUS': bus," in release.START
 
@@ -135,7 +135,7 @@ def test_the_kernel_takes_decide_before_capture_when_memory_runs_out():
     """decide's memory is bounded by its own cgroup and it is the kernel's first choice when the
     machine runs out; capture is its last, so a follower's growth never kills custody."""
     repo = Path(__file__).resolve().parent.parent
-    desk = (repo / "deploy/systemd/semarb-desk.service").read_text().splitlines()
+    desk = (repo / "deploy/systemd/semarb-desk@.service").read_text().splitlines()
     capture = (repo / "deploy/systemd/semarb-capture.service").read_text().splitlines()
     assert "MemoryMax=30%" in desk and "OOMScoreAdjust=900" in desk
     assert "MemoryMax=90%" in capture and "OOMScoreAdjust=-900" in capture
@@ -164,7 +164,7 @@ def test_each_plane_of_the_desk_holds_whole_cores_of_its_own():
     for i, plane in enumerate(planes):
         assert all(not plane & other for other in planes[i + 1 :])
         assert all(not group & plane or group <= plane for group in groups)
-    desk = next(cpulist(plane["cpus"]) for plane in cores["planes"] if "semarb-desk.service" in plane["units"])
+    desk = next(cpulist(plane["cpus"]) for plane in cores["planes"] if "semarb-desk@.service" in plane["units"])
     assert len([group for group in groups if group <= desk]) >= 2, "reaction and strategy share a core"
     batch = [plane for plane in cores["planes"] if plane.get("batch")]
     assert len(batch) == 1 and "semarb-checkpoint.service" in batch[0]["units"]
@@ -205,20 +205,21 @@ def test_a_decide_only_release_moves_decide_alone_and_switches_back_on_a_refused
 
     repo = Path(__file__).resolve().parent.parent
     host = json.loads((repo / "deploy/hosts/ashburn.json").read_text())
-    unit = (repo / "deploy/systemd/semarb-desk.service").read_text().splitlines()
-    assert f"ExecStart={host['desk']['decide']}/decide live --ring ${{SEMARB_RING}} --tape ${{SEMARB_TAPE}} --report /data/operating/desk-decisions.jsonl" in unit
+    unit = (repo / "deploy/systemd/semarb-desk@.service").read_text().splitlines()
+    assert f"ExecStart={host['desk']['decide']}/decide live --ring ${{SEMARB_RING}} --tape ${{SEMARB_TAPE}} --report /data/operating/desk-decisions.jsonl $SEMARB_DESK_STANDBY" in unit
     for script in (release.START, release.UPGRADE):
         assert "decide_link = Path(desk['decide'])" in script
         assert "os.replace(decide_staged, decide_link)" in script
     assert release.DESK.count("semarb-capture") == 1
     assert "sh('systemctl', 'is-active', 'semarb-capture', check=False)" in release.DESK
-    assert "sh('systemctl', 'restart', 'semarb-desk')" in release.DESK
+    assert "sh('systemctl', 'restart', writer)" in release.DESK
     rollback = release.DESK.split("if refused is not None:")[1]
     assert rollback.index("point(before)") < rollback.index("switch_and_check(before, False)")
-    assert "sh('systemctl', 'reload', 'semarb-desk')" in release.DESK
+    assert "systemctl', 'reload'" not in release.DESK
+    assert "str(target / 'handoff.py'), writer, standby, str(tape)" in release.DESK
     assert "old_pid == current_pid" in rollback
-    assert "NotifyAccess=all" in unit
-    assert any("handoff.py %n" in line for line in unit)
+    # Each instance is its own process tree: no reload helper adopts a process into it.
+    assert "NotifyAccess=all" not in unit and not any(line.startswith("ExecReload=") for line in unit)
     assert "status['health'] == 'advancing'" in release.DESK
     assert "fcntl.flock(lock, fcntl.LOCK_EX)" in release.DESK
 
@@ -257,7 +258,7 @@ def test_captures_threads_are_placed_by_role_on_captures_own_cores():
 
 def test_consumers_wait_for_publication_under_their_own_release():
     """The binary that reads the mappings also checks their forms and run identity."""
-    for service, binary in (("catalog", "current/catalog"), ("desk", "decide/decide")):
+    for service, binary in (("catalog", "current/catalog"), ("desk@", "decide/decide")):
         unit = (ROOT / f"deploy/systemd/semarb-{service}.service").read_text().splitlines()
         wait = f"ExecStartPre=/opt/semarb/{binary} wait --ring ${{SEMARB_RING}}"
         assert [line for line in unit if line.startswith("ExecStartPre=")] == [wait]
@@ -330,14 +331,20 @@ def test_catalog_follows_capture_and_retires_only_removed_timer_jobs(tmp_path):
             (units / filename).touch()
             if name != "unrelated":
                 (prior / filename).touch()
+    # The desk's unit before it became the template semarb-desk@.service, with its drop-ins.
+    for place in (prior, units):
+        (place / "semarb-desk.service").touch()
+    (units / "semarb-desk.service.d").mkdir()
+    (units / "semarb-desk.service.d" / "cores.conf").touch()
     calls = []
-    namespace = dict(Path=Path, desk={"current": current}, units=units, release=systemd.parent,
-                     sh=lambda *args: calls.append(args))
+    namespace = dict(Path=Path, shutil=__import__("shutil"), desk={"current": current}, units=units,
+                     release=systemd.parent, sh=lambda *args: calls.append(args))
     for script in (release.START, release.UPGRADE):
-        assert script.index(release.RETIRE_TIMERS) < script.index("os.replace(staged, current)")
-        exec(release.RETIRE_TIMERS, namespace)
+        assert script.index(release.RETIRE_UNITS) < script.index("os.replace(staged, current)")
+        exec(release.RETIRE_UNITS, namespace)
     assert calls == [("systemctl", "disable", "--now", removed + ".timer"),
-                     ("systemctl", "stop", removed + ".service")]
+                     ("systemctl", "stop", removed + ".service"),
+                     ("systemctl", "disable", "--now", "semarb-desk.service")]
     assert {item.name for item in units.iterdir()} == {
         f"{name}.{ext}" for name in ("semarb-checkpoint", "unrelated") for ext in ("timer", "service")
     }
@@ -350,10 +357,11 @@ def test_both_activations_replace_running_and_dormant_recorders_with_one_service
     (tmp_path / 'semarb-recorder@.service').touch()
     calls = []
 
-    def sh(*args):
+    def sh(*args, **kwargs):
         calls.append(args)
         if args[1] == 'list-units':
             return 'semarb-recorder@live.service loaded active running'
+        return ''
 
     for script in (release.START, release.UPGRADE):
         assert release.START_FOLLOWERS in script
@@ -490,7 +498,7 @@ def restarted(current=(), decide=None, edited=None):
 
 def test_an_upgrade_restarts_only_the_units_whose_release_inputs_changed():
     assert restarted() == set()
-    assert restarted(["decide"]) == {"semarb-desk.service"}
+    assert restarted(["decide"]) == {"semarb-desk@.service"}
     assert restarted(["catalog"]) == {"semarb-catalog.service"}
     assert restarted(["capture"]) == CAPTURE_BINARY
     assert restarted(["start_capture.py"]) == {"semarb-capture.service"}
@@ -500,7 +508,7 @@ def test_an_upgrade_restarts_only_the_units_whose_release_inputs_changed():
     assert restarted(["handoff.py"]) == set()
     # Every release binary finds rows/sources beside itself (codec terms.rs).
     assert restarted(["rows/sources/kalshi.json"]) == CAPTURE_BINARY | {
-        "semarb-catalog.service", "semarb-order-audit.service", "semarb-desk.service"}
+        "semarb-catalog.service", "semarb-order-audit.service", "semarb-desk@.service"}
     assert restarted(edited="semarb-catalog.service") == {"semarb-catalog.service"}
     assert restarted(edited="semarb-checkpoint.timer") == {"semarb-checkpoint.timer"}
     # `release.py desk` already moved decide to this build: the upgrade leaves it running.
@@ -529,7 +537,7 @@ def test_a_fresh_tape_restarts_every_follower_and_an_upgrade_only_those_chosen(t
         return [call for call in calls if call[1] == "restart"]
 
     everything = run(None)
-    assert len(everything) == 1 and "semarb-catalog" in everything[0] and "semarb-desk" in everything[0]
+    assert len(everything) == 1 and "semarb-catalog" in everything[0] and "semarb-desk@a" in everything[0]
     assert run({"semarb-catalog.service"}) == [("systemctl", "restart", "semarb-catalog")]
     assert run(set()) == []
     assert "restart = None" in release.START and "restart = units_to_restart(" in release.UPGRADE
@@ -560,4 +568,4 @@ def test_every_unit_the_host_places_is_one_the_release_ships():
 
 
 def test_decide_states_its_stage_timings_from_its_own_unit():
-    assert "Environment=SEMARB_DESK_PROFILE=1" in (ROOT / "deploy/systemd/semarb-desk.service").read_text()
+    assert "Environment=SEMARB_DESK_PROFILE=1" in (ROOT / "deploy/systemd/semarb-desk@.service").read_text()
