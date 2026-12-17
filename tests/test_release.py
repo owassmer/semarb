@@ -545,11 +545,20 @@ def test_a_fresh_tape_restarts_every_follower_and_an_upgrade_only_those_chosen(t
         "sh('systemctl', 'restart', 'semarb-capture')")
 
 
-def test_capture_never_starts_without_the_keys_it_binds_in_a_tmpfs():
+def test_capture_starts_after_its_keys_and_never_restarts_with_them():
     capture = (ROOT / "deploy/systemd/semarb-capture.service").read_text().splitlines()
     secrets = (ROOT / "deploy/systemd/semarb-secrets.service").read_text().splitlines()
-    assert "Requires=semarb-secrets.service" in capture
+    # Started at a boot or with capture, ordered first, so the tmpfs file exists before capture reads it.
+    assert "Wants=network-online.target semarb-secrets.service" in capture
     assert "After=network-online.target semarb-secrets.service" in capture
+    # Requires=, BindsTo= and PartOf= carry a stop or restart of the keys' unit to capture: a refetch
+    # (a changed fetch_secrets.py, or by hand) would take the market feeds down with it.
+    for line in capture:
+        key, _, units = line.partition("=")
+        if key.strip() in ("Requires", "BindsTo", "PartOf", "Requisite"):
+            assert "semarb-secrets" not in units, line
+    assert not any(line.startswith(("PropagatesStopTo=", "PropagatesReloadTo=", "ReloadPropagatedFrom="))
+                   for line in secrets)
     assert any("--bindings /run/semarb/secrets.json" in line for line in capture)
     assert "Type=oneshot" in secrets and "Before=semarb-capture.service" in secrets
     assert "ExecStart=/usr/bin/python3 -IS /opt/semarb/current/fetch_secrets.py" in secrets
