@@ -104,7 +104,12 @@ const FIRST_DEPTH: usize = 8;
 // classified(measured_machine): segment files a kind may have: 16 TiB of levels and 2^32 slots (the slot number's width), past any machine's memory, so the machine is the bound
 const SEGMENTS: usize = 1 << 16;
 // classified(estimated_band): entries the change feed holds: about 20 s of the 50,000 changes a second a live tape's opening walk makes, 128 MiB of shared memory
+// classified(measured_machine): default change-feed entries for compact tests and local feeds (~1M entries)
 pub(super) const CHANGES: usize = 1 << 20;
+// classified(measured_machine): production live change-feed entries (~2M entries, ~58 s at 36k/s)
+pub const LIVE_CHANGES: usize = 1 << 21;
+// classified(measured_machine): production live depth-image arena pages (32M * 256 B = 8 GiB, ~63 s at 534k pages/s)
+pub const LIVE_IMAGE_PAGES: usize = 1 << 25;
 
 // classified(wire_fact): flag bit, the book is retired, halted or ended
 /// There is no book: the socket no longer holds it, its listing ended, or its venue halted it.
@@ -380,6 +385,27 @@ impl Cells {
     /// retained changes. Whole receipts must fit even on a small feed.
     pub fn with_change_capacity(path: &Path, run: u64, entries: usize) -> io::Result<Self> {
         let changes = ChangesWriter::create(&path.with_extension("changes"), entries, run)?;
+        Self::create_with_changes(path, run, changes)
+    }
+
+    /// Size a live recording with explicit entry and 256-byte depth-image page capacities so
+    /// full L2 books (which average ~15 pages/entry) do not lap the image arena in seconds.
+    pub fn with_change_geometry(
+        path: &Path,
+        run: u64,
+        entries: usize,
+        image_pages: usize,
+    ) -> io::Result<Self> {
+        let changes = ChangesWriter::create_with_image_pages(
+            &path.with_extension("changes"),
+            entries,
+            image_pages,
+            run,
+        )?;
+        Self::create_with_changes(path, run, changes)
+    }
+
+    fn create_with_changes(path: &Path, run: u64, changes: ChangesWriter) -> io::Result<Self> {
         let (staged, file, header) = fresh_mapping(path, B_HEADER)?;
         header.atomic_u64(B_RUN).store(run, Ordering::Relaxed);
         header.atomic_u64(B_SLOTS).store(0, Ordering::Relaxed);

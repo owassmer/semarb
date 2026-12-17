@@ -974,11 +974,44 @@ pub(crate) struct Shared {
     parent_outcomes: Arc<Mutex<Option<mpsc::Receiver<ParentNotification>>>>,
 }
 
+/// Select live change-feed `(entries, image_pages)` from the operator-declared memory-ring
+/// budget (`bus.bytes`). Full L2 books average ~15 × 256-byte image pages per entry on live
+/// venues, so deployments with a `>= 1 GiB` bus allocate an image arena sized to `2 * bus.bytes`
+/// (clamped to `[2 GiB, 16 GiB]`, giving `8 GiB` / ~63 s on a 4 GiB bus) while compact test
+/// rings keep `Cells::create`'s small default geometry.
+fn change_geometry_for_bus(bus: Option<&Bus>) -> Option<(usize, usize)> {
+    // classified(measured_machine): 1 GiB threshold separating production SHM buses from small test rings
+    const PRODUCTION_BUS_MIN_BYTES: u64 = 1 << 30;
+    // classified(wire_fact): each depth-image arena page is 256 bytes (tape::shm::changes::images::PAGE)
+    const IMAGE_PAGE_BYTES: u64 = 256;
+    // classified(measured_machine): 2 GiB floor (8M pages) for >=1 GiB buses
+    const MIN_LIVE_IMAGE_PAGES: usize = 1 << 23;
+    // classified(measured_machine): 16 GiB ceiling (64M pages) so one arena stays bounded on tmpfs
+    const MAX_LIVE_IMAGE_PAGES: usize = 1 << 26;
+    let bus = bus.filter(|b| b.bytes >= PRODUCTION_BUS_MIN_BYTES)?;
+    let raw_pages = match bus.bytes.checked_mul(2) {
+        Some(bytes) => match usize::try_from(bytes / IMAGE_PAGE_BYTES) {
+            Ok(pages) => pages,
+            Err(_) => MAX_LIVE_IMAGE_PAGES,
+        },
+        None => MAX_LIVE_IMAGE_PAGES,
+    };
+    let target_pages = match raw_pages.checked_next_power_of_two() {
+        Some(pages) => pages.clamp(MIN_LIVE_IMAGE_PAGES, MAX_LIVE_IMAGE_PAGES),
+        None => MAX_LIVE_IMAGE_PAGES,
+    };
+    Some((tape::shm::cells::LIVE_CHANGES, target_pages))
+}
+
 impl Shared {
     /// A run's: its market cells where `bus` puts them, and one guard book.
     pub(crate) fn create(dir: &Path, bus: Option<&Bus>, run_id: u64) -> Result<Shared, String> {
         let path = cells_path(dir, bus);
-        let cells = Cells::create(&path, run_id).map_err(|err| format!("create cells {}: {err}", path.display()))?;
+        let cells = match change_geometry_for_bus(bus) {
+            Some((entries, image_pages)) => Cells::with_change_geometry(&path, run_id, entries, image_pages),
+            None => Cells::create(&path, run_id),
+        }
+        .map_err(|err| format!("create cells {}: {err}", path.display()))?;
         let (guards, breaches) = GuardBook::new();
         let (contingent, parent_outcomes) = ContingentBook::new();
         Ok(Shared {
@@ -2212,5 +2245,22 @@ mod tests {
             answering.join().expect("the fold's answer");
             assert_eq!(result, Ok(cut), "the lane need only hold the last published step");
         });
+    }
+
+    #[test]
+    fn change_geometry_scales_with_production_bus_budget_and_keeps_test_rings_compact() {
+        let small = Bus { ring: PathBuf::from("/tmp/test.ring"), bytes: 16 << 20 };
+        assert_eq!(change_geometry_for_bus(None), None);
+        assert_eq!(change_geometry_for_bus(Some(&small)), None);
+        let prod_4g = Bus { ring: PathBuf::from("/dev/shm/prod.ring"), bytes: 4 << 30 };
+        assert_eq!(
+            change_geometry_for_bus(Some(&prod_4g)),
+            Some((tape::shm::cells::LIVE_CHANGES, tape::shm::cells::LIVE_IMAGE_PAGES))
+        );
+        let prod_1g = Bus { ring: PathBuf::from("/dev/shm/prod1g.ring"), bytes: 1 << 30 };
+        assert_eq!(
+            change_geometry_for_bus(Some(&prod_1g)),
+            Some((tape::shm::cells::LIVE_CHANGES, 1 << 23))
+        );
     }
 }

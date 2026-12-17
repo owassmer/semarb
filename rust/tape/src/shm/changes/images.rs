@@ -27,15 +27,15 @@ const WORDS: usize = 32;
 const DATA: usize = WORDS - 1;
 const PAGE: usize = WORDS * size_of::<u64>();
 
-fn pages(entries: usize) -> usize {
+pub(super) fn default_pages(entries: usize) -> usize {
     // The cold decoder sizes its entry ring for a particular drain. Even
     // one entry can name a full ladder from a maximum-sized envelope.
     entries.max(crate::record::MAX_ENVELOPE_BYTES / PAGE)
 }
 
-pub(super) fn length(entries: usize) -> Option<usize> {
+pub(super) fn length(entries: usize, image_pages: usize) -> Option<usize> {
     let end = HEADER.checked_add(entries.checked_mul(ENTRY)?)?;
-    end.checked_add(pages(entries).checked_mul(PAGE)?)
+    end.checked_add(image_pages.checked_mul(PAGE)?)
 }
 // classified(wire_fact): slot, sequence, exchange sequence, receipt, epoch, clocks, stream, scales and side lengths.
 const METADATA: usize = 11;
@@ -216,7 +216,7 @@ impl Images {
         if self.spans.is_empty() {
             return Ok(None);
         }
-        let arena = Arena::new(&writer.map.0, writer.mask);
+        let arena = Arena::new(&writer.map.0, writer.mask, writer.image_mask);
         let count = self
             .spans
             .iter()
@@ -277,12 +277,12 @@ struct Arena<'a> {
 }
 
 impl<'a> Arena<'a> {
-    fn new(map: &'a Map, mask: u64) -> Self {
+    fn new(map: &'a Map, mask: u64, image_mask: u64) -> Self {
         let entries = usize::try_from(mask + 1).expect("a mapped feed fits memory");
         Self {
             map,
             base: HEADER + entries * ENTRY,
-            mask: to_u64(pages(entries)) - 1,
+            mask: image_mask,
         }
     }
 
@@ -372,7 +372,7 @@ impl ChangesReader {
         let image = taken
             .image
             .ok_or_else(|| invalid("publication without its image"))?;
-        let arena = Arena::new(&self.map, self.mask);
+        let arena = Arena::new(&self.map, self.mask, self.image_mask);
         let words = usize::try_from(image.words).map_err(|_| invalid("depth image length"))?;
         if words == 0 || to_u64(words.div_ceil(DATA)) > arena.mask + 1 {
             return Err(invalid("invalid market depth length"));
@@ -500,7 +500,7 @@ mod tests {
         // A small arena backed by the same mapping and page protocol.
         let arena = || Arena {
             mask: 3,
-            ..Arena::new(map, writer.mask)
+            ..Arena::new(map, writer.mask, writer.image_mask)
         };
         let a = arena();
         assert_eq!(a.reserve(3).unwrap(), 0);
@@ -550,6 +550,77 @@ mod tests {
             end: 10,
         });
         assert_eq!(a.advance(), 10);
+        std::fs::remove_file(feed).unwrap();
+    }
+
+    #[test]
+    fn expanded_image_arena_retains_multi_page_books_and_rejects_corrupt_header_pages() {
+        let feed = std::env::temp_dir().join(format!("semarb-depth-expanded-{}", std::process::id()));
+        // 8 entries with 4x expanded depth-image arena (256 pages vs default 64 pages).
+        let default_pages = default_pages(8);
+        let expanded_pages = default_pages * 4;
+        // Adversarial: non-power-of-two or undersized image_pages rejected.
+        assert!(ChangesWriter::create_with_image_pages(&feed, 8, default_pages / 2, 1).is_err());
+        assert!(ChangesWriter::create_with_image_pages(&feed, 8, expanded_pages + 1, 1).is_err());
+
+        let writer = ChangesWriter::create_with_image_pages(&feed, 8, expanded_pages, 91).unwrap();
+        let mut reader = ChangesReader::open_oldest(&feed).unwrap();
+        // Publish 8 multi-page books totaling > default_pages pages so default 1:1 sizing would
+        // have overwritten the earliest book images before the entry ring wrapped.
+        let levels_per_side = (default_pages / 8) * DATA / 2 + 40;
+        let bids: Vec<(i64, i64)> = (0..levels_per_side)
+            .map(|i| {
+                let n = i64::try_from(i).expect("level index fits i64");
+                (100_000 - n, 10 + n)
+            })
+            .collect();
+        let asks: Vec<(i64, i64)> = (0..levels_per_side)
+            .map(|i| {
+                let n = i64::try_from(i).expect("level index fits i64");
+                (100_001 + n, 20 + n)
+            })
+            .collect();
+        for idx in 0..8u64 {
+            let book = CellBook {
+                book_sequence: idx + 1,
+                receipt: idx + 1,
+                epoch: 1,
+                wall_ns: 1000 + idx,
+                monotonic_ns: 2000 + idx,
+                stream_id: 7,
+                bid_scales: (2, 0),
+                ask_scales: (2, 0),
+                flags: 0,
+                bids: &bids,
+                asks: &asks,
+            };
+            let made = Made {
+                receipt: idx + 1,
+                stream_id: 7,
+                wall_ns: 1000 + idx,
+                monotonic_ns: 2000 + idx,
+            };
+            let slot = u32::try_from(idx).expect("slot fits u32");
+            writer.publish_book(made, slot, idx + 1, &book).unwrap();
+        }
+        let mut read = CellRead::default();
+        let mut taken = Vec::new();
+        for idx in 0..8u64 {
+            assert!(reader.next(&mut taken).unwrap(), "expected retained entry {idx}");
+            assert_eq!(taken.len(), 1);
+            reader.book_image(&taken[0], &mut read).expect("expanded image arena retains all 8 multi-page books");
+            assert_eq!(read.receipt, idx + 1);
+            assert_eq!(read.bids.len(), levels_per_side);
+            assert_eq!(read.asks.len(), levels_per_side);
+        }
+
+        // Adversarial: corrupting H_IMAGE_PAGES in the header causes ChangesReader::open to fail closed.
+        writer.map.0.atomic_u64(super::super::H_IMAGE_PAGES).store(to_u64(default_pages), Ordering::Release);
+        assert!(ChangesReader::open(&feed).is_err());
+        writer.map.0.atomic_u64(super::super::H_IMAGE_PAGES).store(to_u64(expanded_pages + 1), Ordering::Release);
+        assert!(ChangesReader::open(&feed).is_err());
+        drop(reader);
+        drop(writer);
         std::fs::remove_file(feed).unwrap();
     }
 }

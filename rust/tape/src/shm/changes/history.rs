@@ -418,6 +418,7 @@ impl ChangesWriter {
             map: Map::of(&file, map.len, true)?,
             _file: file,
             mask: self.mask,
+            image_mask: self.image_mask,
             run,
             next: 0,
         };
@@ -927,8 +928,11 @@ impl Journal {
     /// Read the exact run starting at a cited change position. This is
     /// archival evidence only, never authority for a live reader cursor.
     pub fn recorded(&mut self, at: u64, batch: &mut Ordered) -> io::Result<()> {
-        let bytes = super::images::length(crate::shm::cells::CHANGES)
-            .ok_or_else(|| invalid("market history capacity"))?;
+        let bytes = super::images::length(
+            crate::shm::cells::LIVE_CHANGES,
+            crate::shm::cells::LIVE_IMAGE_PAGES,
+        )
+        .ok_or_else(|| invalid("market history capacity"))?;
         self.block(at, None, bytes)?;
         self.publication(at, batch)
     }

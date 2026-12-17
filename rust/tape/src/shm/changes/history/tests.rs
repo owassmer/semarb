@@ -415,7 +415,7 @@ fn released_history_is_refused_while_every_held_position_still_reads_exactly() {
     let ring = tape.ring();
     let writer = ChangesWriter::create(&ring, 64, 33).unwrap();
     let file = writer._file.try_clone().unwrap();
-    let mut reader = ChangesReader { map: Map::of(&file, writer.map.0.len, true).unwrap(), _file: file, mask: writer.mask, run: 33, next: 0 };
+    let mut reader = ChangesReader { map: Map::of(&file, writer.map.0.len, true).unwrap(), _file: file, mask: writer.mask, image_mask: writer.image_mask, run: 33, next: 0 };
     let mut blocks = Blocks::new(&tape.0, 33).unwrap();
     // Release everything outside the holds, as soon as possible.
     (blocks.retain, blocks.step) = (0, 0);
@@ -513,7 +513,7 @@ fn the_window_keeps_recent_history_without_any_holder() {
     let ring = tape.ring();
     let writer = ChangesWriter::create(&ring, 64, 34).unwrap();
     let file = writer._file.try_clone().unwrap();
-    let mut reader = ChangesReader { map: Map::of(&file, writer.map.0.len, true).unwrap(), _file: file, mask: writer.mask, run: 34, next: 0 };
+    let mut reader = ChangesReader { map: Map::of(&file, writer.map.0.len, true).unwrap(), _file: file, mask: writer.mask, image_mask: writer.image_mask, run: 34, next: 0 };
     let mut blocks = Blocks::new(&tape.0, 34).unwrap();
     let mut sizes = Vec::new();
     for i in 0..10 {

@@ -49,6 +49,8 @@ const H_RESERVED: usize = 24;
 const H_WAKE: usize = 32;
 // classified(wire_fact): header word offset of the position every run below which is whole
 const H_COMMITTED: usize = 40;
+// classified(wire_fact): header word offset of the power-of-two depth-image page capacity (0 = legacy default_pages(capacity))
+const H_IMAGE_PAGES: usize = 48;
 // classified(wire_fact): the header's length in bytes, one page
 const HEADER: usize = 4096;
 // classified(wire_fact): an entry's length in bytes, two cache lines
@@ -333,16 +335,35 @@ pub struct ChangesWriter {
     map: Shared,
     _file: File,
     mask: u64,
+    image_mask: u64,
 }
 
 impl ChangesWriter {
     /// A new change feed at `path` holding the newest `capacity` entries (a power of two), for the
     /// writer's run `run`. The file is sparse: an entry takes memory once it is written.
     pub fn create(path: &Path, capacity: usize, run: u64) -> io::Result<Self> {
+        Self::create_with_image_pages(path, capacity, images::default_pages(capacity), run)
+    }
+
+    /// A new change feed at `path` with explicit power-of-two `capacity` entries and
+    /// `image_pages` 256-byte depth-image pages (`image_pages >= default_pages(capacity)`).
+    /// Full L2 ladders average ~15 pages/entry on live feeds, so production deployments size
+    /// `image_pages` proportionally above `capacity` to prevent multi-second image-arena wraps.
+    pub fn create_with_image_pages(
+        path: &Path,
+        capacity: usize,
+        image_pages: usize,
+        run: u64,
+    ) -> io::Result<Self> {
         if !capacity.is_power_of_two() {
             return Err(invalid("a change feed holds a power of two of entries"));
         }
-        let len = images::length(capacity)
+        if !image_pages.is_power_of_two() || image_pages < images::default_pages(capacity) {
+            return Err(invalid(
+                "a change feed holds a power of two of depth-image pages at least its default",
+            ));
+        }
+        let len = images::length(capacity, image_pages)
             .ok_or_else(|| invalid("a change feed larger than memory"))?;
         // Never truncate a mapping under a running reader. Prepare the fresh
         // ring on its own inode and retire the old run through its header.
@@ -352,6 +373,7 @@ impl ChangesWriter {
         let map = Map::of(&file, len, true)?;
         map.atomic_u64(H_RUN).store(run, Ordering::Relaxed);
         map.atomic_u64(H_CAPACITY).store(to_u64(capacity), Ordering::Relaxed);
+        map.atomic_u64(H_IMAGE_PAGES).store(to_u64(image_pages), Ordering::Relaxed);
         map.atomic_u64(H_RESERVED).store(0, Ordering::Relaxed);
         map.atomic_u64(H_COMMITTED).store(0, Ordering::Relaxed);
         map.atomic_u64(H_MAGIC).store(MAGIC, Ordering::Release);
@@ -375,6 +397,7 @@ impl ChangesWriter {
             map: Shared(map),
             _file: file,
             mask: to_u64(capacity) - 1,
+            image_mask: to_u64(image_pages) - 1,
         })
     }
 
@@ -503,6 +526,7 @@ pub struct ChangesReader {
     map: Map,
     _file: File,
     mask: u64,
+    image_mask: u64,
     run: u64,
     next: u64,
 }
@@ -518,7 +542,7 @@ enum At {
 }
 
 impl ChangesReader {
-    fn map_file(path: &Path) -> io::Result<(Map, File, u64, u64, u64)> {
+    fn map_file(path: &Path) -> io::Result<(Map, File, u64, u64, u64, u64)> {
         let file = File::open(path)?;
         let len = usize::try_from(file.metadata()?.len()).map_err(|_| invalid("change feed size"))?;
         let map = Map::of(&file, len, false)?;
@@ -526,28 +550,41 @@ impl ChangesReader {
             return Err(invalid("not a change feed"));
         }
         let capacity = map.atomic_u64(H_CAPACITY).load(Ordering::Relaxed);
-        let expected = match usize::try_from(capacity) {
-            Ok(entries) => images::length(entries),
-            Err(_) => None,
+        let raw_pages = map.atomic_u64(H_IMAGE_PAGES).load(Ordering::Relaxed);
+        let entries = usize::try_from(capacity)
+            .map_err(|_| invalid("the change feed's size is not its header's"))?;
+        if !entries.is_power_of_two() {
+            return Err(invalid("the change feed's size is not its header's"));
+        }
+        let default_pages = images::default_pages(entries);
+        let image_pages = if raw_pages == 0 {
+            default_pages
+        } else {
+            let pages = usize::try_from(raw_pages)
+                .map_err(|_| invalid("the change feed's image arena size is invalid"))?;
+            if !pages.is_power_of_two() || pages < default_pages {
+                return Err(invalid("the change feed's image arena size is invalid"));
+            }
+            pages
         };
-        if !capacity.is_power_of_two() || expected != Some(len) {
+        if images::length(entries, image_pages) != Some(len) {
             return Err(invalid("the change feed's size is not its header's"));
         }
         let run = map.atomic_u64(H_RUN).load(Ordering::Relaxed);
         let reserved = map.atomic_u64(H_RESERVED).load(Ordering::Acquire);
-        Ok((map, file, capacity - 1, run, reserved))
+        Ok((map, file, capacity - 1, to_u64(image_pages) - 1, run, reserved))
     }
 
     /// Map the change feed at `path`, to read the runs published from now on.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let (map, file, mask, run, reserved) = Self::map_file(path)?;
-        Ok(Self { map, _file: file, mask, run, next: reserved })
+        let (map, file, mask, image_mask, run, reserved) = Self::map_file(path)?;
+        Ok(Self { map, _file: file, mask, image_mask, run, next: reserved })
     }
 
     /// Map the change feed at `path`, to read from the oldest whole run it still holds.
     pub fn open_oldest(path: &Path) -> io::Result<Self> {
-        let (map, file, mask, run, reserved) = Self::map_file(path)?;
-        let mut reader = Self { map, _file: file, mask, run, next: 0 };
+        let (map, file, mask, image_mask, run, reserved) = Self::map_file(path)?;
+        let mut reader = Self { map, _file: file, mask, image_mask, run, next: 0 };
         reader.next = reader.oldest(reserved);
         reader.skip_to_run_start();
         Ok(reader)
