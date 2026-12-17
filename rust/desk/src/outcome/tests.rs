@@ -974,7 +974,7 @@ pub(super) mod decision {
     fn withdrawn_last_order_keeps_the_settlement_comparison_and_rejects_conflict() {
         let (mut scoped, bankroll, leg) = one_take(10);
         let settlement = |probability: Q| Law::World {
-            at: vec![(leg.origin.clone(), leg.listing.clone(), Resolution::Determined(Q::one()))],
+            at: std::sync::Arc::from([(leg.origin.clone(), leg.listing.clone(), Resolution::Determined(Q::one()))]),
             lower: probability.clone(),
             upper: probability,
         };
@@ -1097,7 +1097,7 @@ pub(super) mod decision {
             &SleeveLedger::new(), None, None, Some(signal.clone()), false,
         );
         let invalid = CredalSet { laws: vec![Law::World {
-            at: Vec::new(), lower: Q::one(), upper: Q::zero(),
+            at: std::sync::Arc::from([]), lower: Q::one(), upper: Q::zero(),
         }] };
         let interrupted = price(&invalid).unwrap();
         assert!(interrupted.decision.timed_out);
@@ -1287,7 +1287,7 @@ pub(super) mod decision {
             let credal = CredalSet {
                 laws: vec![
                     Law::World {
-                        at: vec![("kalshi".into(), key.clone(), Resolution::Determined(Q::one()))],
+                        at: std::sync::Arc::from([("kalshi".into(), key.clone(), Resolution::Determined(Q::one()))]),
                         lower: q(35, 100),
                         upper: q(55, 100),
                     },
@@ -1678,7 +1678,7 @@ pub(super) mod decision {
             laws: vec![
                 // Exact equality P(YES) == 1/3 (impossible on decimal 1e6 grid -> triggers exact local simplex!).
                 Law::World {
-                    at: vec![("kalshi".into(), key, Resolution::Determined(Q::one()))],
+                    at: std::sync::Arc::from([("kalshi".into(), key, Resolution::Determined(Q::one()))]),
                     lower: q(1, 3),
                     upper: q(1, 3),
                 },
@@ -2009,11 +2009,11 @@ pub(super) mod decision {
         // Shared leg L0 has P(L0 = Yes) <= 0.10, forcing P(COMBO-A = Yes) <= 0.10 and P(COMBO-B = Yes) <= 0.10.
         let ten_pct = Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(10).unwrap());
         credal.laws.push(Law::World {
-            at: vec![(
+            at: std::sync::Arc::from([(
                 "kalshi".into(),
                 make_key("LEG-0"),
                 Resolution::Determined(Q::one()),
-            )],
+            )]),
             lower: Q::zero(),
             upper: ten_pct,
         });
@@ -2056,7 +2056,7 @@ pub(super) mod decision {
             allowed_misses: 1,
         }] };
         let observe = |name| Law::World {
-            at: vec![("kalshi".into(), make_key(name), Resolution::Determined(Q::one()))],
+            at: std::sync::Arc::from([("kalshi".into(), make_key(name), Resolution::Determined(Q::one()))]),
             lower: Q::zero(),
             upper: q(1, 2),
         };
@@ -2074,11 +2074,11 @@ pub(super) mod decision {
         // Adversarial: asserting P(COMBO-A = Yes) >= 0.25 while P(LEG-0 = Yes) <= 0.10 MUST be refused as infeasible.
         let mut incompatible = credal.clone();
         incompatible.laws.push(Law::World {
-            at: vec![(
+            at: std::sync::Arc::from([(
                 "kalshi".into(),
                 make_key("COMBO-A"),
                 Resolution::Determined(Q::one()),
-            )],
+            )]),
             lower: Q::from_u64_ratio(Sign::Pos, 25, PosMag::from_u64(100).unwrap()),
             upper: Q::one(),
         });
@@ -2209,10 +2209,10 @@ pub(super) mod decision {
         // Adversarial: forcing P(EXCL-A=Yes & EXCL-B=Yes) >= 1/4 contradicts P(not both Yes) >= 9/10.
         let mut bad = credal.clone();
         bad.laws.push(Law::World {
-            at: vec![
+            at: std::sync::Arc::from([
                 ("kalshi".into(), make_key("EXCL-A"), Resolution::Determined(Q::one())),
                 ("kalshi".into(), make_key("EXCL-B"), Resolution::Determined(Q::one())),
-            ],
+            ]),
             lower: Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(4).unwrap()),
             upper: Q::one(),
         });

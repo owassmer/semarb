@@ -1353,7 +1353,9 @@ struct Scored {
     binding: Binding,
     reserve: Q,
     contact: Option<Q>,
-    left: Option<Q>,
+    lefts: Vec<Q>,
+    same_asset: bool,
+    winner_programs: Vec<usize>,
     winner: Option<Horizon>,
 }
 
@@ -1369,15 +1371,35 @@ impl PartialEq for Binding {
 }
 
 impl Scored {
-    // For a single paying program, shortening its remaining time only
-    // removes choices. The objective of each surviving horizon is unchanged.
-    // Payout release time is not in the objective and is always refreshed.
-    fn retains(&self, rate: &QuoteRate, left: &Q) -> bool {
-        self.rates.as_slice() == std::slice::from_ref(rate)
-            && self.left.as_ref().is_some_and(|prior| prior.compare(left) != Cmp::Less)
-            && self.winner.as_ref().is_none_or(|best| {
-                best.seconds.compare(left) != Cmp::Greater && best.clears(rate, left)
-            })
+    // When all active programs pay the same asset and every remaining time only
+    // shortens (with identical rates, profile, contact and reserve), every octave's
+    // qualifying subset can only shrink, so no octave's objective can increase.
+    // Retaining the exact prior winning subset therefore preserves the global winner
+    // and tie-breaking identically; payout release is always refreshed.
+    fn retains(&self, rates: &[QuoteRate], active: &[(&Program, Q, Q, Option<Q>)]) -> bool {
+        if !self.same_asset
+            || self.rates.as_slice() != rates
+            || self.lefts.len() != active.len()
+        {
+            return false;
+        }
+        if !self
+            .lefts
+            .iter()
+            .zip(active)
+            .all(|(prior, (_, _, left, _))| prior.compare(left) != Cmp::Less)
+        {
+            return false;
+        }
+        match &self.winner {
+            None => true,
+            Some(best) => self.winner_programs.iter().all(|&i| {
+                active.get(i).is_some_and(|(program, rate, left, _)| {
+                    best.seconds.compare(left) != Cmp::Greater
+                        && clears_minimum(rate, &best.lower, left, &program.minimum_payout)
+                })
+            }),
+        }
     }
 }
 
@@ -1409,10 +1431,7 @@ fn clears_minimum(rate: &Q, accrued: &Q, left: &Q, minimum: &Q) -> bool {
 }
 
 impl Horizon {
-    fn clears(&self, rate: &QuoteRate, left: &Q) -> bool {
-        clears_minimum(&rate.rate, &self.lower, left, &rate.program.minimum_payout)
-    }
-
+    #[cfg(test)]
     fn compare(&self, other: &Self, reserve: &Q) -> Cmp {
         Self::compare_parts(
             &self.rate,
@@ -2293,7 +2312,7 @@ impl Rewards {
         }
         struct Display<'a> {
             book: &'a view::SocketBook,
-            levels: std::sync::Arc<(view::Ladder, view::Ladder)>,
+            levels: std::cell::OnceCell<std::sync::Arc<(view::Ladder, view::Ladder)>>,
             walks: BTreeMap<Key, (PosQ, QuotedSide, QuotedSide)>,
         }
         let jobs = index.jobs(self, scoped, admission);
@@ -2382,7 +2401,7 @@ impl Rewards {
                     let display = displays.entry((&leg.origin, &leg.listing)).or_insert_with(|| {
                         let name = (leg.origin.clone(), leg.listing.clone());
                         snapshot.index.cell(&name).and_then(|cell| cell.book.as_ref()).map(|book| Display {
-                            levels: std::sync::Arc::new((book.bids.clone(), book.asks.clone())),
+                            levels: std::cell::OnceCell::new(),
                             book,
                             walks: BTreeMap::new(),
                         })
@@ -2399,9 +2418,23 @@ impl Rewards {
                     };
                     let tick = venue.terms().price_tick.clone();
                     let order = OrderRef::of(leg);
-                    let previous = prior.get(&(order.origin.clone(), order.listing.clone()))
-                        .and_then(|rows| rows.iter().find(|old| old.order == order
-                            && old.tick == tick && old.levels == *levels));
+                    let previous = prior
+                        .get(order.origin.as_str())
+                        .and_then(|by_listing| by_listing.get(&order.listing))
+                        .and_then(|rows| {
+                            rows.iter().find(|old| {
+                                old.order == order
+                                    && old.tick == tick
+                                    && old.levels.0 == book.bids
+                                    && old.levels.1 == book.asks
+                            })
+                        });
+                    let levels = match previous {
+                        Some(old) => Arc::clone(&old.levels),
+                        None => Arc::clone(
+                            levels.get_or_init(|| Arc::new((book.bids.clone(), book.asks.clone()))),
+                        ),
+                    };
                     let mut rates = Vec::new();
                     let spread = spread_tier(
                         book.bids.first().as_ref().map(|l| &l.price),
@@ -2503,21 +2536,33 @@ impl Rewards {
                         .get(leg.origin.as_str())
                         .is_some_and(|same| same[buy_idx][tail_idx][spread_idx]);
                     let contact = contact_of(leg, menu.at);
-                    let single = match active.as_slice() {
-                        [(_, _, left, credited)] => Some((left, credited)),
-                        _ => None,
-                    };
-                    let retained = single.and_then(|(left, credited)| {
-                        previous.filter(|old| same_profile && old.contact == contact
-                            && old.reserve == reserve && old.retains(&rates[0], left))
-                            .map(|old| old.winner.clone().map(|mut winner| {
-                                winner.release.clone_from(credited);
+                    let same_asset = active
+                        .iter()
+                        .all(|(p, ..)| p.asset == active[0].0.asset);
+                    let retained = previous
+                        .filter(|old| {
+                            same_profile
+                                && old.contact == contact
+                                && old.reserve == reserve
+                                && old.retains(&rates, &active)
+                        })
+                        .map(|old| {
+                            let winner = old.winner.clone().map(|mut winner| {
+                                let mut release: Option<Q> = Some(Q::zero());
+                                for &i in &old.winner_programs {
+                                    release = match (release, &active[i].3) {
+                                        (Some(a), Some(b)) => Some(a.max(b)),
+                                        (None, _) | (_, None) => None,
+                                    };
+                                }
+                                winner.release = release;
                                 winner
-                            }))
-                    });
-                    let best = if let Some(best) = retained {
+                            });
+                            (winner, old.winner_programs.clone())
+                        });
+                    let (best, winner_programs) = if let Some(retained) = retained {
                         scoring.retained += 1;
-                        best
+                        retained
                     } else {
                         scoring.searches += 1;
                         let curve = &profiles
@@ -2525,10 +2570,10 @@ impl Rewards {
                             .ok_or("reward origin missing precomputed confidence curve")?
                             [buy_idx][tail_idx][spread_idx];
                         let mut best: Option<Horizon> = None;
+                        let mut winner_programs: Vec<usize> = Vec::new();
                         if let [(program, rate, left, credited)] = active.as_slice() {
-                            // Single-program fast path (99.9% of quotes): compare horizons by
-                            // borrowed references without cloning multi-thousand-digit `rate` or
-                            // calling `Q::zero().add(rate)` on every octave.
+                            // Single-program fast path: compare horizons by borrowed references
+                            // without cloning multi-thousand-digit `rate` or calling `Q::zero().add(rate)`.
                             let mut winner: Option<(usize, Option<Q>)> = None;
                             for (h_idx, (_, seconds, _)) in horizons.iter().enumerate() {
                                 if left.compare(seconds) == Cmp::Less {
@@ -2585,6 +2630,7 @@ impl Rewards {
                                     (Some(acc), None) => (w_adv.clone(), acc),
                                     (None, _) => (w_adv.clone(), w_def.clone()),
                                 };
+                                winner_programs.push(0);
                                 best = Some(Horizon {
                                     rate: rate.clone(),
                                     lower: w_acc,
@@ -2595,6 +2641,12 @@ impl Rewards {
                                 });
                             }
                         } else {
+                            // Multi-program fast path: memoize `(total_rate, asset_idx, release)` per
+                            // distinct qualifying subset across the 14 octaves so multi-thousand-digit
+                            // `PosQ` addition runs at most once per subset instead of once per octave.
+                            let mut subset_cache: Vec<(Vec<usize>, Q, usize, Option<Q>)> = Vec::new();
+                            let mut qual: Vec<usize> = Vec::with_capacity(active.len());
+                            let mut winner: Option<(usize, usize, Option<Q>)> = None;
                             for (h_idx, (_, seconds, _)) in horizons.iter().enumerate() {
                                 if active
                                     .iter()
@@ -2609,49 +2661,105 @@ impl Rewards {
                                 let custom_accrued;
                                 let (fill_most, accrued) = match &contact {
                                     Some(bound) if bound.compare(adverse) == Cmp::Greater => {
-                                        custom_accrued = Q::one().sub(bound).mul(retention);
-                                        (bound, &custom_accrued)
+                                        custom_accrued = Some(Q::one().sub(bound).mul(retention));
+                                        (bound, custom_accrued.as_ref().expect("custom accrued"))
                                     }
-                                    Some(_) | None => (adverse, default_accrued),
+                                    Some(_) | None => {
+                                        custom_accrued = None;
+                                        (adverse, default_accrued)
+                                    }
                                 };
-                                let mut total_rate = Q::zero();
-                                let mut asset: Option<Key> = None;
-                                let mut release: Option<Q> = Some(Q::zero());
-                                for (program, rate, left, credited) in &active {
+                                qual.clear();
+                                let mut first_asset_idx: Option<usize> = None;
+                                for (i, (program, rate, left, _)) in active.iter().enumerate() {
                                     if left.compare(seconds) == Cmp::Less {
                                         continue;
                                     }
                                     if !clears_minimum(rate, accrued, left, &program.minimum_payout) {
                                         continue;
                                     }
-                                    match &asset {
-                                        Some(a) if a != &program.asset => continue,
+                                    match first_asset_idx {
+                                        Some(first) if active[first].0.asset != program.asset => continue,
                                         Some(_) => {}
-                                        None => asset = Some(program.asset.clone()),
+                                        None => first_asset_idx = Some(i),
                                     }
-                                    total_rate = total_rate.add(rate);
-                                    release = match (release, credited) {
-                                        (Some(a), Some(b)) => Some(a.max(b)),
-                                        (None, _) | (_, None) => None,
-                                    };
+                                    qual.push(i);
                                 }
-                                let Some(asset) = asset else {
+                                let Some(asset_idx) = first_asset_idx else {
                                     continue;
                                 };
-                                let candidate = Horizon {
-                                    rate: total_rate,
-                                    lower: accrued.clone(),
-                                    seconds: seconds.clone(),
-                                    fill: fill_most.clone(),
-                                    asset,
-                                    release,
+                                let cache_idx = match subset_cache
+                                    .iter()
+                                    .position(|(k, ..)| k.as_slice() == qual.as_slice())
+                                {
+                                    Some(idx) => idx,
+                                    None => {
+                                        let mut total_rate = active[qual[0]].1.clone();
+                                        for &i in &qual[1..] {
+                                            total_rate = total_rate.add(&active[i].1);
+                                        }
+                                        let mut release: Option<Q> = Some(Q::zero());
+                                        for &i in &qual {
+                                            release = match (release, &active[i].3) {
+                                                (Some(a), Some(b)) => Some(a.max(b)),
+                                                (None, _) | (_, None) => None,
+                                            };
+                                        }
+                                        subset_cache.push((qual.clone(), total_rate, asset_idx, release));
+                                        subset_cache.len() - 1
+                                    }
                                 };
-                                if best.as_ref().is_none_or(|b| candidate.compare(b, &reserve) == Cmp::Greater) {
-                                    best = Some(candidate);
+                                let total_rate = &subset_cache[cache_idx].1;
+                                let beats = match &winner {
+                                    None => true,
+                                    Some((b_idx, b_cache, b_custom)) => {
+                                        let (b_adv, _, b_def) = &curve[*b_idx];
+                                        let b_fill = match (b_custom.is_some(), &contact) {
+                                            (true, Some(bound)) => bound,
+                                            (true, None) | (false, Some(_)) | (false, None) => b_adv,
+                                        };
+                                        let b_acc = match b_custom {
+                                            Some(acc) => acc,
+                                            None => b_def,
+                                        };
+                                        Horizon::compare_parts(
+                                            total_rate,
+                                            accrued,
+                                            seconds,
+                                            fill_most,
+                                            &subset_cache[*b_cache].1,
+                                            b_acc,
+                                            &horizons[*b_idx].1,
+                                            b_fill,
+                                            &reserve,
+                                        ) == Cmp::Greater
+                                    }
+                                };
+                                if beats {
+                                    winner = Some((h_idx, cache_idx, custom_accrued));
                                 }
                             }
+                            if let Some((w_idx, w_cache, w_custom)) = winner {
+                                let (w_adv, _, w_def) = &curve[w_idx];
+                                let (w_fill, w_acc) = match (w_custom, &contact) {
+                                    (Some(acc), Some(bound)) => (bound.clone(), acc),
+                                    (Some(acc), None) => (w_adv.clone(), acc),
+                                    (None, _) => (w_adv.clone(), w_def.clone()),
+                                };
+                                let (w_qual, w_rate, w_asset_idx, w_release) =
+                                    subset_cache.swap_remove(w_cache);
+                                winner_programs = w_qual;
+                                best = Some(Horizon {
+                                    rate: w_rate,
+                                    lower: w_acc,
+                                    seconds: horizons[w_idx].1.clone(),
+                                    fill: w_fill,
+                                    asset: active[w_asset_idx].0.asset.clone(),
+                                    release: w_release,
+                                });
+                            }
                         }
-                        best
+                        (best, winner_programs)
                     };
                     let payout = best.as_ref().map(|winner| {
                         let saved = previous.and_then(|old| old.payout.as_ref())
@@ -2662,9 +2770,10 @@ impl Rewards {
                         };
                         (winner.rate.clone(), winner.seconds.clone(), amount)
                     });
+                    let lefts = active.into_iter().map(|(_, _, left, _)| left).collect();
                     scoring.scores.push(Scored {
-                        order: order.clone(), tick, levels: levels.clone(), rates, payout: payout.clone(),
-                        binding, reserve, contact, left: single.map(|(left, _)| left.clone()), winner: best.clone(),
+                        order: order.clone(), tick, levels, rates, payout: payout.clone(),
+                        binding, reserve, contact, lefts, same_asset, winner_programs, winner: best.clone(),
                     });
                     let Some(best) = best else {
                         refuse("reward: at its bounded rate the period's end is short of the minimum payout");
@@ -2697,7 +2806,8 @@ impl Rewards {
         let results = pricing::ordered("rates", &jobs, score_batch);
         let mut laws = Vec::new();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
-        let mut next = BTreeMap::new();
+        let mut next: std::collections::HashMap<String, std::collections::HashMap<Key, Vec<Scored>>> =
+            std::collections::HashMap::with_capacity(prior.len());
         let mut visited = 0;
         let mut unchanged = 0;
         let mut searches = 0;
@@ -2713,12 +2823,25 @@ impl Rewards {
             visited += scoring.visited;
             unchanged += scoring.unchanged;
             for row in scoring.scores {
-                next.entry((row.order.origin.clone(), row.order.listing.clone()))
-                    .or_insert_with(Vec::new).push(row);
+                let by_listing = match next.get_mut(row.order.origin.as_str()) {
+                    Some(map) => map,
+                    None => next.entry(row.order.origin.clone()).or_default(),
+                };
+                match by_listing.get_mut(&row.order.listing) {
+                    Some(rows) => rows.push(row),
+                    None => {
+                        by_listing.insert(row.order.listing.clone(), vec![row]);
+                    }
+                }
             }
         }
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
-            let previous = prior.values().flatten().map(|row| row.rates.len()).sum::<usize>();
+            let previous = prior
+                .values()
+                .flat_map(|by_listing| by_listing.values())
+                .flatten()
+                .map(|row| row.rates.len())
+                .sum::<usize>();
             eprintln!("reward_rates {}", serde_json::json!({
                 "searched_horizons": searches, "retained_horizons": retained,
                 "cut": scoped.cut, "visited": visited, "invalidated": previous - unchanged,
@@ -3937,6 +4060,118 @@ mod tests {
         assert_eq!(maintained.retained_searches, 0, "own-profile change must invalidate retained horizon");
         assert!(maintained.scores == cold3.scores);
         assert_eq!(recomp.laws.len(), exp3.laws.len());
+    }
+
+    #[test]
+    fn multi_program_retention_matches_cold_and_refuses_mixed_asset_switch() {
+        use crate::outcome::{
+            menu::AdmissionDelta,
+            tests::{decision::one_quote, eth_market},
+        };
+        let (fold, listing, _, _, _, ask, bid) = eth_market();
+        let mut view = Folded { view: fold.view().clone(), market: Default::default() };
+        let (scoped, bankroll, leg) = one_quote(10);
+        let bankroll = Arc::new(bankroll);
+        let wall1 = 2 * NS_PER_SECOND;
+        view.market.snapshot(
+            &leg.origin, 1, &listing, exact::schema::BookExtent::Full,
+            &[level(bid.clone(), 1000)], &[level(ask.clone(), 1000)], None,
+            view::OriginState { epoch: 0, in_maintenance: false }, false, None, 1,
+            view::Stamp { wall_ns: wall1, monotonic_ns: wall1 }, None,
+        );
+
+        // 1. Two overlapping same-asset programs (matching PMUS daily + live pools):
+        //    both active at t=2s and t=4s -> must retain and equal cold bit-for-bit;
+        //    at t=9995s program B has only 5s left (< winning octave) -> must invalidate and match cold.
+        let mut rewards = Rewards::default();
+        let mut p1 = program(1000, q(1, 2), Q::zero(), false, None);
+        p1.market = scoped_key(listing.id());
+        p1.period = Period::Fixed {
+            start: view::terms::utc_from_wall_ns(0),
+            end: view::terms::utc_from_wall_ns(100_000 * NS_PER_SECOND),
+        };
+        let mut p2 = p1.clone();
+        p2.reward = Q::from_u64(500);
+        p2.period = Period::Fixed {
+            start: view::terms::utc_from_wall_ns(0),
+            end: view::terms::utc_from_wall_ns(10_000 * NS_PER_SECOND),
+        };
+        rewards.state((b"prog".to_vec(), b"p1".to_vec()), p1.clone());
+        rewards.state((b"prog".to_vec(), b"p2".to_vec()), p2);
+
+        let mut maintained = RewardIndex::default();
+        let edit1 = AdmissionDelta {
+            parent: None, revision: 1, len: scoped.menus.len(), changed: [0].into(),
+        };
+        let snap1 = crate::outcome::menu::PricingSnapshot::cold(
+            &view, Arc::clone(&bankroll), view::Stamp { wall_ns: wall1, monotonic_ns: wall1 },
+        ).unwrap();
+        rewards.laws(&snap1, &scoped, &Default::default(), &Q::from_u64(wall1), &edit1, &mut maintained).unwrap();
+
+        let wall2 = 4 * NS_PER_SECOND;
+        let edit2 = AdmissionDelta {
+            parent: Some(1), revision: 2, len: scoped.menus.len(), changed: Default::default(),
+        };
+        let snap2 = crate::outcome::menu::PricingSnapshot::cold(
+            &view, Arc::clone(&bankroll), view::Stamp { wall_ns: wall2, monotonic_ns: wall2 },
+        ).unwrap();
+        let (kept, kept_ref) = rewards.laws(&snap2, &scoped, &Default::default(), &Q::from_u64(wall2), &edit2, &mut maintained).unwrap();
+        let mut cold2 = RewardIndex::default();
+        let (exp2, exp2_ref) = rewards.laws(&snap2, &scoped, &Default::default(), &Q::from_u64(wall2), &edit2, &mut cold2).unwrap();
+        assert_eq!(kept_ref, exp2_ref);
+        assert!(maintained.retained_searches > 0, "multi-program same-asset quote must retain");
+        assert!(maintained.scores == cold2.scores);
+        assert_eq!(kept.laws.len(), exp2.laws.len());
+
+        // Advance near p2's end so p2 drops out of the winning horizon.
+        let wall3 = 9_995 * NS_PER_SECOND;
+        let edit3 = AdmissionDelta {
+            parent: Some(2), revision: 3, len: scoped.menus.len(), changed: Default::default(),
+        };
+        let snap3 = crate::outcome::menu::PricingSnapshot::cold(
+            &view, Arc::clone(&bankroll), view::Stamp { wall_ns: wall3, monotonic_ns: wall3 },
+        ).unwrap();
+        let (recomp, recomp_ref) = rewards.laws(&snap3, &scoped, &Default::default(), &Q::from_u64(wall3), &edit3, &mut maintained).unwrap();
+        let mut cold3 = RewardIndex::default();
+        let (exp3, exp3_ref) = rewards.laws(&snap3, &scoped, &Default::default(), &Q::from_u64(wall3), &edit3, &mut cold3).unwrap();
+        assert_eq!(recomp_ref, exp3_ref);
+        assert!(maintained.scores == cold3.scores);
+        assert_eq!(recomp.laws.len(), exp3.laws.len());
+
+        // 2. Adversarial control: two programs paying DIFFERENT assets where the earlier-ordered
+        //    asset expires first, revealing a larger-payout second asset at long octaves.
+        //    `same_asset == false` must disable retention and match cold exactly.
+        let mut mixed = Rewards::default();
+        let mut a1 = p1.clone();
+        a1.asset = (b"iso".to_vec(), b"AAA".to_vec());
+        a1.reward = Q::from_u64(10);
+        a1.period = Period::Fixed {
+            start: view::terms::utc_from_wall_ns(0),
+            end: view::terms::utc_from_wall_ns(20 * NS_PER_SECOND),
+        };
+        let mut a2 = p1;
+        a2.asset = (b"iso".to_vec(), b"BBB".to_vec());
+        a2.reward = Q::from_u64(5_000);
+        a2.period = Period::Fixed {
+            start: view::terms::utc_from_wall_ns(0),
+            end: view::terms::utc_from_wall_ns(100_000 * NS_PER_SECOND),
+        };
+        mixed.state((b"prog".to_vec(), b"a1".to_vec()), a1);
+        mixed.state((b"prog".to_vec(), b"a2".to_vec()), a2);
+
+        let mut mix_idx = RewardIndex::default();
+        mixed.laws(&snap1, &scoped, &Default::default(), &Q::from_u64(wall1), &edit1, &mut mix_idx).unwrap();
+        let wall_drop = 19 * NS_PER_SECOND;
+        let snap_drop = crate::outcome::menu::PricingSnapshot::cold(
+            &view, bankroll, view::Stamp { wall_ns: wall_drop, monotonic_ns: wall_drop },
+        ).unwrap();
+        let (mix_kept, mix_ref) = mixed.laws(&snap_drop, &scoped, &Default::default(), &Q::from_u64(wall_drop), &edit2, &mut mix_idx).unwrap();
+        let mut mix_cold = RewardIndex::default();
+        let (mix_exp, mix_exp_ref) = mixed.laws(&snap_drop, &scoped, &Default::default(), &Q::from_u64(wall_drop), &edit2, &mut mix_cold).unwrap();
+        assert_eq!(mix_ref, mix_exp_ref);
+        assert_eq!(mix_idx.retained_searches, 0, "mixed-asset multi-program quote must never retain across asset switch");
+        assert!(mix_idx.scores == mix_cold.scores);
+        assert_eq!(mix_kept.laws.len(), mix_exp.laws.len());
     }
 }
 

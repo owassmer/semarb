@@ -257,7 +257,7 @@ impl Links {
                 ] {
                     for law in laws(prior, updates, &input) {
                         if matches!(law,crate::outcome::credal::Law::World {at,..}
-                            if matches!(at.as_slice(),[(o,k,_)] if o == &name.0 && k == &name.1))
+                            if matches!(at.as_ref(),[(o,k,_)] if o == &name.0 && k == &name.1))
                         {
                             refs.push(law);
                         }
@@ -443,7 +443,7 @@ mod tests {
                 valid_until_ns: 1,
                 credal: CredalSet {
                     laws: vec![Law::World {
-                        at: vec![(source.0.clone(), source.1.clone(), yes.clone())],
+                        at: std::sync::Arc::from([(source.0.clone(), source.1.clone(), yes.clone())]),
                         lower: Q::one(),
                         upper: Q::one(),
                     }],
@@ -454,7 +454,7 @@ mod tests {
             assert!(out.refusals.is_empty());
             assert!(branch.claims.contains(&target));
             let forced=branch.credal.laws.iter().any(|law|matches!(law,Law::World{at,lower,..}
-                if matches!(at.as_slice(),[(o,k,r)] if o==&target.0 && k==&target.1 && r==&no) && lower==&Q::one()));
+                if matches!(at.as_ref(),[(o,k,r)] if o==&target.0 && k==&target.1 && r==&no) && lower==&Q::one()));
             assert_eq!(forced, !void);
         }
     }

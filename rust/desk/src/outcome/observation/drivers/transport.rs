@@ -326,7 +326,7 @@ impl Market<'_> {
                                     }
                                 }
                                 laws.push(Law::World {
-                                    at: vec![(origin.clone(), key.clone(), outcome.clone())],
+                                    at: std::sync::Arc::from([(origin.clone(), key.clone(), outcome.clone())]),
                                     lower: lower.clone(),
                                     upper: upper.clone(),
                                 });

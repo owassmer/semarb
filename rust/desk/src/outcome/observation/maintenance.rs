@@ -604,7 +604,7 @@ impl Price {
         for (resolution, (lower, upper)) in bounds {
             if lower.is_positive() || upper != exact::num::Q::one() {
                 out.laws.push(CredalLaw::World {
-                    at: vec![(name.0.clone(), name.1.clone(), resolution)],
+                    at: Arc::from([(name.0.clone(), name.1.clone(), resolution)]),
                     lower,
                     upper,
                 });

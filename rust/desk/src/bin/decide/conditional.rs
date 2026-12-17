@@ -1636,8 +1636,8 @@ mod tests {
                 Resolution::Determined(Q::one()),
             )
         };
-        let bound = |at| Law::World {
-            at,
+        let bound = |at: Vec<_>| Law::World {
+            at: Arc::from(at),
             lower: Q::one(),
             upper: Q::one(),
         };
@@ -1655,7 +1655,7 @@ mod tests {
         let book = LawBook::new(&prior, &[]);
         let revised = book.replace(&branch).unwrap();
         assert!(
-            matches!(revised.settlement().collect::<Vec<_>>().as_slice(), [Law::World { at, .. }] if at == &[event("other")])
+            matches!(revised.settlement().collect::<Vec<_>>().as_slice(), [Law::World { at, .. }] if at.as_ref() == [event("other")])
         );
         branch.credal.laws.push(bound(vec![event("other")]));
         assert!(book.replace(&branch).is_err());

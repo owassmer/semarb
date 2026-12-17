@@ -5,7 +5,10 @@ use crate::outcome::{
     joint::FillBlock,
     menu::{BatchId, Menu},
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 type Name = (String, Key);
 type Counts = BTreeMap<String, u64>;
@@ -139,25 +142,20 @@ impl FillLaws {
 
 pub(super) struct Cached {
     pub seen: bool,
-    inputs: Inputs,
+    pub(super) inputs: Inputs,
     support: super::Support,
     checked: std::sync::Weak<super::Statistics>,
-    orders: BatchId,
+    pub(super) orders: BatchId,
     pub segment: Arc<Segment>,
 }
 
 impl Cached {
-    pub(super) fn matches(
+    pub(super) fn matches_support(
         &mut self,
-        menu: &Menu,
-        inputs: &Inputs,
         statistics: &Arc<super::Statistics>,
-        cold: impl FnOnce() -> super::depth::ColdKey,
+        cold_matches: impl FnOnce(&super::depth::ColdKey) -> bool,
     ) -> bool {
-        if self.inputs != *inputs || !self.orders.ptr_eq(&menu.alternatives.identity()) {
-            return false;
-        }
-        if self.support.cold.as_ref().is_some_and(|prior| *prior != cold()) {
+        if self.support.cold.as_ref().is_some_and(|prior| !cold_matches(prior)) {
             return false;
         }
         if !std::ptr::eq(self.checked.as_ptr(), Arc::as_ptr(statistics)) {
@@ -167,6 +165,19 @@ impl Cached {
             self.checked = Arc::downgrade(statistics);
         }
         true
+    }
+
+    pub(super) fn matches(
+        &mut self,
+        menu: &Menu,
+        inputs: &Inputs,
+        statistics: &Arc<super::Statistics>,
+        cold_matches: impl FnOnce(&super::depth::ColdKey) -> bool,
+    ) -> bool {
+        if self.inputs != *inputs || !self.orders.ptr_eq(&menu.alternatives.identity()) {
+            return false;
+        }
+        self.matches_support(statistics, cold_matches)
     }
 }
 
@@ -181,27 +192,29 @@ impl Inputs {
     pub fn of(
         menu: &Menu,
         reads: &impl super::evidence::Reads,
-        priced: &impl Fn(&Name) -> bool,
-        prior: &BTreeMap<Name, Cached>,
+        priced: &impl Fn(&str, &Key) -> bool,
+        prior: &HashMap<String, HashMap<Key, Cached>>,
     ) -> Option<Self> {
         let [claim] = menu.domain.claims.as_slice() else {
             return None;
         };
-        let name = (claim.origin.clone(), claim.listing.clone());
-        let prints = reads.tracks(&name);
+        let origin = claim.origin.as_str();
+        let listing = &claim.listing;
+        let prints = reads.tracks(origin, listing);
         // A retained batch already established all legs have the same
         // native key. A newly tracked queue must still exclude passives.
         if prints
             || !prior
-                .get(&name)
+                .get(origin)
+                .and_then(|by_listing| by_listing.get(listing))
                 .is_some_and(|old| old.orders.ptr_eq(&menu.alternatives.identity()))
         {
             for alt in &menu.alternatives[1..] {
                 let [leg] = alt.legs.as_slice() else {
                     return None;
                 };
-                if leg.origin != name.0
-                    || leg.listing != name.1
+                if leg.origin != origin
+                    || &leg.listing != listing
                     || leg.quote.is_some()
                     || leg.settlement().is_none()
                     || (prints && !leg.mode.immediate())
@@ -211,9 +224,9 @@ impl Inputs {
             }
         }
         Some(Self {
-            touch: reads.touch(&name),
-            priced: priced(&name),
-            name,
+            touch: reads.touch(origin, listing),
+            priced: priced(origin, listing),
+            name: (claim.origin.clone(), claim.listing.clone()),
         })
     }
 

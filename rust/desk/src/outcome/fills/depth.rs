@@ -87,6 +87,42 @@ fn floors_grid(inputs: &Exposure, conditions: bool) -> (u64, u64, u64) {
     )
 }
 
+impl ColdKey {
+    pub(super) fn matches(
+        &self,
+        levels: Option<&(Ladder, Ladder)>,
+        floors: Option<(u64, u64, u64)>,
+    ) -> bool {
+        if self.floors != floors {
+            return false;
+        }
+        match (&self.levels, levels) {
+            (None, None) => true,
+            (Some((ab, aa)), Some((bb, ba))) => {
+                (Arc::ptr_eq(ab, bb) && Arc::ptr_eq(aa, ba)) || (ab == bb && aa == ba)
+            }
+            (Some(_), None) | (None, Some(_)) => false,
+        }
+    }
+}
+
+pub(super) fn floors_of(
+    span: Option<(u64, u64)>,
+    triggered: Option<(u64, u64)>,
+    observed_ns: Option<u64>,
+    rtt_ns: Option<u64>,
+    now: u64,
+    conditions: bool,
+) -> Option<(u64, u64, u64)> {
+    let (events, duration_ns) = span?;
+    let age = now.checked_sub(observed_ns?)?;
+    let latency_ns = age.checked_add(rtt_ns?)?;
+    Some(floors_grid(
+        &Exposure { events, duration_ns, triggered, latency_ns },
+        conditions,
+    ))
+}
+
 impl Read {
     pub(super) fn cold_key(&self, conditions: bool) -> ColdKey {
         ColdKey {

@@ -951,10 +951,27 @@ fn prepare_at(
         Some((_, elapsed)) => *elapsed,
         None => Duration::ZERO,
     };
-    let mut replacements = BTreeMap::<_, Vec<_>>::new();
+    // `K`: System One's credal factors at their counts, the third source (`source_risk(2)`).
+    let t_system_start = Instant::now();
+    let system = state.system_laws.at(lowered, kinds)?;
+    let credal = system.credal.clone();
+    for (reason, n) in &system.refusals {
+        *scoped.refusals.entry(reason.clone()).or_default() += *n;
+    }
+    let system_elapsed = t_system_start.elapsed();
+    let mut replacements = std::collections::HashMap::<(&str, &Key), Vec<&desk::outcome::observation::ConditionalLaw>>::new();
+    let mut conditional_keys = std::collections::HashSet::<&Key>::new();
     for law in &conditional {
-        for claim in &law.claims {
-            replacements.entry(claim.clone()).or_default().push(law);
+        for (origin, key) in &law.claims {
+            replacements.entry((origin.as_str(), key)).or_default().push(law);
+            conditional_keys.insert(key);
+        }
+    }
+    if !conditional.is_empty() {
+        for law in &credal.laws {
+            if let desk::outcome::credal::Law::Combination { output, .. } = law {
+                conditional_keys.insert(output);
+            }
         }
     }
     // Every price/size on a native ladder uses the same evidence clocks.
@@ -964,8 +981,11 @@ fn prepare_at(
     let mut obs_keys = std::collections::HashSet::<(&str, &Key)>::with_capacity(
         dependencies.len() + fixings.len() + replacements.len(),
     );
-    for (o, k) in dependencies.keys().chain(fixings.keys()).chain(replacements.keys()) {
+    for (o, k) in dependencies.keys().chain(fixings.keys()) {
         obs_keys.insert((o.as_str(), k));
+    }
+    for &(o, k) in replacements.keys() {
+        obs_keys.insert((o, k));
     }
     let context = InputContext {
         books: &books, fixings: &fixings, dependencies: &dependencies, issued,
@@ -976,31 +996,41 @@ fn prepare_at(
     state.menus.require_inputs(
         &mut scoped,
         |leg, joint| {
-            let mut check = |observed: Option<u64>| {
-                times.require_current(&context, &leg.origin, &leg.listing, observed, leg, joint).map_err(|why| {
-                    let key = (leg.origin.clone(), leg.listing.clone());
-                    let carrier = match (&leg.quote, books.clocks.continuity(&key)) {
-                        (Some(_), _) => "quote",
-                        (None, Some(_)) => "connection",
-                        (None, None) => "own stamp",
-                    };
-                    let quiet = match observed {
-                        Some(ns) => issued.monotonic_ns.checked_sub(ns),
-                        None => None,
-                    };
-                    input_refusal(why, &leg.origin, carrier, quiet)
-                })?;
+            let mut eval = |observed: Option<u64>, known_obs: Option<bool>, maker_sides: Option<(bool, bool)>| {
+                let learned_sides = times
+                    .require_current_inner(&context, &leg.origin, &leg.listing, observed, leg, joint, known_obs, maker_sides)
+                    .map_err(|why| {
+                        let key = (leg.origin.clone(), leg.listing.clone());
+                        let carrier = match (&leg.quote, books.clocks.continuity(&key)) {
+                            (Some(_), _) => "quote",
+                            (None, Some(_)) => "connection",
+                            (None, None) => "own stamp",
+                        };
+                        let quiet = match observed {
+                            Some(ns) => issued.monotonic_ns.checked_sub(ns),
+                            None => None,
+                        };
+                        input_refusal(why, &leg.origin, carrier, quiet)
+                    })?;
                 let slot = next_slot;
                 next_slot += 1;
-                Ok(slot)
+                Ok((slot, learned_sides))
             };
             if leg.quote.is_some() {
-                return check(None);
+                return eval(None, None, None).map(|(slot, _)| slot);
             }
-            state.inputs.check((&leg.origin, &leg.listing), &books, leg.mode.immediate(), leg.side == Side::Buy, joint, check)
+            state.inputs.check_with(
+                (&leg.origin, &leg.listing),
+                &books,
+                leg.mode.immediate(),
+                leg.side == Side::Buy,
+                joint,
+                || context.obs_keys.contains(&(leg.origin.as_str(), &leg.listing)),
+                |observed, is_obs, maker_sides| eval(observed, Some(is_obs), maker_sides),
+            )
         },
         |leg| {
-            if !conditional.is_empty() {
+            if conditional_keys.contains(&leg.listing) {
                 listings.entry(leg.listing.clone()).or_default().insert(leg.origin.clone());
             }
         },
@@ -1012,13 +1042,7 @@ fn prepare_at(
     if let Some((snapshot, _)) = reaction {
         snapshot.freeze(&scoped, menu, Arc::clone(&books.clocks))?;
     }
-    // `K`: System One's credal factors at their counts, the third source (`source_risk(2)`).
     let t_inputs = Instant::now();
-    let system = state.system_laws.at(lowered, kinds)?;
-    let credal = system.credal.clone();
-    for (reason, n) in &system.refusals {
-        *scoped.refusals.entry(reason.clone()).or_default() += *n;
-    }
     // Pricing and arrival share the same contingent settlement coordinates.
     let mut active_only = CredalSet::vacuous();
     let t_fills = Instant::now();
@@ -1139,8 +1163,8 @@ fn prepare_at(
             "immediate":window(true), "resting":window(false),
             "elapsed":read_at.map(|start| start.elapsed().as_secs_f64()),
             "anchors":(t_menu - t_anchors).as_secs_f64(), "menu":scoped.timing,
-            "forecast":(t_observed - t1).as_secs_f64(), "inputs":(t_inputs - t_observed).as_secs_f64(),
-            "system":(t_fills - t_inputs).as_secs_f64(), "fills":(t_rewards - t_fills).as_secs_f64(),
+            "forecast":(t_observed - t1).as_secs_f64(), "inputs":(t_inputs - t_observed - system_elapsed).as_secs_f64(),
+            "system":system_elapsed.as_secs_f64(), "fills":(t_rewards - t_fills).as_secs_f64(),
             "rewards":(t1b - t_rewards).as_secs_f64(),
             "input_checks":{"visited":state.inputs.visited, "evaluated":state.inputs.checked,
                 "clock_reads":state.inputs.reads, "invalidated_books":state.inputs.changed},
@@ -2782,7 +2806,7 @@ struct InputContext<'a> {
     fixings: &'a Fixings,
     dependencies: &'a BTreeMap<(String, Key), Vec<QuoteGuard>>,
     issued: view::Stamp,
-    replacements: &'a BTreeMap<(String, Key), Vec<&'a desk::outcome::observation::ConditionalLaw>>,
+    replacements: &'a std::collections::HashMap<(&'a str, &'a Key), Vec<&'a desk::outcome::observation::ConditionalLaw>>,
     obs_keys: std::collections::HashSet<(&'a str, &'a Key)>,
 }
 
@@ -2895,6 +2919,7 @@ impl InputTimes {
         }).transpose()
     }
 
+    #[cfg(test)]
     fn require_current(
         &mut self,
         context: &InputContext<'_>,
@@ -2904,6 +2929,22 @@ impl InputTimes {
         leg: &desk::outcome::Leg,
         joint: bool,
     ) -> Result<(), String> {
+        self.require_current_inner(context, origin, listing, observed, leg, joint, None, None)
+            .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn require_current_inner(
+        &mut self,
+        context: &InputContext<'_>,
+        origin: &str,
+        listing: &Key,
+        observed: Option<u64>,
+        leg: &desk::outcome::Leg,
+        joint: bool,
+        known_obs: Option<bool>,
+        maker_sides: Option<(bool, bool)>,
+    ) -> Result<Option<(bool, bool)>, String> {
         let InputContext { books, fixings, dependencies, issued, replacements, obs_keys } = context;
         let issued = *issued;
         let at = issued.monotonic_ns;
@@ -2924,25 +2965,40 @@ impl InputTimes {
         } else if native > at {
             return Err("order cites future evidence".into());
         }
+        let mut learned_sides = None;
         if leg.quote.is_none() && !leg.mode.immediate() {
-            if let Some(touch) = self.makers.get(origin).and_then(|m| m.get(listing)) {
+            if let Some((has_bid, has_ask)) = maker_sides {
+                match leg.side {
+                    Side::Buy if !has_bid => return Err("maker lacks bid".into()),
+                    Side::Sell if !has_ask => return Err("maker lacks ask".into()),
+                    Side::Buy | Side::Sell => {}
+                }
+            } else if let Some(touch) = self.makers.get(origin).and_then(|m| m.get(listing)) {
+                let sides = (touch.bid.is_some(), touch.ask.is_some());
                 touch.own(leg.side)?;
+                learned_sides = Some(sides);
             } else {
                 let key = (origin.to_owned(), listing.clone());
                 let (bid, ask) = books.touch(&key).ok_or("maker lacks priced book")?;
                 let touch = MakerTouch { bid: bid.clone(), ask: ask.clone() };
+                let sides = (touch.bid.is_some(), touch.ask.is_some());
                 touch.own(leg.side)?;
                 Arc::get_mut(&mut self.makers)
                     .ok_or("maker snapshot already issued")?
                     .entry(key.0)
                     .or_default()
                     .insert(key.1, touch);
+                learned_sides = Some(sides);
             }
         }
         // A lone leg's window starts at the read, and only its observations can start it
         // earlier.
         let start = if aged { native } else { at };
-        if !obs_keys.contains(&(origin, listing)) {
+        let is_obs = match known_obs {
+            Some(v) => v,
+            None => obs_keys.contains(&(origin, listing)),
+        };
+        if !is_obs {
             current_at(start, at, immediate)?;
             let until = start
                 .checked_add(validity_ns(immediate))
@@ -2954,7 +3010,7 @@ impl InputTimes {
                 Some((low, high)) => (low.min(until), high.max(until)),
                 None => (until, until),
             });
-            return Ok(());
+            return Ok(learned_sides);
         }
         let key = (origin.to_owned(), listing.clone());
         let current = || -> Result<u64, String> {
@@ -2974,7 +3030,7 @@ impl InputTimes {
             current_at(first, at, immediate)?;
             Ok(cap.min(first.checked_add(validity_ns(immediate)).ok_or("input expiry overflow")?))
         };
-        let replacement = replacements.get(&key).into_iter().flatten()
+        let replacement = replacements.get(&(origin, listing)).into_iter().flatten()
             .filter(|law| law.valid_until_ns > at && !law.guards.is_empty())
             .filter_map(|law| {
                 // The auction reports each invalid guard separately. It
@@ -2997,7 +3053,7 @@ impl InputTimes {
             *earliest = (*earliest).min(end);
             *latest = (*latest).max(end);
         }
-        Ok(())
+        Ok(learned_sides)
     }
 }
 
@@ -5645,11 +5701,11 @@ mod tests {
         assert!(unpriced.decision.tier.is_none());
         let prior = fill_laws.clone();
         fill_laws.laws.push(desk::outcome::credal::Law::World {
-            at: vec![(
+            at: Arc::from([(
                 "polymarket-us".into(),
                 listing_key.clone(),
                 desk::outcome::Resolution::Determined(Q::zero()),
-            )],
+            )]),
             lower: q(9, 10),
             upper: Q::one(),
         });
@@ -6038,7 +6094,8 @@ mod tests {
         ).unwrap();
         let fixings = Fixings::default();
         let dependencies: BTreeMap<(String, Key), Vec<QuoteGuard>> = BTreeMap::new();
-        let replacements: BTreeMap<(String, Key), Vec<&ConditionalLaw>> = BTreeMap::new();
+        let replacements: std::collections::HashMap<(&str, &Key), Vec<&ConditionalLaw>> =
+            std::collections::HashMap::new();
         let read = |ns| InputContext {
             books: &books, fixings: &fixings, dependencies: &dependencies,
             issued: view::Stamp { monotonic_ns: ns, wall_ns: ns }, replacements: &replacements,

@@ -288,3 +288,73 @@ fn handoff_preserves_each_delivery_when_either_seed_arrives_first() {
     interleave(spool::WINDOW, true);
     interleave(0, false);
 }
+
+#[test]
+fn drain_exits_promptly_when_stop_signal_fires() {
+    let dir = std::env::temp_dir().join(format!(
+        "semarb-recovery-stop-{}-{}",
+        std::process::id(),
+        clock::now().monotonic_ns
+    ));
+    let path = dir.join("market");
+    let began = |run_id| Record::Began {
+        run_id,
+        monotonic_clock: clock::MONOTONIC_CLOCK.into(),
+        binary_sha256: [0; 32],
+    };
+    {
+        let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).unwrap();
+        writer.append(began(1)).unwrap();
+        writer.close("old writer").unwrap();
+    }
+    let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).unwrap());
+    let cells = Arc::new(Cells::create(&path, 8).unwrap());
+    let (guards, _breaches) = GuardBook::new();
+    let stop = StopSignal::new();
+    let mut run = Recovery::new(&writer, Arc::clone(&cells), Arc::clone(&guards), &stop).unwrap();
+    // Force every staged delivery to spill to the archive queue (`window = 0`).
+    Arc::get_mut(&mut run).unwrap().window = 0;
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    *run.during_drain.lock().unwrap() = Some(Box::new(move || {
+        entered_tx.send(()).unwrap();
+        resume_rx.recv_timeout(HANDOFF_TIMEOUT).unwrap();
+    }));
+    writer.append_durable(began(2)).unwrap();
+    let mut sink = AsyncTapeSink::attach(
+        Arc::clone(&writer),
+        Arc::new(LatencyRegistry::new()),
+        Some(Arc::clone(&cells)),
+        guards,
+        codec::declared().unwrap(),
+        stop.clone(),
+    )
+    .unwrap();
+    Arc::get_mut(&mut sink).unwrap().recovery = Some(Arc::clone(&run));
+    let mut socket = sink.socket_cells("coinbase", "ws/advanced", "", 11).unwrap();
+    for _ in 0..8 {
+        let env = send(&writer, 11, SNAP, Direction::In);
+        assert!(socket.deliver(&env).is_empty());
+    }
+    let view = View::new();
+    run.custody(&view).unwrap();
+    run.catalog(&view).unwrap();
+    entered_rx.recv_timeout(HANDOFF_TIMEOUT).unwrap();
+    // Trigger shutdown while recovery is paused mid-drain; finish must exit promptly without error
+    // and without completing handoff into a shutting-down SHM ring.
+    stop.trigger("unit test shutdown");
+    resume_tx.send(()).unwrap();
+    let started = std::time::Instant::now();
+    run.finish().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "recovery.finish() hung after stop: {:?}",
+        started.elapsed()
+    );
+    assert!(!run.ready(), "aborted drain must not publish handoff");
+    assert!(history(&path).is_empty(), "aborted drain must skip remaining queued deliveries");
+    drop(socket);
+    drop(sink);
+    writer.close("stopped").unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

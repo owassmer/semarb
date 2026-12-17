@@ -3,15 +3,45 @@
 //! risk-neutral measure which certifies a physical payout probability.
 use super::{instant_ns, q_f64, BTreeMap, GuardSource, Key, Law, QuoteGuard, YEAR};
 use exact::{
+    num::Q,
     schema::{Param, ParamValue},
-    unit::{Denominator, Dimension},
+    unit::{Denominator, Dimension, UnitSpec},
 };
 use std::collections::BTreeSet;
 use view::{state::StreamTickKey, StreamTickState};
 type Source = (Key, Key);
 type Pair = (String, String);
 type Slice = (Pair, u64);
-type StreamIndex = BTreeMap<Source, Vec<(StreamTickKey, Option<Key>)>>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct CachedTick {
+    cut: u64,
+    wall_ns: u64,
+    value: Q,
+    unit: UnitSpec,
+    subject: Option<Key>,
+}
+
+impl CachedTick {
+    fn matches(&self, tick: &StreamTickState) -> bool {
+        self.cut == tick.cut
+            && self.wall_ns == tick.stamp.wall_ns
+            && self.value == tick.value
+            && self.unit == tick.unit
+    }
+
+    fn of(tick: &StreamTickState, subject: Option<Key>) -> Self {
+        Self {
+            cut: tick.cut,
+            wall_ns: tick.stamp.wall_ns,
+            value: tick.value.clone(),
+            unit: tick.unit.clone(),
+            subject,
+        }
+    }
+}
+
+type StreamIndex = BTreeMap<Source, Vec<(StreamTickKey, CachedTick)>>;
 
 #[derive(Clone)]
 struct Reading {
@@ -239,8 +269,9 @@ impl Surfaces {
         self.labels.get(label).into_iter().flatten()
     }
 
-    /// Replace the full label set for a changed (publisher, quantity).
-    /// A vanished label invalidates its former subject and quote relations.
+    /// Incrementally diff the label set for each changed (publisher, quantity).
+    /// Unchanged ticks keep their indexed labels, instruments and smiles intact;
+    /// changed, added and vanished labels invalidate only their own subjects and quote relations.
     pub fn update(
         &mut self,
         view: &dyn crate::outcome::observation::Source,
@@ -252,46 +283,114 @@ impl Surfaces {
         let mut labels = BTreeSet::new();
         for (party, quantity) in sources {
             let source = (party.clone(), quantity.clone());
-            if let Some(previous) = self.streams.remove(&source) {
-                for (id, subject) in previous {
-                    labels.insert(id.2.as_bytes().to_vec());
-                    if let Some(set) = self.labels.get_mut(id.2.as_bytes()) {
-                        set.remove(&id);
-                        if set.is_empty() {
-                            self.labels.remove(id.2.as_bytes());
-                        }
-                    }
-                    if let Some(key) = subject {
-                        if let Some(set) = self.instruments.get_mut(&key) {
-                            set.remove(&id);
-                            if set.is_empty() {
-                                self.instruments.remove(&key);
-                            }
-                        }
-                        dirty.insert(key);
+            let mut previous = Vec::new();
+            if let Some(entries) = self.streams.remove(&source) {
+                previous = entries;
+            }
+            let mut next = Vec::with_capacity(previous.len());
+            let mut prev_iter = previous.into_iter().peekable();
+            let remove_vanished = |vanished_id: StreamTickKey,
+                                   vanished_subject: Option<Key>,
+                                   labels_map: &mut BTreeMap<Vec<u8>, BTreeSet<StreamTickKey>>,
+                                   instruments: &mut BTreeMap<Key, BTreeSet<StreamTickKey>>,
+                                   labels_out: &mut BTreeSet<Vec<u8>>,
+                                   dirty_out: &mut BTreeSet<Key>| {
+                labels_out.insert(vanished_id.2.as_bytes().to_vec());
+                if let Some(set) = labels_map.get_mut(vanished_id.2.as_bytes()) {
+                    set.remove(&vanished_id);
+                    if set.is_empty() {
+                        labels_map.remove(vanished_id.2.as_bytes());
                     }
                 }
-            }
+                if let Some(key) = vanished_subject {
+                    if let Some(set) = instruments.get_mut(&key) {
+                        set.remove(&vanished_id);
+                        if set.is_empty() {
+                            instruments.remove(&key);
+                        }
+                    }
+                    dirty_out.insert(key);
+                }
+            };
             let start = (party.clone(), quantity.clone(), String::new());
             for (id, tick) in ticks
                 .range(start..)
                 .take_while(|((p, q, _), _)| p == party && q == quantity)
             {
-                let subject = Self::subject(tick);
-                if let Some(key) = &subject {
-                    dirty.insert(key.clone());
-                    self.instruments
-                        .entry(key.clone())
-                        .or_default()
-                        .insert(id.clone());
+                while let Some((old_id, _)) = prev_iter.peek() {
+                    match old_id.cmp(id) {
+                        std::cmp::Ordering::Less => {
+                            let (vanished_id, vanished_tick) =
+                                prev_iter.next().expect("peeked stream tick");
+                            remove_vanished(
+                                vanished_id,
+                                vanished_tick.subject,
+                                &mut self.labels,
+                                &mut self.instruments,
+                                &mut labels,
+                                &mut dirty,
+                            );
+                        }
+                        std::cmp::Ordering::Equal | std::cmp::Ordering::Greater => break,
+                    }
                 }
-                let label = id.2.as_bytes().to_vec();
-                labels.insert(label.clone());
-                self.labels.entry(label).or_default().insert(id.clone());
-                self.streams
-                    .entry(source.clone())
-                    .or_default()
-                    .push((id.clone(), subject));
+                if prev_iter.peek().is_some_and(|(old_id, _)| old_id == id) {
+                    let (old_id, old_tick) = prev_iter.next().expect("peeked stream tick");
+                    if old_tick.matches(tick) {
+                        next.push((old_id, old_tick));
+                        continue;
+                    }
+                    let subject = Self::subject(tick);
+                    if subject != old_tick.subject {
+                        if let Some(old_key) = old_tick.subject {
+                            if let Some(set) = self.instruments.get_mut(&old_key) {
+                                set.remove(&old_id);
+                                if set.is_empty() {
+                                    self.instruments.remove(&old_key);
+                                }
+                            }
+                            dirty.insert(old_key);
+                        }
+                        if let Some(new_key) = &subject {
+                            self.instruments
+                                .entry(new_key.clone())
+                                .or_default()
+                                .insert(old_id.clone());
+                        }
+                    }
+                    if let Some(key) = &subject {
+                        dirty.insert(key.clone());
+                    }
+                    labels.insert(old_id.2.as_bytes().to_vec());
+                    let cached = CachedTick::of(tick, subject);
+                    next.push((old_id, cached));
+                } else {
+                    let subject = Self::subject(tick);
+                    if let Some(key) = &subject {
+                        dirty.insert(key.clone());
+                        self.instruments
+                            .entry(key.clone())
+                            .or_default()
+                            .insert(id.clone());
+                    }
+                    let label = id.2.as_bytes().to_vec();
+                    labels.insert(label.clone());
+                    self.labels.entry(label).or_default().insert(id.clone());
+                    next.push((id.clone(), CachedTick::of(tick, subject)));
+                }
+            }
+            for (vanished_id, vanished_tick) in prev_iter {
+                remove_vanished(
+                    vanished_id,
+                    vanished_tick.subject,
+                    &mut self.labels,
+                    &mut self.instruments,
+                    &mut labels,
+                    &mut dirty,
+                );
+            }
+            if !next.is_empty() {
+                self.streams.insert(source, next);
             }
         }
         dirty.extend(

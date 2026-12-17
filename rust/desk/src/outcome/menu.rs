@@ -2061,8 +2061,12 @@ impl Scoped {
                         }
                         _ => None,
                     };
+                    let route_cache = if side == Side::Buy { &m.buy_routes } else { &m.sell_routes };
+                    let route_ladder =
+                        route_cache.get_or_init(|| RouteLadder::build(m, side, levels, inventory));
+                    let authoritative = &levels[..route_ladder.0.len()];
                     let mut available = Q::zero();
-                    let mut iter = levels.iter().peekable();
+                    let mut iter = authoritative.iter().peekable();
                     while let Some(level) = iter.next() {
                         if reach.as_ref().is_some_and(|cap| available.compare(cap) != Cmp::Less) {
                             break;
@@ -2152,7 +2156,13 @@ impl Scoped {
                 }
                 let complement_cap = match m.venue.terms().award_funding() {
                     Ok(exact::funding::AwardFunding::Complement { full }) => Some(full),
-                    Ok(exact::funding::AwardFunding::Premium { .. }) | Err(_) => None,
+                    Ok(exact::funding::AwardFunding::Premium { .. }) => {
+                        if side == Side::Sell {
+                            continue;
+                        }
+                        None
+                    }
+                    Err(_) => None,
                 };
                 for (limit, knee_size) in candidate_limits {
                     if !limit.is_positive() {
@@ -3595,6 +3605,11 @@ mod tests {
             assert!(
                 !deep_scoped.refusals.contains_key("surplus: taking slice has no authoritative route"),
                 "refusals={:?}",
+                deep_scoped.refusals,
+            );
+            assert!(
+                !deep_scoped.refusals.contains_key("take: taking slice has no authoritative route"),
+                "take must restrict to authoritative RouteLadder prefix; refusals={:?}",
                 deep_scoped.refusals,
             );
             assert!(

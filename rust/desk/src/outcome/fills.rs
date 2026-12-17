@@ -423,11 +423,11 @@ impl Fills {
         pricing: &CredalSet,
         routes: &RoundTrips,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
-        let mut priced = BTreeSet::new();
+        let mut priced = std::collections::HashSet::new();
         for law in &pricing.laws {
             if let Law::World { at, .. } = law {
-                for (origin, key, _) in at {
-                    priced.insert((origin.clone(), key.clone()));
+                for (origin, key, _) in at.iter() {
+                    priced.insert((origin.as_str(), key));
                 }
             }
         }
@@ -438,8 +438,8 @@ impl Fills {
             &snapshot.index,
             &mut FillIndex::default(),
             routes,
-            |key| priced.contains(key),
-            |_| Vec::new(),
+            |origin, listing| priced.contains(&(origin, listing)),
+            |_, _| Vec::new(),
         )?;
         Ok((CredalSet { laws: groups.iter().cloned().collect() }, refusals))
     }
@@ -457,14 +457,30 @@ impl Fills {
         routes: &RoundTrips,
     ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
         let incidence = forecast.incidence();
+        let guards = forecast.guards();
+        let priced_keys: std::collections::HashSet<(&str, &Key)> = incidence
+            .iter()
+            .filter_map(|((o, k), output)| (!output.laws.is_empty()).then_some((o.as_str(), k)))
+            .collect();
+        let stream_keys: std::collections::HashSet<(&str, &Key)> = guards
+            .keys()
+            .chain(incidence.keys())
+            .map(|(o, k)| (o.as_str(), k))
+            .collect();
         self.price_orders(
             snapshot,
             scoped,
             books,
             index,
             routes,
-            |key| incidence.get(key).is_some_and(|output| !output.laws.is_empty()),
-            |key| forecast.streams_for(key),
+            |origin, listing| priced_keys.contains(&(origin, listing)),
+            |origin, listing| {
+                if stream_keys.contains(&(origin, listing)) {
+                    forecast.streams_for(&(origin.to_owned(), listing.clone()))
+                } else {
+                    Vec::new()
+                }
+            },
         )
     }
 
@@ -476,8 +492,8 @@ impl Fills {
         books: &BookIndex,
         index: &mut FillIndex,
         routes: &RoundTrips,
-        is_priced: impl Fn(&(String, Key)) -> bool,
-        streams_for: impl Fn(&(String, Key)) -> Vec<activity::SeriesKey>,
+        is_priced: impl Fn(&str, &Key) -> bool,
+        streams_for: impl Fn(&str, &Key) -> Vec<activity::SeriesKey>,
     ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
         let reads = evidence::LiveReads { fills: self, snapshot, books, routes };
         price(&reads, &self.statistics, scoped, index, is_priced, streams_for, None)
@@ -634,7 +650,7 @@ impl Support {
 pub struct FillIndex {
     seen: bool,
     directory: Arc<segments::Directory>,
-    segments: BTreeMap<(String, Key), segments::Cached>,
+    segments: std::collections::HashMap<String, std::collections::HashMap<Key, segments::Cached>>,
     bands: BTreeMap<BandInputs, (Q, Q, Q)>,
 }
 
@@ -647,8 +663,8 @@ reads: &impl evidence::Reads,
 statistics: &Arc<Statistics>,
 scoped: &Scoped,
 index: &mut FillIndex,
-is_priced: impl Fn(&(String, Key)) -> bool,
-streams_for: impl Fn(&(String, Key)) -> Vec<activity::SeriesKey>,
+is_priced: impl Fn(&str, &Key) -> bool,
+streams_for: impl Fn(&str, &Key) -> Vec<activity::SeriesKey>,
 now: Option<u64>,
 ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
     let mut bands = BTreeMap::new();
@@ -670,7 +686,7 @@ now: Option<u64>,
     // Toggle the visit mark once per complete pass. Unchanged segments
     // stay in place, and only departures require a retirement sweep.
     index.seen = !index.seen;
-    let previous = index.segments.len();
+    let previous: usize = index.segments.values().map(std::collections::HashMap::len).sum();
     let mut unvisited = previous;
     let mut replaced = 0;
     let mut visited = 0;
@@ -683,23 +699,61 @@ now: Option<u64>,
             continue;
         }
         visited += 1;
-        let inputs = segments::Inputs::of(menu, reads, &is_priced, &index.segments);
         let at = match now {
             Some(ns) => ns,
             None => menu.at.monotonic_ns,
         };
-        let cold = |name: &(String, Key)| {
-            let coupled = streams_for(name);
-            reads.cold(name, &coupled, at)
+        // Fast path for unchanged single-claim cached segments (zero String/Key/Q clones).
+        if let [claim] = menu.domain.claims.as_slice() {
+            let origin = claim.origin.as_str();
+            let listing = &claim.listing;
+            if let Some(reused) = index
+                .segments
+                .get_mut(origin)
+                .and_then(|by_listing| by_listing.get_mut(listing))
+            {
+                if reused.orders.ptr_eq(&menu.alternatives.identity())
+                    && !reads.tracks(origin, listing)
+                {
+                    let priced = is_priced(origin, listing);
+                    if reused.inputs.priced == priced
+                        && reads.touch_eq(origin, listing, &reused.inputs.touch)
+                        && reused.matches_support(statistics, |prior_cold| {
+                            let coupled = streams_for(origin, listing);
+                            reads.cold_matches(origin, listing, &coupled, at, priced, prior_cold)
+                        })
+                    {
+                        if reused.seen != index.seen {
+                            reused.seen = index.seen;
+                            unvisited -= 1;
+                        }
+                        unchanged += 1;
+                        output.push(&reused.segment, &mut totals);
+                        continue;
+                    }
+                }
+            }
+        }
+        let inputs = segments::Inputs::of(menu, reads, &is_priced, &index.segments);
+        let cold = |origin: &str, listing: &Key| {
+            let coupled = streams_for(origin, listing);
+            reads.cold(origin, listing, &coupled, at)
         };
         if let Some(key) = &inputs {
-            if let Some(reused) = index.segments.get_mut(&key.name) {
+            if let Some(reused) = index
+                .segments
+                .get_mut(key.name.0.as_str())
+                .and_then(|by_listing| by_listing.get_mut(&key.name.1))
+            {
                 let prior = reused.seen != index.seen;
                 if prior {
                     reused.seen = index.seen;
                     unvisited -= 1;
                 }
-                if reused.matches(menu, key, statistics, || cold(&key.name).cold_key(key.priced)) {
+                if reused.matches(menu, key, statistics, |prior_cold| {
+                    let coupled = streams_for(&key.name.0, &key.name.1);
+                    reads.cold_matches(&key.name.0, &key.name.1, &coupled, at, key.priced, prior_cold)
+                }) {
                     unchanged += 1;
                     output.push(&reused.segment, &mut totals);
                     continue;
@@ -749,15 +803,13 @@ now: Option<u64>,
                     .laws(&offered, order, &mut laws);
                 continue;
             }
-            let owned_name;
             let owned_touch;
-            let (name, touch, conditions) = match &inputs {
-                Some(k) => (&k.name, k.touch.as_ref(), k.priced),
+            let (origin, listing, touch, conditions) = match &inputs {
+                Some(k) => (k.name.0.as_str(), &k.name.1, k.touch.as_ref(), k.priced),
                 None => {
-                    owned_name = (leg.origin.clone(), leg.listing.clone());
-                    owned_touch = reads.touch(&owned_name);
-                    let priced = is_priced(&owned_name);
-                    (&owned_name, owned_touch.as_ref(), priced)
+                    owned_touch = reads.touch(&leg.origin, &leg.listing);
+                    let priced = is_priced(&leg.origin, &leg.listing);
+                    (leg.origin.as_str(), &leg.listing, owned_touch.as_ref(), priced)
                 }
             };
             let bid = touch.and_then(|t| t.0.as_ref());
@@ -870,7 +922,7 @@ now: Option<u64>,
                     let parent_rtt = reads.rtt_ns(&parent.origin);
                     if local.n == 0.0 && cohort.n == 0.0 {
                         let mut direct = depth::Pricing::new(
-                            cold(name).with_extra_delay(parent_rtt),
+                            cold(origin, listing).with_extra_delay(parent_rtt),
                         );
                         match direct.bounds(order.buy, &leg.limit, &leg.quantity, conditions) {
                             Ok(bounds) => bounds,
@@ -880,7 +932,7 @@ now: Option<u64>,
                             }
                         }
                     } else {
-                        let base_read = cold(name);
+                        let base_read = cold(origin, listing);
                         let Some(extra_ns) = parent_rtt else {
                             *refusals
                                 .entry("fill law: cold IOC missing latency or depletion rate".into())
@@ -898,9 +950,9 @@ now: Option<u64>,
                 } else if local.n == 0.0 && cohort.n == 0.0 {
                     let mut direct;
                     let read = if inputs.is_some() {
-                        cold_read.get_or_insert_with(|| depth::Pricing::new(cold(name)))
+                        cold_read.get_or_insert_with(|| depth::Pricing::new(cold(origin, listing)))
                     } else {
-                        direct = depth::Pricing::new(cold(name));
+                        direct = depth::Pricing::new(cold(origin, listing));
                         &mut direct
                     };
                     match read.bounds(order.buy, &leg.limit, &leg.quantity, conditions) {
@@ -986,11 +1038,21 @@ now: Option<u64>,
                 depth: depth_reads.into_boxed_slice(),
                 peers: peer_reads.into_iter().collect(),
             };
-            index.segments.insert(inputs.name.clone(), inputs.bind(menu, segment, index.seen, support, statistics));
+            let origin_key = inputs.name.0.clone();
+            let listing_key = inputs.name.1.clone();
+            let cached = inputs.bind(menu, segment, index.seen, support, statistics);
+            let by_listing = match index.segments.get_mut(origin_key.as_str()) {
+                Some(map) => map,
+                None => index.segments.entry(origin_key).or_default(),
+            };
+            by_listing.insert(listing_key, cached);
         }
     }
     if unvisited != 0 {
-        index.segments.retain(|_, cached| cached.seen == index.seen);
+        for by_listing in index.segments.values_mut() {
+            by_listing.retain(|_, cached| cached.seen == index.seen);
+        }
+        index.segments.retain(|_, by_listing| !by_listing.is_empty());
     }
     if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
         eprintln!("fill_segments {}", serde_json::json!({
@@ -1099,12 +1161,12 @@ mod tests {
         let snapshot = crate::outcome::menu::PricingSnapshot::of_market(&view).unwrap();
         let fills = tracked(&view, &leg);
         let mut cache = FillIndex::default();
-        let mut price = |priced| fills.price_orders(&snapshot, &scoped, &books, &mut cache, &routes, |_| priced, |_| Vec::new()).unwrap();
+        let mut price = |priced| fills.price_orders(&snapshot, &scoped, &books, &mut cache, &routes, |_, _| priced, |_, _| Vec::new()).unwrap();
         let (first, _) = price(true);
         let (second, counts) = price(true);
         assert!(first.law_count() > 0);
         assert!(std::ptr::eq(first.iter().next().unwrap(), second.iter().next().unwrap()));
-        let (fresh, expected) = fills.price_orders(&snapshot, &scoped, &books, &mut FillIndex::default(), &routes, |_| true, |_| Vec::new()).unwrap();
+        let (fresh, expected) = fills.price_orders(&snapshot, &scoped, &books, &mut FillIndex::default(), &routes, |_, _| true, |_, _| Vec::new()).unwrap();
         assert_eq!(counts, expected);
         let dense = CredalSet { laws: fresh.iter().cloned().collect() };
         let rates = BTreeMap::new();
@@ -1114,14 +1176,17 @@ mod tests {
         assert!(cold.problem.domain == warm.problem.domain);
         let (withdrawn, _) = price(false);
         assert!(withdrawn.law_count() < second.law_count());
-        assert_eq!(cache.segments.len(), 1);
+        assert_eq!(
+            cache.segments.values().map(std::collections::HashMap::len).sum::<usize>(),
+            1
+        );
         let mut empty = scoped;
         let menus = std::mem::take(&mut empty.menus);
-        let (retired, _) = fills.price_orders(&snapshot, &empty, &books, &mut cache, &routes, |_| true, |_| Vec::new()).unwrap();
+        let (retired, _) = fills.price_orders(&snapshot, &empty, &books, &mut cache, &routes, |_, _| true, |_, _| Vec::new()).unwrap();
         assert_eq!(retired.law_count(), 0);
         assert!(cache.segments.is_empty());
         empty.menus = menus;
-        let (restored, _) = fills.price_orders(&snapshot, &empty, &books, &mut cache, &routes, |_| true, |_| Vec::new()).unwrap();
+        let (restored, _) = fills.price_orders(&snapshot, &empty, &books, &mut cache, &routes, |_, _| true, |_, _| Vec::new()).unwrap();
         assert_eq!(restored.law_count(), first.law_count());
         assert!(!std::ptr::eq(first.iter().next().unwrap(), restored.iter().next().unwrap()));
     }
@@ -1143,7 +1208,7 @@ mod tests {
         let books = BookIndex::at(&view);
         let snapshot = crate::outcome::menu::PricingSnapshot::of_market(&view).unwrap();
         let price = |fills: &Fills, index: &mut FillIndex| {
-            fills.price_orders(&snapshot, &scoped, &books, index, &routes, |_| true, |_| Vec::new()).unwrap().0
+            fills.price_orders(&snapshot, &scoped, &books, index, &routes, |_, _| true, |_, _| Vec::new()).unwrap().0
         };
         let bounds = |rows: &FillLaws| rows.iter().map(|law| match law {
             Law::Event { lower, .. } | Law::SequentialFill { lower, .. } => (None, lower.clone()),

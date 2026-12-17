@@ -145,6 +145,43 @@ pub(super) fn marginal_grid(
         .collect())
 }
 
+type SingleAtom = Arc<[At]>;
+type MarginalAtoms = (Resolution, Vec<SingleAtom>);
+pub(super) type MarginalBound<'a> = (&'a [SingleAtom], u64, u64);
+
+pub(super) fn marginal_grid_with_atoms<'a>(
+    regions: &ClaimRegions,
+    atoms: &'a [MarginalAtoms],
+    calibrated: &Calibrated,
+    error: f64,
+) -> Result<Vec<MarginalBound<'a>>, Refusal> {
+    let distribution = Distribution::of(&regions.knots, calibrated)?;
+    // On measurement failure the entire fixing can move. Its probability bounds
+    // lost mass once for any event, including both tails of a range.
+    let error = i128::from(up_grid(error)) + i128::from(up_grid(calibrated.measurement()));
+    let full = i128::from(GRID);
+    Ok(atoms
+        .iter()
+        .map(|(outcome, targets)| {
+            let forced = |i: usize, matches: bool| {
+                let cell = &regions.cells[i];
+                !cell.is_empty()
+                    && cell
+                        .iter()
+                        .all(|r| r.as_ref().is_some_and(|x| (x == outcome) == matches))
+            };
+            let forced_true = i128::try_from(distribution.forced(|i| forced(i, true)))
+                .expect("grid mass fits i128");
+            let forced_false = i128::try_from(distribution.forced(|i| forced(i, false)))
+                .expect("grid mass fits i128");
+            let lower = u64::try_from((forced_true - error).clamp(0, full)).expect("grid bound");
+            let upper =
+                u64::try_from((full - forced_false + error).clamp(0, full)).expect("grid bound");
+            (targets.as_slice(), lower, upper)
+        })
+        .collect())
+}
+
 pub(super) fn marginal(
     regions: &ClaimRegions,
     calibrated: &Calibrated,
@@ -156,11 +193,44 @@ pub(super) fn marginal(
         .collect())
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 struct Reading {
     claims: Vec<(String, Key)>,
     regions: ClaimRegions,
     error: f64,
+    single_atoms: OnceLock<Vec<MarginalAtoms>>,
+}
+
+impl PartialEq for Reading {
+    fn eq(&self, other: &Self) -> bool {
+        self.claims == other.claims && self.regions == other.regions && self.error == other.error
+    }
+}
+
+impl Reading {
+    fn single_atoms(&self) -> &[MarginalAtoms] {
+        self.single_atoms.get_or_init(|| {
+            let mut distinct = Vec::new();
+            for outcome in self.regions.cells.iter().flatten().flatten() {
+                if !distinct.contains(outcome) {
+                    distinct.push(outcome.clone());
+                }
+            }
+            distinct
+                .into_iter()
+                .map(|outcome| {
+                    let targets = self
+                        .claims
+                        .iter()
+                        .map(|(origin, key)| {
+                            Arc::from([(origin.clone(), key.clone(), outcome.clone())])
+                        })
+                        .collect();
+                    (outcome, targets)
+                })
+                .collect()
+        })
+    }
 }
 
 /// Claims on one measured statistic. Contract rounding belongs to the
@@ -184,15 +254,25 @@ struct Partition {
 
 type DefiniteRow = (Vec<u8>, Vec<At>, Vec<(usize, Q)>);
 
-#[derive(Default)]
 struct Atom {
-    at: Vec<At>,
+    at: Arc<[At]>,
     intervals: Vec<(usize, usize)>,
     /// Runs of elementary cells that refute this atom (populated when `Partition::has_partial`).
     refuted: Vec<(usize, usize)>,
     /// For a strict partial atom (`assigned.len() < readings.len()`), the runs of strictly partial
     /// cells where this atom is the exact definite assignment. Empty for full atoms.
     partial_cells: Vec<(usize, usize)>,
+}
+
+impl Default for Atom {
+    fn default() -> Self {
+        Self {
+            at: Arc::from([]),
+            intervals: Vec::new(),
+            refuted: Vec::new(),
+            partial_cells: Vec::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -274,6 +354,7 @@ impl Joint {
             claims: origins.iter().map(|o| (o.clone(), key.clone())).collect(),
             regions,
             error,
+            single_atoms: OnceLock::new(),
         });
         Ok(())
     }
@@ -474,7 +555,7 @@ impl Group {
                 }
                 start = boundary;
                 if let Some((id, at, _)) = row {
-                    atoms.entry(id.clone()).or_default().at = at;
+                    atoms.entry(id.clone()).or_default().at = Arc::from(at);
                     previous = Some(id);
                 }
             }
@@ -532,7 +613,12 @@ impl Group {
                 } else {
                     Vec::new()
                 };
-                Atom { at, intervals, refuted, partial_cells }
+                Atom {
+                    at: Arc::from(at),
+                    intervals,
+                    refuted,
+                    partial_cells,
+                }
             })
             .collect();
         Arc::new(Partition {

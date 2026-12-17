@@ -1095,7 +1095,7 @@ fn world_events<'a, 'law>(
                     continue;
                 }
                 let mut predicates = BTreeMap::new();
-                for (origin, listing, resolution) in at {
+                for (origin, listing, resolution) in at.iter() {
                     let mut claims = by_listing.get(listing).into_iter().flatten()
                         .filter(|&&(s, i)| scoped.menus[s].domain.claims[i].origin == *origin)
                         .peekable();

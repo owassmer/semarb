@@ -159,7 +159,7 @@ impl<'a> LawBook<'a> {
             if at.is_empty() {
                 return Err("conditional settlement event has no claims".into());
             }
-            for (origin, listing, _) in at {
+            for (origin, listing, _) in at.iter() {
                 if !affected.contains(&(origin, listing)) {
                     return Err("conditional law prices a claim outside its coverage".into());
                 }

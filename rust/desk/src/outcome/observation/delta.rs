@@ -55,6 +55,10 @@ impl ForecastDelta {
         &self.incidence
     }
 
+    pub fn guards(&self) -> &BTreeMap<Claim, Vec<QuoteGuard>> {
+        &self.guards
+    }
+
     /// Publisher streams referenced by `claim`'s forecast guards or joint/trigger segments.
     pub(crate) fn streams_for(&self, claim: &Claim) -> Vec<(Key, Key)> {
         let mut out = Vec::new();
@@ -159,7 +163,7 @@ pub(super) fn same_world(left: &CredalLaw, right: &CredalLaw) -> bool {
         return false;
     };
     matches!(right, CredalLaw::World { at: a, lower: l, upper: u }
-        if at == a && lower == l && upper == u)
+        if lower == l && upper == u && (Arc::ptr_eq(at, a) || at == a))
 }
 
 pub(super) fn same_branch(left: &ConditionalLaw, right: &ConditionalLaw) -> bool {
@@ -195,7 +199,7 @@ fn incidence(
         if at.is_empty() {
             return Err("observation: empty settlement event");
         }
-        for (origin, listing, _) in at {
+        for (origin, listing, _) in at.iter() {
             let indices = &mut rows
                 .entry((origin.clone(), listing.clone()))
                 .or_default()

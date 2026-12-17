@@ -95,7 +95,7 @@ pub(in crate::outcome) fn project<'a>(
     let mut sources = BTreeMap::<(&String, &Key), Vec<Mass<'_>>>::new();
     for law in laws {
         if let Law::World { at, lower, upper } = law {
-            if let [(origin, listing, outcome)] = at.as_slice() {
+            if let [(origin, listing, outcome)] = at.as_ref() {
                 sources.entry((origin, listing)).or_default().push(Mass {
                     outcome,
                     lower: lower.clone(),
@@ -178,11 +178,11 @@ pub(in crate::outcome) fn project<'a>(
                         }
                     }
                     derived.push(Law::World {
-                        at: vec![(
+                        at: std::sync::Arc::from([(
                             target.origin.clone(),
                             target.listing.clone(),
                             outcome.clone(),
-                        )],
+                        )]),
                         lower: bound.lower,
                         upper: bound.upper,
                     });

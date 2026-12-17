@@ -15,7 +15,7 @@ pub struct RewardIndex {
     pub(super) counts: Option<std::sync::Arc<BTreeMap<super::Kind, super::Count>>>,
     pub(super) profiles: BTreeMap<String, super::OriginProfiles>,
     pub(super) retained_searches: usize,
-    pub(super) scores: BTreeMap<(String, Key), Vec<super::Scored>>,
+    pub(super) scores: std::collections::HashMap<String, std::collections::HashMap<Key, Vec<super::Scored>>>,
     pub(super) anchors: BTreeMap<(usize, Key), std::sync::Arc<super::AnchorPair>>,
 }
 

@@ -83,12 +83,19 @@ impl Queue {
         self,
         dir: &Path,
         tap: &Tap,
+        stop: &crate::StopSignal,
         mut apply: impl FnMut(Delivery) -> io::Result<()>,
     ) -> io::Result<()> {
         if let Some(prefix) = self.prefix {
+            if stop.is_stopped() {
+                return Ok(());
+            }
             let mut archived = match self.span {
                 Some((first, last)) => {
                     tap.wait_archived(last)?;
+                    if stop.is_stopped() {
+                        return Ok(());
+                    }
                     Some(Archive::open(dir, first)?)
                 }
                 None => None,
@@ -97,6 +104,9 @@ impl Queue {
             file.rewind()?;
             let mut input = BufReader::new(file);
             for _ in 0..self.spilled {
+                if stop.is_stopped() {
+                    return Ok(());
+                }
                 let mut bytes = [0; std::mem::size_of::<u64>()];
                 input.read_exact(&mut bytes)?;
                 let seq = u64::from_le_bytes(bytes);
@@ -117,6 +127,9 @@ impl Queue {
             }
         }
         for (_, item) in self.hot {
+            if stop.is_stopped() {
+                return Ok(());
+            }
             apply(item)?;
         }
         Ok(())

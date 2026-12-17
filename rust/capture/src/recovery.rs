@@ -169,7 +169,9 @@ impl Recovery {
                 .name("market-restart".into())
                 .spawn(move || {
                     if let Err(reason) = run.drain(ordered, tap) {
-                        run.fail(reason);
+                        if !run.stop.is_stopped() {
+                            run.fail(reason);
+                        }
                     }
                 })
                 .map_err(|e| format!("start market recovery: {e}"))?,
@@ -254,6 +256,9 @@ impl Recovery {
         }
         let mut sockets = HashMap::new();
         loop {
+            if self.stop.is_stopped() {
+                return Ok(());
+            }
             let batch = {
                 let mut state = self.state.lock().expect("market recovery");
                 if state.queue.is_empty() {
@@ -269,7 +274,10 @@ impl Recovery {
             if let Some(hook) = self.during_drain.lock().unwrap().take() {
                 hook();
             }
-            batch.drain(&self.dir, &tap, |item| self.apply(&mut sockets, item))?;
+            if self.stop.is_stopped() {
+                return Ok(());
+            }
+            batch.drain(&self.dir, &tap, &self.stop, |item| self.apply(&mut sockets, item))?;
         }
     }
 

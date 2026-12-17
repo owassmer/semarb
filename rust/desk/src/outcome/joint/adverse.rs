@@ -45,7 +45,7 @@ pub(super) fn record<'a>(law: &'a Law, rows: &mut BTreeMap<&'a Key, Requirements
     };
     match law {
         Law::World { at, .. } => {
-            for (_, key, _) in at {
+            for (_, key, _) in at.iter() {
                 rows.entry(key).or_default().preserve_settlement = true;
             }
         }
@@ -393,7 +393,7 @@ mod tests {
                 .assemble_bounded(&laws, &BTreeMap::new(), None).unwrap().unwrap()
         };
         let settlement = |p: Q| Law::World {
-            at: vec![(leg.origin.clone(), leg.listing.clone(), Resolution::Determined(Q::one()))],
+            at: std::sync::Arc::from([(leg.origin.clone(), leg.listing.clone(), Resolution::Determined(Q::one()))]),
             lower: p.clone(),
             upper: p,
         };

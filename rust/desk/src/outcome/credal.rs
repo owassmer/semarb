@@ -212,7 +212,7 @@ pub struct Part {
 #[derive(Clone)]
 pub enum Law {
     /// `lower <= P(every named claim at its resolution) <= upper`.
-    World { at: Vec<At>, lower: Q, upper: Q },
+    World { at: Arc<[At]>, lower: Q, upper: Q },
     /// `lower <= P(the claims' joint resolution is one of the rows)`: a credal factor of System
     /// One's, over claims by listing. `None` in a row is any award the claim's terms allow.
     Rows {
