@@ -463,25 +463,34 @@ def test_recorded_holds_must_advance_and_belong_to_this_process(tmp_path):
     started = 2459962558000
     now = 2482594225505
     limit = 120_000_000_000
-    assert health.assess(rows, started, now, limit)[0] == "search_interrupted"
+
+    def judged(at=now):
+        verdict, last = health.assess(rows, started, at, limit)
+        return verdict, last["outcome"]
+
+    # Every row of a continuous chain keeps the writer healthy; its worth is the outcome.
+    assert judged() == ("advancing", "search_interrupted")
     rows[-1]["decision"]["search_interrupted"] = False
-    assert health.assess(rows, started, now, limit)[0] == "no_comparison"
+    assert judged() == ("advancing", "no_comparison")
     value = {"lower": "1", "upper": "1"}
     rows[-1]["decision"].update(chosen=value, holding=value, rounds=1, columns_total=0)
-    assert health.assess(rows, started, now, limit)[0] == "empty_menu"
+    assert judged() == ("advancing", "empty_menu")
     rows[-1]["decision"]["columns_total"] = 25206
-    assert health.assess(rows, started, now, limit)[0] == "publication_unverified"
+    assert judged() == ("advancing", "publication_unverified")
     rows[-1]["decision"]["authorizations"] = []
     rows[-1]["decision"]["orders"] = []
     rows[-1]["published_ns"] = now
-    assert health.assess(rows, started, now, limit)[0] == "awaiting_confirmation"
+    assert judged() == ("advancing", "compared")
     rows[0]["decision"].update(chosen=value, holding=value, rounds=1, columns_total=25206,
                                search_interrupted=False, orders=[], authorizations=[])
     rows[0]["published_ns"] = 2467374400940
-    assert health.assess(rows, started, now, limit)[0] == "advancing"
-    assert health.assess(rows, started, now + 999_999_999, limit)[0] == "stale_comparison"
+    assert judged() == ("advancing", "compared")
+    assert judged(now + 999_999_999) == ("advancing", "compared")
     rows[-1]["published_ns"] = now + 999_999_999
-    assert health.assess(rows, started, now + 999_999_999, limit)[0] == "late_comparison"
+    assert judged(now + 999_999_999) == ("advancing", "late_comparison")
+    # A publication before its own read is a fault in the record.
+    rows[-1]["published_ns"] = rows[-1]["decision"]["evidence"]["market"]["monotonic_ns"] - 1
+    assert health.assess(rows, started, now, limit)[0] == "clock_error"
     rows[-1]["published_ns"] = now
     assert health.assess(rows, started, now + limit, limit)[0] == "stalled"
     assert health.assess(rows, now, now, limit)[0] == "starting"

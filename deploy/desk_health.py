@@ -118,6 +118,15 @@ def follows(previous, previous_receipt, decision, receipt):
             or after.get("monotonic_ns", 0) > before.get("monotonic_ns", 0))
 
 
+# Health is whether the writer works: it is running, on this tape, and records a continuous chain
+# of decisions. What those decisions are worth (each row's outcome, from search_interrupted to
+# compared) is reported beside it and never makes a working writer unhealthy, so neither a
+# release that would make decisions better nor the health unit waits on decisions being good.
+# A process in one of these states is broken, whatever its decisions are worth.
+BROKEN = frozenset({"tape_changed", "custody_unavailable", "clock_error", "recording_failed",
+                    "invalid_receipt", "discontinuous", "decision_error", "authorization_mismatch"})
+
+
 def assess(rows, started_ns, now_ns, max_age_ns):
     """A recorded hold counts. A rejected decision or a receipt from a prior process cannot."""
     progress = []
@@ -145,8 +154,13 @@ def assess(rows, started_ns, now_ns, max_age_ns):
         previous = decision
         # fast::unchanged also records a row on timeout or without an
         # executable comparison. Only funded() supplies both valuations.
+        outcome = decision_outcome(row)
+        # A publication before its read, or custody readiness that contradicts the decision,
+        # is a fault in the record itself, not a verdict on the market.
+        if outcome in ("clock_error", "authorization_mismatch"):
+            return outcome, None
         progress.append(dict(run=market["run"], cut=cut, receipt=receipt, read_ns=when,
-                             outcome=decision_outcome(row), rounds=decision["rounds"]))
+                             outcome=outcome, rounds=decision["rounds"]))
     last = progress[-1] if progress else None
     if rows and not rows[-1].get("decision", {}).get("evidence", {}).get("market"):
         return "decision_error", None
@@ -154,13 +168,6 @@ def assess(rows, started_ns, now_ns, max_age_ns):
         return "stalled", last
     if len(progress) < 2:
         return "starting", last
-    if last["outcome"] != "compared":
-        return last["outcome"], last
-    if now_ns - last["read_ns"] >= 1_000_000_000:
-        return "stale_comparison", last
-    if (progress[-2]["outcome"] != "compared"
-            or now_ns - progress[-2]["read_ns"] > max_age_ns):
-        return "awaiting_confirmation", last
     return "advancing", last
 
 
@@ -249,14 +256,15 @@ def inspect_desk(root, tape, max_age_ns, recover):
     started = max(int(s["ExecMainStartTimestampMonotonic"]) for s in (desk, capture))
     started_ns = started * 1000 + now - time.monotonic_ns()
     health, last = assess(rows, started_ns, now, max_age_ns)
-    status.update(health=health, last=last, uptime_s=(now - started_ns) / 1e9)
+    status.update(health=health, outcome=last["outcome"] if last else None, last=last,
+                  uptime_s=(now - started_ns) / 1e9)
     if rows and "decision" in rows[-1]:
         stamp = rows[-1]["decision"]["evidence"]["market"]["wall_ns"]
         status["last_decision_read_utc_ns"] = stamp
     if last:
         status["age_s"] = (now - last["read_ns"]) / 1e9
     attempted = root / "desk-recovery.json"
-    if recover and health == "advancing":
+    if recover and health == "advancing" and last["outcome"] == "compared":
         attempted.unlink(missing_ok=True)
     if not recover or health != "stalled" or partial:
         return status

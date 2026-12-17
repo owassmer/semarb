@@ -619,13 +619,14 @@ def switch_and_check(target, warm):
         pid = current
         if not (Path('/proc') / pid / 'exe').samefile(target / 'decide'):
             raise RuntimeError('unexpected running decision binary')
+        # The deploy is judged on what it can break: the new process records a continuous
+        # chain. What its decisions are worth is the outcome beside it, never a refusal here.
         if status['health'] == 'advancing':
             return status
-        if status['health'] in ('discontinuous', 'invalid_receipt', 'recording_failed',
-                                'custody_unavailable', 'tape_changed', 'clock_error'):
+        if status['health'] in health['BROKEN']:
             raise RuntimeError(status['health'])
         if time.monotonic() >= deadline:
-            raise RuntimeError(f'no current priced decision: {status}')
+            raise RuntimeError(f'no recorded decision chain from the new process: {status}')
         time.sleep(1)
 
 old_pid = previous['desk']['MainPID']

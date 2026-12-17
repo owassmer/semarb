@@ -57,6 +57,43 @@ def test_the_newest_heartbeat_is_read_from_decides_stderr(tmp_path):
     assert desk_health.latest_heartbeat(err) is None
 
 
+def interrupted(cut, receipt, when):
+    # Recorded cut, recording receipt and CLOCK_BOOTTIME of the 164452Z tape, from a decide whose
+    # every search ran past its authority window: it records, but compares nothing.
+    return {"decision": {"cut": cut, "acts": [], "search_interrupted": True, "rounds": 0,
+                         "chosen": None, "holding": None, "evidence": {"market": {
+        "run": 1797353112188909723, "monotonic_ns": when}}},
+        "recorded": {"Ok": f"recorded:{receipt}"}}
+
+
+STARTED, NOW, LIMIT = 2459962558000, 2482594225505, 120_000_000_000
+
+
+def test_a_process_recording_a_continuous_chain_is_advancing_whatever_its_decisions_are_worth():
+    rows = [interrupted(84097, 805962, 2467374400939), interrupted(336577, 6061301, 2482594225504)]
+    health, last = desk_health.assess(rows, STARTED, NOW, LIMIT)
+    assert (health, last["outcome"]) == ("advancing", "search_interrupted")
+
+
+def test_a_broken_chain_is_broken_and_no_decision_outcome_is():
+    first = interrupted(84097, 805962, 2467374400939)
+    second = interrupted(336577, 6061301, 2482594225504)
+    assert desk_health.assess([second, first], STARTED, NOW, LIMIT)[0] in desk_health.BROKEN
+    second["recorded"] = {"Err": "closed"}
+    assert desk_health.assess([first, second], STARTED, NOW, LIMIT)[0] in desk_health.BROKEN
+    outcomes = {"search_interrupted", "no_comparison", "empty_menu", "publication_unverified",
+                "preparation_incomplete", "expired_at_publication", "late_comparison", "compared"}
+    assert not outcomes & desk_health.BROKEN
+    assert not {"starting", "stalled", "advancing"} & desk_health.BROKEN
+
+
+def test_a_decide_deploy_is_refused_only_for_a_broken_process():
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "deploy"))
+    import release  # noqa: E402
+    assert "status['health'] in health['BROKEN']" in release.DESK
+    assert "'discontinuous', 'invalid_receipt'" not in release.DESK
+
+
 def test_a_decide_still_taking_publications_is_never_restarted():
     # Its heartbeat position is part of the identity that must stay unchanged for a whole
     # interval before a restart, so every advance starts the observation over.
