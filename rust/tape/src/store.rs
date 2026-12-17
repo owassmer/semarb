@@ -2731,6 +2731,15 @@ impl TapeReader {
         Self::open_inner(dir, None, None)?.at(seq, false)
     }
 
+    /// Open a tape directory at `seq` reading only permanent `ledger_*` records
+    /// (`max_rolling = 0`), skipping all rolling `seg_*` market-data segments.
+    ///
+    /// Used by catalog-plane recovery (`History::bridge`), since every catalog-plane receipt is
+    /// recorded in `StorageClass::Permanent` and rolling market-data frames are discarded.
+    pub fn open_at_permanent(dir: &Path, seq: Seq) -> io::Result<Self> {
+        Self::open_inner(dir, None, Some(0))?.at(seq, false)
+    }
+
     /// [`Self::open_at_run`], reading at most `max_rolling` rolling records. With 0 it reads the
     /// run's permanent records alone and opens no market segment, which is all a ledger-only
     /// copy of a tape holds; the rolling records it leaves out are gaps it expects.

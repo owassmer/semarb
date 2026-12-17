@@ -391,8 +391,8 @@ fn serve(options: &Serve) -> Result<(), String> {
     let mut ready_written = false;
     loop {
         if options.stop_file.as_ref().is_some_and(|path| path.exists()) {
-            let final_cut = if history.repair.is_none() {
-                follower.chain().and_then(|chain| {
+            let final_cut = match &history.repair {
+                None => follower.chain().and_then(|chain| {
                     let cut = follower.covered();
                     let view_cut = follower.view().cut_u64();
                     (cut > 0 && view_cut > 0).then_some(factors::root::RootSnapshot {
@@ -401,15 +401,23 @@ fn serve(options: &Serve) -> Result<(), String> {
                         chain,
                         one: &semantics.one,
                     })
-                })
-            } else {
-                None
+                }),
+                Some(repair) => repair.root_cut().and_then(|(cut, view_cut, chain)| {
+                    factors::root::ops_can_open(&history.dir, cut).then_some(
+                        factors::root::RootSnapshot {
+                            cut,
+                            view_cut,
+                            chain,
+                            one: &semantics.one,
+                        },
+                    )
+                }),
             };
             let stopped_at = final_cut.as_ref().map(|snap| snap.cut);
             root_writer.flush_and_join(final_cut)?;
             match stopped_at {
                 Some(cut) => println!("catalog: flushed Meaning root and stopped cleanly at cut {cut}"),
-                None => println!("catalog: stopped cleanly before reaching a persistable live cut"),
+                None => println!("catalog: stopped cleanly before reaching a persistable cut"),
             }
             return Ok(());
         }
@@ -460,6 +468,18 @@ fn serve(options: &Serve) -> Result<(), String> {
                 {
                     last_root_cut = cut;
                     last_root_flush = Instant::now();
+                }
+            }
+        } else if let Some(repair) = &history.repair {
+            if last_root_flush.elapsed() >= ROOT_FLUSH_INTERVAL {
+                if let Some((cut, view_cut, chain)) = repair.root_cut() {
+                    if cut > last_root_cut
+                        && factors::root::ops_can_open(&history.dir, cut)
+                        && root_writer.try_submit(cut, view_cut, chain, &semantics.one)
+                    {
+                        last_root_cut = cut;
+                        last_root_flush = Instant::now();
+                    }
                 }
             }
         }
@@ -723,6 +743,24 @@ impl Repair {
             }
         }
     }
+
+    /// Persistable `(cut, view_cut, chain)` during recovery once `SystemOne` is aligned with the
+    /// advancing replica (never while `Repair::Tape` is still joining prior to `parent.0`).
+    fn root_cut(&self) -> Option<(u64, u64, [u8; 32])> {
+        match self {
+            Self::Store { steps, replica } => {
+                let cut = replica.next();
+                let view_cut = replica.view().cut_u64();
+                (cut > 0 && view_cut > 0).then_some((cut, view_cut, steps.chain()))
+            }
+            Self::Tape { publisher, parent, .. } => {
+                let cut = publisher.taken();
+                let view_cut = publisher.view().cut_u64();
+                (cut >= parent.0 && cut > 0 && view_cut > 0)
+                    .then_some((cut, view_cut, publisher.chain()))
+            }
+        }
+    }
 }
 
 impl History {
@@ -781,8 +819,11 @@ impl History {
         if publisher.taken() == next && publisher.chain() != chain {
             return Err(format!("tape and exact history disagree at {next}"));
         }
-        let tape = TapeReader::open_at(&self.tape, Seq(publisher.taken()))
-            .map_err(|e| format!("open bridge tape: {e}"))?;
+        // Every catalog-plane frame is recorded in `StorageClass::Permanent` (`ledger_*`), while
+        // `StorageClass::Rolling` (`seg_*`) holds only market-plane frames. Reading permanent
+        // segments skips rolling market data and remains resilient when rolling segments prune.
+        let tape = TapeReader::open_at_permanent(&self.tape, Seq(publisher.taken()))
+            .map_err(|e| format!("open permanent bridge tape: {e}"))?;
         self.repair = Some(Repair::Tape {
             publisher: Box::new(publisher),
             tape: Box::new(tape),
@@ -845,19 +886,54 @@ impl History {
                         };
                         break Replica::at(publisher.into_folded(), Some(self.blobs.clone()), target, digest);
                     }
-                    let env = tape.read_next().map_err(|e| format!("read bridge tape: {e}"))?
-                        .ok_or_else(|| format!("bridge tape ended at {} before {target}", publisher.taken()))?;
-                    let joining = publisher.taken() < *next;
-                    let step = publisher.take(&env)
-                        .map_err(|e| format!("bridge receipt {}: {e}", env.seq.0))?;
-                    if publisher.taken() > target || (joining && publisher.taken() > *next)
-                        || (publisher.taken() == *next && publisher.chain() != *expected)
-                    {
-                        return Err(format!("tape and exact history disagree at {}", publisher.taken()));
-                    }
-                    if !joining {
-                        if let Some(step) = step {
-                            reader.apply_transition(publisher.view(), step.step.transition.events())?;
+                    let env = tape.read_next().map_err(|e| format!("read bridge tape: {e}"))?;
+                    match env {
+                        None => {
+                            // Permanent ledger reached EOF before `target`: any remaining receipts
+                            // below `target` belong to skipped rolling market segments (verified
+                            // cryptographically when `follower.resume_verified` checks `digest`).
+                            if publisher.taken() < *next && publisher.chain() != *expected {
+                                return Err(format!("tape and exact history disagree at {next}"));
+                            }
+                            let digest = publisher.chain();
+                            let Some(Repair::Tape { publisher, .. }) = self.repair.take() else {
+                                return Err("lost tape cursor".into());
+                            };
+                            break Replica::at(publisher.into_folded(), Some(self.blobs.clone()), target, digest);
+                        }
+                        Some(env) if env.seq.0 >= target => {
+                            // Next permanent record is at or past `target`, proving no catalog-plane
+                            // step exists in `[publisher.taken(), target)`.
+                            if publisher.taken() < *next && publisher.chain() != *expected {
+                                return Err(format!("tape and exact history disagree at {next}"));
+                            }
+                            let digest = publisher.chain();
+                            let Some(Repair::Tape { publisher, .. }) = self.repair.take() else {
+                                return Err("lost tape cursor".into());
+                            };
+                            break Replica::at(publisher.into_folded(), Some(self.blobs.clone()), target, digest);
+                        }
+                        Some(env) => {
+                            if publisher.taken() < *next && env.seq.0 >= *next {
+                                if publisher.chain() != *expected {
+                                    return Err(format!("tape and exact history disagree at {next}"));
+                                }
+                                publisher.pass(*next);
+                            }
+                            let joining = publisher.taken() < *next;
+                            let step = publisher.take(&env)
+                                .map_err(|e| format!("bridge receipt {}: {e}", env.seq.0))?;
+                            if publisher.taken() > target
+                                || (joining && publisher.taken() > *next)
+                                || (publisher.taken() == *next && publisher.chain() != *expected)
+                            {
+                                return Err(format!("tape and exact history disagree at {}", publisher.taken()));
+                            }
+                            if !joining {
+                                if let Some(step) = step {
+                                    reader.apply_transition(publisher.view(), step.step.transition.events())?;
+                                }
+                            }
                         }
                     }
                 }
@@ -1243,7 +1319,7 @@ mod tests {
                     kind: 200,
                     payload,
                 },
-                StorageClass::Rolling,
+                StorageClass::Permanent,
             )])?;
         }
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join("rows/evidence/fixtures/kalshi");
@@ -2175,6 +2251,150 @@ mod tests {
         assert_eq!(parsed["chain"].as_str(), Some(factors::root::hex32(&chain).as_str()));
         assert_eq!(parsed["code_identity"].as_str(), before["code_identity"].as_str());
         assert_eq!(parsed["claims"].as_u64(), Some(u64::try_from(publisher.view().resolved_listings().count())?));
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn permanent_only_bridge_recovers_with_pruned_ops_and_deleted_rolling_segments(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "catalog-permanent-bridge-{}",
+            tape::clock::now().monotonic_ns
+        ));
+        std::fs::create_dir(&root)?;
+        let tape = root.join("tape");
+        recording(&tape)?;
+        let blobs = TapeReader::open(&tape)?.blob_store();
+        let bodies = desk::tape_bodies(blobs.clone());
+        let records: Vec<tape::record::Envelope> = {
+            let mut reader = TapeReader::open(&tape)?;
+            let mut all = Vec::new();
+            while let Some(env) = reader.read_next()? {
+                all.push(env);
+            }
+            all
+        };
+
+        // 1. Fold cold reference through all records, recording both a mid-rolling-tail target
+        //    (right after the rolling ws/v2 book frames, before `Record::Stopped`) and `end_cut`.
+        let mut cold = Capture::start(&tape, blobs.clone())?;
+        let (send, _sent) = mpsc::channel();
+        let (_refuse, refused) = mpsc::channel();
+        let mut repins = Repins { queued: BTreeMap::new(), send, refused, bodies: bodies.clone() };
+        let mut rolling_tail_target: Option<(u64, [u8; 32])> = None;
+        for env in &records {
+            cold.step(env, &mut repins)?;
+            if rolling_tail_target.is_none() && cold.follower.view().cut_u64() < cold.follower.covered() {
+                rolling_tail_target = Some((cold.follower.covered(), cold.follower.chain().ok_or("tail chain")?));
+            }
+        }
+        cold.store.flush()?;
+        let (tail_cut, tail_chain) = rolling_tail_target.ok_or("missing rolling tail")?;
+        let end_cut = cold.follower.covered();
+        let end_chain = cold.follower.chain().ok_or("end chain")?;
+        let all_req = CatalogRequest::Factors { claims: Vec::new(), at_least: end_cut };
+        let CatalogReply::Lowered { relation: cold_relation, .. } =
+            cold.book.prepare(&all_req, end_cut, end_chain)?()
+        else {
+            return Err("missing cold relation".into());
+        };
+        let cold_census = cold.book.one.decision_census().clone();
+
+        // 2. Simulate live `080812Z` conditions: catalog ops store is pruned (no steps from 0),
+        //    no Meaning root exists, and ALL rolling `seg_*.zst` market segments are deleted.
+        let pruned_ops = root.join("pruned-ops");
+        std::fs::create_dir_all(&pruned_ops)?;
+        std::fs::write(pruned_ops.join("pruned"), b"")?;
+        let mut removed_rolling = 0usize;
+        for entry in std::fs::read_dir(&tape)? {
+            let path = entry?.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                // classified(wire_fact): "seg_" rolling segment prefix length
+                const SEG_PREFIX_LEN: usize = 4;
+                if name.len() > SEG_PREFIX_LEN && &name.as_bytes()[..SEG_PREFIX_LEN] == b"seg_" {
+                    std::fs::remove_file(&path)?;
+                    removed_rolling += 1;
+                }
+            }
+        }
+        assert!(removed_rolling > 0, "fixture tape had rolling seg_*.zst files to delete");
+
+        // 3. Bridge cold from receipt 0 to both `tail_cut` (inside skipped rolling tail) and
+        //    `end_cut`, verifying exact chain, Factors, and DecisionCensus parity without rolling.
+        let mut preamble = Vec::new();
+        (forms(), false, Some(ops::plane_name(intake::Plane::Catalog).to_owned())).encode(&mut preamble);
+        // classified(test_fixture): ring slot capacity for permanent-only bridge verification
+        const BRIDGE_RING_CAP: u64 = 65_536;
+        for (target_cut, expected_chain, check_end) in [
+            (tail_cut, tail_chain, false),
+            (end_cut, end_chain, true),
+        ] {
+            let ring_path = root.join(format!("bridge-{target_cut}.ring"));
+            let _idle = tape::shm::RingWriter::create(&ring_path, BRIDGE_RING_CAP, 1, target_cut, &preamble)?;
+            let mut follower = attach(&ring_path, &blobs)?;
+            let mut history = History {
+                dir: pruned_ops.clone(),
+                tape: tape.clone(),
+                blobs: blobs.clone(),
+                anchor: None,
+                repair: None,
+            };
+            let mut book = factors::Book::open(&tape, bodies.clone())?;
+            let mut reported = std::time::Instant::now();
+            while !follow_slice(&mut follower, &mut history, &mut book, &mut repins, &mut reported)? {}
+            assert_eq!(follower.covered(), target_cut);
+            assert_eq!(follower.chain(), Some(expected_chain));
+            if check_end {
+                let CatalogReply::Lowered { relation, .. } =
+                    book.prepare(&all_req, end_cut, end_chain)?()
+                else {
+                    return Err("missing bridged relation".into());
+                };
+                assert!(relation == cold_relation, "permanent-only bridge matches cold Factors");
+                assert!(*book.one.decision_census() == cold_census, "permanent-only bridge matches cold census");
+            }
+        }
+
+        // 4. Adversarial: if a live ring step at `tail_cut` carries a divergent parent digest,
+        //    `resume_verified` fails closed instead of silently joining across mismatched history.
+        let forged_ring = root.join("forged.ring");
+        let mut forged_writer = tape::shm::RingWriter::create(&forged_ring, BRIDGE_RING_CAP, 2, tail_cut, &preamble)?;
+        let mut steps = ops::Steps::open_store(&cold.history.dir)?;
+        let mut forged_step = None;
+        while let Some(rec) = steps.next_step()? {
+            if rec.step.cut() >= tail_cut {
+                forged_step = Some(rec);
+                break;
+            }
+        }
+        let rec = forged_step.ok_or("step at or past tail_cut")?;
+        let mut bytes = Vec::new();
+        rec.step.encode(&mut bytes);
+        let mut bad_chain = rec.chain;
+        bad_chain[0] ^= 0xff;
+        bytes.extend_from_slice(&bad_chain);
+        forged_writer.publish(rec.step.cut(), &bytes)?;
+        let mut forged_follower = attach(&forged_ring, &blobs)?;
+        let mut forged_history = History {
+            dir: pruned_ops,
+            tape: tape.clone(),
+            blobs,
+            anchor: None,
+            repair: None,
+        };
+        let mut forged_book = factors::Book::open(&tape, bodies)?;
+        let mut reported = std::time::Instant::now();
+        let mut joined_err = None;
+        while joined_err.is_none() {
+            match follow_slice(&mut forged_follower, &mut forged_history, &mut forged_book, &mut repins, &mut reported) {
+                Ok(true) => break,
+                Ok(false) => continue,
+                Err(why) => joined_err = Some(why),
+            }
+        }
+        assert!(joined_err.is_some(), "divergent ring chain past permanent-only bridge must fail closed");
 
         std::fs::remove_dir_all(root)?;
         Ok(())

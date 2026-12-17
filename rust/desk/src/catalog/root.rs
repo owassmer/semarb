@@ -248,7 +248,7 @@ fn identity_mismatch(expected: &Identity, found: &Identity) -> &'static str {
 }
 
 /// Check whether `ops_dir` has the checkpoints or unpruned steps needed to reach `cut`.
-fn ops_can_open(ops_dir: &Path, cut: u64) -> bool {
+pub fn ops_can_open(ops_dir: &Path, cut: u64) -> bool {
     if matches!(ops::opens_through(ops_dir, cut), Ok(true)) {
         return true;
     }
