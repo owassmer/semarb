@@ -147,11 +147,17 @@ pub(super) struct Cached {
 }
 
 impl Cached {
-    pub(super) fn matches(&mut self, menu: &Menu, inputs: &Inputs, statistics: &Arc<super::Statistics>, cold: impl FnOnce() -> super::depth::Read) -> bool {
+    pub(super) fn matches(
+        &mut self,
+        menu: &Menu,
+        inputs: &Inputs,
+        statistics: &Arc<super::Statistics>,
+        cold: impl FnOnce() -> super::depth::ColdKey,
+    ) -> bool {
         if self.inputs != *inputs || !self.orders.ptr_eq(&menu.alternatives.identity()) {
             return false;
         }
-        if self.support.cold.as_ref().is_some_and(|read| *read != cold()) {
+        if self.support.cold.as_ref().is_some_and(|prior| *prior != cold()) {
             return false;
         }
         if !std::ptr::eq(self.checked.as_ptr(), Arc::as_ptr(statistics)) {
@@ -167,8 +173,8 @@ impl Cached {
 #[derive(PartialEq, Eq)]
 pub(super) struct Inputs {
     pub name: Name,
-    touch: Option<(Option<Q>, Option<Q>)>,
-    priced: bool,
+    pub(super) touch: Option<(Option<Q>, Option<Q>)>,
+    pub(super) priced: bool,
 }
 
 impl Inputs {

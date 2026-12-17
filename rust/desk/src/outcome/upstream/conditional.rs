@@ -1,7 +1,7 @@
 //! Price one stream publication over its entire normalized guard interval.
 //! The pre-armed model uses the fixing alone. It never inherits a spot or
 //! option observation that could move independently before exercise.
-use super::{marginal, Group, Joint, Law};
+use super::{grid_q, marginal_grid, Group, Joint, Law, GRID};
 use crate::outcome::{
     credal::CredalSet,
     observation::{ConditionalLaw, Fixings, Refusal, Series},
@@ -9,6 +9,9 @@ use crate::outcome::{
 use exact::num::Q;
 use std::collections::{BTreeMap, BTreeSet};
 use view::{Key, QuoteGuard, Stamp};
+
+// classified(measured_machine): parallel guard threshold amortizing scoped worker spawn on 2 cores
+const PARALLEL_GUARDS_MIN: usize = 16;
 
 type Claim = (String, Key);
 
@@ -104,24 +107,57 @@ impl Joint {
             }
         }
         let mut result = Vec::new();
+        let workers = match std::thread::available_parallelism() {
+            Ok(n) => n.get(),
+            Err(_) => 1,
+        };
         for stream in streams.into_values() {
             let Some(next) = stream.next else { continue };
-            for guard in &stream.guards {
+            let claims: Vec<Claim> = stream.affected.into_iter().collect();
+            let eval_guard = |guard: &&QuoteGuard| -> (Option<Template>, Vec<Refusal>) {
                 let low = guard.low.as_ref();
                 let high = guard.high.as_ref();
                 let mut laws = Vec::new();
+                let mut refused = Vec::new();
                 for group in &stream.groups {
                     if let Err(why) = group.reprice(low, high, &mut laws) {
-                        refuse(why);
+                        refused.push(why);
                     }
                 }
-                if !laws.is_empty() {
-                    result.push(Template {
-                        next,
-                        claims: stream.affected.iter().cloned().collect(),
-                        guards: vec![(**guard).clone()],
-                        credal: CredalSet { laws },
-                    });
+                let template = (!laws.is_empty()).then(|| Template {
+                    next,
+                    claims: claims.clone(),
+                    guards: vec![(**guard).clone()],
+                    credal: CredalSet { laws },
+                });
+                (template, refused)
+            };
+            if workers > 1 && stream.guards.len() >= PARALLEL_GUARDS_MIN {
+                let mid = stream.guards.len() / 2;
+                let (left, right) = stream.guards.split_at(mid);
+                let (left_out, right_out) = std::thread::scope(|scope| {
+                    let handle = scope.spawn(|| right.iter().map(eval_guard).collect::<Vec<_>>());
+                    let left_out: Vec<_> = left.iter().map(eval_guard).collect();
+                    let right_out = handle.join().expect("conditional guard worker");
+                    (left_out, right_out)
+                });
+                for (template, refused) in left_out.into_iter().chain(right_out) {
+                    for why in refused {
+                        refuse(why);
+                    }
+                    if let Some(template) = template {
+                        result.push(template);
+                    }
+                }
+            } else {
+                for guard in &stream.guards {
+                    let (template, refused) = eval_guard(guard);
+                    for why in refused {
+                        refuse(why);
+                    }
+                    if let Some(template) = template {
+                        result.push(template);
+                    }
                 }
             }
         }
@@ -139,15 +175,17 @@ impl Group {
         let forecast = self.calibrated.triggered(low, high)?;
         let mut priced = Vec::new();
         for reading in &self.readings {
-            for (outcome, (lower, upper)) in marginal(&reading.regions, &forecast, reading.error)? {
-                if lower.is_zero() && upper == Q::one() {
+            for (outcome, (lower, upper)) in marginal_grid(&reading.regions, &forecast, reading.error)? {
+                if lower == 0 && upper == GRID {
                     continue;
                 }
+                let lo = grid_q(lower);
+                let hi = grid_q(upper);
                 for (origin, key) in &reading.claims {
                     priced.push(Law::World {
                         at: vec![(origin.clone(), key.clone(), outcome.clone())],
-                        lower: lower.clone(),
-                        upper: upper.clone(),
+                        lower: lo.clone(),
+                        upper: hi.clone(),
                     });
                 }
             }

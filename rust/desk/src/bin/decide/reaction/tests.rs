@@ -359,7 +359,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     let Event::BookSnapshot { listing: sibling_id, .. } = &sibling else { panic!() };
     let peer_key = (origin.to_owned(), view::scoped_key(sibling_id.id()));
     for key in [&book_key, &peer_key] {
-        economic.inputs.check(key, &books, false, true, false, |observed| {
+        economic.inputs.check((&key.0, &key.1), &books, false, true, false, |observed| {
             assert_eq!(observed, Some(later.monotonic_ns));
             Ok(0)
         }).unwrap();
@@ -368,7 +368,11 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     let (bid, ask) = books.touch(&book_key).unwrap();
     assert!(bid == &external.bid);
     assert!(ask == &external.ask);
-    Arc::get_mut(&mut touches).unwrap().insert(book_key.clone(), external);
+    Arc::get_mut(&mut touches)
+        .unwrap()
+        .entry(book_key.0.clone())
+        .or_default()
+        .insert(book_key.1.clone(), external);
     economic.inputs.finish(&touches);
     drop(touches);
     let clocks = books.clocks.clone();
@@ -859,13 +863,13 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         let names = names(&market);
         economic.inputs.begin(|slot| names.get(slot)?.as_ref(), &delta)
     };
-    assert!(previous_touches.contains_key(&book_key));
-    economic.inputs.check(&book_key, &next, false, true, false, |observed| {
+    assert!(previous_touches.get(&book_key.0).is_some_and(|m| m.contains_key(&book_key.1)));
+    economic.inputs.check((&book_key.0, &book_key.1), &next, false, true, false, |observed| {
         assert_eq!(observed, Some(stamp.monotonic_ns));
         Ok(1)
     }).unwrap();
-    assert_eq!(economic.inputs.check(&book_key, &next, false, true, false, |_| panic!()), Ok(1));
-    economic.inputs.check(&peer_key, &next, false, true, false, |observed| {
+    assert_eq!(economic.inputs.check((&book_key.0, &book_key.1), &next, false, true, false, |_| panic!()), Ok(1));
+    economic.inputs.check((&peer_key.0, &peer_key.1), &next, false, true, false, |observed| {
         assert_eq!(observed, None);
         Ok(0)
     }).unwrap();
@@ -902,9 +906,9 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         let names = names(&market);
         economic.inputs.begin(|slot| names.get(slot)?.as_ref(), &delta)
     };
-    assert!(previous_touches.contains_key(&book_key));
-    assert!(!retired.contains_key(&book_key));
-    economic.inputs.check(&book_key, &next, false, true, false, |observed| {
+    assert!(previous_touches.get(&book_key.0).is_some_and(|m| m.contains_key(&book_key.1)));
+    assert!(!retired.get(&book_key.0).is_some_and(|m| m.contains_key(&book_key.1)));
+    economic.inputs.check((&book_key.0, &book_key.1), &next, false, true, false, |observed| {
         assert_eq!(observed, None);
         Ok(0)
     }).unwrap();

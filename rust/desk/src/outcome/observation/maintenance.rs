@@ -485,13 +485,8 @@ impl State {
             stream.templates = stream.joint.templates(&fixings, |why| {
                 *stream.refusals.entry(why.to_owned()).or_default() += 1;
             });
-            for template in &mut stream.templates {
-                self.links.cover(
-                    &mut template.claims,
-                    &mut template.credal,
-                    &mut stream.refusals,
-                );
-            }
+            self.links
+                .cover_batch(&mut stream.templates, &mut stream.refusals);
             if !stream.templates.is_empty() {
                 self.scheduled.insert(series.clone());
             }

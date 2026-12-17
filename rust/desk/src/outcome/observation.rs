@@ -483,33 +483,55 @@ fn instant_ns(at: &UtcInstant) -> Result<i128, Refusal> {
 
 // classified(wire_fact): IEEE 754 binary64 carries 53 significant bits, so a grid of 2^-60 holds every probability at or above 2^-7 the arithmetic states, exactly
 /// The grid probabilities are stated on, `2^-60`: the head rounds outward to it.
-const GRID: u64 = 1 << 60;
+pub(super) const GRID: u64 = 1 << 60;
+
+/// `p` rounded down onto the `2^-60` grid in `0..=GRID`.
+pub(super) fn down_grid(p: f64) -> u64 {
+    if p.is_nan() || p <= 0.0 {
+        return 0;
+    }
+    if p >= 1.0 {
+        return GRID;
+    }
+    on_grid(p, false)
+}
+
+/// `p` rounded up onto the `2^-60` grid in `0..=GRID`.
+pub(super) fn up_grid(p: f64) -> u64 {
+    if p.is_nan() || p >= 1.0 {
+        return GRID;
+    }
+    if p <= 0.0 {
+        return 0;
+    }
+    on_grid(p, true).min(GRID)
+}
+
+/// Exact rational for a `2^-60` grid count `n` in `0..=GRID`, factoring out powers of two before
+/// constructing `PosQ` so `gcd` reduces in O(1).
+pub(super) fn grid_q(n: u64) -> Q {
+    if n == 0 {
+        return Q::zero();
+    }
+    if n >= GRID {
+        return Q::one();
+    }
+    let tz = n.trailing_zeros();
+    Q::from_u64_ratio(
+        Sign::Pos,
+        n >> tz,
+        PosMag::from_u64(GRID >> tz).expect("positive"),
+    )
+}
 
 /// `p` as an exact rational at or below it, on the grid, within `[0, 1]`.
 pub fn down(p: f64) -> Q {
-    if p.is_nan() || p <= 0.0 {
-        return Q::zero();
-    }
-    if p >= 1.0 {
-        return Q::one();
-    }
-    let n = on_grid(p, false);
-    Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(GRID).expect("positive"))
+    grid_q(down_grid(p))
 }
 
 /// `p` as an exact rational at or above it, on the grid, within `[0, 1]`.
 pub fn up(p: f64) -> Q {
-    if p.is_nan() || p >= 1.0 {
-        return Q::one();
-    }
-    if p <= 0.0 {
-        return Q::zero();
-    }
-    let n = on_grid(p, true);
-    if n >= GRID {
-        return Q::one();
-    }
-    Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(GRID).expect("positive"))
+    grid_q(up_grid(p))
 }
 
 /// One whole-second point on a published series' path, carrying its exact stated value alongside
@@ -2011,14 +2033,25 @@ impl Calibrated {
     }
 
     /// One arbitrary distribution shared by every boundary of this forecast.
-    pub(super) fn arbitrary_mass(&self) -> Q {
+    pub(super) fn arbitrary_mass_grid(&self) -> u64 {
         if self.law.n_observed == self.law.n_window {
-            return Q::zero();
+            return 0;
         }
-        down(drivers::jump_mass(
+        down_grid(drivers::jump_mass(
             self.law.exposure_seconds,
             self.stratum.trials,
         ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn arbitrary_mass(&self) -> Q {
+        grid_q(self.arbitrary_mass_grid())
+    }
+
+    #[cfg(test)]
+    pub(super) fn recorded_below(&self, k: &Q, strict: bool) -> Result<(Q, Q), Refusal> {
+        let (lo, hi) = self.recorded_below_grid(k, strict)?;
+        Ok((grid_q(lo), grid_q(hi)))
     }
 
     /// The chance the series as recorded disagrees with the publication the fixing is taken
@@ -2030,39 +2063,40 @@ impl Calibrated {
 
     /// Bounds on `P(fixing < k)` (`strict`) or `P(fixing <= k)`, as exact rationals.
     pub fn below(&self, k: &Q, strict: bool) -> Result<(Q, Q), Refusal> {
-        let (lo, hi) = self.recorded_below(k, strict)?;
-        let m = up(self.measurement());
-        Ok((lo.sub(&m).max(&Q::zero()), hi.add(&m).min(&Q::one())))
+        let (lo, hi) = self.recorded_below_grid(k, strict)?;
+        let m = up_grid(self.measurement());
+        let lower = u64::try_from((i128::from(lo) - i128::from(m)).max(0)).expect("grid bound");
+        let upper = (hi + m).min(GRID);
+        Ok((grid_q(lower), grid_q(upper)))
     }
 
     /// Push the recorded variable through a whole event before applying the chance
     /// the publisher and settlement disagree. Every endpoint shares that event.
-    pub(super) fn recorded_below(&self, k: &Q, strict: bool) -> Result<(Q, Q), Refusal> {
+    /// Exact integer grid counts in `0..=GRID` (`n / 2^60`).
+    pub(super) fn recorded_below_grid(&self, k: &Q, strict: bool) -> Result<(u64, u64), Refusal> {
         let (c, exclude_tie) = self.law.boundary_tie(k, strict)?;
         if let Some(below) = self.statistic.crossed(&c, exclude_tie) {
-            let probability = if below { Q::one() } else { Q::zero() };
-            return Ok((probability.clone(), probability));
+            let probability = if below { GRID } else { 0 };
+            return Ok((probability, probability));
         }
-        let (lo, hi) = if let Some(mean) = self.statistic.exact(&self.law)? {
+        if let Some(mean) = self.statistic.exact(&self.law)? {
             // Every second published: the mean is exact, and so is which side of `c` it is.
-            match mean.compare(&c) {
-                exact::num::Cmp::Less => (1.0, 1.0),
-                exact::num::Cmp::Greater => (0.0, 0.0),
+            return Ok(match mean.compare(&c) {
+                exact::num::Cmp::Less => (GRID, GRID),
+                exact::num::Cmp::Greater => (0, 0),
                 exact::num::Cmp::Equal => match exclude_tie {
-                    Some(true) => (0.0, 0.0),
-                    Some(false) => (1.0, 1.0),
+                    Some(true) => (0, 0),
+                    Some(false) => (GRID, GRID),
                     // Only a tie-unspecified rounding boundary leaves either neighbour admissible.
-                    None => (0.0, 1.0),
+                    None => (0, GRID),
                 },
-            }
-        } else {
-            let boundary = q_f64(&c);
-            let market = self
-                .trigger
-                .or_else(|| self.market.get(&boundary.to_bits()).copied());
-            return self.node.probability(self, boundary, market);
-        };
-        Ok((down(lo), up(hi)))
+            });
+        }
+        let boundary = q_f64(&c);
+        let market = self
+            .trigger
+            .or_else(|| self.market.get(&boundary.to_bits()).copied());
+        self.node.probability_grid(self, boundary, market)
     }
 }
 

@@ -961,18 +961,24 @@ fn prepare_at(
     // Limit-dependent guard values are built from the actual selected leg.
     // RFQs carry their own evidence even on the same agreement.
     let mut listings = conditional::Listings::new();
+    let mut obs_keys = std::collections::HashSet::<(&str, &Key)>::with_capacity(
+        dependencies.len() + fixings.len() + replacements.len(),
+    );
+    for (o, k) in dependencies.keys().chain(fixings.keys()).chain(replacements.keys()) {
+        obs_keys.insert((o.as_str(), k));
+    }
     let context = InputContext {
         books: &books, fixings: &fixings, dependencies: &dependencies, issued,
-        replacements: &replacements,
+        replacements: &replacements, obs_keys,
     };
     times.makers = state.inputs.begin(|slot| state.menus.name(slot), state.menus.delta());
     let mut next_slot = 0;
     state.menus.require_inputs(
         &mut scoped,
         |leg, joint| {
-            let key = (leg.origin.clone(), leg.listing.clone());
             let mut check = |observed: Option<u64>| {
-                times.require_current(&context, &key, observed, leg, joint).map_err(|why| {
+                times.require_current(&context, &leg.origin, &leg.listing, observed, leg, joint).map_err(|why| {
+                    let key = (leg.origin.clone(), leg.listing.clone());
                     let carrier = match (&leg.quote, books.clocks.continuity(&key)) {
                         (Some(_), _) => "quote",
                         (None, Some(_)) => "connection",
@@ -982,7 +988,7 @@ fn prepare_at(
                         Some(ns) => issued.monotonic_ns.checked_sub(ns),
                         None => None,
                     };
-                    input_refusal(why, &key.0, carrier, quiet)
+                    input_refusal(why, &leg.origin, carrier, quiet)
                 })?;
                 let slot = next_slot;
                 next_slot += 1;
@@ -991,7 +997,7 @@ fn prepare_at(
             if leg.quote.is_some() {
                 return check(None);
             }
-            state.inputs.check(&key, &books, leg.mode.immediate(), leg.side == Side::Buy, joint, check)
+            state.inputs.check((&leg.origin, &leg.listing), &books, leg.mode.immediate(), leg.side == Side::Buy, joint, check)
         },
         |leg| {
             if !conditional.is_empty() {
@@ -1375,7 +1381,10 @@ fn order_guards(
         guards.extend_from_slice(&quote.guards);
     } else if !leg.mode.immediate() {
         let listing = Agreement::of(Name::of(&leg.listing.0, &leg.listing.1));
-        let touch = times.makers.get(&(leg.origin.clone(), leg.listing.clone()))
+        let touch = times
+            .makers
+            .get(leg.origin.as_str())
+            .and_then(|by_listing| by_listing.get(&leg.listing))
             .ok_or("maker lacks priced book")?;
         guards.push(touch.guard(&leg.origin, listing, leg.side, &leg.limit)?);
     }
@@ -2774,6 +2783,7 @@ struct InputContext<'a> {
     dependencies: &'a BTreeMap<(String, Key), Vec<QuoteGuard>>,
     issued: view::Stamp,
     replacements: &'a BTreeMap<(String, Key), Vec<&'a desk::outcome::observation::ConditionalLaw>>,
+    obs_keys: std::collections::HashSet<(&'a str, &'a Key)>,
 }
 
 impl InputTimes {
@@ -2888,12 +2898,14 @@ impl InputTimes {
     fn require_current(
         &mut self,
         context: &InputContext<'_>,
-        key: &(String, Key),
+        origin: &str,
+        listing: &Key,
         observed: Option<u64>,
         leg: &desk::outcome::Leg,
         joint: bool,
     ) -> Result<(), String> {
-        let InputContext { books, fixings, dependencies, issued, replacements } = *context;
+        let InputContext { books, fixings, dependencies, issued, replacements, obs_keys } = context;
+        let issued = *issued;
         let at = issued.monotonic_ns;
         let native = match &leg.quote {
             Some(quote) => self.oldest(quote.oldest_input_ns, &quote.guards, at)?,
@@ -2913,23 +2925,45 @@ impl InputTimes {
             return Err("order cites future evidence".into());
         }
         if leg.quote.is_none() && !leg.mode.immediate() {
-            if !self.makers.contains_key(key) {
-                let (bid, ask) = books.touch(key).ok_or("maker lacks priced book")?;
-                Arc::get_mut(&mut self.makers).ok_or("maker snapshot already issued")?
-                    .insert(key.clone(), MakerTouch { bid: bid.clone(), ask: ask.clone() });
+            if let Some(touch) = self.makers.get(origin).and_then(|m| m.get(listing)) {
+                touch.own(leg.side)?;
+            } else {
+                let key = (origin.to_owned(), listing.clone());
+                let (bid, ask) = books.touch(&key).ok_or("maker lacks priced book")?;
+                let touch = MakerTouch { bid: bid.clone(), ask: ask.clone() };
+                touch.own(leg.side)?;
+                Arc::get_mut(&mut self.makers)
+                    .ok_or("maker snapshot already issued")?
+                    .entry(key.0)
+                    .or_default()
+                    .insert(key.1, touch);
             }
-            self.makers[key].own(leg.side)?;
         }
         // A lone leg's window starts at the read, and only its observations can start it
         // earlier.
         let start = if aged { native } else { at };
+        if !obs_keys.contains(&(origin, listing)) {
+            current_at(start, at, immediate)?;
+            let until = start
+                .checked_add(validity_ns(immediate))
+                .ok_or("input expiry overflow")?;
+            let latest = Some(until);
+            self.latest = self.latest.max(latest);
+            let slot = &mut self.horizons[usize::from(immediate)];
+            *slot = Some(match *slot {
+                Some((low, high)) => (low.min(until), high.max(until)),
+                None => (until, until),
+            });
+            return Ok(());
+        }
+        let key = (origin.to_owned(), listing.clone());
         let current = || -> Result<u64, String> {
             let mut first = start;
             let mut cap = u64::MAX;
-            if let Some(inputs) = dependencies.get(key) {
+            if let Some(inputs) = dependencies.get(&key) {
                 first = self.oldest(first, inputs, at)?;
             }
-            if let Some(regions) = fixings.get(key) {
+            if let Some(regions) = fixings.get(&key) {
                 let (guards, deadline) = order_guards(leg, self, Some(regions), issued, 0)?;
                 first = self.oldest(first, &guards, at)?;
                 if deadline <= at {
@@ -2940,7 +2974,7 @@ impl InputTimes {
             current_at(first, at, immediate)?;
             Ok(cap.min(first.checked_add(validity_ns(immediate)).ok_or("input expiry overflow")?))
         };
-        let replacement = replacements.get(key).into_iter().flatten()
+        let replacement = replacements.get(&key).into_iter().flatten()
             .filter(|law| law.valid_until_ns > at && !law.guards.is_empty())
             .filter_map(|law| {
                 // The auction reports each invalid guard separately. It
@@ -5377,7 +5411,11 @@ mod tests {
             region(Some(q(4_999_970, 100)), None),
         ])]);
         let mut times = InputTimes::at(&Folded::default());
-        Arc::get_mut(&mut times.makers).unwrap().insert(key.clone(), MakerTouch { bid: Some(q(45, 100)), ask: None });
+        Arc::get_mut(&mut times.makers)
+            .unwrap()
+            .entry(key.0.clone())
+            .or_default()
+            .insert(key.1.clone(), MakerTouch { bid: Some(q(45, 100)), ask: None });
         let (taking, deadline) = order_guards(&ioc, &times, fixings.get(&key).map(Vec::as_slice), issued, 0).unwrap();
         assert_eq!(deadline, 1_000_000_016);
         assert!(matches!(
@@ -6004,22 +6042,23 @@ mod tests {
         let read = |ns| InputContext {
             books: &books, fixings: &fixings, dependencies: &dependencies,
             issued: view::Stamp { monotonic_ns: ns, wall_ns: ns }, replacements: &replacements,
+            obs_keys: std::collections::HashSet::new(),
         };
         let window = validity_ns(true);
         // Thirty seconds of quiet: fifteen windows past the book's last publication.
         let late = 1 + window * 15;
         let mut lone = InputTimes::at(&folded);
-        assert_eq!(lone.require_current(&read(late), &key, observed, &leg, false), Ok(()));
+        assert_eq!(lone.require_current(&read(late), &key.0, &key.1, observed, &leg, false), Ok(()));
         assert_eq!(lone.horizons[1], Some((late + window, late + window)), "authority runs from the read");
         let mut joint = InputTimes::at(&folded);
         assert_eq!(
-            joint.require_current(&read(late), &key, observed, &leg, true),
+            joint.require_current(&read(late), &key.0, &key.1, observed, &leg, true),
             Err("order evidence expired at decision cut".to_owned()),
         );
         let mut fresh = InputTimes::at(&folded);
-        assert_eq!(fresh.require_current(&read(2), &key, observed, &leg, true), Ok(()), "inside its window a joint leg stands");
+        assert_eq!(fresh.require_current(&read(2), &key.0, &key.1, observed, &leg, true), Ok(()), "inside its window a joint leg stands");
         assert_eq!(
-            InputTimes::at(&folded).require_current(&read(late), &key, None, &leg, false),
+            InputTimes::at(&folded).require_current(&read(late), &key.0, &key.1, None, &leg, false),
             Err("order lacks a book".to_owned()),
         );
     }

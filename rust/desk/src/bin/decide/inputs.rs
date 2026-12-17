@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 
 type Book = (String, Key);
 type Socket = (u64, u64);
-pub(super) type Touches = Arc<HashMap<Book, MakerTouch>>;
+pub(super) type Touches = Arc<HashMap<String, HashMap<Key, MakerTouch>>>;
 type Check = Option<Result<usize, String>>;
 
 /// Each mode's check, alone and as one leg of a simultaneous multi-leg take:
@@ -27,7 +27,7 @@ struct Native {
 
 #[derive(Default)]
 pub(super) struct Index {
-    native: HashMap<Book, Native>,
+    native: HashMap<String, HashMap<Key, Native>>,
     touches: Touches,
     revision: u64,
     sockets: HashMap<String, HashMap<Socket, Option<u64>>>,
@@ -61,9 +61,13 @@ impl Index {
             if self.native.is_empty() && rows.is_empty() {
                 break;
             }
-            let Some(key) = name(slot) else { continue };
-            self.changed += usize::from(self.native.remove(key).is_some());
-            rows.remove(key);
+            let Some((origin, listing)) = name(slot) else { continue };
+            if let Some(by_listing) = self.native.get_mut(origin) {
+                self.changed += usize::from(by_listing.remove(listing).is_some());
+            }
+            if let Some(by_listing) = rows.get_mut(origin) {
+                by_listing.remove(listing);
+            }
         }
         self.sockets.clear();
         self.revision = delta.revision;
@@ -79,7 +83,7 @@ impl Index {
 
     pub(super) fn check(
         &mut self,
-        key: &Book,
+        (origin, listing): (&str, &Key),
         books: &BookIndex,
         immediate: bool,
         bid: bool,
@@ -87,25 +91,36 @@ impl Index {
         evaluate: impl FnOnce(Option<u64>) -> Result<usize, String>,
     ) -> Result<usize, String> {
         self.visited += 1;
-        let row = match self.native.get_mut(key) {
+        let by_listing = match self.native.get_mut(origin) {
+            Some(map) => map,
+            None => self.native.entry(origin.to_owned()).or_default(),
+        };
+        let row = match by_listing.get_mut(listing) {
             Some(row) => row,
-            None => self.native.entry(key.clone()).or_insert_with(|| Native {
-                socket: books.clocks.continuity(key),
-                revision: 0,
-                observed: None,
-                alone: Modes::default(),
-                joint: Modes::default(),
-            }),
+            None => {
+                let key = (origin.to_owned(), listing.clone());
+                by_listing.entry(listing.clone()).or_insert_with(|| Native {
+                    socket: books.clocks.continuity(&key),
+                    revision: 0,
+                    observed: None,
+                    alone: Modes::default(),
+                    joint: Modes::default(),
+                })
+            }
         };
         if row.revision != self.revision {
             let mut read = || {
                 self.reads += 1;
-                books.observed(key)
+                let key = (origin.to_owned(), listing.clone());
+                books.observed(&key)
             };
             row.observed = match row.socket {
                 Some(socket) => {
-                    let origin = self.sockets.entry(key.0.clone()).or_default();
-                    *origin.entry(socket).or_insert_with(read)
+                    let origin_sockets = match self.sockets.get_mut(origin) {
+                        Some(map) => map,
+                        None => self.sockets.entry(origin.to_owned()).or_default(),
+                    };
+                    *origin_sockets.entry(socket).or_insert_with(read)
                 }
                 None => read(),
             };

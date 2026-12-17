@@ -8,7 +8,7 @@ pub use lognormal::Lognormal;
 
 use super::{
     credal::{At, Law},
-    observation::{up, Calibrated, ClaimRegions, Program, Refusal, Series},
+    observation::{grid_q, up_grid, Calibrated, ClaimRegions, Program, Refusal, Series, GRID},
     Resolution,
 };
 use exact::num::{Cmp, Q};
@@ -16,39 +16,50 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use view::{encoding::Encoded, Key};
 
-/// One boundary of a CDF box. Entry i is the CDF immediately before elementary cell i.
-/// Separate left and right limits preserve atoms, including those introduced by rounding.
+/// One boundary of a CDF box on the exact `2^-60` integer grid (`0..=GRID`). Entry i is the CDF
+/// immediately before elementary cell i. Separate left and right limits preserve atoms, including
+/// those introduced by rounding, with zero big-integer rational allocations in the hot path.
 struct Distribution {
-    edges: Vec<(Q, Q)>,
-    arbitrary: Q,
+    edges: Vec<(u64, u64)>,
+    arbitrary: u64,
 }
 
 impl Distribution {
     fn of(knots: &[Q], calibrated: &Calibrated) -> Result<Self, Refusal> {
-        let mut edges = vec![(Q::zero(), Q::zero())];
+        let mut edges = Vec::with_capacity(2 * knots.len() + 2);
+        edges.push((0, 0));
         for knot in knots {
-            edges.push(calibrated.recorded_below(knot, true)?);
-            edges.push(calibrated.recorded_below(knot, false)?);
+            edges.push(calibrated.recorded_below_grid(knot, true)?);
+            edges.push(calibrated.recorded_below_grid(knot, false)?);
         }
-        edges.push((Q::one(), Q::one()));
+        edges.push((GRID, GRID));
         // Intersect with CDF monotonicity, never truncate a contradiction to zero width.
-        let mut floor = Q::zero();
+        let mut floor = 0u64;
         for (low, _) in &mut edges {
-            floor = floor.max(low);
-            *low = floor.clone();
+            if *low < floor {
+                *low = floor;
+            } else {
+                floor = *low;
+            }
         }
-        let mut arbitrary = calibrated.arbitrary_mass();
-        let mut ceiling = Q::one();
+        let mut arbitrary = calibrated.arbitrary_mass_grid();
+        let mut ceiling = GRID;
         for (low, high) in edges.iter_mut().rev() {
-            ceiling = ceiling.min(high);
-            if low.compare(&ceiling) == Cmp::Greater {
+            if *high > ceiling {
+                *high = ceiling;
+            } else {
+                ceiling = *high;
+            }
+            if *low > ceiling {
                 return Err("inconsistent fixing CDF");
             }
-            *high = ceiling.clone();
             // Only reclaim the mass common to all unresolved CDF bands after
             // rounding and monotonicity. A realized crossing has no such band.
-            if !high.is_zero() && *low != Q::one() {
-                arbitrary = arbitrary.min(&high.sub(low));
+            if *high != 0 && *low != GRID {
+                let width = *high - *low;
+                if width < arbitrary {
+                    arbitrary = width;
+                }
             }
         }
         Ok(Self { edges, arbitrary })
@@ -57,21 +68,26 @@ impl Distribution {
     /// The same arbitrary draw cannot be below L and above R. The structured
     /// CDF at L is at most high(L) - arbitrary. A deterministic endpoint
     /// already gives the one-sided bound with the uncertainty counted once.
-    fn interval(&self, start: usize, end: usize) -> Q {
-        let left = &self.edges[start].1;
-        let right = &self.edges[end].0;
-        if left.is_zero() || *right == Q::one() {
-            return right.sub(left);
+    fn interval(&self, start: usize, end: usize) -> u64 {
+        let left = self.edges[start].1;
+        let right = self.edges[end].0;
+        if left == 0 || right == GRID {
+            return right - left;
         }
-        right.sub(left).add(&self.arbitrary).max(&Q::zero())
+        let diff = i128::from(right) - i128::from(left) + i128::from(self.arbitrary);
+        if diff <= 0 {
+            0
+        } else {
+            u64::try_from(diff).expect("CDF interval fits u64")
+        }
     }
 
     /// Sweep the possible mass across consecutive runs. Disconnected intervals share a
     /// probability budget: compute the upper bound from the forced mass of the complement.
     /// Between i and j, at least max(0, F_lo(j) - F_hi(i)) has to occur, even when the
     /// conditional variance yielding F_lo(j) lies strictly inside the model's domain.
-    fn forced(&self, mut holds: impl FnMut(usize) -> bool) -> Q {
-        let mut mass = Q::zero();
+    fn forced(&self, mut holds: impl FnMut(usize) -> bool) -> u128 {
+        let mut mass = 0u128;
         let mut i = 0;
         while i + 1 < self.edges.len() {
             if !holds(i) {
@@ -83,17 +99,19 @@ impl Distribution {
             while i + 1 < self.edges.len() && holds(i) {
                 i += 1;
             }
-            mass = mass.add(&self.interval(start, i));
+            mass += u128::from(self.interval(start, i));
         }
         mass
     }
 }
 
-pub(super) fn marginal(
+pub(super) type GridBound = (Resolution, (u64, u64));
+
+pub(super) fn marginal_grid(
     regions: &ClaimRegions,
     calibrated: &Calibrated,
     error: f64,
-) -> Result<Vec<super::observation::ResolutionBound>, Refusal> {
+) -> Result<Vec<GridBound>, Refusal> {
     let distribution = Distribution::of(&regions.knots, calibrated)?;
     let mut distinct = Vec::new();
     for outcome in regions.cells.iter().flatten().flatten() {
@@ -103,7 +121,8 @@ pub(super) fn marginal(
     }
     // On measurement failure the entire fixing can move. Its probability bounds
     // lost mass once for any event, including both tails of a range.
-    let error = up(error).add(&up(calibrated.measurement()));
+    let error = i128::from(up_grid(error)) + i128::from(up_grid(calibrated.measurement()));
+    let full = i128::from(GRID);
     Ok(distinct
         .into_iter()
         .map(|outcome| {
@@ -114,16 +133,26 @@ pub(super) fn marginal(
                         .iter()
                         .all(|r| r.as_ref().is_some_and(|x| (x == outcome) == matches))
             };
-            let lower = distribution
-                .forced(|i| forced(i, true))
-                .sub(&error)
-                .max(&Q::zero());
-            let upper = Q::one()
-                .sub(&distribution.forced(|i| forced(i, false)))
-                .add(&error)
-                .min(&Q::one());
+            let forced_true = i128::try_from(distribution.forced(|i| forced(i, true)))
+                .expect("grid mass fits i128");
+            let forced_false = i128::try_from(distribution.forced(|i| forced(i, false)))
+                .expect("grid mass fits i128");
+            let lower = u64::try_from((forced_true - error).clamp(0, full)).expect("grid bound");
+            let upper =
+                u64::try_from((full - forced_false + error).clamp(0, full)).expect("grid bound");
             (outcome.clone(), (lower, upper))
         })
+        .collect())
+}
+
+pub(super) fn marginal(
+    regions: &ClaimRegions,
+    calibrated: &Calibrated,
+    error: f64,
+) -> Result<Vec<super::observation::ResolutionBound>, Refusal> {
+    Ok(marginal_grid(regions, calibrated, error)?
+        .into_iter()
+        .map(|(outcome, (lo, hi))| (outcome, (grid_q(lo), grid_q(hi))))
         .collect())
 }
 
@@ -326,39 +355,45 @@ fn order(a: &Q, b: &Q) -> std::cmp::Ordering {
 
 impl Group {
     fn push_forward(&self, calibrated: &Calibrated, laws: &mut Vec<Law>) -> Result<(), Refusal> {
-        let common = up(calibrated.measurement());
+        let full = u128::from(GRID);
+        let common = u128::from(up_grid(calibrated.measurement()));
         let error = self
             .readings
             .iter()
-            .fold(common, |e, r| e.add(&up(r.error)));
-        if error.compare(&Q::one()) != Cmp::Less {
+            .fold(common, |e, r| e + u128::from(up_grid(r.error)));
+        if error >= full {
             return Err("joint fixing measurement and authority errors cover the unit interval");
         }
         let partition = self.partition.get_or_init(|| self.compile());
         let distribution = Distribution::of(&partition.knots, calibrated)?;
-        let masses: Vec<_> = partition
+        let masses: Vec<u128> = partition
             .atoms
             .iter()
             .map(|atom| {
-                atom.intervals.iter().fold(Q::zero(), |sum, &(start, end)| {
-                    sum.add(&distribution.interval(start, end))
+                atom.intervals.iter().fold(0u128, |sum, &(start, end)| {
+                    sum + u128::from(distribution.interval(start, end))
                 })
             })
             .collect();
         if !partition.has_partial {
             // Disjoint full-assignment atoms: ambiguous cells place no forced mass.
-            let total = masses.iter().fold(Q::zero(), |s, p| s.add(p));
-            if total.compare(&Q::one()) == Cmp::Greater {
+            let total: u128 = masses.iter().copied().sum();
+            if total > full {
                 return Err("inconsistent joint probability mass");
             }
             for (atom, mass) in partition.atoms.iter().zip(masses) {
-                let lower = mass.sub(&error).max(&Q::zero());
-                let upper = Q::one().sub(&total.sub(&mass)).add(&error).min(&Q::one());
-                if lower.is_positive() || upper != Q::one() {
+                let lower = if mass > error {
+                    u64::try_from(mass - error).expect("grid bound")
+                } else {
+                    0
+                };
+                let upper = u64::try_from((full - (total - mass) + error).min(full))
+                    .expect("grid bound");
+                if lower > 0 || upper < GRID {
                     laws.push(Law::World {
                         at: atom.at.clone(),
-                        lower,
-                        upper,
+                        lower: grid_q(lower),
+                        upper: grid_q(upper),
                     });
                 }
             }
@@ -371,26 +406,30 @@ impl Group {
         // per-claim marginals already capture every constraint without redundant rows.
         for (atom, mass) in partition.atoms.iter().zip(masses) {
             if !atom.partial_cells.is_empty() {
-                let tie_mass = atom.partial_cells.iter().fold(Q::zero(), |sum, &(start, end)| {
-                    sum.add(&distribution.interval(start, end))
+                let tie_mass = atom.partial_cells.iter().fold(0u128, |sum, &(start, end)| {
+                    sum + u128::from(distribution.interval(start, end))
                 });
-                if !tie_mass.is_positive() {
+                if tie_mass == 0 {
                     continue;
                 }
             }
-            let refuted = atom.refuted.iter().fold(Q::zero(), |sum, &(start, end)| {
-                sum.add(&distribution.interval(start, end))
+            let refuted = atom.refuted.iter().fold(0u128, |sum, &(start, end)| {
+                sum + u128::from(distribution.interval(start, end))
             });
-            if mass.add(&refuted).compare(&Q::one()) == Cmp::Greater {
+            if mass + refuted > full {
                 return Err("inconsistent joint probability mass");
             }
-            let lower = mass.sub(&error).max(&Q::zero());
-            let upper = Q::one().sub(&refuted).add(&error).min(&Q::one());
-            if lower.is_positive() || upper != Q::one() {
+            let lower = if mass > error {
+                u64::try_from(mass - error).expect("grid bound")
+            } else {
+                0
+            };
+            let upper = u64::try_from((full - refuted + error).min(full)).expect("grid bound");
+            if lower > 0 || upper < GRID {
                 laws.push(Law::World {
                     at: atom.at.clone(),
-                    lower,
-                    upper,
+                    lower: grid_q(lower),
+                    upper: grid_q(upper),
                 });
             }
         }

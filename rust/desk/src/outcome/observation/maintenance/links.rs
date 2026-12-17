@@ -293,6 +293,61 @@ impl Links {
         changed
     }
 
+    pub(super) fn cover_batch(
+        &self,
+        templates: &mut [crate::outcome::upstream::conditional::Template],
+        refusals: &mut BTreeMap<String, u64>,
+    ) {
+        let Some(first) = templates.first() else {
+            return;
+        };
+        let shared = templates.iter().all(|t| t.claims == first.claims);
+        if !shared {
+            for template in templates {
+                self.cover(&mut template.claims, &mut template.credal, refusals);
+            }
+            return;
+        }
+        let mut domains = BTreeSet::new();
+        let mut base_covered = BTreeSet::new();
+        for claim in &first.claims {
+            base_covered.insert(claim.clone());
+            for domain in self.incident.get(claim).into_iter().flatten() {
+                domains.insert(domain);
+                if let Some(targets) = self
+                    .projected
+                    .get(domain)
+                    .and_then(|links| links.get(claim))
+                {
+                    base_covered.extend(targets.iter().cloned());
+                }
+            }
+        }
+        if domains.is_empty() {
+            return;
+        }
+        let empty_guards = BTreeMap::new();
+        let mut empty_out = BTreeMap::new();
+        for template in templates {
+            let mut covered = base_covered.clone();
+            let mut projected = Vec::new();
+            for &id in &domains {
+                empty_out.clear();
+                let (rows, links) = cross::project(
+                    &self.domains[id],
+                    template.credal.laws.iter(),
+                    &empty_guards,
+                    &mut empty_out,
+                    |why| *refusals.entry(why.to_owned()).or_default() += 1,
+                );
+                covered.extend(links.into_values().flatten());
+                projected.extend(rows);
+            }
+            template.credal.laws.extend(projected);
+            template.claims = covered.into_iter().collect();
+        }
+    }
+
     pub(super) fn cover(
         &self,
         claims: &mut Vec<Name>,

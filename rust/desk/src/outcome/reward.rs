@@ -1084,6 +1084,12 @@ pub struct Rewards {
     // Current refusal reason per program agreement key (idempotent across re-deliveries and
     // cleared if a waiting program later resolves).
     refused: BTreeMap<Key, String>,
+    // Derived per-cut cache of resolved venue price grids for `market_change` rescoring
+    // (invalidated immediately whenever `view.cut_u64()` advances, and bypassed for any origin
+    // carrying time-bounded structural venue terms).
+    grid_cache_cut: u64,
+    grid_cache: BTreeMap<(String, Key), Option<VenueGrid>>,
+    grid_time_bounded: BTreeMap<String, bool>,
 }
 
 fn horizon_ns(octave: u32) -> Option<u64> {
@@ -1408,11 +1414,36 @@ impl Horizon {
     }
 
     fn compare(&self, other: &Self, reserve: &Q) -> Cmp {
+        Self::compare_parts(
+            &self.rate,
+            &self.lower,
+            &self.seconds,
+            &self.fill,
+            &other.rate,
+            &other.lower,
+            &other.seconds,
+            &other.fill,
+            reserve,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compare_parts(
+        a_rate: &Q,
+        a_lower: &Q,
+        a_seconds: &Q,
+        a_fill: &Q,
+        b_rate: &Q,
+        b_lower: &Q,
+        b_seconds: &Q,
+        b_fill: &Q,
+        reserve: &Q,
+    ) -> Cmp {
         sign_of_sum([
-            (Sign::Pos, &[&self.lower, &self.rate, &self.seconds]),
-            (Sign::Neg, &[&self.fill, reserve]),
-            (Sign::Neg, &[&other.lower, &other.rate, &other.seconds]),
-            (Sign::Pos, &[&other.fill, reserve]),
+            (Sign::Pos, &[a_lower, a_rate, a_seconds]),
+            (Sign::Neg, &[a_fill, reserve]),
+            (Sign::Neg, &[b_lower, b_rate, b_seconds]),
+            (Sign::Pos, &[b_fill, reserve]),
         ])
     }
 }
@@ -1607,6 +1638,9 @@ impl Rewards {
             retention: self.retention.clone(),
             first_print_ns: BTreeMap::new(),
             refused: self.refused.clone(),
+            grid_cache_cut: 0,
+            grid_cache: BTreeMap::new(),
+            grid_time_bounded: BTreeMap::new(),
         }
     }
 
@@ -1820,7 +1854,36 @@ impl Rewards {
         at: &UtcInstant,
     ) {
         let now = &at.ticks_ns().to_q();
-        let Some((tick, _)) = Self::venue_grid(view, origin, listing, at) else {
+        let cut = view.cut_u64();
+        if self.grid_cache_cut != cut {
+            self.grid_cache.clear();
+            self.grid_time_bounded.clear();
+            self.grid_cache_cut = cut;
+        }
+        let time_bounded = match self.grid_time_bounded.get(origin) {
+            Some(&bounded) => bounded,
+            None => {
+                let bounded = view
+                    .structural_venue_terms_for(origin)
+                    .any(|t| t.effective_from.is_some() || t.effective_until.is_some());
+                self.grid_time_bounded.insert(origin.to_owned(), bounded);
+                bounded
+            }
+        };
+        let resolved_grid = if time_bounded {
+            Self::venue_grid(view, origin, listing, at)
+        } else {
+            let cache_key = (origin.to_owned(), market.clone());
+            match self.grid_cache.get(&cache_key) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let computed = Self::venue_grid(view, origin, listing, at);
+                    self.grid_cache.insert(cache_key, computed.clone());
+                    computed
+                }
+            }
+        };
+        let Some((tick, _)) = resolved_grid else {
             self.refused.insert(
                 market.clone(),
                 "reward: a program's market resolves no price tick".into(),
@@ -2462,59 +2525,130 @@ impl Rewards {
                             .ok_or("reward origin missing precomputed confidence curve")?
                             [buy_idx][tail_idx][spread_idx];
                         let mut best: Option<Horizon> = None;
-                        for (h_idx, (_, seconds, _)) in horizons.iter().enumerate() {
-                            if active
-                                .iter()
-                                .all(|(_, _, left, _)| left.compare(seconds) == Cmp::Less)
-                            {
-                                break;
-                            }
-                            let (adverse, retention, default_accrued) = &curve[h_idx];
-                            // Any contact depletes retained credit. The same
-                            // public flow that can fill a passive quote must also
-                            // widen its adverse execution envelope.
-                            let custom_accrued;
-                            let (fill_most, accrued) = match &contact {
-                                Some(bound) if bound.compare(adverse) == Cmp::Greater => {
-                                    custom_accrued = Q::one().sub(bound).mul(retention);
-                                    (bound, &custom_accrued)
-                                }
-                                Some(_) | None => (adverse, default_accrued),
-                            };
-                            let mut total_rate = Q::zero();
-                            let mut asset: Option<Key> = None;
-                            let mut release: Option<Q> = Some(Q::zero());
-                            for (program, rate, left, credited) in &active {
+                        if let [(program, rate, left, credited)] = active.as_slice() {
+                            // Single-program fast path (99.9% of quotes): compare horizons by
+                            // borrowed references without cloning multi-thousand-digit `rate` or
+                            // calling `Q::zero().add(rate)` on every octave.
+                            let mut winner: Option<(usize, Option<Q>)> = None;
+                            for (h_idx, (_, seconds, _)) in horizons.iter().enumerate() {
                                 if left.compare(seconds) == Cmp::Less {
-                                    continue;
+                                    break;
                                 }
+                                let (adverse, retention, default_accrued) = &curve[h_idx];
+                                let custom_accrued;
+                                let (fill_most, accrued) = match &contact {
+                                    Some(bound) if bound.compare(adverse) == Cmp::Greater => {
+                                        custom_accrued = Some(Q::one().sub(bound).mul(retention));
+                                        (bound, custom_accrued.as_ref().expect("custom accrued"))
+                                    }
+                                    Some(_) | None => {
+                                        custom_accrued = None;
+                                        (adverse, default_accrued)
+                                    }
+                                };
                                 if !clears_minimum(rate, accrued, left, &program.minimum_payout) {
                                     continue;
                                 }
-                                match &asset {
-                                    Some(a) if a != &program.asset => continue,
-                                    Some(_) => {}
-                                    None => asset = Some(program.asset.clone()),
-                                }
-                                total_rate = total_rate.add(rate);
-                                release = match (release, credited) {
-                                    (Some(a), Some(b)) => Some(a.max(b)),
-                                    (None, _) | (_, None) => None,
+                                let beats = match &winner {
+                                    None => true,
+                                    Some((b_idx, b_custom)) => {
+                                        let (b_adv, _, b_def) = &curve[*b_idx];
+                                        let b_fill = match (b_custom.is_some(), &contact) {
+                                            (true, Some(bound)) => bound,
+                                            (true, None) | (false, Some(_)) | (false, None) => b_adv,
+                                        };
+                                        let b_acc = match b_custom {
+                                            Some(acc) => acc,
+                                            None => b_def,
+                                        };
+                                        Horizon::compare_parts(
+                                            rate,
+                                            accrued,
+                                            seconds,
+                                            fill_most,
+                                            rate,
+                                            b_acc,
+                                            &horizons[*b_idx].1,
+                                            b_fill,
+                                            &reserve,
+                                        ) == Cmp::Greater
+                                    }
                                 };
+                                if beats {
+                                    winner = Some((h_idx, custom_accrued));
+                                }
                             }
-                            let Some(asset) = asset else {
-                                continue;
-                            };
-                            let candidate = Horizon {
-                                rate: total_rate,
-                                lower: accrued.clone(),
-                                seconds: seconds.clone(),
-                                fill: fill_most.clone(),
-                                asset,
-                                release,
-                            };
-                            if best.as_ref().is_none_or(|b| candidate.compare(b, &reserve) == Cmp::Greater) {
-                                best = Some(candidate);
+                            if let Some((w_idx, w_custom)) = winner {
+                                let (w_adv, _, w_def) = &curve[w_idx];
+                                let (w_fill, w_acc) = match (w_custom, &contact) {
+                                    (Some(acc), Some(bound)) => (bound.clone(), acc),
+                                    (Some(acc), None) => (w_adv.clone(), acc),
+                                    (None, _) => (w_adv.clone(), w_def.clone()),
+                                };
+                                best = Some(Horizon {
+                                    rate: rate.clone(),
+                                    lower: w_acc,
+                                    seconds: horizons[w_idx].1.clone(),
+                                    fill: w_fill,
+                                    asset: program.asset.clone(),
+                                    release: credited.clone(),
+                                });
+                            }
+                        } else {
+                            for (h_idx, (_, seconds, _)) in horizons.iter().enumerate() {
+                                if active
+                                    .iter()
+                                    .all(|(_, _, left, _)| left.compare(seconds) == Cmp::Less)
+                                {
+                                    break;
+                                }
+                                let (adverse, retention, default_accrued) = &curve[h_idx];
+                                // Any contact depletes retained credit. The same
+                                // public flow that can fill a passive quote must also
+                                // widen its adverse execution envelope.
+                                let custom_accrued;
+                                let (fill_most, accrued) = match &contact {
+                                    Some(bound) if bound.compare(adverse) == Cmp::Greater => {
+                                        custom_accrued = Q::one().sub(bound).mul(retention);
+                                        (bound, &custom_accrued)
+                                    }
+                                    Some(_) | None => (adverse, default_accrued),
+                                };
+                                let mut total_rate = Q::zero();
+                                let mut asset: Option<Key> = None;
+                                let mut release: Option<Q> = Some(Q::zero());
+                                for (program, rate, left, credited) in &active {
+                                    if left.compare(seconds) == Cmp::Less {
+                                        continue;
+                                    }
+                                    if !clears_minimum(rate, accrued, left, &program.minimum_payout) {
+                                        continue;
+                                    }
+                                    match &asset {
+                                        Some(a) if a != &program.asset => continue,
+                                        Some(_) => {}
+                                        None => asset = Some(program.asset.clone()),
+                                    }
+                                    total_rate = total_rate.add(rate);
+                                    release = match (release, credited) {
+                                        (Some(a), Some(b)) => Some(a.max(b)),
+                                        (None, _) | (_, None) => None,
+                                    };
+                                }
+                                let Some(asset) = asset else {
+                                    continue;
+                                };
+                                let candidate = Horizon {
+                                    rate: total_rate,
+                                    lower: accrued.clone(),
+                                    seconds: seconds.clone(),
+                                    fill: fill_most.clone(),
+                                    asset,
+                                    release,
+                                };
+                                if best.as_ref().is_none_or(|b| candidate.compare(b, &reserve) == Cmp::Greater) {
+                                    best = Some(candidate);
+                                }
                             }
                         }
                         best
@@ -3816,7 +3950,7 @@ mod checkpoint {
     record!(Window { start_ns, price, tail_price, scores, spread_tier, last_ns, factor, integral, filled });
     record!(Program { market, reward, asset, period, target, discount, max_spread, snapshot_seconds,
         anchor_share, both_sides, side_share, whole_level, minimum_payout, payout_business_days });
-    record!(Rewards { rules, waiting, programs, of_market, open, kinds, first_print_ns, refused; derive program_prefix, retention, bindings });
+    record!(Rewards { rules, waiting, programs, of_market, open, kinds, first_print_ns, refused; derive program_prefix, retention, bindings, grid_cache_cut, grid_cache, grid_time_bounded });
 
     impl Store for Period {
         fn save(&self, out: &mut impl Write) -> io::Result<()> {

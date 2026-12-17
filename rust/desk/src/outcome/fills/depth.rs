@@ -5,8 +5,8 @@
 use super::{
     BookIndex, Key, RoundTrips,
     activity::{Activity, SeriesKey},
-    down,
 };
+use crate::outcome::observation::{down_grid, grid_q};
 use crate::outcome::sleeve::u64_to_f64;
 use exact::{
     num::{Cmp, Q},
@@ -45,7 +45,56 @@ pub(super) struct Read {
     exposure: Option<Exposure>,
 }
 
+/// Exact output-equivalent support key for cold IOC segment caching: two reads with equal
+/// displayed ladders and equal quantized `(lower, favorable, unfavorable)` grid floors yield
+/// bit-for-bit identical fill laws for every order on the book, even as socket clocks tick.
+#[derive(Eq)]
+pub(super) struct ColdKey {
+    levels: Option<(Ladder, Ladder)>,
+    floors: Option<(u64, u64, u64)>,
+}
+
+impl PartialEq for ColdKey {
+    fn eq(&self, other: &Self) -> bool {
+        if self.floors != other.floors {
+            return false;
+        }
+        match (&self.levels, &other.levels) {
+            (None, None) => true,
+            (Some((ab, aa)), Some((bb, ba))) => {
+                (Arc::ptr_eq(ab, bb) && Arc::ptr_eq(aa, ba)) || (ab == bb && aa == ba)
+            }
+            (Some(_), None) | (None, Some(_)) => false,
+        }
+    }
+}
+
+fn floors_grid(inputs: &Exposure, conditions: bool) -> (u64, u64, u64) {
+    let uncond = lambda_upper_bound(inputs.events, inputs.duration_ns);
+    let rate = match inputs.triggered {
+        Some((events, duration_ns)) => uncond.max(lambda_upper_bound(events, duration_ns)),
+        None => uncond,
+    };
+    let marginal = depth_floor(rate, inputs.latency_ns);
+    let lower = down_grid(marginal);
+    if !conditions || lower == 0 {
+        return (lower, 0, 0);
+    }
+    (
+        lower,
+        down_grid(marginal * ADVERSE_HAIR),
+        down_grid(marginal * UNFAVORABLE_SHIFT),
+    )
+}
+
 impl Read {
+    pub(super) fn cold_key(&self, conditions: bool) -> ColdKey {
+        ColdKey {
+            levels: self.levels.clone(),
+            floors: self.exposure.as_ref().map(|inputs| floors_grid(inputs, conditions)),
+        }
+    }
+
     pub(super) fn at(
         books: &BookIndex,
         activity: &Activity,
@@ -159,23 +208,8 @@ impl Pricing {
             .as_ref()
             .ok_or("fill law: cold IOC missing latency or depletion rate")?;
         let (lower, favorable, unfavorable) = self.floors.get_or_insert_with(|| {
-            let uncond = lambda_upper_bound(inputs.events, inputs.duration_ns);
-            let rate = match inputs.triggered {
-                Some((events, duration_ns)) => {
-                    uncond.max(lambda_upper_bound(events, duration_ns))
-                }
-                None => uncond,
-            };
-            let marginal = depth_floor(rate, inputs.latency_ns);
-            let lower = down(marginal);
-            if !conditions || !lower.is_positive() {
-                return (lower, Q::zero(), Q::zero());
-            }
-            (
-                lower,
-                down(marginal * ADVERSE_HAIR),
-                down(marginal * UNFAVORABLE_SHIFT),
-            )
+            let (lo, fav, unfav) = floors_grid(inputs, conditions);
+            (grid_q(lo), grid_q(fav), grid_q(unfav))
         });
         if buy {
             Ok((lower.clone(), favorable.clone(), unfavorable.clone()))
@@ -245,7 +279,7 @@ fn depth_floor(rate: f64, latency_ns: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::outcome::observation::q_f64;
+    use crate::outcome::observation::{down, q_f64};
     fn floor(depth: &Q, size: &Q, rate: f64, ns: u64) -> Q {
         let level = BookLevel {
             price: Q::one(),

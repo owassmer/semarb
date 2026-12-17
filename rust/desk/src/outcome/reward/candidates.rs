@@ -10,9 +10,7 @@ type Position = (usize, usize);
 pub struct RewardIndex {
     admitted: Option<u64>,
     cursor: Cursor,
-    programs: BTreeMap<Key, Key>,
-    batches: BTreeMap<usize, Vec<(usize, Key)>>,
-    quotes: BTreeMap<Key, BTreeSet<Position>>,
+    batches: BTreeMap<usize, Vec<usize>>,
     eligible: BTreeSet<Position>,
     pub(super) counts: Option<std::sync::Arc<BTreeMap<super::Kind, super::Count>>>,
     pub(super) profiles: BTreeMap<String, super::OriginProfiles>,
@@ -23,33 +21,28 @@ pub struct RewardIndex {
 
 impl RewardIndex {
     fn retire(&mut self, slot: usize) {
-        if let Some(batch) = self.batches.remove(&slot) {
-            for (alt, key) in batch {
+        if let Some(alts) = self.batches.remove(&slot) {
+            for alt in alts {
                 self.eligible.remove(&(slot, alt));
-                let positions = self.quotes.get_mut(&key).expect("indexed quote");
-                positions.remove(&(slot, alt));
-                if positions.is_empty() {
-                    self.quotes.remove(&key);
-                }
             }
         }
     }
 
     fn insert(&mut self, rewards: &Rewards, scoped: &Scoped, slot: usize) {
+        if rewards.of_market.is_empty() {
+            return;
+        }
         let orders = &scoped.menus[slot].alternatives;
+        let mut matched = Vec::new();
         for &alt in orders.passive_quotes() {
             let key = &orders[alt].legs[0].listing;
-            self.batches
-                .entry(slot)
-                .or_default()
-                .push((alt, key.clone()));
-            self.quotes
-                .entry(key.clone())
-                .or_default()
-                .insert((slot, alt));
             if rewards.of_market.contains_key(key) {
+                matched.push(alt);
                 self.eligible.insert((slot, alt));
             }
+        }
+        if !matched.is_empty() {
+            self.batches.insert(slot, matched);
         }
     }
 
@@ -61,9 +54,11 @@ impl RewardIndex {
     ) -> Vec<(usize, Vec<usize>)> {
         assert_eq!(admission.len, scoped.menus.len());
         let edits = rewards.bindings.since(&mut self.cursor);
-        if let Some(changes) =
-            edits.filter(|_| self.admitted.is_some() && self.admitted == admission.parent)
-        {
+        let incremental = edits.is_some_and(|mut changes| changes.next().is_none())
+            && self.admitted.is_some()
+            && self.admitted == admission.parent
+            && admission.changed.len() < admission.len / 2;
+        if incremental {
             while let Some((&slot, _)) = self.batches.range(admission.len..).next_back() {
                 self.retire(slot);
             }
@@ -71,35 +66,13 @@ impl RewardIndex {
                 self.retire(slot);
                 self.insert(rewards, scoped, slot);
             }
-            for id in changes {
-                let market = &rewards.programs[id].market;
-                if let Some(old) = self.programs.insert(id.clone(), market.clone()) {
-                    if old == *market {
-                        continue;
-                    }
-                    if !rewards.of_market.contains_key(&old) {
-                        if let Some(positions) = self.quotes.get(&old) {
-                            for position in positions {
-                                self.eligible.remove(position);
-                            }
-                        }
-                    }
-                }
-                if let Some(positions) = self.quotes.get(market) {
-                    self.eligible.extend(positions);
-                }
-            }
         } else {
-            self.programs = rewards
-                .programs
-                .iter()
-                .map(|(id, p)| (id.clone(), p.market.clone()))
-                .collect();
             self.batches.clear();
-            self.quotes.clear();
             self.eligible.clear();
-            for slot in 0..admission.len {
-                self.insert(rewards, scoped, slot);
+            if !rewards.of_market.is_empty() {
+                for slot in 0..admission.len {
+                    self.insert(rewards, scoped, slot);
+                }
             }
         }
         self.admitted = Some(admission.revision);

@@ -438,7 +438,8 @@ impl Fills {
             &snapshot.index,
             &mut FillIndex::default(),
             routes,
-            |key| (priced.contains(key), Vec::new()),
+            |key| priced.contains(key),
+            |_| Vec::new(),
         )?;
         Ok((CredalSet { laws: groups.iter().cloned().collect() }, refusals))
     }
@@ -456,14 +457,18 @@ impl Fills {
         routes: &RoundTrips,
     ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
         let incidence = forecast.incidence();
-        self.price_orders(snapshot, scoped, books, index, routes, |key| {
-            (
-                incidence.get(key).is_some_and(|output| !output.laws.is_empty()),
-                forecast.streams_for(key),
-            )
-        })
+        self.price_orders(
+            snapshot,
+            scoped,
+            books,
+            index,
+            routes,
+            |key| incidence.get(key).is_some_and(|output| !output.laws.is_empty()),
+            |key| forecast.streams_for(key),
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn price_orders(
         &self,
         snapshot: &super::menu::PricingSnapshot,
@@ -471,10 +476,11 @@ impl Fills {
         books: &BookIndex,
         index: &mut FillIndex,
         routes: &RoundTrips,
-        query: impl Fn(&(String, Key)) -> (bool, Vec<activity::SeriesKey>),
+        is_priced: impl Fn(&(String, Key)) -> bool,
+        streams_for: impl Fn(&(String, Key)) -> Vec<activity::SeriesKey>,
     ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
         let reads = evidence::LiveReads { fills: self, snapshot, books, routes };
-        price(&reads, &self.statistics, scoped, index, query, None)
+        price(&reads, &self.statistics, scoped, index, is_priced, streams_for, None)
     }
 }
 
@@ -558,16 +564,33 @@ impl Context {
 }
 
 type Cohort = (String, bool);
+type ContextGroup = (String, bool, bool, bool);
 
 #[derive(Default, Clone)]
 struct Statistics {
     contexts: BTreeMap<Context, Arc<DepthEvidence>>,
+    cohorts: BTreeSet<ContextGroup>,
     peers: BTreeMap<Cohort, Trials>,
 }
 
 impl Statistics {
     fn depth(&mut self, context: Context) -> &mut DepthEvidence {
+        self.cohorts.insert((
+            context.origin.clone(),
+            context.buy,
+            context.immediate,
+            context.post_only,
+        ));
         Arc::make_mut(self.contexts.entry(context).or_default())
+    }
+
+    fn has_group(&self, origin: &str, buy: bool, immediate: bool, post_only: bool) -> bool {
+        if self.cohorts.is_empty() {
+            return false;
+        }
+        self.cohorts
+            .iter()
+            .any(|(o, b, i, p)| *b == buy && *i == immediate && *p == post_only && o == origin)
     }
 
     fn peer(&self, group: &Cohort) -> Trials {
@@ -582,23 +605,28 @@ impl Statistics {
 // readers on a write even when the writer has the only strong reference.
 type DepthRead = (Context, Option<Weak<DepthEvidence>>);
 struct Support {
-    cold: Option<depth::Read>,
+    cold: Option<depth::ColdKey>,
+    empty_groups: Box<[ContextGroup]>,
     depth: Box<[DepthRead]>,
     peers: Box<[(Cohort, Trials)]>,
 }
 
 impl Support {
     fn current(&self, statistics: &Statistics) -> bool {
-        self.peers.iter().all(|(group, prior)| {
-            let next = statistics.peer(group);
-            (next.n, next.hits) == (prior.n, prior.hits)
-        }) && self.depth.iter().all(|(context, prior)| {
-            match (prior, statistics.contexts.get(context)) {
-                (Some(old), Some(new)) => std::ptr::eq(old.as_ptr(), Arc::as_ptr(new)),
-                (None, None) => true,
-                _ => false,
-            }
-        })
+        self.empty_groups
+            .iter()
+            .all(|group| !statistics.cohorts.contains(group))
+            && self.peers.iter().all(|(group, prior)| {
+                let next = statistics.peer(group);
+                (next.n, next.hits) == (prior.n, prior.hits)
+            })
+            && self.depth.iter().all(|(context, prior)| {
+                match (prior, statistics.contexts.get(context)) {
+                    (Some(old), Some(new)) => std::ptr::eq(old.as_ptr(), Arc::as_ptr(new)),
+                    (None, None) => true,
+                    _ => false,
+                }
+            })
     }
 }
 
@@ -619,7 +647,8 @@ reads: &impl evidence::Reads,
 statistics: &Arc<Statistics>,
 scoped: &Scoped,
 index: &mut FillIndex,
-query: impl Fn(&(String, Key)) -> (bool, Vec<activity::SeriesKey>),
+is_priced: impl Fn(&(String, Key)) -> bool,
+streams_for: impl Fn(&(String, Key)) -> Vec<activity::SeriesKey>,
 now: Option<u64>,
 ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
     let mut bands = BTreeMap::new();
@@ -648,19 +677,19 @@ now: Option<u64>,
     let mut unchanged = 0;
     let mut totals = BTreeMap::new();
     let mut seen = BTreeSet::new();
+    let contexts_empty = statistics.contexts.is_empty();
     for menu in &scoped.menus {
         if menu.alternatives.len() <= 1 {
             continue;
         }
         visited += 1;
-        let priced = |name: &(String, Key)| query(name).0;
-        let inputs = segments::Inputs::of(menu, reads, &priced, &index.segments);
+        let inputs = segments::Inputs::of(menu, reads, &is_priced, &index.segments);
         let at = match now {
             Some(ns) => ns,
             None => menu.at.monotonic_ns,
         };
         let cold = |name: &(String, Key)| {
-            let (_, coupled) = query(name);
+            let coupled = streams_for(name);
             reads.cold(name, &coupled, at)
         };
         if let Some(key) = &inputs {
@@ -670,7 +699,7 @@ now: Option<u64>,
                     reused.seen = index.seen;
                     unvisited -= 1;
                 }
-                if reused.matches(menu, key, statistics, || cold(&key.name)) {
+                if reused.matches(menu, key, statistics, || cold(&key.name).cold_key(key.priced)) {
                     unchanged += 1;
                     output.push(&reused.segment, &mut totals);
                     continue;
@@ -679,10 +708,18 @@ now: Option<u64>,
             }
         }
         let mut cold_read = None;
+        let mut empty_groups: Vec<ContextGroup> = Vec::new();
         let mut depth_reads = Vec::new();
         let mut peer_reads = BTreeMap::new();
         let mut laws = Vec::new();
         let mut refusals = BTreeMap::new();
+        let menu_spread = (!contexts_empty).then(|| {
+            inputs.as_ref().and_then(|k| {
+                k.touch
+                    .as_ref()
+                    .and_then(|(b, a)| b.as_ref().zip(a.as_ref()).map(|(b, a)| OrderedQ(a.sub(b))))
+            })
+        }).flatten();
         // All settlement-bearing alternatives on a listing have one
         // owning scope. Delivery and RFQ bundles retain joint deduplication.
         let mut local_seen = BTreeSet::new();
@@ -712,29 +749,66 @@ now: Option<u64>,
                     .laws(&offered, order, &mut laws);
                 continue;
             }
-            let name = (leg.origin.clone(), leg.listing.clone());
-            let touch = reads.touch(&name);
-            let bid = touch.as_ref().and_then(|t| t.0.as_ref());
-            let ask = touch.as_ref().and_then(|t| t.1.as_ref());
+            let owned_name;
+            let owned_touch;
+            let (name, touch, conditions) = match &inputs {
+                Some(k) => (&k.name, k.touch.as_ref(), k.priced),
+                None => {
+                    owned_name = (leg.origin.clone(), leg.listing.clone());
+                    owned_touch = reads.touch(&owned_name);
+                    let priced = is_priced(&owned_name);
+                    (&owned_name, owned_touch.as_ref(), priced)
+                }
+            };
+            let bid = touch.and_then(|t| t.0.as_ref());
+            let ask = touch.and_then(|t| t.1.as_ref());
             let opposite = if order.buy { ask } else { bid };
-            let context = Context {
-                origin: leg.origin.clone(),
-                buy: order.buy,
-                immediate: order.immediate,
-                post_only: order.post_only,
-                through: opposite.map(|p| OrderedQ(if order.buy { leg.limit.sub(p) } else { p.sub(&leg.limit) })),
-                spread: bid.zip(ask).map(|(b, a)| OrderedQ(a.sub(b))),
+            let trials = if !statistics.has_group(
+                &leg.origin,
+                order.buy,
+                order.immediate,
+                order.post_only,
+            ) {
+                if inputs.is_some()
+                    && !empty_groups.iter().any(|(o, b, i, p)| {
+                        *b == order.buy
+                            && *i == order.immediate
+                            && *p == order.post_only
+                            && o == &leg.origin
+                    })
+                {
+                    empty_groups.push((
+                        leg.origin.clone(),
+                        order.buy,
+                        order.immediate,
+                        order.post_only,
+                    ));
+                }
+                [Trials::default(); 3]
+            } else {
+                let spread = match &inputs {
+                    Some(_) => menu_spread.clone(),
+                    None => bid.zip(ask).map(|(b, a)| OrderedQ(a.sub(b))),
+                };
+                let context = Context {
+                    origin: leg.origin.clone(),
+                    buy: order.buy,
+                    immediate: order.immediate,
+                    post_only: order.post_only,
+                    through: opposite.map(|p| OrderedQ(if order.buy { leg.limit.sub(p) } else { p.sub(&leg.limit) })),
+                    spread,
+                };
+                let observed = statistics.contexts.get(&context);
+                let out = match observed {
+                    Some(data) => data.at_size(&leg.quantity),
+                    None => [Trials::default(); 3],
+                };
+                if inputs.is_some() {
+                    depth_reads.push((context, observed.map(Arc::downgrade)));
+                }
+                out
             };
-            let observed = statistics.contexts.get(&context);
-            let trials = match observed {
-                Some(data) => data.at_size(&leg.quantity),
-                None => [Trials::default(); 3],
-            };
-            if inputs.is_some() {
-                depth_reads.push((context, observed.map(Arc::downgrade)));
-            }
             let local = trials[0];
-            let conditions = priced(&name);
             let mut missing_contact = false;
             let mut estimated = |prior: f64| {
                 let key = BandInputs {
@@ -796,7 +870,7 @@ now: Option<u64>,
                     let parent_rtt = reads.rtt_ns(&parent.origin);
                     if local.n == 0.0 && cohort.n == 0.0 {
                         let mut direct = depth::Pricing::new(
-                            cold(&name).with_extra_delay(parent_rtt),
+                            cold(name).with_extra_delay(parent_rtt),
                         );
                         match direct.bounds(order.buy, &leg.limit, &leg.quantity, conditions) {
                             Ok(bounds) => bounds,
@@ -806,7 +880,7 @@ now: Option<u64>,
                             }
                         }
                     } else {
-                        let base_read = cold(&name);
+                        let base_read = cold(name);
                         let Some(extra_ns) = parent_rtt else {
                             *refusals
                                 .entry("fill law: cold IOC missing latency or depletion rate".into())
@@ -824,9 +898,9 @@ now: Option<u64>,
                 } else if local.n == 0.0 && cohort.n == 0.0 {
                     let mut direct;
                     let read = if inputs.is_some() {
-                        cold_read.get_or_insert_with(|| depth::Pricing::new(cold(&name)))
+                        cold_read.get_or_insert_with(|| depth::Pricing::new(cold(name)))
                     } else {
-                        direct = depth::Pricing::new(cold(&name));
+                        direct = depth::Pricing::new(cold(name));
                         &mut direct
                     };
                     match read.bounds(order.buy, &leg.limit, &leg.quantity, conditions) {
@@ -907,7 +981,8 @@ now: Option<u64>,
             depth_reads.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             depth_reads.dedup_by(|a, b| a.0 == b.0);
             let support = Support {
-                cold: cold_read.map(|pricing| pricing.read),
+                cold: cold_read.map(|pricing| pricing.read.cold_key(inputs.priced)),
+                empty_groups: empty_groups.into_boxed_slice(),
                 depth: depth_reads.into_boxed_slice(),
                 peers: peer_reads.into_iter().collect(),
             };
@@ -1024,12 +1099,12 @@ mod tests {
         let snapshot = crate::outcome::menu::PricingSnapshot::of_market(&view).unwrap();
         let fills = tracked(&view, &leg);
         let mut cache = FillIndex::default();
-        let mut price = |priced| fills.price_orders(&snapshot, &scoped, &books, &mut cache, &routes, |_| (priced, Vec::new())).unwrap();
+        let mut price = |priced| fills.price_orders(&snapshot, &scoped, &books, &mut cache, &routes, |_| priced, |_| Vec::new()).unwrap();
         let (first, _) = price(true);
         let (second, counts) = price(true);
         assert!(first.law_count() > 0);
         assert!(std::ptr::eq(first.iter().next().unwrap(), second.iter().next().unwrap()));
-        let (fresh, expected) = fills.price_orders(&snapshot, &scoped, &books, &mut FillIndex::default(), &routes, |_| (true, Vec::new())).unwrap();
+        let (fresh, expected) = fills.price_orders(&snapshot, &scoped, &books, &mut FillIndex::default(), &routes, |_| true, |_| Vec::new()).unwrap();
         assert_eq!(counts, expected);
         let dense = CredalSet { laws: fresh.iter().cloned().collect() };
         let rates = BTreeMap::new();
@@ -1042,11 +1117,11 @@ mod tests {
         assert_eq!(cache.segments.len(), 1);
         let mut empty = scoped;
         let menus = std::mem::take(&mut empty.menus);
-        let (retired, _) = fills.price_orders(&snapshot, &empty, &books, &mut cache, &routes, |_| (true, Vec::new())).unwrap();
+        let (retired, _) = fills.price_orders(&snapshot, &empty, &books, &mut cache, &routes, |_| true, |_| Vec::new()).unwrap();
         assert_eq!(retired.law_count(), 0);
         assert!(cache.segments.is_empty());
         empty.menus = menus;
-        let (restored, _) = fills.price_orders(&snapshot, &empty, &books, &mut cache, &routes, |_| (true, Vec::new())).unwrap();
+        let (restored, _) = fills.price_orders(&snapshot, &empty, &books, &mut cache, &routes, |_| true, |_| Vec::new()).unwrap();
         assert_eq!(restored.law_count(), first.law_count());
         assert!(!std::ptr::eq(first.iter().next().unwrap(), restored.iter().next().unwrap()));
     }
@@ -1068,7 +1143,7 @@ mod tests {
         let books = BookIndex::at(&view);
         let snapshot = crate::outcome::menu::PricingSnapshot::of_market(&view).unwrap();
         let price = |fills: &Fills, index: &mut FillIndex| {
-            fills.price_orders(&snapshot, &scoped, &books, index, &routes, |_| (true, Vec::new())).unwrap().0
+            fills.price_orders(&snapshot, &scoped, &books, index, &routes, |_| true, |_| Vec::new()).unwrap().0
         };
         let bounds = |rows: &FillLaws| rows.iter().map(|law| match law {
             Law::Event { lower, .. } | Law::SequentialFill { lower, .. } => (None, lower.clone()),

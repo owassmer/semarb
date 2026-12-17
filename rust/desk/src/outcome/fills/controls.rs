@@ -42,9 +42,7 @@ fn price(
     let snapshot = crate::outcome::menu::PricingSnapshot::of_market(view).unwrap();
     let evaluate = |index: &mut FillIndex| {
         let (laws, refusals) = fills
-            .price_orders(&snapshot, scoped, &snapshot.index, index, routes, |_| {
-                (true, Vec::new())
-            })
+            .price_orders(&snapshot, scoped, &snapshot.index, index, routes, |_| true, |_| Vec::new())
             .unwrap();
         (rows(&laws), refusals)
     };
@@ -910,7 +908,6 @@ mod coverage {
                 monotonic_ns: base_ns + at_offset_ns,
                 wall_ns: base_ns + at_offset_ns,
             };
-            let query = |_: &(String, Key)| (true, streams.clone());
             let (live_laws, live_ref) = fills
                 .price_orders(
                     &snapshot,
@@ -918,7 +915,8 @@ mod coverage {
                     &snapshot.index,
                     &mut FillIndex::default(),
                     &routes,
-                    query,
+                    |_| true,
+                    |_| streams.clone(),
                 )
                 .unwrap();
             let before_arc = Arc::strong_count(&snapshot.index);

@@ -269,12 +269,8 @@ impl FillEvidence {
             &self.statistics,
             scoped,
             index,
-            |key| {
-                (
-                    incidence.get(key).is_some_and(|output| !output.laws.is_empty()),
-                    forecast.streams_for(key),
-                )
-            },
+            |key| incidence.get(key).is_some_and(|output| !output.laws.is_empty()),
+            |key| forecast.streams_for(key),
             Some(now_ns),
         )
     }
@@ -286,7 +282,7 @@ impl FillEvidence {
         scoped: &Scoped,
         index: &mut FillIndex,
     ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
-        super::price(self, &self.statistics, scoped, index, |_| (true, Vec::new()), None)
+        super::price(self, &self.statistics, scoped, index, |_| true, |_| Vec::new(), None)
     }
 
     /// The laws for every leg with explicit series coupling, for trigger-conditioned controls.
@@ -297,6 +293,6 @@ impl FillEvidence {
         index: &mut FillIndex,
         streams: impl Fn(&(String, Key)) -> Vec<SeriesKey>,
     ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
-        super::price(self, &self.statistics, scoped, index, |key| (true, streams(key)), None)
+        super::price(self, &self.statistics, scoped, index, |_| true, streams, None)
     }
 }

@@ -2,11 +2,10 @@
 //! only the calibration cursors when appending and retire the entire affected
 //! series on a correction. No lock is held across a market read.
 use super::{
-    down, octave, statistic::Statistic, up, Calibrated, Closure, Law, Path, Program, Refusal,
-    Stratum,
+    down_grid, octave, statistic::Statistic, up_grid, Calibrated, Closure, Law, Path, Program,
+    Refusal, Stratum,
 };
 use crate::outcome::upstream::Lognormal;
-use exact::num::Q;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -43,7 +42,7 @@ pub(super) struct Node {
 struct Probability {
     market: Option<Lognormal>,
     risk: u64,
-    bounds: (Q, Q),
+    bounds: (u64, u64),
 }
 
 impl Graph {
@@ -133,12 +132,12 @@ impl Graph {
 impl Node {
     // The exact tie, crossing and completed-mean cases have been handled
     // before entering this floating model. Keep one price per raw threshold.
-    pub(super) fn probability(
+    pub(super) fn probability_grid(
         &self,
         calibrated: &Calibrated,
         boundary: f64,
         market: Option<Lognormal>,
-    ) -> Result<(Q, Q), Refusal> {
+    ) -> Result<(u64, u64), Refusal> {
         let risk = calibrated.risk.to_bits();
         let mut prices = self
             .probabilities
@@ -149,7 +148,7 @@ impl Node {
             .get(&key)
             .filter(|p| p.market == market && p.risk == risk)
         {
-            return Ok(price.bounds.clone());
+            return Ok(price.bounds);
         }
         let model = self.statistic.forecast(&calibrated.law, market, boundary)?;
         let (lo, hi) = self.stratum.calibrated(
@@ -158,13 +157,13 @@ impl Node {
             calibrated.law.exposure_seconds,
             calibrated.risk,
         );
-        let bounds = (down(lo), up(hi));
+        let bounds = (down_grid(lo), up_grid(hi));
         prices.insert(
             key,
             Probability {
                 market,
                 risk,
-                bounds: bounds.clone(),
+                bounds,
             },
         );
         Ok(bounds)
