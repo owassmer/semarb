@@ -20,10 +20,12 @@ pub(super) struct Chain {
 }
 
 impl Chain {
-    pub(super) fn propose(d: &FactoredDomain) -> Option<Self> {
+    pub(super) fn propose(d: &FactoredDomain) -> Result<Option<Self>> {
+        check_deadline()?;
         let mut start = poorest(d, &vec![Q::one(); d.columns]);
         let mut changes = Vec::new();
         for (s, scope) in d.scopes.iter().enumerate() {
+            check_deadline()?;
             let w = start.worlds[s];
             let mut candidates = vec![None; scope.legs.len()];
             for term in &scope.terms {
@@ -66,6 +68,7 @@ impl Chain {
         let initial = start.clone();
         let mut left = Q::one();
         for c in &changes {
+            check_deadline()?;
             if left != c.probability {
                 law.push(left.sub(&c.probability));
                 points.push(start.clone());
@@ -77,12 +80,12 @@ impl Chain {
             points.push(start);
             law.push(left);
         }
-        Some(Self {
+        Ok(Some(Self {
             points,
             law,
             changes,
             start: initial,
-        })
+        }))
     }
 
     // Difference in the lower log along two adjacent sets in the chain.
@@ -163,6 +166,7 @@ impl Chain {
         let d = &p.domain;
         let mut gradient = vec![Q::zero(); d.columns];
         for (world, mass) in self.points.iter().zip(&self.law) {
+            check_deadline()?;
             let weight = q_div(mass, &evaluate(d, x, world)?.0)?;
             for (g, v) in gradient.iter_mut().zip(cash(d, world)) {
                 *g = g.add(&weight.mul(&v));

@@ -45,6 +45,12 @@ struct Screen {
 }
 static SCREENS: Mutex<Vec<Mutex<Option<Screen>>>> = Mutex::new(Vec::new());
 
+struct FeasibleEntry {
+    model: FactoredDomain,
+    support: Option<Support>,
+}
+static FEASIBLE: Mutex<Vec<Mutex<Option<FeasibleEntry>>>> = Mutex::new(Vec::new());
+
 #[derive(Default)]
 struct Component {
     scopes: Vec<usize>,
@@ -647,11 +653,17 @@ pub(super) fn feasible(d: &FactoredDomain) -> Result<Support> {
 }
 
 fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
+    let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
+    let began = std::time::Instant::now();
     let contact = direction::contact(d);
     let zero = vec![Q::zero(); d.columns];
     let activity = evaluate(d, &zero, &contact)?.2;
     let mut parts = Vec::new();
     let groups = components(d, None);
+    let count = groups.len();
+    let previous = Previous::take(&FEASIBLE, d.scopes.len());
+    let hits = std::sync::atomic::AtomicUsize::new(0);
+    let rebuilt = std::sync::atomic::AtomicUsize::new(0);
     let solve_group = |group: Component| -> Result<Option<Option<Marginal>>> {
         check_deadline()?;
         if group
@@ -665,7 +677,26 @@ fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
             return Ok(None);
         }
         let local = group.domain(d);
-        let Some(support) = phase_one(&local)? else {
+        let mut slot = previous.slots[group.scopes[0]]
+            .lock()
+            .expect("exclusive feasible");
+        let support = if let Some(saved) = slot.as_ref().filter(|old| old.model == local) {
+            if profile {
+                hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            saved.support.clone()
+        } else {
+            if profile {
+                rebuilt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let support = phase_one(&local)?;
+            *slot = Some(FeasibleEntry {
+                model: local,
+                support: support.clone(),
+            });
+            support
+        };
+        let Some(support) = support else {
             return Ok(None);
         };
         Ok(Some(Some(Marginal {
@@ -733,6 +764,14 @@ fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
                 parts.push(marginal);
             }
         }
+    }
+    if profile {
+        eprintln!(
+            "feasible components_visited={count} recomputed={} unchanged={} seconds={}",
+            rebuilt.load(std::sync::atomic::Ordering::Relaxed),
+            hits.load(std::sync::atomic::Ordering::Relaxed),
+            began.elapsed().as_secs_f64()
+        );
     }
     couple(contact, parts).map(Some)
 }

@@ -144,7 +144,7 @@ pub(super) fn incumbent(
     hold: &[Q],
     upper: &[Q],
     terms: u64,
-    law: &Support,
+    cached_feasible: &mut Option<Support>,
 ) -> Result<Option<(WorstCase, Allocation)>> {
     let d = &p.domain;
     let (active, parts) = match support::screen(p, hold, upper)? {
@@ -287,6 +287,10 @@ pub(super) fn incumbent(
             hold[j].add(&count).min(&upper[j].floored().floor.to_q())
         };
     }
+    let law = match cached_feasible {
+        Some(saved) => saved,
+        None => cached_feasible.insert(support::feasible(d)?),
+    };
     certify(
         p,
         hold,

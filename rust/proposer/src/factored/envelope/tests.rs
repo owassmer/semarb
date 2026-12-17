@@ -143,7 +143,8 @@ fn an_adverse_law_can_require_winning_fills_and_unequal_weights() {
     let law = support::adverse(&p.domain, &hold, &upper).unwrap().unwrap();
     assert_eq!(law.points.len(), 2);
     assert!(law.points.iter().all(|point| point.fills[0][0]));
-    let held = direction::incumbent(&p, &hold, &upper, 8, &law)
+    let mut cached = Some(law.clone());
+    let held = direction::incumbent(&p, &hold, &upper, 8, &mut cached)
         .unwrap()
         .unwrap()
         .1;
@@ -152,7 +153,8 @@ fn an_adverse_law_can_require_winning_fills_and_unequal_weights() {
     assert!(support::adverse(&p.domain, &hold, &upper)
         .unwrap()
         .is_none());
-    let winning = direction::incumbent(&p, &hold, &upper, 8, &law)
+    let mut cached_win = Some(law);
+    let winning = direction::incumbent(&p, &hold, &upper, 8, &mut cached_win)
         .unwrap()
         .unwrap()
         .1;
@@ -699,13 +701,13 @@ fn independent_zero_directions_leave_only_the_funded_winner() {
     let screen = |p: &FactoredProblem| support::screen(p, &hold, &upper).unwrap();
     assert!(matches!(screen(&p), support::Reduction::Active(v, _) if v == [false, true, false]));
     let law = support::feasible(&p.domain).unwrap();
-    let (_, result) = direction::incumbent(&p, &hold, &upper, 8, &law).unwrap().unwrap();
+    let (_, result) = direction::incumbent(&p, &hold, &upper, 8, &mut Some(law.clone())).unwrap().unwrap();
     assert!(result.units == [Q::zero(), Q::one(), Q::zero()]);
     assert!(result.gain.is_positive());
     // Funding can force zero even when the residual has positive
     // marginal value. The witness must still satisfy the removed rows.
     p.portfolio_b = p.portfolio_b.revised([(0, Q::zero())].into()).unwrap();
-    let (held, result) = direction::incumbent(&p, &hold, &upper, 8, &law).unwrap().unwrap();
+    let (held, result) = direction::incumbent(&p, &hold, &upper, 8, &mut Some(law.clone())).unwrap().unwrap();
     assert!(result.units == hold);
     assert!(result.upper.is_zero());
     assert!(held.support.iter().all(|point| point.fills[0][0] && point.fills[2][0]));
@@ -715,7 +717,7 @@ fn independent_zero_directions_leave_only_the_funded_winner() {
     std::sync::Arc::make_mut(&mut p.portfolio_a).coefficients[0].value = Q::one();
     std::sync::Arc::make_mut(&mut p.domain).scopes[1].legs[0].cash[0] = Q::zero();
     assert!(matches!(screen(&p), support::Reduction::Stationary(_)));
-    let (_, held) = direction::incumbent(&p, &hold, &upper, 8, &law).unwrap().unwrap();
+    let (_, held) = direction::incumbent(&p, &hold, &upper, 8, &mut Some(law)).unwrap().unwrap();
     assert!(held.units == hold && held.upper.is_zero());
 }
 
@@ -863,4 +865,92 @@ fn interrupted_second_cut_keeps_the_uninterrupted_tied_vertex() {
     assert!(resumed.primal != restarted.primal && resumed.objective == restarted.objective);
     eprintln!("tied master: interruptions=2 resumed_pivots={} cold_pivots={} restarted_pivots={}",
         resumed.pivots, replay.pivots, restarted.pivots);
+}
+
+/// Outcome-liveness + bit-for-bit parity control: a large multi-scope universe
+/// with distinct per-scope fill probabilities (`low == high`, `continuation == 0`)
+/// MUST bypass the quadratic `Chain::propose` allocation blowup via O(N) component
+/// screening (`direction::incumbent`) and certify both positive-EV trades and
+/// all-stationary holds well inside the live deadline, with exact cached/cold parity.
+#[test]
+fn large_distinct_probability_universe_bypasses_quadratic_chain_and_certifies_fast() {
+    let n = 600usize;
+    let mut scopes = Vec::with_capacity(n);
+    let mut bounds = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        let p_fill = if i == 0 {
+            // P(fill) >= 3/4 and P(win) >= 1/2 forces P(fill & win) >= 1/4 (gain > 0 even adversely).
+            crate::qmath::q_ratio_u64(3, 4).unwrap()
+        } else {
+            crate::qmath::q_ratio_u64(
+                u64::try_from(i).unwrap(),
+                u64::try_from(n + 2).unwrap(),
+            )
+            .unwrap()
+        };
+        let row_fill = bounds.len();
+        bounds.push(p_fill);
+        let row_win = bounds.len();
+        bounds.push(crate::qmath::q_ratio_u64(1, 2).unwrap());
+        let win_cash = if i == 0 { Q::from_u64(4) } else { Q::from_u64(1) };
+        let lose_cash = if i == 0 { Q::one().neg() } else { Q::from_u64(2).neg() };
+        scopes.push(FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(); 2],
+            continuation: vec![Q::zero(); 2],
+            legs: vec![FactoredLeg {
+                column: i,
+                cash: vec![win_cash, lose_cash],
+            }],
+            terms: vec![
+                FactoredTerm { row: row_fill, world: 0, legs: vec![0], coefficient: Q::one() },
+                FactoredTerm { row: row_win, world: 0, legs: vec![], coefficient: Q::one() },
+                FactoredTerm { row: row_fill, world: 1, legs: vec![0], coefficient: Q::one() },
+            ],
+        });
+    }
+    let mut p = problem(scopes, bounds, n);
+    let hold = vec![Q::zero(); n];
+    let upper = vec![Q::one(); n];
+    let tolerance = crate::qmath::q_ratio_u64(1, 1000).unwrap();
+
+    // 1. Positive-EV trade on scope 0 among 599 stationary distinct-probability scopes:
+    // completes cleanly inside a 2 s deadline and matches warm-cached second solve bit-for-bit.
+    let deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    let (w1, a1) = with_deadline(deadline, || {
+        solve_master(&p, &hold, &upper, &tolerance, 8, Goal::Publish)
+    })
+    .expect("large distinct-probability solve must finish well within 2 s");
+    assert!(a1.units[0] == Q::one(), "positive-EV scope 0 must be selected");
+    assert!(a1.units[1..].iter().all(Q::is_zero), "599 negative-EV scopes must stay at 0");
+    assert!(a1.gain.is_positive(), "certified gain must be strictly positive");
+
+    // Clear master certified cache so second solve actually exercises `SCREENS` + `FEASIBLE` caches.
+    if let Ok(mut slot) = Goal::Publish.state().certified.lock() {
+        *slot = None;
+    }
+    let (w2, a2) = with_deadline(
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(2)),
+        || solve_master(&p, &hold, &upper, &tolerance, 8, Goal::Publish),
+    )
+    .expect("warm cached solve must pass");
+    assert!(a1.units == a2.units);
+    assert!(a1.gain == a2.gain);
+    assert!(a1.upper == a2.upper);
+    assert_eq!(a1.rounds, a2.rounds);
+    assert_eq!(a1.generated, a2.generated);
+    assert!(w1.dual == w2.dual);
+
+    // 2. All-stationary universe: proves Hold with zero calls to support::feasible.
+    std::sync::Arc::make_mut(&mut p.domain).scopes[0].legs[0].cash[0] = Q::from_u64(1);
+    std::sync::Arc::make_mut(&mut p.domain).scopes[0].legs[0].cash[1] = Q::from_u64(2).neg();
+    let mut lazy = None;
+    let (_, held) = with_deadline(
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(2)),
+        || direction::incumbent(&p, &hold, &upper, 8, &mut lazy),
+    )
+    .expect("all-stationary solve must finish fast")
+    .expect("all-stationary solve must certify hold");
+    assert!(lazy.is_none(), "stationary hold must never call support::feasible");
+    assert!(held.units == hold && held.upper.is_zero());
 }

@@ -1071,7 +1071,15 @@ fn solve_fresh(
             tolerance, rounds: saved.rounds,
         }, saved.frontier)
     } else {
+        let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
+        let t0 = std::time::Instant::now();
         if let Some(worst) = adverse_law(d, hold, upper, terms, (&low, &high))? {
+            if profile {
+                eprintln!(
+                    "master_stages outcome=adverse_law adverse_s={:.3}",
+                    t0.elapsed().as_secs_f64()
+                );
+            }
             let result = Allocation {
                 units: hold.to_vec(),
                 gain: Q::zero(),
@@ -1083,22 +1091,57 @@ fn solve_fresh(
             };
             return Ok((worst, result));
         }
+        let t_adverse = t0.elapsed().as_secs_f64();
+        let mut cached_feasible: Option<Support> = None;
+        let t_inc_start = std::time::Instant::now();
+        // Run O(N) component-decomposed, persistently cached direction screening
+        // FIRST on `Goal::Publish` (with `support::feasible` deferred lazily only
+        // when a genuinely positive-growth direction is found), avoiding both an
+        // uncached `support::feasible` pass on stationary cuts and the O(N^2) dense
+        // `Chain::propose` allocation blowup across thousands of distinct probabilities.
+        if goal == Goal::Publish {
+            if let Some(certified) =
+                direction::incumbent(problem, hold, upper, terms, &mut cached_feasible)?
+            {
+                if profile {
+                    eprintln!(
+                        "master_stages outcome=incumbent adverse_s={t_adverse:.3} incumbent_s={:.3}",
+                        t_inc_start.elapsed().as_secs_f64()
+                    );
+                }
+                return Ok(certified);
+            }
+        }
+        let t_incumbent = t_inc_start.elapsed().as_secs_f64();
+        let t_chain_start = std::time::Instant::now();
         if low == high
             && d.scopes
                 .iter()
                 .all(|s| s.continuation.iter().all(Q::is_zero))
         {
-            if let Some(chain) = chain::Chain::propose(d) {
+            if let Some(chain) = chain::Chain::propose(d)? {
                 if let Some(certified) = chain.price_basis(problem, hold, upper, tolerance, terms)? {
+                    if profile {
+                        eprintln!(
+                            "master_stages outcome=chain adverse_s={t_adverse:.3} incumbent_s={t_incumbent:.3} chain_s={:.3}",
+                            t_chain_start.elapsed().as_secs_f64()
+                        );
+                    }
                     return Ok(certified);
                 }
             }
         }
-        let support = support::feasible(d)?;
-        if goal == Goal::Publish {
-            if let Some(certified) = direction::incumbent(problem, hold, upper, terms, &support)? {
-                return Ok(certified);
-            }
+        let t_chain = t_chain_start.elapsed().as_secs_f64();
+        let t_feas_start = std::time::Instant::now();
+        let support = match cached_feasible {
+            Some(saved) => saved,
+            None => support::feasible(d)?,
+        };
+        if profile {
+            eprintln!(
+                "master_stages outcome=search adverse_s={t_adverse:.3} incumbent_s={t_incumbent:.3} chain_s={t_chain:.3} feasible_s={:.3}",
+                t_feas_start.elapsed().as_secs_f64()
+            );
         }
         let mut cuts = Vec::with_capacity(support.points.len());
         for point in support.points {
