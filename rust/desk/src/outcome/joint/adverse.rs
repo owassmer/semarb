@@ -69,6 +69,11 @@ pub(super) fn record<'a>(law: &'a Law, rows: &mut BTreeMap<&'a Key, Requirements
             row.preserve_settlement = true;
         }
         Law::ConditionalFill { order, lower, .. } => force(rows.entry(&order.listing).or_default(), order, lower),
+        Law::SequentialFill { parent, child, .. }
+        | Law::SequentialConditionalFill { parent, child, .. } => {
+            rows.entry(&parent.listing).or_default().coupled = true;
+            rows.entry(&child.listing).or_default().coupled = true;
+        }
         Law::Event { parts, lower, upper } => {
             for part in parts {
                 if parts.len() == 1 && part.filled == Some(true)

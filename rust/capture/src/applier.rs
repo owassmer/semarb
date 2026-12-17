@@ -353,6 +353,126 @@ struct Started {
     progress: Option<Progress>,
 }
 
+/// Terminal parent IOC notification delivered from the custody fold to the order boundary
+/// so pre-authorized contingent child hedges can scale and dispatch in microseconds.
+#[derive(Clone)]
+pub struct ParentNotification {
+    pub origin: String,
+    pub client_order_id: String,
+    pub outcome: view::ParentFillOutcome,
+    pub cut: u64,
+}
+
+struct ContingentState {
+    watched: BTreeMap<(String, String), Option<String>>,
+    tx: mpsc::Sender<ParentNotification>,
+    wake: Option<Box<dyn Fn() + Send>>,
+}
+
+/// Lock-free-fast-path watcher for parent IOC orders that have contingent child hedges
+/// parked in `capture::orders`. Costs one `Acquire` load when no sequential basket is live.
+pub struct ContingentBook {
+    active: AtomicBool,
+    dirty: AtomicBool,
+    inner: Mutex<ContingentState>,
+}
+
+impl ContingentBook {
+    pub fn new() -> (Arc<Self>, mpsc::Receiver<ParentNotification>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Arc::new(Self {
+                active: AtomicBool::new(false),
+                dirty: AtomicBool::new(false),
+                inner: Mutex::new(ContingentState {
+                    watched: BTreeMap::new(),
+                    tx,
+                    wake: None,
+                }),
+            }),
+            rx,
+        )
+    }
+
+    pub fn set_wake(&self, wake: Box<dyn Fn() + Send>) {
+        self.inner.lock().expect("contingent book poisoned").wake = Some(wake);
+    }
+
+    pub fn watch(&self, origin: String, account: Option<String>, client_order_id: String) {
+        let mut state = self.inner.lock().expect("contingent book poisoned");
+        state.watched.insert((origin, client_order_id), account);
+        self.active.store(true, Ordering::Release);
+    }
+
+    pub fn unwatch(&self, origin: &str, client_order_id: &str) {
+        let mut state = self.inner.lock().expect("contingent book poisoned");
+        state.watched.remove(&(origin.to_owned(), client_order_id.to_owned()));
+        self.active.store(!state.watched.is_empty(), Ordering::Release);
+    }
+
+    /// Mark watched parents for evaluation after custody slot reconciliation finishes.
+    pub fn note_delta(&self, delta: &view::Transition) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let touches_order = delta.ops.iter().any(|op| {
+            matches!(
+                op,
+                view::Op::Apply {
+                    event: view::Event::Fill { .. }
+                        | view::Event::OrderState { .. }
+                        | view::Event::OrderDispatched { .. },
+                    ..
+                }
+            )
+        });
+        if touches_order {
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// Evaluate watched parents once `prepare::reconcile` has refreshed any affected
+    /// same-account grant slots, then wake the order boundary for immediate dispatch.
+    pub fn flush(&self, view: &view::View) {
+        if !self.dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.inner.lock().expect("contingent book poisoned");
+        if state.watched.is_empty() {
+            self.active.store(false, Ordering::Release);
+            return;
+        }
+        let mut resolved = Vec::new();
+        for ((origin, client_order_id), account) in &state.watched {
+            if let Some(outcome) =
+                view.confirmed_parent_outcome(origin, account.as_deref(), client_order_id)
+            {
+                resolved.push(((origin.clone(), client_order_id.clone()), outcome));
+            }
+        }
+        if resolved.is_empty() {
+            return;
+        }
+        let cut = view.cut_u64();
+        for ((origin, client_order_id), outcome) in resolved {
+            state.watched.remove(&(origin.clone(), client_order_id.clone()));
+            let _ = state.tx.send(ParentNotification {
+                origin,
+                client_order_id,
+                outcome,
+                cut,
+            });
+        }
+        self.active.store(!state.watched.is_empty(), Ordering::Release);
+        if let Some(wake) = state.wake.as_ref() {
+            wake();
+        }
+    }
+}
+
 /// The world state the fold holds, for a reader on another thread of this process.
 #[derive(Clone)]
 pub struct Ledger {
@@ -369,6 +489,10 @@ pub struct Ledger {
     guards: Arc<GuardBook>,
     /// The guards' breaches, for the one boundary that cancels from them; taken once.
     breaches: Arc<Mutex<Option<mpsc::Receiver<GuardBreach>>>>,
+    /// Watched parent IOC orders for contingent sequential child execution.
+    contingent: Arc<ContingentBook>,
+    /// Terminal parent outcomes emitted by custody fold; taken once by the order boundary.
+    parent_outcomes: Arc<Mutex<Option<mpsc::Receiver<ParentNotification>>>>,
     /// The books' cells in shared memory, which each socket that holds a book writes; none
     /// where the fold publishes no ring.
     cells: Option<Arc<Cells>>,
@@ -454,6 +578,14 @@ impl Ledger {
     /// the boundary.
     pub fn take_guard_breaches(&self) -> Option<mpsc::Receiver<GuardBreach>> {
         self.breaches.lock().expect("guard breaches poisoned").take()
+    }
+
+    pub fn contingent(&self) -> &Arc<ContingentBook> {
+        &self.contingent
+    }
+
+    pub fn take_parent_outcomes(&self) -> Option<mpsc::Receiver<ParentNotification>> {
+        self.parent_outcomes.lock().expect("parent outcomes poisoned").take()
     }
 
     /// Ask for `read` to be run against the world state once it holds every receipt before
@@ -838,6 +970,8 @@ pub(crate) struct Shared {
     cells: Option<Arc<Cells>>,
     guards: Arc<GuardBook>,
     breaches: Arc<Mutex<Option<mpsc::Receiver<GuardBreach>>>>,
+    contingent: Arc<ContingentBook>,
+    parent_outcomes: Arc<Mutex<Option<mpsc::Receiver<ParentNotification>>>>,
 }
 
 impl Shared {
@@ -846,14 +980,30 @@ impl Shared {
         let path = cells_path(dir, bus);
         let cells = Cells::create(&path, run_id).map_err(|err| format!("create cells {}: {err}", path.display()))?;
         let (guards, breaches) = GuardBook::new();
-        Ok(Shared { recovery: None, cells: Some(Arc::new(cells)), guards, breaches: Arc::new(Mutex::new(Some(breaches))) })
+        let (contingent, parent_outcomes) = ContingentBook::new();
+        Ok(Shared {
+            recovery: None,
+            cells: Some(Arc::new(cells)),
+            guards,
+            breaches: Arc::new(Mutex::new(Some(breaches))),
+            contingent,
+            parent_outcomes: Arc::new(Mutex::new(Some(parent_outcomes))),
+        })
     }
 
     /// For a custody fold run alone, with no market cells.
     #[cfg(test)]
     pub(crate) fn detached() -> Shared {
         let (guards, breaches) = GuardBook::new();
-        Shared { recovery: None, cells: None, guards, breaches: Arc::new(Mutex::new(Some(breaches))) }
+        let (contingent, parent_outcomes) = ContingentBook::new();
+        Shared {
+            recovery: None,
+            cells: None,
+            guards,
+            breaches: Arc::new(Mutex::new(Some(breaches))),
+            contingent,
+            parent_outcomes: Arc::new(Mutex::new(Some(parent_outcomes))),
+        }
     }
 }
 
@@ -939,6 +1089,10 @@ fn launch(
 ) -> Result<(JoinHandle<()>, Ledger), String> {
     let (reads, asked) = mpsc::channel();
     let (guards, breaches) = (Arc::clone(&shared.guards), Arc::clone(&shared.breaches));
+    let (contingent, parent_outcomes) = (
+        Arc::clone(&shared.contingent),
+        Arc::clone(&shared.parent_outcomes),
+    );
     let cells = shared.cells.clone();
     let name = match &plane {
         Applier::Exact { .. } => "applier",
@@ -956,6 +1110,8 @@ fn launch(
         started: Arc::new(OnceLock::new()),
         guards,
         breaches,
+        contingent,
+        parent_outcomes,
         cells,
     };
     let ops = ops.cloned();
@@ -1085,6 +1241,9 @@ fn follow_custody(
         if let Some(grants) = ledger.reservations.get() {
             retry.set(!crate::orders::prepare::reconcile(publisher.folded(), grants, &ledger.changes));
         }
+        if !retry.get() {
+            ledger.contingent.flush(publisher.view());
+        }
         let taken = publisher.taken();
         if waiting.iter().all(|read| read.through > taken) {
             return;
@@ -1136,6 +1295,7 @@ fn follow_custody(
             }
         }
         ledger.changes.advance(publisher.view(), &published.step.transition);
+        ledger.contingent.note_delta(&published.step.transition);
         if live && !stop.is_stopped() {
             project_history(writer, publisher, &published)?;
         }

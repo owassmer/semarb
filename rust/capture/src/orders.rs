@@ -686,6 +686,16 @@ pub struct PlaneBoundaryConfig {
     pub cells_path: Option<PathBuf>,
 }
 
+/// A contingent child order parked inside `capture::orders` until its parent IOC
+/// order reaches a confirmed terminal outcome on custody or transport.
+struct ParkedContingent {
+    pending: PendingSubmission,
+    deadline_monotonic_ns: u64,
+}
+
+// classified(measured_machine): bounded recent parent-outcome cache for out-of-order child arrivals
+const COMPLETED_PARENT_CACHE_LIMIT: usize = 1024;
+
 #[derive(Default)]
 struct OrderInbox {
     grants: crate::decisions::grants::Shared,
@@ -706,6 +716,13 @@ struct OrderInbox {
     /// Breached cached orders ready to cancel immediately (or waiting for a cancel socket /
     /// rate-governor permit without touching the fold).
     pending_guard_cancels: VecDeque<(Option<Instant>, CachedLiveOrder)>,
+    /// Contingent child orders parked until their parent IOC confirms on custody.
+    contingent_children: BTreeMap<(String, String), Vec<ParkedContingent>>,
+    /// Bounded cache of recently resolved parent IOCs for out-of-order child arrivals.
+    completed_parents: BTreeMap<(String, String), view::ParentFillOutcome>,
+    completed_parent_order: VecDeque<(String, String)>,
+    /// Triggered contingent children ready to enter admission immediately with confirmed fill qty.
+    ready_contingent: VecDeque<(PendingSubmission, Q)>,
     /// Highest `reading.cut` stamped by this boundary so far, preserving monotone replay cuts.
     last_reading_cut: u64,
     last_custody_cut: u64,
@@ -790,6 +807,76 @@ impl OrderInbox {
         self.entries.pop_front()
     }
 
+    fn resolve_parent(
+        &mut self,
+        key: (String, String),
+        outcome: view::ParentFillOutcome,
+        book: &crate::applier::ContingentBook,
+    ) {
+        // Never downgrade a confirmed terminal fill back to a non-terminal transport outcome.
+        let keep = !matches!(
+            self.completed_parents.get(&key),
+            Some(view::ParentFillOutcome::Terminal { .. })
+        ) || matches!(outcome, view::ParentFillOutcome::Terminal { .. });
+        if keep {
+            if !self.completed_parents.contains_key(&key) {
+                self.completed_parent_order.push_back(key.clone());
+                while self.completed_parent_order.len() > COMPLETED_PARENT_CACHE_LIMIT {
+                    if let Some(old) = self.completed_parent_order.pop_front() {
+                        self.completed_parents.remove(&old);
+                    }
+                }
+            }
+            self.completed_parents.insert(key.clone(), outcome.clone());
+        }
+        book.unwatch(&key.0, &key.1);
+        let Some(children) = self.contingent_children.remove(&key) else {
+            return;
+        };
+        for child in children {
+            match &outcome {
+                view::ParentFillOutcome::Rejected => {
+                    let _ = child.pending.reply(false, "contingent_parent_rejected");
+                }
+                view::ParentFillOutcome::Uncertain => {
+                    let _ = child.pending.reply(false, "contingent_parent_uncertain");
+                }
+                view::ParentFillOutcome::Terminal { filled } if !filled.is_positive() => {
+                    let _ = child.pending.reply(false, "contingent_parent_unfilled");
+                }
+                view::ParentFillOutcome::Terminal { filled } => {
+                    self.ready_contingent.push_back((child.pending, filled.clone()));
+                }
+            }
+        }
+    }
+
+    fn expire_contingent(&mut self, book: &crate::applier::ContingentBook) {
+        if self.contingent_children.is_empty() {
+            return;
+        }
+        let now_mono = clock::now().monotonic_ns;
+        let mut empty = Vec::new();
+        for (key, children) in &mut self.contingent_children {
+            let mut kept = Vec::new();
+            for child in std::mem::take(children) {
+                if now_mono >= child.deadline_monotonic_ns {
+                    let _ = child.pending.reply(false, "contingent_deadline_expired");
+                } else {
+                    kept.push(child);
+                }
+            }
+            *children = kept;
+            if children.is_empty() {
+                empty.push(key.clone());
+            }
+        }
+        for key in empty {
+            self.contingent_children.remove(&key);
+            book.unwatch(&key.0, &key.1);
+        }
+    }
+
     fn payload_bytes(&self) -> usize {
         self.complete
             .iter()
@@ -797,6 +884,8 @@ impl OrderInbox {
             .chain(self.deferred.iter().map(|v| &v.2))
             .chain(self.connecting.iter().map(|v| &v.3))
             .chain(self.broker.waiting.iter().map(|v| &v.2))
+            .chain(self.contingent_children.values().flatten().map(|c| &c.pending))
+            .chain(self.ready_contingent.iter().map(|(p, _)| p))
             .map(|p| p.payload.len())
             .sum::<usize>()
     }
@@ -850,7 +939,19 @@ impl OrderInbox {
                 self.deferred.push((at, p, req));
             }
         }
-        if !self.complete.is_empty() || !self.entries.is_empty() {
+        if !self.contingent_children.is_empty() {
+            let now_mono = clock::now().monotonic_ns;
+            for child in self.contingent_children.values().flatten() {
+                match child.deadline_monotonic_ns.checked_sub(now_mono) {
+                    Some(rem) => idle = idle.min(Duration::from_nanos(rem)),
+                    None => idle = Duration::ZERO,
+                }
+            }
+        }
+        if !self.complete.is_empty()
+            || !self.entries.is_empty()
+            || !self.ready_contingent.is_empty()
+        {
             idle = Duration::ZERO;
         }
         let mut retained = self.payload_bytes()
@@ -942,7 +1043,27 @@ impl OrderInbox {
         finished: DispatchFinished,
         venue_id: Option<String>,
         guard_book: &GuardBook,
+        contingent_book: &crate::applier::ContingentBook,
     ) {
+        if !finished.is_cancel {
+            match finished.status {
+                DispatchStatus::PreSendRefused | DispatchStatus::VenueRejected => {
+                    self.resolve_parent(
+                        (finished.origin.clone(), finished.client_order_id.clone()),
+                        view::ParentFillOutcome::Rejected,
+                        contingent_book,
+                    );
+                }
+                DispatchStatus::WireUncertain => {
+                    self.resolve_parent(
+                        (finished.origin.clone(), finished.client_order_id.clone()),
+                        view::ParentFillOutcome::Uncertain,
+                        contingent_book,
+                    );
+                }
+                DispatchStatus::Accepted => {}
+            }
+        }
         if finished.is_cancel {
             if finished.status == DispatchStatus::Accepted {
                 if let Some(target_client) = finished.cancel_target_client {
@@ -1074,7 +1195,12 @@ pub fn serve_order_boundary_with_planes(
     ledger.guards().set_wake(Box::new(move || {
         let _ = guard_wake.wake();
     }));
+    let contingent_wake = wake.clone();
+    ledger.contingent().set_wake(Box::new(move || {
+        let _ = contingent_wake.wake();
+    }));
     let lane_guard_rx = ledger.take_guard_breaches();
+    let parent_outcomes_rx = ledger.take_parent_outcomes();
     // The origins the standing word acts on, each with the order endpoint its venue declares
     // now, read once the fold holds everything sequenced before this thread started.
     let now = utc_from_wall_ns(clock::now().wall_ns);
@@ -1172,7 +1298,7 @@ pub fn serve_order_boundary_with_planes(
                 &ledger,
                 &mut inbox.pending_intents,
             );
-            inbox.on_dispatch_finished(finished, venue_id, ledger.guards());
+            inbox.on_dispatch_finished(finished, venue_id, ledger.guards(), ledger.contingent());
         }
         if stop.is_stopped() {
             break;
@@ -1188,12 +1314,23 @@ pub fn serve_order_boundary_with_planes(
                 &ledger,
                 &mut inbox.pending_intents,
             );
-            inbox.on_dispatch_finished(finished, None, ledger.guards());
+            inbox.on_dispatch_finished(finished, None, ledger.guards(), ledger.contingent());
         }
         if stop.is_stopped() {
             break;
         }
         http_pool.collect();
+        if let Some(rx) = parent_outcomes_rx.as_ref() {
+            while let Ok(note) = rx.try_recv() {
+                inbox.last_custody_cut = inbox.last_custody_cut.max(note.cut);
+                inbox.resolve_parent(
+                    (note.origin, note.client_order_id),
+                    note.outcome,
+                    ledger.contingent(),
+                );
+            }
+        }
+        inbox.expire_contingent(ledger.contingent());
         if let Some(rx) = lane_guard_rx.as_ref() {
             while let Ok(breach) = rx.try_recv() {
                 inbox.on_guard_breach(breach);
@@ -1233,8 +1370,14 @@ pub fn serve_order_boundary_with_planes(
                 break;
             }
         }
-        // A cancel is taken before any order waiting with it: it only reduces what is held.
-        let Some(pending) = inbox.next_order() else {
+        // Triggered contingent hedges preempt ordinary queued entries so they
+        // leave the NIC within microseconds of parent fill confirmation.
+        let next_work = if let Some((pending, filled)) = inbox.ready_contingent.pop_front() {
+            Some((pending, Some(filled)))
+        } else {
+            inbox.next_order().map(|pending| (pending, None))
+        };
+        let Some((pending, contingent_filled)) = next_work else {
             if let Some(catalog) = &mut inbox.catalog {
                 if let Err(reason) = catalog.adopt(&ledger) {
                     stop.trigger(reason);
@@ -1248,19 +1391,19 @@ pub fn serve_order_boundary_with_planes(
             }
             continue;
         };
-        let mut admit = |pending, prior| {
+        let mut admit = |pending, prior, filled: Option<Q>| {
             let mut refresh = None;
             handle_order(
                 pending, &ledger, &writer, &creds, &host_overrides, tws_cfg.as_ref(),
                 &broker_wake, &mut http_pool, &governor, &stop, run_id, &mut lane,
-                &mut inbox, prior, &mut refresh,
+                &mut inbox, prior, filled, &mut refresh,
             );
             refresh
         };
-        if let Some((pending, prior)) = admit(pending, None) {
+        if let Some((pending, prior, filled)) = admit(pending, None, contingent_filled) {
             // Full re-admission binds the new cut, mandate, listing, book,
             // endpoint and consideration. A second revision closes the fence.
-            let _ = admit(pending, Some(prior));
+            let _ = admit(pending, Some(prior), filled);
         }
     }
     for dispatch in inbox.broker.drain() {
@@ -1550,6 +1693,8 @@ struct PreparedSubmission {
     direct: Option<Arc<prepare::Direct>>,
     deadline_monotonic_ns: u64,
     authorized: Option<Arc<view::Exercise>>,
+    /// Confirmed parent IOC filled quantity when this submission is a contingent sequential child.
+    contingent_parent_filled: Option<Q>,
 }
 
 impl std::ops::Deref for PreparedSubmission {
@@ -1630,6 +1775,7 @@ impl NativeWire {
             prepared: Arc::new(PreparedWire { wire: self, wal: out, liquidity_at, debit, loss }),
             deadline_monotonic_ns,
             authorized: None,
+            contingent_parent_filled: None,
         })
     }
 }
@@ -1809,6 +1955,10 @@ fn write_prepared_wal_bytes(
     if let Some(request) = &prep.authorized {
         out.extend_from_slice(b",\"authorized_request\":");
         prep.grant.as_ref().ok_or("grant_not_prepared")?.write(&mut out, request)?;
+    }
+    if let Some(parent_filled) = &prep.contingent_parent_filled {
+        out.extend_from_slice(b",\"contingent_parent_filled\":");
+        write_json_str(&mut out, &view::format_q_ratio(parent_filled));
     }
     out.extend_from_slice(b",\"admitted\":");
     write_reading_json_bytes(
@@ -3007,7 +3157,8 @@ fn handle_order(
     lane: &mut http::Lane,
     inbox: &mut OrderInbox,
     prior: Option<DirectReservation>,
-    refresh: &mut Option<(PendingSubmission, DirectReservation)>,
+    mut contingent_filled: Option<Q>,
+    refresh: &mut Option<(PendingSubmission, DirectReservation, Option<Q>)>,
 ) {
     let read = || {
         let Some(trigger) = view::encoding::GrantTrigger::decode(&pending.payload)? else {
@@ -3022,30 +3173,47 @@ fn handle_order(
                     let now = clock::now().monotonic_ns;
                     exercise::check(exercise, now)?;
                     let active = inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?;
-                    let slot = active.preflight(exercise, now)?;
+                    let (slot, slot_fresh) = if exercise.request.contingent.is_some() {
+                        active.preflight_contingent(exercise, now)?
+                    } else {
+                        (active.preflight(exercise, now)?, true)
+                    };
                     let rights = active.rights.clone();
                     drop(active);
                     slot.bind_full(exercise)?;
-                    return Ok((message, Some(slot), rights));
+                    return Ok((message, Some(slot), rights, slot_fresh));
                 }
                 Asked::Request(exercise) => {
                     if !matches!(exercise.request.act, Act::Cancel { .. }) {
                         let active = inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?;
-                        return Ok((message, None, active.rights.clone()));
+                        return Ok((message, None, active.rights.clone(), true));
                     }
                 }
                 #[cfg(test)]
                 Asked::Wire(_) => {}
             }
-            return Ok((message, None, None));
+            return Ok((message, None, None, true));
         };
         let (slot, rights) = {
             let active = inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?;
             (active.slot(trigger.seq, trigger.slot)?.clone(), active.rights.clone())
         };
-        Ok((Asked::Request(slot.exercise(&trigger)?), Some(slot), rights))
+        let exercise = slot.exercise(&trigger)?;
+        let slot_fresh = if exercise.request.contingent.is_some() {
+            match slot.check() {
+                Ok(()) => true,
+                Err("funding_changed_before_commit" | "liquidity_binding_changed") => {
+                    slot.check_dispatch()?;
+                    false
+                }
+                Err(reason) => return Err(reason),
+            }
+        } else {
+            true
+        };
+        Ok((Asked::Request(exercise), Some(slot), rights, slot_fresh))
     };
-    let (source, prepared, rights) = match read() {
+    let (source, prepared, rights, slot_fresh) = match read() {
         Ok(value) => value,
         Err(reason) => {
             let _ = pending.reply(false, reason);
@@ -3057,6 +3225,133 @@ fn handle_order(
     ) {
         let _ = pending.reply(false, "market_recovery");
         return;
+    }
+    // Contingent sequential child handling: park until parent IOC reaches a confirmed
+    // terminal outcome on custody, then scale strictly downward to the parent's filled qty.
+    let mut contingent_scaled_qty: Option<Q> = None;
+    match &source {
+        Asked::Request(exercise) => {
+            if let Some(parent) = &exercise.request.contingent {
+            let Act::Enter {
+                quantity: authorized_qty,
+                immediate: true,
+                post_only: false,
+                ..
+            } = &exercise.request.act
+            else {
+                let _ = pending.reply(false, "invalid_contingent_request");
+                return;
+            };
+            if !parent.parent_quantity.is_positive() {
+                let _ = pending.reply(false, "invalid_contingent_request");
+                return;
+            }
+            if clock::now().monotonic_ns >= exercise.request.deadline_monotonic_ns {
+                let _ = pending.reply(false, "deadline_expired");
+                return;
+            }
+            if contingent_filled.is_none() {
+                let key = (parent.origin.clone(), parent.client_order_id.clone());
+                let resolved = match inbox.completed_parents.get(&key).cloned() {
+                    Some(outcome) => Some(outcome),
+                    None => {
+                        let p_origin = parent.origin.clone();
+                        let p_account = parent.account.clone();
+                        let p_cid = parent.client_order_id.clone();
+                        match ledger.as_custody(move |folded| {
+                            let cut = folded.view.cut_u64();
+                            let outcome = folded.view.confirmed_parent_outcome(
+                                &p_origin,
+                                p_account.as_deref(),
+                                &p_cid,
+                            );
+                            (cut, outcome)
+                        }) {
+                            Ok((cut, outcome)) => {
+                                inbox.last_custody_cut = inbox.last_custody_cut.max(cut);
+                                outcome
+                            }
+                            Err(Ended) => {
+                                stop.trigger("order_boundary_ledger_ended");
+                                let _ = pending.reply(false, "ledger_ended");
+                                return;
+                            }
+                        }
+                    }
+                };
+                match resolved {
+                    None => {
+                        ledger.contingent().watch(
+                            parent.origin.clone(),
+                            parent.account.clone(),
+                            parent.client_order_id.clone(),
+                        );
+                        inbox
+                            .contingent_children
+                            .entry(key)
+                            .or_default()
+                            .push(ParkedContingent {
+                                pending,
+                                deadline_monotonic_ns: exercise.request.deadline_monotonic_ns,
+                            });
+                        return;
+                    }
+                    Some(view::ParentFillOutcome::Rejected) => {
+                        let _ = pending.reply(false, "contingent_parent_rejected");
+                        return;
+                    }
+                    Some(view::ParentFillOutcome::Uncertain) => {
+                        let _ = pending.reply(false, "contingent_parent_uncertain");
+                        return;
+                    }
+                    Some(view::ParentFillOutcome::Terminal { filled }) if !filled.is_positive() => {
+                        let _ = pending.reply(false, "contingent_parent_unfilled");
+                        return;
+                    }
+                    Some(view::ParentFillOutcome::Terminal { filled }) => {
+                        contingent_filled = Some(filled);
+                    }
+                }
+            }
+            if let Some(filled) = &contingent_filled {
+                let Some(scaled) = view::scale_contingent_quantity(
+                    authorized_qty,
+                    &parent.parent_quantity,
+                    filled,
+                    &parent.child_lot,
+                ) else {
+                    let _ = pending.reply(false, "contingent_scaled_quantity_zero");
+                    return;
+                };
+                if scaled != *authorized_qty {
+                    contingent_scaled_qty = Some(scaled);
+                }
+                // Re-check live book guards on direct contingent children before WAL commit.
+                if prepared.is_none() && !exercise.request.guards.is_empty() {
+                    for guard in &exercise.request.guards {
+                        if let view::GuardSource::Book {
+                            origin: g_origin,
+                            listing: g_listing,
+                        } = &guard.source
+                        {
+                            let Some((_, image, _)) =
+                                inbox.read_shm_cell(g_origin, g_listing, run_id)
+                            else {
+                                let _ = pending.reply(false, "contingent_guard_book_missing");
+                                return;
+                            };
+                            if let Err(reason) = exercise::check_book(Some(guard), &image) {
+                                let _ = pending.reply(false, reason);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            }
+        }
+        #[cfg(test)]
+        Asked::Wire(_) => {}
     }
     let (client_order_id, origin, _) = source.parts();
     let renewed = prior.is_some();
@@ -3129,13 +3424,22 @@ fn handle_order(
 
     // A local exercise never sends a question to the custody fold.
     // The exclusive boundary still sees all intents since the proof cut.
-    let admission = if let (Some(slot), Asked::Request(exercise)) = (prepared.as_ref(), &asked) {
+    // A partial-fill scaled contingent child (or one whose same-account parent's
+    // fill/outcome refreshed custody funding) verifies funding and depth freshly
+    // on custody while preserving the original grant reference.
+    let use_custody_grant = contingent_scaled_qty.is_some() || !slot_fresh;
+    let admission = if let (Some(slot), Asked::Request(exercise), false) =
+        (prepared.as_ref(), &asked, use_custody_grant)
+    {
         let Some(rights) = rights else {
             let _ = pending.reply(false, "missing_funded_rights");
             return;
         };
-        let result = slot.activate(exercise, rights, &inbox.pending_intents, inbox.last_custody_cut,
+        let mut result = slot.activate(exercise, rights, &inbox.pending_intents, inbox.last_custody_cut,
             &local, shm_cell.as_ref().map(|(id, cell)| (*id, cell)));
+        if let Ok((HandledSubmission::Prepared(prep), _)) = &mut result {
+            prep.contingent_parent_filled = contingent_filled.clone();
+        }
         let cut = match &result {
             Ok((_, admission)) => admission.cut,
             Err(err) => {
@@ -3151,6 +3455,9 @@ fn handle_order(
         let overlay = std::mem::take(&mut inbox.pending_intents);
         let mut cursor = std::mem::take(&mut inbox.reserve_cursor);
         let live = std::mem::take(&mut inbox.live_cancels);
+        let grant_slot = prepared.clone();
+        let scaled_qty = contingent_scaled_qty.clone();
+        let parent_filled_arg = contingent_filled.clone();
         let read = move |folded: &view::Folded| {
             let cut = folded.view.cut_u64();
             let closed = cursor.closed(
@@ -3173,8 +3480,31 @@ fn handle_order(
             let overlay = &state.0;
             let result = (|| match asked {
                 Asked::Request(exercise) => {
-                    let mut prep = prepare_request_bytes(folded, &exercise.request, &local)?;
+                    let effective_request = match scaled_qty {
+                        Some(qty) => {
+                            let mut scaled = exercise.request.clone();
+                            if let Act::Enter { quantity, .. } = &mut scaled.act {
+                                *quantity = qty;
+                            }
+                            scaled
+                        }
+                        None => exercise.request.clone(),
+                    };
+                    let mut prep = prepare_request_bytes(folded, &effective_request, &local)?;
                     prep.rights = rights;
+                    prep.contingent_parent_filled = parent_filled_arg;
+                    if let Some(slot) = &grant_slot {
+                        let wal = &mut Arc::get_mut(&mut prep.prepared)
+                            .ok_or_else(|| Refusal::reply("shared_unpublished_wire"))?
+                            .wal;
+                        wal.extend_from_slice(br#","exercise_schema":"#);
+                        write_json_str(wal, EXERCISE_SCHEMA);
+                        wal.extend_from_slice(br#","exercise_id":"#);
+                        serde_json::to_writer(wal, &slot.identity)
+                            .map_err(|e| Refusal::reply(e.to_string()))?;
+                        prep.authorized = Some(Arc::clone(&exercise));
+                        prep.grant = slot.wire.grant.clone();
+                    }
                     let admitted = admit_prepared_with_overlay_and_cell(
                         folded,
                         overlay,
@@ -3189,8 +3519,8 @@ fn handle_order(
                     }) {
                         return Err(Refusal::reply("reservation_changed"));
                     }
-                    if !admitted.cancel {
-                        let proof = prepare::Direct::bind(&folded.view, &exercise.request,
+                    if !admitted.cancel && grant_slot.is_none() {
+                        let proof = prepare::Direct::bind(&folded.view, &effective_request,
                             &admitted.account, local.wall_ns, direct_target).map_err(Refusal::reply)?;
                         prep.direct = Some(Arc::new(proof));
                     }
@@ -3689,7 +4019,11 @@ fn handle_order(
             };
             // consume_live checks the current joint certificate under
             // this same lock, including any expected reservation transfer.
-            let consumed = current.consume_live(request, slot, clock::now().monotonic_ns);
+            let consumed = if use_custody_grant {
+                current.consume_scaled_contingent(request, slot.identity, clock::now().monotonic_ns)
+            } else {
+                current.consume_live(request, slot, clock::now().monotonic_ns)
+            };
             if let Err(reason) = consumed {
                 let _ = pending.reply(false, reason);
                 return;
@@ -3712,7 +4046,7 @@ fn handle_order(
                 }
                 *refresh = Some((pending, DirectReservation {
                     wire: Arc::clone(&prep.prepared), account: owned_account, host: resolved_host,
-                }));
+                }, contingent_filled));
                 return;
             }
             let Ok(mut current) = inbox.grants.try_lock() else {
@@ -4260,7 +4594,7 @@ fn dispatch_committed(
         ledger,
         &mut inbox.pending_intents,
     );
-    inbox.on_dispatch_finished(finished, None, ledger.guards());
+    inbox.on_dispatch_finished(finished, None, ledger.guards(), ledger.contingent());
 }
 
 /// Drain every ready breached order from `inbox.pending_guard_cancels`, firing cancels on the
@@ -4631,7 +4965,7 @@ fn fire_guard_cancel(
         ledger,
         &mut inbox.pending_intents,
     );
-    inbox.on_dispatch_finished(finished, None, ledger.guards());
+    inbox.on_dispatch_finished(finished, None, ledger.guards(), ledger.contingent());
     None
 }
 
@@ -5381,6 +5715,7 @@ mod tests {
             deadline_monotonic_ns: 10,
             decision: None,
             guards: Vec::new(),
+            contingent: None,
         };
         let local = Local {
             wall_ns: st.wall_ns,

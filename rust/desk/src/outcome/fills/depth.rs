@@ -74,6 +74,25 @@ impl Read {
         });
         Self { levels, exposure }
     }
+
+    /// Add a parent leg's measured round-trip delay onto this book's exposure
+    /// for a contingent sequential child IOC (`age(book) + RTT(parent) + RTT(child)`).
+    /// Fails closed (`exposure: None`) whenever `extra_ns` is unmeasured or overflows.
+    pub(super) fn with_extra_delay(mut self, extra_ns: Option<u64>) -> Self {
+        self.exposure = self.exposure.and_then(|mut exp| {
+            exp.latency_ns = exp.latency_ns.checked_add(extra_ns?)?;
+            Some(exp)
+        });
+        self
+    }
+
+    /// Conservative survival factor `<= exp(-lambda_upper * extra_ns)` across an
+    /// additional sequential wait `extra_ns` (used to discount warm fill priors).
+    pub(super) fn delay_survival(&self, extra_ns: u64) -> Option<f64> {
+        let exp = self.exposure.as_ref()?;
+        let rate = lambda_upper_bound(exp.events, exp.duration_ns);
+        Some((depth_floor(rate, extra_ns) / ADVERSE_HAIR).clamp(0.0, 1.0))
+    }
 }
 
 /// One selected book can support many order sizes and limits. Only the

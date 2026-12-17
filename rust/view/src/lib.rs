@@ -31,7 +31,11 @@ pub use market::{
     decimal_units, q_at, Cell, Decimal64, Figure, Folded, Ladder, Lane, Market, OriginState, PreparedBooks, SocketBook, StreamBook,
     StreamBooks, Top, UnitsLadder,
 };
-pub use transition::{Act, DecisionRef, Exercise, GuardSource, MarketRead, Op, OrderRequest, QuoteGuard, Transition};
+pub use transition::{
+    Act, ContingentParent, DecisionRef, Exercise, GuardSource, MarketRead, Op, OrderRequest,
+    ParentFillOutcome, QuoteGuard, Transition, format_q_ratio, parse_q_ratio,
+    scale_contingent_quantity,
+};
 pub use state::{
     AccountKey, AccountLedger, AccountTermKey, AcquisitionGapSummary, AcquisitionObligation,
     ClockTruth, FillRecord, ForecastRecord, Key, LifecycleRecord, Listing, ListingResolver,

@@ -47,6 +47,8 @@ impl FillBlock {
             | Law::World { .. }
             | Law::Rows { .. }
             | Law::Combination { .. }
+            | Law::SequentialFill { .. }
+            | Law::SequentialConditionalFill { .. }
             | Law::Accrual(_) => None,
         }
     }
@@ -274,11 +276,15 @@ impl<'a> LawBook<'a> {
                     Law::ConditionalFill { order, .. } => !self
                         .withdrawn_fills
                         .contains(&(&order.origin, &order.listing)),
+                    Law::SequentialConditionalFill { child, .. } => !self
+                        .withdrawn_fills
+                        .contains(&(&child.origin, &child.listing)),
                     Law::World { .. }
                     | Law::Rows { .. }
                     | Law::Combination { .. }
                     | Law::Event { .. }
                     | Law::Contact { .. }
+                    | Law::SequentialFill { .. }
                     | Law::Accrual(_) => true,
                 }
             })
@@ -297,6 +303,8 @@ impl<'a> Index<'a> {
             }
             Law::Accrual(accrual) => index(accrual.order.key()),
             Law::ConditionalFill { order, .. } | Law::Contact { order, .. } => index(order.key()),
+            Law::SequentialFill { parent, .. }
+            | Law::SequentialConditionalFill { parent, .. } => index(parent.key()),
             Law::Rows { .. } | Law::World { .. } | Law::Combination { .. } => {
                 self.settlement.push((id, law))
             }

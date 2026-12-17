@@ -1208,8 +1208,14 @@ fn prepare_at(
                 let issuance = cursor.map(|cursor| issue(
                     cursor, menu, issued, &mut requests, &mut sleeve_orders, &mut branches,
                 )).transpose()?;
-                let authorizations =
-                    authorize_requests(&mut requests, |request| times.observed(request, issued_at))?;
+                let aged_book = InputTimes::aged_flags(&requests);
+                let authorizations = authorize_requests(&mut requests, |request| {
+                    let use_book_age = aged_book
+                        .get(&request.client_order_id)
+                        .copied()
+                        .is_some_and(|v| v);
+                    times.observed_with_age(request, issued_at, use_book_age)
+                })?;
                 let mut record = record(
                     &joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests,
                 );
@@ -1507,6 +1513,30 @@ fn requests_with_sleeves(
                 post_only: leg.mode.post_only,
             },
         };
+        let contingent = if joint.columns[column].sequential && leg_index > 0 {
+            let parent_leg = &joint.columns[column].unit[0];
+            let parent_pool = bankroll.pool_index(
+                &parent_leg.origin,
+                parent_leg.account.as_deref(),
+                &parent_leg.funding_asset()?,
+            )?;
+            let parent_account = bankroll.pools[parent_pool].account.clone();
+            let child_lot = leg
+                .venue()
+                .ok_or("contingent child order lacks venue terms")?
+                .terms()
+                .least_fill
+                .clone();
+            Some(view::ContingentParent {
+                client_order_id: id(column, 0),
+                origin: parent_leg.origin.clone(),
+                account: Some(parent_account),
+                parent_quantity: parent_leg.quantity.mul(&decision.units[column]),
+                child_lot,
+            })
+        } else {
+            None
+        };
         out.push(OrderRequest {
             client_order_id,
             origin: leg.origin.clone(),
@@ -1520,6 +1550,7 @@ fn requests_with_sleeves(
                 cut,
             }),
             guards,
+            contingent,
         });
     }
     for (column, order) in cancel {
@@ -1539,6 +1570,7 @@ fn requests_with_sleeves(
                 cut,
             }),
             guards: Vec::new(),
+            contingent: None,
         });
     }
     Ok((out, sleeve_orders))
@@ -2682,9 +2714,51 @@ impl InputTimes {
         Ok(first)
     }
 
-    fn observed(&self, req: &OrderRequest, at: u64) -> Result<u64, String> {
+    fn aged_flags(requests: &[OrderRequest]) -> BTreeMap<String, bool> {
+        let mut counts = BTreeMap::<(u64, u64), usize>::new();
+        let mut parents = std::collections::BTreeSet::<String>::new();
+        for req in requests {
+            if let Some(d) = &req.decision {
+                *counts.entry((d.cut, d.alternative)).or_default() += 1;
+            }
+            if let Some(p) = &req.contingent {
+                parents.insert(p.client_order_id.clone());
+            }
+        }
+        let mut aged = BTreeMap::<String, bool>::new();
+        for req in requests {
+            let is_aged = match &req.act {
+                Act::RfqQuote { .. } => true,
+                Act::Cancel { .. } => false,
+                Act::Enter { .. } => {
+                    if req.contingent.is_some() {
+                        true
+                    } else if parents.contains(&req.client_order_id) {
+                        false
+                    } else {
+                        req.decision.as_ref().is_some_and(|d| {
+                            counts
+                                .get(&(d.cut, d.alternative))
+                                .copied()
+                                .is_some_and(|n| n > 1)
+                        })
+                    }
+                }
+            };
+            aged.insert(req.client_order_id.clone(), is_aged);
+        }
+        aged
+    }
+
+    fn observed_with_age(&self, req: &OrderRequest, at: u64, aged: bool) -> Result<u64, String> {
         let first = match &req.act {
-            Act::Enter { listing, .. } => self.book(&req.origin, listing)?,
+            Act::Enter { listing, .. } => {
+                let book_ns = self.book(&req.origin, listing)?;
+                if book_ns > at {
+                    return Err("order cites a future book".into());
+                }
+                if aged { book_ns } else { at }
+            }
             Act::RfqQuote { observed, .. } => observed.monotonic_ns,
             Act::Cancel { .. } => at,
         };
@@ -2821,13 +2895,21 @@ fn issue(
     let issuance = Issuance { cursor, content: content.finalize().into() };
     let namespace = Sha256::digest(serde_json::to_vec(&issuance).map_err(|e| e.to_string())?);
     let mut ids = BTreeMap::new();
-    for request in requests {
+    for request in requests.iter_mut() {
         let digest = Sha256::new().chain_update(namespace)
             .chain_update(request.client_order_id.as_bytes()).finalize();
         let id = hex(&digest[..16]);
         let local = std::mem::replace(&mut request.client_order_id, id.clone());
         if ids.insert(local, id).is_some() {
             return Err("duplicate order in funded issuance".into());
+        }
+    }
+    for request in requests.iter_mut() {
+        if let Some(parent) = &mut request.contingent {
+            parent.client_order_id = ids
+                .get(&parent.client_order_id)
+                .ok_or("missing contingent parent order")?
+                .clone();
         }
     }
     for leg in attribution {
@@ -5729,6 +5811,7 @@ mod tests {
                 deadline_monotonic_ns: 0,
                 decision: None,
                 guards: Vec::new(),
+                contingent: None,
             },
             OrderRequest {
                 client_order_id: "rest-1".into(),
@@ -5745,6 +5828,7 @@ mod tests {
                 deadline_monotonic_ns: 0,
                 decision: None,
                 guards: Vec::new(),
+                contingent: None,
             },
         ];
         assert!(authorize_requests(&mut reqs, |_| Ok(1)).is_err());

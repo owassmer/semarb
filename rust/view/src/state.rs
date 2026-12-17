@@ -7036,6 +7036,70 @@ impl View {
             || self.released_zero_fill_reserves.contains_key(&rkey)
     }
 
+    /// Authoritative terminal outcome of a parent IOC order on custody, shared
+    /// identically by live contingent dispatch and cold `order_audit` replay.
+    /// Returns `None` while the parent is still in flight or unconfirmed.
+    pub fn confirmed_parent_outcome(
+        &self,
+        origin: &str,
+        account: Option<&str>,
+        client_order_id: &str,
+    ) -> Option<crate::ParentFillOutcome> {
+        let mut uncertain = false;
+        let mut rejected = false;
+        let mut accepted = false;
+        for ((o, a, cid), dispatches) in &self.liquidity_dispatches {
+            if o != origin || cid != client_order_id {
+                continue;
+            }
+            if account.is_some_and(|want| want != a) {
+                continue;
+            }
+            for (_, outcome) in dispatches {
+                match outcome {
+                    DispatchOutcome::WireUncertain => uncertain = true,
+                    DispatchOutcome::PreSendRefused | DispatchOutcome::VenueRejected => {
+                        rejected = true;
+                    }
+                    DispatchOutcome::Accepted => accepted = true,
+                }
+            }
+        }
+        for ((o, a, _), ledger) in &self.accounts {
+            if o != origin || account.is_some_and(|want| want != a) {
+                continue;
+            }
+            for order in ledger.orders.values() {
+                if order.client_order_id != client_order_id {
+                    continue;
+                }
+                if !order.terminal {
+                    return None;
+                }
+                let mut sum_fills = Q::zero();
+                for fill in ledger.fills.values() {
+                    if fill.order_id == order.order_id && fill.qty.is_positive() {
+                        sum_fills = sum_fills.add(&fill.qty);
+                    }
+                }
+                let confirmed = match &order.filled {
+                    Some(stated) if matches!(stated.compare(&sum_fills), Cmp::Greater) => {
+                        stated.clone()
+                    }
+                    Some(_) | None => sum_fills,
+                };
+                return Some(crate::ParentFillOutcome::Terminal { filled: confirmed });
+            }
+        }
+        if uncertain {
+            return Some(crate::ParentFillOutcome::Uncertain);
+        }
+        if rejected && !accepted {
+            return Some(crate::ParentFillOutcome::Rejected);
+        }
+        None
+    }
+
     pub fn open_rfqs(&self) -> &BTreeMap<(String, String), RfqRecord> {
         &self.rfqs
     }

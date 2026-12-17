@@ -675,8 +675,19 @@ now: Option<u64>,
         // owning scope. Delivery and RFQ bundles retain joint deduplication.
         let mut local_seen = BTreeSet::new();
         let unique = if inputs.is_some() { &mut local_seen } else { &mut seen };
-        for (alt, leg) in menu.alternatives.iter().flat_map(|alt| alt.legs.iter().map(move |leg| (alt, leg))) {
-            if !unique.insert(super::credal::OrderKey::sized(leg)) {
+        let mut seen_seq = BTreeSet::new();
+        for (alt, leg_index, leg) in menu.alternatives.iter().flat_map(|alt| {
+            alt.legs.iter().enumerate().map(move |(i, leg)| (alt, i, leg))
+        }) {
+            let contingent_parent = (alt.sequential && leg_index > 0).then(|| &alt.legs[0]);
+            if let Some(parent) = contingent_parent {
+                if !seen_seq.insert((
+                    super::credal::OrderKey::sized(parent),
+                    super::credal::OrderKey::sized(leg),
+                )) {
+                    continue;
+                }
+            } else if !unique.insert(super::credal::OrderKey::sized(leg)) {
                 continue;
             }
             let order = OrderRef::of(leg);
@@ -769,7 +780,36 @@ now: Option<u64>,
                 if inputs.is_some() {
                     peer_reads.insert(group, cohort);
                 }
-                if local.n == 0.0 && cohort.n == 0.0 {
+                if let Some(parent) = contingent_parent {
+                    let parent_rtt = reads.rtt_ns(&parent.origin);
+                    if local.n == 0.0 && cohort.n == 0.0 {
+                        let mut direct = depth::Pricing::new(
+                            cold(&name).with_extra_delay(parent_rtt),
+                        );
+                        match direct.bounds(order.buy, &leg.limit, &leg.quantity, conditions) {
+                            Ok(bounds) => bounds,
+                            Err(reason) => {
+                                *refusals.entry(reason.into()).or_default() += 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        let base_read = cold(&name);
+                        let Some(extra_ns) = parent_rtt else {
+                            *refusals
+                                .entry("fill law: cold IOC missing latency or depletion rate".into())
+                                .or_default() += 1;
+                            continue;
+                        };
+                        let Some(decay) = base_read.delay_survival(extra_ns) else {
+                            *refusals
+                                .entry("fill law: cold IOC missing latency or depletion rate".into())
+                                .or_default() += 1;
+                            continue;
+                        };
+                        estimated(cohort.siblings(local, IOC) * decay)
+                    }
+                } else if local.n == 0.0 && cohort.n == 0.0 {
                     let mut direct;
                     let read = if inputs.is_some() {
                         cold_read.get_or_insert_with(|| depth::Pricing::new(cold(&name)))
@@ -796,6 +836,31 @@ now: Option<u64>,
                     }
                 }
             };
+            if let Some(parent) = contingent_parent {
+                let parent_ref = OrderRef::of(parent);
+                if marginal.is_positive() {
+                    laws.push(Law::SequentialFill {
+                        parent: Box::new(parent_ref.clone()),
+                        child: Box::new(order.clone()),
+                        lower: marginal,
+                    });
+                } else {
+                    *refusals
+                        .entry("fill law: measured whole-fill floor is zero".into())
+                        .or_default() += 1;
+                }
+                for (positive, lower) in [(true, positive), (false, nonpositive)] {
+                    if lower.is_positive() {
+                        laws.push(Law::SequentialConditionalFill {
+                            parent: Box::new(parent_ref.clone()),
+                            child: Box::new(order.clone()),
+                            positive,
+                            lower,
+                        });
+                    }
+                }
+                continue;
+            }
             if marginal.is_positive() {
                 laws.push(Law::Event {
                     parts: vec![Part {
@@ -994,8 +1059,9 @@ mod tests {
             fills.price_orders(&snapshot, &scoped, &books, index, &routes, |_| true).unwrap().0
         };
         let bounds = |rows: &FillLaws| rows.iter().map(|law| match law {
-            Law::Event { lower, .. } => (None, lower.clone()),
-            Law::ConditionalFill { positive, lower, .. } => (Some(*positive), lower.clone()),
+            Law::Event { lower, .. } | Law::SequentialFill { lower, .. } => (None, lower.clone()),
+            Law::ConditionalFill { positive, lower, .. }
+            | Law::SequentialConditionalFill { positive, lower, .. } => (Some(*positive), lower.clone()),
             Law::World { .. } | Law::Rows { .. } | Law::Combination { .. }
             | Law::Contact { .. } | Law::Accrual(_) => panic!("unexpected take law"),
         }).collect::<Vec<_>>();

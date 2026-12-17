@@ -24,16 +24,18 @@ impl InputGroups {
         let mut signature = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             signature.clear();
-            for leg in &row.legs {
+            for (leg_index, leg) in row.legs.iter().enumerate() {
                 if leg.quote.is_some() {
                     break;
                 }
                 let immediate = leg.mode.immediate();
+                let joint = row.legs.len() > 1 && !(row.sequential && leg_index == 0);
                 signature.push((
                     &leg.origin,
                     &leg.listing,
                     immediate,
                     !immediate && leg.side == Side::Buy,
+                    joint,
                 ));
             }
             let id = if signature.len() != row.legs.len() {

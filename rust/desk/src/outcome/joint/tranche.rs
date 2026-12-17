@@ -135,12 +135,21 @@ fn first(
     {
         return Ok(None);
     }
-    Alternative::orders(
-        source.kind,
-        legs,
-        source.lots.clone(),
-        source.route_uses.clone(),
-    )
+    if source.sequential {
+        Alternative::sequential_orders(
+            source.kind,
+            legs,
+            source.lots.clone(),
+            source.route_uses.clone(),
+        )
+    } else {
+        Alternative::orders(
+            source.kind,
+            legs,
+            source.lots.clone(),
+            source.route_uses.clone(),
+        )
+    }
     .map(Some)
 }
 

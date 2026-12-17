@@ -590,7 +590,72 @@ impl Auditor {
         if let Some(order) = authorized {
             // The grant covers the request, not whatever a serializer happened
             // to put in the WAL. Rebuild it on the original terms and account.
-            let prepared = match super::prepare_request_bytes(folded, &order, &local) {
+            // For a contingent sequential child, verify its parent's confirmed
+            // terminal fill on tape at `reading.cut` and derive the exact scaled
+            // child quantity via `view::scale_contingent_quantity`.
+            let effective = if let Some(parent) = &order.contingent {
+                let Some(view::ParentFillOutcome::Terminal { filled: tape_filled }) =
+                    folded.view.confirmed_parent_outcome(
+                        &parent.origin,
+                        parent.account.as_deref(),
+                        &parent.client_order_id,
+                    )
+                else {
+                    return Ok(finding(Verdict::Contradicted(
+                        "contingent parent has no confirmed terminal fill".into(),
+                    )));
+                };
+                if !tape_filled.is_positive() {
+                    return Ok(finding(Verdict::Contradicted(
+                        "contingent parent filled zero quantity".into(),
+                    )));
+                }
+                let claimed = match meta.get("contingent_parent_filled").and_then(Value::as_str) {
+                    Some(raw) => match view::parse_q_ratio(raw) {
+                        Some(q) => q,
+                        None => {
+                            return Ok(finding(Verdict::Contradicted(
+                                "invalid contingent_parent_filled".into(),
+                            )))
+                        }
+                    },
+                    None => parent.parent_quantity.clone(),
+                };
+                if !claimed.is_positive()
+                    || matches!(claimed.compare(&tape_filled), exact::num::Cmp::Greater)
+                {
+                    return Ok(finding(Verdict::Contradicted(
+                        "contingent_parent_filled exceeds tape fill".into(),
+                    )));
+                }
+                let mut scaled = order.clone();
+                let view::Act::Enter {
+                    quantity,
+                    immediate: true,
+                    post_only: false,
+                    ..
+                } = &mut scaled.act
+                else {
+                    return Ok(finding(Verdict::Contradicted(
+                        "contingent child must be immediate Enter".into(),
+                    )));
+                };
+                let Some(expected_qty) = view::scale_contingent_quantity(
+                    quantity,
+                    &parent.parent_quantity,
+                    &claimed,
+                    &parent.child_lot,
+                ) else {
+                    return Ok(finding(Verdict::Contradicted(
+                        "contingent scaled quantity is zero".into(),
+                    )));
+                };
+                *quantity = expected_qty;
+                scaled
+            } else {
+                order
+            };
+            let prepared = match super::prepare_request_bytes(folded, &effective, &local) {
                 Ok(prepared) => prepared,
                 Err(e) => return Ok(finding(Verdict::Contradicted(e.reason))),
             };

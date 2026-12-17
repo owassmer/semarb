@@ -442,6 +442,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         } else {
             vec![measure]
         },
+        contingent: None,
     };
     let mut wrong = order.clone();
     wrong.decision.as_mut().unwrap().chain[0] ^= 1;

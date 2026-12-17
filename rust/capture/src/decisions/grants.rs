@@ -294,6 +294,29 @@ impl Grants {
         Ok(slot.clone())
     }
 
+    /// Preflight a contingent child grant: verifies canonical grant bytes, deadline,
+    /// and custody group validity even when its same-account parent's fill/outcome
+    /// bumped `FundingRevision` or `PreparedBook`, returning `(slot, slot_is_fresh)`.
+    /// When `slot_is_fresh` is false, the caller must verify funding and depth freshly
+    /// on `ledger.as_custody` before committing WAL and consuming the one-shot grant.
+    pub(crate) fn preflight_contingent(
+        &self,
+        exercise: &Exercise,
+        now: u64,
+    ) -> Result<(Arc<crate::orders::prepare::Slot>, bool), &'static str> {
+        let index = self.grant(exercise, now, true)?;
+        let slot = self.prepared.get(index).and_then(Option::as_ref).ok_or("grant_not_prepared")?;
+        let fresh = match slot.check() {
+            Ok(()) => true,
+            Err("funding_changed_before_commit" | "liquidity_binding_changed") => {
+                slot.check_dispatch()?;
+                false
+            }
+            Err(reason) => return Err(reason),
+        };
+        Ok((slot.clone(), fresh))
+    }
+
     pub(crate) fn slot(&self, seq: u64, slot: usize) -> Result<&Arc<crate::orders::prepare::Slot>, &'static str> {
         if self.seq != Some(seq) {
             return Err("decision_superseded");
@@ -321,6 +344,20 @@ impl Grants {
         let deadline = self.bindings.entries[&exercise.request.client_order_id].1.expires_monotonic_ns;
         self.live_until.remove(&(deadline, index));
         Ok(())
+    }
+
+    /// Consume a one-shot grant for a partial-fill scaled contingent child whose
+    /// custody funding was freshly verified after its parent confirmed filled.
+    /// Enforces exact decision-publication identity (`ExerciseId`), canonical grant
+    /// hash, attribution, and deadline without requiring pre-reconcile `Arc::ptr_eq`.
+    pub(crate) fn consume_scaled_contingent(
+        &mut self,
+        exercise: &Exercise,
+        identity: ExerciseId,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        self.check_identity(&exercise.request.client_order_id, identity)?;
+        self.consume(exercise, now)
     }
 
     /// Replay derives this from the durable owner and every predecessor.

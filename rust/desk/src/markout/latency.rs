@@ -225,7 +225,7 @@ impl<T: Measurement + Store> Store for Timings<T> {
 
 /// Only the route statistics known strictly before a decision prefix.
 /// Owned replay evidence need not clone the samples or their running heaps.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct RoundTrips(BTreeMap<String, u64>);
 
 impl RoundTrips {

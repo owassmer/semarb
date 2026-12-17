@@ -11,8 +11,9 @@
 
 use std::sync::Arc;
 
+use exact::amount::Rounding;
 use exact::name::{Agreement, Party, Quantity};
-use exact::num::Q;
+use exact::num::{Cmp, PosQ, Sign, Q};
 use exact::schema::{BookExtent, Side, SourceVersion};
 
 use crate::custody::Pinned;
@@ -108,6 +109,107 @@ pub struct Exercise {
     pub reads: Vec<MarketRead>,
 }
 
+/// Parent IOC order that must reach a confirmed terminal fill on custody before
+/// this contingent child order fires. When the parent fills partially, the child
+/// scales strictly downward onto `child_lot` via [`scale_contingent_quantity`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct ContingentParent {
+    pub client_order_id: String,
+    pub origin: String,
+    pub account: Option<String>,
+    /// Parent's authorized total quantity (`> 0`).
+    pub parent_quantity: Q,
+    /// Child's least-fill grid for downward lot rounding on partial parent fills.
+    pub child_lot: PosQ,
+}
+
+/// Terminal outcome of a parent IOC order observed on custody or transport.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ParentFillOutcome {
+    /// Parent reached terminal state with confirmed cumulative filled quantity `filled` (may be 0).
+    Terminal { filled: Q },
+    /// Parent was rejected before reaching the book (0 filled).
+    Rejected,
+    /// Parent dispatch ended in wire uncertainty — contingent children must fail closed.
+    Uncertain,
+}
+
+fn format_mag_ascii(m: &exact::num::Mag) -> String {
+    if m.is_zero() {
+        return "0".to_owned();
+    }
+    // classified(wire_fact): base-10 decimal radix for exact rational formatting
+    let ten = exact::num::PosMag::from_u64(10).expect("positive radix");
+    let mut digits = Vec::new();
+    let mut cur = m.clone();
+    while !cur.is_zero() {
+        let dr = cur.div_rem(&ten);
+        let d = match dr.rem {
+            exact::num::Mag::Small { value } => u8::try_from(value).expect("digit fits u8"),
+            exact::num::Mag::Wide { .. } => unreachable!("mod 10 fits u64"),
+        };
+        digits.push(b'0' + d);
+        cur = dr.quot;
+    }
+    digits.reverse();
+    String::from_utf8(digits).expect("ascii digits")
+}
+
+/// Format an exact rational `Q` canonically as `"0"`, `"n"`, `"-n"`, `"n/d"`, or `"-n/d"`.
+pub fn format_q_ratio(q: &Q) -> String {
+    let Q::Of { sign, size } = q else {
+        return "0".to_owned();
+    };
+    let mut out = format_mag_ascii(size.numer().as_mag());
+    if *sign == Sign::Neg {
+        out.insert(0, '-');
+    }
+    if !size.denom().is_one() {
+        out.push('/');
+        out.push_str(&format_mag_ascii(size.denom().as_mag()));
+    }
+    out
+}
+
+/// Parse a canonical rational string emitted by [`format_q_ratio`] (or plain decimal).
+pub fn parse_q_ratio(raw: &str) -> Option<Q> {
+    if let Some((n_str, d_str)) = raw.split_once('/') {
+        let num = exact::decimal::read(n_str.as_bytes(), exact::decimal::Exponents::None)?;
+        let den = exact::decimal::read(d_str.as_bytes(), exact::decimal::Exponents::None)?;
+        let Q::Of { sign: Sign::Pos, size: den_pos } = den else {
+            return None;
+        };
+        return Some(num.over(Sign::Pos, &den_pos));
+    }
+    exact::decimal::read(raw.as_bytes(), exact::decimal::Exponents::None)
+}
+
+/// Scale a contingent child's authorized quantity strictly downward to match its
+/// parent's confirmed filled quantity (`floor_to_lot(authorized * min(filled, parent) / parent)`).
+/// Returns `None` when any input is non-positive or the rounded result is zero.
+pub fn scale_contingent_quantity(
+    authorized_qty: &Q,
+    parent_qty: &Q,
+    parent_filled: &Q,
+    child_lot: &PosQ,
+) -> Option<Q> {
+    if !authorized_qty.is_positive() || !parent_qty.is_positive() || !parent_filled.is_positive() {
+        return None;
+    }
+    let Q::Of { sign: Sign::Pos, size: parent_pos } = parent_qty else {
+        return None;
+    };
+    let capped = parent_filled.min(parent_qty);
+    let scaled_exact = authorized_qty.mul(&capped).over(Sign::Pos, parent_pos);
+    let lots = Rounding::Down.apply(&PosQ::one(), &scaled_exact.over(Sign::Pos, child_lot));
+    let scaled = lots.mul(&child_lot.to_q());
+    if scaled.is_positive() && scaled.compare(authorized_qty) != Cmp::Greater {
+        Some(scaled)
+    } else {
+        None
+    }
+}
+
 /// An order as its decider asks for it on capture's submission socket: what to do at a venue,
 /// by when, and the decision it comes from. It names no venue path and carries no venue body:
 /// capture writes the venue's wire from the venue's own declared terms, and reserves the worst
@@ -126,6 +228,9 @@ pub struct OrderRequest {
     /// Fast-path cancel guards checked on the market lane for resting quotes; empty for unguarded
     /// orders, takes, and cancels.
     pub guards: Vec<QuoteGuard>,
+    /// When present, this order is held in `capture::orders` until the named parent IOC confirms
+    /// filled on custody, then scaled strictly to the parent's confirmed fill before dispatch.
+    pub contingent: Option<ContingentParent>,
 }
 
 impl OrderRequest {

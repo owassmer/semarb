@@ -112,6 +112,7 @@ use crate::terms::WsAuthMode;
 use crate::terms::WsStreamSpec;
 use crate::terms::{WsNumbered, WsSubscribe};
 use crate::transition::Act;
+use crate::transition::ContingentParent;
 use crate::transition::DecisionRef;
 use crate::transition::GuardSource;
 use crate::transition::{Exercise, MarketRead};
@@ -1439,11 +1440,18 @@ staged_record!(MarketRead {
     encode_publication(cut, stamp, valid_ns),
     encode_age(max_age_ns),
 });
+record!(ContingentParent {
+    client_order_id,
+    origin,
+    account,
+    parent_quantity,
+    child_lot
+});
 record!(Exercise { request, reads });
 staged_record!(OrderRequest {
     encode_action(client_order_id, origin, account, act),
     encode_deadline(deadline_monotonic_ns),
-    encode_authority(decision, guards),
+    encode_authority(decision, guards, contingent),
 });
 choice!(Act {
     0 => Enter { listing, intent, quantity, limit, immediate, post_only },
@@ -2065,6 +2073,16 @@ mod tests {
                     }),
                 },
             ],
+            contingent: Some(ContingentParent {
+                client_order_id: "probe-parent-1".to_owned(),
+                origin: "polymarket-us".to_owned(),
+                account: Some("acct-1".to_owned()),
+                parent_quantity: Q::Of {
+                    sign: Sign::Pos,
+                    size: PosQ::whole(PosMag::from_u64(10).expect("positive")),
+                },
+                child_lot: PosQ::one(),
+            }),
         };
         let cancel = OrderRequest {
             client_order_id: "first-contact-1-cancel".to_owned(),
@@ -2074,6 +2092,7 @@ mod tests {
             deadline_monotonic_ns: 78,
             decision: Some(DecisionRef { menu: [7; 32], alternative: 2, chain: [9; 32], cut: 39 }),
             guards: Vec::new(),
+            contingent: None,
         };
         assert!(round(&enter) && round(&cancel));
         let reads: Vec<_> = enter.guards.iter().enumerate().map(|(slot, guard)| MarketRead {

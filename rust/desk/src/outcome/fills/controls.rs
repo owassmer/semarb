@@ -16,8 +16,11 @@ type Floors = Vec<(Option<bool>, Q)>;
 fn rows(laws: &FillLaws) -> Floors {
     laws.iter()
         .map(|law| match law {
-            Law::Event { lower, .. } => (None, lower.clone()),
+            Law::Event { lower, .. } | Law::SequentialFill { lower, .. } => (None, lower.clone()),
             Law::ConditionalFill {
+                positive, lower, ..
+            }
+            | Law::SequentialConditionalFill {
                 positive, lower, ..
             } => (Some(*positive), lower.clone()),
             Law::World { .. }

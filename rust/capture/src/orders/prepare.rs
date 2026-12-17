@@ -719,7 +719,7 @@ impl Slot {
 
     // Funding has already moved to the durable intent. Folding our own
     // debit invalidates the former proof and must not revoke that intent.
-    pub(super) fn check_dispatch(&self) -> Result<(), &'static str> {
+    pub(crate) fn check_dispatch(&self) -> Result<(), &'static str> {
         self.group.check().map(|_| ())
     }
 
@@ -874,7 +874,7 @@ impl Direct {
         Ok(())
     }
 
-    pub(super) fn check_dispatch(&self) -> Result<(), &'static str> {
+    pub(crate) fn check_dispatch(&self) -> Result<(), &'static str> {
         self.group.check()?;
         if let Some((book, sequence)) = &self.target {
             book.verify_at(*sequence).map_err(|_| "market_book_changed")?;

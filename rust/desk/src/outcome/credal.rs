@@ -237,6 +237,18 @@ pub enum Law {
     /// positive payoff on a graded settlement. Voids and pending outcomes
     /// do not belong to either category.
     ConditionalFill { order: Box<OrderRef>, positive: bool, lower: Q },
+    /// Conditional whole-fill floor for a contingent child IOC leg that fires
+    /// strictly after `parent` confirms filled: `Pr(F_child = 1 | F_parent = 1) >= lower`,
+    /// priced at honest sequential latency `age(book_child) + RTT(parent) + RTT(child)`.
+    SequentialFill { parent: Box<OrderRef>, child: Box<OrderRef>, lower: Q },
+    /// Adverse-selection conditional whole-fill floor for a contingent child IOC leg:
+    /// `Pr(F_child = 1 | F_parent = 1, Y_child positive/nonpositive) >= lower`.
+    SequentialConditionalFill {
+        parent: Box<OrderRef>,
+        child: Box<OrderRef>,
+        positive: bool,
+        lower: Q,
+    },
     /// What a venue pays a resting order for resting.
     Accrual(Box<Accrual>),
 }

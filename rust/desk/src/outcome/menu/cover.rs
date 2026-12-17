@@ -81,7 +81,7 @@ fn candidate(
     group: Group,
     members: &[(&LiveBook, usize)],
     memo: &Memo,
-) -> Result<Option<Alternative>, String> {
+) -> Result<Vec<Alternative>, String> {
     let (ordinary, exceptional): (Vec<_>, Vec<_>) = menu.domain.worlds.iter().partition(|w| {
         members.iter().all(|(_, j)| w.basis_tags[*j] == RuleBasisTag::Nominal)
     });
@@ -154,7 +154,7 @@ fn candidate(
         }
     }
     if legs.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let detailed = || exceptional.iter().map(|w| payouts.iter().map(|(id, j, cost, payments)| {
         let payment = match &w.resolutions[*j] {
@@ -209,7 +209,7 @@ fn candidate(
             proof.full.lower.is_positive(), proof.conditional.is_some() && chosen.lower.is_positive());
     }
     if !chosen.lower.is_positive() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut orders = Vec::new();
     let mut grids = Vec::new();
@@ -238,7 +238,7 @@ fn candidate(
         grids.push(lot);
         uses.extend(depth);
     }
-    Alternative::orders(ActKind::CoupledBasket, orders, grids, uses).map(Some)
+    Alternative::with_sequential_variants(ActKind::CoupledBasket, orders, grids, uses)
 }
 
 pub(super) fn offer(
@@ -264,17 +264,23 @@ pub(super) fn offer(
     let memo = menu.domain.basket(roster);
     for (group, books) in groups {
         match candidate(menu, group, &books, &memo.cover) {
-            Ok(Some(alt)) => {
-                let duplicate = menu.alternatives.iter().any(|prior| prior.id() == alt.id());
-                if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
-                    eprintln!("interval_menu cut={} alternative={:?} duplicate={duplicate}", menu.cut, alt.id());
+            Ok(alts) => {
+                let mut added = false;
+                for alt in alts {
+                    let duplicate = menu.alternatives.iter().any(|prior| prior.id() == alt.id());
+                    if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+                        eprintln!("interval_menu cut={} alternative={:?} sequential={} duplicate={duplicate}",
+                            menu.cut, alt.id(), alt.sequential);
+                    }
+                    if !duplicate {
+                        menu.alternatives.push(alt);
+                        added = true;
+                    }
                 }
-                if !duplicate {
-                    menu.alternatives.push(alt);
+                if added {
                     menu.id = compute_menu_id(menu.cut, &menu.chain, &menu.numeraire, &menu.alternatives);
                 }
             }
-            Ok(None) => {}
             Err(reason) => *refused.entry(format!("cover: {reason}")).or_default() += 1,
         }
     }

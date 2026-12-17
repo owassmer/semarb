@@ -99,6 +99,10 @@ pub struct Orders {
     pub lots: Vec<PosQ>,
     /// Shared-liquidity route consumptions for `exact::liquidity::check_shared_liquidity`.
     pub route_uses: Vec<RouteLadder>,
+    /// When true, `legs[0]` fires first as an immediate IOC probe and `legs[1..]` are
+    /// pre-authorized contingent hedges fired inside `capture::orders` strictly on
+    /// confirmed parent fill, scaled proportionally to partial fills.
+    pub sequential: bool,
     id: OnceLock<AlternativeId>,
     compiled: Option<super::joint::CompiledOrder>,
 }
@@ -110,6 +114,7 @@ impl Clone for Orders {
             legs: self.legs.clone(),
             lots: self.lots.clone(),
             route_uses: self.route_uses.clone(),
+            sequential: self.sequential,
             id: OnceLock::new(),
             compiled: None,
         }
@@ -188,6 +193,7 @@ impl Alternative {
             legs: Vec::new(),
             lots: Vec::new(),
             route_uses: Vec::new(),
+            sequential: false,
             id: OnceLock::new(),
             compiled: None,
         }))
@@ -198,6 +204,66 @@ impl Alternative {
         legs: Vec<Leg>,
         lots: Vec<PosQ>,
         route_uses: Vec<RouteLadder>,
+    ) -> Result<Self, String> {
+        Self::build(kind, legs, lots, route_uses, false)
+    }
+
+    /// Build a sequential immediate IOC basket where `legs[0]` probes first and
+    /// `legs[1..]` fire strictly contingent on confirmed parent fill.
+    pub fn sequential_orders(
+        kind: ActKind,
+        legs: Vec<Leg>,
+        lots: Vec<PosQ>,
+        route_uses: Vec<RouteLadder>,
+    ) -> Result<Self, String> {
+        if legs.len() <= 1 {
+            return Err("a sequential act requires at least two legs".into());
+        }
+        if legs.iter().any(|leg| !leg.mode.immediate() || leg.quote.is_some()) {
+            return Err("a sequential act requires immediate non-quote legs".into());
+        }
+        Self::build(kind, legs, lots, route_uses, true)
+    }
+
+    /// Emit the simultaneous basket together with every canonical probe-first
+    /// sequential ordering when all legs are immediate non-quote IOCs.
+    pub fn with_sequential_variants(
+        kind: ActKind,
+        legs: Vec<Leg>,
+        lots: Vec<PosQ>,
+        route_uses: Vec<RouteLadder>,
+    ) -> Result<Vec<Self>, String> {
+        let mut out = vec![Self::orders(kind, legs.clone(), lots.clone(), route_uses.clone())?];
+        let eligible = legs.len() > 1
+            && legs.iter().all(|leg| leg.mode.immediate() && leg.quote.is_none());
+        if eligible {
+            let aligned_routes = route_uses.len() == legs.len();
+            for probe in 0..legs.len() {
+                let mut seq_legs = legs.clone();
+                let mut seq_lots = lots.clone();
+                let mut seq_uses = route_uses.clone();
+                if probe != 0 {
+                    let first_leg = seq_legs.remove(probe);
+                    let first_lot = seq_lots.remove(probe);
+                    seq_legs.insert(0, first_leg);
+                    seq_lots.insert(0, first_lot);
+                    if aligned_routes {
+                        let first_use = seq_uses.remove(probe);
+                        seq_uses.insert(0, first_use);
+                    }
+                }
+                out.push(Self::sequential_orders(kind, seq_legs, seq_lots, seq_uses)?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn build(
+        kind: ActKind,
+        legs: Vec<Leg>,
+        lots: Vec<PosQ>,
+        route_uses: Vec<RouteLadder>,
+        sequential: bool,
     ) -> Result<Self, String> {
         if legs.is_empty() {
             return Err("an act sends at least one order".into());
@@ -212,12 +278,12 @@ impl Alternative {
             }
         }
         let compiled = match legs.as_slice() {
-            [leg] if leg.quote.is_none() && leg.account.is_some() && leg.settlement().is_some() =>
+            [leg] if !sequential && leg.quote.is_none() && leg.account.is_some() && leg.settlement().is_some() =>
                 Some(super::joint::CompiledOrder::default()),
             _ => None,
         };
         Ok(Self(Arc::new(Orders {
-            kind, legs, lots, route_uses,
+            kind, legs, lots, route_uses, sequential,
             id: OnceLock::new(),
             compiled,
         })))
@@ -235,6 +301,9 @@ impl Alternative {
         let mut h = Sha256::new();
         h.update(b"semarb:alternative:v3");
         h.update([self.kind.tag()]);
+        if self.sequential {
+            h.update(b"semarb:sequential:v1");
+        }
         h.update(self.legs.len().to_le_bytes());
         for (leg, lot) in self.legs.iter().zip(&self.lots) {
             if let Some(plan) = &leg.quote {
@@ -895,10 +964,10 @@ fn surplus_basket(
     domain: &WorldDomain,
     claim_books: &[&LiveBook],
     routes: &PortfolioInventory,
-) -> Result<Option<Alternative>, String> {
+) -> Result<Vec<Alternative>, String> {
     use proposer::bracket::{BookLevel as BracketLevel, InstrumentBook};
     if claim_books.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     // Exact weak-duality fast-out for a single-claim scope: any long position earns at most
     // `min_w payoff(w) - min_l (ask_l + fee_floor_l)` per unit and any short position earns at
@@ -946,7 +1015,7 @@ fn surplus_basket(
                 }
             }
             if !long_possible && !short_possible {
-                return Ok(None);
+                return Ok(Vec::new());
             }
         }
     }
@@ -999,7 +1068,7 @@ fn surplus_basket(
     let bracket = domain.basket(roster).basis.solve(&books, &payoffs, &[], None)
         .map_err(|e| e.to_string())?;
     if !bracket.is_certified_surplus() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut legs = Vec::new();
     let mut lots = Vec::new();
@@ -1042,7 +1111,7 @@ fn surplus_basket(
         lots.push(lot);
         uses.extend(leg_uses);
     }
-    Alternative::orders(ActKind::CoupledBasket, legs, lots, uses).map(Some)
+    Alternative::with_sequential_variants(ActKind::CoupledBasket, legs, lots, uses)
 }
 
 /// A working order of the bankroll as a leg under its listing's terms.
@@ -1386,8 +1455,8 @@ impl Scoped {
             let before = menu.alternatives.len();
             menu.alternatives.admit(|alternative, count| {
                 pending.clear();
-                let joint = alternative.legs.len() > 1;
                 for (index, leg) in alternative.legs.iter().enumerate() {
+                    let joint = alternative.legs.len() > 1 && !(alternative.sequential && index == 0);
                     match check(leg, joint) {
                         Ok(slot) => {
                             if admitted.len() <= slot {
@@ -2104,8 +2173,8 @@ impl Scoped {
             .filter(|m| m.immediate && m.settlement.is_some())
             .collect();
         match surplus_basket(&domain, &claim_books, inventory) {
-            Ok(Some(alt)) => alternatives.push(alt),
-            Ok(None) => {}
+            Ok(alts) if !alts.is_empty() => alternatives.extend(alts),
+            Ok(_) => {}
             Err(reason) => *refusals.entry(format!("surplus: {reason}")).or_default() += 1,
         }
         let menu = Menu::build(
@@ -3088,5 +3157,303 @@ mod tests {
         );
         assert_eq!(xrp_unsafe.menus.len(), 1);
         assert!(!has_cross_venue_basket(&xrp_unsafe), "XRP precision gap must refuse unsafe direction");
+
+        // 6. Canonical Sequential / Contingent Multi-Leg Execution on Quiet PMUS + Fresh Kalshi:
+        //    PMUS book is 10s quiet (> 2s simultaneous wall) while Kalshi hedge book is 100ms fresh (<= 2s).
+        //    - Simultaneous basket and Kalshi-probe sequential must both be rejected by `require_inputs`.
+        //    - PMUS-probe -> Kalshi-hedge sequential MUST survive admission, price Kalshi at honest
+        //      sequential latency `age(Kalshi) + RTT(PMUS) + RTT(Kalshi)`, forbid `(F_0=0, F_1=1)`
+        //      in `FactoredScope`, and certify positive CredalGrowth in `joint::decide`.
+        //    - Adversarial: aging Kalshi's hedge book to 5s (> 2s) rejects EVERY basket candidate.
+        {
+            use crate::markout::latency::{Routes, Sample};
+            use crate::outcome::credal::{CredalSet, Law};
+            use crate::outcome::fills::Fills;
+            use crate::outcome::joint::{assemble, decide, Tier};
+
+            let k_agr = Agreement::of(NameScoped::of(b"kalshi market", b"KXBTCD-26DEC1711-T42799.99"));
+            let p_agr = Agreement::of(NameScoped::of(
+                b"polymarket-us market",
+                b"cpc-btc-above-hr-2026-12-17-1600z-42800",
+            ));
+            let k_key = scoped_key(k_agr.id());
+            let p_key = scoped_key(p_agr.id());
+            let ns_sec = 1_000_000_000u64;
+            let start_mono = 1_000 * ns_sec;
+            let quiet_age_ns = 10 * ns_sec;
+            let fresh_age_ns = 100_000_000u64;
+            let span_ns = 60 * ns_sec;
+            let issued_mono = start_mono + span_ns;
+            let pmus_obs_mono = issued_mono - quiet_age_ns;
+            let kalshi_obs_mono = issued_mono - fresh_age_ns;
+            let make_stamp = |mono: u64| Stamp {
+                wall_ns: base_wall_ns + (mono - start_mono),
+                monotonic_ns: mono,
+            };
+
+            let mut view = base.clone();
+            let mut fills = Fills::default();
+            let k_book = |bid_c: u64, ask_c: u64, seq_num: u64| Event::BookSnapshot {
+                origin: "kalshi".into(),
+                stream_id: 1,
+                listing: k_agr.clone(),
+                extent: BookExtent::Full,
+                bids: vec![BookLevel { price: cents(bid_c), qty: Q::from_u64(10) }],
+                asks: vec![BookLevel { price: cents(ask_c), qty: Q::from_u64(10) }],
+                sequence: Some(seq_num),
+            };
+            let p_book = |bid_c: u64, ask_c: u64| Event::BookSnapshot {
+                origin: "polymarket-us".into(),
+                stream_id: 2,
+                listing: p_agr.clone(),
+                extent: BookExtent::Full,
+                bids: vec![BookLevel { price: cents(bid_c), qty: Q::from_u64(10) }],
+                asks: vec![BookLevel { price: cents(ask_c), qty: Q::from_u64(10) }],
+                sequence: None,
+            };
+            let apply_step = |view: &mut view::Folded, fills: &mut Fills, cut: u64, mono: u64, ev: Event| {
+                let st = make_stamp(mono);
+                view.apply(cut, st, &ev);
+                let tr = view::Transition {
+                    cut,
+                    stamp: st,
+                    ops: vec![view::Op::Apply {
+                        event: ev,
+                        sequenced: true,
+                        sending_wall_ns: Some(st.wall_ns),
+                    }],
+                };
+                fills.transition_books(view, &tr);
+            };
+            // Open 600s continuous observation windows on both books (quiet PMUS, fresh Kalshi).
+            apply_step(&mut view, &mut fills, seq + 1, start_mono, p_book(10, 45));
+            apply_step(&mut view, &mut fills, seq + 2, start_mono, k_book(65, 90, 1));
+            apply_step(&mut view, &mut fills, seq + 3, pmus_obs_mono, p_book(10, 45));
+            apply_step(&mut view, &mut fills, seq + 4, kalshi_obs_mono, k_book(65, 90, 2));
+
+            let issued = make_stamp(issued_mono);
+            let slots: BTreeSet<usize> = (0..view.market.cells().len()).collect();
+            let mut projector = Projector::default();
+            let snapshot = step(&mut projector, &view, &slots, &bankroll, issued);
+            let make_scoped = || {
+                Scoped::from_snapshot(
+                    &snapshot,
+                    &mut Compiler::default().with_bodies(Some(Arc::clone(&bodies))),
+                    &lowered,
+                    [0; 32],
+                    &bankroll,
+                    &Anchors::default(),
+                    issued,
+                    &mut MenuState::default(),
+                )
+                .expect("scoped sequential")
+            };
+            let scoped = make_scoped();
+
+            // Confirm surplus_basket emitted 1 simultaneous + 2 sequential CoupledBaskets.
+            let baskets_before: Vec<_> = scoped.menus[0]
+                .alternatives
+                .iter()
+                .filter(|a| a.kind == ActKind::CoupledBasket)
+                .collect();
+            assert_eq!(baskets_before.len(), 3, "expected simultaneous + 2 probe-first sequential baskets");
+            assert_eq!(baskets_before.iter().filter(|a| !a.sequential).count(), 1);
+            assert_eq!(baskets_before.iter().filter(|a| a.sequential).count(), 2);
+
+            // Apply the exact `require_current` freshness rule: aged = leg.quote.is_some() || joint.
+            let mut filtered = make_scoped();
+            let clocks = view::market::MarketClocks::at(&view.market, seq + 4);
+            let mut next_slot = 0usize;
+            let mut seen_slots = BTreeMap::<(String, Key, bool), usize>::new();
+            filtered.require_inputs(
+                |leg, joint| {
+                    let obs = clocks
+                        .observed(&(leg.origin.clone(), leg.listing.clone()))
+                        .ok_or_else(|| "missing clock".to_owned())?;
+                    if leg.quote.is_some() || joint {
+                        current_at(obs, issued_mono, true)?;
+                    } else if obs > issued_mono {
+                        return Err("future".into());
+                    }
+                    let slot = *seen_slots
+                        .entry((leg.origin.clone(), leg.listing.clone(), joint))
+                        .or_insert_with(|| {
+                            let s = next_slot;
+                            next_slot += 1;
+                            s
+                        });
+                    Ok(slot)
+                },
+                |_| {},
+            );
+
+            let baskets_after: Vec<_> = filtered.menus[0]
+                .alternatives
+                .iter()
+                .filter(|a| a.kind == ActKind::CoupledBasket)
+                .collect();
+            assert_eq!(
+                baskets_after.len(),
+                1,
+                "only PMUS-probe -> Kalshi-hedge sequential basket may survive quiet PMUS book"
+            );
+            assert!(baskets_after[0].sequential);
+            assert_eq!(baskets_after[0].legs[0].origin, "polymarket-us");
+            assert_eq!(baskets_after[0].legs[1].origin, "kalshi");
+
+            // Price fill laws with measured Ashburn RTTs (PMUS 2.5ms, Kalshi 13ms) and compare
+            // against a slower 500ms PMUS RTT and missing PMUS RTT.
+            let make_routes = |pmus_rtt: Option<u64>, kalshi_rtt: u64| {
+                let mut routes = Routes::default();
+                let clock_at = tape::clock::Stamp {
+                    wall_ns: base_wall_ns + start_mono,
+                    monotonic_ns: start_mono,
+                };
+                let mut c = 1u64;
+                if let Some(rtt) = pmus_rtt {
+                    routes
+                        .record(Sample {
+                            origin: "polymarket-us".into(),
+                            cut: c,
+                            at: clock_at,
+                            rtt_ns: rtt,
+                        })
+                        .unwrap();
+                    c += 1;
+                }
+                routes
+                    .record(Sample {
+                        origin: "kalshi".into(),
+                        cut: c,
+                        at: clock_at,
+                        rtt_ns: kalshi_rtt,
+                    })
+                    .unwrap();
+                routes.before(c + 1)
+            };
+            let fast_routes = make_routes(Some(2_500_000), 13_000_000);
+            let slow_routes = make_routes(Some(500_000_000), 13_000_000);
+            let missing_parent_routes = make_routes(None, 13_000_000);
+
+            let seq_floor = |routes: &crate::markout::latency::RoundTrips| -> Option<Q> {
+                let (credal, _) = fills
+                    .laws(&view, &filtered, &CredalSet::vacuous(), routes)
+                    .expect("fills::laws");
+                credal.laws.iter().find_map(|law| match law {
+                    Law::SequentialFill { parent, child, lower }
+                        if parent.origin == "polymarket-us" && child.origin == "kalshi" =>
+                    {
+                        Some(lower.clone())
+                    }
+                    Law::World { .. }
+                    | Law::Rows { .. }
+                    | Law::Combination { .. }
+                    | Law::Event { .. }
+                    | Law::Contact { .. }
+                    | Law::ConditionalFill { .. }
+                    | Law::SequentialFill { .. }
+                    | Law::SequentialConditionalFill { .. }
+                    | Law::Accrual(_) => None,
+                })
+            };
+            let fast_child_floor = seq_floor(&fast_routes).expect("fast sequential fill law");
+            let slow_child_floor = seq_floor(&slow_routes).expect("slow sequential fill law");
+            assert!(
+                fast_child_floor.compare(&slow_child_floor) == Cmp::Greater,
+                "longer parent RTT must strictly lower contingent hedge fill floor"
+            );
+            assert!(
+                seq_floor(&missing_parent_routes).is_none(),
+                "unmeasured parent RTT must refuse sequential child fill law"
+            );
+
+            // Assemble joint problem with fast Ashburn RTTs and verify structural contingency + CredalGrowth!
+            let (mut credal, _) = fills
+                .laws(&view, &filtered, &CredalSet::vacuous(), &fast_routes)
+                .expect("fills::laws");
+            // Keep only Hold + the admitted sequential basket so we inspect its exact factored rows.
+            let mut isolated = make_scoped();
+            let seq_alt = baskets_after[0].clone();
+            isolated.menus[0].alternatives = vec![Alternative::hold(), seq_alt].into();
+            // Bound non-void ordinary completions (matching System One's settled-history wall
+            // authority in live `decide`; under vacuous world laws, Pr(VoidRefund)=1 makes fees
+            // strictly negative and properly refuses).
+            let ordinary_rows: Vec<Vec<Option<Resolution>>> = isolated.menus[0]
+                .domain
+                .worlds
+                .iter()
+                .filter(|w| {
+                    w.basis_tags
+                        .iter()
+                        .all(|t| *t == crate::outcome::world::RuleBasisTag::Nominal)
+                })
+                .map(|w| w.resolutions.iter().cloned().map(Some).collect())
+                .collect();
+            let claims_order: Vec<Key> = isolated.menus[0]
+                .domain
+                .claims
+                .iter()
+                .map(|c| c.listing.clone())
+                .collect();
+            credal.laws.push(Law::Rows {
+                claims: claims_order,
+                rows: ordinary_rows,
+                lower: Q::from_u64_ratio(
+                    exact::num::Sign::Pos,
+                    999,
+                    PosMag::from_u64(1_000).unwrap(),
+                ),
+            });
+            let joint = assemble(&isolated, &bankroll, &credal, &BTreeMap::new()).expect("assemble");
+            assert_eq!(joint.columns.len(), 1);
+            assert!(joint.columns[0].sequential);
+            let scope = &joint.problem.domain.scopes[0];
+            // Must contain structural contingency `[0, 1] - [1] >= 0` (`Pr(F_0=0, F_1=1) = 0`)
+            // and sequential floor `[0, 1] - p_1^seq * [0] >= 0`, and NO unconditional `[1] >= p_1` row!
+            let has_structural = scope.terms.iter().any(|t| t.legs == [0, 1] && t.coefficient == Q::one())
+                && scope.terms.iter().any(|t| t.legs == [1] && t.coefficient == Q::one().neg());
+            assert!(has_structural, "FactoredScope must enforce Pr(F_0=0, F_1=1) = 0");
+            let has_uncond_child = (0..joint.problem.domain.bounds.len()).any(|row| {
+                joint.problem.domain.bounds[row].is_positive()
+                    && scope.terms.iter().any(|t| t.row == row && t.legs == [1])
+            });
+            assert!(!has_uncond_child, "contingent child leg must never receive unconditional fill floor");
+
+            let decision = decide(&joint).expect("decide sequential basket");
+            assert_eq!(
+                decision.tier,
+                Some(Tier::CredalGrowth),
+                "sequential cross-venue Γ basket with honest sequential fill laws must decide positive CredalGrowth"
+            );
+            assert!(decision.same_law_lower.as_ref().is_some_and(Q::is_positive));
+            assert!(decision.units[0].is_positive());
+
+            // Adversarial: when Kalshi's hedge book is ALSO stale (5s old > 2s), ZERO baskets survive!
+            let stale_issued_mono = kalshi_obs_mono + 5 * ns_sec;
+            let mut stale_filtered = scoped;
+            stale_filtered.require_inputs(
+                |leg, joint| {
+                    let obs = clocks
+                        .observed(&(leg.origin.clone(), leg.listing.clone()))
+                        .ok_or_else(|| "missing clock".to_owned())?;
+                    if leg.quote.is_some() || joint {
+                        current_at(obs, stale_issued_mono, true)?;
+                    }
+                    let slot = usize::from(leg.origin == "kalshi") * 2 + usize::from(joint);
+                    Ok(slot)
+                },
+                |_| {},
+            );
+            let stale_baskets = stale_filtered.menus[0]
+                .alternatives
+                .iter()
+                .filter(|a| a.kind == ActKind::CoupledBasket)
+                .count();
+            assert_eq!(
+                stale_baskets, 0,
+                "adversarial: stale hedge book (> 2s) must reject both simultaneous and sequential baskets"
+            );
+            let _ = (k_key, p_key);
+        }
     }
 }

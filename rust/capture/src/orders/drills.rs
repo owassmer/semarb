@@ -2290,6 +2290,7 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
         deadline_monotonic_ns: within(),
         decision: None,
         guards: Vec::new(),
+        contingent: None,
     };
 
     // The venue receives exactly the body a hand-written wire for this order states.
@@ -2357,6 +2358,7 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
         deadline_monotonic_ns: within(),
         decision: None,
         guards: Vec::new(),
+        contingent: None,
     };
     // Reuse native requests on the real submission socket. A resumed
     // cancellation has priority even after the entries were classified.
@@ -2580,6 +2582,7 @@ fn an_order_on_a_listing_its_venue_halted_is_refused_and_nothing_is_sent() {
         deadline_monotonic_ns: tape::clock::now().monotonic_ns + 5_000_000_000,
         decision: None,
         guards: Vec::new(),
+        contingent: None,
     };
     let mut bytes = Vec::new();
     view::encoding::Encoded::encode(&request, &mut bytes);
@@ -2849,7 +2852,7 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
             ).unwrap(),
             immediate: true, post_only: false,
         },
-        deadline_monotonic_ns: deadline, decision: None, guards: Vec::new(),
+        deadline_monotonic_ns: deadline, decision: None, guards: Vec::new(), contingent: None,
     };
     let mut inbox = super::OrderInbox { cells_path: Some(path.clone()), ..Default::default() };
     assert!(inbox.read_shm_cell("kalshi", &listing, 2).is_none());
@@ -3586,6 +3589,7 @@ mod guard_cancel_drills {
                 low: Some(ratio(46, 100)),
                 high: None,
             }],
+            contingent: None,
         };
         let mut encoded = Vec::new();
         view::encoding::Encoded::encode(&req, &mut encoded);
@@ -4259,6 +4263,7 @@ mod plane1_custody_drills {
             deadline_monotonic_ns: snap_env.stamp.monotonic_ns + read.max_age_ns,
             decision: Some(view::DecisionRef { menu, chain, alternative: 0, cut }),
             guards: vec![view::QuoteGuard { source, low: Some(ratio(47, 100)), high: Some(ratio(51, 100)) }],
+            contingent: None,
         };
         let mut canonical = take_req.clone();
         canonical.deadline_monotonic_ns = 0;
@@ -4318,6 +4323,7 @@ mod plane1_custody_drills {
             deadline_monotonic_ns: 0,
             decision: Some(view::DecisionRef { menu, chain, alternative: 2, cut }),
             guards: Vec::new(),
+            contingent: None,
         };
         grant["acts"].as_array_mut().unwrap().push(json!({"column": 2}));
         grant["orders"].as_array_mut().unwrap().push(json!(rest_req.client_order_id));
@@ -4663,6 +4669,7 @@ mod plane1_custody_drills {
             deadline_monotonic_ns: deadline(),
             decision: None,
             guards: Vec::new(),
+            contingent: None,
         };
         let err_unknown = submitter
             .send(&encode_order_req(&unknown_req))
@@ -4691,6 +4698,7 @@ mod plane1_custody_drills {
             deadline_monotonic_ns: deadline(),
             decision: None,
             guards: Vec::new(),
+            contingent: None,
         };
         let err_tampered = submitter
             .send(&encode_order_req(&tampered_req))
@@ -4741,6 +4749,7 @@ mod plane1_custody_drills {
             deadline_monotonic_ns: deadline(),
             decision: None,
             guards: Vec::new(),
+            contingent: None,
         };
         let err_stale = submitter
             .send(&encode_order_req(&stale_take_req))
@@ -5450,6 +5459,812 @@ mod plane1_custody_drills {
         fs::remove_dir_all(fixture).expect("clean endpoint");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// End-to-end loopback fault-injection drill for Canonical Sequential / Contingent Multi-Leg
+    /// Execution inside `capture::orders` covering all five real scenarios + cold `order_audit`:
+    /// - A. Full fill (10/10): child parks on out-of-order arrival, fires qty 10 on parent fill,
+    ///   and passes `Auditor::open_custody`.
+    /// - B. Zero fill / venue reject (HTTP 400 + terminal 0-fill IOC): child never touches wire
+    ///   and writes zero WAL intents.
+    /// - C. Partial fill scaling (6/10, grant-backed): child scales wire qty strictly to 6 lots,
+    ///   records `"contingent_parent_filled": "6"`, and passes cold `Auditor::open_custody`.
+    /// - D. `WireUncertain` on parent: child fails closed (`contingent_parent_uncertain`), 0 wire.
+    /// - E. Child book guard breached while parent in flight: child refuses (`book_guard_breached`),
+    ///   0 wire, 0 WAL intents.
+    /// - F. Adversarial `Auditor` tamper check: forging `"contingent_parent_filled": "10"` on
+    ///   the 6/10 partial-fill child returns `Verdict::Contradicted`.
+    #[test]
+    fn contingent_sequential_execution_drill_covers_all_five_scenarios_and_audits() {
+        use super::super::audit::{Auditor, Verdict};
+        use exact::name::{Agreement, Scoped};
+        use exact::num::{PosQ, Q};
+        use rustls::{ServerConnection, StreamOwned};
+        use std::io::Write;
+        use std::sync::{mpsc, Arc, Mutex};
+        use tape::record::{Direction, Record};
+        use tape::retention::StorageClass;
+        use tape::shm::cells::{CellBook, Cells};
+        use tape::store::{TapeConfig, TapeWriter};
+        use tape::submission::{Submissions, Submitter};
+        use view::custody::{CatalogReply, CatalogRequest, PinListing};
+        use view::encoding::Encoded;
+        use view::{Act, ContingentParent, DecisionRef, GuardSource, OrderIntent, OrderRequest, QuoteGuard};
+
+        let dir = scratch("contingent-seq-drill");
+        let _ = fs::remove_dir_all(&dir);
+        let (cfg, listener, server_cfg) = seed(&dir);
+        let run_id = clock::now().wall_ns;
+        let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
+        let stop = StopSignal::new();
+
+        let (fold_handle, ledger) = crate::applier::spawn_custody(
+            Arc::clone(&writer),
+            writer.tap(usize::MAX).expect("tap"),
+            None,
+            &crate::applier::Shared::detached(),
+            Arc::new(crate::latency::LatencyRegistry::new()),
+            stop.clone(),
+        )
+        .expect("spawn custody applier");
+
+        let began = writer
+            .append_durable(Record::Began {
+                run_id,
+                monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0; 32],
+            })
+            .expect("began");
+        let bundle =
+            codec::provenance::load_scoped_bundle(&loopback_sources(), |origin| origin == "kalshi")
+                .expect("loopback bundle");
+        let governor = Arc::new(crate::governor::RateGovernor::new());
+        let _ = governor.configure_from_term_events(&bundle.declarations);
+        for source in bundle.frames {
+            writer
+                .append_with_class(
+                    Record::Frame {
+                        stream_id: 99,
+                        origin: source.origin,
+                        channel: source.channel,
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 200,
+                        payload: source.payload,
+                    },
+                    StorageClass::Permanent,
+                )
+                .expect("bundle frame");
+        }
+        writer
+            .append_durable(Record::Word {
+                said: "Contingent sequential execution drill".to_owned(),
+                at: "2026-12-17T03:00:00Z".to_owned(),
+                given_in: "contingent-seq-drill".to_owned(),
+                acting: vec!["kalshi".to_owned()],
+                withdrawn_bound: None,
+            })
+            .expect("word");
+        let snap_payload = json!({
+            "type": "orderbook_snapshot",
+            "sid": 1,
+            "seq": 1,
+            "msg": {
+                "market_ticker": "KXPIN1",
+                "yes_dollars_fp": [["0.4800", "200.00"]],
+                "no_dollars_fp": [["0.5000", "200.00"]]
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let snap_env = writer
+            .append_with_class(
+                Record::Frame {
+                    stream_id: 7,
+                    origin: "kalshi".to_owned(),
+                    channel: "ws/v2".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 1,
+                    payload: snap_payload,
+                },
+                StorageClass::Permanent,
+            )
+            .expect("book snapshot");
+        let _ = ledger.now(|f| f.view.cut_u64()).expect("synced");
+
+        let cells_path = dir.join("plane2.cells");
+        let cells_writer = Cells::create(&cells_path, run_id).expect("cells");
+        let kxka = Agreement::of(Scoped::of(b"kalshi market", b"KXPIN1"));
+        let kxka_slot = cells_writer
+            .slot("kalshi", kxka.id().registry(), kxka.id().code())
+            .expect("kxka slot");
+        assert!(cells_writer.claim(kxka_slot, 1));
+        let cell_sequence = cells_writer
+            .write(
+                kxka_slot,
+                &CellBook {
+                    book_sequence: 1,
+                    receipt: snap_env.seq.0,
+                    epoch: 0,
+                    wall_ns: snap_env.stamp.wall_ns,
+                    monotonic_ns: snap_env.stamp.monotonic_ns,
+                    stream_id: 7,
+                    bid_scales: (2, 0),
+                    ask_scales: (2, 0),
+                    flags: 0,
+                    bids: &[(48, 200)],
+                    asks: &[(50, 200)],
+                },
+            )
+            .expect("write book cell");
+
+        let p3_view = build_plane3_kalshi_view("KXPIN1", "EVPIN1", "SERPIN1");
+        let valid_pin: PinListing = p3_view
+            .view
+            .extract_pin_listing("kalshi", &kxka, [0xABu8; 32], None)
+            .expect("pin docs")
+            .expect("extract pin");
+        let catalog_path = dir.join("catalog");
+        let pin_srv = valid_pin.clone();
+        let kxka_srv = kxka.clone();
+        let catalog_srv = LoopbackCatalog::bind(catalog_path.clone(), move |req| match req {
+            CatalogRequest::Pin { origin, listing, at_least }
+                if origin == "kalshi" && listing == kxka_srv =>
+            {
+                let mut pin = pin_srv.clone();
+                pin.catalog_cut = at_least;
+                CatalogReply::Pinned(Box::new(pin))
+            }
+            CatalogRequest::Pin { .. } => CatalogReply::Unknown {
+                why: "not_in_catalog".to_owned(),
+                cut: 3,
+            },
+            CatalogRequest::Search { .. } => CatalogReply::Found {
+                cut: 3,
+                listings: Vec::new(),
+                complete: Vec::new(),
+            },
+            CatalogRequest::Factors { claims, .. } => CatalogReply::Lowered {
+                cursor: view::custody::SemanticCursor {
+                    epoch: [1; 32],
+                    next: 3,
+                    chain: [2; 32],
+                    revision: 0,
+                    continuation: [0; 32],
+                },
+                complete: claims.is_empty(),
+                digest: [0; 32],
+                form: [0u8; 32],
+                census: Vec::new(),
+                relation: Vec::new(),
+            },
+            CatalogRequest::FactorsSince { from, .. } => CatalogReply::Changes {
+                from,
+                to: view::custody::SemanticCursor { next: 3, ..from },
+                digest: [0; 32],
+                form: [0u8; 32],
+                census: Vec::new(),
+                removed: Vec::new(),
+                replaced: Vec::new(),
+            },
+        })
+        .expect("bind loopback catalog");
+
+        let cut = snap_env.seq.0;
+        let menu = [23; 32];
+        let mut publication = crate::decisions::grants::Publication::new(
+            None,
+            intake::execution::PolicyOwner {
+                tape: crate::orders::tape_identity(&writer).unwrap().1,
+                epoch: began.seq.0,
+                run: run_id,
+            },
+        );
+        let chain = publication.chain(&writer, cut).expect("decision cut");
+
+        // Record every wire POST received by the loopback venue server (`client_order_id -> count`).
+        let wire_orders: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let wire_orders_srv = Arc::clone(&wire_orders);
+        let (e_parent_seen_tx, e_parent_seen_rx) = mpsc::channel();
+        let (e_parent_release_tx, e_parent_release_rx) = mpsc::channel();
+        let e_parent_release = Arc::new(Mutex::new(e_parent_release_rx));
+        let (server_lifetime, shutdown) = mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            listener.set_nonblocking(true).expect("nb");
+            while matches!(shutdown.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                let stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let server_cfg = Arc::clone(&server_cfg);
+                let wire_orders_srv = Arc::clone(&wire_orders_srv);
+                let e_parent_seen_tx = e_parent_seen_tx.clone();
+                let e_parent_release = Arc::clone(&e_parent_release);
+                thread::spawn(move || {
+                    stream.set_nonblocking(false).expect("blocking");
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let conn = ServerConnection::new(server_cfg).expect("srv conn");
+                    let mut tls = StreamOwned::new(conn, stream);
+                    while tls.conn.is_handshaking() {
+                        if tls.conn.complete_io(&mut tls.sock).is_err() {
+                            return;
+                        }
+                    }
+                    while let Some((_method, _target, body)) = read_request(&mut tls) {
+                        let req_json: serde_json::Value = match serde_json::from_slice(&body) {
+                            Ok(v) => v,
+                            Err(_) => json!({}),
+                        };
+                        let cid = match req_json["client_order_id"].as_str() {
+                            Some(s) => s.to_owned(),
+                            None => "ord".to_owned(),
+                        };
+                        let count = match req_json["count"].as_str() {
+                            Some(s) => s.to_owned(),
+                            None => String::new(),
+                        };
+                        wire_orders_srv.lock().unwrap().push((cid.clone(), count.clone()));
+
+                        if cid == "seq-d-parent" {
+                            // Scenario D: drop TCP/TLS connection abruptly -> WireUncertain!
+                            break;
+                        }
+                        if cid == "seq-b1-parent" {
+                            // Scenario B1: VenueRejected (HTTP 400).
+                            let payload = r#"{"error":{"code":"invalid_parameters","message":"rejected"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            if tls.write_all(resp.as_bytes()).is_err() || tls.flush().is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if cid == "seq-e-parent" {
+                            let _ = e_parent_seen_tx.send(());
+                            let _ = e_parent_release.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                        }
+                        let (fill_count, remaining_count) = match cid.as_str() {
+                            "seq-b2-parent" => ("0.00".to_owned(), "0.00".to_owned()),
+                            "seq-c-parent" => ("6.00".to_owned(), "0.00".to_owned()),
+                            _ => (count.clone(), "0.00".to_owned()),
+                        };
+                        let payload = json!({
+                            "order_id": format!("exch-{cid}"),
+                            "client_order_id": cid,
+                            "ticker": "KXPIN1",
+                            "fill_count": fill_count,
+                            "remaining_count": remaining_count,
+                            "ts_ms": 1797478000000u64
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        if tls.write_all(resp.as_bytes()).is_err() || tls.flush().is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let (_guard_tx, guard_ch) = guard_channel().expect("guard channel");
+        let submissions = Submissions::bind(&dir).expect("bind submissions");
+        let submitter = Submitter::new(&dir);
+        let grants = publication.grants.clone();
+        let warmup = Arc::new(super::super::Warmup::default());
+        let boundary = {
+            let writer = Arc::clone(&writer);
+            let ledger = ledger.clone();
+            let creds = Arc::clone(&cfg.credentials);
+            let trust = Arc::clone(&cfg.trust);
+            let host_overrides = cfg.host_overrides.clone();
+            let governor = Arc::clone(&governor);
+            let stop = stop.clone();
+            let planes = PlaneBoundaryConfig {
+                grants,
+                warmup: warmup.clone(),
+                catalog_socket: Some(catalog_path.clone()),
+                cells_path: Some(cells_path.clone()),
+            };
+            thread::spawn(move || {
+                serve_order_boundary_with_planes(
+                    submissions,
+                    writer,
+                    ledger,
+                    creds,
+                    trust,
+                    host_overrides,
+                    None,
+                    governor,
+                    stop,
+                    run_id,
+                    Some(guard_ch),
+                    planes,
+                    codec::declared().expect("fixture bindings"),
+                );
+            })
+        };
+
+        let deadline = clock::now().monotonic_ns + 60_000_000_000;
+        let source = GuardSource::Book { origin: "kalshi".into(), listing: kxka.clone() };
+        let read = view::MarketRead {
+            source: source.clone(),
+            run: run_id,
+            slot: kxka_slot,
+            cell_sequence,
+            cut: snap_env.seq.0 + 1,
+            stamp: view::Stamp {
+                wall_ns: snap_env.stamp.wall_ns,
+                monotonic_ns: snap_env.stamp.monotonic_ns,
+            },
+            epoch: Some(0),
+            stream_id: Some(7),
+            stream_label: None,
+            valid_ns: None,
+            generation: cut,
+            version: menu,
+            max_age_ns: deadline - snap_env.stamp.monotonic_ns,
+        };
+        let ioc_req = |id: &str, qty: u64, alt: u64, contingent: Option<ContingentParent>| OrderRequest {
+            client_order_id: id.to_owned(),
+            origin: "kalshi".to_owned(),
+            account: None,
+            act: Act::Enter {
+                listing: kxka.clone(),
+                intent: OrderIntent::BuyLong,
+                quantity: Q::from_u64(qty),
+                limit: ratio(50, 100),
+                immediate: true,
+                post_only: false,
+            },
+            deadline_monotonic_ns: deadline,
+            decision: Some(DecisionRef { menu, chain, alternative: alt, cut }),
+            guards: Vec::new(),
+            contingent,
+        };
+
+        // Publish one jointly funded grant covering Scenario A (col 0: full 10/10) and
+        // Scenario C (col 1: partial 6/10 scaled child).
+        let a_parent = ioc_req("seq-a-parent", 10, 0, None);
+        let a_child = ioc_req(
+            "seq-a-child",
+            10,
+            0,
+            Some(ContingentParent {
+                client_order_id: "seq-a-parent".into(),
+                origin: "kalshi".into(),
+                account: Some("drill-key".into()),
+                parent_quantity: Q::from_u64(10),
+                child_lot: PosQ::one(),
+            }),
+        );
+        let c_parent = ioc_req("seq-c-parent", 10, 1, None);
+        let c_child = ioc_req(
+            "seq-c-child",
+            10,
+            1,
+            Some(ContingentParent {
+                client_order_id: "seq-c-parent".into(),
+                origin: "kalshi".into(),
+                account: Some("drill-key".into()),
+                parent_quantity: Q::from_u64(10),
+                child_lot: PosQ::one(),
+            }),
+        );
+        let granted = [&a_parent, &a_child, &c_parent, &c_child];
+        let mut grant_auths = Vec::new();
+        let mut templates = Vec::new();
+        let mut exercises = Vec::new();
+        for req in granted {
+            let mut canonical = req.clone();
+            canonical.deadline_monotonic_ns = 0;
+            let ex = view::Exercise { request: req.clone(), reads: vec![read.clone()] };
+            grant_auths.push(json!({
+                "cut": cut,
+                "menu": menu,
+                "chain": chain,
+                "alternative": req.decision.as_ref().unwrap().alternative,
+                "client_order_id": req.client_order_id,
+                "pin": req.pin_target(),
+                "request_sha256": tape::blob::sha256_bytes(&encode_order_req(&canonical)),
+                "market_sha256": view::MarketRead::commitment(&ex.reads),
+                "expires_monotonic_ns": req.deadline_monotonic_ns,
+            }));
+            let mut tpl = ex.clone();
+            view::encoding::GrantTrigger::reset(&mut tpl);
+            let mut bytes = Vec::new();
+            tpl.encode(&mut bytes);
+            templates.push(bytes);
+            exercises.push(ex);
+        }
+        let mut grant = json!({
+            "cut": cut,
+            "menu": tape::blob::digest_hex(&menu),
+            "chain": tape::blob::digest_hex(&chain),
+            "acts": [{"column": 0}, {"column": 1}],
+            "orders": granted.iter().map(|r| &r.client_order_id).collect::<Vec<_>>(),
+            "authorizations": grant_auths,
+        });
+        grant["issuance"] = json!(intake::execution::Issuance {
+            cursor: publication.cursor.clone(),
+            content: tape::blob::sha256_bytes(&serde_json::to_vec(&grant).unwrap()),
+        });
+        let seq = publication
+            .record(
+                &writer,
+                Record::EconomicDecision {
+                    cut: tape::record::Seq(cut),
+                    schema: tape::record::ECONOMIC_INLINE_SCHEMA,
+                    payload: serde_json::to_vec(&grant).expect("grant bytes"),
+                },
+                &[snap_env.seq],
+            )
+            .expect("publish grant");
+        let mut preparation = super::super::prepare::Context {
+            warmup,
+            hosts: cfg.host_overrides.clone(),
+            sources: super::super::exercise::Sources::new(cells_path.clone(), run_id),
+            ledger: ledger.clone(),
+            credentials: cfg.credentials.clone(),
+            catalog: super::super::CatalogClient::new(catalog_path.clone(), stop.clone()),
+            stop: stop.clone(),
+        };
+        let ready = preparation
+            .prepare(
+                &writer,
+                &publication.grants,
+                super::super::prepare::Request::Prepare {
+                    seq: seq.0,
+                    requests: templates,
+                },
+            )
+            .expect("prepare sequential grant");
+        assert!(ready.failed.is_empty(), "all 4 sequential legs must prepare: {:?}", ready.failed);
+
+        let encode_ex = |ex: &view::Exercise| {
+            let mut out = Vec::new();
+            ex.encode(&mut out);
+            out
+        };
+
+        // --- Scenario A: Full Fill (10/10), child submitted BEFORE parent (out-of-order!) ---
+        let child_a_handle = {
+            let dir_c = dir.clone();
+            let bytes = encode_ex(&exercises[1]);
+            thread::spawn(move || Submitter::new(&dir_c).send(&bytes))
+        };
+        // Give child a moment to park in `contingent_children`; assert ZERO wire traffic yet.
+        thread::sleep(Duration::from_millis(30));
+        assert!(
+            wire_orders.lock().unwrap().is_empty(),
+            "contingent child must never touch wire before parent confirms filled"
+        );
+        let ack_a_parent = submitter
+            .send(&encode_ex(&exercises[0]))
+            .expect("parent A must dispatch");
+        assert_eq!(ack_a_parent, "http 201");
+        let ack_a_child = child_a_handle
+            .join()
+            .expect("child A thread")
+            .expect("child A must fire automatically after parent fills 10/10");
+        assert_eq!(ack_a_child, "http 201");
+
+        // --- Scenario C: Partial Fill Scaling (6/10 -> scales child wire body to qty 6!) ---
+        let child_c_handle = {
+            let dir_c = dir.clone();
+            let bytes = encode_ex(&exercises[3]);
+            thread::spawn(move || Submitter::new(&dir_c).send(&bytes))
+        };
+        thread::sleep(Duration::from_millis(30));
+        let ack_c_parent = submitter
+            .send(&encode_ex(&exercises[2]))
+            .expect("parent C must dispatch");
+        assert_eq!(ack_c_parent, "http 201");
+        let ack_c_child = child_c_handle
+            .join()
+            .expect("child C thread")
+            .expect("partial-fill scaled child C must fire");
+        assert_eq!(ack_c_child, "http 201");
+
+        // Helper for direct (non-grant) parent + child pairs in Scenarios B1, B2, D, E.
+        let direct_ioc = |id: &str, qty: u64, guards: Vec<QuoteGuard>, contingent: Option<ContingentParent>| {
+            OrderRequest {
+                client_order_id: id.to_owned(),
+                origin: "kalshi".to_owned(),
+                account: None,
+                act: Act::Enter {
+                    listing: kxka.clone(),
+                    intent: OrderIntent::BuyLong,
+                    quantity: Q::from_u64(qty),
+                    limit: ratio(50, 100),
+                    immediate: true,
+                    post_only: false,
+                },
+                deadline_monotonic_ns: deadline,
+                decision: None,
+                guards,
+                contingent,
+            }
+        };
+
+        // --- Scenario B1: Parent VenueRejected (HTTP 400) -> child never touches wire ---
+        let b1_child_handle = {
+            let dir_c = dir.clone();
+            let req = direct_ioc(
+                "seq-b1-child",
+                5,
+                Vec::new(),
+                Some(ContingentParent {
+                    client_order_id: "seq-b1-parent".into(),
+                    origin: "kalshi".into(),
+                    account: Some("drill-key".into()),
+                    parent_quantity: Q::from_u64(5),
+                    child_lot: PosQ::one(),
+                }),
+            );
+            thread::spawn(move || Submitter::new(&dir_c).send(&encode_order_req(&req)))
+        };
+        thread::sleep(Duration::from_millis(30));
+        let _ = submitter.send(&encode_order_req(&direct_ioc("seq-b1-parent", 5, Vec::new(), None)));
+        let err_b1 = b1_child_handle
+            .join()
+            .expect("b1 thread")
+            .expect_err("child B1 must refuse on parent VenueRejected")
+            .to_string();
+        assert_eq!(err_b1, "submission refused: contingent_parent_rejected");
+
+        // --- Scenario B2: Parent terminal 0-fill IOC -> child never touches wire ---
+        let b2_child_handle = {
+            let dir_c = dir.clone();
+            let req = direct_ioc(
+                "seq-b2-child",
+                5,
+                Vec::new(),
+                Some(ContingentParent {
+                    client_order_id: "seq-b2-parent".into(),
+                    origin: "kalshi".into(),
+                    account: Some("drill-key".into()),
+                    parent_quantity: Q::from_u64(5),
+                    child_lot: PosQ::one(),
+                }),
+            );
+            thread::spawn(move || Submitter::new(&dir_c).send(&encode_order_req(&req)))
+        };
+        thread::sleep(Duration::from_millis(30));
+        let _ = submitter.send(&encode_order_req(&direct_ioc("seq-b2-parent", 5, Vec::new(), None)));
+        let err_b2 = b2_child_handle
+            .join()
+            .expect("b2 thread")
+            .expect_err("child B2 must refuse on parent 0-fill")
+            .to_string();
+        assert_eq!(err_b2, "submission refused: contingent_parent_unfilled");
+
+        // --- Scenario E: Child book guard breached while parent is in flight -> refused cleanly ---
+        let e_child_handle = {
+            let dir_c = dir.clone();
+            let req = direct_ioc(
+                "seq-e-child",
+                4,
+                vec![QuoteGuard {
+                    source,
+                    low: Some(ratio(47, 100)),
+                    high: Some(ratio(51, 100)),
+                }],
+                Some(ContingentParent {
+                    client_order_id: "seq-e-parent".into(),
+                    origin: "kalshi".into(),
+                    account: Some("drill-key".into()),
+                    parent_quantity: Q::from_u64(4),
+                    child_lot: PosQ::one(),
+                }),
+            );
+            thread::spawn(move || Submitter::new(&dir_c).send(&encode_order_req(&req)))
+        };
+        thread::sleep(Duration::from_millis(30));
+        let e_parent_handle = {
+            let dir_c = dir.clone();
+            let req = direct_ioc("seq-e-parent", 4, Vec::new(), None);
+            thread::spawn(move || Submitter::new(&dir_c).send(&encode_order_req(&req)))
+        };
+        e_parent_seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("parent E on wire");
+        // Mutate Venue 1's SHM book cell (and record the matching tape frame) while parent E is
+        // in flight: best bid drops 0.48 -> 0.30 (< 0.47 guard floor).
+        let snap2_payload = json!({
+            "type": "orderbook_snapshot",
+            "sid": 1,
+            "seq": 2,
+            "msg": {
+                "market_ticker": "KXPIN1",
+                "yes_dollars_fp": [["0.3000", "200.00"]],
+                "no_dollars_fp": [["0.5000", "200.00"]]
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let snap2_env = writer
+            .append_with_class(
+                Record::Frame {
+                    stream_id: 7,
+                    origin: "kalshi".to_owned(),
+                    channel: "ws/v2".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 1,
+                    payload: snap2_payload,
+                },
+                StorageClass::Permanent,
+            )
+            .expect("second book snapshot");
+        cells_writer
+            .write(
+                kxka_slot,
+                &CellBook {
+                    book_sequence: 2,
+                    receipt: snap2_env.seq.0,
+                    epoch: 0,
+                    wall_ns: snap2_env.stamp.wall_ns,
+                    monotonic_ns: snap2_env.stamp.monotonic_ns,
+                    stream_id: 7,
+                    bid_scales: (2, 0),
+                    ask_scales: (2, 0),
+                    flags: 0,
+                    bids: &[(30, 200)],
+                    asks: &[(50, 200)],
+                },
+            )
+            .expect("mutate book cell");
+        e_parent_release_tx.send(()).unwrap();
+        let ack_e_parent = e_parent_handle
+            .join()
+            .expect("parent E thread")
+            .expect("parent E must fill");
+        assert_eq!(ack_e_parent, "http 201");
+        let err_e = e_child_handle
+            .join()
+            .expect("child E thread")
+            .expect_err("child E must refuse when book guard breached during parent flight")
+            .to_string();
+        assert_eq!(err_e, "submission refused: book_guard_breached");
+
+        // --- Scenario D: Parent WireUncertain (connection dropped) -> child fails closed ---
+        let d_child_handle = {
+            let dir_c = dir.clone();
+            let req = direct_ioc(
+                "seq-d-child",
+                5,
+                Vec::new(),
+                Some(ContingentParent {
+                    client_order_id: "seq-d-parent".into(),
+                    origin: "kalshi".into(),
+                    account: Some("drill-key".into()),
+                    parent_quantity: Q::from_u64(5),
+                    child_lot: PosQ::one(),
+                }),
+            );
+            thread::spawn(move || Submitter::new(&dir_c).send(&encode_order_req(&req)))
+        };
+        thread::sleep(Duration::from_millis(30));
+        let _ = submitter.send(&encode_order_req(&direct_ioc("seq-d-parent", 5, Vec::new(), None)));
+        let err_d = d_child_handle
+            .join()
+            .expect("d thread")
+            .expect_err("child D must fail closed on parent WireUncertain")
+            .to_string();
+        assert_eq!(err_d, "submission refused: contingent_parent_uncertain");
+
+        // Verify exact wire traffic across ALL five scenarios!
+        {
+            let sent = wire_orders.lock().unwrap();
+            assert!(
+                sent.iter().any(|(id, c)| id == "seq-a-child" && c == "10.00"),
+                "Scenario A child must hit wire with qty 10.00: {sent:?}"
+            );
+            assert!(
+                sent.iter().any(|(id, c)| id == "seq-c-child" && c == "6.00"),
+                "Scenario C partial-fill child must hit wire scaled to qty 6.00: {sent:?}"
+            );
+            for forbidden in ["seq-b1-child", "seq-b2-child", "seq-d-child", "seq-e-child"] {
+                assert!(
+                    !sent.iter().any(|(id, _)| id == forbidden),
+                    "refused/failed child {forbidden} must NEVER hit wire: {sent:?}"
+                );
+            }
+        }
+
+        // Shut down live boundary cleanly before running cold `order_audit`!
+        stop.trigger("contingent_drill_done");
+        drop(server_lifetime);
+        let _ = writer.close("contingent_drill_done");
+        boundary.join().expect("boundary join");
+        fold_handle.join().expect("custody fold join");
+        server.join().expect("server join");
+        drop(preparation);
+        drop(catalog_srv);
+        drop(cells_writer);
+        let _ = fs::remove_file(&cells_path);
+
+        // Cold `Auditor::open_custody` over the complete tape (ZERO SHM, ZERO catalog socket)!
+        let mut auditor =
+            Auditor::open_custody(&dir, None, tape::blob::BlobStore::for_tape_dir(&dir))
+                .expect("open custody auditor");
+        let mut findings = Vec::new();
+        while let Some(f) = auditor.judge_next().expect("judge_next") {
+            findings.push(f);
+        }
+        assert!(
+            findings.iter().any(|f| f.client_order_id == "seq-a-child"),
+            "missing seq-a-child audit finding"
+        );
+        assert!(
+            findings.iter().any(|f| f.client_order_id == "seq-c-child"),
+            "missing seq-c-child audit finding"
+        );
+        for forbidden in ["seq-b1-child", "seq-b2-child", "seq-d-child", "seq-e-child"] {
+            assert!(
+                !findings.iter().any(|f| f.client_order_id == forbidden),
+                "child {forbidden} must write ZERO WAL intents"
+            );
+        }
+        for f in &findings {
+            assert_eq!(
+                f.verdict,
+                Verdict::Supported,
+                "cold Auditor must support {}: {:?}",
+                f.client_order_id,
+                f.verdict
+            );
+        }
+
+        // --- Scenario F: Adversarial tamper on partial-fill child's contingent_parent_filled ---
+        let tampered_dir = rewritten(&dir, "contingent-tamper-fill", |record| {
+            if let Record::OrderIntent {
+                client_order_id,
+                payload,
+                ..
+            } = record
+            {
+                if client_order_id == "seq-c-child" {
+                    let mut meta: serde_json::Value =
+                        serde_json::from_slice(payload).expect("meta");
+                    meta["contingent_parent_filled"] = json!("10");
+                    *payload = meta.to_string().into_bytes();
+                }
+            }
+        });
+        let mut bad_auditor = Auditor::open_custody(
+            &tampered_dir,
+            None,
+            tape::blob::BlobStore::for_tape_dir(&tampered_dir),
+        )
+        .expect("open tampered auditor");
+        let mut contradicted = false;
+        while let Some(f) = bad_auditor.judge_next().expect("judge tampered") {
+            if f.client_order_id == "seq-c-child" {
+                assert!(
+                    matches!(f.verdict, Verdict::Contradicted(_)),
+                    "forged contingent_parent_filled exceeding tape fill MUST be Contradicted: {:?}",
+                    f.verdict
+                );
+                contradicted = true;
+            }
+        }
+        assert!(contradicted, "tampered seq-c-child finding must appear");
+        let _ = fs::remove_dir_all(&tampered_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -5607,6 +6422,7 @@ mod order_fast_path_drills {
             deadline_monotonic_ns: now.monotonic_ns + 5_000_000_000,
             decision: None,
             guards: Vec::new(),
+            contingent: None,
         };
 
         // 1. Exact parity between direct-byte fast path and legacy `serde_json::Value` path.

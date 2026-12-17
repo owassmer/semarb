@@ -307,6 +307,7 @@ impl Pricing<'_> {
             return Ok(Err("no affected entry".into()));
         }
         let at = self.issued.monotonic_ns;
+        let aged_flags = InputTimes::aged_flags(&orders);
         for order in &orders {
             let immediate = !matches!(
                 order.act,
@@ -315,9 +316,13 @@ impl Pricing<'_> {
                     ..
                 }
             );
+            let aged = aged_flags
+                .get(&order.client_order_id)
+                .copied()
+                .is_some_and(|v| v);
             if let Err(reason) = self
                 .times
-                .observed(order, at)
+                .observed_with_age(order, at, aged)
                 .and_then(|ns| desk::outcome::menu::current_at(ns, at, immediate))
             {
                 return Ok(Err(reason));
@@ -1422,7 +1427,13 @@ fn dependencies(
 ) -> Result<Vec<Dependency>, String> {
     let mut inputs: Vec<Dependency> = Vec::new();
     let mut positions = BTreeMap::<Source, usize>::new();
+    let mut probe_only = Vec::<bool>::new();
     let observed = made.record["evidence"]["market"]["monotonic_ns"].as_u64();
+    let contingent_parents: std::collections::BTreeSet<&str> = made
+        .requests
+        .iter()
+        .filter_map(|r| r.contingent.as_ref().map(|p| p.client_order_id.as_str()))
+        .collect();
     for request in entries(made) {
         let decision = request.decision.as_ref().ok_or("entry missing decision")?;
         if decision.cut != clocks.cut {
@@ -1435,11 +1446,14 @@ fn dependencies(
                 ..
             }
         ));
-        let mut require = |source: &GuardSource| -> Result<(), String> {
+        let is_probe = request.contingent.is_none()
+            && contingent_parents.contains(request.client_order_id.as_str());
+        let mut require = |source: &GuardSource, unaged_probe: bool| -> Result<(), String> {
             let name = Source::of(source);
             if let Some(&index) = positions.get(&name) {
                 let d = &mut inputs[index];
                 d.max_age_ns = d.max_age_ns.min(age);
+                probe_only[index] &= unaged_probe;
                 return Ok(());
             }
             let input = lookup(source, decision, age)?;
@@ -1452,10 +1466,11 @@ fn dependencies(
             }
             positions.insert(name, inputs.len());
             inputs.push(input);
+            probe_only.push(unaged_probe);
             Ok(())
         };
         for guard in &request.guards {
-            require(&guard.source)?;
+            require(&guard.source, false)?;
         }
         if let Act::Enter {
             listing,
@@ -1463,16 +1478,19 @@ fn dependencies(
             ..
         } = &request.act
         {
-            require(&GuardSource::Book {
-                origin: request.origin.clone(),
-                listing: listing.clone(),
-            })?;
+            require(
+                &GuardSource::Book {
+                    origin: request.origin.clone(),
+                    listing: listing.clone(),
+                },
+                is_probe,
+            )?;
         }
     }
     // Combine the base windows before translating from the stream clock to
     // the raw publication clock. A shared depth/guard must use the tighter one.
-    for input in &mut inputs {
-        bind_freshness(input, clocks, observed)?;
+    for (input, unaged_probe) in inputs.iter_mut().zip(probe_only) {
+        bind_freshness(input, clocks, observed, unaged_probe)?;
     }
     Ok(inputs)
 }
@@ -1481,6 +1499,7 @@ fn bind_freshness(
     input: &mut Dependency,
     clocks: &MarketClocks,
     cut_ns: Option<u64>,
+    unaged_probe: bool,
 ) -> Result<(), String> {
     let raw = input.publication.stamp.monotonic_ns;
     let observed = match &input.source {
@@ -1519,7 +1538,15 @@ fn bind_freshness(
     }
     // Keep the original stamp for the cell identity check at exercise.
     // The request's absolute grant still caps every later publication.
-    let deadline = observed
+    let anchor = if unaged_probe {
+        match cut_ns {
+            Some(cut) if cut > observed => cut,
+            Some(_) | None => observed,
+        }
+    } else {
+        observed
+    };
+    let deadline = anchor
         .checked_add(input.max_age_ns)
         .ok_or("book deadline overflow")?;
     input.max_age_ns = deadline.checked_sub(raw).ok_or("book clock regressed")?;

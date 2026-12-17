@@ -93,6 +93,8 @@ pub struct NativeColumn {
     spot: OnceLock<Box<SpotProfile>>,
     pub debits: Debits,
     pub kind: ActKind,
+    /// When true, `unit[0]` probes first and `unit[1..]` fire strictly contingent on parent fill.
+    pub sequential: bool,
     /// The act's orders at one unit.
     pub unit: Vec<Leg>,
     pub units: Q,
@@ -1255,6 +1257,8 @@ fn world_events<'a, 'law>(
             Law::Event { .. }
             | Law::Accrual(_)
             | Law::ConditionalFill { .. }
+            | Law::SequentialFill { .. }
+            | Law::SequentialConditionalFill { .. }
             | Law::Contact { .. } => {}
         }
     }
@@ -1896,6 +1900,7 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
                             native: Arc::new(NativeColumn {
                                 spot: OnceLock::new(),
                                 kind: alt.kind,
+                                sequential: alt.sequential,
                                 unit,
                                 units,
                                 hold: Q::zero(),
@@ -1935,6 +1940,7 @@ fn build_funding(cut: &PricingCut<'_>, budget: &Budget<'_>) -> Result<Funding, B
                     native: Arc::new(NativeColumn {
                         spot: OnceLock::new(),
                         kind: ActKind::CancelOrder,
+                        sequential: false,
                         unit: vec![leg],
                         units: Q::one(),
                         hold: Q::one(),
@@ -2467,11 +2473,40 @@ fn assemble_until(
                     });
                 }
             }
+            if columns[c].sequential && columns[c].unit.len() > 1 {
+                // Structural contingency: a contingent child leg cannot fill when its
+                // parent probe leg misses: Pr(F_0 = 0, F_k = 1) = 0 <=> [F_0, F_k] - [F_k] >= 0.
+                let end = legs.len();
+                for child_leg in (first_leg + 1)..end {
+                    let row = push_local_row(&mut local_bounds, Q::zero());
+                    for world in 0..worlds {
+                        local_terms.push(FactoredTerm {
+                            row,
+                            world,
+                            legs: vec![first_leg, child_leg],
+                            coefficient: Q::one(),
+                        });
+                        local_terms.push(FactoredTerm {
+                            row,
+                            world,
+                            legs: vec![child_leg],
+                            coefficient: Q::one().neg(),
+                        });
+                    }
+                }
+            }
             releases.push((c, latest));
         }
         let mut accruals: Vec<(usize, FactoredLeg, Q)> = Vec::new();
         let mut applicable = BTreeMap::new();
+        let is_contingent_child = |l: usize, orders: &[(usize, &Leg)]| -> bool {
+            let col = orders[l].0;
+            columns[col].sequential && l > 0 && orders[l - 1].0 == col
+        };
         for (l, (_, leg)) in orders.iter().enumerate() {
+            if is_contingent_child(l, &orders) {
+                continue;
+            }
             let key = super::credal::OrderKey::of(leg);
             for (i, law) in credal.orders(key) {
                 let (_, candidates) = applicable.entry(i).or_insert_with(|| (law, Vec::new()));
@@ -2591,6 +2626,85 @@ fn assemble_until(
                             credit_ns.fetch_add(ns, Ordering::Relaxed);
                         }
                         accruals.push((l, FactoredLeg { column: *c, cash }, lower.clone()));
+                    }
+                }
+                Law::SequentialFill { parent, child, lower } => {
+                    if !lower.is_positive() {
+                        continue;
+                    }
+                    for p in candidates {
+                        let (col, parent_leg) = orders[p];
+                        if !columns[col].sequential || is_contingent_child(p, &orders) || !parent.covers(parent_leg) {
+                            continue;
+                        }
+                        let mut c_l = p + 1;
+                        while c_l < orders.len() && orders[c_l].0 == col {
+                            if child.covers(orders[c_l].1) {
+                                let row = push_local_row(&mut local_bounds, Q::zero());
+                                for w in 0..worlds {
+                                    local_terms.push(FactoredTerm {
+                                        row,
+                                        world: w,
+                                        legs: vec![p, c_l],
+                                        coefficient: Q::one(),
+                                    });
+                                    local_terms.push(FactoredTerm {
+                                        row,
+                                        world: w,
+                                        legs: vec![p],
+                                        coefficient: lower.neg(),
+                                    });
+                                }
+                            }
+                            c_l += 1;
+                        }
+                    }
+                }
+                Law::SequentialConditionalFill {
+                    parent,
+                    child,
+                    positive,
+                    lower,
+                } => {
+                    if !lower.is_positive() {
+                        continue;
+                    }
+                    for p in candidates {
+                        let (col, parent_leg) = orders[p];
+                        if !columns[col].sequential || is_contingent_child(p, &orders) || !parent.covers(parent_leg) {
+                            continue;
+                        }
+                        let mut c_l = p + 1;
+                        while c_l < orders.len() && orders[c_l].0 == col {
+                            let child_leg = orders[c_l].1;
+                            if child.covers(child_leg) {
+                                let row = push_local_row(&mut local_bounds, Q::zero());
+                                for w in 0..worlds {
+                                    budget.check()?;
+                                    let Resolution::Determined(award) =
+                                        resolution_of(&menu.domain, &menu.domain.worlds[w], child_leg)?
+                                    else {
+                                        continue;
+                                    };
+                                    if award.is_positive() != *positive {
+                                        continue;
+                                    }
+                                    local_terms.push(FactoredTerm {
+                                        row,
+                                        world: w,
+                                        legs: vec![p, c_l],
+                                        coefficient: Q::one(),
+                                    });
+                                    local_terms.push(FactoredTerm {
+                                        row,
+                                        world: w,
+                                        legs: vec![p],
+                                        coefficient: lower.neg(),
+                                    });
+                                }
+                            }
+                            c_l += 1;
+                        }
                     }
                 }
                 Law::World { .. } | Law::Rows { .. } | Law::Combination { .. } => {}

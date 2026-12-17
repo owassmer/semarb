@@ -40,6 +40,8 @@ pub(super) trait Reads {
     fn touch(&self, name: &Name) -> Option<Touch>;
     /// What a cold IOC reads of the book at `now`.
     fn cold(&self, name: &Name, now: u64) -> depth::Read;
+    /// Measured median round-trip latency for `origin` (used for sequential parent delay).
+    fn rtt_ns(&self, origin: &str) -> Option<u64>;
     /// The print flow's contact rate for a resting leg at `at`.
     fn contact(&self, leg: &Leg, at: view::Stamp) -> Option<resting::Contact>;
 }
@@ -72,6 +74,9 @@ impl Reads for LiveReads<'_> {
     }
     fn cold(&self, name: &Name, now: u64) -> depth::Read {
         depth::Read::at(self.books, &self.fills.activity, self.routes, name, now)
+    }
+    fn rtt_ns(&self, origin: &str) -> Option<u64> {
+        self.routes.measured(origin)
     }
     fn contact(&self, leg: &Leg, at: view::Stamp) -> Option<resting::Contact> {
         self.fills.flow.contact(self.snapshot, leg, at)
@@ -110,6 +115,7 @@ pub struct FillEvidence {
     pub cut: u64,
     books: BTreeMap<Name, Arc<BookEvidence>>,
     clocks: BTreeMap<Name, Clock>,
+    routes: RoundTrips,
     prints: BTreeMap<Name, Arc<PrintEvidence>>,
     flow: resting::FlowClock,
     kinds: Arc<BTreeMap<Kind, Count>>,
@@ -134,6 +140,7 @@ impl Fills {
             cut: snapshot.cut,
             books: BTreeMap::new(),
             clocks: BTreeMap::new(),
+            routes: routes.clone(),
             prints: BTreeMap::new(),
             flow: self.flow.clock(),
             kinds: Arc::clone(&self.kinds),
@@ -197,6 +204,9 @@ impl Reads for FillEvidence {
             Some(clock) => depth::Read::of(levels, clock.span, clock.observed_ns, clock.rtt_ns, now),
             None => depth::Read::of(levels, None, None, None, now),
         }
+    }
+    fn rtt_ns(&self, origin: &str) -> Option<u64> {
+        self.routes.measured(origin)
     }
     fn contact(&self, leg: &Leg, at: view::Stamp) -> Option<resting::Contact> {
         let evidence = self.prints.get(&(leg.origin.clone(), leg.listing.clone()))?;

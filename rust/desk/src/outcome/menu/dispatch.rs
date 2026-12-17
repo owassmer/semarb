@@ -215,6 +215,10 @@ impl DispatchOrder {
                 independent += 1;
                 continue;
             }
+            if joint.columns[group[0].0].sequential {
+                // Sequential baskets have a fixed probe-then-hedge ordering (leg 0 -> legs 1..).
+                continue;
+            }
             // A branch can replace the quoted market itself. Its realized
             // reverse book cannot be inferred from today's resting depth.
             let rank = if conditional {

@@ -80,6 +80,7 @@ fn run() -> Result<String, String> {
         deadline_monotonic_ns: within,
         decision: None,
         guards: Vec::new(),
+        contingent: None,
     };
     let mut bytes = Vec::new();
     request.encode(&mut bytes);
