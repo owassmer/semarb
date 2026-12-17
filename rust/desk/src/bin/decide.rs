@@ -959,14 +959,8 @@ fn prepare_at(
         *scoped.refusals.entry(reason.clone()).or_default() += *n;
     }
     let system_elapsed = t_system_start.elapsed();
-    let mut replacements = std::collections::HashMap::<(&str, &Key), Vec<&desk::outcome::observation::ConditionalLaw>>::new();
-    let mut conditional_keys = std::collections::HashSet::<&Key>::new();
-    for law in &conditional {
-        for (origin, key) in &law.claims {
-            replacements.entry((origin.as_str(), key)).or_default().push(law);
-            conditional_keys.insert(key);
-        }
-    }
+    let (replacements, mut conditional_keys) =
+        collect_replacements(&conditional, &times, issued.monotonic_ns);
     if !conditional.is_empty() {
         for law in &credal.laws {
             if let desk::outcome::credal::Law::Combination { output, .. } = law {
@@ -2801,12 +2795,76 @@ struct InputTimes {
     dispatch: desk::outcome::menu::DispatchOrder,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum GuardKey<'a> {
+    Book(&'a str, &'a [u8], &'a [u8]),
+    Stream(&'a [u8], &'a [u8], &'a [u8], &'a [u8]),
+}
+
+impl<'a> GuardKey<'a> {
+    fn of(source: &'a GuardSource) -> Self {
+        match source {
+            GuardSource::Book { origin, listing } => {
+                let id = listing.id();
+                Self::Book(origin.as_str(), id.registry(), id.code())
+            }
+            GuardSource::Stream { party, quantity } => {
+                let p = party.id();
+                let q = quantity.id();
+                Self::Stream(p.registry(), p.code(), q.registry(), q.code())
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct GuardCache<'a> {
+    entries: std::collections::HashMap<GuardKey<'a>, Result<u64, String>>,
+}
+
+#[allow(clippy::type_complexity)]
+fn collect_replacements<'a>(
+    conditional: &'a [desk::outcome::observation::ConditionalLaw],
+    times: &InputTimes,
+    at_mono: u64,
+) -> (
+    std::collections::HashMap<(&'a str, &'a Key), Vec<(u64, u64)>>,
+    std::collections::HashSet<&'a Key>,
+) {
+    let mut replacements = std::collections::HashMap::<(&'a str, &'a Key), Vec<(u64, u64)>>::new();
+    let mut conditional_keys = std::collections::HashSet::<&'a Key>::new();
+    let mut guard_cache = GuardCache::default();
+    for law in conditional {
+        for (_, key) in &law.claims {
+            conditional_keys.insert(key);
+        }
+        if law.valid_until_ns <= at_mono || law.guards.is_empty() {
+            continue;
+        }
+        let Ok(guard_oldest) = times.oldest_cached(at_mono, &law.guards, at_mono, &mut guard_cache)
+        else {
+            continue;
+        };
+        for (origin, key) in &law.claims {
+            let entry = replacements.entry((origin.as_str(), key)).or_default();
+            if let Some((_, existing_until)) = entry.iter_mut().find(|(g, _)| *g == guard_oldest) {
+                if law.valid_until_ns > *existing_until {
+                    *existing_until = law.valid_until_ns;
+                }
+            } else {
+                entry.push((guard_oldest, law.valid_until_ns));
+            }
+        }
+    }
+    (replacements, conditional_keys)
+}
+
 struct InputContext<'a> {
     books: &'a BookIndex,
     fixings: &'a Fixings,
     dependencies: &'a BTreeMap<(String, Key), Vec<QuoteGuard>>,
     issued: view::Stamp,
-    replacements: &'a std::collections::HashMap<(&'a str, &'a Key), Vec<&'a desk::outcome::observation::ConditionalLaw>>,
+    replacements: &'a std::collections::HashMap<(&'a str, &'a Key), Vec<(u64, u64)>>,
     obs_keys: std::collections::HashSet<(&'a str, &'a Key)>,
 }
 
@@ -2835,6 +2893,41 @@ impl InputTimes {
                 GuardSource::Stream { party, quantity } => self
                     .clocks.stream(&(scoped_key(party.id()), scoped_key(quantity.id())))
                     .ok_or("guard lacks a unique publisher observation")?,
+            };
+            if observed > at {
+                return Err("guard cites future evidence".into());
+            }
+            first = first.min(observed);
+        }
+        Ok(first)
+    }
+
+    fn oldest_cached<'g>(
+        &self,
+        mut first: u64,
+        guards: &'g [QuoteGuard],
+        at: u64,
+        cache: &mut GuardCache<'g>,
+    ) -> Result<u64, String> {
+        if first > at {
+            return Err("order cites a future book".into());
+        }
+        for guard in guards {
+            let key = GuardKey::of(&guard.source);
+            let observed = match cache.entries.get(&key) {
+                Some(cached) => cached.clone()?,
+                None => {
+                    let res = match &guard.source {
+                        GuardSource::Book { origin, listing } => self.book(origin, listing),
+                        GuardSource::Stream { party, quantity } => self
+                            .clocks
+                            .stream(&(scoped_key(party.id()), scoped_key(quantity.id())))
+                            .ok_or_else(|| "guard lacks a unique publisher observation".to_owned()),
+                    };
+                    let val = res.clone();
+                    cache.entries.insert(key, res);
+                    val?
+                }
             };
             if observed > at {
                 return Err("guard cites future evidence".into());
@@ -3030,15 +3123,20 @@ impl InputTimes {
             current_at(first, at, immediate)?;
             Ok(cap.min(first.checked_add(validity_ns(immediate)).ok_or("input expiry overflow")?))
         };
-        let replacement = replacements.get(&(origin, listing)).into_iter().flatten()
-            .filter(|law| law.valid_until_ns > at && !law.guards.is_empty())
-            .filter_map(|law| {
-                // The auction reports each invalid guard separately. It
-                // cannot prolong the set of executable authorizations here.
-                let Ok(first) = self.oldest(start, &law.guards, at) else { return None };
-                let last = first.checked_add(validity_ns(immediate))?.min(law.valid_until_ns);
-                (last > at).then_some(last)
-            }).max();
+        let replacement = if start <= at {
+            replacements
+                .get(&(origin, listing))
+                .into_iter()
+                .flatten()
+                .filter_map(|&(guard_oldest, valid_until_ns)| {
+                    let first = start.min(guard_oldest);
+                    let last = first.checked_add(validity_ns(immediate))?.min(valid_until_ns);
+                    (last > at).then_some(last)
+                })
+                .max()
+        } else {
+            None
+        };
         let latest = match current() {
             Ok(until) => Some(until).max(replacement),
             Err(reason) => {
@@ -3517,7 +3615,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             pulse.stage(pulse::Stage::Pricing);
             let started = Instant::now();
             let cut = follower.view().cut_u64();
-            let read = market.read_drained(&tally, observed)?;
             let custody = follower.view().last_stamp().ok_or("decision without a receipt stamp")?;
             let refreshing = Instant::now();
             let (clocks, changed) = folding.observe(
@@ -3528,6 +3625,10 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             );
             snapshot.refresh(&follower.folded().market, &mut market.source, &clocks, &changed)?;
             let refresh = refreshing.elapsed();
+            // Stamp the market read after fold housekeeping (observe/advance/refresh/checkpoint)
+            // completes so fold maintenance never eats the live authority clock.
+            let observed = tape::clock::now();
+            let read = market.read_drained(&tally, observed)?;
             let issue = PricingCut { cut, started, seed: FrozenSeed::capture(&tally, chain) };
             // A failed or unfunded read cannot rearm a spent timer. Only
             // deadlines computed for the new menu describe future work.
@@ -5882,6 +5983,55 @@ mod tests {
         competing.reverse();
         let permuted = price(vec![], false, &times, &scoped, &weaker, &competing);
         assert!(preferred.requests == permuted.requests);
+        // Outcome liveness + replay-equivalence control: when a live timed cut's
+        // branch close margin has passed while active still has time to solve,
+        // active completes and publishes its trade instead of being discarded at
+        // expiry, and cold replay reproduces the exact same bundle bit-for-bit.
+        let active_liveness = conditional::price(conditional::Pricing {
+            funding: &funding,
+            scoped: &scoped,
+            listings: &listings,
+            admissions: &admissions,
+            bankroll: &bankroll,
+            credal: &desk::outcome::joint::LawBook::new(&weaker.laws, &[]),
+            rates: &rates,
+            contingent: &competing,
+            selection_limit: None,
+            replay_refined: false,
+            interrupted_branches: vec![],
+            repriced_branches: BTreeMap::new(),
+            sleeves: &SleeveLedger::new(),
+            sleeve_of: &|_| Sleeve::CertifiedSurplus,
+            forecast_until: &|_| None,
+            change: None,
+            expiry: Some(Instant::now() + Duration::from_millis(220)),
+            replay_after: None,
+            times: &times,
+            fixings: &Fixings::new(),
+            dependencies: &BTreeMap::from([(claim.clone(), competing[1].guards.clone())]),
+            issued: stamp,
+            menu: [0; 32],
+            chain: [0; 32],
+            cut: 1,
+            deadline_monotonic_ns: 0,
+        })
+        .expect("live timed cut should publish active before branch expiry");
+        assert!(!active_liveness.priced.decision.timed_out);
+        assert_eq!(active_liveness.active, 1);
+        assert_eq!(active_liveness.requests.len(), 1);
+        assert_eq!(active_liveness.interrupted, vec![0, 1]);
+        let active_replay = price(
+            active_liveness.interrupted.clone(),
+            false,
+            &times,
+            &scoped,
+            &weaker,
+            &competing,
+        );
+        assert!(active_liveness.requests == active_replay.requests);
+        assert_eq!(active_liveness.branches, active_replay.branches);
+        assert_eq!(active_liveness.active, active_replay.active);
+        assert_eq!(active_liveness.acts, active_replay.acts);
         let mut stale = InputTimes::at(&folded);
         stale.conditional_only.insert((claim.0.clone(), claim.1.clone(), true));
         let replaced = price(vec![], false, &stale, &scoped, &fill_laws, &contingent);
@@ -6094,7 +6244,7 @@ mod tests {
         ).unwrap();
         let fixings = Fixings::default();
         let dependencies: BTreeMap<(String, Key), Vec<QuoteGuard>> = BTreeMap::new();
-        let replacements: std::collections::HashMap<(&str, &Key), Vec<&ConditionalLaw>> =
+        let replacements: std::collections::HashMap<(&str, &Key), Vec<(u64, u64)>> =
             std::collections::HashMap::new();
         let read = |ns| InputContext {
             books: &books, fixings: &fixings, dependencies: &dependencies,
@@ -6118,6 +6268,103 @@ mod tests {
             InputTimes::at(&folded).require_current(&read(late), &key.0, &key.1, None, &leg, false),
             Err("order lacks a book".to_owned()),
         );
+
+        // Positive + adversarial control for Pareto-minimal conditional replacements:
+        // collapsing duplicate guard clocks preserves exact validity and still refuses future books.
+        let mut folded_rep = folded.clone();
+        let second_ag = Agreement::of(NScoped::of(b"kalshi market", b"KX-GUARD-2"));
+        folded_rep.apply(2, view::Stamp { monotonic_ns: 500, wall_ns: 500 }, &view::Event::BookSnapshot {
+            origin: "kalshi".into(),
+            stream_id: 8,
+            listing: second_ag.clone(),
+            extent: exact::schema::BookExtent::Full,
+            bids: vec![exact::schema::BookLevel { price: q(50, 100), qty: Q::from_u64(10) }],
+            asks: vec![exact::schema::BookLevel { price: q(51, 100), qty: Q::from_u64(10) }],
+            sequence: Some(1),
+        });
+        let first_ag = Agreement::of(NScoped::of(b"kalshi market", b"KX-QUIET"));
+        let missing_ag = Agreement::of(NScoped::of(b"kalshi market", b"KX-MISSING"));
+        let at_rep = 600;
+        let laws = vec![
+            // Same guard clock (500) with shorter and longer valid_until_ns -> keeps max.
+            ConditionalLaw {
+                claims: vec![key.clone()],
+                guards: vec![QuoteGuard {
+                    source: GuardSource::Book { origin: "kalshi".into(), listing: second_ag.clone() },
+                    low: None,
+                    high: None,
+                }],
+                valid_until_ns: at_rep + 100,
+                credal: desk::outcome::credal::CredalSet::vacuous(),
+            },
+            ConditionalLaw {
+                claims: vec![key.clone()],
+                guards: vec![QuoteGuard {
+                    source: GuardSource::Book { origin: "kalshi".into(), listing: second_ag.clone() },
+                    low: None,
+                    high: None,
+                }],
+                valid_until_ns: at_rep + 900,
+                credal: desk::outcome::credal::CredalSet::vacuous(),
+            },
+            // Distinct guard clock (1) with even longer valid_until_ns -> retained separately.
+            ConditionalLaw {
+                claims: vec![key.clone()],
+                guards: vec![QuoteGuard {
+                    source: GuardSource::Book { origin: "kalshi".into(), listing: first_ag },
+                    low: None,
+                    high: None,
+                }],
+                valid_until_ns: at_rep + 2_000,
+                credal: desk::outcome::credal::CredalSet::vacuous(),
+            },
+            // Expired and missing-guard laws must be excluded.
+            ConditionalLaw {
+                claims: vec![key.clone()],
+                guards: vec![QuoteGuard {
+                    source: GuardSource::Book { origin: "kalshi".into(), listing: second_ag },
+                    low: None,
+                    high: None,
+                }],
+                valid_until_ns: at_rep,
+                credal: desk::outcome::credal::CredalSet::vacuous(),
+            },
+            ConditionalLaw {
+                claims: vec![key.clone()],
+                guards: vec![QuoteGuard {
+                    source: GuardSource::Book { origin: "kalshi".into(), listing: missing_ag },
+                    low: None,
+                    high: None,
+                }],
+                valid_until_ns: at_rep + 5_000,
+                credal: desk::outcome::credal::CredalSet::vacuous(),
+            },
+        ];
+        let times_rep = InputTimes::at(&folded_rep);
+        let (rep_map, rep_keys) = collect_replacements(&laws, &times_rep, at_rep);
+        assert!(rep_keys.contains(&key.1));
+        assert_eq!(rep_map.get(&("kalshi", &key.1)).map(Vec::len), Some(2));
+        let books_rep = BookIndex::at(&folded_rep);
+        let obs_keys_rep = std::collections::HashSet::from([("kalshi", &key.1)]);
+        let ctx_rep = InputContext {
+            books: &books_rep,
+            fixings: &fixings,
+            dependencies: &dependencies,
+            issued: view::Stamp { monotonic_ns: at_rep, wall_ns: at_rep },
+            replacements: &rep_map,
+            obs_keys: obs_keys_rep,
+        };
+        let mut with_rep = InputTimes::at(&folded_rep);
+        assert_eq!(
+            with_rep.require_current(&ctx_rep, &key.0, &key.1, Some(550), &leg, true),
+            Ok(())
+        );
+        // Adversarial: a book timestamp strictly in the future relative to `at_rep`
+        // must still be refused even when valid replacements exist.
+        let mut future_book = InputTimes::at(&folded_rep);
+        assert!(future_book
+            .require_current(&ctx_rep, &key.0, &key.1, Some(at_rep + 1), &leg, true)
+            .is_err());
     }
 
     /// An expired input's refusal names its venue, its clock's carrier and how long the clock
