@@ -607,9 +607,23 @@ impl Activity {
         let key = view::scoped_key(listing.id());
         let target = (origin.to_owned(), key.clone());
         let banked = self.banked.remove(&target).is_some();
-        let before_cond = self.cond_banked.len();
-        self.cond_banked.retain(|(book, _), _| book != &target);
-        let cond_removed = self.cond_banked.len() != before_cond;
+        let mut cond_removed = false;
+        if !self.cond_banked.is_empty() {
+            let low = (
+                target.clone(),
+                ((Vec::new(), Vec::new()), (Vec::new(), Vec::new())),
+            );
+            let doomed: Vec<_> = self
+                .cond_banked
+                .range(low..)
+                .take_while(|((book, _), _)| *book == target)
+                .map(|(entry, _)| entry.clone())
+                .collect();
+            for entry in doomed {
+                self.cond_banked.remove(&entry);
+                cond_removed = true;
+            }
+        }
         let Some(books) = self.books.get_mut(origin) else {
             if banked || cond_removed {
                 self.identify(b'L', origin, Some(listing));
@@ -626,14 +640,38 @@ impl Activity {
 
     /// An origin's maintenance: no book's history describes it afterwards.
     fn retire_origin(&mut self, origin: &str) {
-        let before = self.banked.len();
-        self.banked.retain(|(o, _), _| o != origin);
-        let before_cond = self.cond_banked.len();
-        self.cond_banked.retain(|((o, _), _), _| o != origin);
-        if self.books.remove(origin).is_some()
-            || self.banked.len() != before
-            || self.cond_banked.len() != before_cond
-        {
+        let mut banked_removed = false;
+        if !self.banked.is_empty() {
+            let low = (origin.to_owned(), (Vec::new(), Vec::new()));
+            let doomed: Vec<_> = self
+                .banked
+                .range(low..)
+                .take_while(|((o, _), _)| o == origin)
+                .map(|(entry, _)| entry.clone())
+                .collect();
+            for entry in doomed {
+                self.banked.remove(&entry);
+                banked_removed = true;
+            }
+        }
+        let mut cond_removed = false;
+        if !self.cond_banked.is_empty() {
+            let low = (
+                (origin.to_owned(), (Vec::new(), Vec::new())),
+                ((Vec::new(), Vec::new()), (Vec::new(), Vec::new())),
+            );
+            let doomed: Vec<_> = self
+                .cond_banked
+                .range(low..)
+                .take_while(|(((o, _), _), _)| o == origin)
+                .map(|(entry, _)| entry.clone())
+                .collect();
+            for entry in doomed {
+                self.cond_banked.remove(&entry);
+                cond_removed = true;
+            }
+        }
+        if self.books.remove(origin).is_some() || banked_removed || cond_removed {
             self.identify(b'O', origin, None);
         }
     }
@@ -1056,5 +1094,62 @@ impl Fills {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::name::Scoped;
+
+    #[test]
+    fn range_prefix_retire_and_retire_origin_prune_exact_cond_banked_entries() {
+        let agreement = |code: &[u8]| Agreement::of(Scoped::of(b"kalshi market", code));
+        let series_a: SeriesKey = (
+            (b"publisher".to_vec(), b"cf".to_vec()),
+            (b"quantity".to_vec(), b"BRTI".to_vec()),
+        );
+        let series_b: SeriesKey = (
+            (b"publisher".to_vec(), b"cf".to_vec()),
+            (b"quantity".to_vec(), b"ETHUSD_RTI".to_vec()),
+        );
+        let mkt_a = agreement(b"KXBTC-A");
+        let mkt_b = agreement(b"KXBTC-B");
+        let k_a = view::scoped_key(mkt_a.id());
+        let k_b = view::scoped_key(mkt_b.id());
+
+        let mut act = Activity::default();
+        act.banked.insert(("kalshi".into(), k_a.clone()), (1, 100));
+        act.banked.insert(("kalshi".into(), k_b.clone()), (2, 200));
+        act.banked.insert(("polymarket-us".into(), k_a.clone()), (3, 300));
+        act.cond_banked.insert((("kalshi".into(), k_a.clone()), series_a.clone()), (1, 10));
+        act.cond_banked.insert((("kalshi".into(), k_a.clone()), series_b.clone()), (2, 20));
+        act.cond_banked.insert((("kalshi".into(), k_b.clone()), series_a.clone()), (3, 30));
+        act.cond_banked.insert((("polymarket-us".into(), k_a.clone()), series_a.clone()), (4, 40));
+
+        // Positive control: retire(kalshi, mkt_a) removes ONLY (kalshi, mkt_a)'s entries.
+        let before_digest = act.digest();
+        act.retire("kalshi", &mkt_a);
+        assert_ne!(act.digest(), before_digest);
+        assert!(!act.banked.contains_key(&("kalshi".into(), k_a.clone())));
+        assert!(act.banked.contains_key(&("kalshi".into(), k_b.clone())));
+        assert!(act.banked.contains_key(&("polymarket-us".into(), k_a.clone())));
+        assert!(!act.cond_banked.contains_key(&(("kalshi".into(), k_a.clone()), series_a.clone())));
+        assert!(!act.cond_banked.contains_key(&(("kalshi".into(), k_a.clone()), series_b.clone())));
+        assert!(act.cond_banked.contains_key(&(("kalshi".into(), k_b.clone()), series_a.clone())));
+        assert!(act.cond_banked.contains_key(&(("polymarket-us".into(), k_a.clone()), series_a.clone())));
+
+        // Adversarial control: retiring an absent listing leaves evidence digest unchanged.
+        let mid_digest = act.digest();
+        act.retire("kalshi", &mkt_a);
+        assert_eq!(act.digest(), mid_digest);
+
+        // Positive control: retire_origin(kalshi) removes remaining kalshi entries and keeps polymarket-us.
+        act.retire_origin("kalshi");
+        assert_ne!(act.digest(), mid_digest);
+        assert_eq!(act.banked.len(), 1);
+        assert!(act.banked.contains_key(&("polymarket-us".into(), k_a.clone())));
+        assert_eq!(act.cond_banked.len(), 1);
+        assert!(act.cond_banked.contains_key(&(("polymarket-us".into(), k_a), series_a)));
     }
 }
