@@ -41,6 +41,12 @@ impl Meaning {
         }
     }
 
+    /// Whether a catalog request is in flight and `valuation_limit` is intentionally holding
+    /// the ledger cut until its reply arrives.
+    pub(super) fn awaiting_catalog(&self) -> bool {
+        matches!(self, Self::Catalog(subscription) if matches!(subscription.stage, Stage::Receiving))
+    }
+
     /// Stop at the first real dependency not covered by the last answer.
     /// Outstanding replies carry their own bound in valuation_limit.
     pub(super) fn needs_update(&self, required: u64) -> bool {
@@ -502,8 +508,10 @@ mod tests {
         };
 
         // 1. Before jump: observe 100 and start an in-flight catalog request at 100.
+        assert!(!matches!(sub.stage, Stage::Receiving));
         sub.observe(100, [0x10; 32]);
         assert!(!sub.ready(100, 100).expect("issue pre-jump request"));
+        assert!(matches!(sub.stage, Stage::Receiving));
         assert_eq!(req_rx.try_recv().expect("pre-jump request").0, 100);
 
         // 2. Jump directly across 100..1271 while the 100 request is still in flight.
@@ -528,6 +536,7 @@ mod tests {
         assert_eq!(req_rx.try_recv().expect("re-issued request").0, 1271);
         res_tx.send(snapshot_at(epoch, 1271, [0x21; 32])).expect("deliver valid post-jump reply");
         assert!(sub.ready(1271, 1271).expect("authentic post-jump reply verifies"));
+        assert!(!matches!(sub.stage, Stage::Receiving));
 
         // 6. Adversarial: without a jump (stale_before == 0), a reply predating links[0] fails closed.
         sub.stage = Stage::Pairing(snapshot_at(epoch, 1100, [0x15; 32]));

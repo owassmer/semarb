@@ -43,7 +43,7 @@
 //!   texts, those paying what was paid against those that would have paid otherwise.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
@@ -4247,6 +4247,7 @@ impl SystemOne {
         // Keep the exact result across anchor removal. Detaching anchors
         // does not change the alignment, text, or construction of a claim.
         let mut checked = BTreeMap::new();
+        let mut fixing_cache: HashMap<ClaimKey, Option<(String, WallAuthority)>> = HashMap::new();
         for clause in &settled {
             for claim in self.by_clause.get(clause).into_iter().flatten() {
                 let Some(listed) = self.listings.get(claim) else { continue };
@@ -4258,10 +4259,10 @@ impl SystemOne {
                         changed
                     });
                 let fixing = self.fixing_anchor(claim);
-                if changed
-                    || self.fixing_of.get(claim) != fixing.as_ref().map(|(key, _)| key)
-                    || self.fixing_basis.get(claim) != fixing.as_ref().map(|(_, basis)| basis)
-                {
+                let fixing_moved = self.fixing_of.get(claim) != fixing.as_ref().map(|(key, _)| key)
+                    || self.fixing_basis.get(claim) != fixing.as_ref().map(|(_, basis)| basis);
+                fixing_cache.insert(claim.clone(), fixing);
+                if changed || fixing_moved {
                     moved.push((claim.clone(), clause.clone()));
                 }
             }
@@ -4286,8 +4287,15 @@ impl SystemOne {
                 .cloned()
                 .collect();
             let mut edges: Vec<HyperEdge> = Vec::new();
+            let mut seen_written: HashSet<CoordSpan> = HashSet::new();
             for claim in members {
-                self.edges_of(&claim, &mut edges, checked.remove(&claim))?;
+                self.edges_of(
+                    &claim,
+                    &mut edges,
+                    &mut seen_written,
+                    &mut fixing_cache,
+                    checked.remove(&claim),
+                )?;
             }
             deltas.push((clause.clone(), edges));
         }
@@ -4317,6 +4325,8 @@ impl SystemOne {
         &mut self,
         claim: &ClaimKey,
         edges: &mut Vec<HyperEdge>,
+        seen_written: &mut HashSet<CoordSpan>,
+        fixing_cache: &mut HashMap<ClaimKey, Option<(String, WallAuthority)>>,
         checked: Option<Verbatim>,
     ) -> Result<(), String> {
         self.reading_kind.remove(claim);
@@ -4484,10 +4494,10 @@ impl SystemOne {
                 continue;
             };
             let span = coords.get(k + 1).ok_or("a written number with no span")?;
-            let edge_id = format!("writes {} {} {}", span.layer, span.bytes.start, span.bytes.end);
-            if edges.iter().any(|e| e.id == edge_id) {
+            if !seen_written.insert(span.clone()) {
                 continue;
             }
+            let edge_id = format!("writes {} {} {}", span.layer, span.bytes.start, span.bytes.end);
             edges.push(HyperEdge {
                 id: edge_id,
                 stratum: Stratum::FactualRecord,
@@ -4547,12 +4557,28 @@ impl SystemOne {
         // constructions. Where both fixings are certified (a venue's terms, or terms compiled from
         // the listing's own words), the join is certified; where either is induced from recorded
         // values, it is credal, counted on the trials that term was held to.
-        if let Some((fixing, basis)) = self.fixing_anchor(claim) {
+        let claim_fixing = match fixing_cache.get(claim) {
+            Some(cached) => cached.clone(),
+            None => {
+                let computed = self.fixing_anchor(claim);
+                fixing_cache.insert(claim.clone(), computed.clone());
+                computed
+            }
+        };
+        if let Some((fixing, basis)) = claim_fixing {
             self.fixing_of.insert(claim.clone(), fixing.clone());
             self.fixing_basis.insert(claim.clone(), basis.clone());
             let anchor = self.fixed_on.entry(fixing.clone()).or_insert_with(|| claim.clone()).clone();
             if anchor != *claim {
-                let anchored = self.fixing_anchor(&anchor).map(|(_, b)| b);
+                let anchored = match fixing_cache.get(&anchor) {
+                    Some(cached) => cached.as_ref().map(|(_, b)| b.clone()),
+                    None => {
+                        let computed = self.fixing_anchor(&anchor);
+                        let basis = computed.as_ref().map(|(_, b)| b.clone());
+                        fixing_cache.insert(anchor.clone(), computed);
+                        basis
+                    }
+                };
                 if let (Some(a), Some(anchored)) = (self.listings.get(&anchor), anchored) {
                     let left = a.read.coords(&a.written)?.first().ok_or("an anchor with no observation")?.clone();
                     let listed = self.listings.get(claim).ok_or("a listing just read")?;
@@ -5186,7 +5212,9 @@ mod tests {
         for key in &keys {
             one.listings.get_mut(key).expect("bucket").binding.declared = None;
             let mut edges = Vec::new();
-            one.edges_of(key, &mut edges, None)?;
+            let mut seen_written = HashSet::new();
+            let mut fixing_cache = HashMap::new();
+            one.edges_of(key, &mut edges, &mut seen_written, &mut fixing_cache, None)?;
             for edge in edges {
                 if let HyperEdgeKind::NormativeReading { alternatives, .. } = edge.kind {
                     assert_eq!(alternatives.len(), 1);
@@ -5203,7 +5231,9 @@ mod tests {
         one.pool_shift(&pool, std::slice::from_ref(&numeric), &[]);
         for key in &keys {
             let mut edges = Vec::new();
-            one.edges_of(key, &mut edges, None)?;
+            let mut seen_written = HashSet::new();
+            let mut fixing_cache = HashMap::new();
+            one.edges_of(key, &mut edges, &mut seen_written, &mut fixing_cache, None)?;
             assert!(edges.iter().all(|edge| !matches!(edge.kind, HyperEdgeKind::NormativeReading { .. })));
         }
         assert!(readings[0][0].program == numeric && predictions[0][0] == numeric);

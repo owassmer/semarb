@@ -9,9 +9,11 @@ use super::{
     live::SystemOne,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    hash::{DefaultHasher, Hasher},
     sync::Arc,
 };
+use view::encoding::Encoded;
 
 type Rows<K> = BTreeMap<K, BTreeSet<usize>>;
 
@@ -34,7 +36,15 @@ fn remove<K: Ord, V: Ord>(map: &mut BTreeMap<K, BTreeSet<V>>, key: &K, value: &V
     }
 }
 
-fn patch<T: PartialEq, K: Ord>(
+fn row_hash<T: Encoded>(row: &T, buf: &mut Vec<u8>) -> u64 {
+    buf.clear();
+    row.encode(buf);
+    let mut hasher = DefaultHasher::new();
+    hasher.write(buf);
+    hasher.finish()
+}
+
+fn patch<T: PartialEq + Encoded, K: Ord>(
     index: &mut Rows<K>,
     rows: &mut Vec<T>,
     keys: &BTreeSet<K>,
@@ -51,13 +61,21 @@ fn patch<T: PartialEq, K: Ord>(
     // Keep those slots and their incidence lists. Match at most one old
     // row per occurrence, preserving multiplicity as well as every field.
     let before = gone.len();
-    if !gone.is_empty() {
+    if !gone.is_empty() && !incoming.is_empty() {
+        let mut buf = Vec::new();
+        let mut by_hash: HashMap<u64, Vec<usize>> = HashMap::with_capacity(gone.len());
+        for &slot in &gone {
+            let hash = row_hash(&rows[slot], &mut buf);
+            by_hash.entry(hash).or_default().push(slot);
+        }
         incoming.retain(|row| {
-            let existing = owners(row).iter().filter_map(|owner| index.get(owner)).min_by_key(|slots| slots.len())
-                .and_then(|slots| slots.iter().find(|slot| gone.contains(*slot) && rows[**slot] == *row));
-            if let Some(slot) = existing {
-                gone.remove(slot);
-                return false;
+            let hash = row_hash(row, &mut buf);
+            if let Some(slots) = by_hash.get_mut(&hash) {
+                if let Some(pos) = slots.iter().position(|&slot| rows[slot] == *row) {
+                    let slot = slots.remove(pos);
+                    gone.remove(&slot);
+                    return false;
+                }
             }
             true
         });
@@ -674,5 +692,53 @@ impl Publication {
             }
             kept.coordinate_classes.insert(root, members);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_preserves_multiplicity_and_runs_linearly_on_large_single_owner_scopes() {
+        let mut index: Rows<u32> = BTreeMap::new();
+        let mut rows: Vec<u64> = Vec::new();
+        let mut work = Work::default();
+        // Seed 2,000 rows under one shared owner, including duplicate values (0 repeated twice).
+        let mut initial: Vec<u64> = vec![0, 0];
+        initial.extend(1..1_999u64);
+        let keys = BTreeSet::from([1u32]);
+        patch(&mut index, &mut rows, &keys, initial, |_| vec![1], |_, _| {}, &mut work);
+        assert_eq!(rows.len(), 2_000);
+
+        // Replace with: one surviving duplicate (0 once, so the second 0 is removed),
+        // 1,000 surviving unique values, and 2,000 brand-new values under the same owner.
+        let mut incoming: Vec<u64> = vec![0];
+        incoming.extend(1..1_001u64);
+        incoming.extend(10_000..12_000u64);
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        let mut work = Work::default();
+        patch(
+            &mut index,
+            &mut rows,
+            &keys,
+            incoming,
+            |_| vec![1],
+            |_, add| {
+                if add {
+                    added += 1;
+                } else {
+                    removed += 1;
+                }
+            },
+            &mut work,
+        );
+        assert_eq!(work.reused, 1_001, "exact 1 surviving duplicate + 1,000 unique rows reused");
+        assert_eq!(removed, 999, "1 duplicate + 998 dropped rows removed");
+        assert_eq!(added, 2_000, "2,000 brand-new rows inserted");
+        assert_eq!(rows.len(), 3_001);
+        assert_eq!(rows.iter().filter(|&&v| v == 0).count(), 1, "multiplicity must drop from 2 to 1");
+        assert_eq!(index[&1].len(), 3_001);
     }
 }

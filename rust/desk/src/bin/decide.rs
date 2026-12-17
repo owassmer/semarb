@@ -3106,9 +3106,14 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         };
         // A decide the publishers have left behind stands at the stores' newest frontier rather
         // than taking every step to it: a valuation at a trailing ledger clock judges live books
-        // by a stale one. Only between valuations, with nothing in flight, and only where the
-        // landing beats following ([`jump::Landed::beaten_by`]).
-        if submitter_idle && portfolio.searching.is_none() && asked_stores.elapsed() >= jump::ASK_EVERY {
+        // by a stale one. Only between valuations, with nothing in flight (including an in-flight
+        // catalog reply that intentionally holds `through = cut`), and only where the landing
+        // beats following ([`jump::Landed::beaten_by`]).
+        if submitter_idle
+            && portfolio.searching.is_none()
+            && !tally.meaning.awaiting_catalog()
+            && asked_stores.elapsed() >= jump::ASK_EVERY
+        {
             asked_stores = Instant::now();
             let trailing = follower.view().last_stamp().and_then(|stamp| {
                 tape::clock::now().wall_ns.checked_sub(stamp.wall_ns)
