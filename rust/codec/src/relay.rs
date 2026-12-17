@@ -16,6 +16,10 @@ use crate::DecodeError;
 
 include!(concat!(env!("OUT_DIR"), "/relay_units.rs"));
 
+pub(crate) fn declared_unit(origin: &str, channel: &str, series: &str) -> Option<UnitSpec> {
+    unit(origin, channel, series)
+}
+
 fn stated_unit(origin: &str, channel: &str, series: &str) -> Result<UnitSpec, DecodeError> {
     unit(origin, channel, series).ok_or_else(|| {
         DecodeError::new(origin, channel, format!("no declared unit for series {series:?}"))
@@ -53,14 +57,27 @@ pub const RELAY: &[u8] = b"relay";
 
 /// A value of `series` as the publisher states it, relayed on `channel`.
 pub fn spot(venue: &str, channel: &str, series: &str, value: Q, valid_at: Option<UtcInstant>) -> Result<Event, DecodeError> {
-    Ok(Event::StreamTick {
+    let unit = stated_unit(venue, channel, series)?;
+    Ok(spot_with_unit(channel, series, value, unit, valid_at))
+}
+
+/// A value of `series` relayed on `channel` with an explicit wire-stated unit (used for
+/// open-universe asset-price feeds whose series currency is stated in each payload).
+pub fn spot_with_unit(
+    channel: &str,
+    series: &str,
+    value: Q,
+    unit: UnitSpec,
+    valid_at: Option<UtcInstant>,
+) -> Event {
+    Event::StreamTick {
         party: Party::of(Scoped::of(RELAY, channel.as_bytes())),
         quantity: Quantity::of(Scoped::of(channel.as_bytes(), series.as_bytes())),
         stream_label: series.to_owned(),
         value,
-        unit: stated_unit(venue, channel, series)?,
+        unit,
         valid_at,
-    })
+    }
 }
 
 /// `venue`'s statistic of `series` relayed on `channel`, labelled by the statistic and its window.

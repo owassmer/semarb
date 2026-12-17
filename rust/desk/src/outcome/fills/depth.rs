@@ -2,7 +2,11 @@
 //! every change as potentially adverse, since the change feed does not
 //! identify the volume removed behind the touch. The survival model and
 //! measured median response horizon are predictive inputs only.
-use super::{BookIndex, Key, RoundTrips, activity::Activity, down};
+use super::{
+    BookIndex, Key, RoundTrips,
+    activity::{Activity, SeriesKey},
+    down,
+};
 use crate::outcome::sleeve::u64_to_f64;
 use exact::{
     num::{Cmp, Q},
@@ -27,6 +31,7 @@ pub(super) const UNFAVORABLE_SHIFT: f64 = 1.05;
 struct Exposure {
     events: u64,
     duration_ns: u64,
+    triggered: Option<(u64, u64)>,
     latency_ns: u64,
 }
 
@@ -46,11 +51,14 @@ impl Read {
         activity: &Activity,
         routes: &RoundTrips,
         name: &(String, Key),
+        streams: &[SeriesKey],
         now: u64,
     ) -> Self {
+        let (span, triggered) = activity.span_and_triggered(name, streams, books, now);
         Self::of(
             books.displayed(name).cloned(),
-            activity.span(name, books),
+            span,
+            triggered,
             books.observed(name),
             routes.measured(&name.0),
             now,
@@ -58,11 +66,13 @@ impl Read {
     }
 
     /// The read from its parts: the displayed ladders, the window's events and observed time,
+    /// optional trigger-conditioned post-jump exposure when a coupled series is actively triggered,
     /// the instant the book was last confirmed and the route's measured delay. The age the depletion
     /// law prices is `now` less that instant, plus the route.
     pub(super) fn of(
         levels: Option<(Ladder, Ladder)>,
         span: Option<(u64, u64)>,
+        triggered: Option<(u64, u64)>,
         observed_ns: Option<u64>,
         rtt_ns: Option<u64>,
         now: u64,
@@ -70,7 +80,7 @@ impl Read {
         let exposure = span.and_then(|(events, duration_ns)| {
             let age = now.checked_sub(observed_ns?)?;
             let latency_ns = age.checked_add(rtt_ns?)?;
-            Some(Exposure { events, duration_ns, latency_ns })
+            Some(Exposure { events, duration_ns, triggered, latency_ns })
         });
         Self { levels, exposure }
     }
@@ -90,9 +100,31 @@ impl Read {
     /// additional sequential wait `extra_ns` (used to discount warm fill priors).
     pub(super) fn delay_survival(&self, extra_ns: u64) -> Option<f64> {
         let exp = self.exposure.as_ref()?;
-        let rate = lambda_upper_bound(exp.events, exp.duration_ns);
+        let uncond = lambda_upper_bound(exp.events, exp.duration_ns);
+        let rate = match exp.triggered {
+            Some((events, duration_ns)) => uncond.max(lambda_upper_bound(events, duration_ns)),
+            None => uncond,
+        };
         Some((depth_floor(rate, extra_ns) / ADVERSE_HAIR).clamp(0.0, 1.0))
     }
+}
+
+/// Select the worst-case (highest upper-envelope depletion rate) exposure among
+/// actively triggered series for one book.
+pub(super) fn worst_triggered(
+    exposures: impl IntoIterator<Item = (u64, u64)>,
+) -> Option<(u64, u64)> {
+    let mut best: Option<((u64, u64), f64)> = None;
+    for (events, duration_ns) in exposures {
+        if duration_ns == 0 {
+            continue;
+        }
+        let rate = lambda_upper_bound(events, duration_ns);
+        if best.is_none_or(|(_, prev)| rate > prev) {
+            best = Some(((events, duration_ns), rate));
+        }
+    }
+    best.map(|(exp, _)| exp)
 }
 
 /// One selected book can support many order sizes and limits. Only the
@@ -127,7 +159,13 @@ impl Pricing {
             .as_ref()
             .ok_or("fill law: cold IOC missing latency or depletion rate")?;
         let (lower, favorable, unfavorable) = self.floors.get_or_insert_with(|| {
-            let rate = lambda_upper_bound(inputs.events, inputs.duration_ns);
+            let uncond = lambda_upper_bound(inputs.events, inputs.duration_ns);
+            let rate = match inputs.triggered {
+                Some((events, duration_ns)) => {
+                    uncond.max(lambda_upper_bound(events, duration_ns))
+                }
+                None => uncond,
+            };
             let marginal = depth_floor(rate, inputs.latency_ns);
             let lower = down(marginal);
             if !conditions || !lower.is_positive() {
@@ -174,7 +212,7 @@ fn covers(levels: &[BookLevel], buy: bool, limit: &Q, size: &Q) -> bool {
 
 /// Upper sub-gamma envelope for a fixed Poisson exposure. This does not
 /// assume observation before the first book or add any pseudo-duration.
-fn lambda_upper_bound(events: u64, duration_ns: u64) -> f64 {
+pub(super) fn lambda_upper_bound(events: u64, duration_ns: u64) -> f64 {
     let nu = u64_to_f64(events) + 1.0;
     // classified(estimated_band): sub-gamma upper tail at log(1/alpha)
     (nu + (2.0 * nu * LOG_INV_ALPHA).sqrt() + LOG_INV_ALPHA)
@@ -272,13 +310,40 @@ mod tests {
         let levels = Some((ladder.clone(), ladder));
         let observed = 1_000_000_000_000;
         let floor = |age_ns: u64| {
-            let read = Read::of(levels.clone(), Some((3, 60_000_000_000)), Some(observed), Some(13_000_000), observed + age_ns);
+            let read = Read::of(levels.clone(), Some((3, 60_000_000_000)), None, Some(observed), Some(13_000_000), observed + age_ns);
             Pricing::new(read).bounds(true, &Q::from_u64(1), &Q::from_u64(10), false).expect("a law").0
         };
         let young = floor(500_000_000);
         let old = floor(30_000_000_000);
         assert!(young.is_positive());
         assert!(old.compare(&young) == Cmp::Less, "30 s states a strictly lower floor than 0.5 s");
+    }
+
+    #[test]
+    fn triggered_post_jump_exposure_never_understates_unconditional_rate_and_tightens_floor() {
+        let level = |price: u64, qty: u64| BookLevel { price: Q::from_u64(price), qty: Q::from_u64(qty) };
+        let ladder: Ladder = Arc::from(vec![level(1, 100)]);
+        let levels = Some((ladder.clone(), ladder));
+        let observed = 1_000_000_000_000;
+        let eval = |triggered| {
+            let read = Read::of(
+                levels.clone(),
+                Some((2, 60_000_000_000)),
+                triggered,
+                Some(observed),
+                Some(25_000_000),
+                observed + 100_000_000,
+            );
+            Pricing::new(read).bounds(true, &Q::from_u64(1), &Q::from_u64(10), false).expect("a law").0
+        };
+        let calm = eval(None);
+        // Active race window: 6 book changes in 2 seconds -> much higher lambda_U^cond.
+        let raced = eval(Some((6, 2_000_000_000)));
+        // Even if conditional window observed quieter depletion than unconditional,
+        // max(uncond, cond) never weakens the unconditional floor.
+        let quieter = eval(Some((0, 600_000_000_000)));
+        assert!(raced.compare(&calm) == Cmp::Less);
+        assert!(quieter == calm);
     }
 
     #[test]

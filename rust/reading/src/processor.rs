@@ -189,6 +189,63 @@ impl Processor {
         self.prepare(original, relation, "[R]", ["head", "tail"])
     }
 
+    /// Prepare a zero-decode classification partition:
+    /// `( [P] <task>[: <prompt>] [DESCRIPTION] <label>: <desc> ... ( [L] <label> ... ) ) [SEP_TEXT] <text>`.
+    pub fn classification(
+        &self,
+        original: &str,
+        task: &str,
+        prompt: Option<&str>,
+        options: &[(&str, Option<&str>)],
+    ) -> Result<Prepared, Error> {
+        if task.trim().is_empty() {
+            return Err(Error::Labels("a classification task has no name".to_owned()));
+        }
+        if options.is_empty() {
+            return Err(Error::Labels("a classification partition has no options".to_owned()));
+        }
+        let mut ids = Vec::new();
+        self.add(&mut ids, "(")?;
+        let parent = ids.len();
+        self.add(&mut ids, "[P]")?;
+        match prompt.filter(|p| !p.trim().is_empty()) {
+            Some(p) => self.add(&mut ids, &format!("{task}: {p}"))?,
+            None => self.add(&mut ids, task)?,
+        }
+        for &(label, desc) in options {
+            if label.trim().is_empty() {
+                return Err(Error::Labels("a classification option has no name".to_owned()));
+            }
+            if let Some(d) = desc.filter(|d| !d.trim().is_empty()) {
+                self.add(&mut ids, "[DESCRIPTION]")?;
+                self.add(&mut ids, &format!("{label}: {d}"))?;
+            }
+        }
+        self.add(&mut ids, "(")?;
+        let mut labels = Vec::with_capacity(options.len());
+        for &(label, _) in options {
+            labels.push(Label {
+                name: label.to_owned(),
+                token: ids.len(),
+            });
+            self.add(&mut ids, "[L]")?;
+            self.add(&mut ids, label)?;
+        }
+        for value in [")", ")", "[SEP_TEXT]"] {
+            self.add(&mut ids, value)?;
+        }
+        let words = self.append_text(&mut ids, original)?;
+        if ids.len() > MAX_LEN {
+            return Err(Error::Length { tokens: ids.len() });
+        }
+        Ok(Prepared {
+            ids,
+            words,
+            parent,
+            labels,
+        })
+    }
+
     fn prepare<'a>(
         &self,
         original: &str,
@@ -214,7 +271,19 @@ impl Processor {
         for value in [")", ")", "[SEP_TEXT]"] {
             self.add(&mut ids, value)?;
         }
+        let words = self.append_text(&mut ids, original)?;
+        if ids.len() > MAX_LEN {
+            return Err(Error::Length { tokens: ids.len() });
+        }
+        Ok(Prepared {
+            ids,
+            words,
+            parent,
+            labels: prompt,
+        })
+    }
 
+    fn append_text(&self, ids: &mut Vec<u32>, original: &str) -> Result<Vec<Word>, Error> {
         let text = if matches!(original.chars().next_back(), Some('.' | '!' | '?')) {
             Cow::Borrowed(original)
         } else {
@@ -237,18 +306,10 @@ impl Processor {
                 bytes: bytes_at..(bytes_at + length).min(original.len()),
                 token: ids.len(),
             });
-            self.add(&mut ids, &next[..length].to_lowercase())?;
+            self.add(ids, &next[..length].to_lowercase())?;
             bytes_at += length;
         }
-        if ids.len() > MAX_LEN {
-            return Err(Error::Length { tokens: ids.len() });
-        }
-        Ok(Prepared {
-            ids,
-            words,
-            parent,
-            labels: prompt,
-        })
+        Ok(words)
     }
 }
 

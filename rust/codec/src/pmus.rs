@@ -35,6 +35,7 @@ fn listing(slug: &str) -> Agreement {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reader {
     Activities,
+    AssetPrices,
     Book,
     Orders,
     Positions,
@@ -46,6 +47,7 @@ impl Reader {
     pub fn named(name: &str) -> Option<Self> {
         Some(match name {
             "activities" => Self::Activities,
+            "asset_prices" => Self::AssetPrices,
             "book" => Self::Book,
             "orders" => Self::Orders,
             "positions" => Self::Positions,
@@ -58,6 +60,7 @@ impl Reader {
     pub fn name(self) -> &'static str {
         match self {
             Self::Activities => "activities",
+            Self::AssetPrices => "asset_prices",
             Self::Book => "book",
             Self::Orders => "orders",
             Self::Positions => "positions",
@@ -87,12 +90,124 @@ pub fn read(
         .map_err(|err| DecodeError::new(ORIGIN, channel, format!("json: {err}")))?;
     match reader {
         Reader::Activities => decode_activities(channel, account, &val),
+        Reader::AssetPrices => decode_asset_prices(channel, &val),
         Reader::Book => decode_rest_book(channel, stream_id, &val),
         Reader::Orders => decode_orders(channel, account, &val),
         Reader::Positions => decode_positions(channel, account, &val),
         Reader::Rfqs => decode_rfqs(channel, &val),
         Reader::WsPrivate => decode_ws_private(channel, account, stream_id, payload, &val),
     }
+}
+
+/// Decode Polymarket US `GET /v1/asset-prices/history` (`ASSET_PRICE_BUCKET_1S`) replies into
+/// relayed publisher [`Event::StreamTick`]s.
+///
+/// Open-universe across asset classes: strips `"ASSET_CLASS_"` dynamically without a closed Rust
+/// enumeration, maps documented Chainlink aliases where declared in `relays`, derives unit
+/// directly from the wire `currency` field (`""` -> index points `Dimension::Ratio`, ISO code ->
+/// `Dimension::Asset`) while checking consistency against any declared alias unit, and drops
+/// `tickCount == 0` gap-filled carry-forwards explicitly.
+fn decode_asset_prices(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    let Some(series_list) = val.get("series").and_then(Value::as_array) else {
+        return Err(DecodeError::new(ORIGIN, channel, "missing series array"));
+    };
+    let mut events = Vec::new();
+    for entry in series_list {
+        let asset = entry
+            .get("asset")
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "series missing asset"))?;
+        let asset_class = asset
+            .get("assetClass")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "series asset missing assetClass"))?;
+        let symbol = asset
+            .get("symbol")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "series asset missing symbol"))?;
+        const PREFIX: &[u8] = b"ASSET_CLASS_";
+        let ac_bytes = asset_class.as_bytes();
+        let class_prefix = if ac_bytes.len() > PREFIX.len() && &ac_bytes[..PREFIX.len()] == PREFIX {
+            asset_class[PREFIX.len()..].to_ascii_lowercase()
+        } else {
+            return Err(DecodeError::new(
+                ORIGIN,
+                channel,
+                format!("malformed assetClass {asset_class:?}"),
+            ));
+        };
+        let canonical = format!("{class_prefix}:{symbol}");
+        let currency = entry
+            .get("currency")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "series missing currency"))?;
+        let wire_unit = if currency.is_empty() {
+            exact::unit::UnitSpec::of(
+                exact::unit::Dimension::Ratio,
+                exact::unit::Denominator::One,
+                exact::num::PosQ::one(),
+            )
+        } else {
+            exact::unit::UnitSpec::of(
+                exact::unit::Dimension::Asset {
+                    asset: crate::num::asset(currency),
+                },
+                exact::unit::Denominator::One,
+                exact::num::PosQ::one(),
+            )
+        };
+        let (stream_id, unit) = match crate::relay::stream_of(ORIGIN, channel, &canonical) {
+            Some(aliased) => {
+                if let Some(declared) = crate::relay::declared_unit(ORIGIN, channel, aliased) {
+                    if declared != wire_unit {
+                        return Err(DecodeError::new(
+                            ORIGIN,
+                            channel,
+                            format!(
+                                "series {canonical} wire currency {currency:?} conflicts with declared unit"
+                            ),
+                        ));
+                    }
+                    (aliased, declared)
+                } else {
+                    (aliased, wire_unit)
+                }
+            }
+            None => (canonical.as_str(), wire_unit),
+        };
+        let Some(candles) = entry.get("candles").and_then(Value::as_array) else {
+            return Err(DecodeError::new(ORIGIN, channel, "series missing candles array"));
+        };
+        for candle in candles {
+            let tick_count = candle
+                .get("tickCount")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "candle missing tickCount"))?;
+            if tick_count == 0 {
+                continue;
+            }
+            let ts_s = candle
+                .get("timestamp")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "candle missing unix timestamp"))?;
+            // classified(wire_fact): nanoseconds in a second
+            let wall_ns = ts_s.checked_mul(1_000_000_000).ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "candle timestamp overflow")
+            })?;
+            let close_val = candle
+                .get("close")
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "candle missing close"))?;
+            let close = parse_q_value(ORIGIN, channel, "candle.close", close_val)?;
+            events.push(crate::relay::spot_with_unit(
+                channel,
+                stream_id,
+                close,
+                unit.clone(),
+                Some(view::terms::utc_from_wall_ns(wall_ns)),
+            ));
+        }
+    }
+    Ok(events)
 }
 
 fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
@@ -1796,5 +1911,81 @@ mod tests {
             panic!("must refuse unknown rfqEvent");
         };
         assert_eq!(err.detail.split_once(':').map(|(head, _)| head), Some("unhandled PMUS rfqEvent"));
+    }
+
+    #[test]
+    fn decodes_pmus_asset_prices_drops_zero_tick_gap_fills_and_relays_open_universe_units() {
+        let payload = br#"{
+          "series": [
+            {
+              "asset": {"assetClass": "ASSET_CLASS_COMMODITY", "symbol": "gold"},
+              "currency": "USD",
+              "bucket": "ASSET_PRICE_BUCKET_1S",
+              "from": 1797464695,
+              "to": 1797464697,
+              "candles": [
+                {"timestamp": 1797464695, "open": "3664.72", "high": "3664.72", "low": "3664.72", "close": "3664.72", "tickCount": 1},
+                {"timestamp": 1797464696, "open": "3664.72", "high": "3664.72", "low": "3664.72", "close": "3664.72", "tickCount": 0}
+              ]
+            },
+            {
+              "asset": {"assetClass": "ASSET_CLASS_EQUITY", "symbol": "usa500"},
+              "currency": "",
+              "bucket": "ASSET_PRICE_BUCKET_1S",
+              "from": 1797464695,
+              "to": 1797464697,
+              "candles": [
+                {"timestamp": 1797464695, "open": "6969.13", "high": "6969.13", "low": "6969.13", "close": "6969.13", "tickCount": 0},
+                {"timestamp": 1797464696, "open": "6969.50", "high": "6969.50", "low": "6969.50", "close": "6969.50", "tickCount": 1}
+              ]
+            },
+            {
+              "asset": {"assetClass": "ASSET_CLASS_FX", "symbol": "eurusd"},
+              "currency": "USD",
+              "bucket": "ASSET_PRICE_BUCKET_1S",
+              "from": 1797464696,
+              "to": 1797464697,
+              "candles": [
+                {"timestamp": 1797464696, "open": "1.06784", "high": "1.06784", "low": "1.06784", "close": "1.06784", "tickCount": 1}
+              ]
+            }
+          ]
+        }"#;
+        let evs = crate::declared_frame("polymarket-us", "rest/asset_prices", "", 1, payload)
+            .expect("decode asset_prices");
+        assert_eq!(evs.len(), 3, "tickCount == 0 gap-filled bars must be dropped; unseen FX class must decode");
+        let Event::StreamTick { party, quantity, value, unit, valid_at, .. } = &evs[0] else {
+            panic!("expected gold StreamTick");
+        };
+        assert_eq!(party.id().registry(), b"publisher");
+        assert_eq!(party.id().code(), b"chainlink");
+        assert_eq!(quantity.id().registry(), b"chainlink");
+        assert_eq!(quantity.id().code(), b"commodity:gold");
+        assert!(matches!(unit.numerator(), exact::unit::Dimension::Asset { asset } if asset.id().code() == b"USD"));
+        assert!(*valid_at == Some(view::terms::utc_from_wall_ns(1_797_464_695_000_000_000)));
+        assert!(
+            *value
+                == exact::num::Q::from_u64(366_472).over(
+                    exact::num::Sign::Pos,
+                    &exact::num::PosQ::whole(exact::num::PosMag::from_u64(100).unwrap()),
+                )
+        );
+        let Event::StreamTick { party, quantity, unit, valid_at, .. } = &evs[1] else {
+            panic!("expected usa500 StreamTick");
+        };
+        assert_eq!(party.id().code(), b"chainlink");
+        assert_eq!(quantity.id().code(), b"US500/USD-Streams-RegularHoursEquityPrice");
+        assert!(matches!(unit.numerator(), exact::unit::Dimension::Ratio));
+        assert!(*valid_at == Some(view::terms::utc_from_wall_ns(1_797_464_696_000_000_000)));
+        let Event::StreamTick { party, quantity, unit, .. } = &evs[2] else {
+            panic!("expected unseen future FX asset class to decode cleanly");
+        };
+        assert_eq!(party.id().code(), b"chainlink");
+        assert_eq!(quantity.id().code(), b"fx:eurusd");
+        assert!(matches!(unit.numerator(), exact::unit::Dimension::Asset { asset } if asset.id().code() == b"USD"));
+        // Adversarial: non-empty currency on an aliased index-point equity stream conflicts with its
+        // declared unit and is refused explicitly.
+        let bad_eq = br#"{"series":[{"asset":{"assetClass":"ASSET_CLASS_EQUITY","symbol":"usa500"},"currency":"USD","candles":[]}]}"#;
+        assert!(crate::declared_frame("polymarket-us", "rest/asset_prices", "", 1, bad_eq).is_err());
     }
 }

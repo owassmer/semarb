@@ -32,6 +32,7 @@ pub struct ForecastDelta {
     pub changed: Incidence,
     pub withdrawn: BTreeSet<Claim>,
     incidence: Arc<Incidence>,
+    guards: Arc<Dependencies>,
 }
 
 impl ForecastDelta {
@@ -52,6 +53,35 @@ impl ForecastDelta {
     /// Full reset after a skipped publication. Flags denote present inputs.
     pub fn incidence(&self) -> &BTreeMap<Claim, ForecastOutput> {
         &self.incidence
+    }
+
+    /// Publisher streams referenced by `claim`'s forecast guards or joint/trigger segments.
+    pub(crate) fn streams_for(&self, claim: &Claim) -> Vec<(Key, Key)> {
+        let mut out = Vec::new();
+        if let Some(guards) = self.guards.get(claim) {
+            for guard in guards {
+                if let view::GuardSource::Stream { party, quantity } = &guard.source {
+                    out.push((view::scoped_key(party.id()), view::scoped_key(quantity.id())));
+                }
+            }
+        }
+        if let Some(output) = self.incidence.get(claim) {
+            for seg in output.laws.keys() {
+                let series = match seg {
+                    SegmentId::Joint(series, _) | SegmentId::Triggers(series) => series,
+                    SegmentId::Marginal(_) | SegmentId::Transport(_) | SegmentId::Projection(_) => {
+                        continue
+                    }
+                };
+                out.push((
+                    series.publisher.clone(),
+                    (series.publisher.1.clone(), series.id.clone()),
+                ));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 }
 
@@ -406,6 +436,7 @@ impl Publisher {
             replacements,
             removed,
             incidence: self.incidence.clone(),
+            guards: self.guards.clone(),
             segments: self.segments.clone(),
             law_count: self.law_count,
         };

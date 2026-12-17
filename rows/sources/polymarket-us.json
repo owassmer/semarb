@@ -4,6 +4,7 @@
   "readers": {
     "rest/balances": "polymarket-us.balances",
     "rest/activities": "polymarket-us.activities",
+    "rest/asset_prices": "polymarket-us.asset_prices",
     "rest/events": "polymarket-us.events_or_markets",
     "rest/events_open": "polymarket-us.events_or_markets",
     "rest/events_spreads": "polymarket-us.events_or_markets",
@@ -25,6 +26,7 @@
     "frames": {
       "rest/balances": "custody",
       "rest/activities": "custody",
+      "rest/asset_prices": ["market", "catalog"],
       "rest/events": "catalog",
       "rest/events_open": "catalog",
       "rest/events_spreads": "catalog",
@@ -55,6 +57,7 @@
   },
   "public": {
     "frames": [
+      "rest/asset_prices",
       "rest/events_closed",
       "rest/events_open",
       "rest/events_spreads",
@@ -79,6 +82,41 @@
           ]
         }
       }
+    }
+  },
+  "relays": {
+    "rest/asset_prices": {
+      "publisher": "chainlink",
+      "aliases": {
+        "equity:usa500": "US500/USD-Streams-RegularHoursEquityPrice",
+        "equity:usa100": "US100/USD-Streams-RegularHoursEquityPrice",
+        "equity:usa30": "US30/USD-Streams-RegularHoursEquityPrice",
+        "equity:japan225": "225.JP/JPY-Streams-JP-EquityPrice"
+      },
+      "unit": {
+        "series": {
+          "US500/USD-Streams-RegularHoursEquityPrice": {"ratio": "1"},
+          "US100/USD-Streams-RegularHoursEquityPrice": {"ratio": "1"},
+          "US30/USD-Streams-RegularHoursEquityPrice": {"ratio": "1"},
+          "225.JP/JPY-Streams-JP-EquityPrice": {"ratio": "1"}
+        }
+      },
+      "provenance": [
+        {
+          "doc_key": "pmus_asset_prices_api",
+          "sha256": "4b8d657f995b368d6a062845b634f0c2042d1aae8f783c0a22d8e8281fca48be",
+          "file": "sources/4b8d657f995b368d6a062845b634f0c2042d1aae8f783c0a22d8e8281fca48be.md",
+          "from": "| USA500 | `equity:usa500` | Chainlink `US500/USD-Streams-RegularHoursEquityPrice` index price stream (regular session) | 2 |",
+          "through": "| JAPAN225 | `equity:japan225` | Chainlink `225.JP/JPY-Streams-JP-EquityPrice` index price stream (Tokyo Stock Exchange hours) | 2 |"
+        },
+        {
+          "doc_key": "pmus_asset_prices_api",
+          "sha256": "4b8d657f995b368d6a062845b634f0c2042d1aae8f783c0a22d8e8281fca48be",
+          "file": "sources/4b8d657f995b368d6a062845b634f0c2042d1aae8f783c0a22d8e8281fca48be.md",
+          "from": "Equity index prices are in **index points**, not in a currency.",
+          "through": "Show the values as plain numbers and never label them USD or JPY."
+        }
+      ]
     }
   },
   "venue": "polymarket-us",
@@ -107,6 +145,7 @@
         {"at": "$.bestBidQuote.currency", "states": "quote_currency", "as": "asset", "reduce": "one"},
         {"at": "$.marketSides[*].quote.currency", "states": "quote_currency", "as": "asset", "reduce": "one"},
         {"at": "$.assetPriceTerms.marketType", "states": "asset_price_market_type", "as": {"quantity": "polymarket-us asset_price_market_type"}},
+        {"at": "$.assetPriceTerms.asset", "states": "asset_price_key", "as": {"asset_key": {"registry": "polymarket-us asset_price_key", "prefix": "assetClass", "strip": "ASSET_CLASS_", "value": "symbol", "separator": ":"}}},
         {"at": "$.assetPriceTerms.asset.symbol", "states": "asset_symbol", "as": {"quantity": "polymarket-us asset_symbol"}},
         {"at": "$.assetPriceTerms.asset.assetClass", "states": "asset_class", "as": {"quantity": "polymarket-us asset_class"}},
         {"at": "$.assetPriceTerms.indexSymbol", "states": "index_symbol", "as": {"quantity": "polymarket-us index_symbol"}},
@@ -1060,6 +1099,75 @@
           "above": "1",
           "above_slope": "0",
           "determination": ["0", "1"]
+        }
+      }
+    },
+    {
+      "id": "pmus.commodity_up_down",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {"doc_key": "pmus_collateral_and_margin", "sha256": "a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a", "file": "sources/a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a.md", "from": "Winners receive", "through": "per contract**"},
+        {"doc_key": "pmus_stream_mktdata", "sha256": "e44cc8582b29f8bc18ac34b7ac3c3a905cf988a4d4f49ceee684d276dda98c09", "file": "sources/e44cc8582b29f8bc18ac34b7ac3c3a905cf988a4d4f49ceee684d276dda98c09.md", "from": "An instrument moves to this state when its Expiration Date/Time is reached.", "through": "no new orders can be entered."},
+        {"doc_key": "pmus_markets_api_overview", "sha256": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c", "file": "sources/e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c.md", "from": "On UP\\_DOWN markets the long side (`Yes`) pays when the close value is at or above `priceToBeat`.", "through": "single Chainlink spot values at `windowStart` and `windowEnd`, not 60-second averages"},
+        {"doc_key": "pmus_asset_prices_api", "sha256": "4b8d657f995b368d6a062845b634f0c2042d1aae8f783c0a22d8e8281fca48be", "file": "sources/4b8d657f995b368d6a062845b634f0c2042d1aae8f783c0a22d8e8281fca48be.md", "from": "A gold or silver Up/Down market's `priceToBeat` is a single spot value", "through": "then round it half up to the market's `priceDecimals`."}
+      ],
+      "why": "Every automated commodity Up/Down market settles on its Chainlink single value at windowEnd (verified 26/26 at candle timestamp T), rounded half up to priceDecimals; equality with stamped priceToBeat settles Up.",
+      "scope": {
+        "role": null,
+        "when": [
+          {"term": "asset_class", "in": ["ASSET_CLASS_COMMODITY"]},
+          {"term": "asset_price_market_type", "in": ["ASSET_PRICE_MARKET_TYPE_UP_DOWN"]},
+          {"term": "opening_stamped", "in": ["true"]},
+          {"term": "automated_asset_market", "in": ["true"]}
+        ]
+      },
+      "rule": {
+        "kind": "contract_spec",
+        "is_binary": true,
+        "full_payout": "1",
+        "contract_size": "1",
+        "short_unbounded": false,
+        "admits_sell": true,
+        "settlement_currency": "USD",
+        "trading_close": [
+          {"field": "end_date", "when": [{"term": "schedule_basis", "in": ["expiration"]}]},
+          {"field": "window_end", "when": [{"term": "schedule_basis", "in": ["asset_window"]}]}
+        ],
+        "measured": {
+          "observation": {
+            "source": {
+              "publisher": "chainlink",
+              "series": {"from_listing": "asset_price_key"},
+              "provenance": [
+                {"doc_key": "pmus_asset_prices_api", "sha256": "4b8d657f995b368d6a062845b634f0c2042d1aae8f783c0a22d8e8281fca48be", "file": "sources/4b8d657f995b368d6a062845b634f0c2042d1aae8f783c0a22d8e8281fca48be.md", "from": "`assetPriceTerms.asset` on a crypto, commodity or equity index market is the `assets` value to chart against.", "through": "`assetPriceTerms.asset` on a crypto, commodity or equity index market is the `assets` value to chart against."}
+              ]
+            },
+            "operators": [
+              {
+                "op": "value_at",
+                "params": {"at": {"from_listing": "window_end"}},
+                "provenance": [
+                  {"doc_key": "pmus_asset_prices_api", "sha256": "4b8d657f995b368d6a062845b634f0c2042d1aae8f783c0a22d8e8281fca48be", "file": "sources/4b8d657f995b368d6a062845b634f0c2042d1aae8f783c0a22d8e8281fca48be.md", "from": "A gold or silver Up/Down market's `priceToBeat` is a single spot value", "through": "Its `settlementPrice` is the value for `windowEnd`."}
+                ]
+              },
+              {
+                "op": "round",
+                "params": {"places": {"from_listing": "price_decimals"}, "mode": {"name": "half_up"}},
+                "provenance": [
+                  {"doc_key": "pmus_markets_api_overview", "sha256": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c", "file": "sources/e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c.md", "from": "| `assetPriceTerms.priceDecimals`", "through": "|"}
+                ]
+              }
+            ]
+          },
+          "threshold": {"from_listing": "price_to_beat"},
+          "domain": "rational",
+          "scale": "1",
+          "below_slope": "0",
+          "below": "0",
+          "at": "1",
+          "above": "1",
+          "above_slope": "0"
         }
       }
     },
@@ -2686,6 +2794,39 @@
             "extract_governing_urls": true,
             "dedup_unchanged": true,
             "states_whole_set": "open listing"
+          },
+          {
+            "channel": "rest/asset_prices",
+            "path": "/v1/asset-prices/history?to=0&bucket=ASSET_PRICE_BUCKET_1S",
+            "host_kind": "public",
+            "require_auth": false,
+            "auth_only": false,
+            "priority": "live_discovery",
+            "pagination": { "kind": "single" },
+            "key_query": {
+              "parameter": "assets",
+              "batch_size": 10,
+              "repeat_parameter": true,
+              "inputs": [
+                {
+                  "channel": "rest/events_open",
+                  "array": "events",
+                  "pair": {
+                    "nested_array": "markets",
+                    "object_path": ["assetPriceTerms", "asset"],
+                    "prefix_field": "assetClass",
+                    "strip_prefix": "ASSET_CLASS_",
+                    "value_field": "symbol",
+                    "separator": ":",
+                    "exclude_prefixes": ["crypto"]
+                  }
+                }
+              ]
+            },
+            "time_window": { "parameter": "from", "lookback_s": 30, "initial_lookback_s": 3600 },
+            "every_n_cycles": 1,
+            "phase_offset": 0,
+            "dedup_unchanged": true
           },
           {
             "channel": "rest/activities",

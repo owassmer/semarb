@@ -53,6 +53,6 @@ pub use terms::{
     GoverningRootKind, GoverningRootSpec, NtpServerSpec, OrderEndpointConfig, OrderEndpointRule, OrderFeeFoldSpec, QuoteForm,
     OrderTransport, PaginationSpec, PostingFormulaSpec, RateQuotaSpec, RateSource, RebateSpec,
     RebateTiming, ResolvedVenueTerms, RestEndpointSpec, RestHostKind, SharedBookMirrorRule,
-    SymbolExtractSpec, TermCitation, TermCondition, TermRole, TermScope, VenueTermRecord,
-    VenueTermRule, WsAuthMode, WsNumbered, WsStreamSpec, WsSubscribe,
+    SymbolExtractSpec, TermCitation, TermCondition, TermRole, TermScope, TimeWindowQuery,
+    VenueTermRecord, VenueTermRule, WsAuthMode, WsNumbered, WsStreamSpec, WsSubscribe,
 };

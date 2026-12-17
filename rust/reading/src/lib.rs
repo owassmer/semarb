@@ -22,6 +22,8 @@ pub mod attachment;
 #[cfg(feature = "encoder")]
 pub mod boundary;
 pub mod calendar;
+#[cfg(feature = "encoder")]
+pub mod classify;
 pub mod combination;
 pub mod corpus;
 #[cfg(feature = "encoder")]

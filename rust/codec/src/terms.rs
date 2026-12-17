@@ -2643,15 +2643,22 @@ fn parse_feed_manifest(
                     usize::try_from(query["batch_size"].as_u64().ok_or_else(invalid)?)
                         .map_err(|_| invalid())?,
                 ).map_err(|_| invalid())?;
+                let repeat_parameter = match query.get("repeat_parameter") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(flag)) => *flag,
+                    Some(_) => return Err(invalid()),
+                };
                 let item_path = matches!(pagination, PaginationSpec::Single)
+                    && !repeat_parameter
                     && batch_size.get() == 1
                     && path.rsplit_once('/').is_some_and(|(_, segment)| segment == format!("{{{parameter}}}"));
+                let repeat_single = matches!(pagination, PaginationSpec::Single) && repeat_parameter;
                 let page_query = matches!(pagination, PaginationSpec::Cursor {
                     stamp_complete: false, full_walk_once: false, ..
                 });
                 if parameter.is_empty() || !parameter.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
                     || require_auth || extract_wallet_uuids || extract_symbols.is_some()
-                    || !(item_path || page_query)
+                    || !(item_path || repeat_single || page_query)
                 {
                     return Err(invalid());
                 }
@@ -2659,23 +2666,67 @@ fn parse_feed_manifest(
                 for input in query["inputs"].as_array().ok_or_else(invalid)? {
                     let source = input["channel"].as_str().ok_or_else(invalid)?;
                     let array = input["array"].as_str().ok_or_else(invalid)?;
-                    let fields = parse_str_array(origin, "fields", input.get("fields"))?;
-                    if !rest_endpoints.iter().any(|p| {
+                    let fields = match input.get("fields") {
+                        None | Some(Value::Null) => Vec::new(),
+                        Some(v) => parse_str_array(origin, "fields", Some(v))?,
+                    };
+                    let pair = match input.get("pair") {
+                        None | Some(Value::Null) => None,
+                        Some(p) => {
+                            let nested_array = match p.get("nested_array") {
+                                None | Some(Value::Null) => None,
+                                Some(v) => {
+                                    let s = v.as_str().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+                                    Some(s.to_owned())
+                                }
+                            };
+                            let object_path = parse_str_array(origin, "object_path", p.get("object_path"))?;
+                            let prefix_field = p["prefix_field"].as_str().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+                            let strip_prefix = p["strip_prefix"].as_str().ok_or_else(invalid)?;
+                            let value_field = p["value_field"].as_str().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+                            let separator = p["separator"].as_str().ok_or_else(invalid)?;
+                            let exclude_prefixes = match p.get("exclude_prefixes") {
+                                None | Some(Value::Null) => Vec::new(),
+                                Some(v) => parse_str_array(origin, "exclude_prefixes", Some(v))?,
+                            };
+                            if object_path.is_empty() || object_path.iter().any(String::is_empty) {
+                                return Err(invalid());
+                            }
+                            Some(view::terms::KeyPair {
+                                nested_array,
+                                object_path,
+                                prefix_field: prefix_field.to_owned(),
+                                strip_prefix: strip_prefix.to_owned(),
+                                value_field: value_field.to_owned(),
+                                separator: separator.to_owned(),
+                                exclude_prefixes,
+                            })
+                        }
+                    };
+                    let has_source = rest_endpoints.iter().any(|p| {
                         p.channel == source
+                            && p.every_n_cycles > 0
                             && ((every_n_cycles.is_multiple_of(p.every_n_cycles)
                                 && phase_offset % p.every_n_cycles
                                     == p.phase_offset % p.every_n_cycles)
-                                || (p.every_n_cycles.is_multiple_of(every_n_cycles)
+                                || (every_n_cycles > 0
+                                    && p.every_n_cycles.is_multiple_of(every_n_cycles)
                                     && p.phase_offset % every_n_cycles
                                         == phase_offset % every_n_cycles))
-                    })
+                    });
+                    if !has_source
                         || array.is_empty()
-                        || fields.is_empty()
+                        || (fields.is_empty() && pair.is_none())
                         || fields.iter().any(String::is_empty)
                     {
                         return Err(invalid());
                     }
-                    inputs.push(view::terms::KeyRows { channel: source.to_owned(), array: array.to_owned(), fields });
+                    inputs.push(view::terms::KeyRows {
+                        channel: source.to_owned(),
+                        array: array.to_owned(),
+                        fields,
+                        pair,
+                    });
                 }
                 let lifecycle = if let Some(source) = query.get("lifecycle") {
                     use view::terms::LifecycleQuery;
@@ -2715,11 +2766,54 @@ fn parse_feed_manifest(
                 Some(view::terms::KeyQuery {
                     parameter: parameter.to_owned(),
                     batch_size,
+                    repeat_parameter,
                     inputs,
                     lifecycle,
                 })
             } else {
                 None
+            };
+            let time_window = match ep.get("time_window") {
+                None | Some(Value::Null) => None,
+                Some(tw) => {
+                    let parameter = tw
+                        .get("parameter")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty() && s.trim() == *s)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "time_window parameter must be a non-empty query key",
+                            )
+                        })?;
+                    let lookback_s = tw
+                        .get("lookback_s")
+                        .and_then(Value::as_u64)
+                        .filter(|&v| v > 0)
+                        .ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "time_window lookback_s must be > 0",
+                            )
+                        })?;
+                    let initial_lookback_s = match tw.get("initial_lookback_s") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(v.as_u64().filter(|&n| n > 0).ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "time_window initial_lookback_s must be > 0",
+                            )
+                        })?),
+                    };
+                    Some(view::TimeWindowQuery {
+                        parameter: parameter.to_owned(),
+                        lookback_s,
+                        initial_lookback_s,
+                    })
+                }
             };
             let enabled = match ep.get("enabled") {
                 None => true,
@@ -2737,6 +2831,7 @@ fn parse_feed_manifest(
                 channel,
                 path,
                 key_query,
+                time_window,
                 host_kind,
                 require_auth,
                 auth_only,

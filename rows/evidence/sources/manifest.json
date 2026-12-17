@@ -7727,6 +7727,18 @@
       "http_or_ftp_status": 200,
       "content_type": "application/pdf",
       "bytes": 71798
+    },
+    {
+      "doc_key": "pmus_asset_prices_api",
+      "sha256": "4b8d657f995b368d6a062845b634f0c2042d1aae8f783c0a22d8e8281fca48be",
+      "file": "4b8d657f995b368d6a062845b634f0c2042d1aae8f783c0a22d8e8281fca48be.md",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US / QCX",
+      "url": "https://docs.polymarket.us/api-reference/asset-prices/overview.md",
+      "fetched_utc": "2026-12-16T23:40:00+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 13402
     }
   ]
 }

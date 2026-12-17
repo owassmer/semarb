@@ -43,10 +43,19 @@ pub struct DocumentSpan {
     pub text: Arc<str>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentClassification {
+    pub document: [u8; 32],
+    pub model: [u8; 32],
+    pub task: String,
+    pub options: Vec<(String, u32)>,
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct DocumentProposals {
     pub spans: Vec<DocumentSpan>,
     pub links: Vec<DocumentEvidence>,
+    pub classifications: Vec<DocumentClassification>,
     pub candidates: super::observed::Candidates,
 }
 
@@ -59,6 +68,10 @@ pub(super) struct Index {
     roles: Vec<[String; 3]>,
     shards: BTreeMap<String, Value>,
     pub(super) bound: BTreeMap<[u8; 32], Arc<DocumentProposals>>,
+    partition_model: Option<[u8; 32]>,
+    partitions: Vec<(String, Vec<String>)>,
+    partition_shards: BTreeMap<String, Value>,
+    pub(super) inline_bound: BTreeMap<[u8; 32], Arc<DocumentProposals>>,
     pub(super) work: Work,
     pub(super) missing: Arc<std::collections::BTreeSet<[u8; 32]>>,
     pub(super) abstained: usize,
@@ -148,6 +161,77 @@ impl Index {
         }
         if index.roles.is_empty() || index.shards.is_empty() {
             return Err("empty native document index".into());
+        }
+        if !data["partitions"].is_null() {
+            let bundle_expected = hash(&data["partitions"])?;
+            let bundle_bytes = file(&root.join(bundle_expected))?;
+            if hex(&digest(&bundle_bytes)) != bundle_expected {
+                return Err("native partitions bundle digest".into());
+            }
+            let part = parse(&bundle_bytes)?;
+            if part["format"] != "native-partitions-v1" {
+                return Err("unknown native partitions format".into());
+            }
+            let schema_items = part["schema"]
+                .as_array()
+                .ok_or("missing native partition schema")?;
+            if schema_items.is_empty() {
+                return Err("empty native partition schema".into());
+            }
+            let mut partitions = Vec::with_capacity(schema_items.len());
+            for item in schema_items {
+                let task = role(item, "task")?;
+                if partitions.iter().any(|(existing, _): &(String, Vec<String>)| existing == &task) {
+                    return Err("duplicate native partition task".into());
+                }
+                let raw_opts = item["options"]
+                    .as_array()
+                    .ok_or("missing native partition options")?;
+                let mut opts = Vec::with_capacity(raw_opts.len());
+                for raw in raw_opts {
+                    let opt = raw
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .ok_or("invalid native partition option")?;
+                    if opts.contains(&opt) {
+                        return Err("duplicate native partition option".into());
+                    }
+                    opts.push(opt);
+                }
+                // classified(wire_fact): a canonical partition requires at least two disjoint options
+                const MIN_PARTITION_OPTIONS: usize = 2;
+                if opts.len() < MIN_PARTITION_OPTIONS {
+                    return Err("native partition requires at least two options".into());
+                }
+                partitions.push((task, opts));
+            }
+            let part_info = serde_json::json!({
+                "config": reader["config"],
+                "schema": part["schema"],
+                "symmetrized": true,
+                "tokenizer": reader["tokenizer"],
+                "weights": reader["weights"],
+            });
+            let part_model =
+                digest(&serde_json::to_vec(&part_info).map_err(|e| e.to_string())?);
+            if hash(&part["model"])? != hex(&part_model) {
+                return Err("native partition model digest mismatch".into());
+            }
+            let raw_shards = part["shards"]
+                .as_object()
+                .ok_or("missing native partition shards")?;
+            for (key, shard) in raw_shards {
+                if hash(&serde_json::Value::String(key.clone())).is_err() {
+                    return Err(format!("invalid native partition source digest {key}"));
+                }
+                if hash(&shard["layer"])? != key {
+                    return Err(format!("native partition layer mismatch for {key}"));
+                }
+                index.partition_shards.insert(key.clone(), shard.clone());
+            }
+            index.partition_model = Some(part_model);
+            index.partitions = partitions;
         }
         // A witness is pinned by its digest, as a shard is; the manifest's digest pins both.
         if !data["witness"].is_null() {
@@ -286,20 +370,109 @@ impl Index {
             Arc::new(DocumentProposals {
                 spans,
                 links: evidence,
+                classifications: Vec::new(),
                 candidates,
             }),
         );
         Ok(())
     }
+
+    /// Verify and bind an inline text's pinned zero-decode partition shard, when present in the
+    /// edition manifest. Absence is not an error and never marks an external document missing.
+    pub(super) fn verify_inline(
+        &mut self,
+        text: &str,
+    ) -> Result<Option<Arc<DocumentProposals>>, String> {
+        let Some(model) = self.partition_model else {
+            return Ok(None);
+        };
+        let key = digest(text.as_bytes());
+        if let Some(existing) = self.inline_bound.get(&key) {
+            return Ok(Some(Arc::clone(existing)));
+        }
+        let key_hex = hex(&key);
+        let Some(shard) = self.partition_shards.get(&key_hex) else {
+            return Ok(None);
+        };
+        if hash(&shard["layer"])? != key_hex {
+            return Err("native inline partition layer mismatch".into());
+        }
+        let raw_tasks = shard["tasks"]
+            .as_array()
+            .ok_or("missing native partition tasks")?;
+        if raw_tasks.len() != self.partitions.len() {
+            return Err("native partition task count mismatch".into());
+        }
+        let mut classifications = Vec::with_capacity(raw_tasks.len());
+        let mut candidates = super::observed::Candidates::default();
+        for (raw_task, (expected_task, expected_opts)) in raw_tasks.iter().zip(&self.partitions) {
+            let task = role(raw_task, "task")?;
+            if &task != expected_task {
+                return Err("native partition task name mismatch".into());
+            }
+            let raw_opts = raw_task["options"]
+                .as_array()
+                .ok_or("missing native partition option scores")?;
+            if raw_opts.len() != expected_opts.len() {
+                return Err("native partition option count mismatch".into());
+            }
+            let mut options = Vec::with_capacity(raw_opts.len());
+            for (raw_opt, expected_opt) in raw_opts.iter().zip(expected_opts) {
+                let (name, bits): (String, u32) =
+                    serde_json::from_value(raw_opt.clone()).map_err(|e| e.to_string())?;
+                if &name != expected_opt || !f32::from_bits(bits).is_finite() {
+                    return Err("invalid native partition option or score".into());
+                }
+                options.push((name, bits));
+            }
+            candidates.add_classification(&task, &options);
+            classifications.push(DocumentClassification {
+                document: key,
+                model,
+                task,
+                options,
+            });
+        }
+        self.partition_shards.remove(&key_hex);
+        let bound = Arc::new(DocumentProposals {
+            spans: Vec::new(),
+            links: Vec::new(),
+            classifications,
+            candidates,
+        });
+        self.inline_bound.insert(key, Arc::clone(&bound));
+        Ok(Some(bound))
+    }
 }
 
-/// A supplied pin is mandatory and checked. An absent pin supplies no proposals.
+/// A supplied pin is mandatory and checked. An absent pin supplies no proposals. If the edition
+/// pins a raw-reply witness, callers must supply declarations and a frame decoder through
+/// [`open_with_witness`].
 pub fn open(version: &str, bodies: Bodies, pinned: Option<&Path>) -> Result<SystemOne, String> {
     let mut one = SystemOne::new(version)?.with_bodies(bodies);
     if let Some(path) = pinned {
         one.documents = Index::load(path)?;
+        if one.documents.witness.is_some() {
+            return Err("edition pins a raw-reply witness: open with open_with_witness".into());
+        }
+    }
+    Ok(one)
+}
+
+/// Open a reader edition whose manifest may pin a raw-reply witness, decoding its replies with
+/// the edition's own venue declarations and frame decoder before receipt 0.
+pub fn open_with_witness(
+    version: &str,
+    bodies: Bodies,
+    pinned: Option<&Path>,
+    declarations: &[view::Event],
+    decode: &mut super::witness::FrameDecoder<'_>,
+) -> Result<SystemOne, String> {
+    let mut one = SystemOne::new(version)?.with_bodies(bodies);
+    if let Some(path) = pinned {
+        one.documents = Index::load(path)?;
         if let Some(bytes) = one.documents.witness.take() {
-            one.witness(&super::witness::Witness::read(&bytes)?)?;
+            one.witness_with(&super::witness::Witness::read(&bytes)?, declarations, decode)?;
         }
     }
     Ok(one)
@@ -342,6 +515,93 @@ mod tests {
         index.shards.insert(hex(&key), original);
         index.verify(key, &source)?;
         assert!(index.spans > 0 && index.proposed > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn inline_partition_shards_verify_and_refuse_tampering() -> Result<(), String> {
+        let base_manifest =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native/manifest.json");
+        let base_root = base_manifest.parent().ok_or("missing fixture dir")?;
+        let mut data = parse(&file(&base_manifest)?)?;
+        let tmp = std::env::temp_dir().join(format!(
+            "semarb-native-part-test-{}",
+            std::process::id()
+        ));
+        if tmp.exists() {
+            fs::remove_dir_all(&tmp).map_err(|e| e.to_string())?;
+        }
+        fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        for (_, v) in data["shards"].as_object().ok_or("shards")? {
+            let name = hash(v)?;
+            fs::copy(base_root.join(name), tmp.join(name)).map_err(|e| e.to_string())?;
+        }
+        let inline_text = "rules_primary\nMetals.XAU/USD closing price at 5 PM ET.\n";
+        let source_key = hex(&digest(inline_text.as_bytes()));
+        let schema = serde_json::json!([{
+            "task": super::super::observed::OBSERVATION_SAMPLING_TASK,
+            "options": [
+                super::super::observed::OPT_POINT_IN_TIME,
+                super::super::observed::OPT_WINDOW_AVERAGE,
+            ]
+        }]);
+        let part_info = serde_json::json!({
+            "config": data["reader"]["config"],
+            "schema": schema,
+            "symmetrized": true,
+            "tokenizer": data["reader"]["tokenizer"],
+            "weights": data["reader"]["weights"],
+        });
+        let part_model = hex(&digest(&serde_json::to_vec(&part_info).map_err(|e| e.to_string())?));
+        let bundle_bytes = serde_json::to_vec(&serde_json::json!({
+            "format": "native-partitions-v1",
+            "model": part_model,
+            "schema": schema,
+            "shards": {
+                source_key.clone(): {
+                    "layer": source_key,
+                    "tasks": [{
+                        "task": super::super::observed::OBSERVATION_SAMPLING_TASK,
+                        "options": [
+                            [super::super::observed::OPT_POINT_IN_TIME, 3.25_f32.to_bits()],
+                            [super::super::observed::OPT_WINDOW_AVERAGE, (-4.1_f32).to_bits()],
+                        ]
+                    }]
+                }
+            }
+        }))
+        .map_err(|e| e.to_string())?;
+        let bundle_sha = hex(&digest(&bundle_bytes));
+        fs::write(tmp.join(&bundle_sha), &bundle_bytes).map_err(|e| e.to_string())?;
+        data["partitions"] = serde_json::json!(bundle_sha);
+        let manifest_path = tmp.join("manifest.json");
+        let manifest_bytes = serde_json::to_vec(&data).map_err(|e| e.to_string())?;
+        fs::write(&manifest_path, &manifest_bytes).map_err(|e| e.to_string())?;
+
+        // Valid manifest loads and binds inline text cleanly; unknown text returns Ok(None).
+        let mut index = Index::load(&manifest_path)?;
+        assert!(index.verify_inline("unrelated text")?.is_none());
+        assert!(index.missing.is_empty());
+        let bound = index.verify_inline(inline_text)?.ok_or("missing bound inline shard")?;
+        assert_eq!(bound.classifications.len(), 1);
+        // Cached hit returns identical Arc without touching shards again.
+        let again = index.verify_inline(inline_text)?.ok_or("missing cached inline shard")?;
+        assert!(Arc::ptr_eq(&bound, &again));
+
+        // Adversarial: tampered NaN score or wrong layer must fail closed.
+        let mut corrupt = Index::load(&manifest_path)?;
+        let original = corrupt.partition_shards[&source_key].clone();
+        for (ptr, val) in [
+            ("/layer", serde_json::json!(part_model)),
+            ("/tasks/0/options/0/1", serde_json::json!(f32::NAN.to_bits())),
+            ("/tasks/0/options/0/0", serde_json::json!("wrong option")),
+        ] {
+            let mut bad = original.clone();
+            *bad.pointer_mut(ptr).ok_or("missing ptr")? = val;
+            corrupt.partition_shards.insert(source_key.clone(), bad);
+            assert!(corrupt.verify_inline(inline_text).is_err());
+        }
+        fs::remove_dir_all(&tmp).map_err(|e| e.to_string())?;
         Ok(())
     }
 }

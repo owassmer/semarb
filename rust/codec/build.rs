@@ -111,6 +111,18 @@ enum Encoding {
     /// it in a member of its own (a product's status "limit_only"), and a token naming anything
     /// else states nothing of it.
     FlagWhen(String),
+    /// A canonical `<lower(prefix.strip_prefix)><sep><value>` quantity built from an object's
+    /// prefix and value fields (e.g. PMUS `assetPriceTerms.asset` -> `"commodity:gold"`).
+    AssetKey(Box<AssetKeyFields>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AssetKeyFields {
+    registry: String,
+    prefix: String,
+    strip: String,
+    value: String,
+    separator: String,
 }
 
 fn encoding(stated: &Value) -> Result<Encoding, String> {
@@ -129,6 +141,25 @@ fn encoding(stated: &Value) -> Result<Encoding, String> {
             "tree" => Ok(Encoding::Tree),
             _ => Err(format!("unknown encoding {name:?}")),
         };
+    }
+    if let Some(obj) = stated
+        .as_object()
+        .filter(|map| map.len() == 1)
+        .and_then(|map| map.get("asset_key"))
+        .and_then(Value::as_object)
+    {
+        let req = |k: &str| {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("asset_key missing string {k:?}"))
+        };
+        return Ok(Encoding::AssetKey(Box::new(AssetKeyFields {
+            registry: req("registry")?.to_owned(),
+            prefix: req("prefix")?.to_owned(),
+            strip: req("strip")?.to_owned(),
+            value: req("value")?.to_owned(),
+            separator: req("separator")?.to_owned(),
+        })));
     }
     let named = stated
         .as_object()
@@ -353,7 +384,8 @@ impl SlotType {
                 | Encoding::Agreement(_)
                 | Encoding::Quantity(_)
                 | Encoding::Source(_)
-                | Encoding::FlagWhen(_),
+                | Encoding::FlagWhen(_)
+                | Encoding::AssetKey(_),
             ) => false,
         }
     }
@@ -504,7 +536,11 @@ impl Shape {
         if self.withheld && !self.conditions.is_empty() {
             return Err(format!("{place} is withheld and a condition"));
         }
-        let leaf = (!self.fields.is_empty() && self.tree_prefix().is_none())
+        let has_leaf_fields = self
+            .fields
+            .iter()
+            .any(|f| !matches!(f.encoding, Encoding::AssetKey(_)));
+        let leaf = (has_leaf_fields && self.tree_prefix().is_none())
             || self.slot.is_some()
             || !self.addends.is_empty()
             || !self.reductions.is_empty()
@@ -1441,6 +1477,14 @@ fn read_field(out: &mut String, pad: &str, field: &Field, name: &str, var: &str)
         Encoding::Quantity(registry) => format!("st.quantity({name}, {}, {var});", lit(registry)),
         Encoding::Source(registry) => format!("st.source({name}, {}, {var});", lit(registry)),
         Encoding::FlagWhen(word) => format!("st.flag_when({name}, {}, {var});", lit(word)),
+        Encoding::AssetKey(spec) => format!(
+            "st.asset_key({name}, crate::message::AssetKeySpec {{ registry: {}, prefix: {}, strip: {}, value: {}, separator: {} }}, {var});",
+            lit(&spec.registry),
+            lit(&spec.prefix),
+            lit(&spec.strip),
+            lit(&spec.value),
+            lit(&spec.separator),
+        ),
     };
     match &field.absent {
         None => {
@@ -1497,7 +1541,8 @@ fn read_shape(
                 | Encoding::Agreement(_)
                 | Encoding::Quantity(_)
                 | Encoding::Source(_)
-                | Encoding::FlagWhen(_),
+                | Encoding::FlagWhen(_)
+                | Encoding::AssetKey(_),
                 false,
             ) => "addend_decimal",
             (
@@ -1516,7 +1561,8 @@ fn read_shape(
                 | Encoding::Agreement(_)
                 | Encoding::Quantity(_)
                 | Encoding::Source(_)
-                | Encoding::FlagWhen(_),
+                | Encoding::FlagWhen(_)
+                | Encoding::AssetKey(_),
                 true,
             ) => "subtrahend_decimal",
         };
@@ -1583,7 +1629,8 @@ fn read_shape(
                 | Encoding::Agreement(_)
                 | Encoding::Quantity(_)
                 | Encoding::Source(_)
-                | Encoding::FlagWhen(_),
+                | Encoding::FlagWhen(_)
+                | Encoding::AssetKey(_),
             ) => "compile_error!(\"an attached slot is not read from this encoding\");".to_owned(),
         };
         let _ = writeln!(out, "{pad}{line}");
@@ -1602,7 +1649,10 @@ fn read_shape(
             let name = name_expr(field.states.as_deref(), place, indices);
             read_field(out, &pad, field, &name, var);
         }
-        return;
+        if shape.members.is_empty() {
+            return;
+        }
+        place
     };
     // A book level's slot is ranked by the element of the array it is read in, one level per
     // element; every other slot by its declared rank.
@@ -1760,7 +1810,8 @@ fn slot_read(slot: &str, encoding: &Encoding, rank: &str, var: &str) -> String {
         | Encoding::Text(_)
         | Encoding::Quantity(_)
         | Encoding::Source(_)
-        | Encoding::FlagWhen(_) => return "compile_error!(\"a slot is not read from this encoding\");".to_owned(),
+        | Encoding::FlagWhen(_)
+        | Encoding::AssetKey(_) => return "compile_error!(\"a slot is not read from this encoding\");".to_owned(),
     };
     format!("st.{read}({}, {rank}, {var})?;", lit(slot))
 }
@@ -2313,15 +2364,35 @@ fn relay_dimension(unit: &Value) -> Result<String, String> {
     Ok(format!("Some(UnitSpec::of({dimension}, Denominator::One, Scale {{ numer: {numer}, denom: {denom} }}.q()?))"))
 }
 
-/// Compile the same unit reader for text and binary relays. A series with an explicit
+/// Compile the same unit and alias readers for text and binary relays. A series with an explicit
 /// unit takes precedence over its symbol grammar, including for symbols without a quote.
 fn relay_units(sources: &[(String, Value)]) -> Result<String, String> {
     let mut out = String::from("fn unit(origin: &str, channel: &str, series: &str) -> Option<UnitSpec> {\n");
     out.push_str("match (origin, channel) {\n");
+    let mut aliases_out = String::from(
+        "pub(crate) fn stream_of(origin: &str, channel: &str, key: &str) -> Option<&'static str> {\nmatch (origin, channel, key) {\n",
+    );
     for (file, doc) in sources {
         let Some(relays) = doc.get("relays") else { continue };
         let origin = doc["origin"].as_str().ok_or_else(|| format!("{file}: missing origin"))?;
         for (channel, relay) in relays.as_object().ok_or_else(|| format!("{file}: invalid relays"))? {
+            if let Some(aliases) = relay.get("aliases") {
+                let map = aliases.as_object().ok_or_else(|| format!("{file}: relay {channel:?} aliases must be a map"))?;
+                for (venue_key, stream_id) in map {
+                    let stream_id = stream_id
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| format!("{file}: relay {channel:?} alias {venue_key:?} must be non-empty string"))?;
+                    let _ = writeln!(
+                        aliases_out,
+                        "({}, {}, {}) => Some({}),",
+                        lit(origin),
+                        lit(channel),
+                        lit(venue_key),
+                        lit(stream_id),
+                    );
+                }
+            }
             let unit = &relay["unit"];
             let _ = writeln!(out, "({}, {}) => {{", lit(origin), lit(channel));
             if let Some(delimiter) = unit.get("quote_after") {
@@ -2338,6 +2409,11 @@ fn relay_units(sources: &[(String, Value)]) -> Result<String, String> {
                     let _ = writeln!(out, "if quote == {} {{ return {}; }}", lit(symbol), relay_dimension(stated)?);
                 }
                 out.push_str("Some(UnitSpec::of(Dimension::Asset { asset: crate::num::asset(quote) }, Denominator::One, exact::num::PosQ::one()))");
+            } else if let Some(series) = unit.get("series").and_then(Value::as_object) {
+                for (symbol, stated) in series {
+                    let _ = writeln!(out, "if series == {} {{ return {}; }}", lit(symbol), relay_dimension(stated)?);
+                }
+                out.push_str("None");
             } else {
                 out.push_str(&relay_dimension(unit)?);
             }
@@ -2345,6 +2421,8 @@ fn relay_units(sources: &[(String, Value)]) -> Result<String, String> {
         }
     }
     out.push_str("_ => None, } }\n");
+    aliases_out.push_str("_ => None, }\n}\n");
+    out.push_str(&aliases_out);
     Ok(out)
 }
 

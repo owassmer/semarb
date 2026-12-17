@@ -933,6 +933,16 @@ fn push_series(channel: &str, events: &mut Vec<Event>, s: &Value) -> Result<(), 
             ));
         }
     }
+    if let Some(freq) = s.get("frequency").and_then(Value::as_str) {
+        if !freq.is_empty() {
+            params.push(term_param(
+                b"frequency",
+                ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"kalshi frequency", freq.as_bytes())),
+                },
+            ));
+        }
+    }
     if let Some(fm) = s.get("fee_multiplier").filter(|v| !v.is_null()) {
         let q = parse_q_value(ORIGIN, channel, "fee_multiplier", fm)?;
         params.push(term_param(
@@ -4200,6 +4210,20 @@ mod live_data_and_overflow_tests {
         assert_eq!(urls.len(), 10);
         assert!(names.contains(&b"Reuters".as_slice()));
         assert!(urls.contains(&b"https://www.reuters.com/".as_slice()));
+        // Declared series `frequency` must also be emitted so hourly vs daily series with distinct
+        // settlement rules (e.g. KXBTC hourly 2dp vs KXBTCTHRESHOLD daily unrounded) stay separate.
+        let freqs: Vec<&[u8]> = params
+            .iter()
+            .filter_map(|p| (p.quantity.id().code() == b"frequency").then_some(&p.value))
+            .filter_map(|v| {
+                if let ParamValue::Quantity { quantity } = v {
+                    Some(quantity.id().code())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(freqs, vec![b"annual".as_slice()]);
         // Adversarial: news settlement_sources URLs must NEVER enter GoverningQueue as ParamValue::Source(url).
         let source_urls: Vec<&[u8]> = params
             .iter()

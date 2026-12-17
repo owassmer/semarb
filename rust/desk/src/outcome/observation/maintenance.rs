@@ -347,15 +347,14 @@ impl State {
             if let Some(t) = price.next.take() {
                 self.timers.remove(&(t, name.clone()));
             }
-            let result = Head::law_inner(
-                &head.paths,
-                &head.agreement,
-                &head.incompatible,
-                head.risk,
-                &mut strata,
-                &price.plan.fixing,
-                &at,
-            );
+            let state = super::LawState {
+                paths: &head.paths,
+                agreements: &head.agreement,
+                units: &head.units,
+                incompatible: &head.incompatible,
+                risk: head.risk,
+            };
+            let result = Head::law_inner(&state, &mut strata, &price.plan.fixing, &at);
             let previous = price.calibrated.take();
             price.calibrated = match result {
                 Ok(mut calibrated) => {

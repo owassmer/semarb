@@ -358,6 +358,7 @@ fn kalshis_running_programs_markets_are_looked_up_before_the_open_walk() {
                 channel: "rest/incentives_active".to_owned(),
                 array: "incentive_programs".to_owned(),
                 fields: vec!["market_ticker".to_owned()],
+                pair: None,
             }]
     );
     // The books subscribed from the running programs are those of the markets the declared

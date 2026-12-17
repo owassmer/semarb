@@ -6,9 +6,12 @@
 //! understate the depletion rate. Each window's exposure before it is banked
 //! for its book, and its coverage restarts at its socket's first publication
 //! after it. The rate bound pools the banked and the current exposure.
-use super::{BookIndex, Event, Fills, Folded, Key};
-use crate::outcome::observation::checkpoint::record;
-use exact::name::Agreement;
+use super::{BookIndex, Event, Fills, Folded, Key, depth};
+use crate::outcome::{
+    observation::{checkpoint::record, q_f64},
+    sleeve::u64_to_f64,
+};
+use exact::{name::Agreement, num::Q};
 use intake::markets::Observed;
 use sha2_checkpoint::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,7 +21,169 @@ use view::{Op, Transition};
 /// Changes counted and nanoseconds covered.
 type Exposure = (u64, u64);
 
+/// Canonical publisher series coordinate `(party, quantity)` matching
+/// `Observed::Series`, `Event::StreamTick`, and `GuardSource::Stream`.
+pub(super) type SeriesKey = (Key, Key);
+
+// classified(wire_fact): SI nanoseconds in one second
+const NS_PER_SEC: f64 = 1_000_000_000.0;
+// classified(estimated_band): minimum consecutive returns before volatility-normalized triggering
+const MIN_VAR_RETURNS: u64 = 15;
+// classified(estimated_band): maximum inter-tick gap (60 s) treated as one continuous return
+const MAX_STEP_NS: u64 = 60_000_000_000;
+// classified(estimated_band): 5-minute EWMA time constant for causal series return variance
+const EWMA_TAU_S: f64 = 300.0;
+// classified(estimated_band): 3-sigma volatility-normalized jump threshold
+const TRIGGER_Z: f64 = 3.0;
+// classified(estimated_band): 5-second post-jump race window for conditional depletion exposure
+const TRIGGER_WINDOW_NS: u64 = 5_000_000_000;
+// classified(measured_machine): bound retained trigger intervals per series via lossless banking
+const MAX_TRIGGER_INTERVALS: usize = 256;
+// classified(measured_machine): hard cap on retained trigger intervals if an idle socket stalls
+const HARD_MAX_TRIGGER_INTERVALS: usize = 1024;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
+struct TriggerInterval {
+    start_ns: u64,
+    end_ns: u64,
+    cum_before_ns: u64,
+}
+
+record!(TriggerInterval {
+    start_ns,
+    end_ns,
+    cum_before_ns
+});
+
+#[derive(Clone, Default)]
+struct SeriesTracker {
+    /// Last continuously observed `(monotonic_ns, positive_value)`. Cleared on every gap so no
+    /// return spans unobserved time.
+    last: Option<(u64, f64)>,
+    returns: u64,
+    variance_per_s: f64,
+    /// Disjoint, sorted, merged post-jump intervals `[start_ns, end_ns]` since the last gap.
+    intervals: Vec<TriggerInterval>,
+}
+
+record!(SeriesTracker {
+    last,
+    returns,
+    variance_per_s,
+    intervals
+});
+
+impl SeriesTracker {
+    /// Cumulative triggered nanoseconds in `(-inf, t]`.
+    fn cum_triggered_ns(&self, t: u64) -> u64 {
+        let idx = self.intervals.partition_point(|iv| iv.start_ns <= t);
+        let Some(prev) = idx.checked_sub(1) else {
+            return 0;
+        };
+        let iv = &self.intervals[prev];
+        let clamped = if t < iv.end_ns { t } else { iv.end_ns };
+        iv.cum_before_ns + (clamped - iv.start_ns)
+    }
+
+    /// Exact triggered nanoseconds overlapping continuously observed `[start_ns, through_ns]`.
+    fn overlap_ns(&self, start_ns: u64, through_ns: u64) -> u64 {
+        if through_ns <= start_ns || self.intervals.is_empty() {
+            return 0;
+        }
+        self.cum_triggered_ns(through_ns) - self.cum_triggered_ns(start_ns)
+    }
+
+    /// Whether `t` lies inside any active post-jump trigger interval.
+    fn is_active_at(&self, t: u64) -> bool {
+        let idx = self.intervals.partition_point(|iv| iv.start_ns <= t);
+        let Some(prev) = idx.checked_sub(1) else {
+            return false;
+        };
+        t <= self.intervals[prev].end_ns
+    }
+
+    fn open_trigger(&mut self, start_ns: u64) {
+        let end_ns = start_ns + TRIGGER_WINDOW_NS;
+        if let Some(last) = self.intervals.last_mut() {
+            if start_ns <= last.end_ns {
+                if end_ns > last.end_ns {
+                    last.end_ns = end_ns;
+                }
+                return;
+            }
+            let cum_before_ns = last.cum_before_ns + (last.end_ns - last.start_ns);
+            self.intervals.push(TriggerInterval {
+                start_ns,
+                end_ns,
+                cum_before_ns,
+            });
+        } else {
+            self.intervals.push(TriggerInterval {
+                start_ns,
+                end_ns,
+                cum_before_ns: 0,
+            });
+        }
+    }
+
+    fn observe(&mut self, monotonic_ns: u64, value: f64) -> bool {
+        let mut triggered = false;
+        if let Some((prev_ns, prev_val)) = self.last {
+            if monotonic_ns <= prev_ns {
+                return false;
+            }
+            let dt_ns = monotonic_ns - prev_ns;
+            if dt_ns <= MAX_STEP_NS {
+                let dt_s = u64_to_f64(dt_ns) / NS_PER_SEC;
+                let ret = (value / prev_val).ln();
+                if ret.is_finite() && dt_s > 0.0 {
+                    // Test jump strictly against causal prior variance before updating.
+                    if self.returns >= MIN_VAR_RETURNS && self.variance_per_s > 0.0 {
+                        let sigma_step = (self.variance_per_s * dt_s).sqrt();
+                        if sigma_step.is_finite() && ret.abs() >= TRIGGER_Z * sigma_step {
+                            self.open_trigger(monotonic_ns);
+                            triggered = true;
+                        }
+                    }
+                    let inst_var = (ret * ret) / dt_s;
+                    if inst_var.is_finite() {
+                        if self.returns < MIN_VAR_RETURNS {
+                            let n = self.returns + 1;
+                            self.variance_per_s +=
+                                (inst_var - self.variance_per_s) / u64_to_f64(n);
+                        } else {
+                            let w = 1.0 - (-dt_s / EWMA_TAU_S).exp();
+                            self.variance_per_s =
+                                ((1.0 - w) * self.variance_per_s + w * inst_var).max(0.0);
+                        }
+                        self.returns += 1;
+                    }
+                }
+            }
+        }
+        self.last = Some((monotonic_ns, value));
+        triggered
+    }
+
+    fn retain_after(&mut self, cutoff: u64) {
+        self.intervals.retain(|iv| iv.end_ns > cutoff);
+        let mut cum = 0u64;
+        for iv in &mut self.intervals {
+            iv.cum_before_ns = cum;
+            cum += iv.end_ns - iv.start_ns;
+        }
+    }
+}
+
+pub(super) fn interval_active_at(intervals: &[(u64, u64)], t: u64) -> bool {
+    let idx = intervals.partition_point(|&(start_ns, _)| start_ns <= t);
+    let Some(prev) = idx.checked_sub(1) else {
+        return false;
+    };
+    t <= intervals[prev].1
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct Window {
     stream: u64,
     epoch: u64,
@@ -29,12 +194,14 @@ struct Window {
     /// Read again after skipped changes: covered from its socket's first
     /// publication after them, with no change counted before it.
     reread: bool,
+    /// Changes on this book observed while a series' post-jump trigger window was active.
+    cond_events: BTreeMap<SeriesKey, u64>,
+    /// Optional per-series lower bound after a lossless interval flush.
+    cond_starts: BTreeMap<SeriesKey, u64>,
 }
 
 impl Window {
-    /// What the window observed through `through`. A window read again
-    /// after skipped changes is covered only from its socket's resumption.
-    fn observed(&self, socket: Option<&Socket>, through: u64) -> Option<Exposure> {
+    fn observed_bounds(&self, socket: Option<&Socket>, through: u64) -> Option<(u64, u64)> {
         let start = if self.reread {
             socket.filter(|s| s.epoch == self.epoch)?.resumed?
         } else {
@@ -43,8 +210,26 @@ impl Window {
             }
             self.start
         };
-        let duration = through.checked_sub(start)?;
-        (duration > 0).then_some((self.events, duration))
+        (through > start).then_some((start, through))
+    }
+
+    fn cond_observed(
+        &self,
+        series: &SeriesKey,
+        tracker: &SeriesTracker,
+        start: u64,
+        through: u64,
+    ) -> Option<Exposure> {
+        let floor = match self.cond_starts.get(series) {
+            Some(&s) if s > start => s,
+            Some(_) | None => start,
+        };
+        let duration = tracker.overlap_ns(floor, through);
+        let mut events = 0u64;
+        if let Some(&n) = self.cond_events.get(series) {
+            events = n;
+        }
+        (duration > 0).then_some((events, duration))
     }
 }
 
@@ -77,6 +262,11 @@ record!(Origin {
     sockets
 });
 
+type OriginExposures = (
+    Vec<((String, Key), Exposure)>,
+    Vec<(((String, Key), SeriesKey), Exposure)>,
+);
+
 impl Origin {
     fn detach(&mut self, stream: u64, key: &Key) {
         let socket = self.sockets.get_mut(&stream).expect("book has a socket");
@@ -95,9 +285,15 @@ impl Origin {
         Some(window)
     }
 
-    /// Every window's exposure through its socket's last publication.
-    fn exposures(&self, origin: &str) -> Vec<((String, Key), Exposure)> {
-        let mut out = Vec::new();
+    /// Every window's unconditional exposure and post-jump conditional exposures through its
+    /// socket's last publication.
+    fn exposures(
+        &self,
+        origin: &str,
+        series: &BTreeMap<SeriesKey, SeriesTracker>,
+    ) -> OriginExposures {
+        let mut uncond = Vec::new();
+        let mut cond = Vec::new();
         for (registry, entries) in &self.registries {
             for (code, window) in entries {
                 let socket = self.sockets.get(&window.stream);
@@ -108,12 +304,19 @@ impl Origin {
                     .map(|s| s.through)
                     .into_iter()
                     .fold(window.last, u64::max);
-                if let Some(exposure) = window.observed(socket, through) {
-                    out.push(((origin.to_owned(), (registry.clone(), code.clone())), exposure));
+                let Some((start, end)) = window.observed_bounds(socket, through) else {
+                    continue;
+                };
+                let name = (origin.to_owned(), (registry.clone(), code.clone()));
+                uncond.push((name.clone(), (window.events, end - start)));
+                for (series_key, tracker) in series {
+                    if let Some(exposure) = window.cond_observed(series_key, tracker, start, end) {
+                        cond.push(((name.clone(), series_key.clone()), exposure));
+                    }
                 }
             }
         }
-        out
+        (uncond, cond)
     }
 }
 
@@ -122,6 +325,10 @@ pub(super) struct Activity {
     books: BTreeMap<String, Origin>,
     /// Exposure each book showed before skipped changes or a closed socket.
     banked: BTreeMap<(String, Key), Exposure>,
+    /// Post-jump conditional exposure each book showed per series before skipped changes or close.
+    cond_banked: BTreeMap<((String, Key), SeriesKey), Exposure>,
+    /// Online causal volatility-normalized jump trackers per publisher truth series.
+    series: BTreeMap<SeriesKey, SeriesTracker>,
     /// The capture run whose stream identifiers the windows name.
     run: Option<u64>,
     /// The lifecycle each listing last stated in tape order, as encoded kind
@@ -140,11 +347,15 @@ record!(Window {
     last,
     receipt,
     events,
-    reread
+    reread,
+    cond_events,
+    cond_starts
 });
 record!(Activity {
     books,
     banked,
+    cond_banked,
+    series,
     run,
     evidence;
     derive stated
@@ -182,16 +393,135 @@ impl Activity {
         }
     }
 
+    fn bank_cond(&mut self, key: ((String, Key), SeriesKey), (events, duration): Exposure) {
+        let held = self.cond_banked.entry(key.clone()).or_default();
+        if let (Some(e), Some(d)) = (held.0.checked_add(events), held.1.checked_add(duration)) {
+            *held = (e, d);
+        } else {
+            self.cond_banked.remove(&key);
+        }
+    }
+
+    /// Observe one publisher series tick, detecting volatility-normalized jumps strictly from
+    /// prior causal variance and bounding retained trigger intervals losslessly.
+    pub(super) fn series_tick(
+        &mut self,
+        party: &Key,
+        quantity: &Key,
+        monotonic_ns: u64,
+        value: &Q,
+    ) {
+        if party.0 != b"publisher" || party.1 != quantity.0 {
+            return;
+        }
+        let x = q_f64(value);
+        if !x.is_finite() || x <= 0.0 {
+            return;
+        }
+        let series_key = (party.clone(), quantity.clone());
+        let need_flush = {
+            let tracker = self.series.entry(series_key.clone()).or_default();
+            tracker.observe(monotonic_ns, x);
+            tracker.intervals.len() > MAX_TRIGGER_INTERVALS
+        };
+        if need_flush {
+            self.flush_series(&series_key);
+        }
+        self.evidence.update(*b"T");
+        for part in [
+            party.0.as_slice(),
+            party.1.as_slice(),
+            quantity.0.as_slice(),
+            quantity.1.as_slice(),
+        ] {
+            self.evidence.update(
+                u64::try_from(part.len())
+                    .expect("series field length")
+                    .to_le_bytes(),
+            );
+            self.evidence.update(part);
+        }
+        self.evidence.update(monotonic_ns.to_le_bytes());
+        self.evidence.update(x.to_bits().to_le_bytes());
+    }
+
+    fn flush_series(&mut self, series_key: &SeriesKey) {
+        let mut min_through = u64::MAX;
+        for origin_books in self.books.values() {
+            for entries in origin_books.registries.values() {
+                for window in entries.values() {
+                    let socket = origin_books.sockets.get(&window.stream);
+                    let through = socket
+                        .filter(|s| window.stream != 0 && s.epoch == window.epoch)
+                        .map(|s| s.through)
+                        .into_iter()
+                        .fold(window.last, u64::max);
+                    if through < min_through {
+                        min_through = through;
+                    }
+                }
+            }
+        }
+        let Some(tracker) = self.series.get(series_key) else {
+            return;
+        };
+        let mut cutoff = min_through;
+        let dropped = tracker.intervals.iter().filter(|iv| iv.end_ns <= cutoff).count();
+        if dropped == 0 {
+            if tracker.intervals.len() <= HARD_MAX_TRIGGER_INTERVALS {
+                return;
+            }
+            let keep_from = tracker.intervals.len() - MAX_TRIGGER_INTERVALS;
+            cutoff = tracker.intervals[keep_from - 1].end_ns;
+        }
+        let mut banked = Vec::new();
+        for (origin, origin_books) in &mut self.books {
+            for (registry, entries) in &mut origin_books.registries {
+                for (code, window) in entries {
+                    let socket = origin_books.sockets.get(&window.stream);
+                    let through = socket
+                        .filter(|s| window.stream != 0 && s.epoch == window.epoch)
+                        .map(|s| s.through)
+                        .into_iter()
+                        .fold(window.last, u64::max);
+                    if let Some((start, end)) = window.observed_bounds(socket, through) {
+                        if let Some(exposure) = window.cond_observed(series_key, tracker, start, end) {
+                            banked.push((
+                                ((origin.clone(), (registry.clone(), code.clone())), series_key.clone()),
+                                exposure,
+                            ));
+                        }
+                        window.cond_events.remove(series_key);
+                        window.cond_starts.insert(series_key.clone(), end);
+                    }
+                }
+            }
+        }
+        for (key, exposure) in banked {
+            self.bank_cond(key, exposure);
+        }
+        if let Some(tracker) = self.series.get_mut(series_key) {
+            tracker.retain_after(cutoff);
+        }
+    }
+
     /// The feed skipped changes within one run. Bank what each window
     /// observed and restart its coverage at its socket's next publication.
+    /// Open post-jump trigger intervals terminate strictly at the gap so
+    /// unobserved time never dilutes conditional depletion rates.
     fn gap(&mut self) {
         let mut closed = Vec::new();
+        let mut closed_cond = Vec::new();
         for (origin, books) in &mut self.books {
-            closed.extend(books.exposures(origin));
+            let (u, c) = books.exposures(origin, &self.series);
+            closed.extend(u);
+            closed_cond.extend(c);
             for entries in books.registries.values_mut() {
                 for window in entries.values_mut() {
                     window.reread = true;
                     window.events = 0;
+                    window.cond_events.clear();
+                    window.cond_starts.clear();
                 }
             }
             for socket in books.sockets.values_mut() {
@@ -200,6 +530,13 @@ impl Activity {
         }
         for (name, exposure) in closed {
             self.bank(name, exposure);
+        }
+        for (key, exposure) in closed_cond {
+            self.bank_cond(key, exposure);
+        }
+        for tracker in self.series.values_mut() {
+            tracker.last = None;
+            tracker.intervals.clear();
         }
         self.evidence.update(b"G");
     }
@@ -229,13 +566,23 @@ impl Activity {
     /// they observed and close them all.
     fn close_all(&mut self) {
         let mut closed = Vec::new();
+        let mut closed_cond = Vec::new();
         for (origin, books) in &self.books {
-            closed.extend(books.exposures(origin));
+            let (u, c) = books.exposures(origin, &self.series);
+            closed.extend(u);
+            closed_cond.extend(c);
         }
         for (name, exposure) in closed {
             self.bank(name, exposure);
         }
+        for (key, exposure) in closed_cond {
+            self.bank_cond(key, exposure);
+        }
         self.books.clear();
+        for tracker in self.series.values_mut() {
+            tracker.last = None;
+            tracker.intervals.clear();
+        }
         self.evidence.update(b"C");
     }
 
@@ -258,16 +605,20 @@ impl Activity {
     /// A listing's end or lifecycle change: its history no longer describes it.
     fn retire(&mut self, origin: &str, listing: &Agreement) {
         let key = view::scoped_key(listing.id());
-        let banked = self.banked.remove(&(origin.to_owned(), key.clone())).is_some();
+        let target = (origin.to_owned(), key.clone());
+        let banked = self.banked.remove(&target).is_some();
+        let before_cond = self.cond_banked.len();
+        self.cond_banked.retain(|(book, _), _| book != &target);
+        let cond_removed = self.cond_banked.len() != before_cond;
         let Some(books) = self.books.get_mut(origin) else {
-            if banked {
+            if banked || cond_removed {
                 self.identify(b'L', origin, Some(listing));
             }
             return;
         };
         if let Some(old) = books.remove(listing.id().registry(), listing.id().code()) {
             books.detach(old.stream, &key);
-        } else if !banked {
+        } else if !banked && !cond_removed {
             return;
         }
         self.identify(b'L', origin, Some(listing));
@@ -277,7 +628,12 @@ impl Activity {
     fn retire_origin(&mut self, origin: &str) {
         let before = self.banked.len();
         self.banked.retain(|(o, _), _| o != origin);
-        if self.books.remove(origin).is_some() || self.banked.len() != before {
+        let before_cond = self.cond_banked.len();
+        self.cond_banked.retain(|((o, _), _), _| o != origin);
+        if self.books.remove(origin).is_some()
+            || self.banked.len() != before
+            || self.cond_banked.len() != before_cond
+        {
             self.identify(b'O', origin, None);
         }
     }
@@ -285,6 +641,7 @@ impl Activity {
     /// A socket closed: its books were observed through its last publication.
     fn retire_stream(&mut self, origin: &str, stream: u64) {
         let mut closed = Vec::new();
+        let mut closed_cond = Vec::new();
         if let Some(books) = self.books.get_mut(origin) {
             let Some(socket) = books.sockets.get(&stream) else {
                 return;
@@ -293,8 +650,14 @@ impl Activity {
                 let window = books.registries.get(registry).and_then(|e| e.get(code)).expect("selected book");
                 debug_assert_eq!(window.stream, stream);
                 let through = if socket.epoch == window.epoch { socket.through.max(window.last) } else { window.last };
-                if let Some(exposure) = window.observed(Some(socket), through) {
-                    closed.push(((origin.to_owned(), (registry.clone(), code.clone())), exposure));
+                if let Some((start, end)) = window.observed_bounds(Some(socket), through) {
+                    let name = (origin.to_owned(), (registry.clone(), code.clone()));
+                    closed.push((name.clone(), (window.events, end - start)));
+                    for (series_key, tracker) in &self.series {
+                        if let Some(exposure) = window.cond_observed(series_key, tracker, start, end) {
+                            closed_cond.push(((name.clone(), series_key.clone()), exposure));
+                        }
+                    }
                 }
             }
             let socket = books.sockets.remove(&stream).expect("closing socket");
@@ -307,15 +670,19 @@ impl Activity {
         for (name, exposure) in closed {
             self.bank(name, exposure);
         }
+        for (key, exposure) in closed_cond {
+            self.bank_cond(key, exposure);
+        }
         self.identify(b'S', origin, None);
         self.evidence.update(stream.to_le_bytes());
     }
 
     // Existing books update in place, without cloning the scoped key on every tick.
     pub(super) fn publish(&mut self, origin: &str, listing: &Agreement, epoch: u64, made: Made) {
-        let books = match self.books.get_mut(origin) {
+        let Self { books: all_books, series, .. } = self;
+        let books = match all_books.get_mut(origin) {
             Some(books) => books,
-            None => self.books.entry(origin.to_owned()).or_default(),
+            None => all_books.entry(origin.to_owned()).or_default(),
         };
         let resumed = books
             .sockets
@@ -328,7 +695,7 @@ impl Activity {
             Some(entries) => entries,
             None => books.registries.entry(registry.to_owned()).or_default(),
         };
-        let next = Window {
+        let fresh = || Window {
             stream: made.stream_id,
             epoch,
             start: made.monotonic_ns,
@@ -336,69 +703,92 @@ impl Activity {
             receipt: made.receipt,
             events: 0,
             reread: false,
+            cond_events: BTreeMap::new(),
+            cond_starts: BTreeMap::new(),
         };
+        let next_stream = made.stream_id;
+        let next_last = made.monotonic_ns;
+        let next_receipt = made.receipt;
         let prior = if let Some(old) = entries.get_mut(code) {
             let prior = old.stream;
-            if old.stream == next.stream
-                && old.epoch == next.epoch
-                && old.last <= next.last
-                && old.receipt <= next.receipt
+            let mut counted = false;
+            if old.stream == next_stream
+                && old.epoch == epoch
+                && old.last <= next_last
+                && old.receipt <= next_receipt
             {
-                if old.receipt == next.receipt {
+                if old.receipt == next_receipt {
                     return;
                 }
-                *old = if old.reread {
+                if old.reread {
+                    old.cond_events.clear();
+                    old.cond_starts.clear();
                     // Covered since its socket resumed; this change is the
                     // first counted in that span. On the resuming
                     // publication itself, coverage opens here.
-                    match resumed.filter(|t| *t < next.last) {
-                        Some(start) => Window { start, events: 1, ..next },
-                        None => next,
+                    match resumed.filter(|t| *t < next_last) {
+                        Some(start) => {
+                            old.start = start;
+                            old.last = next_last;
+                            old.receipt = next_receipt;
+                            old.events = 1;
+                            old.reread = false;
+                            counted = true;
+                        }
+                        None => *old = fresh(),
                     }
                 } else {
-                    // Strictly increasing receipts bound the count by next.receipt.
-                    Window {
-                        start: old.start,
-                        events: old.events + 1,
-                        ..next
-                    }
-                };
+                    // Strictly increasing receipts bound the count by next_receipt.
+                    old.last = next_last;
+                    old.receipt = next_receipt;
+                    old.events += 1;
+                    old.reread = false;
+                    counted = true;
+                }
             } else {
-                *old = next;
+                *old = fresh();
+            }
+            if counted {
+                for (series_key, tracker) in series.iter() {
+                    if tracker.is_active_at(next_last) {
+                        *old.cond_events.entry(series_key.clone()).or_default() += 1;
+                    }
+                }
             }
             Some(prior)
         } else {
-            entries.insert(code.to_owned(), next);
+            entries.insert(code.to_owned(), fresh());
             None
         };
-        if prior != Some(next.stream) {
+        if prior != Some(next_stream) {
             let key = view::scoped_key(listing.id());
             if let Some(prior) = prior {
                 books.detach(prior, &key);
             }
             books
                 .sockets
-                .entry(next.stream)
+                .entry(next_stream)
                 .or_default()
                 .members
                 .insert(key);
         }
-        let socket = books.sockets.get_mut(&next.stream).expect("selected book");
+        let socket = books.sockets.get_mut(&next_stream).expect("selected book");
         if socket.epoch != epoch || socket.resumed.is_none() {
-            socket.resumed = Some(next.last);
+            socket.resumed = Some(next_last);
         }
         socket.epoch = epoch;
-        socket.through = next.last;
+        socket.through = next_last;
         self.identify(b'B', origin, Some(listing));
-        for n in [next.stream, epoch, next.receipt, next.last] {
+        for n in [next_stream, epoch, next_receipt, next_last] {
             self.evidence.update(n.to_le_bytes());
         }
     }
 
-    /// Count only a continuously observed span, pooled with the exposure the
-    /// book showed before skipped changes. A direct read can be ahead of the
-    /// ordered feed, but it cannot extend that feed's coverage.
-    pub(super) fn span(&self, name: &(String, Key), books: &BookIndex) -> Option<(u64, u64)> {
+    fn resolved_window<'a>(
+        &'a self,
+        name: &(String, Key),
+        books: &BookIndex,
+    ) -> Option<(&'a Window, u64, u64)> {
         let origin = self.books.get(&name.0)?;
         let (registry, code) = &name.1;
         let window = origin.registries.get(registry)?.get(code)?;
@@ -414,10 +804,114 @@ impl Activity {
             }
             Some(_) | None => return None,
         };
-        let current = window.observed(socket, through)?;
+        let (start, end) = window.observed_bounds(socket, through)?;
+        Some((window, start, end))
+    }
+
+    fn pooled_cond(
+        &self,
+        name: &(String, Key),
+        series_key: &SeriesKey,
+        window: &Window,
+        start: u64,
+        end: u64,
+    ) -> Option<Exposure> {
+        let tracker = self.series.get(series_key)?;
+        let current = window.cond_observed(series_key, tracker, start, end);
+        let banked = self.cond_banked.get(&(name.clone(), series_key.clone())).copied();
+        match (current, banked) {
+            (Some((ce, cd)), Some((be, bd))) => Some((ce.checked_add(be)?, cd.checked_add(bd)?)),
+            (Some(c), None) => Some(c),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Count only a continuously observed span, pooled with the exposure the
+    /// book showed before skipped changes. A direct read can be ahead of the
+    /// ordered feed, but it cannot extend that feed's coverage.
+    #[cfg(test)]
+    pub(super) fn span(&self, name: &(String, Key), books: &BookIndex) -> Option<(u64, u64)> {
+        let (window, start, end) = self.resolved_window(name, books)?;
+        let current = (window.events, end - start);
         self.banked.get(name).into_iter().try_fold(current, |(events, duration), (e, d)| {
             Some((events.checked_add(*e)?, duration.checked_add(*d)?))
         })
+    }
+
+    /// Unconditional span and worst-case active post-jump conditional span across `streams`
+    /// at `now_ns`, reusing one book-window lookup.
+    pub(super) fn span_and_triggered(
+        &self,
+        name: &(String, Key),
+        streams: &[SeriesKey],
+        books: &BookIndex,
+        now_ns: u64,
+    ) -> (Option<Exposure>, Option<Exposure>) {
+        let Some((window, start, end)) = self.resolved_window(name, books) else {
+            return (None, None);
+        };
+        let current = (window.events, end - start);
+        let uncond = self.banked.get(name).into_iter().try_fold(current, |(events, duration), (e, d)| {
+            Some((events.checked_add(*e)?, duration.checked_add(*d)?))
+        });
+        if streams.is_empty() || self.series.is_empty() {
+            return (uncond, None);
+        }
+        let triggered = depth::worst_triggered(streams.iter().filter_map(|series_key| {
+            let tracker = self.series.get(series_key)?;
+            if !tracker.is_active_at(now_ns) {
+                return None;
+            }
+            self.pooled_cond(name, series_key, window, start, end)
+        }));
+        (uncond, triggered)
+    }
+
+    /// Trigger intervals for every series that has experienced a jump since the last gap.
+    pub(super) fn trigger_windows(&self) -> BTreeMap<SeriesKey, Vec<(u64, u64)>> {
+        self.series
+            .iter()
+            .filter(|(_, tracker)| !tracker.intervals.is_empty())
+            .map(|(key, tracker)| {
+                (
+                    key.clone(),
+                    tracker
+                        .intervals
+                        .iter()
+                        .map(|iv| (iv.start_ns, iv.end_ns))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// Unconditional span and per-series conditional exposures for `FillEvidence`, doing zero
+    /// allocations when no series holds active trigger intervals.
+    pub(super) fn span_and_cond_for(
+        &self,
+        name: &(String, Key),
+        books: &BookIndex,
+        triggers: &BTreeMap<SeriesKey, Vec<(u64, u64)>>,
+    ) -> (Option<Exposure>, Box<[(SeriesKey, Exposure)]>) {
+        let Some((window, start, end)) = self.resolved_window(name, books) else {
+            return (None, Box::default());
+        };
+        let current = (window.events, end - start);
+        let uncond = self.banked.get(name).into_iter().try_fold(current, |(events, duration), (e, d)| {
+            Some((events.checked_add(*e)?, duration.checked_add(*d)?))
+        });
+        if triggers.is_empty() {
+            return (uncond, Box::default());
+        }
+        let cond: Vec<_> = triggers
+            .keys()
+            .filter_map(|series_key| {
+                self.pooled_cond(name, series_key, window, start, end)
+                    .map(|exp| (series_key.clone(), exp))
+            })
+            .collect();
+        (uncond, cond.into_boxed_slice())
     }
 }
 
@@ -463,7 +957,16 @@ impl Fills {
                 }
             }
             Observed::Print { made, .. } => self.flow.start(made.monotonic_ns),
-            Observed::Series(tick) => self.flow.start(tick.made.monotonic_ns),
+            Observed::Series(tick) => {
+                self.flow.start(tick.made.monotonic_ns);
+                let value = tick.unit.quantity(&tick.value);
+                self.activity.series_tick(
+                    &tick.name.party,
+                    &tick.name.quantity,
+                    tick.made.monotonic_ns,
+                    &value,
+                );
+            }
         }
     }
 
@@ -496,6 +999,22 @@ impl Fills {
                 self.activity.retire_stream(origin, *stream_id);
             }
             let Some(event) = op.event() else { continue };
+            if let Event::StreamTick {
+                party,
+                quantity,
+                value,
+                unit,
+                ..
+            } = event
+            {
+                let scaled = unit.quantity(value);
+                self.activity.series_tick(
+                    &view::scoped_key(party.id()),
+                    &view::scoped_key(quantity.id()),
+                    transition.stamp.monotonic_ns,
+                    &scaled,
+                );
+            }
             if let Event::Maintenance { origin, .. } = event {
                 self.activity.retire_origin(origin);
             }

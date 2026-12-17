@@ -30,6 +30,15 @@ use crate::num;
 use crate::DecodeError;
 use scan::{Doc, Kind, Value};
 
+/// Declarative specification for constructing a canonical `<lower(prefix)><sep><value>` quantity.
+pub struct AssetKeySpec<'a> {
+    pub registry: &'a str,
+    pub prefix: &'a str,
+    pub strip: &'a str,
+    pub value: &'a str,
+    pub separator: &'a str,
+}
+
 /// The token a message's frames are told apart by: the text at the members `path` of the
 /// frame, cut at `cut`, its piece at `index`, whole. A frame that states no such text has none.
 fn dispatch_token(root: Value<'_>, path: &[&str], cut: char, index: usize) -> Option<String> {
@@ -1416,6 +1425,31 @@ impl<'f> Statement<'f> {
         if value.text().is_some_and(|text| text == word) {
             self.push(name, ParamValue::Flag { value: true }, value);
         }
+    }
+
+    /// A canonical `<lower(prefix without leading strip)><sep><value>` quantity built from an
+    /// object's prefix and value fields.
+    pub fn asset_key(
+        &mut self,
+        name: &str,
+        spec: AssetKeySpec<'_>,
+        value: Value<'_>,
+    ) {
+        let Some(raw_prefix) = value.member(spec.prefix).and_then(stated_text) else {
+            return;
+        };
+        let Some(raw_value) = value.member(spec.value).and_then(stated_text) else {
+            return;
+        };
+        let p_bytes = raw_prefix.as_bytes();
+        let s_bytes = spec.strip.as_bytes();
+        if p_bytes.len() <= s_bytes.len() || &p_bytes[..s_bytes.len()] != s_bytes {
+            return;
+        }
+        let stripped = &raw_prefix[s_bytes.len()..];
+        let key = format!("{}{}{raw_value}", stripped.to_ascii_lowercase(), spec.separator);
+        let quantity = Quantity::of(Scoped::of(spec.registry.as_bytes(), key.as_bytes()));
+        self.push(name, ParamValue::Quantity { quantity }, value);
     }
 
     pub fn flag(&mut self, name: &str, value: Value<'_>) {

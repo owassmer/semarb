@@ -42,6 +42,11 @@ use crate::semantic::egraph::{ClaimKey, WallAuthority, Work};
 
 /// The registry a publisher's key is in, as a fixing and a relayed tick both name it.
 const PUBLISHER: &[u8] = b"publisher";
+/// Canonical System One zero-decode partition axis distinguishing point-in-time observations from
+/// time-window averages and cumulative sums (`docs/SYSTEM_ONE.md` §3.3).
+pub(super) const OBSERVATION_SAMPLING_TASK: &str = "observation sampling";
+pub(super) const OPT_POINT_IN_TIME: &str = "single point-in-time value without averaging";
+pub(super) const OPT_WINDOW_AVERAGE: &str = "average or mean over a time window";
 
 /// Which of a window's two ends are in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -145,6 +150,10 @@ pub(super) struct Candidates {
     tokens: BTreeSet<String>,
     wholes: BTreeSet<u64>,
     percentages: BTreeSet<u64>,
+    /// Whether System One's zero-decode `observation sampling` partition predicts a single
+    /// point-in-time observation (`single > 0 && average <= 0`), proposing a 1-second window
+    /// candidate strictly subject to empirical separation against recorded publisher ticks.
+    point_observation: bool,
 }
 
 /// An identifier's spelling: its letters and digits, in capitals, whatever separates them.
@@ -229,6 +238,31 @@ impl Candidates {
             offset = end + separator.len_utf8();
         }
     }
+
+    /// Record one verified zero-decode canonical partition classification from System One's native
+    /// `classify::Head`. Full raw `f32` logit bits remain on `DocumentClassification`; here the
+    /// calibrated logit vector proposes a 1-second point-observation candidate iff the point option
+    /// is positive while the window-average option is non-positive (zero phrase matching).
+    pub(super) fn add_classification(&mut self, task: &str, options: &[(String, u32)]) {
+        if task != OBSERVATION_SAMPLING_TASK {
+            return;
+        }
+        let mut single = None;
+        let mut average = None;
+        for (name, bits) in options {
+            let score = f32::from_bits(*bits);
+            if name == OPT_POINT_IN_TIME {
+                single = Some(score);
+            } else if name == OPT_WINDOW_AVERAGE {
+                average = Some(score);
+            }
+        }
+        if let (Some(single), Some(average)) = (single, average) {
+            if single > 0.0 && average <= 0.0 {
+                self.point_observation = true;
+            }
+        }
+    }
 }
 
 /// A group compares as the exact concatenated label. Keep its construction
@@ -285,6 +319,8 @@ struct Stated {
     /// The group defined by the words alone survives a later rival publisher.
     word_group: GroupKey,
     attribution: Attribution,
+    /// Verified System One zero-decode classification predicting a single point-in-time reading.
+    point_observation: bool,
 }
 
 /// Registration only adds distinct publishers. The first can identify a
@@ -412,11 +448,12 @@ struct Trials {
 }
 
 impl Windows {
-    fn new(series: Vec<Series>, stated: &Stated) -> Self {
+    fn new(series: Vec<Series>, stated: &Stated, group_point_observation: bool) -> Self {
         let mut shapes = BTreeMap::new();
         if !series.is_empty() {
+            let extra_point = group_point_observation && !stated.wholes.contains(&1);
             for (end, _, end_ms) in &stated.instants {
-                for &seconds in &stated.wholes {
+                for seconds in stated.wholes.iter().copied().chain(extra_point.then_some(1)) {
                     for closure in [Closure::StartClosedEndOpen, Closure::StartOpenEndClosed] {
                         for trim in stated.trims(seconds) {
                             let mut shape = Shape { end: end.clone(), seconds, closure, trim, running: None };
@@ -925,6 +962,17 @@ impl Group {
     }
 }
 
+/// A group whose own recorded trials uniquely identified its published series, window shape,
+/// and rounding rule (`group.identified == true`, earning `WallAuthority::Compiled`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentifiedGroup {
+    pub group: String,
+    pub series: Series,
+    pub shape: Shape,
+    pub rounding: Option<FixingRounding>,
+    pub trials: u64,
+}
+
 /// Only the publisher's own statement for a whole second can update a
 /// fixing. Use the identical test on the decision and interpretation lanes.
 /// A recognized tick by what the search reads of it: the series' publisher, its identifier and
@@ -959,6 +1007,11 @@ impl TickWatch {
             || self.waits.contains_key(key)
             || self.lagging.contains_key(ms)
     }
+}
+
+/// Extract `(publisher, series_id, epoch_ms, value)` from a whole-second publisher `StreamTick`.
+pub fn whole_second_tick(event: &Event) -> Option<(&[u8], &str, i64, &Q)> {
+    tick_value(event)
 }
 
 /// Values publishers stated for whole seconds, recorded before the tape: each series by its
@@ -1265,6 +1318,10 @@ impl Observed {
         let mut wholes: BTreeSet<_> = numerals.iter().filter_map(|(q, _)| whole(q)).collect();
         let declared = wholes.len();
         wholes.extend(documents.iter().flat_map(|d| &d.candidates.wholes).copied());
+        let point_observation = documents.iter().any(|d| d.candidates.point_observation);
+        if point_observation {
+            wholes.insert(1);
+        }
         let additional = wholes.len() - declared;
         let stated = Stated {
             pool: pool.to_owned(),
@@ -1281,9 +1338,14 @@ impl Observed {
             documents: {
                 let mut digests: Vec<[u8; 32]> = Vec::new();
                 for doc in documents {
-                    for span in &doc.spans {
-                        if !digests.contains(&span.document) {
-                            digests.push(span.document);
+                    for id in doc
+                        .spans
+                        .iter()
+                        .map(|s| s.document)
+                        .chain(doc.classifications.iter().map(|c| c.document))
+                    {
+                        if !digests.contains(&id) {
+                            digests.push(id);
                         }
                     }
                 }
@@ -1292,6 +1354,7 @@ impl Observed {
             },
             word_group: GroupKey(Arc::clone(construction), Arc::from(word_group)),
             attribution,
+            point_observation,
         };
         // A listing read into another group takes its trial with it: out of the one it was
         // counted in here, and in again when its determination is next folded.
@@ -1919,7 +1982,14 @@ impl Observed {
                         self.paths.keys().cloned().collect()
                     }
                 };
-                Windows::new(series, stated)
+                let group_point_observation = stated.point_observation
+                    || self
+                        .members
+                        .get(key)
+                        .into_iter()
+                        .flatten()
+                        .any(|member| self.listings.get(member).is_some_and(|other| other.point_observation));
+                Windows::new(series, stated, group_point_observation)
             }
         };
         let unrestricted = self.unrestricted.contains(key);
@@ -2209,6 +2279,94 @@ impl Observed {
         })
     }
 
+    /// Every group whose own trials uniquely identified its fixing (`WallAuthority::Compiled`).
+    pub fn identified_groups(&self) -> Vec<IdentifiedGroup> {
+        let mut out = Vec::new();
+        for (key, group) in &self.groups {
+            if !group.identified {
+                continue;
+            }
+            let Some((series, (shape, rounding))) = &group.reads else {
+                continue;
+            };
+            out.push(IdentifiedGroup {
+                group: format!("{}{}", key.0, key.1),
+                series: series.clone(),
+                shape: shape.clone(),
+                rounding: *rounding,
+                trials: group.trials(series, shape),
+            });
+        }
+        out
+    }
+
+    /// The uniquely identified fixing of `claim`'s own group, when `group.identified == true`.
+    pub fn claim_identified(&self, claim: &ClaimKey) -> Option<IdentifiedGroup> {
+        let stated = self.listings.get(claim)?;
+        let key = stated.group_key();
+        let group = self.groups.get(key)?;
+        if !group.identified {
+            return None;
+        }
+        let (series, (shape, rounding)) = group.reads.as_ref()?;
+        Some(IdentifiedGroup {
+            group: format!("{}{}", key.0, key.1),
+            series: series.clone(),
+            shape: shape.clone(),
+            rounding: *rounding,
+            trials: group.trials(series, shape),
+        })
+    }
+
+    /// Diagnostic breakdown of every observation group: `(group_key, status, determinations,
+    /// unheld, surviving_terms)`.
+    pub fn diagnose_groups(&self) -> Vec<(String, &'static str, u64, u64, Vec<String>)> {
+        let mut out = Vec::new();
+        for (key, group) in &self.groups {
+            let survivors = group.survivors();
+            let held = group
+                .windows
+                .as_ref()
+                .is_some_and(|w| w.shapes.values().any(|t| !t.held.is_empty()));
+            let status = if group.identified {
+                "identified"
+            } else if survivors.len() > 1 {
+                "ambiguous"
+            } else if held {
+                "refuted_after_held"
+            } else if group.determinations > group.unheld {
+                "refuted"
+            } else {
+                "untested"
+            };
+            let surv_desc: Vec<String> = survivors
+                .into_iter()
+                .take(8)
+                .map(|(s, (sh, r))| {
+                    format!(
+                        "{}:{} end={} {}s {:?} trim={} run={} round={:?}",
+                        String::from_utf8_lossy(&s.publisher),
+                        s.id,
+                        sh.end,
+                        sh.seconds,
+                        sh.closure,
+                        sh.trim,
+                        sh.running.is_some(),
+                        r
+                    )
+                })
+                .collect();
+            out.push((
+                format!("{}{}", key.0, key.1),
+                status,
+                group.determinations,
+                group.unheld,
+                surv_desc,
+            ));
+        }
+        out
+    }
+
     pub fn census(&self) -> ObservedCensus {
         let mut c = ObservedCensus {
             series: self.paths.len(),
@@ -2365,7 +2523,7 @@ mod tests {
                 u64::try_from(close).expect("a positive instant") * 1_000_000,
             ), close)],
             wholes: BTreeSet::from([60]), percentages: BTreeSet::new(),
-            tokens: Box::default(), doc_addrs: Vec::new(), documents: Vec::new(), attribution: Attribution::NoMatch,
+            tokens: Box::default(), doc_addrs: Vec::new(), documents: Vec::new(), attribution: Attribution::NoMatch, point_observation: false,
         });
         observed.determined(&claim, &value, 2);
         observed.settle();
@@ -2410,7 +2568,8 @@ mod tests {
                 u64::try_from(close).unwrap() * 1_000_000,
             ), close)],
             wholes: BTreeSet::from([60]), percentages: BTreeSet::new(),
-            tokens: Box::default(), doc_addrs: Vec::new(), documents: Vec::new(), attribution: Attribution::NoMatch,
+            tokens: Box::default(), doc_addrs: Vec::new(), documents: Vec::new(),
+            attribution: Attribution::NoMatch, point_observation: false,
         };
         observed.listings.insert(claim.clone(), stated);
         let mut path = observed.paths.remove(&brti).unwrap();
@@ -2678,6 +2837,7 @@ mod tests {
                 doc_addrs: Vec::new(),
                 documents: Vec::new(),
                 attribution: Attribution::Unique(Box::new((series.clone(), key))),
+                point_observation: false,
             };
             observed.listings.insert(claim.clone(), stated);
             claim
@@ -2761,6 +2921,7 @@ mod tests {
                 doc_addrs: Vec::new(),
                 documents: Vec::new(),
                 attribution: Attribution::Unique(Box::new((brti, k_brti))),
+                point_observation: false,
             },
         );
         observed.determined(&c_brti, &q("43001.17"), 2);
@@ -2788,6 +2949,7 @@ mod tests {
                 doc_addrs: Vec::new(),
                 documents: Vec::new(),
                 attribution: Attribution::Unique(Box::new((ust, k_ust))),
+                point_observation: false,
             },
         );
         observed.determined(&c_ust, &flat, 5);
@@ -2832,6 +2994,7 @@ mod tests {
                 },
             ],
             links: Vec::new(),
+            classifications: Vec::new(),
             candidates,
         });
         let make_listing = |code: &[u8]| Listing {
@@ -2895,6 +3058,7 @@ mod tests {
             doc_addrs: Vec::new(),
             documents: Vec::new(),
             attribution: Attribution::NoMatch,
+            point_observation: false,
         };
 
         // Incremental fold:
@@ -2984,6 +3148,105 @@ mod tests {
         assert_eq!(
             inc.groups[&key].trials(&truth, &expected_shape),
             cold.groups[&key].trials(&truth, &expected_shape)
+        );
+    }
+
+    #[test]
+    fn observation_sampling_classification_proposes_point_window_without_phrase_matching() {
+        let q = |s: &str| crate::quantity::quantity(s).expect("decimal");
+        let mut observed = Observed::default();
+        let xau = Series { publisher: b"pyth".to_vec(), id: "Metals.XAU/USD".into() };
+        // Two non-degenerate instants where x[T] != x[T-1] and x[T] != 60s mean.
+        let t1 = 1_797_440_400_000_i64;
+        let t2 = 1_797_444_000_000_i64;
+        for (at, prev, exact) in [(t1, "2650.104", "2651.253"), (t2, "2660.402", "2659.798")] {
+            for i in 0..60i64 {
+                let v = if i == 59 { q(prev) } else { q("2655.001") };
+                observed.record(xau.clone(), at - 60_000 + i * MS_PER_S, &v);
+            }
+            observed.record(xau.clone(), at, &q(exact));
+        }
+
+        // Proposal carrying System One's verified Axis 1 logits: point-in-time (+3.5) vs average (-4.2).
+        let mut point_candidates = Candidates::default();
+        let point_opts = vec![
+            (OPT_POINT_IN_TIME.to_owned(), 3.5_f32.to_bits()),
+            (OPT_WINDOW_AVERAGE.to_owned(), (-4.2_f32).to_bits()),
+        ];
+        point_candidates.add_classification(OBSERVATION_SAMPLING_TASK, &point_opts);
+        assert!(point_candidates.point_observation);
+        let point_doc = Arc::new(super::super::native::DocumentProposals {
+            spans: Vec::new(),
+            links: Vec::new(),
+            classifications: vec![super::super::native::DocumentClassification {
+                document: [7u8; 32],
+                model: [9u8; 32],
+                task: OBSERVATION_SAMPLING_TASK.to_owned(),
+                options: point_opts,
+            }],
+            candidates: point_candidates,
+        });
+
+        // Adversarial: averaging contract where BOTH single (+1.8) and average (+1.5) are positive
+        // (matching double-firing CF templates) must NOT propose a 1-second point window.
+        let mut avg_candidates = Candidates::default();
+        avg_candidates.add_classification(
+            OBSERVATION_SAMPLING_TASK,
+            &[
+                (OPT_POINT_IN_TIME.to_owned(), 1.8_f32.to_bits()),
+                (OPT_WINDOW_AVERAGE.to_owned(), 1.5_f32.to_bits()),
+            ],
+        );
+        assert!(!avg_candidates.point_observation);
+
+        // Rule text writes NO numeral "1" (only "60" and the Pyth symbol) — 1s comes solely from
+        // System One's verified classification proposal.
+        let make_listing = |at: i64| Listing {
+            agreement: exact::name::Agreement::of(exact::name::Scoped::of(b"kalshi market", b"KXGOLD")),
+            constituting_source: exact::name::Source::of(exact::name::Scoped::of(b"kalshi", b"listing")),
+            params: vec![exact::schema::Param {
+                quantity: exact::name::Quantity::of(exact::name::Scoped::of(b"parameter", b"close")),
+                value: ParamValue::Instant {
+                    value: view::terms::utc_from_wall_ns(u64::try_from(at).unwrap() * 1_000_000),
+                },
+            }],
+            legs: Vec::new(),
+            records: Vec::new(),
+            obligations: Vec::new(),
+        };
+        let c1 = ClaimKey { registry: "kalshi market".into(), code: "KXGOLD-1".into() };
+        let c2 = ClaimKey { registry: "kalshi market".into(), code: "KXGOLD-2".into() };
+        let construction = Arc::new("kalshi | gold-threshold".to_owned());
+        let text = "Metals.XAU/USD closing price over 60 seconds";
+        let numerals = vec![(q("60"), 34..36)];
+        let added = observed.listed_with_documents(
+            &c1,
+            "kalshi",
+            &construction,
+            text,
+            &numerals,
+            &make_listing(t1),
+            std::slice::from_ref(&point_doc),
+        );
+        assert_eq!(added, 1, "verified point-observation classification adds 1s candidate");
+        // Second listing arrives without a per-instance shard (new date/strike); group retains 1s.
+        observed.listed_with_documents(
+            &c2,
+            "kalshi",
+            &construction,
+            text,
+            &numerals,
+            &make_listing(t2),
+            &[],
+        );
+        observed.determined(&c1, &q("2651.25"), 2);
+        observed.determined(&c2, &q("2659.80"), 2);
+        observed.settle();
+        let read = observed.term(&c2, "test").expect("compiled 1s fixing");
+        assert!(read.basis.as_ref().is_some_and(WallAuthority::certified));
+        assert!(
+            read.fixing.operators[0].params.get(&(b"parameter".to_vec(), b"seconds".to_vec()))
+                == Some(&ParamValue::Scalar { value: Q::from_u64(1) })
         );
     }
 }

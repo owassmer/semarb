@@ -1286,6 +1286,9 @@ pub enum SymbolExtractSpec {
 pub struct KeyQuery {
     pub parameter: String,
     pub batch_size: std::num::NonZeroUsize,
+    /// When `true`, pass keys as repeated query parameters (`?p=k1&p=k2`) rather than a
+    /// comma-joined value or path segment, including on `PaginationSpec::Single` endpoints.
+    pub repeat_parameter: bool,
     pub inputs: Vec<KeyRows>,
     /// Live declarations nominate the parent or their own native key.
     /// Each reply must contain the actual child declaration.
@@ -1298,11 +1301,35 @@ pub enum LifecycleQuery {
     Symbol { unlisted_only: bool },
 }
 
+/// Declarative pair-key extractor from a nested object inside each input row:
+/// formats `<lower(prefix_field.strip_prefix)><separator><value_field>`, skipping prefixes
+/// in `exclude_prefixes` (e.g. PMUS `assetPriceTerms.asset` -> `"commodity:gold"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyPair {
+    pub nested_array: Option<String>,
+    pub object_path: Vec<String>,
+    pub prefix_field: String,
+    pub strip_prefix: String,
+    pub value_field: String,
+    pub separator: String,
+    pub exclude_prefixes: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyRows {
     pub channel: String,
     pub array: String,
     pub fields: Vec<String>,
+    pub pair: Option<KeyPair>,
+}
+
+/// Declarative clock-bound relative query parameter appended to a REST endpoint request:
+/// `parameter = now_unix_s - lookback_s` (or `initial_lookback_s` on the first poll of a run).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeWindowQuery {
+    pub parameter: String,
+    pub lookback_s: u64,
+    pub initial_lookback_s: Option<u64>,
 }
 
 /// Declarative REST endpoint entry inside [`FeedManifestSpec`].
@@ -1311,6 +1338,7 @@ pub struct RestEndpointSpec {
     pub channel: String,
     pub path: String,
     pub key_query: Option<KeyQuery>,
+    pub time_window: Option<TimeWindowQuery>,
     pub host_kind: RestHostKind,
     pub require_auth: bool,
     pub auth_only: bool,

@@ -2863,12 +2863,20 @@ mod tests {
         use view::Event;
 
         let codecs = intake::declared_codecs().expect("codecs");
+        let declarations = intake::terms::declared_terms().expect("declared terms");
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../deploy/system-one/manifest.json");
-        let mut one = reading::semantic::native::open(
+        let mut decode = |origin: &str, channel: &str, seq: u64, payload: &[u8]| {
+            codecs
+                .decode(origin, channel, "", seq, payload)
+                .map_err(|e| e.to_string())
+        };
+        let mut one = reading::semantic::native::open_with_witness(
             "desk cross-venue gamma control",
             Arc::new(|_| Err("inline archive".into())),
             Some(&manifest),
+            declarations,
+            &mut decode,
         )
         .expect("open SystemOne with edition witness");
 
@@ -2941,6 +2949,8 @@ mod tests {
         });
 
         // Load real Kalshi series + real 16:00Z BTC/XRP ladders shifted to open on 17 Dec 16:00Z.
+        // With the v2 raw-reply witness, BOTH KXBTCD (HalfUp) and KXXRPD (Compiled) are already
+        // identified at cut 0 with zero extra manual trial injection!
         for series_bytes in [
             include_bytes!("../../../../rows/evidence/fixtures/witness/series_KXBTCD.json").as_slice(),
             include_bytes!("../../../../rows/evidence/fixtures/witness/series_KXXRPD.json").as_slice(),
@@ -2948,39 +2958,6 @@ mod tests {
             let evs = codecs.decode("kalshi", "rest/series", "", seq, series_bytes).expect("series");
             push_events(&mut seq, &mut base, &mut one, &evs);
         }
-        // Feed real separating KXXRPD settlement (2026-12-16T01:00Z: [T-60,T)=0.7373 vs (T-60,T]=0.7374)
-        // so KXXRPD is uniquely identified (`WallAuthority::Compiled`) by its own recorded values.
-        let xrp_sep: Value = serde_json::from_str(include_str!(
-            "../../../reading/tests/fixtures/kalshi_kxxrpd_separating_trial.json"
-        ))
-        .expect("xrp sep json");
-        let xrp_ticks: Vec<Event> = xrp_sep["xrp_ticks_ms"]
-            .as_array()
-            .expect("xrp_ticks_ms")
-            .iter()
-            .map(|pair| {
-                let ms = pair[0].as_u64().expect("ms");
-                let val = pair[1].as_str().expect("val");
-                Event::StreamTick {
-                    party: exact::name::Party::of(NameScoped::of(b"publisher", b"cf benchmarks")),
-                    quantity: exact::name::Quantity::of(NameScoped::of(b"cf benchmarks", b"XRPUSD_RTI")),
-                    stream_label: "XRPUSD_RTI".into(),
-                    value: reading::quantity::quantity(val).expect("xrp decimal"),
-                    unit: exact::unit::UnitSpec::of(
-                        exact::unit::Dimension::Asset {
-                            asset: exact::name::Asset::of(NameScoped::of(b"asset", b"USD")),
-                        },
-                        exact::unit::Denominator::One,
-                        exact::num::PosQ::one(),
-                    ),
-                    valid_at: Some(view::terms::utc_from_wall_ns(ms * 1_000_000)),
-                }
-            })
-            .collect();
-        push_events(&mut seq, &mut base, &mut one, &xrp_ticks);
-        let xrp_sep_bytes = serde_json::to_vec(&xrp_sep["kalshi_events"]).expect("xrp sep event");
-        let xrp_sep_evs = codecs.decode("kalshi", "rest/events_settled", "", seq, &xrp_sep_bytes).expect("xrp sep evs");
-        push_events(&mut seq, &mut base, &mut one, &xrp_sep_evs);
         let open_kalshi = |raw: &str| -> Vec<u8> {
             let shifted = raw
                 .replace("26DEC1611", "26DEC1711")
@@ -3113,23 +3090,24 @@ mod tests {
             })
         };
 
-        // 1. BTC same-strike SAFE direction (Kalshi > 42799.99 Nearest SELL @ 65c + PMUS >= 42800 HalfUp BUY @ 45c):
+        // 1. BTC same-strike direction 1 (Kalshi > 42799.99 HalfUp SELL @ 65c + PMUS >= 42800 HalfUp BUY @ 45c):
         // Both venues unite into ONE scope and surplus_basket certifies a 2-leg cross-venue Γ take!
-        let btc_safe = run_pair(
+        let btc_dir1 = run_pair(
             "KXBTCD-26DEC1711-T42799.99", 65, 90,
             "cpc-btc-above-hr-2026-12-17-1600z-42800", 10, 45,
         );
-        assert_eq!(btc_safe.menus.len(), 1, "Kalshi + PMUS BTC must unite in one scope; refusals={:?}", btc_safe.refusals);
-        assert!(has_cross_venue_basket(&btc_safe), "safe direction must certify cross-venue Γ basket");
+        assert_eq!(btc_dir1.menus.len(), 1, "Kalshi + PMUS BTC must unite in one scope; refusals={:?}", btc_dir1.refusals);
+        assert!(has_cross_venue_basket(&btc_dir1), "direction 1 must certify cross-venue Γ basket");
 
-        // 2. BTC same-strike UNSAFE direction (Kalshi BUY @ 45c + PMUS SELL @ 65c):
-        // Half-cent tie 42799.995 admits (Kalshi=0, PMUS=1), so NO fake Γ basket may certify!
-        let btc_unsafe = run_pair(
+        // 2. BTC same-strike direction 2 (Kalshi BUY @ 45c + PMUS SELL @ 65c):
+        // With real even-digit .xx5 ties in the v2 witness, KXBTCD compiles HalfUp at cut 0,
+        // unlocking BOTH same-strike cross-venue Γ directions!
+        let btc_dir2 = run_pair(
             "KXBTCD-26DEC1711-T42799.99", 10, 45,
             "cpc-btc-above-hr-2026-12-17-1600z-42800", 65, 90,
         );
-        assert_eq!(btc_unsafe.menus.len(), 1);
-        assert!(!has_cross_venue_basket(&btc_unsafe), "half-cent tie must refuse unsafe direction");
+        assert_eq!(btc_dir2.menus.len(), 1);
+        assert!(has_cross_venue_basket(&btc_dir2), "HalfUp on both venues must certify direction 2 Γ basket at cut 0");
 
         // 3. BTC adjacent-strike dominance (Kalshi > 42799.99 BUY @ 45c + PMUS >= 42900 SELL @ 65c):
         // PMUS 42900=1 => Kalshi 42799.99=1 everywhere, so Γ certifies!

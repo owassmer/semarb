@@ -1,10 +1,14 @@
 //! Offline document proposal producer. The live fold consumes immutable,
 //! content-addressed citations and performs no inference in the receipt loop.
-//! document_reader CHECKPOINT SCHEMA_JSON OUTPUT_DIR [--extend OLD_MANIFEST] DOCUMENT...
+//!
+//! Modes:
+//! - `document_reader CHECKPOINT SCHEMA_JSON OUTPUT_DIR [--extend OLD_MANIFEST] DOCUMENT...`
+//! - `document_reader --classify CHECKPOINT PARTITIONS_JSON EDITION_DIR TEXT_FILE...`
 use burn::prelude::Device;
 use reading::{
     attachment::{CitedPair, Head, Input},
     boundary,
+    classify,
     corpus::Document,
     encoder::Encoder,
     extraction::Reader,
@@ -199,8 +203,150 @@ impl Extract<'_> {
     }
 }
 
+fn run_classify(args: &[std::ffi::OsString]) -> Result<(), String> {
+    let [checkpoint, schema_path, edition_dir, texts @ ..] = args else {
+        return Err(
+            "document_reader --classify CHECKPOINT PARTITIONS_JSON EDITION_DIR TEXT_FILE...".into(),
+        );
+    };
+    if texts.is_empty() {
+        return Err("missing text files to classify".into());
+    }
+    let dir = Path::new(checkpoint);
+    let edition = Path::new(edition_dir);
+    let manifest_path = edition.join("manifest.json");
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(&manifest_path).map_err(err)?).map_err(err)?;
+    if manifest["format"] != "native-document-v2" {
+        return Err("manifest is not native-document-v2".into());
+    }
+    let schema: Value =
+        serde_json::from_slice(&fs::read(schema_path).map_err(err)?).map_err(err)?;
+    let schema_items = schema.as_array().ok_or("partitions schema must be a JSON array")?;
+    if schema_items.is_empty() {
+        return Err("empty partitions schema".into());
+    }
+    let mut tasks: Vec<(String, Vec<String>)> = Vec::with_capacity(schema_items.len());
+    for item in schema_items {
+        let task = item["task"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or("missing partition task")?;
+        let raw_opts = item["options"]
+            .as_array()
+            .ok_or("missing partition options")?;
+        let mut opts = Vec::with_capacity(raw_opts.len());
+        for raw in raw_opts {
+            let opt = raw
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or("invalid partition option")?;
+            opts.push(opt);
+        }
+        // classified(wire_fact): a canonical partition requires at least two disjoint options
+        const MIN_PARTITION_OPTIONS: usize = 2;
+        if opts.len() < MIN_PARTITION_OPTIONS {
+            return Err("partition task requires at least two options".into());
+        }
+        tasks.push((task, opts));
+    }
+    let device = Device::default();
+    let processor = Processor::load(dir).map_err(err)?;
+    let encoder = Encoder::load(dir, device.clone()).map_err(err)?;
+    let head = classify::Head::load(dir, device).map_err(err)?;
+    let weights_hex = hex(encoder.digest());
+    let tok_hex = hex(processor.digest());
+    let cfg_hex = hex(&file_digest(&dir.join("config.json")).map_err(err)?);
+    if manifest["reader"]["weights"] != weights_hex
+        || manifest["reader"]["tokenizer"] != tok_hex
+        || manifest["reader"]["config"] != cfg_hex
+    {
+        return Err("checkpoint weights/tokenizer/config do not match edition manifest".into());
+    }
+    let part_info = json!({
+        "config": cfg_hex,
+        "schema": schema,
+        "symmetrized": true,
+        "tokenizer": tok_hex,
+        "weights": weights_hex,
+    });
+    let part_model = digest(&serde_json::to_vec(&part_info).map_err(err)?);
+    let mut part_shards: BTreeMap<String, Value> = BTreeMap::new();
+    if let Some(old_pin) = manifest["partitions"].as_str() {
+        let old_path = edition.join(old_pin);
+        if old_path.exists() {
+            let bytes = fs::read(&old_path).map_err(err)?;
+            if digest(&bytes) == old_pin {
+                let bundle: Value = serde_json::from_slice(&bytes).map_err(err)?;
+                if bundle["format"] == "native-partitions-v1" && bundle["model"] == part_model {
+                    if let Some(old) = bundle["shards"].as_object() {
+                        for (source, shard) in old {
+                            if shard["layer"].as_str() == Some(source.as_str()) {
+                                part_shards.insert(source.clone(), shard.clone());
+                            }
+                        }
+                    }
+                    eprintln!("partition entries reused {}", part_shards.len());
+                }
+            }
+        }
+    }
+    let mut newly = 0usize;
+    for path in texts {
+        let bytes = fs::read(path).map_err(err)?;
+        let text = String::from_utf8(bytes).map_err(err)?;
+        let key = digest(text.as_bytes());
+        if part_shards.contains_key(&key) {
+            continue;
+        }
+        let mut task_rows = Vec::with_capacity(tasks.len());
+        for (task, opts) in &tasks {
+            let opt_refs: Vec<(&str, Option<&str>)> =
+                opts.iter().map(|s| (s.as_str(), None)).collect();
+            let scored = head
+                .classify_symmetrized(&processor, &encoder, &text, task, None, &opt_refs)
+                .map_err(err)?;
+            let encoded_opts: Vec<Value> = scored
+                .into_iter()
+                .map(|(name, logit)| json!([name, logit.to_bits()]))
+                .collect();
+            task_rows.push(json!({"task": task, "options": encoded_opts}));
+        }
+        part_shards.insert(key.clone(), json!({"layer": key, "tasks": task_rows}));
+        newly += 1;
+    }
+    let bundle_bytes = serde_json::to_vec(&json!({
+        "format": "native-partitions-v1",
+        "model": part_model,
+        "schema": schema,
+        "shards": part_shards,
+    }))
+    .map_err(err)?;
+    let bundle_sha = digest(&bundle_bytes);
+    fs::write(edition.join(&bundle_sha), &bundle_bytes).map_err(err)?;
+    manifest["partitions"] = json!(bundle_sha);
+    let updated = serde_json::to_vec(&manifest).map_err(err)?;
+    fs::write(edition.join("manifest.tmp"), &updated).map_err(err)?;
+    fs::rename(edition.join("manifest.tmp"), &manifest_path).map_err(err)?;
+    eprintln!(
+        "partition bundle {bundle_sha} ({} bytes): new={} total={} manifest_pin={}",
+        bundle_bytes.len(),
+        newly,
+        part_shards.len(),
+        digest(&updated)
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [flag, rest @ ..] = args.as_slice() {
+        if flag == "--classify" {
+            return run_classify(rest);
+        }
+    }
     let [checkpoint, schema, output, documents @ ..] = args.as_slice() else {
         return Err(
             "document_reader CHECKPOINT SCHEMA_JSON OUTPUT_DIR [--extend OLD_MANIFEST] DOCUMENT..."

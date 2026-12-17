@@ -42,7 +42,9 @@ fn price(
     let snapshot = crate::outcome::menu::PricingSnapshot::of_market(view).unwrap();
     let evaluate = |index: &mut FillIndex| {
         let (laws, refusals) = fills
-            .price_orders(&snapshot, scoped, &snapshot.index, index, routes, |_| true)
+            .price_orders(&snapshot, scoped, &snapshot.index, index, routes, |_| {
+                (true, Vec::new())
+            })
             .unwrap();
         (rows(&laws), refusals)
     };
@@ -685,5 +687,521 @@ mod coverage {
         // (matching PMUS marketData) never borrows neighbour updates and gains zero coverage.
         assert_eq!(fills.activity.span(&socket.quiet, &books), Some((0, 3 * SECOND)));
         assert_eq!(fills.activity.span(&unseq_name, &books), None);
+    }
+
+    #[test]
+    fn trigger_conditioned_depletion_tightens_post_jump_floor_matches_replay_and_banks_across_gaps() {
+        use exact::{
+            name::{Asset, Party, Quantity, Scoped as NameScoped},
+            num::{PosMag, PosQ, Sign},
+            unit::{Dimension, UnitSpec},
+        };
+        use intake::markets::SeriesTick;
+        use tape::shm::{
+            cells::{CellRead, SeriesName},
+            changes::{Made, Top},
+        };
+        use view::{LevelOp, LevelUpdate, Op, Transition};
+
+        let (mut scoped, _, leg) = one_take(10);
+        let (_, listing, _, _, _, ask, bid) = eth_market();
+        let name = (leg.origin.clone(), leg.listing.clone());
+        let base_ns: u64 = 13_303_400_000_000;
+        let stream_id: u64 = 30;
+        let party = Party::of(NameScoped::of(b"publisher", b"cfbenchmarks"));
+        let quantity = Quantity::of(NameScoped::of(b"cfbenchmarks", b"BRTI"));
+        let series_key = (scoped_key(party.id()), scoped_key(quantity.id()));
+        let other_series = (
+            scoped_key(party.id()),
+            (b"cfbenchmarks".to_vec(), b"ETHUSD_RTI".to_vec()),
+        );
+        let unit = UnitSpec::of(
+            Dimension::Asset {
+                asset: Asset::of(NameScoped::of(b"currency", b"USD")),
+            },
+            exact::unit::Denominator::One,
+            PosQ::one(),
+        );
+        let series_name = Arc::new(SeriesName {
+            party: series_key.0.clone(),
+            quantity: series_key.1.clone(),
+            label: b"spot".to_vec(),
+        });
+        let unit_arc = Arc::new(unit.clone());
+        let q_cents = |cents: u64| {
+            Q::from_u64_ratio(Sign::Pos, cents, PosMag::from_u64(100).unwrap())
+        };
+
+        let mut view = Folded::default();
+        let mut live = Fills::default();
+        let mut replay = Fills::default();
+        let mut cut: u64 = 1;
+        let open_tr = Transition {
+            cut,
+            stamp: view::Stamp {
+                monotonic_ns: base_ns,
+                wall_ns: base_ns,
+            },
+            ops: vec![Op::Apply {
+                event: Event::BookSnapshot {
+                    origin: leg.origin.clone(),
+                    listing: listing.clone(),
+                    stream_id,
+                    extent: BookExtent::Full,
+                    bids: vec![BookLevel {
+                        price: bid.clone(),
+                        qty: leg.quantity.clone(),
+                    }],
+                    asks: vec![BookLevel {
+                        price: ask.clone(),
+                        qty: leg.quantity.clone(),
+                    }],
+                    sequence: Some(1),
+                },
+                sequenced: true,
+                sending_wall_ns: None,
+            }],
+        };
+        view.apply_transition(&open_tr);
+        let epoch = view.market.book(&leg.origin, &listing).unwrap().epoch;
+        let depth = CellRead {
+            stream_id,
+            epoch,
+            ..Default::default()
+        };
+        let top = Top {
+            epoch,
+            held: true,
+            ask: None,
+            bid: None,
+        };
+        replay.transition_books(&view, &open_tr);
+        live.market_change(&Observed::Book {
+            slot: 0,
+            origin: Arc::from(leg.origin.as_str()),
+            listing: Arc::new(listing.clone()),
+            top,
+            made: Made {
+                receipt: cut,
+                stream_id,
+                monotonic_ns: base_ns,
+                wall_ns: base_ns,
+            },
+            depth: &depth,
+        });
+
+        let push_tick = |cut: &mut u64,
+                         view: &mut Folded,
+                         live: &mut Fills,
+                         replay: &mut Fills,
+                         offset_ns: u64,
+                         cents: u64| {
+            *cut += 1;
+            let c = *cut;
+            let t = base_ns + offset_ns;
+            let value = q_cents(cents);
+            let tr = Transition {
+                cut: c,
+                stamp: view::Stamp {
+                    monotonic_ns: t,
+                    wall_ns: t,
+                },
+                ops: vec![Op::Apply {
+                    event: Event::StreamTick {
+                        party: party.clone(),
+                        quantity: quantity.clone(),
+                        stream_label: "spot".into(),
+                        value: value.clone(),
+                        valid_at: None,
+                        unit: unit.clone(),
+                    },
+                    sequenced: true,
+                    sending_wall_ns: None,
+                }],
+            };
+            view.apply_transition(&tr);
+            replay.transition_books(view, &tr);
+            live.market_change(&Observed::Series(SeriesTick {
+                name: Arc::clone(&series_name),
+                unit: Arc::clone(&unit_arc),
+                value,
+                valid_ns: None,
+                made: Made {
+                    receipt: c,
+                    stream_id: 99,
+                    monotonic_ns: t,
+                    wall_ns: t,
+                },
+            }));
+        };
+
+        let mut seq: u64 = 1;
+        let mut push_book = |cut: &mut u64,
+                             view: &mut Folded,
+                             live: &mut Fills,
+                             replay: &mut Fills,
+                             offset_ns: u64| {
+            *cut += 1;
+            let c = *cut;
+            seq += 1;
+            let t = base_ns + offset_ns;
+            let tr = Transition {
+                cut: c,
+                stamp: view::Stamp {
+                    monotonic_ns: t,
+                    wall_ns: t,
+                },
+                ops: vec![Op::Apply {
+                    event: Event::BookUpdates {
+                        origin: leg.origin.clone(),
+                        stream_id,
+                        listing: listing.clone(),
+                        sequence: Some(seq),
+                        updates: vec![LevelUpdate {
+                            side: Side::Sell,
+                            price: ask.clone(),
+                            qty: leg.quantity.clone(),
+                            op: LevelOp::SetLevel,
+                        }],
+                    },
+                    sequenced: true,
+                    sending_wall_ns: None,
+                }],
+            };
+            view.apply_transition(&tr);
+            replay.transition_books(view, &tr);
+            live.market_change(&Observed::Book {
+                slot: 0,
+                origin: Arc::from(leg.origin.as_str()),
+                listing: Arc::new(listing.clone()),
+                top,
+                made: Made {
+                    receipt: c,
+                    stream_id,
+                    monotonic_ns: t,
+                    wall_ns: t,
+                },
+                depth: &depth,
+            });
+        };
+
+        // 16 calm 1-second returns (+1/-1 cent around $100.00) establish causal variance with 0 triggers.
+        for i in 0..=16u64 {
+            let cents = if i % 2 == 0 { 10_000 } else { 10_001 };
+            push_tick(&mut cut, &mut view, &mut live, &mut replay, i * SECOND, cents);
+        }
+        // One quiet book update at 18 s: unconditional exposure = (1, 18 s), zero triggers.
+        push_book(&mut cut, &mut view, &mut live, &mut replay, 18 * SECOND);
+        assert_eq!(live.digest(), replay.digest());
+        assert!(live.activity.trigger_windows().is_empty());
+
+        // +1.5% shock at 20 s (>> 3 sigma) opens a [20 s, 25 s] post-jump race window.
+        push_tick(&mut cut, &mut view, &mut live, &mut replay, 20 * SECOND, 10_150);
+        // 4 rapid book depletions during [20 s, 22 s] (cond rate = 4 events / 2 s vs uncond 5 / 22 s).
+        for ms in [20_200u64, 20_600, 21_200, 22_000] {
+            push_book(&mut cut, &mut view, &mut live, &mut replay, ms * 1_000_000);
+        }
+        assert_eq!(live.digest(), replay.digest());
+
+        let routes = timings().before(3);
+        let snapshot = crate::outcome::menu::PricingSnapshot::of_market(&view).unwrap();
+        let mut eval = |fills: &Fills, at_offset_ns: u64, streams: Vec<activity::SeriesKey>| {
+            scoped.menus[0].at = view::Stamp {
+                monotonic_ns: base_ns + at_offset_ns,
+                wall_ns: base_ns + at_offset_ns,
+            };
+            let query = |_: &(String, Key)| (true, streams.clone());
+            let (live_laws, live_ref) = fills
+                .price_orders(
+                    &snapshot,
+                    &scoped,
+                    &snapshot.index,
+                    &mut FillIndex::default(),
+                    &routes,
+                    query,
+                )
+                .unwrap();
+            let before_arc = Arc::strong_count(&snapshot.index);
+            let fresh = fills.evidence(&FillEvidence::default(), &snapshot, &routes);
+            assert_eq!(Arc::strong_count(&snapshot.index), before_arc);
+            let (ev_laws, ev_ref) = fresh
+                .price_all_with_streams(&scoped, &mut FillIndex::default(), |_| streams.clone())
+                .unwrap();
+            assert!((rows(&ev_laws), &ev_ref) == (rows(&live_laws), &live_ref));
+            let carried = fills.evidence(&fresh, &snapshot, &routes);
+            assert_eq!(Arc::strong_count(&snapshot.index), before_arc);
+            let (c_laws, c_ref) = carried
+                .price_all_with_streams(&scoped, &mut FillIndex::default(), |_| streams.clone())
+                .unwrap();
+            assert!((rows(&c_laws), &c_ref) == (rows(&live_laws), &live_ref));
+            rows(&live_laws)[0].1.clone()
+        };
+
+        // Inside [20 s, 25 s]: coupled BRTI book gets strictly tighter post-jump floor than uncoupled/other series.
+        let raced = eval(&live, 22_100_000_000, vec![series_key.clone()]);
+        let raced_replay = eval(&replay, 22_100_000_000, vec![series_key.clone()]);
+        assert!(raced == raced_replay);
+        let calm_other = eval(&live, 22_100_000_000, vec![other_series]);
+        let calm_none = eval(&live, 22_100_000_000, Vec::new());
+        assert!(calm_other == calm_none);
+        assert!(
+            raced.compare(&calm_none) == Cmp::Less,
+            "post-jump triggered floor must be strictly below unconditional floor"
+        );
+        // Once the 5 s trigger window expires (26 s > 25 s), coupled book returns to unconditional lambda.
+        let expired = eval(&live, 26_000_000_000, vec![series_key.clone()]);
+        let expired_none = eval(&live, 26_000_000_000, Vec::new());
+        assert!(expired == expired_none);
+
+        // Checkpoint round-trip preserves exact digest and trigger-conditioned bounds.
+        let mut bytes = Vec::new();
+        live.save(&mut bytes).unwrap();
+        let restored = Fills::load(&mut bytes.as_slice()).unwrap();
+        assert_eq!(restored.digest(), live.digest());
+        assert!(eval(&restored, 22_100_000_000, vec![series_key.clone()]) == raced);
+
+        // Adversarial gap-banking control: discontinuity at 22 s INSIDE [20 s, 25 s] banks exact (4, 2 s),
+        // terminates the open trigger interval so a 60 s gap never dilutes conditional exposure,
+        // and prevents a bogus cross-gap jump on the first tick after recovery.
+        live.market_change(&Observed::Discontinuity {
+            run: 1,
+            from: 0,
+            to: 0,
+        });
+        // Establish run 1 before the in-run gap, replay the identical sequence cleanly on `gapped`.
+        let mut gapped = Fills::default();
+        gapped.market_change(&Observed::Discontinuity {
+            run: 7,
+            from: 0,
+            to: 0,
+        });
+        let mut gview = Folded::default();
+        let mut gcut = 1u64;
+        let gopen = Transition {
+            cut: gcut,
+            stamp: view::Stamp {
+                monotonic_ns: base_ns,
+                wall_ns: base_ns,
+            },
+            ops: open_tr.ops.clone(),
+        };
+        gview.apply_transition(&gopen);
+        gapped.market_change(&Observed::Book {
+            slot: 0,
+            origin: Arc::from(leg.origin.as_str()),
+            listing: Arc::new(listing.clone()),
+            top,
+            made: Made {
+                receipt: gcut,
+                stream_id,
+                monotonic_ns: base_ns,
+                wall_ns: base_ns,
+            },
+            depth: &depth,
+        });
+        for i in 0..=16u64 {
+            gcut += 1;
+            let t = base_ns + i * SECOND;
+            let cents = if i % 2 == 0 { 10_000 } else { 10_001 };
+            gapped.market_change(&Observed::Series(SeriesTick {
+                name: Arc::clone(&series_name),
+                unit: Arc::clone(&unit_arc),
+                value: q_cents(cents),
+                valid_ns: None,
+                made: Made {
+                    receipt: gcut,
+                    stream_id: 99,
+                    monotonic_ns: t,
+                    wall_ns: t,
+                },
+            }));
+        }
+        // Jump at 20 s + 4 updates through 22 s.
+        gcut += 1;
+        gapped.market_change(&Observed::Series(SeriesTick {
+            name: Arc::clone(&series_name),
+            unit: Arc::clone(&unit_arc),
+            value: q_cents(10_150),
+            valid_ns: None,
+            made: Made {
+                receipt: gcut,
+                stream_id: 99,
+                monotonic_ns: base_ns + 20 * SECOND,
+                wall_ns: base_ns + 20 * SECOND,
+            },
+        }));
+        let mut gseq = 1u64;
+        for ms in [20_200u64, 20_600, 21_200, 22_000] {
+            gcut += 1;
+            gseq += 1;
+            let t = base_ns + ms * 1_000_000;
+            gview.apply_transition(&Transition {
+                cut: gcut,
+                stamp: view::Stamp {
+                    monotonic_ns: t,
+                    wall_ns: t,
+                },
+                ops: vec![Op::Apply {
+                    event: Event::BookUpdates {
+                        origin: leg.origin.clone(),
+                        stream_id,
+                        listing: listing.clone(),
+                        sequence: Some(gseq),
+                        updates: vec![LevelUpdate {
+                            side: Side::Sell,
+                            price: ask.clone(),
+                            qty: leg.quantity.clone(),
+                            op: LevelOp::SetLevel,
+                        }],
+                    },
+                    sequenced: true,
+                    sending_wall_ns: None,
+                }],
+            });
+            gapped.market_change(&Observed::Book {
+                slot: 0,
+                origin: Arc::from(leg.origin.as_str()),
+                listing: Arc::new(listing.clone()),
+                top,
+                made: Made {
+                    receipt: gcut,
+                    stream_id,
+                    monotonic_ns: t,
+                    wall_ns: t,
+                },
+                depth: &depth,
+            });
+        }
+        // Gap right inside the [20 s, 25 s] trigger window!
+        gapped.market_change(&Observed::Discontinuity {
+            run: 7,
+            from: 50,
+            to: 80,
+        });
+        assert!(gapped.activity.trigger_windows().is_empty());
+
+        // Resume 60 seconds later at 82 s; massive +10% move across the gap must NOT trigger.
+        gcut += 1;
+        gseq += 1;
+        let resume_t = base_ns + 82 * SECOND;
+        gview.apply_transition(&Transition {
+            cut: gcut,
+            stamp: view::Stamp {
+                monotonic_ns: resume_t,
+                wall_ns: resume_t,
+            },
+            ops: vec![Op::Apply {
+                event: Event::BookUpdates {
+                    origin: leg.origin.clone(),
+                    stream_id,
+                    listing: listing.clone(),
+                    sequence: Some(gseq),
+                    updates: vec![LevelUpdate {
+                        side: Side::Sell,
+                        price: ask.clone(),
+                        qty: leg.quantity.clone(),
+                        op: LevelOp::SetLevel,
+                    }],
+                },
+                sequenced: true,
+                sending_wall_ns: None,
+            }],
+        });
+        gapped.market_change(&Observed::Book {
+            slot: 0,
+            origin: Arc::from(leg.origin.as_str()),
+            listing: Arc::new(listing.clone()),
+            top,
+            made: Made {
+                receipt: gcut,
+                stream_id,
+                monotonic_ns: resume_t,
+                wall_ns: resume_t,
+            },
+            depth: &depth,
+        });
+        gcut += 1;
+        gapped.market_change(&Observed::Series(SeriesTick {
+            name: Arc::clone(&series_name),
+            unit: Arc::clone(&unit_arc),
+            value: q_cents(11_200),
+            valid_ns: None,
+            made: Made {
+                receipt: gcut,
+                stream_id: 99,
+                monotonic_ns: resume_t,
+                wall_ns: resume_t,
+            },
+        }));
+        assert!(
+            gapped.activity.trigger_windows().is_empty(),
+            "first tick after a gap must re-anchor without firing a cross-gap jump"
+        );
+
+        // Fresh genuine jump at 84 s (+5% over 2 s), followed by 2 book changes over [84 s, 85 s].
+        gcut += 1;
+        gapped.market_change(&Observed::Series(SeriesTick {
+            name: Arc::clone(&series_name),
+            unit: Arc::clone(&unit_arc),
+            value: q_cents(11_760),
+            valid_ns: None,
+            made: Made {
+                receipt: gcut,
+                stream_id: 99,
+                monotonic_ns: base_ns + 84 * SECOND,
+                wall_ns: base_ns + 84 * SECOND,
+            },
+        }));
+        for ms in [84_400u64, 85_000] {
+            gcut += 1;
+            gseq += 1;
+            let t = base_ns + ms * 1_000_000;
+            gview.apply_transition(&Transition {
+                cut: gcut,
+                stamp: view::Stamp {
+                    monotonic_ns: t,
+                    wall_ns: t,
+                },
+                ops: vec![Op::Apply {
+                    event: Event::BookUpdates {
+                        origin: leg.origin.clone(),
+                        stream_id,
+                        listing: listing.clone(),
+                        sequence: Some(gseq),
+                        updates: vec![LevelUpdate {
+                            side: Side::Sell,
+                            price: ask.clone(),
+                            qty: leg.quantity.clone(),
+                            op: LevelOp::SetLevel,
+                        }],
+                    },
+                    sequenced: true,
+                    sending_wall_ns: None,
+                }],
+            });
+            gapped.market_change(&Observed::Book {
+                slot: 0,
+                origin: Arc::from(leg.origin.as_str()),
+                listing: Arc::new(listing.clone()),
+                top,
+                made: Made {
+                    receipt: gcut,
+                    stream_id,
+                    monotonic_ns: t,
+                    wall_ns: t,
+                },
+                depth: &depth,
+            });
+        }
+        let gbooks = BookIndex::at(&gview);
+        let (_, cond) = gapped.activity.span_and_triggered(
+            &name,
+            std::slice::from_ref(&series_key),
+            &gbooks,
+            base_ns + 85 * SECOND,
+        );
+        // Exact banked pre-gap (4 events, 2 s) + post-gap (2 events, 1 s) = (6 events, 3 s):
+        // zero nanoseconds of the 60 s gap diluted the conditional exposure!
+        assert_eq!(cond, Some((6, 3 * SECOND)));
     }
 }

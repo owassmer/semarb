@@ -2498,25 +2498,56 @@ impl SystemOne {
         self.observed.carry(carried)
     }
 
-    /// Fold a reader edition's witness before the tape's first receipt: its publisher values and
-    /// settled markets, read by a fold of their own, of which this one keeps the observation
-    /// search alone. Their determinations are trials of their families' fixings from the tape's
-    /// first receipt; this fold never reads them as listings, so nothing it lowers or publishes
-    /// names them, and the tape's view never holds them.
-    pub fn witness(&mut self, witness: &crate::semantic::witness::Witness) -> Result<(), String> {
+    /// Fold a reader edition's raw-reply witness before the tape's first receipt: `declarations`
+    /// supplies the build's venue declarations, `decode` decodes each raw venue reply under them,
+    /// and this fold keeps the observation search alone. Witnessed markets are never listed or
+    /// published, and the tape's view never holds them.
+    pub fn witness_with(
+        &mut self,
+        witness: &crate::semantic::witness::Witness,
+        declarations: &[Event],
+        decode: &mut super::witness::FrameDecoder<'_>,
+    ) -> Result<(), String> {
         if !self.listings.is_empty() {
             return Err("a witness comes before the tape's first listing".into());
         }
         let mut read = SystemOne::new(&self.version)?;
-        read.carry(&witness.carried)?;
-        let mut view = view::Folded::default();
-        for (stamp, events) in &witness.frames {
-            let cut = view.cut_u64();
-            for event in events {
-                view.apply(cut, *stamp, event);
+        let saved_work = self.documents.work;
+        let saved_windows = self.documents.windows;
+        std::mem::swap(&mut read.documents, &mut self.documents);
+        let fold = (|| -> Result<(), String> {
+            read.carry(&witness.carried)?;
+            let mut view = view::Folded::default();
+            let decl_stamp = match witness.frames.first() {
+                Some(first) => first.stamp,
+                None => view::Stamp { wall_ns: 0, monotonic_ns: 0 },
+            };
+            if !declarations.is_empty() {
+                let cut = view.cut_u64();
+                for event in declarations {
+                    view.apply(cut, decl_stamp, event);
+                }
+                read.apply_transition(&view, declarations)?;
             }
-            read.apply_transition(&view, events)?;
-        }
+            let mut all_events = Vec::new();
+            for (i, frame) in witness.frames.iter().enumerate() {
+                let seq = u64::try_from(i).map_err(|_| "witness frame count overflow")? + 1;
+                let events = decode(&frame.origin, &frame.channel, seq, &frame.payload)?;
+                let cut = view.cut_u64();
+                for event in &events {
+                    view.apply(cut, frame.stamp, event);
+                }
+                all_events.extend(events);
+            }
+            if !all_events.is_empty() {
+                read.apply_transition(&view, &all_events)?;
+            }
+            Ok(())
+        })();
+        std::mem::swap(&mut read.documents, &mut self.documents);
+        self.documents.work = saved_work;
+        self.documents.windows = saved_windows;
+        fold?;
         self.observed = std::mem::take(&mut read.observed);
         Ok(())
     }
@@ -2546,6 +2577,37 @@ impl SystemOne {
     pub fn observation_term(&self, claim: &ClaimKey) -> Option<crate::semantic::observed::ReadFixing> {
         self.listings.get(claim).and_then(|listed| listed.binding.fixing.as_deref()).cloned()
             .or_else(|| self.observed.term(claim, &self.version))
+    }
+
+    /// Every listed claim's verbatim inline governing text layer and its exact SHA-256 digest
+    /// (matching [`crate::semantic::native::Index::verify_inline`]).
+    pub fn inline_texts_by_claim(&self) -> BTreeMap<ClaimKey, ([u8; 32], String)> {
+        let mut out = BTreeMap::new();
+        for (claim, listed) in &self.listings {
+            let key: [u8; 32] = Sha256::digest(listed.read.text.as_bytes()).into();
+            out.insert(claim.clone(), (key, listed.read.text.clone()));
+        }
+        out
+    }
+
+    /// Every observation group whose own trials uniquely identified its fixing (`Compiled`).
+    pub fn identified_fixings(&self) -> Vec<crate::semantic::observed::IdentifiedGroup> {
+        self.observed.identified_groups()
+    }
+
+    /// The uniquely identified observation group of `claim`, when its own trials identified it.
+    pub fn claim_identified(
+        &self,
+        claim: &ClaimKey,
+    ) -> Option<crate::semantic::observed::IdentifiedGroup> {
+        self.observed.claim_identified(claim)
+    }
+
+    /// Diagnostic breakdown of every observation group in `Observed`.
+    pub fn diagnose_observation_groups(
+        &self,
+    ) -> Vec<(String, &'static str, u64, u64, Vec<String>)> {
+        self.observed.diagnose_groups()
     }
 
     /// Fold every event of one transition, already applied to `view`, and restate each clause
@@ -3200,6 +3262,11 @@ impl SystemOne {
         let claim = &read.claim;
         let mut documents = Vec::new();
         let governing = self.governing_pages(view, read, &mut documents)?;
+        if let Some(inline) = self.documents.verify_inline(&read.text)? {
+            if !documents.iter().any(|p| Arc::ptr_eq(p, &inline)) {
+                documents.push(inline);
+            }
+        }
         if self.documents.pin.is_some() {
             let previous = self.listings.get(claim).map(|l| &l.binding.documents);
             let work = &mut self.documents.work;
@@ -4535,8 +4602,13 @@ impl SystemOne {
         let citation = (!listed.binding.documents.is_empty()).then(|| {
             let mut h = Sha256::new();
             for doc in &listed.binding.documents {
-                h.update(doc.spans[0].model);
-                h.update(doc.spans[0].document);
+                if let Some(span) = doc.spans.first() {
+                    h.update(span.model);
+                    h.update(span.document);
+                } else if let Some(cls) = doc.classifications.first() {
+                    h.update(cls.model);
+                    h.update(cls.document);
+                }
             }
             hex(&h.finalize().into())
         });

@@ -43,7 +43,20 @@ impl Documents {
             Some(id) => format!("decide/system-one/{}", reading::safetensors::hex(&id)),
             None => "decide".to_string(),
         };
-        let one = reading::semantic::native::open(&version, bodies, manifest)?;
+        let declarations = intake::terms::declared_terms().map_err(|e| e.to_string())?;
+        let codecs = intake::declared_codecs().map_err(|e| e.to_string())?;
+        let mut decode = |origin: &str, channel: &str, seq: u64, payload: &[u8]| {
+            codecs
+                .decode(origin, channel, "", seq, payload)
+                .map_err(|e| e.to_string())
+        };
+        let one = reading::semantic::native::open_with_witness(
+            &version,
+            bodies,
+            manifest,
+            declarations,
+            &mut decode,
+        )?;
         if one.document_pin() != self.digest() {
             return Err("document evidence edition changed during attachment".into());
         }

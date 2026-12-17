@@ -10,8 +10,9 @@
 //! with its connection's publications, not only its own, so those two are stated afresh for every
 //! projected book.
 use super::{
-    activity::Activity, depth, resting, BookIndex, Count, FillIndex, FillLaws, Fills, Key, Kind,
-    RoundTrips, Statistics,
+    activity::{interval_active_at, Activity, SeriesKey},
+    depth, resting, BookIndex, Count, FillIndex, FillLaws, Fills, Key, Kind, RoundTrips,
+    Statistics,
 };
 use crate::outcome::{
     menu::{PricingSnapshot, Scoped},
@@ -38,8 +39,8 @@ pub(super) trait Reads {
     fn tracks(&self, name: &Name) -> bool;
     /// The book's best bid and ask, as displayed.
     fn touch(&self, name: &Name) -> Option<Touch>;
-    /// What a cold IOC reads of the book at `now`.
-    fn cold(&self, name: &Name, now: u64) -> depth::Read;
+    /// What a cold IOC reads of the book at `now`, conditioned on any active jump on `streams`.
+    fn cold(&self, name: &Name, streams: &[SeriesKey], now: u64) -> depth::Read;
     /// Measured median round-trip latency for `origin` (used for sequential parent delay).
     fn rtt_ns(&self, origin: &str) -> Option<u64>;
     /// The print flow's contact rate for a resting leg at `at`.
@@ -72,8 +73,8 @@ impl Reads for LiveReads<'_> {
     fn touch(&self, name: &Name) -> Option<Touch> {
         self.books.touch(name).cloned()
     }
-    fn cold(&self, name: &Name, now: u64) -> depth::Read {
-        depth::Read::at(self.books, &self.fills.activity, self.routes, name, now)
+    fn cold(&self, name: &Name, streams: &[SeriesKey], now: u64) -> depth::Read {
+        depth::Read::at(self.books, &self.fills.activity, self.routes, name, streams, now)
     }
     fn rtt_ns(&self, origin: &str) -> Option<u64> {
         self.routes.measured(origin)
@@ -89,11 +90,13 @@ struct BookEvidence {
     levels: Option<(Ladder, Ladder)>,
 }
 
-/// A book's clock and coverage at the cut: the window's events and observed nanoseconds, the
-/// instant it was last confirmed, and its route's measured delay.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// A book's clock and coverage at the cut: the window's events and observed nanoseconds,
+/// post-jump conditional exposures for triggered series, the instant it was last confirmed,
+/// and its route's measured delay.
+#[derive(Clone, PartialEq, Eq)]
 struct Clock {
     span: Option<(u64, u64)>,
+    cond: Box<[(SeriesKey, (u64, u64))]>,
     observed_ns: Option<u64>,
     rtt_ns: Option<u64>,
 }
@@ -116,6 +119,7 @@ pub struct FillEvidence {
     books: BTreeMap<Name, Arc<BookEvidence>>,
     clocks: BTreeMap<Name, Clock>,
     routes: RoundTrips,
+    triggers: Arc<BTreeMap<SeriesKey, Vec<(u64, u64)>>>,
     prints: BTreeMap<Name, Arc<PrintEvidence>>,
     flow: resting::FlowClock,
     kinds: Arc<BTreeMap<Kind, Count>>,
@@ -136,11 +140,13 @@ impl Fills {
         routes: &RoundTrips,
     ) -> FillEvidence {
         let books = &snapshot.index;
+        let triggers = Arc::new(self.activity.trigger_windows());
         let mut next = FillEvidence {
             cut: snapshot.cut,
             books: BTreeMap::new(),
             clocks: BTreeMap::new(),
             routes: routes.clone(),
+            triggers: Arc::clone(&triggers),
             prints: BTreeMap::new(),
             flow: self.flow.clock(),
             kinds: Arc::clone(&self.kinds),
@@ -158,7 +164,10 @@ impl Fills {
                 }),
             };
             next.books.insert(name.clone(), book);
-            next.clocks.insert(name.clone(), clock_of(&self.activity, books, routes, name));
+            next.clocks.insert(
+                name.clone(),
+                clock_of(&self.activity, books, routes, name, &triggers),
+            );
             let print_version = self.flow.version(name);
             let print_dirty = book_dirty || snapshot.listing_changed(&name.1);
             let prints = match previous
@@ -180,9 +189,17 @@ impl Fills {
     }
 }
 
-fn clock_of(activity: &Activity, books: &BookIndex, routes: &RoundTrips, name: &Name) -> Clock {
+fn clock_of(
+    activity: &Activity,
+    books: &BookIndex,
+    routes: &RoundTrips,
+    name: &Name,
+    triggers: &BTreeMap<SeriesKey, Vec<(u64, u64)>>,
+) -> Clock {
+    let (span, cond) = activity.span_and_cond_for(name, books, triggers);
     Clock {
-        span: activity.span(name, books),
+        span,
+        cond,
         observed_ns: books.observed(name),
         rtt_ns: routes.measured(&name.0),
     }
@@ -198,11 +215,28 @@ impl Reads for FillEvidence {
     fn touch(&self, name: &Name) -> Option<Touch> {
         self.books.get(name).and_then(|b| b.touch.clone())
     }
-    fn cold(&self, name: &Name, now: u64) -> depth::Read {
+    fn cold(&self, name: &Name, streams: &[SeriesKey], now: u64) -> depth::Read {
         let levels = self.books.get(name).and_then(|b| b.levels.clone());
         match self.clocks.get(name) {
-            Some(clock) => depth::Read::of(levels, clock.span, clock.observed_ns, clock.rtt_ns, now),
-            None => depth::Read::of(levels, None, None, None, now),
+            Some(clock) => {
+                let triggered = if streams.is_empty() || clock.cond.is_empty() {
+                    None
+                } else {
+                    depth::worst_triggered(streams.iter().filter_map(|series_key| {
+                        let intervals = self.triggers.get(series_key)?;
+                        if !interval_active_at(intervals, now) {
+                            return None;
+                        }
+                        clock
+                            .cond
+                            .iter()
+                            .find(|(k, _)| k == series_key)
+                            .map(|(_, exp)| *exp)
+                    }))
+                };
+                depth::Read::of(levels, clock.span, triggered, clock.observed_ns, clock.rtt_ns, now)
+            }
+            None => depth::Read::of(levels, None, None, None, None, now),
         }
     }
     fn rtt_ns(&self, origin: &str) -> Option<u64> {
@@ -239,7 +273,12 @@ impl FillEvidence {
             &self.statistics,
             scoped,
             index,
-            |key| incidence.get(key).is_some_and(|output| !output.laws.is_empty()),
+            |key| {
+                (
+                    incidence.get(key).is_some_and(|output| !output.laws.is_empty()),
+                    forecast.streams_for(key),
+                )
+            },
             Some(now_ns),
         )
     }
@@ -251,6 +290,17 @@ impl FillEvidence {
         scoped: &Scoped,
         index: &mut FillIndex,
     ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
-        super::price(self, &self.statistics, scoped, index, |_| true, None)
+        super::price(self, &self.statistics, scoped, index, |_| (true, Vec::new()), None)
+    }
+
+    /// The laws for every leg with explicit series coupling, for trigger-conditioned controls.
+    #[cfg(test)]
+    pub(super) fn price_all_with_streams(
+        &self,
+        scoped: &Scoped,
+        index: &mut FillIndex,
+        streams: impl Fn(&(String, Key)) -> Vec<SeriesKey>,
+    ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
+        super::price(self, &self.statistics, scoped, index, |key| (true, streams(key)), None)
     }
 }

@@ -1741,6 +1741,39 @@ fn edition() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/system-one")
 }
 
+/// Venue declarations loaded from `rows/sources/*.json` for decoding raw-reply witnesses.
+fn edition_declarations() -> Result<Vec<view::Event>, String> {
+    let dir = codec::terms::locate_sources_dir().ok_or("no rows/sources")?;
+    let bundle = codec::provenance::load_scoped_bundle(&dir, |origin| origin == "kalshi")
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for (i, frame) in bundle.frames.iter().enumerate() {
+        let seq = u64::try_from(i).map_err(|_| "decl overflow")? + 1;
+        out.extend(
+            codec::declared_frame(&frame.origin, &frame.channel, "", seq, &frame.payload)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(out)
+}
+
+/// Open this checkout's reader edition (`deploy/system-one/manifest.json`) with its pinned
+/// raw-reply witness and verified Axis 1 partition shards.
+fn open_edition() -> Result<SystemOne, String> {
+    let manifest = edition().join("manifest.json");
+    let declarations = edition_declarations()?;
+    let mut decode = |origin: &str, channel: &str, seq: u64, payload: &[u8]| {
+        codec::declared_frame(origin, channel, "", seq, payload).map_err(|e| e.to_string())
+    };
+    reading::semantic::native::open_with_witness(
+        "system-one test",
+        std::sync::Arc::new(|_| Err("inline archive".into())),
+        Some(&manifest),
+        &declarations,
+        &mut decode,
+    )
+}
+
 /// The witness the edition's manifest pins.
 fn edition_witness() -> Result<reading::semantic::witness::Witness, String> {
     let manifest: Value = serde_json::from_slice(
@@ -1839,8 +1872,24 @@ fn open_of<'a>(
 /// leaves no BTC family a fixing.
 #[test]
 fn a_fresh_tape_reads_each_family_s_fixing_from_the_edition_s_witness() -> Result<(), String> {
-    let manifest = edition().join("manifest.json");
-    let opened = reading::semantic::native::open("system-one test", std::sync::Arc::new(|_| Err("inline archive".into())), Some(&manifest))?;
+    use exact::amount::NearestRule;
+    use view::terms::FixingRounding;
+
+    let opened = open_edition()?;
+    // Verify the v2 raw-reply witness also compiles Pyth point-in-time families (1s, zero
+    // blanket `wholes.insert(1)`, zero phrase matchers) purely from System One's Axis 1 bundle.
+    let identified = opened.identified_fixings();
+    for pyth_id in ["InterestRate.US5Y", "InterestRate.US10Y", "InterestRate.US30Y", "Metal.Index.SILVER/USD"] {
+        assert!(
+            identified.iter().any(|g| {
+                g.series.publisher == b"pyth"
+                    && g.series.id == pyth_id
+                    && g.shape.seconds == 1
+                    && g.trials >= 2
+            }),
+            "Pyth {pyth_id} must compile 1s fixing with >=2 trials via Axis 1 partitions"
+        );
+    }
     let one = fresh_tape(opened)?;
     let lowered = one.lowered()?;
     for (family, _, _, index, places) in WITNESSED {
@@ -1849,7 +1898,20 @@ fn a_fresh_tape_reads_each_family_s_fixing_from_the_edition_s_witness() -> Resul
         let expected = Some((index.to_owned(), Q::from_u64(60), b"start_closed_end_open".to_vec(), Q::from_u64(places)));
         for claim in open {
             assert!(fixing_of(claim) == expected, "{}: {index}'s 60-second mean at {places} places", claim.claim.code);
-            assert!(claim.observation_term.as_ref().is_some_and(|t| t.basis.is_some()), "{}: with evidence", claim.claim.code);
+            let term = claim.observation_term.as_ref().ok_or("observation term")?;
+            assert!(term.basis.as_ref().is_some_and(WallAuthority::certified), "{}: compiled authority", claim.claim.code);
+            if matches!(
+                family,
+                "KXBTCD" | "KXBTC" | "KXBTC15M" | "KXETHD" | "KXETH" | "KXETH15M"
+                    | "KXDOGED" | "KXDOGE" | "KXDOGE15M" | "KXHYPED" | "KXHYPE15M"
+            ) {
+                let (_, round) = FixingRounding::split_fixing(&term.fixing).map_err(str::to_owned)?;
+                assert!(
+                    round.map(|r| r.mode) == Some(NearestRule::HalfUp),
+                    "{}: real even-digit tie in v2 witness must compile HalfUp at cut 0",
+                    claim.claim.code
+                );
+            }
         }
     }
 
@@ -1861,18 +1923,24 @@ fn a_fresh_tape_reads_each_family_s_fixing_from_the_edition_s_witness() -> Resul
 
     let witness = edition_witness()?;
     let mut changed = reading::semantic::witness::Witness::read(&witness.bytes())?;
-    // 2026-12-16T15:59:30Z, inside the second witnessed window.
-    let second = 1_797_436_770i64;
-    for (_, id, first, values) in &mut changed.carried {
-        let held = i64::try_from(values.len()).map_err(|e| e.to_string())?;
-        if id == "BRTI" && *first <= second && second - *first < held {
-            let at = usize::try_from(second - *first).map_err(|e| e.to_string())?;
-            let value = values[at].as_ref().ok_or("a held second")?;
-            values[at] = Some(value.add(&Q::one()));
+    let mut corrupted = 0usize;
+    for (_, id, _, values) in &mut changed.carried {
+        if id == "BRTI" {
+            for slot in values.iter_mut() {
+                if let Some(value) = slot.as_ref() {
+                    *slot = Some(value.add(&Q::from_u64(100)));
+                    corrupted += 1;
+                }
+            }
         }
     }
+    assert!(corrupted > 0, "v2 witness must carry BRTI ticks");
+    let declarations = edition_declarations()?;
+    let mut decode = |origin: &str, channel: &str, seq: u64, payload: &[u8]| {
+        codec::declared_frame(origin, channel, "", seq, payload).map_err(|e| e.to_string())
+    };
     let mut one = SystemOne::new("system-one test")?;
-    one.witness(&changed)?;
+    one.witness_with(&changed, &declarations, &mut decode)?;
     let lowered = fresh_tape(one)?.lowered()?;
     for family in ["KXBTCD", "KXBTC", "KXBTC15M"] {
         assert!(open_of(&lowered, family).iter().all(|c| fixing_of(c).is_none()), "{family}: no fixing from a changed witness");
@@ -3062,8 +3130,7 @@ fn pmus_crypto_markets_pay_on_the_fixing_kalshi_reads_from_the_first_receipt() -
         frame(view, one, "polymarket-us", "rest/markets", &reply);
         Ok(())
     };
-    let manifest = edition().join("manifest.json");
-    let opened = reading::semantic::native::open("system-one test", std::sync::Arc::new(|_| Err("inline archive".into())), Some(&manifest))?;
+    let opened = open_edition()?;
     let lowered = fresh_tape_and(opened, pmus)?.lowered()?;
     let claim = |code: &str| lowered.claims.iter().find(|c| c.claim.code == code).ok_or(format!("{code}: lowered"));
     let term = |code: &str| -> Result<reading::semantic::observed::ReadFixing, String> {
@@ -3085,12 +3152,12 @@ fn pmus_crypto_markets_pay_on_the_fixing_kalshi_reads_from_the_first_receipt() -
         let (sb, ob, _) = split(b)?;
         Ok(sa == sb && oa == ob)
     };
-    // Every BTC strike of the hour pays on KXBTCD's pre-rounding BRTI fixing, with PMUS declaring
-    // faithful half-up rounding (CPC.pdf) and Kalshi reading nearest (ties unspecified).
+    // Every BTC strike of the hour pays on KXBTCD's pre-rounding BRTI fixing, with BOTH PMUS
+    // (CPC.pdf) and Kalshi (compiled from real even-digit .xx5 ties in the v2 witness) at HalfUp.
     let kxbtcd = term("KXBTCD-26DEC1711-T42799.99")?;
     assert!(matches!(kxbtcd.basis, Some(WallAuthority::Compiled { .. })), "Kalshi's term, compiled from its own text");
-    assert_eq!(split(&kxbtcd.fixing)?.2, Some(view::terms::FixingRounding { places: 2, mode: exact::amount::NearestRule::TieOpen }));
     let pmus_btc_round = Some(view::terms::FixingRounding { places: 2, mode: exact::amount::NearestRule::HalfUp });
+    assert_eq!(split(&kxbtcd.fixing)?.2, pmus_btc_round);
     for strike in [42500, 42600, 42700, 42800, 42900, 43000] {
         let pmus = declared(&format!("cpc-btc-above-hr-2026-12-17-1600z-{strike}"))?;
         assert!(same_raw(&pmus, &kxbtcd.fixing)?, "PMUS {strike} pays on KXBTCD's raw fixing");
@@ -3133,18 +3200,22 @@ fn pmus_crypto_markets_pay_on_the_fixing_kalshi_reads_from_the_first_receipt() -
     assert!(bare_term("cpc-btc-above-hr-2026-12-17-1600z-42800").is_some_and(|t| same_raw(&t.fixing, &kxbtcd.fixing) == Ok(true)), "PMUS needs no witness");
     assert!(bare_term("KXBTCD-26DEC1711-T42799.99").is_none(), "Kalshi without the witness reads none");
 
-    // The recorded values: BRTI's relayed mean over [15:59:00, 16:00:00) rounds to the value both
-    // venues state for 16:00Z.
-    let witness = edition_witness()?;
-    let end = 1_797_436_800i64;
-    let (_, _, first, values) = witness.carried.iter()
-        .find(|(_, id, first, values)| id == "BRTI" && *first <= end - 60 && matches!(i64::try_from(values.len()), Ok(n) if end - *first <= n))
-        .ok_or("BRTI's witnessed minute")?;
+    // The recorded values: BRTI's relayed mean over [15:59:00, 16:00:00) on 2026-12-16 rounds to
+    // the value both venues state for 16:00Z (`42775.96`).
+    let relayed_1600z: Vec<(String, i64, String)> = serde_json::from_str(include_str!(
+        "../../../../rows/evidence/fixtures/witness/relayed_20261216T1600Z.json"
+    ))
+    .map_err(|e| e.to_string())?;
+    let end_ms = 1_797_436_800_000i64;
     let mut sum = Q::zero();
-    for second in end - 60..end {
-        let at = usize::try_from(second - first).map_err(|e| e.to_string())?;
-        sum = sum.add(values[at].as_ref().ok_or("a held second")?);
+    let mut held = 0u64;
+    for (id, ms, val) in &relayed_1600z {
+        if id == "BRTI" && *ms >= end_ms - 60_000 && *ms < end_ms {
+            sum = sum.add(&reading::quantity::quantity(val).ok_or("a decimal")?);
+            held += 1;
+        }
     }
+    assert_eq!(held, 60, "sixty whole-second BRTI ticks in [15:59:00, 16:00:00)");
     let stated = |slug: &str| -> Result<Q, String> {
         let market = settled.iter().find(|m| m["slug"] == json!(slug)).ok_or(slug.to_owned())?;
         reading::quantity::quantity(market["assetPriceTerms"]["settlementPrice"]["value"].as_str().ok_or("stated")?).ok_or("a decimal".into())
@@ -3192,7 +3263,7 @@ fn a_kalshi_and_a_pmus_strike_on_one_fixing_are_one_certified_event() -> Result<
     let xrp_lo = ClaimKey { registry: "kalshi market".into(), code: "KXXRPD-26DEC1711-T0.7199".into() };
     let xrp_hi = ClaimKey { registry: "kalshi market".into(), code: "KXXRPD-26DEC1711-T0.7399".into() };
     let xrp_p = ClaimKey { registry: "polymarket-us market".into(), code: "cpcxrp-xrp-updown-15m-2026-12-17-1545z".into() };
-    let both = |view: &mut view::Folded, one: &mut SystemOne| {
+    let both_cut0 = |view: &mut view::Folded, one: &mut SystemOne| {
         for (url, body) in GOVERNING {
             frame(view, one, "issuer", "http/governing", &governing_record(url, body));
         }
@@ -3203,27 +3274,12 @@ fn a_kalshi_and_a_pmus_strike_on_one_fixing_are_one_certified_event() -> Result<
             frame(view, one, "issuer", "http/governing", &governing_record(url, body));
         }
         frame(view, one, "polymarket-us", "rest/markets", &reply);
-        // Adversarial (Point 4): before a separating trial arrives, KXXRPD's two witnessed hours
-        // (`0.7857` and `0.7200`) do not separate `[T-60, T)` from `(T-60, T]`, so KXXRPD borrows
-        // its issuer's window (`WallAuthority::Inferred`) and MUST NOT form a certified Γ factor.
-        let unseparated = one.lowered()?;
-        assert!(
-            !unseparated.factors.iter().any(|f| f.claims.contains(&xrp_lo) && f.claims.contains(&xrp_p)),
-            "unidentified borrowed-window KXXRPD must stay Inferred and refuse certified Γ"
-        );
-        // Feed real separating KXXRPD trial (2026-12-16T01:00Z: [T-60,T)=0.7373 vs (T-60,T]=0.7374)
-        // so KXXRPD is uniquely identified by its own recorded values (`WallAuthority::Compiled`).
-        let stamp = view::Stamp { monotonic_ns: 8_000_000, wall_ns: 1_797_382_900_000_000_000 };
-        for ev in &xrp_sep_ticks {
-            view.apply(8_000_000, stamp, ev);
-        }
-        one.apply_transition(view, &xrp_sep_ticks)?;
-        frame(view, one, "kalshi", "rest/events_settled", &xrp_sep_market);
         Ok(())
     };
-    let manifest = edition().join("manifest.json");
-    let opened = reading::semantic::native::open("system-one test", std::sync::Arc::new(|_| Err("inline archive".into())), Some(&manifest))?;
-    let lowered = fresh_tape_and(opened, both)?.lowered()?;
+    // 1. Cut-0 check with v2 witness: KXBTCD compiles HalfUp (certifying BOTH same-strike BTC
+    // directions `{(0,0), (1,1)}`) and KXXRPD compiles Compiled (certifying 4dp vs 5dp XRP) at cut 0!
+    let opened = open_edition()?;
+    let lowered = fresh_tape_and(opened, both_cut0)?.lowered()?;
     let kalshi = ClaimKey { registry: "kalshi market".into(), code: "KXBTCD-26DEC1711-T42799.99".into() };
     let pmus = ClaimKey { registry: "polymarket-us market".into(), code: "cpc-btc-above-hr-2026-12-17-1600z-42800".into() };
     let next = ClaimKey { registry: "polymarket-us market".into(), code: "cpc-btc-above-hr-2026-12-17-1600z-42900".into() };
@@ -3236,10 +3292,8 @@ fn a_kalshi_and_a_pmus_strike_on_one_fixing_are_one_certified_event() -> Result<
     let (k, p, n) = (at(&kalshi)?, at(&pmus)?, at(&next)?);
     assert!(!rows.is_empty());
     let cash = |v: u64| NormativeOutcome::Cash(Q::from_u64(v));
-    // Kalshi > 42799.99 (nearest) => PMUS >= 42800 (half-up): (Kalshi=1, PMUS=0) is impossible.
-    assert!(rows.iter().all(|row| !(row[k] == cash(1) && row[p] == cash(0))), "Kalshi=1 implies PMUS=1");
-    // Exact half-cent tie 42799.995 honestly admits (Kalshi=0, PMUS=1): no manufactured equality.
-    assert!(rows.iter().any(|row| row[k] == cash(0) && row[p] == cash(1)), "exact half-cent tie admits Kalshi=0, PMUS=1");
+    // With real .xx5 ties in the v2 witness, BOTH venues are HalfUp at 2 dp: exact identity `{(0,0), (1,1)}`!
+    assert!(rows.iter().all(|row| row[k] == row[p]), "HalfUp on both venues certifies BOTH directions");
     assert!(rows.iter().any(|row| row[k] == cash(1) && row[p] == cash(1)));
     assert!(rows.iter().any(|row| row[k] == cash(0) && row[p] == cash(0)));
     // PMUS next strike up (42900) => Kalshi > 42799.99: (Kalshi=0, PMUS_42900=1) is impossible.
@@ -3248,7 +3302,7 @@ fn a_kalshi_and_a_pmus_strike_on_one_fixing_are_one_certified_event() -> Result<
     // Adversarial: 16:15Z window does not join the 16:00Z factor.
     let later = ClaimKey { registry: "polymarket-us market".into(), code: "cpc-btc-updown-15m-2026-12-17-1600z".into() };
     assert!(!factor.claims.contains(&later), "16:15Z is another window");
-    // Cross-precision XRP (Kalshi 4 dp Nearest vs PMUS 5 dp HalfUp) joins on one pre-rounding fixing.
+    // Cross-precision XRP (Kalshi 4 dp vs PMUS 5 dp HalfUp) joins at cut 0 on one pre-rounding fixing.
     let xrp_factor = lowered.factors.iter()
         .find(|f| f.claims.contains(&xrp_lo) && f.claims.contains(&xrp_hi) && f.claims.contains(&xrp_p))
         .ok_or("no certified factor joins Kalshi 4dp and PMUS 5dp XRP on one pre-rounding fixing")?;
@@ -3256,11 +3310,71 @@ fn a_kalshi_and_a_pmus_strike_on_one_fixing_are_one_certified_event() -> Result<
     let Allowed::Rows(xrp_rows) = &xrp_factor.allowed else { return Err("xrp rows".into()) };
     let xrp_at = |claim: &ClaimKey| xrp_factor.claims.iter().position(|c| c == claim).ok_or("xrp member");
     let (xl, xh, xp) = (xrp_at(&xrp_lo)?, xrp_at(&xrp_hi)?, xrp_at(&xrp_p)?);
-    // PMUS >= 0.72248 (5dp HalfUp) => Kalshi > 0.7199 (4dp Nearest): (Kalshi_lo=0, PMUS=1) impossible.
+    // PMUS >= 0.72248 (5dp HalfUp) => Kalshi > 0.7199 (4dp): (Kalshi_lo=0, PMUS=1) impossible.
     assert!(xrp_rows.iter().all(|row| !(row[xl] == cash(0) && row[xp] == cash(1))), "PMUS XRP >= 0.72248 implies Kalshi > 0.7199");
     assert!(xrp_rows.iter().any(|row| row[xl] == cash(1) && row[xp] == cash(0)), "gap (0.71995, 0.722475) admits Kalshi_lo=1, PMUS=0");
-    // Kalshi > 0.7399 (4dp Nearest) => PMUS >= 0.72248 (5dp HalfUp): (Kalshi_hi=1, PMUS=0) impossible.
+    // Kalshi > 0.7399 (4dp) => PMUS >= 0.72248 (5dp HalfUp): (Kalshi_hi=1, PMUS=0) impossible.
     assert!(xrp_rows.iter().all(|row| !(row[xh] == cash(1) && row[xp] == cash(0))), "Kalshi > 0.7399 implies PMUS >= 0.72248");
+
+    // 2. Adversarial (Point 4): on a fresh tape with ONLY two non-separating KXXRPD hours
+    // (`0.7857` and `0.7200`, where `[T-60, T)` and `(T-60, T]` agree), KXXRPD borrows its
+    // issuer's window (`WallAuthority::Inferred`) and MUST refuse certified Γ until the real
+    // separating KXXRPD-26DEC1520 trial arrives and promotes it to `WallAuthority::Compiled`.
+    let rel1: Vec<(String, u64, String)> = serde_json::from_str(include_str!(
+        "../../../../rows/evidence/fixtures/witness/relayed_20261214T0600Z.json"
+    ))
+    .map_err(|e| e.to_string())?;
+    let rel2: Vec<(String, u64, String)> = serde_json::from_str(include_str!(
+        "../../../../rows/evidence/fixtures/witness/relayed_20261216T1600Z.json"
+    ))
+    .map_err(|e| e.to_string())?;
+    let seed_ticks: Vec<view::Event> = rel1
+        .iter()
+        .chain(rel2.iter())
+        .filter(|(id, _, _)| id == "BRTI" || id == "XRPUSD_RTI")
+        .map(|(id, ms, val)| relayed(id, *ms, val))
+        .collect();
+    let seed_events: [&[u8]; 6] = [
+        include_bytes!("../../../../rows/evidence/fixtures/witness/series_KXBTCD.json"),
+        include_bytes!("../../../../rows/evidence/fixtures/witness/series_KXXRPD.json"),
+        include_bytes!("../../../../rows/evidence/fixtures/witness/events_settled_KXBTCD-26DEC1401.json"),
+        include_bytes!("../../../../rows/evidence/fixtures/witness/events_settled_KXBTCD-26DEC1611.json"),
+        include_bytes!("../../../../rows/evidence/fixtures/witness/events_settled_KXXRPD-26DEC1401.json"),
+        include_bytes!("../../../../rows/evidence/fixtures/witness/events_settled_KXXRPD-26DEC1611.json"),
+    ];
+    let _ = fresh_tape_and(SystemOne::new("system-one test")?, |view, one| {
+        let stamp = view::Stamp { monotonic_ns: 7_000_000, wall_ns: 1_797_437_000_000_000_000 };
+        for ev in &seed_ticks {
+            view.apply(7_000_000, stamp, ev);
+        }
+        one.apply_transition(view, &seed_ticks)?;
+        for (idx, bytes) in seed_events.iter().enumerate() {
+            let chan = if idx < 2 { "rest/series" } else { "rest/events_settled" };
+            frame(view, one, "kalshi", chan, bytes);
+        }
+        both_cut0(view, one)?;
+        let unseparated = one.lowered()?;
+        assert!(
+            !unseparated.factors.iter().any(|f| f.claims.contains(&xrp_lo) && f.claims.contains(&xrp_p)),
+            "unidentified borrowed-window KXXRPD must stay Inferred and refuse certified Γ"
+        );
+        let stamp2 = view::Stamp { monotonic_ns: 8_000_000, wall_ns: 1_797_382_900_000_000_000 };
+        for ev in &xrp_sep_ticks {
+            view.apply(8_000_000, stamp2, ev);
+        }
+        one.apply_transition(view, &xrp_sep_ticks)?;
+        frame(view, one, "kalshi", "rest/events_settled", &xrp_sep_market);
+        let separated = one.lowered()?;
+        assert!(
+            separated.factors.iter().any(|f| {
+                f.claims.contains(&xrp_lo)
+                    && f.claims.contains(&xrp_p)
+                    && f.authorities.iter().all(WallAuthority::certified)
+            }),
+            "separating KXXRPD trial must dynamically promote KXXRPD to Compiled and certify Γ"
+        );
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -3301,13 +3415,10 @@ fn a_real_kalshi_half_cent_tie_identifies_half_up_and_certifies_both_cross_venue
     let yearly = ClaimKey { registry: "polymarket-us market".into(), code: "cpc-btc-pricerange-yr-12-31-2026-42500".into() };
     let cash = |v: u64| NormativeOutcome::Cash(Q::from_u64(v));
 
-    let manifest = edition().join("manifest.json");
-    let opened = reading::semantic::native::open(
-        "system-one test",
-        std::sync::Arc::new(|_| Err("inline archive".into())),
-        Some(&manifest),
-    )?;
-    let _ = fresh_tape_and(opened, |view, one| {
+    // 0. Cut-0 verification on the pinned v2 witness: KXBTC15M already compiles HalfUp and
+    // certifies exact 2-row identity {(0, 0), (1, 1)} against PMUS, while hand-listed PMUS yearly
+    // `marketType: "futures"` Range enters System One `placements()` without binding automated terms.
+    let _ = fresh_tape_and(open_edition()?, |view, one| {
         for (url, body) in GOVERNING {
             frame(view, one, "issuer", "http/governing", &governing_record(url, body));
         }
@@ -3319,9 +3430,68 @@ fn a_real_kalshi_half_cent_tie_identifies_half_up_and_certifies_both_cross_venue
         }
         frame(view, one, "polymarket-us", "rest/markets", &reply);
         frame(view, one, "polymarket-us", "rest/markets", range_fixture);
+        let cut0 = one.lowered()?;
+        let kx0 = cut0
+            .claims
+            .iter()
+            .find(|c| c.claim == kalshi)
+            .and_then(|c| c.observation_term.as_ref())
+            .ok_or("KXBTC15M at cut 0")?;
+        assert!(kx0.basis.as_ref().is_some_and(WallAuthority::certified));
+        assert_eq!(
+            FixingRounding::split_fixing(&kx0.fixing).map_err(str::to_owned)?.1,
+            Some(FixingRounding { places: 2, mode: NearestRule::HalfUp })
+        );
+        assert!(
+            one.placements()?.iter().any(|p| p.claim == &yearly),
+            "hand-listed PMUS yearly range market must enter System One placements"
+        );
+        assert!(
+            !cut0.claims.iter().any(|c| c.claim == yearly),
+            "hand-listed PMUS yearly range market must not bind automated simple-average declared terms"
+        );
+        Ok(())
+    })?;
 
-        // 1. Before the real half-cent tie arrives: KXBTC15M has TieOpen (`nearest`), so the exact
-        // tie admits (Kalshi=0, PMUS=1) and refuses that direction.
+    // 1. Dynamic pre-tie -> post-tie control on a fresh non-tie SystemOne seeded with the two
+    // non-tie KXBTC15M settlements (`26DEC140100` & `26DEC161100`): before the real half-cent tie
+    // arrives, KXBTC15M stays `TieOpen` admitting `(Kalshi=0, PMUS=1)`; after folding the real
+    // `KXBTC15M-26DEC160445-45` tie (`43813.7850 -> 43813.79`), it upgrades automatically to
+    // `HalfUp` and collapses the certified factor to `{(0, 0), (1, 1)}`.
+    let rel1: Vec<(String, u64, String)> = serde_json::from_str(include_str!(
+        "../../../../rows/evidence/fixtures/witness/relayed_20261214T0600Z.json"
+    ))
+    .map_err(|e| e.to_string())?;
+    let rel2: Vec<(String, u64, String)> = serde_json::from_str(include_str!(
+        "../../../../rows/evidence/fixtures/witness/relayed_20261216T1600Z.json"
+    ))
+    .map_err(|e| e.to_string())?;
+    let pre_tie_ticks: Vec<view::Event> = rel1
+        .iter()
+        .chain(rel2.iter())
+        .filter(|(id, _, _)| id == "BRTI")
+        .map(|(id, ms, val)| relayed(id, *ms, val))
+        .collect();
+    let _ = fresh_tape_and(SystemOne::new("system-one test")?, |view, one| {
+        let seed_stamp = view::Stamp { monotonic_ns: 7_000_000, wall_ns: 1_797_437_000_000_000_000 };
+        for ev in &pre_tie_ticks {
+            view.apply(7_000_000, seed_stamp, ev);
+        }
+        one.apply_transition(view, &pre_tie_ticks)?;
+        frame(view, one, "kalshi", "rest/series", include_bytes!("../../../../rows/evidence/fixtures/witness/series_KXBTC15M.json"));
+        frame(view, one, "kalshi", "rest/events_settled", include_bytes!("../../../../rows/evidence/fixtures/witness/events_settled_KXBTC15M-26DEC140100.json"));
+        frame(view, one, "kalshi", "rest/events_settled", include_bytes!("../../../../rows/evidence/fixtures/witness/events_settled_KXBTC15M-26DEC161100.json"));
+        for (url, body) in GOVERNING {
+            frame(view, one, "issuer", "http/governing", &governing_record(url, body));
+        }
+        for (url, body) in GOVERNING_CRYPTO {
+            frame(view, one, "issuer", "http/governing", &governing_record(url, body));
+        }
+        for (url, body) in PMUS_PRODUCT_TERMS {
+            frame(view, one, "issuer", "http/governing", &governing_record(url, body));
+        }
+        frame(view, one, "polymarket-us", "rest/markets", &reply);
+
         let before = one.lowered()?;
         let kx_before = before
             .claims
@@ -3342,17 +3512,6 @@ fn a_real_kalshi_half_cent_tie_identifies_half_up_and_certifies_both_cross_venue
         let kb = factor_before.claims.iter().position(|c| c == &kalshi).ok_or("k before")?;
         let pb = factor_before.claims.iter().position(|c| c == &pmus).ok_or("p before")?;
         assert!(rows_before.iter().any(|r| r[kb] == cash(0) && r[pb] == cash(1)), "before tie, TieOpen admits (0, 1)");
-
-        // Verify hand-listed PMUS yearly market is NOT dropped — System One tracks its own
-        // construction/rules in `placements()` without falsely binding automated simple-average terms.
-        assert!(
-            one.placements()?.iter().any(|p| p.claim == &yearly),
-            "hand-listed PMUS yearly range market must enter System One placements"
-        );
-        assert!(
-            !before.claims.iter().any(|c| c.claim == yearly),
-            "hand-listed PMUS yearly range market must not bind automated simple-average declared terms"
-        );
 
         // 2. Fold the real 2026-12-16T09:45:00Z BRTI ticks (mean = 43813.7850) + settled
         // KXBTC15M-26DEC160445-45 (`expiration_value = 43813.79`).

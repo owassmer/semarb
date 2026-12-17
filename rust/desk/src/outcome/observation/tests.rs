@@ -3357,3 +3357,232 @@ fn rounding_modes_and_one_touch_inside_windows_bind_exact_ties_and_exclude_pre_w
     let crossed_inside = ot_head.law(&one_touch(true), &instant(start_ms + 119_000)).unwrap();
     assert!(crossed_inside.recorded_below(&target, true).unwrap() == (Q::zero(), Q::zero()), "in-window 60s spike crosses target");
 }
+
+#[test]
+fn value_at_and_first_open_session_mid_price_chainlink_asset_prices_and_refuse_gap_fills() {
+    use crate::outcome::credal::source_risk;
+    use exact::amount::NearestRule;
+    use view::terms::{FixingRounding, Operator, PublishedSeries};
+
+    let q = |s: &str| intake::forecast::number(s).unwrap();
+    let p = |code: &[u8]| (b"parameter".to_vec(), code.to_vec());
+    let name = |code: &[u8]| ParamValue::Quantity {
+        quantity: exact::name::Quantity::of(exact::name::Scoped::of(b"observation value", code)),
+    };
+    let whole_number = |n: u64| ParamValue::Scalar { value: Q::from_u64(n) };
+
+    // Build a real-schema PMUS `rest/asset_prices` reply with 121 1S candles:
+    // - commodity:gold has live ticks for t0..t0+119, and a gap-filled `tickCount: 0` at T = t0+120.
+    // - equity:usa500 has live ticks for t0..=t0+120 (including exact T = t0+120).
+    let t0_s = 1_797_460_000i64;
+    let t_end_s = t0_s + 120;
+    let t_end_ms = t_end_s * 1_000;
+    let mut gold_candles = Vec::new();
+    let mut eq_candles = Vec::new();
+    for i in 0..=120i64 {
+        let ts = t0_s + i;
+        // Slight oscillation so measured log-return variance > 0.
+        let gold_cents = 366_400 + (i % 7) * 25 + i * 2;
+        let eq_cents = 696_800 + (i % 5) * 40 + i * 3;
+        let gold_px = format!("{}.{:02}", gold_cents / 100, gold_cents % 100);
+        let eq_px = format!("{}.{:02}", eq_cents / 100, eq_cents % 100);
+        let gold_tc = if i == 120 { 0 } else { 1 };
+        gold_candles.push(serde_json::json!({
+            "timestamp": ts, "open": gold_px, "high": gold_px, "low": gold_px, "close": gold_px, "tickCount": gold_tc
+        }));
+        eq_candles.push(serde_json::json!({
+            "timestamp": ts, "open": eq_px, "high": eq_px, "low": eq_px, "close": eq_px, "tickCount": 1
+        }));
+    }
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "series": [
+            {
+                "asset": {"assetClass": "ASSET_CLASS_COMMODITY", "symbol": "gold"},
+                "currency": "USD",
+                "bucket": "ASSET_PRICE_BUCKET_1S",
+                "from": t0_s,
+                "to": t_end_s,
+                "candles": gold_candles
+            },
+            {
+                "asset": {"assetClass": "ASSET_CLASS_EQUITY", "symbol": "usa500"},
+                "currency": "",
+                "bucket": "ASSET_PRICE_BUCKET_1S",
+                "from": t0_s,
+                "to": t_end_s,
+                "candles": eq_candles
+            }
+        ]
+    }))
+    .unwrap();
+
+    let codecs = intake::declared_codecs().expect("declared codecs");
+    let events = codecs
+        .decode("polymarket-us", "rest/asset_prices", "", 1, &payload)
+        .expect("decode asset_prices");
+    // 120 gold ticks (tickCount: 0 at T dropped!) + 121 equity ticks = 241 total.
+    assert_eq!(events.len(), 241);
+
+    let mut head = Head::new(&source_risk(1));
+    for ev in &events {
+        head.observe(ev).unwrap();
+    }
+
+    let gold_fixing = Fixing {
+        series: PublishedSeries {
+            publisher: (b"publisher".to_vec(), b"chainlink".to_vec()),
+            id: "commodity:gold".into(),
+        },
+        operators: vec![
+            Operator {
+                op: (b"operator".to_vec(), b"value_at".to_vec()),
+                params: [(p(b"at"), ParamValue::Instant { value: instant(t_end_ms) })].into(),
+            },
+            Operator {
+                op: (b"operator".to_vec(), b"round".to_vec()),
+                params: [(p(b"places"), whole_number(2)), (p(b"mode"), name(b"half_up"))].into(),
+            },
+        ],
+    };
+    let eq_fixing = Fixing {
+        series: PublishedSeries {
+            publisher: (b"publisher".to_vec(), b"chainlink".to_vec()),
+            id: "US500/USD-Streams-RegularHoursEquityPrice".into(),
+        },
+        operators: vec![
+            Operator {
+                op: (b"operator".to_vec(), b"first_open_session_mid".to_vec()),
+                params: [
+                    (p(b"observationsTimestamp"), ParamValue::Instant { value: instant(t_end_ms) }),
+                    (p(b"lastSeenTimestampNs"), name(b"at_or_after_session_open")),
+                    (
+                        p(b"unit"),
+                        ParamValue::Quantity {
+                            quantity: exact::name::Quantity::of(exact::name::Scoped::of(
+                                b"polymarket-us index points",
+                                b"usa500",
+                            )),
+                        },
+                    ),
+                ]
+                .into(),
+            },
+            Operator {
+                op: (b"operator".to_vec(), b"round_half_up".to_vec()),
+                params: [(p(b"places"), whole_number(2))].into(),
+            },
+        ],
+    };
+
+    // Program compilation checks for both instant operators + round_half_up.
+    let gp = Program::of(&gold_fixing).expect("value_at program");
+    assert_eq!(gp.seconds, 1);
+    assert_eq!(gp.closure, Closure::StartOpenEndClosed);
+    assert_eq!(gp.window(), vec![t_end_ms]);
+    assert_eq!(gp.rounding, Some(FixingRounding { places: 2, mode: NearestRule::HalfUp }));
+
+    let ep = Program::of(&eq_fixing).expect("first_open_session_mid program");
+    assert_eq!(ep.seconds, 1);
+    assert_eq!(ep.closure, Closure::StartOpenEndClosed);
+    assert_eq!(ep.window(), vec![t_end_ms]);
+    assert_eq!(ep.rounding, Some(FixingRounding { places: 2, mode: NearestRule::HalfUp }));
+
+    // Positive (before T): both gold and usa500 price honestly before expiry.
+    let before = instant(t_end_ms - 15_000);
+    let gold_pre = head.law(&gold_fixing, &before).expect("pre-expiry gold law");
+    let (g_lo, g_hi) = gold_pre.recorded_below(&q("3666.50"), true).unwrap();
+    assert!(g_lo.compare(&g_hi) != Cmp::Greater && g_hi.is_positive());
+
+    // Positive (at T with tickCount == 1): usa500 resolves deterministically to 6971.60.
+    // At i=120: 6968.00 + (120%5)*0.40 + 120*0.03 = 6968.00 + 0 + 3.60 = 6971.60.
+    let eq_at_t = head.law(&eq_fixing, &instant(t_end_ms)).expect("usa500 at T");
+    assert_eq!(eq_at_t.law.n_observed, 1);
+    assert_eq!(eq_at_t.law.n_window, 1);
+    assert!(eq_at_t.recorded_below(&q("6971.60"), true).unwrap() == (Q::zero(), Q::zero()));
+    assert!(eq_at_t.recorded_below(&q("6971.61"), true).unwrap() == (Q::one(), Q::one()));
+
+    // Adversarial: gold candle at T had tickCount == 0 (dropped!), so at T + 10s the head MUST NOT
+    // treat T as observed (either refuses or reports n_observed == 0).
+    if let Ok(stale_gold) = head.law(&gold_fixing, &instant(t_end_ms + 10_000)) {
+        assert_eq!(stale_gold.law.n_observed, 0, "dropped tickCount==0 bar must never fake a resolved tick at T");
+    }
+
+    // Adversarial (unit validation): first_open_session_mid requires dimensionless index-point
+    // series (Dimension::Ratio), so binding it to USD-denominated commodity:gold must be refused.
+    let bad_unit_fixing = Fixing {
+        series: PublishedSeries {
+            publisher: (b"publisher".to_vec(), b"chainlink".to_vec()),
+            id: "commodity:gold".into(),
+        },
+        operators: eq_fixing.operators.clone(),
+    };
+    assert!(matches!(
+        head.law(&bad_unit_fixing, &before),
+        Err("first_open_session_mid requires dimensionless index-point series unit")
+    ));
+
+    // Real settled PMUS verification (2026-10-22T16:30:00Z cpausp-gold-updown-15m & 2026-12-16T21:00:00Z
+    // ivcusfhmh-usa500-updown-1d): c[T-1] != c[T], proving value_at / first_open_session_mid resolve
+    // to exact candle timestamp T (StartOpenEndClosed) and reproduce PMUS's published priceToBeat.
+    let real_payload = br#"{
+      "series": [
+        {
+          "asset": {"assetClass": "ASSET_CLASS_COMMODITY", "symbol": "gold"},
+          "currency": "USD",
+          "bucket": "ASSET_PRICE_BUCKET_1S",
+          "from": 1792686599,
+          "to": 1792686600,
+          "candles": [
+            {"timestamp": 1792686599, "open": "4048.14", "high": "4048.14", "low": "4048.14", "close": "4048.14", "tickCount": 1},
+            {"timestamp": 1792686600, "open": "4047.82", "high": "4047.82", "low": "4047.82", "close": "4047.82", "tickCount": 1}
+          ]
+        },
+        {
+          "asset": {"assetClass": "ASSET_CLASS_EQUITY", "symbol": "usa500"},
+          "currency": "",
+          "bucket": "ASSET_PRICE_BUCKET_1S",
+          "from": 1797454799,
+          "to": 1797454800,
+          "candles": [
+            {"timestamp": 1797454799, "open": "6967.90", "high": "6967.90", "low": "6967.90", "close": "6967.90", "tickCount": 1},
+            {"timestamp": 1797454800, "open": "6969.13", "high": "6969.13", "low": "6969.13", "close": "6969.13", "tickCount": 1}
+          ]
+        }
+      ]
+    }"#;
+    let mut real_head = Head::new(&risk());
+    let codecs = intake::declared_codecs().expect("declared codecs");
+    for ev in codecs
+        .decode("polymarket-us", "rest/asset_prices", "", 2, real_payload)
+        .expect("decode real settled PMUS candles")
+    {
+        real_head.observe(&ev).expect("observe real settled candle");
+    }
+    let t_gold_ms = 1_792_686_600_000i64;
+    let real_gold = Fixing {
+        series: gold_fixing.series.clone(),
+        operators: vec![
+            Operator {
+                op: (b"operator".to_vec(), b"value_at".to_vec()),
+                params: [(p(b"at"), ParamValue::Instant { value: instant(t_gold_ms) })].into(),
+            },
+            gold_fixing.operators[1].clone(),
+        ],
+    };
+    let g_law = real_head.law(&real_gold, &instant(t_gold_ms)).expect("real gold at T");
+    // Published priceToBeat = 4047.82 (c[T]), refuting c[T-1] = 4048.14!
+    assert!(g_law.recorded_below(&q("4047.82"), true).unwrap() == (Q::zero(), Q::zero()));
+    assert!(g_law.recorded_below(&q("4047.83"), true).unwrap() == (Q::one(), Q::one()));
+
+    let t_spx_ms = 1_797_454_800_000i64;
+    let mut real_spx_op = eq_fixing.operators[0].clone();
+    real_spx_op.params.insert(p(b"observationsTimestamp"), ParamValue::Instant { value: instant(t_spx_ms) });
+    let real_spx = Fixing {
+        series: eq_fixing.series.clone(),
+        operators: vec![real_spx_op, eq_fixing.operators[1].clone()],
+    };
+    let s_law = real_head.law(&real_spx, &instant(t_spx_ms)).expect("real usa500 at T");
+    // Published priceToBeat = 6969.13 (c[T]), refuting c[T-1] = 6967.90!
+    assert!(s_law.recorded_below(&q("6969.13"), true).unwrap() == (Q::zero(), Q::zero()));
+    assert!(s_law.recorded_below(&q("6969.14"), true).unwrap() == (Q::one(), Q::one()));
+}

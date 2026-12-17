@@ -381,7 +381,7 @@ impl Fills {
     /// A digest of every count: the kinds in order, each with what was counted of it.
     pub fn digest(&self) -> [u8; 32] {
         let mut h = crate::markout::Sha256::new();
-        h.update(b"semarb:fill-counts:v7");
+        h.update(b"semarb:fill-counts:v8");
         h.update(self.flow.digest());
         h.update(self.activity.digest());
         h.update(self.unmeasured.to_le_bytes());
@@ -433,7 +433,12 @@ impl Fills {
         }
         let snapshot = super::menu::PricingSnapshot::of_market(view)?;
         let (groups, refusals) = self.price_orders(
-            &snapshot, scoped, &snapshot.index, &mut FillIndex::default(), routes, |key| priced.contains(key),
+            &snapshot,
+            scoped,
+            &snapshot.index,
+            &mut FillIndex::default(),
+            routes,
+            |key| (priced.contains(key), Vec::new()),
         )?;
         Ok((CredalSet { laws: groups.iter().cloned().collect() }, refusals))
     }
@@ -452,7 +457,10 @@ impl Fills {
     ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
         let incidence = forecast.incidence();
         self.price_orders(snapshot, scoped, books, index, routes, |key| {
-            incidence.get(key).is_some_and(|output| !output.laws.is_empty())
+            (
+                incidence.get(key).is_some_and(|output| !output.laws.is_empty()),
+                forecast.streams_for(key),
+            )
         })
     }
 
@@ -463,10 +471,10 @@ impl Fills {
         books: &BookIndex,
         index: &mut FillIndex,
         routes: &RoundTrips,
-        priced: impl Fn(&(String, Key)) -> bool,
+        query: impl Fn(&(String, Key)) -> (bool, Vec<activity::SeriesKey>),
     ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
         let reads = evidence::LiveReads { fills: self, snapshot, books, routes };
-        price(&reads, &self.statistics, scoped, index, priced, None)
+        price(&reads, &self.statistics, scoped, index, query, None)
     }
 }
 
@@ -611,7 +619,7 @@ reads: &impl evidence::Reads,
 statistics: &Arc<Statistics>,
 scoped: &Scoped,
 index: &mut FillIndex,
-priced: impl Fn(&(String, Key)) -> bool,
+query: impl Fn(&(String, Key)) -> (bool, Vec<activity::SeriesKey>),
 now: Option<u64>,
 ) -> Result<(FillLaws, BTreeMap<String, u64>), String> {
     let mut bands = BTreeMap::new();
@@ -645,12 +653,16 @@ now: Option<u64>,
             continue;
         }
         visited += 1;
+        let priced = |name: &(String, Key)| query(name).0;
         let inputs = segments::Inputs::of(menu, reads, &priced, &index.segments);
         let at = match now {
             Some(ns) => ns,
             None => menu.at.monotonic_ns,
         };
-        let cold = |name: &(String, Key)| reads.cold(name, at);
+        let cold = |name: &(String, Key)| {
+            let (_, coupled) = query(name);
+            reads.cold(name, &coupled, at)
+        };
         if let Some(key) = &inputs {
             if let Some(reused) = index.segments.get_mut(&key.name) {
                 let prior = reused.seen != index.seen;
@@ -1012,12 +1024,12 @@ mod tests {
         let snapshot = crate::outcome::menu::PricingSnapshot::of_market(&view).unwrap();
         let fills = tracked(&view, &leg);
         let mut cache = FillIndex::default();
-        let mut price = |priced| fills.price_orders(&snapshot, &scoped, &books, &mut cache, &routes, |_| priced).unwrap();
+        let mut price = |priced| fills.price_orders(&snapshot, &scoped, &books, &mut cache, &routes, |_| (priced, Vec::new())).unwrap();
         let (first, _) = price(true);
         let (second, counts) = price(true);
         assert!(first.law_count() > 0);
         assert!(std::ptr::eq(first.iter().next().unwrap(), second.iter().next().unwrap()));
-        let (fresh, expected) = fills.price_orders(&snapshot, &scoped, &books, &mut FillIndex::default(), &routes, |_| true).unwrap();
+        let (fresh, expected) = fills.price_orders(&snapshot, &scoped, &books, &mut FillIndex::default(), &routes, |_| (true, Vec::new())).unwrap();
         assert_eq!(counts, expected);
         let dense = CredalSet { laws: fresh.iter().cloned().collect() };
         let rates = BTreeMap::new();
@@ -1030,11 +1042,11 @@ mod tests {
         assert_eq!(cache.segments.len(), 1);
         let mut empty = scoped;
         let menus = std::mem::take(&mut empty.menus);
-        let (retired, _) = fills.price_orders(&snapshot, &empty, &books, &mut cache, &routes, |_| true).unwrap();
+        let (retired, _) = fills.price_orders(&snapshot, &empty, &books, &mut cache, &routes, |_| (true, Vec::new())).unwrap();
         assert_eq!(retired.law_count(), 0);
         assert!(cache.segments.is_empty());
         empty.menus = menus;
-        let (restored, _) = fills.price_orders(&snapshot, &empty, &books, &mut cache, &routes, |_| true).unwrap();
+        let (restored, _) = fills.price_orders(&snapshot, &empty, &books, &mut cache, &routes, |_| (true, Vec::new())).unwrap();
         assert_eq!(restored.law_count(), first.law_count());
         assert!(!std::ptr::eq(first.iter().next().unwrap(), restored.iter().next().unwrap()));
     }
@@ -1056,7 +1068,7 @@ mod tests {
         let books = BookIndex::at(&view);
         let snapshot = crate::outcome::menu::PricingSnapshot::of_market(&view).unwrap();
         let price = |fills: &Fills, index: &mut FillIndex| {
-            fills.price_orders(&snapshot, &scoped, &books, index, &routes, |_| true).unwrap().0
+            fills.price_orders(&snapshot, &scoped, &books, index, &routes, |_| (true, Vec::new())).unwrap().0
         };
         let bounds = |rows: &FillLaws| rows.iter().map(|law| match law {
             Law::Event { lower, .. } | Law::SequentialFill { lower, .. } => (None, lower.clone()),

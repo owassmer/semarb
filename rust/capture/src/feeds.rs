@@ -241,6 +241,36 @@ fn append_query_param(base: &str, key: &str, value: &str) -> String {
     format!("{base}{sep}{key}={value}")
 }
 
+/// Append a declarative cursor-anchored lookback query parameter to a REST path:
+/// starts at `now_unix_s - initial_lookback_s` on the first completed poll of a run, and on every
+/// subsequent poll anchors `from` to `last_ok_unix_s - lookback_s` (clamped at
+/// `now_unix_s - max_back` so a prolonged stall respects the venue's candle cap while returning
+/// `gap_exceeded = true` so the gap is logged explicitly). A late or failed poll does not advance
+/// `last_ok_unix_s`, so the next successful poll automatically recovers the missed interval.
+fn apply_time_window(
+    path: &str,
+    window: &view::TimeWindowQuery,
+    now_unix_s: u64,
+    last_ok_unix_s: Option<u64>,
+) -> Option<(String, bool)> {
+    let max_back = match window.initial_lookback_s {
+        Some(initial) if initial > window.lookback_s => initial,
+        Some(_) | None => window.lookback_s,
+    };
+    let earliest_s = now_unix_s.checked_sub(max_back)?;
+    let (start_s, gap_exceeded) = match last_ok_unix_s {
+        None => (earliest_s, false),
+        Some(prev) => match prev.checked_sub(window.lookback_s) {
+            Some(desired) if desired >= earliest_s => (desired, false),
+            Some(_) | None => (earliest_s, true),
+        },
+    };
+    Some((
+        append_query_param(path, &window.parameter, &start_s.to_string()),
+        gap_exceeded,
+    ))
+}
+
 /// Deterministic FNV-1a 64-bit shard selector partitioning symbols cleanly across parallel WS
 /// connections with zero overlap.
 fn shard_of_symbol(symbol: &str, shard_count: usize) -> usize {
@@ -864,6 +894,28 @@ pub(crate) fn leading_prerequisite_count(eps: &[view::RestEndpointSpec]) -> usiz
 #[derive(Default)]
 struct PageKeys(BTreeMap<usize, BTreeSet<String>>);
 
+fn extract_pair_key(row: &Value, pair: &view::terms::KeyPair) -> Option<String> {
+    let mut cur = row;
+    for segment in &pair.object_path {
+        cur = cur.get(segment)?;
+    }
+    let raw_prefix = cur.get(&pair.prefix_field).and_then(Value::as_str)?;
+    let raw_bytes = raw_prefix.as_bytes();
+    let strip_bytes = pair.strip_prefix.as_bytes();
+    if raw_bytes.len() <= strip_bytes.len() || &raw_bytes[..strip_bytes.len()] != strip_bytes {
+        return None;
+    }
+    let stripped = raw_prefix[strip_bytes.len()..].to_ascii_lowercase();
+    if pair.exclude_prefixes.iter().any(|ex| ex == &stripped) {
+        return None;
+    }
+    let val = cur
+        .get(&pair.value_field)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    Some(format!("{stripped}{}{val}", pair.separator))
+}
+
 impl PageKeys {
     fn observe(&mut self, endpoints: &[view::RestEndpointSpec], channel: &str, page: &Value, cycle: u64) {
         for (index, endpoint) in endpoints.iter().enumerate() {
@@ -881,6 +933,19 @@ impl PageKeys {
                             self.0.entry(index).or_default().insert(key.to_owned());
                         }
                     }
+                    if let Some(pair) = &input.pair {
+                        if let Some(nested) = &pair.nested_array {
+                            if let Some(children) = row.get(nested).and_then(Value::as_array) {
+                                for child in children {
+                                    if let Some(key) = extract_pair_key(child, pair) {
+                                        self.0.entry(index).or_default().insert(key);
+                                    }
+                                }
+                            }
+                        } else if let Some(key) = extract_pair_key(row, pair) {
+                            self.0.entry(index).or_default().insert(key);
+                        }
+                    }
                 }
             }
         }
@@ -891,6 +956,18 @@ impl PageKeys {
             return vec![endpoint.path.clone()];
         };
         let keys: Vec<_> = self.0.remove(&index).into_iter().flatten().collect();
+        if query.repeat_parameter {
+            return keys
+                .chunks(query.batch_size.get())
+                .map(|batch| {
+                    let mut out = endpoint.path.clone();
+                    for key in batch {
+                        out = append_query_param(&out, &query.parameter, &percent_encode_query(key));
+                    }
+                    out
+                })
+                .collect();
+        }
         if matches!(endpoint.pagination, PaginationSpec::Single) {
             let (base, _) = endpoint
                 .path
@@ -1132,6 +1209,7 @@ pub(crate) fn run_rest_manifest_poller(
         }
     }
     let mut walked_whole: Vec<bool> = vec![false; manifest.rest_endpoints.len()];
+    let mut last_time_window_unix_s: Vec<Option<u64>> = vec![None; manifest.rest_endpoints.len()];
     let linked_lane = manifest.rest_endpoints.iter().all(linked);
     let mut live_keys = LifecycleKeys::default();
     let listens = manifest.rest_endpoints.iter().any(|ep| {
@@ -1204,6 +1282,37 @@ pub(crate) fn run_rest_manifest_poller(
                 }
             }
             let paths = page_keys.paths(ep_idx, ep);
+            let mut time_window_poll_s = None;
+            let paths = match &ep.time_window {
+                Some(window) => {
+                    // classified(wire_fact): nanoseconds in a second
+                    let now_unix_s = clock::now().wall_ns / 1_000_000_000;
+                    time_window_poll_s = Some(now_unix_s);
+                    let mut warned = false;
+                    paths
+                        .into_iter()
+                        .filter_map(|p| {
+                            let (url, gap_exceeded) =
+                                apply_time_window(&p, window, now_unix_s, last_time_window_unix_s[ep_idx])?;
+                            if gap_exceeded && !warned {
+                                warned = true;
+                                if let Some(prev) = last_time_window_unix_s[ep_idx] {
+                                    if let Some(gap_s) = now_unix_s.checked_sub(prev) {
+                                        eprintln!(
+                                            "capture: {origin} {}: time_window gap exceeded max lookback ({gap_s}s since last ok poll)",
+                                            ep.channel,
+                                        );
+                                    }
+                                }
+                            }
+                            Some(url)
+                        })
+                        .collect()
+                }
+                None => paths,
+            };
+            let single_batch_count = paths.len();
+            let mut single_batch_ok: usize = 0;
             let mut handle_page = |body: &[u8], val: &Value, _page_num: usize| {
                 if ep.extract_governing_urls {
                     enqueue_governing_from_frame(
@@ -1292,7 +1401,10 @@ pub(crate) fn run_rest_manifest_poller(
                         };
                         if let Ok(val) = serde_json::from_slice::<Value>(&body) {
                             handle_page(&body, &val, 1);
-                            ep_walk_completed = true;
+                            single_batch_ok += 1;
+                            if single_batch_ok == single_batch_count {
+                                ep_walk_completed = true;
+                            }
                         }
                         if ep.require_auth && status==200
                             && !account.is_empty()
@@ -1739,6 +1851,9 @@ pub(crate) fn run_rest_manifest_poller(
             }
 
             if ep_walk_completed {
+                if let Some(poll_s) = time_window_poll_s {
+                    last_time_window_unix_s[ep_idx] = Some(poll_s);
+                }
                 for walk in walks {
                     walk.complete(&catalogue);
                 }
@@ -5606,5 +5721,94 @@ mod tests {
         )
         .is_err());
         assert!(reply(2, br#"{"id":2,"type":"error","msg":{"code":27}}"#).is_err());
+    }
+
+    #[test]
+    fn declarative_time_window_anchors_to_last_ok_poll_and_discovers_assets_open_universe() {
+        let declarations = codec::terms::decode_venue_terms(include_bytes!(
+            "../../../rows/sources/polymarket-us.json"
+        ))
+        .expect("retained source");
+        let manifest = declarations
+            .iter()
+            .find_map(|event| {
+                if let view::Event::VenueTermDeclared(term) = event {
+                    if let view::VenueTermRule::FeedManifest(manifest) = &term.rule {
+                        return Some(manifest);
+                    }
+                }
+                None
+            })
+            .expect("pmus feed manifest");
+        let ep_idx = manifest
+            .rest_endpoints
+            .iter()
+            .position(|ep| ep.channel == "rest/asset_prices")
+            .expect("pmus rest/asset_prices endpoint");
+        let ep = &manifest.rest_endpoints[ep_idx];
+        let tw = ep.time_window.as_ref().expect("time_window declared");
+        assert_eq!(tw.parameter, "from");
+        assert_eq!(tw.lookback_s, 30);
+        assert_eq!(tw.initial_lookback_s, Some(3600));
+        assert!(ep.dedup_unchanged);
+        assert_eq!(ep.every_n_cycles, 1);
+        // Zero closed asset list in path: assets are discovered dynamically via key_query.
+        assert_eq!(
+            ep.path,
+            "/v1/asset-prices/history?to=0&bucket=ASSET_PRICE_BUCKET_1S"
+        );
+        assert!(ep
+            .key_query
+            .as_ref()
+            .is_some_and(|q| q.repeat_parameter && q.batch_size.get() == 10));
+
+        // Open-universe asset discovery from live events/markets (including unseen future asset classes
+        // like ASSET_CLASS_FX and new commodities like copper, while excluding crypto).
+        let page = serde_json::json!({
+            "events": [{
+                "markets": [
+                    {"assetPriceTerms": {"asset": {"assetClass": "ASSET_CLASS_CRYPTO", "symbol": "btc"}}},
+                    {"assetPriceTerms": {"asset": {"assetClass": "ASSET_CLASS_COMMODITY", "symbol": "gold"}}},
+                    {"assetPriceTerms": {"asset": {"assetClass": "ASSET_CLASS_COMMODITY", "symbol": "copper"}}},
+                    {"assetPriceTerms": {"asset": {"assetClass": "ASSET_CLASS_EQUITY", "symbol": "usa500"}}},
+                    {"assetPriceTerms": {"asset": {"assetClass": "ASSET_CLASS_FX", "symbol": "eurusd"}}}
+                ]
+            }]
+        });
+        let mut keys = super::PageKeys::default();
+        keys.observe(&manifest.rest_endpoints, "rest/events_open", &page, 0);
+        let paths = keys.paths(ep_idx, ep);
+        assert_eq!(
+            paths,
+            vec![
+                "/v1/asset-prices/history?to=0&bucket=ASSET_PRICE_BUCKET_1S&assets=commodity%3Acopper&assets=commodity%3Agold&assets=equity%3Ausa500&assets=fx%3Aeurusd"
+                    .to_owned()
+            ]
+        );
+
+        // Cursor-anchored time window: initial backfill covers 3600s, steady-state covers
+        // last_ok - 30, and a 120s poll failure/delay does NOT advance last_ok so the next poll
+        // widens `from` automatically to recover all missed seconds without data loss.
+        let t0 = 1_797_465_000u64;
+        let (first, gap0) = super::apply_time_window(&paths[0], tw, t0, None).expect("initial window");
+        assert!(!gap0);
+        assert_eq!(first, format!("{}&from={}", paths[0], t0 - 3600));
+
+        let (steady, gap1) = super::apply_time_window(&paths[0], tw, t0 + 10, Some(t0)).expect("steady window");
+        assert!(!gap1);
+        assert_eq!(steady, format!("{}&from={}", paths[0], t0 - 30));
+
+        // Delayed / failed poll for 120 s (last_ok still t0): widens to t0 - 30 (150 s back) with 0 loss!
+        let (recovered, gap2) = super::apply_time_window(&paths[0], tw, t0 + 120, Some(t0)).expect("recovered window");
+        assert!(!gap2);
+        assert_eq!(recovered, format!("{}&from={}", paths[0], t0 - 30));
+
+        // Outage > initial_lookback_s (3600 s): clamps cleanly to max_back and flags gap_exceeded = true.
+        let (clamped, gap3) = super::apply_time_window(&paths[0], tw, t0 + 5000, Some(t0)).expect("clamped window");
+        assert!(gap3);
+        assert_eq!(clamped, format!("{}&from={}", paths[0], t0 + 5000 - 3600));
+
+        // Underflow guard: clock smaller than lookback refuses instead of fabricating from=0.
+        assert_eq!(super::apply_time_window("/v1/series", tw, 10, None), None);
     }
 }

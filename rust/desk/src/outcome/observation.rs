@@ -162,41 +162,99 @@ fn whole(value: &ParamValue) -> Result<i64, Refusal> {
 }
 
 impl Program {
-    /// The program of `fixing`: a trailing mean of the series over a window ending at an
-    /// instant, then a rounding to the nearest at some places, or the mean alone.
+    /// The program of `fixing`: a trailing mean or single-instant observation (`value_at` /
+    /// `first_open_session_mid`), followed by optional rounding (`round` / `round_half_up`) and
+    /// optional terminal running extremum (`running_max` / `running_min`).
     pub fn of(fixing: &Fixing) -> Result<Self, Refusal> {
         let mut ops = fixing.operators.iter();
-        let Some(mean) = ops.next() else {
+        let Some(first) = ops.next() else {
             return Err("the fixing applies no operator to its series");
         };
-        if mean.op != key(b"operator", b"trailing_mean") {
-            return Err("the head has no law for the fixing's first operator");
-        }
-        let end_ms = match param(mean, b"end")? {
-            ParamValue::Instant { value } => {
-                let ns = instant_ns(value)?;
-                if ns.rem_euclid(1_000_000) != 0 {
-                    return Err("sub-millisecond fixing end");
+        let instant_ms_of = |value: &ParamValue| -> Result<i64, Refusal> {
+            match value {
+                ParamValue::Instant { value } => {
+                    let ns = instant_ns(value)?;
+                    if ns.rem_euclid(1_000_000) != 0 {
+                        return Err("sub-millisecond fixing end");
+                    }
+                    i64::try_from(ns.div_euclid(1_000_000)).map_err(|_| "a window end out of range")
                 }
-                i64::try_from(ns.div_euclid(1_000_000)).map_err(|_| "a window end out of range")?
+                ParamValue::Quantity { .. }
+                | ParamValue::Scalar { .. }
+                | ParamValue::Asset { .. }
+                | ParamValue::Flag { .. }
+                | ParamValue::Legs { .. }
+                | ParamValue::Agreement { .. }
+                | ParamValue::Source { .. }
+                | ParamValue::Inline { .. } => Err("a window end is not an instant"),
             }
-            ParamValue::Quantity { .. }
-            | ParamValue::Scalar { .. }
-            | ParamValue::Asset { .. }
-            | ParamValue::Flag { .. }
-            | ParamValue::Legs { .. }
-            | ParamValue::Agreement { .. }
-            | ParamValue::Source { .. }
-            | ParamValue::Inline { .. } => return Err("a window end is not an instant"),
         };
-        let seconds = whole(param(mean, b"seconds")?)?;
-        if seconds <= 0 {
-            return Err("a window of no seconds");
-        }
-        let closure = match named(param(mean, b"interval")?)? {
-            b"start_closed_end_open" => Closure::StartClosedEndOpen,
-            b"start_open_end_closed" => Closure::StartOpenEndClosed,
-            _ => return Err("the head has no law for the window's closure"),
+        let (end_param, end_ms, seconds, closure, trim) = if first.op == key(b"operator", b"trailing_mean") {
+            let end_param = param(first, b"end")?;
+            let end_ms = instant_ms_of(end_param)?;
+            let seconds = whole(param(first, b"seconds")?)?;
+            if seconds <= 0 {
+                return Err("a window of no seconds");
+            }
+            let closure = match named(param(first, b"interval")?)? {
+                b"start_closed_end_open" => Closure::StartClosedEndOpen,
+                b"start_open_end_closed" => Closure::StartOpenEndClosed,
+                _ => return Err("the head has no law for the window's closure"),
+            };
+            let count = |fraction: &ParamValue| -> Result<u64, Refusal> {
+                let ParamValue::Scalar { value } = fraction else {
+                    return Err("trim fraction is not numeric");
+                };
+                let samples = value.mul(&Q::from_u64(seconds.unsigned_abs()));
+                let n = whole(&ParamValue::Scalar { value: samples })?;
+                u64::try_from(n).map_err(|_| "negative trim fraction")
+            };
+            let trim = match (
+                first.params.len(),
+                first.params.get(&key(b"parameter", b"trim_lower")),
+                first.params.get(&key(b"parameter", b"trim_upper")),
+            ) {
+                (3, None, None) => [0, 0],
+                (5, Some(lo), Some(hi)) => [count(lo)?, count(hi)?],
+                _ => return Err("incomplete or unsupported sampling parameters"),
+            };
+            if trim[0].checked_add(trim[1]).is_none_or(|n| n >= seconds.unsigned_abs()) {
+                return Err("trimming removes the whole fixing");
+            }
+            (end_param, end_ms, seconds, closure, trim)
+        } else if first.op == key(b"operator", b"value_at") {
+            if first.params.len() != 1 {
+                return Err("unsupported value_at parameters");
+            }
+            let end_param = param(first, b"at")?;
+            let end_ms = instant_ms_of(end_param)?;
+            (end_param, end_ms, 1, Closure::StartOpenEndClosed, [0, 0])
+        } else if first.op == key(b"operator", b"first_open_session_mid") {
+            // classified(wire_fact): first_open_session_mid takes observationsTimestamp, lastSeenTimestampNs, unit
+            if first.params.len() != 3 || named(param(first, b"lastSeenTimestampNs")?)? != b"at_or_after_session_open" {
+                return Err("unsupported first_open_session_mid parameters");
+            }
+            let unit_code = match param(first, b"unit")? {
+                ParamValue::Asset { asset } => asset.id().code(),
+                ParamValue::Quantity { quantity } => quantity.id().code(),
+                ParamValue::Scalar { .. }
+                | ParamValue::Flag { .. }
+                | ParamValue::Inline { .. }
+                | ParamValue::Source { .. }
+                | ParamValue::Agreement { .. }
+                | ParamValue::Instant { .. }
+                | ParamValue::Legs { .. } => {
+                    return Err("first_open_session_mid unit must be an asset or named quantity");
+                }
+            };
+            if unit_code.is_empty() {
+                return Err("first_open_session_mid requires non-empty named unit");
+            }
+            let end_param = param(first, b"observationsTimestamp")?;
+            let end_ms = instant_ms_of(end_param)?;
+            (end_param, end_ms, 1, Closure::StartOpenEndClosed, [0, 0])
+        } else {
+            return Err("the head has no law for the fixing's first operator");
         };
         let duration = seconds
             .checked_mul(1000)
@@ -205,28 +263,10 @@ impl Program {
             .checked_sub(duration)
             .and_then(|start| start.checked_sub(1000))
             .ok_or("fixing start overflow")?;
-        let count = |fraction: &ParamValue| -> Result<u64, Refusal> {
-            let ParamValue::Scalar { value } = fraction else {
-                return Err("trim fraction is not numeric");
-            };
-            let samples = value.mul(&Q::from_u64(seconds.unsigned_abs()));
-            let n = whole(&ParamValue::Scalar { value: samples })?;
-            u64::try_from(n).map_err(|_| "negative trim fraction")
-        };
-        let trim = match (
-            mean.params.len(),
-            mean.params.get(&key(b"parameter", b"trim_lower")),
-            mean.params.get(&key(b"parameter", b"trim_upper")),
-        ) {
-            (3, None, None) => [0, 0],
-            (5, Some(lo), Some(hi)) => [count(lo)?, count(hi)?],
-            _ => return Err("incomplete or unsupported sampling parameters"),
-        };
-        if trim[0].checked_add(trim[1]).is_none_or(|n| n >= seconds.unsigned_abs()) {
-            return Err("trimming removes the whole fixing");
-        }
         let mut ops = ops.peekable();
-        let rounding = if let Some(round) = ops.next_if(|op| op.op == key(b"operator", b"round")) {
+        let rounding = if let Some(round) = ops.next_if(|op| {
+            op.op == key(b"operator", b"round") || op.op == key(b"operator", b"round_half_up")
+        }) {
             view::terms::FixingRounding::parse(round)?
         } else {
             None
@@ -249,7 +289,7 @@ impl Program {
                 Some(value) if named(value)? == b"inside" => true,
                 Some(_) => return Err("unsupported running windows"),
             };
-            if extreme.params.len() != 3 + usize::from(inside) || param(extreme, b"end")? != param(mean, b"end")? {
+            if extreme.params.len() != 3 + usize::from(inside) || param(extreme, b"end")? != end_param {
                 return Err("inconsistent running window");
             }
             let ParamValue::Instant { value } = param(extreme, b"start")? else {
@@ -1337,6 +1377,14 @@ impl std::ops::Deref for PricingSnapshot {
     }
 }
 
+struct LawState<'a> {
+    paths: &'a BTreeMap<Series, Path>,
+    agreements: &'a BTreeMap<(Series, i64, Closure), Agreement>,
+    units: &'a BTreeMap<Series, exact::unit::UnitSpec>,
+    incompatible: &'a std::collections::BTreeSet<Series>,
+    risk: f64,
+}
+
 /// The observation head.
 #[derive(Clone)]
 pub struct Head {
@@ -1535,30 +1583,41 @@ impl Head {
     /// The calibrated law of `fixing` at `at`: for each threshold the bounds on the chance the
     /// fixing is below it.
     pub fn law(&mut self, fixing: &Fixing, at: &UtcInstant) -> Result<Calibrated, Refusal> {
-        Self::law_inner(
-            &self.paths,
-            &self.agreement,
-            &self.incompatible,
-            self.risk,
-            &mut self.strata,
-            fixing,
-            at,
-        )
+        let state = LawState {
+            paths: &self.paths,
+            agreements: &self.agreement,
+            units: &self.units,
+            incompatible: &self.incompatible,
+            risk: self.risk,
+        };
+        Self::law_inner(&state, &mut self.strata, fixing, at)
     }
 
     fn law_inner(
-        paths: &BTreeMap<Series, Path>,
-        agreements: &BTreeMap<(Series, i64, Closure), Agreement>,
-        incompatible: &std::collections::BTreeSet<Series>,
-        risk: f64,
+        state: &LawState<'_>,
         strata: &mut BTreeMap<(Series, i64, Closure, u32, i64), Stratum>,
         fixing: &Fixing,
         at: &UtcInstant,
     ) -> Result<Calibrated, Refusal> {
+        let LawState { paths, agreements, units, incompatible, risk } = *state;
         let program = Program::of(fixing)?;
         let series = Series::of_fixing(fixing);
         if incompatible.contains(&series) {
             return Err("publisher series has inconsistent units");
+        }
+        if fixing
+            .operators
+            .first()
+            .is_some_and(|op| op.op == key(b"operator", b"first_open_session_mid"))
+        {
+            let recorded_unit = units
+                .get(&series)
+                .ok_or("first_open_session_mid missing recorded series unit")?;
+            if !matches!(recorded_unit.numerator(), exact::unit::Dimension::Ratio)
+                || !matches!(recorded_unit.denominator(), exact::unit::Denominator::One)
+            {
+                return Err("first_open_session_mid requires dimensionless index-point series unit");
+            }
         }
         let path = paths
             .get(&series)

@@ -84,6 +84,7 @@ use crate::terms::FeedPriority;
 use crate::terms::GoverningRootKind;
 use crate::terms::GoverningRootSpec;
 use crate::terms::NtpServerSpec;
+use crate::terms::KeyPair;
 use crate::terms::KeyQuery;
 use crate::terms::KeyRows;
 use crate::terms::LifecycleQuery;
@@ -98,7 +99,7 @@ use crate::terms::RateQuotaSpec;
 use crate::terms::RateSource;
 use crate::terms::RebateSpec;
 use crate::terms::RebateTiming;
-use crate::terms::RestEndpointSpec;
+use crate::terms::{RestEndpointSpec, TimeWindowQuery};
 use crate::terms::RestHostKind;
 use crate::terms::SharedBookMirrorRule;
 use crate::terms::SymbolExtractSpec;
@@ -1801,7 +1802,8 @@ choice!(CancelValue {
     1 => OrderId,
     2 => Listing,
 });
-record!(RestEndpointSpec { channel, path, key_query, host_kind, require_auth, auth_only, priority, pagination, every_n_cycles, phase_offset, accept_statuses, extract_governing_urls, extract_symbols, extract_wallet_uuids, live_rate_limit_path, live_rate_limit_divisor, dedup_unchanged, dedicated_quota, states_whole_set });
+record!(TimeWindowQuery { parameter, lookback_s, initial_lookback_s });
+record!(RestEndpointSpec { channel, path, key_query, time_window, host_kind, require_auth, auth_only, priority, pagination, every_n_cycles, phase_offset, accept_statuses, extract_governing_urls, extract_symbols, extract_wallet_uuids, live_rate_limit_path, live_rate_limit_divisor, dedup_unchanged, dedicated_quota, states_whole_set });
 record!(WsStreamSpec { channel, default_hosts, server_override_key, path, subprotocol, auth_mode, shards, chunk_size, max_symbols_per_connection, max_subs_per_connection, subscribe, symbols_expiring_within_secs, symbol_source, uses_discovered_symbols, wait_for_symbols });
 record!(BrokerageSessionSpec { channel, max_depth_subs, max_top_subs, market_data_type, account_summary_tags, execution_lookback_days, refresh_interval_secs, discovery_queries });
 record!(GoverningRootSpec { name, kind, every_n_cycles, min_interval_ms });
@@ -1811,7 +1813,7 @@ choice!(UnderlyingDomain {
     1 => FullLine,
 });
 record!(Shape { below_slope, below, at_knot, above, above_slope });
-record!(KeyQuery { parameter, batch_size, inputs, lifecycle });
+record!(KeyQuery { parameter, batch_size, repeat_parameter, inputs, lifecycle });
 choice!(RestHostKind {
     0 => Primary,
     1 => Public,
@@ -1847,7 +1849,8 @@ choice!(GoverningRootKind {
     2 => S3ListV2 { bucket_host, prefix, allowed_suffixes },
     3 => HtmlIndex { index_url, allowed_hosts, allowed_path_prefixes, attachment_path_prefixes, max_depth },
 });
-record!(KeyRows { channel, array, fields });
+record!(KeyPair { nested_array, object_path, prefix_field, strip_prefix, value_field, separator, exclude_prefixes });
+record!(KeyRows { channel, array, fields, pair });
 choice!(LifecycleQuery {
     0 => Parent { message, field },
     1 => Symbol { unlisted_only },
