@@ -10,8 +10,8 @@
 //! with its connection's publications, not only its own, so those two are stated afresh for every
 //! projected book.
 use super::{
-    activity::Activity, depth, resting, BookIndex, FillIndex, FillLaws, Fills, Key, RoundTrips,
-    Statistics,
+    activity::Activity, depth, resting, BookIndex, Count, FillIndex, FillLaws, Fills, Key, Kind,
+    RoundTrips, Statistics,
 };
 use crate::outcome::{
     menu::{PricingSnapshot, Scoped},
@@ -112,6 +112,8 @@ pub struct FillEvidence {
     clocks: BTreeMap<Name, Clock>,
     prints: BTreeMap<Name, Arc<PrintEvidence>>,
     flow: resting::FlowClock,
+    kinds: Arc<BTreeMap<Kind, Count>>,
+    pub unmeasured: u64,
     statistics: Arc<Statistics>,
     quotes: Arc<Vec<Quote>>,
 }
@@ -134,6 +136,8 @@ impl Fills {
             clocks: BTreeMap::new(),
             prints: BTreeMap::new(),
             flow: self.flow.clock(),
+            kinds: Arc::clone(&self.kinds),
+            unmeasured: self.unmeasured,
             statistics: Arc::clone(&self.statistics),
             quotes: Arc::new(quotes_of(snapshot)),
         };
@@ -202,6 +206,14 @@ impl Reads for FillEvidence {
 }
 
 impl FillEvidence {
+    pub fn kinds(&self) -> &Arc<BTreeMap<Kind, Count>> {
+        &self.kinds
+    }
+
+    pub(crate) fn contact(&self, leg: &Leg, at: view::Stamp) -> Option<resting::Contact> {
+        <Self as Reads>::contact(self, leg, at)
+    }
+
     /// Every fill law the scope's menus admit, priced at `now_ns`: exactly what the fold's
     /// [`Fills::laws_indexed`] states at this cut.
     pub fn laws_indexed(

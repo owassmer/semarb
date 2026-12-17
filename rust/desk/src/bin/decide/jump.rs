@@ -202,7 +202,11 @@ pub(super) fn land(
     }
     tally.cut = to;
     if let Meaning::Catalog(subscription) = &mut tally.meaning {
-        subscription.observe(to, heads.catalog.chain);
+        if crossed.is_some() {
+            subscription.jumped(&catalog_links, to, heads.catalog.chain);
+        } else {
+            subscription.observe(to, heads.catalog.chain);
+        }
     }
     Ok((follower, crossed))
 }

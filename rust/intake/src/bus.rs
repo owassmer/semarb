@@ -1749,7 +1749,11 @@ impl Follower {
     /// are in forms this build does not read ([`forms`], [`Forms::reads`]) is refused, with the
     /// type whose form differs.
     pub fn attach(path: &Path, replica: Replica) -> io::Result<Follower> {
-        let ring = RingReader::open_retained(path)?;
+        let ring = if replica.next() > 0 && replica.chain().is_some() {
+            RingReader::open_at(path, replica.next())?
+        } else {
+            RingReader::open_retained(path)?
+        };
         let (plane, full_observations) = Self::publication(path, &ring.preamble())?;
         // A replica keeps what its publisher's state keeps, or the same steps reach another state.
         if replica.folded.view.is_custody_only() != matches!(plane, Some(codec::Plane::Custody)) {

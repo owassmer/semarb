@@ -1968,6 +1968,35 @@ impl Rewards {
         admission: &super::menu::AdmissionDelta,
         index: &mut RewardIndex,
     ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
+        self.laws_with_contact(snapshot, scoped, now, admission, index, |leg, at| {
+            fills.contact(snapshot, leg, at).map(|p| up(p.any))
+        })
+    }
+
+    /// [`Self::laws`] reading resting-order adverse contact from sealed [`super::fills::FillEvidence`].
+    pub fn laws_with_evidence(
+        &self,
+        snapshot: &super::menu::PricingSnapshot,
+        scoped: &Scoped,
+        fills: &super::fills::FillEvidence,
+        now: &Q,
+        admission: &super::menu::AdmissionDelta,
+        index: &mut RewardIndex,
+    ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
+        self.laws_with_contact(snapshot, scoped, now, admission, index, |leg, at| {
+            fills.contact(leg, at).map(|p| up(p.any))
+        })
+    }
+
+    fn laws_with_contact(
+        &self,
+        snapshot: &super::menu::PricingSnapshot,
+        scoped: &Scoped,
+        now: &Q,
+        admission: &super::menu::AdmissionDelta,
+        index: &mut RewardIndex,
+        contact_of: impl Fn(&super::Leg, view::Stamp) -> Option<Q> + Sync,
+    ) -> Result<(CredalSet, BTreeMap<String, u64>), String> {
         let per_second = PosQ::whole(PosMag::from_u64(NS_PER_SECOND).ok_or("ns")?);
         let mut horizons: Vec<(u32, Q, f64)> = Vec::new();
         let mut octave = 0u32;
@@ -2129,7 +2158,7 @@ impl Rewards {
                         continue;
                     }
                     let tail_price = is_tail_price(&leg.limit, &tick);
-                    let contact = fills.contact(snapshot, leg, menu.at).map(|p| up(p.any));
+                    let contact = contact_of(leg, menu.at);
                     let single = match active.as_slice() {
                         [(_, _, left, credited)] => Some((left, credited)),
                         _ => None,

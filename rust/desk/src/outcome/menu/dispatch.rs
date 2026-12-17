@@ -32,6 +32,14 @@ impl MenuState {
     }
 
     pub fn dispatch_order(&self, scoped: &Scoped, fills: &Fills) -> DispatchOrder {
+        self.dispatch_order_counts(scoped, fills.kinds())
+    }
+
+    pub fn dispatch_order_counts(
+        &self,
+        scoped: &Scoped,
+        counts: &Arc<BTreeMap<Kind, Count>>,
+    ) -> DispatchOrder {
         let mut books = BTreeMap::new();
         for menu in &scoped.menus {
             for &id in menu.alternatives.baskets() {
@@ -47,7 +55,7 @@ impl MenuState {
         }
         DispatchOrder {
             books,
-            counts: Arc::clone(fills.kinds()),
+            counts: Arc::clone(counts),
             inventory: match scoped.menus.first() {
                 Some(menu) => Arc::clone(&menu.inventory),
                 None => Arc::default(),

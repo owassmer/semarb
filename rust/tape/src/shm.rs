@@ -143,6 +143,23 @@ const H_PREAMBLE: usize = H_FRONT + std::mem::size_of::<u64>();
 /// Exclusive receipt bound of the last run the writer passed without a record.
 /// Published after all earlier records, independently of the material cursor.
 const H_PASSED: usize = H_PREAMBLE + std::mem::size_of::<u64>();
+/// Even while the seek table below is consistent, odd while the writer updates one anchor.
+const H_INDEX_LOCK: usize = H_PASSED + std::mem::size_of::<u64>();
+// classified(measured_machine): cache-line-aligned start of the seek table inside HEADER
+const H_INDEX: usize = 128;
+// classified(measured_machine): 128 (pos, seq) anchors (2 KiB inside HEADER) bound open_at scan to <= 1/128 of capacity
+const INDEX_SLOTS: usize = 128;
+const INDEX_ENTRY: usize = std::mem::size_of::<u64>() + std::mem::size_of::<u64>();
+
+const _: () = assert!(H_INDEX + INDEX_SLOTS * INDEX_ENTRY <= HEADER);
+
+fn index_pos(slot: usize) -> usize {
+    H_INDEX + slot * INDEX_ENTRY
+}
+
+fn index_seq(slot: usize) -> usize {
+    H_INDEX + slot * INDEX_ENTRY + std::mem::size_of::<u64>()
+}
 
 /// Where the records' region starts behind a preamble of `len` bytes: the first page boundary at
 /// or after its end.
@@ -186,6 +203,8 @@ pub struct RingWriter {
     first: u64,
     next: u64,
     tail: u64,
+    index_stride: u64,
+    last_index_bucket: Option<u64>,
 }
 
 impl RingWriter {
@@ -230,9 +249,11 @@ impl RingWriter {
         map.atomic_u64(H_TAIL_SEQ).store(first, Ordering::Release);
         map.atomic_u64(H_FRONT).store(0, Ordering::Release);
         map.atomic_u64(H_PASSED).store(first, Ordering::Release);
+        map.atomic_u64(H_INDEX_LOCK).store(0, Ordering::Release);
         map.atomic_u64(H_MAGIC).store(MAGIC, Ordering::Release);
         // Readers open by name: the complete header is in place before the name exists.
         std::fs::rename(&staging, path)?;
+        let index_stride = (capacity / to_u64(INDEX_SLOTS)).max(1);
         Ok(Self {
             map,
             _lifetime: file,
@@ -242,6 +263,8 @@ impl RingWriter {
             first,
             next: first,
             tail: 0,
+            index_stride,
+            last_index_bucket: None,
         })
     }
 
@@ -349,10 +372,25 @@ impl RingWriter {
         self.write_wrapped(self.head, &prefix)?;
         self.write_wrapped(self.head + PREFIX, payload)?;
         // Then say the record exists.
+        let record_pos = self.head;
         lock.store(version.wrapping_add(3), Ordering::Release);
         self.map.atomic_u64(H_HEAD).store(head, Ordering::Release);
         self.map.atomic_u64(H_NEXT).store(next, Ordering::Release);
         lock.store(version.wrapping_add(4), Ordering::Release);
+        let bucket = record_pos / self.index_stride;
+        if self.last_index_bucket != Some(bucket) {
+            let slot = usize::try_from(bucket % to_u64(INDEX_SLOTS)).expect("slot fits usize");
+            let index_lock = self.map.atomic_u64(H_INDEX_LOCK);
+            let index_ver = index_lock.load(Ordering::Relaxed);
+            index_lock.store(index_ver.wrapping_add(1), Ordering::Release);
+            self.map
+                .atomic_u64(index_pos(slot))
+                .store(record_pos + 1, Ordering::Release);
+            self.map.atomic_u64(index_seq(slot)).store(seq, Ordering::Release);
+            // classified(measured_machine): seqlock even release version after one anchor write
+            index_lock.store(index_ver.wrapping_add(2), Ordering::Release);
+            self.last_index_bucket = Some(bucket);
+        }
         self.head = head;
         self.next = next;
         self.tail = tail;
@@ -398,6 +436,126 @@ impl RingReader {
         reader.pos = tail;
         reader.expect = tail_seq;
         Ok(reader)
+    }
+
+    /// Attach at the last retained record strictly before `target_seq` (or at the oldest retained
+    /// record when none precedes `target_seq`). Starting one record before `target_seq` keeps the
+    /// exact predecessor chain link visible to followers while skipping past arbitrarily many
+    /// gigabytes of older records via the header's seek anchors and 16-byte prefix scans.
+    pub fn open_at(path: &Path, target_seq: u64) -> io::Result<Self> {
+        let mut reader = Self::header(&File::open(path)?)?;
+        let index = reader.read_index();
+        let (tail, tail_seq, head, _next) = reader.bounds();
+        if head == tail || target_seq <= tail_seq {
+            reader.pos = tail;
+            reader.expect = tail_seq;
+            return Ok(reader);
+        }
+        let mut best_pos = tail;
+        let mut best_seq = tail_seq;
+        for (raw_pos, seq) in index {
+            if let Some(pos) = raw_pos.checked_sub(1) {
+                if pos >= tail && pos < head && seq < target_seq && pos > best_pos {
+                    best_pos = pos;
+                    best_seq = seq;
+                }
+            }
+        }
+        reader.pos = best_pos;
+        reader.expect = best_seq;
+        reader.skip_before_last_below(target_seq)?;
+        Ok(reader)
+    }
+
+    /// A consistent (`tail`, `tail_seq`, `head`, `next`) snapshot.
+    fn bounds(&self) -> (u64, u64, u64, u64) {
+        let lock = self.map.atomic_u64(H_LOCK);
+        loop {
+            let before = lock.load(Ordering::Acquire);
+            // classified(measured_machine): seqlock parity check
+            if before % 2 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let tail = self.map.atomic_u64(H_TAIL).load(Ordering::Acquire);
+            let tail_seq = self.map.atomic_u64(H_TAIL_SEQ).load(Ordering::Acquire);
+            let head = self.map.atomic_u64(H_HEAD).load(Ordering::Acquire);
+            let next = self.map.atomic_u64(H_NEXT).load(Ordering::Acquire);
+            if lock.load(Ordering::Acquire) == before {
+                return (tail, tail_seq, head, next);
+            }
+        }
+    }
+
+    /// Snapshot the header's seek anchors under their seqlock.
+    fn read_index(&self) -> [(u64, u64); INDEX_SLOTS] {
+        let lock = self.map.atomic_u64(H_INDEX_LOCK);
+        let mut entries = [(0u64, 0u64); INDEX_SLOTS];
+        loop {
+            let before = lock.load(Ordering::Acquire);
+            // classified(measured_machine): seqlock parity check
+            if before % 2 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            for (slot, entry) in entries.iter_mut().enumerate() {
+                let pos = self.map.atomic_u64(index_pos(slot)).load(Ordering::Acquire);
+                let seq = self.map.atomic_u64(index_seq(slot)).load(Ordering::Acquire);
+                *entry = (pos, seq);
+            }
+            if lock.load(Ordering::Acquire) == before {
+                return entries;
+            }
+        }
+    }
+
+    /// Advance through records with `seq < target_seq` by reading only their 16-byte prefixes,
+    /// stopping on the last such record so the caller still observes its predecessor link. If the
+    /// writer laps this cursor mid-scan, stop and let the next `read_next` report [`Next::Overrun`].
+    fn skip_before_last_below(&mut self, target_seq: u64) -> io::Result<()> {
+        let mut last_pos = self.pos;
+        let mut last_expect = self.expect;
+        let mut cursor = self.pos;
+        let mut expect = self.expect;
+        loop {
+            let (head, _) = self.published();
+            let behind = head
+                .checked_sub(cursor)
+                .ok_or_else(|| invalid("ring head moved backwards"))?;
+            if behind == 0 || !self.intact_at(cursor) {
+                break;
+            }
+            // classified(measured_machine): 16-byte record header (u32 len, u32 pad, u64 seq)
+            let mut prefix = [0u8; 16];
+            self.read_wrapped(cursor, &mut prefix)?;
+            // classified(measured_machine): 4-byte length field in record header
+            let len = u64::from(u32::from_le_bytes(prefix[..4].try_into().expect("four bytes")));
+            // classified(measured_machine): 8-byte sequence field in record header
+            let seq = u64::from_le_bytes(prefix[8..].try_into().expect("eight bytes"));
+            let size = match pad8(len) {
+                Some(padded) if len <= self.capacity - PREFIX => PREFIX + padded,
+                Some(_) | None => 0,
+            };
+            fence(Ordering::SeqCst);
+            if !self.intact_at(cursor) {
+                break;
+            }
+            if size == 0 || size > behind {
+                return Err(invalid("malformed ring record"));
+            }
+            if seq >= target_seq {
+                break;
+            }
+            last_pos = cursor;
+            last_expect = expect;
+            cursor += size;
+            expect = seq
+                .checked_add(1)
+                .ok_or_else(|| invalid("sequence overflow"))?;
+        }
+        self.pos = last_pos;
+        self.expect = last_expect;
+        Ok(())
     }
 
     /// A consistent (`tail`, `tail_seq`) pair.
@@ -533,10 +691,14 @@ impl RingReader {
         Next::Overrun { from, to: next }
     }
 
-    /// Whether the bytes from this reader's cursor on are still the records that were there:
+    /// Whether the bytes from `pos` on are still the records that were there:
     /// the writer has not written, and is not about to write, more than one region past it.
+    fn intact_at(&self, pos: u64) -> bool {
+        self.map.atomic_u64(H_FRONT).load(Ordering::SeqCst) - pos <= self.capacity
+    }
+
     fn intact(&self) -> bool {
-        self.map.atomic_u64(H_FRONT).load(Ordering::SeqCst) - self.pos <= self.capacity
+        self.intact_at(self.pos)
     }
 
     /// Take the next record into `buf`, without waiting.
@@ -928,5 +1090,89 @@ mod tests {
             writer.publish(seq, &payload).expect("publish");
         }
         assert_eq!(consumer.join().expect("consumer"), expected);
+    }
+
+    #[test]
+    fn open_at_seeks_directly_across_wrapped_sparse_ring_and_survives_tail_overwrite() {
+        let path = scratch("open-at");
+        let mut writer = RingWriter::create(&path, 8192, 9, 10, &[]).expect("create");
+        let mut seq = 10u64;
+        let mut published = Vec::new();
+        // Publish 600 sparse records (~72 KiB, >8 wraps of the 8 KiB ring).
+        for i in 0..600u64 {
+            let payload = vec![u8::try_from(i % 251).expect("byte"); 96];
+            writer.publish(seq, &payload).expect("publish");
+            published.push((seq, payload));
+            seq += (i % 7) + 1;
+        }
+        let retained_from = RingReader::open_retained(&path).expect("retained").cut();
+        let retained_start = published
+            .iter()
+            .position(|(s, _)| *s == retained_from)
+            .expect("retained start in published");
+        let retained = &published[retained_start..];
+        assert!(retained.len() >= 40, "expected >= 40 retained records, got {}", retained.len());
+
+        // 1. Seek to an exact retained sequence near the head (lands on its immediate predecessor
+        // so chain-verifying followers still see the predecessor link).
+        let target_idx = retained.len() - 5;
+        let target_seq = retained[target_idx].0;
+        let mut exact = RingReader::open_at(&path, target_seq).expect("open_at exact");
+        // Verify tail-overwrite resilience: write 10 more records that overwrite the old tail
+        // (which would overrun an `open_retained` reader), while `exact` near the head stays intact!
+        let mut at_tail = RingReader::open_retained(&path).expect("open_retained");
+        let mut extra = Vec::new();
+        for i in 0..10u64 {
+            let payload = vec![u8::try_from((i + 17) % 251).expect("byte"); 96];
+            writer.publish(seq, &payload).expect("publish extra");
+            extra.push((seq, payload));
+            seq += 3;
+        }
+        let mut buf = Vec::new();
+        assert!(
+            matches!(at_tail.next(&mut buf).expect("tail overrun"), Next::Overrun { .. }),
+            "open_retained starts at the overwrite cliff and must overrun"
+        );
+        let expected: Vec<(u64, Vec<u8>)> = retained[target_idx - 1..]
+            .iter()
+            .chain(extra.iter())
+            .cloned()
+            .collect();
+        let mut seen = Vec::new();
+        while let Next::Record { seq: got } = exact.next(&mut buf).expect("open_at read") {
+            seen.push((got, buf.clone()));
+        }
+        assert_eq!(
+            seen, expected,
+            "open_at near head survived tail overwrite and delivered predecessor + exact suffix"
+        );
+
+        // 2. Seek to a sparse gap sequence between two retained records (target_seq - 1).
+        let mid_idx = retained.len() - 2;
+        let (prev_seq, _) = retained[mid_idx - 1];
+        let (next_seq, _) = retained[mid_idx];
+        if next_seq > prev_seq + 1 {
+            let mut between = RingReader::open_at(&path, prev_seq + 1).expect("open_at gap");
+            assert_eq!(between.next(&mut buf).expect("predecessor before gap"), Next::Record { seq: prev_seq });
+            assert_eq!(between.next(&mut buf).expect("first after gap"), Next::Record { seq: next_seq });
+        }
+
+        // 3. Seek at or past publisher head lands on the last published record, then idle, then delivers new records.
+        let last_published = extra.last().expect("extra").0;
+        let mut at_head = RingReader::open_at(&path, seq + 50).expect("open_at head");
+        assert_eq!(at_head.next(&mut buf).expect("last published"), Next::Record { seq: last_published });
+        assert_eq!(at_head.next(&mut buf).expect("idle at head"), Next::Idle);
+        writer.publish(seq + 50, b"after-head").expect("publish after head");
+        assert_eq!(at_head.next(&mut buf).expect("after head"), Next::Record { seq: seq + 50 });
+        assert_eq!(buf, b"after-head");
+
+        // 4. Seek before oldest retained record starts at the oldest retained record.
+        let current_tail = RingReader::open_retained(&path).expect("current tail").cut();
+        assert!(current_tail > 10);
+        let mut before_tail = RingReader::open_at(&path, 10).expect("open_at before tail");
+        assert_eq!(before_tail.cut(), current_tail);
+        assert_eq!(before_tail.next(&mut buf).expect("first retained"), Next::Record { seq: current_tail });
+
+        std::fs::remove_dir_all(path.parent().expect("scratch dir")).expect("cleanup");
     }
 }

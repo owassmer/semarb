@@ -16,7 +16,7 @@ use desk::markout::{latency::{RoundTrips, Routes}, Fold as Markout};
 use desk::outcome::menu::{BookIndex, MENU_VERSION, PricingSnapshot, Projector, current_at, validity_ns};
 use desk::outcome::{
     credal::{source_risk, CredalSet},
-    fills::Fills,
+    fills::{FillEvidence, Fills},
     joint::{orders, Column, Decision, Joint, Priced, Source, Tier},
     menu::{ActKind, Scoped},
     observation::{q_f64, Fixings, Forecast, Head as ObservationHead},
@@ -611,6 +611,33 @@ fn save_seed_evidence(path: &Path, seed: &SeedEvidence) -> Result<(), String> {
 
 use intake::execution::{Issuance, PolicyCursor};
 
+#[derive(Clone, Copy)]
+enum FillRead<'a> {
+    Live(&'a Fills),
+    Owned(&'a FillEvidence),
+}
+
+impl FillRead<'_> {
+    fn kinds(&self) -> &Arc<BTreeMap<desk::outcome::fills::Kind, desk::outcome::fills::Count>> {
+        match self {
+            Self::Live(live) => live.kinds(),
+            Self::Owned(owned) => owned.kinds(),
+        }
+    }
+
+    fn unmeasured(&self) -> u64 {
+        match self {
+            Self::Live(live) => live.unmeasured,
+            Self::Owned(owned) => owned.unmeasured,
+        }
+    }
+}
+
+enum FillOwned {
+    Live(Box<Fills>),
+    Owned(Arc<FillEvidence>),
+}
+
 /// Borrowed view of `Evidence` so `live()` and `shadow()` decide with zero deep-clones of
 /// `LoweredJointRelation` (40k+ factors), `Fills`, and `Rewards`.
 struct EvidenceRef<'a> {
@@ -630,7 +657,7 @@ struct EvidenceRef<'a> {
     census: Value,
     totals: Totals,
     obs: &'a ObservationHead,
-    fills: &'a Fills,
+    fills: FillRead<'a>,
     routes: RoundTrips,
     rewards: &'a Rewards,
     sleeves: &'a SleeveLedger,
@@ -658,7 +685,10 @@ impl Evidence {
             census: self.census.clone(),
             totals: self.totals.clone(),
             obs: &self.obs,
-            fills: &self.fills,
+            fills: match &self.fills {
+                FillOwned::Live(fills) => FillRead::Live(fills),
+                FillOwned::Owned(fills) => FillRead::Owned(fills),
+            },
             routes: self.routes.clone(),
             rewards: &self.rewards,
             sleeves: &self.sleeves,
@@ -952,7 +982,7 @@ fn prepare_at(
         },
     );
     state.inputs.finish(&times.makers);
-    times.dispatch = state.menus.dispatch_order(&scoped, fills);
+    times.dispatch = state.menus.dispatch_order_counts(&scoped, fills.kinds());
     let menu = menu_digest(&scoped);
     let obs_law_count = forecast_delta.law_count();
     if let Some((snapshot, _)) = reaction {
@@ -968,7 +998,14 @@ fn prepare_at(
     // Pricing and arrival share the same contingent settlement coordinates.
     let mut active_only = CredalSet::vacuous();
     let t_fills = Instant::now();
-    let (fill_laws, refused) = fills.laws_indexed(snapshot, &scoped, &forecast_delta, &books, &mut state.fills, &evidence.routes)?;
+    let (fill_laws, refused) = match fills {
+        FillRead::Live(live) => {
+            live.laws_indexed(snapshot, &scoped, &forecast_delta, &books, &mut state.fills, &evidence.routes)?
+        }
+        FillRead::Owned(owned) => {
+            owned.laws_indexed(&scoped, &forecast_delta, &mut state.fills, issued.monotonic_ns)?
+        }
+    };
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
@@ -989,9 +1026,14 @@ fn prepare_at(
     let zstar_law_count: usize = zstar.iter().map(|b| b.constraints.laws.len()).sum();
     // Retained reward and adverse fills refer to the same exposure horizon.
     let t_rewards = Instant::now();
-    let (reward_laws, refused) = rewards.laws(
-        snapshot, &scoped, fills, &at_ns, state.menus.admission(), &mut state.rewards,
-    )?;
+    let (reward_laws, refused) = match fills {
+        FillRead::Live(live) => rewards.laws(
+            snapshot, &scoped, live, &at_ns, state.menus.admission(), &mut state.rewards,
+        )?,
+        FillRead::Owned(owned) => rewards.laws_with_evidence(
+            snapshot, &scoped, owned, &at_ns, state.menus.admission(), &mut state.rewards,
+        )?,
+    };
     for (reason, n) in refused {
         *scoped.refusals.entry(reason).or_default() += n;
     }
@@ -1039,7 +1081,7 @@ fn prepare_at(
     let realized_cash = fold.realized_cash.clone();
     let series = evidence.obs.paths.len();
     let fill_kinds = fills.kinds().len();
-    let unmeasured = fills.unmeasured;
+    let unmeasured = fills.unmeasured();
     let programs = rewards.programs();
     let reward_kinds = rewards.kinds().len();
     let t1b = Instant::now();
@@ -1784,7 +1826,7 @@ struct Evidence {
     census: Value,
     totals: Totals,
     obs: desk::outcome::observation::PricingSnapshot,
-    fills: Fills,
+    fills: FillOwned,
     routes: RoundTrips,
     rewards: Rewards,
     sleeves: SleeveLedger,
@@ -1821,6 +1863,7 @@ struct Tally {
     meaning: Meaning,
     semantic_next: u64,
     prediction: prediction::State,
+    last_fill_evidence: Arc<FillEvidence>,
     sleeves: SleeveLedger,
     gaps: Vec<(u64, u64)>,
     term_clock: TermClock,
@@ -1856,6 +1899,7 @@ impl Tally {
             meaning,
             semantic_next: 0,
             prediction: prediction::State::new()?,
+            last_fill_evidence: Arc::default(),
             sleeves: SleeveLedger::new(),
             gaps: Vec::new(),
             term_clock: TermClock::default(),
@@ -2114,7 +2158,7 @@ impl Tally {
             census,
             totals: publication.totals().clone(),
             obs: &self.prediction.obs,
-            fills: &self.prediction.fills,
+            fills: FillRead::Live(&self.prediction.fills),
             routes,
             rewards: &self.prediction.rewards,
             sleeves: &self.sleeves,
@@ -2126,6 +2170,16 @@ impl Tally {
 
     /// Owned snapshot of evidence (used by `replay()` when a recorded decision cites an earlier cut).
     fn evidence(&mut self) -> Result<Evidence, String> {
+        self.owned_evidence(None)
+    }
+
+    /// Owned live evidence for the pricing worker: seals incremental [`FillEvidence`] against
+    /// `snapshot` without deep-cloning `Fills::{flow, activity}` on the fold thread.
+    fn live_evidence(&mut self, snapshot: &PricingSnapshot, reset: bool) -> Result<Evidence, String> {
+        self.owned_evidence(Some((snapshot, reset)))
+    }
+
+    fn owned_evidence(&mut self, live: Option<(&PricingSnapshot, bool)>) -> Result<Evidence, String> {
         if !self.catalog_observed() {
             return Err("catalog has not observed a change in governing evidence".into());
         }
@@ -2135,6 +2189,16 @@ impl Tally {
         let (publication, census) = self.meaning.read(self.semantic_next)?;
         let census = Self::census(census, pin);
         let lowered = Arc::clone(publication.snapshot());
+        let fills = match live {
+            Some((snapshot, reset)) => {
+                let empty = FillEvidence::default();
+                let previous = if reset { &empty } else { &self.last_fill_evidence };
+                let sealed = Arc::new(self.prediction.fills.evidence(previous, snapshot, &routes));
+                self.last_fill_evidence = Arc::clone(&sealed);
+                FillOwned::Owned(sealed)
+            }
+            None => FillOwned::Live(Box::new(self.prediction.fills.counts())),
+        };
         Ok(Evidence {
             disputes: Arc::clone(&self.finals.disputes),
             cut: self.cut,
@@ -2147,7 +2211,7 @@ impl Tally {
             census,
             totals: publication.totals().clone(),
             obs: self.prediction.obs.pricing_snapshot(),
-            fills: self.prediction.fills.counts(),
+            fills,
             routes,
             rewards: self.prediction.rewards.counts(),
             sleeves: self.sleeves.clone(),
@@ -3014,6 +3078,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     landed = jump::Landed { took: landing.elapsed(), at: Instant::now(), cut: tally.cut };
                     chain = follower.chain().ok_or("a landed follower without its chain")?;
                     through = through.max(tally.cut);
+                    pulse.progress(tally.cut, follower.published());
                     pulse.stage(pulse::Stage::Following);
                     wake.pending = true;
                 }
@@ -3057,6 +3122,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 (follower, _) = jump::land(&tape, &ring, &blobs, &mut tally, carried, &owner, false)?;
                 landed = jump::Landed { took: landing.elapsed(), at: Instant::now(), cut: tally.cut };
                 chain = follower.chain().ok_or("a landed follower without its chain")?;
+                pulse.progress(tally.cut, follower.published());
                 wake.pending = true;
                 continue;
             }
@@ -3192,7 +3258,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 folding.freeze(follower.folded(), &mut fold_compiler, issued, &tally.sleeves)
             });
             match frozen {
-                Ok(Some(fold)) => match tally.evidence() {
+                Ok(Some(fold)) => match tally.live_evidence(&fold.snapshot, fold.reset) {
                     Ok(evidence) => {
                         let change = Arc::new(conditional::Change::default());
                         schedule.send(PricingJob {

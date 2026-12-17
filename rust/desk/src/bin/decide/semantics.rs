@@ -114,6 +114,9 @@ pub(super) struct Subscription {
     // The latest witness plus the suffix needed by the one in-flight
     // publication. Release that suffix as soon as its prefix is verified.
     links: VecDeque<(u64, [u8; 32])>,
+    // Nonzero while an in-flight request predates a jump: any reply whose cursor
+    // precedes this floor is superseded and discarded rather than paired.
+    stale_before: u64,
 }
 
 impl Subscription {
@@ -155,7 +158,15 @@ impl Subscription {
                 }
             })
             .map_err(|e| format!("start semantic reader: {e}"))?;
-        Ok(Self { epoch, document_pin: documents.digest(), request, response, stage: Stage::Detached, links: VecDeque::new() })
+        Ok(Self {
+            epoch,
+            document_pin: documents.digest(),
+            request,
+            response,
+            stage: Stage::Detached,
+            links: VecDeque::new(),
+            stale_before: 0,
+        })
     }
 
     pub(super) fn observe(&mut self, next: u64, chain: [u8; 32]) {
@@ -163,6 +174,33 @@ impl Subscription {
             self.links.clear();
         }
         self.links.push_back((next, chain));
+    }
+
+    /// Replace the witness table after `decide` jumps across unfollowed receipts. Any in-flight
+    /// or awaiting reply predating the new opened prefix is superseded instead of paired against
+    /// a discontinuous pre-jump link.
+    pub(super) fn jumped(&mut self, links: &[(u64, [u8; 32])], to: u64, chain: [u8; 32]) {
+        self.links.clear();
+        self.links.extend(links.iter().copied());
+        if self.links.back().is_none_or(|&(next, _)| next < to) {
+            self.links.push_back((to, chain));
+        }
+        let first = match self.links.front() {
+            Some(&(next, _)) => next,
+            None => to,
+        };
+        match &self.stage {
+            Stage::Receiving => {
+                self.stale_before = self.stale_before.max(first);
+            }
+            Stage::Pairing(root) if root.cursor().next < first => {
+                self.stage = Stage::Detached;
+                self.stale_before = 0;
+            }
+            Stage::Pairing(_) | Stage::Detached | Stage::Verified(_) => {
+                self.stale_before = 0;
+            }
+        }
     }
 
     fn retain_latest(&mut self) {
@@ -209,7 +247,12 @@ impl Subscription {
             return Ok(true);
         }
         let prior = match std::mem::replace(&mut self.stage, Stage::Detached) {
+            Stage::Pairing(root) if root.cursor().next < self.stale_before => {
+                self.stale_before = 0;
+                None
+            }
             Stage::Pairing(root) => {
+                self.stale_before = 0;
                 if !self.pair(root.cursor())? {
                     return Err("catalog prefix predates requested witness".into());
                 }
@@ -412,4 +455,83 @@ pub(super) fn verify_recorded_catalog(
     assert!(tally.semantics_ready(final_cut)?);
     tally.semantic_next = required;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reading::semantic::wire;
+
+    fn snapshot_at(epoch: [u8; 32], next: u64, chain: [u8; 32]) -> Snapshot {
+        let mut one = SystemOne::new("test").expect("empty system one");
+        let lowered = one.lowered().expect("empty lowered relation");
+        let form = wire::form();
+        let census = wire::census_bytes(one.decision_census());
+        let relation = wire::relation_bytes(&lowered);
+        let cursor = SemanticCursor {
+            epoch,
+            next,
+            chain,
+            revision: 1,
+            continuation: [0; 32],
+        };
+        let reply = CatalogReply::Lowered {
+            cursor,
+            complete: true,
+            digest: wire::publication_digest(None, &cursor, true, &form, &census, &[], &relation),
+            form,
+            census,
+            relation,
+        };
+        Box::new(Subscriber::attach(&reply, epoch, next, chain).expect("valid snapshot"))
+    }
+
+    #[test]
+    fn jumped_subscription_discards_stale_pre_jump_reply_and_keeps_post_jump_checks_strict() {
+        let epoch = [7; 32];
+        let (req_tx, req_rx) = mpsc::sync_channel(2);
+        let (res_tx, res_rx) = mpsc::sync_channel(2);
+        let mut sub = Subscription {
+            epoch,
+            document_pin: None,
+            request: req_tx,
+            response: res_rx,
+            stage: Stage::Detached,
+            links: VecDeque::new(),
+            stale_before: 0,
+        };
+
+        // 1. Before jump: observe 100 and start an in-flight catalog request at 100.
+        sub.observe(100, [0x10; 32]);
+        assert!(!sub.ready(100, 100).expect("issue pre-jump request"));
+        assert_eq!(req_rx.try_recv().expect("pre-jump request").0, 100);
+
+        // 2. Jump directly across 100..1271 while the 100 request is still in flight.
+        let post_links = [(1200, [0x20; 32]), (1271, [0x21; 32])];
+        sub.jumped(&post_links, 1271, [0x21; 32]);
+
+        // 3. Stale pre-jump reply at 251 (with its own historical chain) arrives: must NOT fail
+        // with "catalog disagrees with receipt chain at 251", must discard and re-request at 1271.
+        res_tx.send(snapshot_at(epoch, 251, [0x99; 32])).expect("deliver stale reply");
+        assert!(!sub.ready(1271, 1271).expect("discard stale pre-jump reply"));
+        let (at_least, prior) = req_rx.try_recv().expect("post-jump request");
+        assert_eq!(at_least, 1271);
+        assert!(prior.is_none(), "discarded pre-jump reply must not become a verified parent");
+
+        // 4. Adversarial: a reply at 1271 with a forged chain MUST still fail closed.
+        res_tx.send(snapshot_at(epoch, 1271, [0xFF; 32])).expect("deliver forged reply");
+        let forged = sub.ready(1271, 1271).expect_err("forged post-jump chain must fail");
+        assert!(forged == "catalog disagrees with receipt chain at 1271", "unexpected: {forged}");
+
+        // 5. Re-issue after resetting to Detached and deliver an authentic post-jump reply: succeeds.
+        assert!(!sub.ready(1271, 1271).expect("re-issue after forged rejection"));
+        assert_eq!(req_rx.try_recv().expect("re-issued request").0, 1271);
+        res_tx.send(snapshot_at(epoch, 1271, [0x21; 32])).expect("deliver valid post-jump reply");
+        assert!(sub.ready(1271, 1271).expect("authentic post-jump reply verifies"));
+
+        // 6. Adversarial: without a jump (stale_before == 0), a reply predating links[0] fails closed.
+        sub.stage = Stage::Pairing(snapshot_at(epoch, 1100, [0x15; 32]));
+        let predates = sub.ready(1271, 1271).expect_err("unexplained old prefix must fail");
+        assert!(predates == "catalog prefix predates requested witness", "unexpected: {predates}");
+    }
 }

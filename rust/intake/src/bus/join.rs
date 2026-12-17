@@ -321,6 +321,29 @@ impl Witnesses {
         };
         self.chains.get(index).copied().ok_or_else(|| invalid("unpaired publisher link"))
     }
+
+    /// The chain through this plane's last step before `at`, or `None` when this reader opened
+    /// from a verified checkpoint past `at` (`start > 0`). At genesis (`start == 0`), every
+    /// reference is covered and checked strictly.
+    fn chain_if_covered(&self, at: u64) -> io::Result<Option<[u8; 32]>> {
+        let after = self.nexts.partition_point(|next| *next <= at);
+        let Some(index) = after.checked_sub(1) else {
+            let start = *self.nexts.first().ok_or_else(|| invalid("no publisher anchor"))?;
+            return if start > 0 {
+                Ok(None)
+            } else {
+                Err(invalid(format!(
+                    "a reference to {:?} at {at} precedes this reader's start at {start}",
+                    self.plane
+                )))
+            };
+        };
+        self.chains
+            .get(index)
+            .copied()
+            .ok_or_else(|| invalid("unpaired publisher link"))
+            .map(Some)
+    }
 }
 
 /// The only materialized decision state. The ring readers below retain cursors and at most
@@ -444,8 +467,10 @@ impl Replica {
                     .check_retention(step.cut(), proof)
                     .map_err(invalid)?;
                 self.view().check_issued(proof).map_err(invalid)?;
-                if proof.custody_chain != self.custody.chain_at(proof.custody_cut)? {
-                    return Err(invalid("unlinked retirement certificate"));
+                if let Some(expected) = self.custody.chain_if_covered(proof.custody_cut)? {
+                    if proof.custody_chain != expected {
+                        return Err(invalid("unlinked retirement certificate"));
+                    }
                 }
             }
             if let Op::PinListing {
@@ -453,10 +478,19 @@ impl Replica {
                 held: Some(pin),
             } = op
             {
-                if &pin.listing != agreement
-                    || pin.catalog_cut > step.cut()
-                    || self.catalog.chain_at(pin.catalog_cut)? != pin.catalog_chain
-                {
+                let linked = match self.catalog.chain_if_covered(pin.catalog_cut)? {
+                    Some(expected) => expected == pin.catalog_chain,
+                    // A checkpoint-opened joined replica (`!custody_only`) already holds catalog's
+                    // verified state past `pin.catalog_cut` and does not apply `take_pinned_life`.
+                    // When an async re-pin cites a pre-checkpoint catalog cut, require that the
+                    // listing exists (or was already retired) in the verified catalog state.
+                    None => {
+                        !self.view().is_custody_only()
+                            && (self.view().listing(agreement).is_some()
+                                || self.view().is_retired(agreement))
+                    }
+                };
+                if &pin.listing != agreement || pin.catalog_cut > step.cut() || !linked {
                     return Err(invalid(format!(
                         "unlinked custody pin at receipt {}",
                         step.cut()
@@ -832,5 +866,144 @@ impl Chains {
             return Err("decision_outside_published_history".into());
         }
         Ok(heads)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::name::{Agreement, Scoped, Source};
+    use view::{custody::Pinned, Event, Stamp, Transition};
+
+    fn stamp(at: u64) -> Stamp {
+        Stamp { wall_ns: at, monotonic_ns: at }
+    }
+
+    fn listing(code: &[u8]) -> Agreement {
+        Agreement::of(Scoped::of(b"kalshi market", code))
+    }
+
+    fn source() -> Source {
+        Source::of(Scoped::of(b"source", b"kalshi_markets"))
+    }
+
+    fn pin_rows(cut: u64, agreement: Agreement, catalog_cut: u64, catalog_chain: [u8; 32]) -> Rows {
+        let pin = Pinned {
+            origin: "kalshi".to_owned(),
+            listing: agreement.clone(),
+            constituting_source: source(),
+            params: Vec::new(),
+            legs: Vec::new(),
+            agreements: Vec::new(),
+            lifecycle: None,
+            payout_fix: None,
+            settlement_finalized: false,
+            catalog_cut,
+            catalog_chain,
+            terms_count: 0,
+            terms_digest: Pinned::digest_terms(std::iter::empty()),
+        };
+        let step = Step {
+            receipt: super::super::Receipt::Word,
+            transition: Transition {
+                cut,
+                stamp: stamp(cut),
+                ops: vec![Op::PinListing {
+                    agreement,
+                    held: Some(pin),
+                }],
+            },
+            trade: None,
+            reportable: None,
+            bulletins: Vec::new(),
+            latency: Vec::new(),
+            routes: Vec::new(),
+            decode_error: None,
+            forecast_receipt: None,
+            stated_by: None,
+            public: false,
+            requests: Vec::new(),
+        };
+        Rows {
+            catalog: Some(Published { step: step.clone(), chain: [0xA1; 32] }),
+            custody: Some(Published { step, chain: [0xB1; 32] }),
+        }
+    }
+
+    #[test]
+    fn checkpoint_opened_replica_accepts_pre_checkpoint_pin_for_known_listing_and_refuses_forgeries() {
+        let blobs = BlobStore::new(std::env::temp_dir().join(format!(
+            "semarb-join-pin-{}",
+            std::process::id()
+        )));
+        let known = listing(b"KX-KNOWN");
+        let unknown = listing(b"KX-UNKNOWN");
+        let mut folded = Folded { view: View::catalog(), market: view::Market::default() };
+        folded.apply_transition(&Transition {
+            cut: 10,
+            stamp: stamp(10),
+            ops: vec![Op::Apply {
+                event: Event::ListingDeclared {
+                    listing: known.clone(),
+                    constituting_source: source(),
+                    params: Vec::new(),
+                    legs: Vec::new(),
+                },
+                sequenced: false,
+                sending_wall_ns: None,
+            }],
+        });
+        let head = Head { next: 100, chain: [0x11; 32] };
+        let heads = Heads { catalog: head, custody: head };
+        let links = [(100, [0x11; 32])];
+        let make = || {
+            Replica::opened(
+                folded.clone(),
+                blobs.clone(),
+                heads,
+                &links,
+                &links,
+            )
+            .expect("opened replica")
+        };
+
+        // Positive: async re-pin citing pre-checkpoint catalog_cut=40 on a known listing succeeds.
+        let mut ok_rep = make();
+        ok_rep
+            .apply(&pin_rows(120, known.clone(), 40, [0x44; 32]))
+            .expect("known listing pin citing pre-checkpoint cut must succeed");
+
+        // Adversarial 1: forged pin citing pre-checkpoint cut for an undeclared listing fails closed.
+        let mut bad_unknown = make();
+        assert!(
+            bad_unknown
+                .apply(&pin_rows(120, unknown, 40, [0x44; 32]))
+                .is_err(),
+            "unknown listing at pre-checkpoint cut must fail closed"
+        );
+
+        // Adversarial 2: pin citing a covered post-checkpoint cut (100) with wrong chain fails closed.
+        let mut bad_chain = make();
+        assert!(
+            bad_chain
+                .apply(&pin_rows(120, known.clone(), 100, [0x99; 32]))
+                .is_err(),
+            "covered cut with wrong catalog_chain must fail closed"
+        );
+
+        // Positive 2: pin citing a covered post-checkpoint cut (100) with exact chain succeeds.
+        let mut exact_covered = make();
+        exact_covered
+            .apply(&pin_rows(120, known.clone(), 100, [0x11; 32]))
+            .expect("covered cut with exact catalog_chain must succeed");
+
+        // Adversarial 3: genesis replica (start == 0) enforces exact chain on every cut.
+        let mut genesis = Replica::new(blobs);
+        assert!(
+            genesis
+                .apply(&pin_rows(120, known, 40, [0x44; 32]))
+                .is_err(),
+            "genesis replica must enforce exact catalog_chain"
+        );
     }
 }
