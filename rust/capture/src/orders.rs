@@ -302,14 +302,66 @@ impl TwsOrderSession {
             None => 228,
         };
         // Offset order-boundary client ID from read-only feed worker `client_id` so both can
-        // share one `CaptureConfig` without colliding on IBKR Error 326!
-        let client_id = match tws_cfg {
+        // share one `CaptureConfig` without colliding on IBKR Error 326! Rotate across
+        // `[base + 1000, base + 1500)` on Error 326 / immediate pre-handshake EOF so an
+        // orphaned IB Gateway CLOSE-WAIT slot never wedges order submission.
+        // classified(wire_fact): disjoint client-id rotation span for IBKR order channel
+        const TWS_ORDER_CLIENT_ID_SPAN: u32 = 500;
+        // classified(wire_fact): bounded client-id rotation attempts per connect before failing closed
+        const TWS_ORDER_CLIENT_RETRY_ATTEMPTS: usize = 8;
+        static TWS_ORDER_CLIENT_OFFSET: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        let base_client_id = match tws_cfg {
             Some(c) => match c.client_id.checked_add(1_000) {
                 Some(id) => id,
                 None => c.client_id,
             },
             None => 1_042,
         };
+        let mut last_err = String::new();
+        for attempt in 0..TWS_ORDER_CLIENT_RETRY_ATTEMPTS {
+            let offset = TWS_ORDER_CLIENT_OFFSET.load(std::sync::atomic::Ordering::Relaxed)
+                % TWS_ORDER_CLIENT_ID_SPAN;
+            let client_id = base_client_id.wrapping_add(offset);
+            match Self::connect_once(
+                origin,
+                ack_channel,
+                addr,
+                versions,
+                minimum,
+                client_id,
+                writer,
+                stop,
+            ) {
+                Ok(channel) => return Ok(channel),
+                Err((true, err))
+                    if attempt + 1 < TWS_ORDER_CLIENT_RETRY_ATTEMPTS && !stop.is_stopped() =>
+                {
+                    let next_offset = (offset + 1) % TWS_ORDER_CLIENT_ID_SPAN;
+                    TWS_ORDER_CLIENT_OFFSET.store(next_offset, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!(
+                        "capture: tws order channel {origin} failed on client_id={client_id} ({err}); rotating to {}",
+                        base_client_id.wrapping_add(next_offset)
+                    );
+                    last_err = err;
+                }
+                Err((_, err)) => return Err(err),
+            }
+        }
+        Err(last_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_once(
+        origin: &str,
+        ack_channel: &str,
+        addr: &str,
+        versions: &str,
+        minimum: u32,
+        client_id: u32,
+        writer: &TapeWriter,
+        stop: &StopSignal,
+    ) -> Result<Self, (bool, String)> {
         let mut guard_slot = None;
         let mut conn = TwsConnection::connect_interruptible(
             addr,
@@ -326,9 +378,9 @@ impl TwsOrderSession {
                 Ok(())
             },
         )
-        .map_err(|err| format!("tws_connect_failed: {err}"))?;
+        .map_err(|err| (false, format!("tws_connect_failed: {err}")))?;
         let _ = conn.tune_order_socket(connections::ORDER_BUSY_POLL_US);
-        let guard = guard_slot.ok_or_else(|| "tws_shutdown_guard_missing".to_owned())?;
+        let guard = guard_slot.ok_or_else(|| (false, "tws_shutdown_guard_missing".to_owned()))?;
 
         let mut account = String::new();
         let mut next_order_id: Option<i32> = None;
@@ -351,7 +403,7 @@ impl TwsOrderSession {
                         } = &msg
                         {
                             if *error_code == Some(326) {
-                                return Err("tws_client_id_in_use".to_owned());
+                                return Err((true, "tws_client_id_in_use".to_owned()));
                             }
                             eprintln!(
                                 "capture: tws startup msg code={error_code:?} msg={error_msg:?}"
@@ -368,7 +420,7 @@ impl TwsOrderSession {
                         payload: raw,
                     }) {
                         stop.trigger("order_boundary_record_failed");
-                        return Err(format!("tws_startup_record_failed: {err}"));
+                        return Err((false, format!("tws_startup_record_failed: {err}")));
                     }
                     if !account.is_empty() && next_order_id.is_some() {
                         break;
@@ -380,14 +432,15 @@ impl TwsOrderSession {
                 {
                     continue;
                 }
-                Err(err) => return Err(format!("tws_startup_read_failed: {err}")),
+                Err(err) => return Err((true, format!("tws_startup_read_failed: {err}"))),
             }
         }
         if account.is_empty() {
-            return Err("tws_missing_managed_accounts".to_owned());
+            return Err((false, "tws_missing_managed_accounts".to_owned()));
         }
-        let next_id = next_order_id.ok_or_else(|| "tws_missing_next_valid_id".to_owned())?;
-        conn.nonblocking().map_err(|e| e.to_string())?;
+        let next_id =
+            next_order_id.ok_or_else(|| (false, "tws_missing_next_valid_id".to_owned()))?;
+        conn.nonblocking().map_err(|e| (false, e.to_string()))?;
         Ok(Self {
             origin: origin.into(),
             channel: ack_channel.into(),

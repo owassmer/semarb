@@ -3358,6 +3358,16 @@ fn brokerage_write(
     tws.send_frame(&payload).is_ok()
 }
 
+// classified(wire_fact): rotate IBKR feed client IDs inside [base, base + 500) on pre-ready disconnects so a wedged CLOSE-WAIT slot on IB Gateway never blocks recovery or overlaps the +1000 order channel
+const TWS_CLIENT_ID_SPAN: u32 = 500;
+
+fn next_broker_client_id(base: u32, offset: &mut u32, ready: bool) -> u32 {
+    if !ready {
+        *offset = (*offset + 1) % TWS_CLIENT_ID_SPAN;
+    }
+    base.wrapping_add(*offset)
+}
+
 /// Generic request-scoped brokerage session worker (TWS v228 protobuf) driven strictly by
 /// [`BrokerageSessionSpec`] data loaded from `rows/sources/<origin>.json`.
 ///
@@ -3377,6 +3387,7 @@ pub(crate) fn run_brokerage_session_worker(
     stop: StopSignal,
 ) {
     let mut backoff = Duration::from_secs(3);
+    let mut client_offset: u32 = 0;
     let mdt = match codec::ibkr::MarketDataType::from_i32(i32::from(spec.market_data_type)) {
         Ok(m) => m,
         Err(e) => {eprintln!("capture: {e}"); stop.trigger("invalid market data type");return;}
@@ -3391,13 +3402,14 @@ pub(crate) fn run_brokerage_session_worker(
     let refresh_every = Duration::from_secs(spec.refresh_interval_secs.max(10));
 
     while !stop.is_stopped() {
+        let active_client_id = cfg.client_id.wrapping_add(client_offset);
         let mut handle_guard = None;
         let mut socket = None;
         let Ok(mut tws) = TwsConnection::connect_interruptible(
             &cfg.addr,
             &cfg.versions,
             cfg.minimum,
-            cfg.client_id,
+            active_client_id,
             CONNECT_TIMEOUT,
             Some(Duration::from_millis(25)),
             stop.flag(),
@@ -3952,6 +3964,12 @@ pub(crate) fn run_brokerage_session_worker(
         record_stream_closed(&writer,&stop,stream_id,&origin,"broker_disconnect");
         drop(handle_guard);
         if !stop.is_stopped() {
+            if !ready {
+                let next_id = next_broker_client_id(cfg.client_id, &mut client_offset, false);
+                eprintln!(
+                    "capture: broker {origin} disconnected before ready on client_id={active_client_id}; rotating to {next_id}"
+                );
+            }
             stop.sleep_interruptible(backoff);
             backoff = next_backoff(backoff);
         }
@@ -5721,6 +5739,44 @@ mod tests {
         )
         .is_err());
         assert!(reply(2, br#"{"id":2,"type":"error","msg":{"code":27}}"#).is_err());
+
+        // Pre-ready IBKR disconnects rotate client_id within [base, base + 500), never colliding
+        // with orders.rs's +1000 offset, while post-ready reconnects preserve the healthy client_id.
+        let base = 8720u32;
+        let mut offset = 0u32;
+        assert_eq!(super::next_broker_client_id(base, &mut offset, true), 8720);
+        assert_eq!(super::next_broker_client_id(base, &mut offset, false), 8721);
+        assert_eq!(super::next_broker_client_id(base, &mut offset, true), 8721);
+        for _ in 0..498 {
+            let id = super::next_broker_client_id(base, &mut offset, false);
+            assert!(id >= base && id < base + super::TWS_CLIENT_ID_SPAN);
+        }
+        assert_eq!(super::next_broker_client_id(base, &mut offset, false), base);
+
+        // Polymarket International ws/market only accepts a single {"type":"market",...}
+        // subscribe per connection; max_subs_per_connection = 1 forces a clean reconnect instead
+        // of sending a second subscribe frame that produces plain-text "INVALID OPERATION".
+        let pmintl = codec::terms::decode_venue_terms(include_bytes!(
+            "../../../rows/sources/polymarket-intl.json"
+        ))
+        .expect("decode polymarket-intl declarations");
+        let manifest = pmintl
+            .iter()
+            .find_map(|ev| {
+                if let view::Event::VenueTermDeclared(term) = ev {
+                    if let view::VenueTermRule::FeedManifest(m) = &term.rule {
+                        return Some(m);
+                    }
+                }
+                None
+            })
+            .expect("polymarket-intl feed manifest");
+        let ws = manifest
+            .ws_streams
+            .iter()
+            .find(|s| s.channel == "ws/market")
+            .expect("polymarket-intl ws/market");
+        assert_eq!(ws.max_subs_per_connection, Some(1));
     }
 
     #[test]

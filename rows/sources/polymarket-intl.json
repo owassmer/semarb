@@ -118,6 +118,7 @@
             "shards": 1,
             "chunk_size": 500,
             "max_symbols_per_connection": 500,
+            "max_subs_per_connection": 1,
             "subscribe": {
               "symbols": [
                 {"type": "market", "assets_ids": "$topics"}

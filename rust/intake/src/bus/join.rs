@@ -1006,4 +1006,124 @@ mod tests {
             "genesis replica must enforce exact catalog_chain"
         );
     }
+
+    #[test]
+    fn dual_plane_custody_and_catalog_restatement_never_breaks_plane_join() {
+        use tape::record::{Direction, Envelope, Record, Seq};
+
+        let dir = std::env::temp_dir().join(format!(
+            "semarb-dual-plane-elide-{}-{}",
+            std::process::id(),
+            tape::clock::now().monotonic_ns
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blobs = BlobStore::for_tape_dir(&dir);
+        let mut pubs = Publishers::new(blobs.clone());
+        let mut replica = Replica::new(blobs);
+
+        let sources_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+        let bundle = crate::provenance::load_source_bundle(&sources_dir).unwrap();
+        let mut seq = 0u64;
+        let mut next_env = |record: Record| {
+            let s = seq;
+            seq += 1;
+            Envelope {
+                seq: Seq(s),
+                stamp: tape::clock::Stamp {
+                    monotonic_ns: (s + 1) * 1_000_000,
+                    wall_ns: 1_797_540_000_000_000_000 + (s + 1) * 1_000_000,
+                },
+                record,
+            }
+        };
+        for frame in bundle.frames {
+            let env = next_env(Record::Frame {
+                origin: frame.origin,
+                channel: frame.channel,
+                stream_id: 0,
+                account: String::new(),
+                direction: Direction::In,
+                kind: 200,
+                payload: frame.payload,
+            });
+            let rows = pubs.take(&env).unwrap().unwrap();
+            replica.apply(&rows).expect("apply declaration");
+        }
+        // Step 1: PMUS rest/events_open (catalog-only) declares `slug-dual-1` in catalog only.
+        let pmus_market_json = br#"{"markets":[{"id":"m-1","slug":"slug-dual-1","question":"Dual plane test?","marketType":"binary","active":true,"closed":false,"endDate":"2026-12-31T00:00:00Z"}]}"#;
+        let e_cat = next_env(Record::Frame {
+            origin: "polymarket-us".into(),
+            channel: "rest/events_open".into(),
+            stream_id: 1,
+            account: String::new(),
+            direction: Direction::In,
+            kind: 200,
+            payload: pmus_market_json.to_vec(),
+        });
+        let rows_cat = pubs.take(&e_cat).unwrap().unwrap();
+        assert!(rows_cat.catalog.is_some() && rows_cat.custody.is_none());
+        replica.apply(&rows_cat).expect("apply catalog-only declaration");
+
+        // Pin the listing in custody (e.g. via a fill/position/order) so custody keeps its
+        // declaration when it arrives on dual-plane rest/markets!
+        let mkt = exact::name::Agreement::of(exact::name::Scoped::of(
+            b"polymarket-us market",
+            b"slug-dual-1",
+        ));
+        let pin = view::Event::AccountTerms {
+            replace_scope: false,
+            origin: "polymarket-us".into(),
+            account: "acct".into(),
+            scope: mkt,
+            params: Vec::new(),
+        };
+        let stamp = view::Stamp {
+            monotonic_ns: e_cat.stamp.monotonic_ns,
+            wall_ns: e_cat.stamp.wall_ns,
+        };
+        pubs.custody.fold_mut().folded_mut().apply(e_cat.seq.0, stamp, &pin);
+
+        // Step 2: PMUS rest/markets (dual-plane ["custody", "catalog"]) restates the EXACT same
+        // market. Custody emits Op::Apply (first time custody sees it); catalog MUST NOT elide on
+        // a dual-plane custody frame, so `common` + `replica.apply` succeed cleanly!
+        let e_dual = next_env(Record::Frame {
+            origin: "polymarket-us".into(),
+            channel: "rest/markets".into(),
+            stream_id: 2,
+            account: String::new(),
+            direction: Direction::In,
+            kind: 200,
+            payload: pmus_market_json.to_vec(),
+        });
+        let rows_dual = pubs.take(&e_dual).unwrap().unwrap();
+        let cat_step = rows_dual.catalog.as_ref().expect("catalog step on dual-plane rest/markets");
+        let cus_step = rows_dual.custody.as_ref().expect("custody step on dual-plane rest/markets");
+        assert!(
+            cus_step.step.transition.ops.iter().any(|op| matches!(op, Op::Apply { .. })),
+            "custody must emit the newly seen pinned listing declaration"
+        );
+        common(&cat_step.step, &cus_step.step)
+            .expect("catalog must not elide ops required by custody on dual-plane frames");
+        replica.apply(&rows_dual).expect("replica join dual-plane restatement");
+
+        // Step 3: catalog-only rest/events_open restatement STILL elides 100% of unchanged ops!
+        let e_cat2 = next_env(Record::Frame {
+            origin: "polymarket-us".into(),
+            channel: "rest/events_open".into(),
+            stream_id: 1,
+            account: String::new(),
+            direction: Direction::In,
+            kind: 200,
+            payload: pmus_market_json.to_vec(),
+        });
+        let rows_cat2 = pubs.take(&e_cat2).unwrap().unwrap();
+        let cat_step2 = rows_cat2.catalog.as_ref().expect("catalog step");
+        assert!(
+            cat_step2.step.transition.ops.iter().all(|op| !matches!(op, Op::Apply { .. })),
+            "catalog-only restatement still elides unchanged declarations"
+        );
+        replica.apply(&rows_cat2).expect("replica apply elided catalog restatement");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

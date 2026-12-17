@@ -433,6 +433,7 @@ struct SessionRead {
     >,
     reportable: Option<crate::ReportablePrint>,
     retired: Option<(Agreement, exact::schema::BookExtent)>,
+    elide_declarations: bool,
 }
 
 /// The session decoder with what it needs to decode each receipt in sequence and nothing of the
@@ -732,16 +733,29 @@ impl Session {
                     made.read = Some(match decoded {
                         Ok((mut events, delivery, print)) => {
                             self.decoder.retain_subscribed(*stream_id, &mut events);
+                            let elide_declarations = !self.custody_only
+                                && events.iter().any(|ev| {
+                                    matches!(
+                                        ev,
+                                        Event::ListingDeclared { .. } | Event::AgreementTerms { .. }
+                                    )
+                                })
+                                && matches!(
+                                    self.decoder.codecs().plane(origin, channel, payload),
+                                    Ok(place) if !place.has(codec::Plane::Custody)
+                                );
                             SessionRead {
                                 decoded: Ok((events, delivery, print)),
                                 reportable: self.decoder.take_reportable(),
                                 retired: self.decoder.take_retired_subscription(),
+                                elide_declarations,
                             }
                         }
                         Err(error) => SessionRead {
                             decoded: Err(error),
                             reportable: None,
                             retired: None,
+                            elide_declarations: false,
                         },
                     });
                 }
@@ -2120,6 +2134,7 @@ impl Fold {
                                     )),
                                     reportable: None,
                                     retired: None,
+                                    elide_declarations: false,
                                 },
                             };
                             match read.decoded {
@@ -2217,7 +2232,7 @@ impl Fold {
                                 let mut emitted = Vec::with_capacity(decoded.len());
                                 for (ev, header) in decoded.into_iter().zip(headers) {
                                     if keep(&ev) && (!self.folded.view.is_custody_only() || self.folded.view.keeps_in_custody(&ev)) {
-                                        if self.folded.view.is_unchanged_declaration(cut, &ev) {
+                                        if read.elide_declarations && self.folded.view.is_unchanged_declaration(cut, &ev) {
                                             continue;
                                         }
                                         self.folded.apply_delivery(cut, stamp, &ev, delivery.sequenced, delivery.sending_wall_ns);
