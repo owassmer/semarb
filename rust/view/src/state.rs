@@ -2520,7 +2520,11 @@ impl View {
             {
                 return false;
             }
-            for p in params {
+            let mut seen_quantities = BTreeSet::new();
+            for p in params.iter().rev() {
+                if !seen_quantities.insert((p.quantity.id().registry(), p.quantity.id().code())) {
+                    continue;
+                }
                 let Some(stored) = self.names.find_param_with(p, &mut scratch) else {
                     return false;
                 };
@@ -2557,7 +2561,11 @@ impl View {
             if entry.records.is_empty() {
                 return false;
             }
-            for p in params {
+            let mut seen_quantities = BTreeSet::new();
+            for p in params.iter().rev() {
+                if !seen_quantities.insert((p.quantity.id().registry(), p.quantity.id().code())) {
+                    continue;
+                }
                 let Some(stored) = self.names.find_param_with(p, &mut scratch) else {
                     return false;
                 };
@@ -2836,8 +2844,11 @@ impl View {
             } => {
                 let key = scoped_key(listing.id());
                 let source = self.names.name(constituting_source.id());
-                let stated: Vec<stored::StoredParam> =
-                    params.iter().map(|p| self.names.store_param(p)).collect();
+                let mut stated: Vec<stored::StoredParam> = Vec::with_capacity(params.len());
+                stored::upsert(
+                    &mut stated,
+                    params.iter().map(|p| self.names.store_param(p)).collect(),
+                );
                 let stated_legs: Vec<stored::StoredLeg> =
                     legs.iter().map(|l| self.names.store_leg(l)).collect();
                 match self.listings.get_mut(&key) {
@@ -2857,8 +2868,6 @@ impl View {
                     }
                     None => {
                         self.depth_events.listing(cut, key.clone());
-                        let mut deduped = Vec::new();
-                        stored::upsert(&mut deduped, stated);
                         let agreement = self.names.name(listing.id());
                         self.listing_codes.insert((agreement.code, agreement.registry));
                         self.listings.insert(
@@ -2866,7 +2875,7 @@ impl View {
                             stored::StoredListing {
                                 agreement,
                                 constituting_source: source,
-                                params: deduped,
+                                params: stated,
                                 legs: stated_legs,
                                 records: vec![rec_mag],
                             },
@@ -2883,8 +2892,11 @@ impl View {
             }
             Event::AgreementTerms { agreement, params } => {
                 let key = scoped_key(agreement.id());
-                let stated: Vec<stored::StoredParam> =
-                    params.iter().map(|p| self.names.store_param(p)).collect();
+                let mut stated: Vec<stored::StoredParam> = Vec::with_capacity(params.len());
+                stored::upsert(
+                    &mut stated,
+                    params.iter().map(|p| self.names.store_param(p)).collect(),
+                );
                 let question_time = self.names.find(b"question_time");
                 let entry = self.agreements.entry(key.clone()).or_default();
                 let changed = stated.iter().any(|p| !entry.params.contains(p));
@@ -2929,8 +2941,10 @@ impl View {
                     entry.params = next;
                     changed
                 } else {
-                    let changed = params.iter().any(|param| !entry.params.contains(param));
-                    upsert_params(&mut entry.params, params);
+                    let mut effective = Vec::with_capacity(params.len());
+                    upsert_params(&mut effective, params);
+                    let changed = effective.iter().any(|param| !entry.params.contains(param));
+                    upsert_params(&mut entry.params, &effective);
                     changed
                 };
                 if changed || entry.records.is_empty() {
@@ -11972,6 +11986,88 @@ mod tests {
         assert!(restored.is_custody_only());
         assert_eq!(restored.listings().len(), 2);
         assert!(restored.listing(&m_noise).is_none());
+    }
+
+    #[test]
+    fn repeated_quantity_params_like_kalshi_price_ranges_elide_unchanged_restatements() {
+        let mut folded = crate::Folded::default();
+        let stamp = |cut: u64| Stamp {
+            wall_ns: 1_797_500_000_000_000_000 + cut * 1_000_000,
+            monotonic_ns: cut * 1_000_000,
+        };
+        let listing = Agreement::of(Scoped::of(b"kalshi market", b"AMAZONFTC-29DEC31"));
+        let src = Source::of(Scoped::of(b"kalshi source", b"kalshi_rulebook"));
+        let param = |code: &[u8], num: u64, den: u64| Param {
+            quantity: Quantity::of(Scoped::of(b"term", code)),
+            value: ParamValue::Scalar {
+                value: Q::from_u64_ratio(
+                    exact::num::Sign::Pos,
+                    num,
+                    exact::num::PosMag::from_u64(den).expect("nonzero"),
+                ),
+            },
+        };
+        // Exact 3-band tapered_deci_cent price_ranges emitted by Kalshi rest/markets.
+        let ev = Event::ListingDeclared {
+            listing: listing.clone(),
+            constituting_source: src.clone(),
+            params: vec![
+                param(b"price range start", 0, 1),
+                param(b"price range start", 1, 10),
+                param(b"price range start", 9, 10),
+                param(b"price range end", 1, 10),
+                param(b"price range end", 9, 10),
+                param(b"price range end", 1, 1),
+                param(b"price range step", 1, 1000),
+                param(b"price range step", 1, 100),
+                param(b"price range step", 1, 1000),
+            ],
+            legs: Vec::new(),
+        };
+        folded.apply(0, stamp(0), &ev);
+        // Apply once on cut 1 so initial `has_pending_retirement` completes, confirming View::apply
+        // still appends zero duplicate records and dirties zero `DepthEvents.listings`.
+        let before_cut = folded.cut_u64();
+        let before_records = folded.view.listings[&scoped_key(listing.id())].records.len();
+        folded.apply(before_cut, stamp(before_cut), &ev);
+        assert_eq!(
+            folded.view.listings[&scoped_key(listing.id())].records.len(),
+            before_records,
+            "restatement must not append duplicate records"
+        );
+        assert!(
+            folded.view.menu_changes_since(before_cut).expect("changes").listings.is_empty(),
+            "restatement must not dirty DepthEvents.listings"
+        );
+        // Steady state: `is_unchanged_declaration` elides the unchanged multi-price_ranges listing!
+        let steady_cut = folded.cut_u64();
+        assert!(
+            folded.view.is_unchanged_declaration(steady_cut, &ev),
+            "unchanged restatement of multi-price_ranges listing must be redundant"
+        );
+
+        // Adversarial control: changing the effective final value MUST NOT elide and MUST dirty DepthEvents.
+        let revised = Event::ListingDeclared {
+            listing: listing.clone(),
+            constituting_source: src,
+            params: vec![
+                param(b"price range start", 0, 1),
+                param(b"price range start", 1, 10),
+                param(b"price range start", 8, 10),
+            ],
+            legs: Vec::new(),
+        };
+        let rev_cut = folded.cut_u64();
+        assert!(!folded.view.is_unchanged_declaration(rev_cut, &revised));
+        folded.apply(rev_cut, stamp(rev_cut), &revised);
+        assert!(
+            folded
+                .view
+                .menu_changes_since(rev_cut)
+                .expect("changes")
+                .listings
+                .contains(&scoped_key(listing.id()))
+        );
     }
 }
 
