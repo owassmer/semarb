@@ -2126,6 +2126,9 @@ fn price_decoded_order_wire(
             limit_price,
             max_fill_price,
         } => {
+            if terms.short_unbounded && matches!(wire.side, Side::Sell) {
+                return Err("unbounded_short_derivative");
+            }
             if terms.cash_claim() {
                 let funding = terms.award_funding()?;
                 // A limit lies on the step of the price band it is in; its fills can land on the
@@ -2149,21 +2152,20 @@ fn price_decoded_order_wire(
                     Opt::None => Err("invalid_order_body_bounds"),
                 }
             } else {
-                if terms.short_unbounded && matches!(wire.side, Side::Sell) {
-                    return Err("unbounded_short_derivative");
-                }
                 let on_grid = terms.tick_at(limit_price).is_some_and(|tick| {
                     exact::amount::Rounding::Up.apply(&tick, limit_price) == *limit_price
                 });
                 if !on_grid {
                     return Err("off_grid_limit");
                 }
-                // A sale states its highest fill price, and the boundary holds it to that.
+                // Non-netted sales need an explicit highest fill price because gross notional fees
+                // grow unboundedly with price improvement; netted spot sales settle fees directly
+                // from proceeds and are bounded by `exact::funding::spot_reserve(..., true)`.
                 let max_px = match max_fill_price {
                     Some(value) => Opt::Some {
                         value: value.clone(),
                     },
-                    None if matches!(wire.side, Side::Sell) => {
+                    None if matches!(wire.side, Side::Sell) && !terms.fee_netted() => {
                         return Err("invalid_order_body_bounds");
                     }
                     None => Opt::None,

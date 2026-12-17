@@ -3020,6 +3020,12 @@ mod tests {
                         zone: "America/New_York".into(),
                     },
                 ),
+                (
+                    "daily".into(),
+                    PeriodEnd::LocalMidnight {
+                        zone: "America/New_York".into(),
+                    },
+                ),
             ],
             period_starts: vec![
                 (
@@ -3029,6 +3035,12 @@ mod tests {
                 ("live".into(), PeriodStart::BeforeEventStart { seconds: 0 }),
                 (
                     "daily_event".into(),
+                    PeriodStart::LocalMidnight {
+                        zone: "America/New_York".into(),
+                    },
+                ),
+                (
+                    "daily".into(),
                     PeriodStart::LocalMidnight {
                         zone: "America/New_York".into(),
                     },
@@ -3182,11 +3194,22 @@ mod tests {
             "day_of must not activate days early at API start"
         );
         assert!(day_of.period_seconds_at(&day_of_now) == Some(Q::from_u64(21_600)));
-        // Undocumented "daily" kind is refused cleanly, never guessed.
+        // Positive control: PMUS `"daily"` API spelling resolves identically to `"daily_event"`
+        // (midnight-to-midnight Eastern Time across standard 24h and DST 23h/25h days).
+        let daily = Program::read(
+            &view,
+            &spec,
+            &base_pmus_params(b"m1", b"daily", start, None),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(daily.active(&early_now));
+        assert!(daily.period_seconds_at(&early_now) == Some(Q::from_u64(86_400)));
+        // Adversarial control: genuinely unknown period kind is still refused cleanly.
         let unknown = Program::read(
             &view,
             &spec,
-            &base_pmus_params(b"m1", b"daily", start, Some(event)),
+            &base_pmus_params(b"m1", b"unknown_period", start, Some(event)),
         );
         assert!(unknown.is_err());
         // Missing side_share is refused cleanly, never silently defaulted.

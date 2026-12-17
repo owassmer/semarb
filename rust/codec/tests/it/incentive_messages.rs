@@ -295,7 +295,8 @@ fn each_venues_liquidity_program_is_declared_with_its_stated_rule() {
     assert!(ends("day_of") == Some(view::PeriodEnd::BeforeEventStart { seconds: 0 }));
     assert!(ends("live") == Some(view::PeriodEnd::Settlement));
     assert!(ends("daily_event") == Some(view::PeriodEnd::LocalMidnight { zone: "America/New_York".to_owned() }));
-    assert!(ends("daily").is_none());
+    assert!(ends("daily") == Some(view::PeriodEnd::LocalMidnight { zone: "America/New_York".to_owned() }));
+    assert!(ends("unknown_period").is_none());
     // The page states when each kind starts too: a day-of period from six hours before the
     // event, a live one from the event's start, a daily pool at each Eastern midnight. An early
     // period runs "from market listing", which is its program's own `start`.
@@ -304,7 +305,8 @@ fn each_venues_liquidity_program_is_declared_with_its_stated_rule() {
     assert!(starts("day_of") == Some(view::PeriodStart::BeforeEventStart { seconds: 6 * 3600 }));
     assert!(starts("live") == Some(view::PeriodStart::BeforeEventStart { seconds: 0 }));
     assert!(starts("daily_event") == Some(view::PeriodStart::LocalMidnight { zone: "America/New_York".to_owned() }));
-    assert!(starts("early").is_none() && starts("daily").is_none());
+    assert!(starts("daily") == Some(view::PeriodStart::LocalMidnight { zone: "America/New_York".to_owned() }));
+    assert!(starts("early").is_none() && starts("unknown_period").is_none());
     assert!(pmus.max_spread.as_deref() == Some("max_spread"));
     assert!(pmus.minimum_payout == pos("1") && pmus.credited_within_business_days == Some(7));
     // The program records state the parameters the rule names.

@@ -133,6 +133,11 @@ pub enum FeeFormulaSpec {
 pub enum OrderFeeFoldSpec {
     /// Each fill is charged and rounded independently.
     PerFill,
+    /// Each fill is charged and rounded independently, and on a paid-in-full spot sale the venue
+    /// nets the quote-denominated fill commission directly out of the same fill's quote proceeds
+    /// (allowing `exact::funding::spot_reserve(..., fee_netted = true)` without an artificial
+    /// `max_fill_price` ceiling whenever the marginal fee rate is <= 1).
+    PerFillNetted,
     /// Order total is capped at `rounding(quantum, sum raw_i)` (e.g. Polymarket US).
     /// `empirical_buy_per_price_level` explicitly flags empirical per-price-level buy accumulation
     /// separately from the published order-cap rule.
@@ -729,8 +734,17 @@ impl ContractSpecRule {
             };
             Ok(value)
         };
-        let Some(Q::Of { sign: Sign::Pos, size }) = &self.contract_size else {
-            return Err("missing_measurement_multiplier");
+        let size = match &self.contract_size {
+            Some(Q::Of { sign: Sign::Pos, size }) => size,
+            Some(Q::Zero | Q::Of { sign: Sign::Neg, .. }) => {
+                return Err("missing_measurement_multiplier");
+            }
+            None => match scalar(b"contract_size")? {
+                Q::Of { sign: Sign::Pos, size } => size,
+                Q::Zero | Q::Of { sign: Sign::Neg, .. } => {
+                    return Err("missing_measurement_multiplier");
+                }
+            },
         };
         if let Some(registry) = &rule.unit_registry {
             let ParamValue::Quantity { quantity } = field(b"strike_unit")? else {
@@ -756,7 +770,10 @@ impl ContractSpecRule {
             Some(observation) => PaysOn::Observation(observation.fix(listing)?),
             None => PaysOn::Determination(listing.agreement.clone()),
         };
-        let knot = {
+        let knot = if rule.threshold.0 == b"const" {
+            exact::decimal::read(&rule.threshold.1, exact::decimal::Exponents::None)
+                .ok_or("nonnumeric_measurement_threshold")?
+        } else {
             let mut stated = listing
                 .params
                 .iter()
@@ -769,9 +786,9 @@ impl ContractSpecRule {
             let ParamValue::Scalar { value } = first else {
                 return Err("nonnumeric_measurement_threshold");
             };
-            value
+            value.clone()
         };
-        let normal = rule.shape.bind(knot, &rule.scale, size);
+        let normal = rule.shape.bind(&knot, &rule.scale, size);
         let mut further = Vec::with_capacity(rule.further.len());
         for leg in &rule.further {
             let mut stated = listing.params.iter()
@@ -1808,11 +1825,19 @@ impl ResolvedVenueTerms {
         let law = self.measured.as_ref().ok_or("missing_paid_award")?;
         if self.short_unbounded != law.upper.is_none()
             || law.upper != self.full_payout
-            || !matches!(self.order_fold, OrderFeeFoldSpec::PerFill)
+            || !matches!(
+                self.order_fold,
+                OrderFeeFoldSpec::PerFill | OrderFeeFoldSpec::PerFillNetted
+            )
         {
             return Err("incompatible_paid_award_terms");
         }
         Ok(AwardFunding::Premium { multiplier: self.contract_size.clone() })
+    }
+
+    /// Whether the venue nets quote-denominated spot-sale fees directly from fill proceeds.
+    pub fn fee_netted(&self) -> bool {
+        matches!(self.order_fold, OrderFeeFoldSpec::PerFillNetted)
     }
 
     /// Only complementary orders can be funded at F - price.
@@ -1860,7 +1885,7 @@ impl ResolvedVenueTerms {
             schedules,
             &self.balance_grid,
             max_fill_price,
-            false,
+            self.fee_netted(),
         )
     }
 }
@@ -2319,7 +2344,7 @@ pub fn instantiate_fee_schedule(
                         order_slack: slack,
                     })
                 }
-                OrderFeeFoldSpec::PerFill => {
+                OrderFeeFoldSpec::PerFill | OrderFeeFoldSpec::PerFillNetted => {
                     let (r, q) = match trade_rounding {
                         Some((r, q)) => (*r, q.clone()),
                         None => (Rounding::Up, balance_grid.clone()),
@@ -2433,7 +2458,10 @@ pub fn instantiate_fee_schedule(
             })
         }
         FeeFormulaSpec::Sum { parts, rounding } => {
-            if !matches!(fold, OrderFeeFoldSpec::PerFill) {
+            if !matches!(
+                fold,
+                OrderFeeFoldSpec::PerFill | OrderFeeFoldSpec::PerFillNetted
+            ) {
                 return Err("unsupported_composite_fee_fold");
             }
             if parts.is_empty() {

@@ -673,9 +673,18 @@ fn measurement(origin: &str, v: &Value) -> Result<Box<view::terms::MeasurementRu
         ObservedDecl::Named(name) if name == "determination" => None,
         ObservedDecl::Named(_) => return Err(invalid()),
     };
-    // The knot is the listing's own parameter, named the way an observation binding names one.
+    // The knot is either a listing parameter (`{"from_listing": ...}`) or a declared constant
+    // decimal (`{"decimal": "0"}`, e.g. for linear cash-settled futures paying `contract_size * S`).
     let threshold = match observation_bound(origin, &m.threshold)? {
         view::terms::Bound::FromListing(parameter) => parameter,
+        view::terms::Bound::Value(exact::schema::ParamValue::Scalar { .. }) => {
+            let text = m
+                .threshold
+                .get("decimal")
+                .and_then(Value::as_str)
+                .ok_or_else(invalid)?;
+            (b"const".to_vec(), text.as_bytes().to_vec())
+        }
         view::terms::Bound::Value(_)
         | view::terms::Bound::Checked { .. }
         | view::terms::Bound::Cited { .. } => return Err(invalid()),
@@ -1040,6 +1049,7 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
             })?;
             let spec = match mode {
                 "per_fill" => OrderFeeFoldSpec::PerFill,
+                "per_fill_netted" => OrderFeeFoldSpec::PerFillNetted,
                 "fee_accumulator" => OrderFeeFoldSpec::FeeAccumulator,
                 "cumulative_cap" => {
                     let r_str = obj.get("rounding").and_then(Value::as_str).ok_or_else(|| {
@@ -1266,7 +1276,7 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
             let measured = obj.get("measured").map(|m| measurement(origin, m)).transpose()?;
             if measured.is_some()
                 && (exchange.is_some()
-                    || contract_size.as_ref().is_none_or(|q| !q.is_positive())
+                    || contract_size.as_ref().is_some_and(|q| !q.is_positive())
                     || name("settlement_currency")?.is_none()
                     || (short_unbounded && full_payout.is_some())
                     || (is_binary && full_payout.is_none()))

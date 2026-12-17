@@ -545,16 +545,24 @@ impl Compiler {
                 Law::Complement { full, measured }
             } else {
                 let measured = measured.ok_or("no terminal payment or delivery rule")?;
-                let multiplier = spec
-                    .contract_size
-                    .clone()
-                    .ok_or("missing premium multiplier")?;
+                let multiplier = match &spec.contract_size {
+                    Some(cs) if cs.is_positive() => cs.clone(),
+                    Some(_) => return Err("missing premium multiplier".into()),
+                    None => scalar(listing, b"contract_size")?
+                        .filter(|q| q.is_positive())
+                        .cloned()
+                        .ok_or("missing premium multiplier")?,
+                };
                 Law::Premium {
                     multiplier,
                     measured,
                 }
             };
             (asset.clone(), law)
+        };
+        let quotation_multiplier = match &spec.contract_size {
+            Some(cs) => Some(cs.clone()),
+            None => scalar(listing, b"contract_size")?.cloned(),
         };
         Ok(Settlement {
             cut: input.cut_u64,
@@ -567,7 +575,7 @@ impl Compiler {
             law,
             schedule,
             fixing,
-            quotation_multiplier: spec.contract_size.clone(),
+            quotation_multiplier,
         })
     }
 }

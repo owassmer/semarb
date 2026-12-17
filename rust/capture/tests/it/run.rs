@@ -462,7 +462,9 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         ),
         Err("market_order_unbounded")
     ));
-    assert!(recompute_wire_order_bounds_with_view(
+    // Paid-in-full Coinbase Spot SELL nets quote commission directly from proceeds (`per_fill_netted`),
+    // so selling 1 BTC at limit $1000 requires no artificial `max_fill_price` ceiling and bounds at $1000.
+    let (cb_spot_sell, _) = recompute_wire_order_bounds_with_view(
         Some(&view),
         "coinbase",
         "cb-acct",
@@ -476,7 +478,8 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
             }
         })),
     )
-    .is_err());
+    .expect("netted Coinbase spot sell admits without max_fill_price");
+    assert!(cb_spot_sell == q_dec("1000"));
     // Real Coinbase CDE perpetual short MUST be refused (no caller `declared_hard_loss_cap` bypass)!
     assert!(matches!(
         recompute_wire_order_bounds_with_view(

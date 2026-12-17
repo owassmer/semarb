@@ -264,7 +264,7 @@ fn eval_order_fees_from_terms(
                 Opt::None => Err("eval_accumulator_order_fees_failed"),
             }
         }
-        OrderFeeFoldSpec::PerFill => {
+        OrderFeeFoldSpec::PerFill | OrderFeeFoldSpec::PerFillNetted => {
             let mut out = Vec::with_capacity(fills.len());
             for f in fills {
                 match fill_fee(sched, &f.qty, &f.yes_price, terms.full_payout.as_ref().expect("declared finite settlement")) {
@@ -1769,6 +1769,63 @@ fn gate_endpoint_and_contract_term_mutations_break_and_recover() {
     )
     .expect("base btc");
     assert!(base_btc == parse_q_str("1009"));
+
+    // Positive control: Coinbase Spot SELL with `max_fill_price: None` settles quote-denominated
+    // commission directly from proceeds (`per_fill_netted`), so paid-in-full spot sales admit
+    // with zero quote fee reserve (`base = 1`, `quote = 0`) instead of failing closed.
+    let btc_spot_sell = json!({
+        "product_id": "BTC-USD",
+        "side": "SELL",
+        "order_configuration": { "limit_limit_gtc": { "base_size": "1", "limit_price": "1000" } }
+    });
+    let spot_terms = base_v
+        .resolve_venue_terms("coinbase", "cb-acct", "BTC-USD", None, &[], &at_now)
+        .expect("coinbase spot terms");
+    assert!(spot_terms.fee_netted());
+    let taker_sched = spot_terms.taker_fee.as_ref().expect("spot taker fee").clone();
+    let exact::opt::Opt::Some { value: sell_res } = spot_terms.spot_reserve(
+        exact::schema::Side::Sell,
+        &parse_q_str("1"),
+        &parse_q_str("1000"),
+        &[taker_sched],
+        &exact::opt::Opt::None,
+    ) else {
+        panic!("netted Coinbase spot sell must resolve exact delivery reserve without max_fill_price");
+    };
+    assert!(sell_res.base == parse_q_str("1") && sell_res.quote.is_zero());
+    let (sell_debit, _) = recompute_wire_order_bounds_at(
+        Some(&base_v),
+        "coinbase",
+        "cb-acct",
+        "POST",
+        "/api/v3/brokerage/orders",
+        Some(&btc_spot_sell),
+        &at_now,
+    )
+    .expect("netted Coinbase spot sell wire bounds");
+    assert!(sell_debit == parse_q_str("1000"));
+
+    // Adversarial control: a pathological netted spot fee rate > 100% (1.05) still fails closed.
+    let mut cb_over100: Value = serde_json::from_slice(&cb_raw).expect("json");
+    for t in cb_over100["terms"].as_array_mut().expect("terms") {
+        if t["id"] == "coinbase.taker_fee_account_tier" {
+            t["rule"]["rate"] = json!({ "source": "const", "value": "1.05" });
+        }
+    }
+    let over100_v = make_cb_view(&serde_json::to_vec(&cb_over100).expect("enc"));
+    assert!(matches!(
+        recompute_wire_order_bounds_at(
+            Some(&over100_v),
+            "coinbase",
+            "cb-acct",
+            "POST",
+            "/api/v3/brokerage/orders",
+            Some(&btc_spot_sell),
+            &at_now,
+        ),
+        Err("invalid_order_body_bounds")
+    ));
+
     assert!(matches!(
         recompute_wire_order_bounds_at(
             Some(&base_v),
@@ -1822,11 +1879,35 @@ fn gate_endpoint_and_contract_term_mutations_break_and_recover() {
     .expect("spot mut btc");
     assert!(spot_btc == parse_q_str("2018"));
 
-    // Mutate `coinbase.contract_spec_future` short_unbounded true -> false => short admitted instead of refused!
+    // Mutate `coinbase.contract_spec_future` short_unbounded true -> false alone => refused by
+    // `inconsistent_measurement_range` because the linear measured rule has unbounded upside;
+    // also removing the linear measured rule and capping full_payout admits the synthetic short.
+    let mut cb_bad_fut: Value = serde_json::from_slice(&cb_raw).expect("json");
+    for t in cb_bad_fut["terms"].as_array_mut().expect("terms") {
+        if t["id"] == "coinbase.contract_spec_future" {
+            t["rule"]["short_unbounded"] = json!(false);
+        }
+    }
+    let bad_fut_v = make_cb_view(&serde_json::to_vec(&cb_bad_fut).expect("enc"));
+    assert!(matches!(
+        recompute_wire_order_bounds_at(
+            Some(&bad_fut_v),
+            "coinbase",
+            "cb-acct",
+            "POST",
+            "/api/v3/brokerage/orders",
+            Some(&cde_short),
+            &at_now,
+        ),
+        Err("inconsistent_measurement_range")
+    ));
+
     let mut cb_fut: Value = serde_json::from_slice(&cb_raw).expect("json");
     for t in cb_fut["terms"].as_array_mut().expect("terms") {
         if t["id"] == "coinbase.contract_spec_future" {
             t["rule"]["short_unbounded"] = json!(false);
+            t["rule"]["full_payout"] = json!("1");
+            t["rule"].as_object_mut().expect("rule obj").remove("measured");
         }
     }
     let fut_v = make_cb_view(&serde_json::to_vec(&cb_fut).expect("enc"));

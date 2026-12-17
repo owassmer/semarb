@@ -460,7 +460,7 @@ impl crate::View {
                     Err(reason) => Verdict::Rejected { reason },
                 }
             }
-            OrderFeeFoldSpec::PerFill => {
+            OrderFeeFoldSpec::PerFill | OrderFeeFoldSpec::PerFillNetted => {
                 let mut verdict = missing();
                 for (schedule, _) in schedules {
                     let price = schedule_price(schedule, inputs);
@@ -741,8 +741,9 @@ impl crate::View {
             self.retained_governing_sources(terms[0].1)?;
             Some(&terms[0].1.rule)
         };
-        let VenueTermRule::OrderFeeFold(OrderFeeFoldSpec::PerFill) =
-            select(None, |t| matches!(t, VenueTermRule::OrderFeeFold(_)))?
+        let VenueTermRule::OrderFeeFold(
+            OrderFeeFoldSpec::PerFill | OrderFeeFoldSpec::PerFillNetted,
+        ) = select(None, |t| matches!(t, VenueTermRule::OrderFeeFold(_)))?
         else {
             return None;
         };

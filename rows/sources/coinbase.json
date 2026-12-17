@@ -494,6 +494,43 @@
       }
     },
     {
+      "id": "coinbase.order_fee_fold_spot",
+      "effective_from": null,
+      "effective_until": null,
+      "provenance": [
+        {
+          "doc_key": "coinbase_rest_list_fills",
+          "sha256": "44e96a2d8f85cbfe15d11973d51795327e3f637dafc387837ad38283b69848b8",
+          "file": "sources/44e96a2d8f85cbfe15d11973d51795327e3f637dafc387837ad38283b69848b8.md",
+          "from": "commission:",
+          "through": "Fee amount for fill."
+        },
+        {
+          "doc_key": "coinbase_usd_order_settlement",
+          "sha256": "9245f9e8e27870a21d169d8b65b9cdef0aad7cf822a5942cc5ff84b770302511",
+          "file": "fixtures/coinbase/account/usd_order_settlement.json",
+          "from": "Coinbase HTTPS. USD account, one FILLED Advanced Trade order, two fills, and all three USD transaction pages in their published scope.",
+          "through": "Amounts, transaction types, timestamps and cursor boundaries are retained."
+        }
+      ],
+      "why": "Coinbase spot fills compute commission independently per fill and net quote-denominated sell commissions directly out of the sale's quote proceeds (single net positive quote credit per sell), so paid-in-full spot sales with rate <= 1 require zero separate quote fee reserve.",
+      "scope": {
+        "role": null,
+        "when": [
+          {
+            "term": "product_type",
+            "in": [
+              "SPOT"
+            ]
+          }
+        ]
+      },
+      "rule": {
+        "kind": "order_fee_fold",
+        "mode": "per_fill_netted"
+      }
+    },
+    {
       "id": "coinbase.balance_precision",
       "effective_from": null,
       "effective_until": null,
@@ -588,9 +625,16 @@
           "file": "sources/718df1e3a33de1805bbcefa8bec65bd9cdf19b5c87c08d6b71c8e1b2b001cf06.md",
           "from": "is_session_open:",
           "through": "session_state:"
+        },
+        {
+          "doc_key": "coinbase_rest_list_public_products",
+          "sha256": "718df1e3a33de1805bbcefa8bec65bd9cdf19b5c87c08d6b71c8e1b2b001cf06",
+          "file": "sources/718df1e3a33de1805bbcefa8bec65bd9cdf19b5c87c08d6b71c8e1b2b001cf06.md",
+          "from": "settlement_price:",
+          "through": "The most recent official settlement price for the futures contract"
         }
       ],
-      "why": "Coinbase US CFTC FUTURE products carry their multiplier in future_product_details.contract_size on each product payload (zero fallback if omitted), and short futures carry unbounded upside liability.",
+      "why": "Coinbase US CFTC FUTURE products are USD cash-settled linear futures whose per-contract multiplier lives in future_product_details.contract_size (zero fallback if omitted), paying contract_size * official settlement_price over nonnegative underlyings with unbounded short liability.",
       "scope": {
         "role": null,
         "when": [
@@ -605,11 +649,23 @@
       "rule": {
         "kind": "contract_spec",
         "is_binary": false,
-        "full_payout": "1",
+        "full_payout": null,
+        "settlement_currency": "USD",
         "contract_size": null,
         "short_unbounded": true,
         "admits_sell": true,
-        "trading_close": [{ "field": "session_close", "when": [] }]
+        "trading_close": [{ "field": "session_close", "when": [] }],
+        "measured": {
+          "observation": "determination",
+          "threshold": { "decimal": "0" },
+          "domain": "nonnegative",
+          "scale": "1",
+          "below_slope": "0",
+          "below": "0",
+          "at": "0",
+          "above": "0",
+          "above_slope": "1"
+        }
       }
     },
     {

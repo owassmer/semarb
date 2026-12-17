@@ -423,3 +423,77 @@ fn index_windows_pay_on_their_own_qualified_chainlink_mid() -> Result<(), String
     assert_eq!((up, down), (3, 7));
     Ok(())
 }
+
+#[test]
+fn coinbase_cde_futures_compile_linear_settlement_with_per_product_contract_size_and_refuse_missing_size() -> Result<(), String> {
+    let mut view = public();
+    let raw = include_bytes!(
+        "../../../../rows/evidence/sources/0d01c7258d9488bb038e88ec2e5fa33787e2275f024509fd6212117b578a0ae2.json"
+    );
+    append(&mut view, "coinbase", "rest/products", raw);
+    let products: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+    let list = products["products"]
+        .as_array()
+        .ok_or("missing products array")?;
+    assert!(!list.is_empty());
+
+    let mut compiler = Compiler::default();
+    let mut compiled = 0usize;
+    for prod in list {
+        let pid = prod["product_id"].as_str().ok_or("missing product_id")?;
+        let listing = view
+            .resolved_listing_by_code("coinbase", pid)
+            .ok_or_else(|| format!("missing CDE listing {pid}"))?;
+        let settlement = compiler
+            .compile(&view, &listing)
+            .map_err(|e| format!("CDE future {pid} failed Settlement::compile: {e}"))?;
+        let expected_size = q(prod["future_product_details"]["contract_size"]
+            .as_str()
+            .ok_or("missing contract_size")?);
+        match &settlement.law {
+            Law::Premium {
+                multiplier,
+                measured,
+            } => {
+                assert!(
+                    *multiplier == expected_size,
+                    "{pid}: multiplier mismatch"
+                );
+                assert!(
+                    measured.upper.is_none(),
+                    "{pid}: linear future must keep unbounded upside"
+                );
+                let paid = settlement.measured(Side::Buy, &Q::one(), &measured.pays_on, &q("50000"))?;
+                assert!(
+                    paid == expected_size.mul(&q("50000")),
+                    "{pid}: linear settlement payout at $50,000"
+                );
+                let at_zero = settlement.measured(Side::Buy, &Q::one(), &measured.pays_on, &Q::zero())?;
+                assert!(at_zero.is_zero(), "{pid}: zero underlying pays $0");
+            }
+            Law::Complement { .. } | Law::Exchange(_) => {
+                return Err(format!("{pid}: expected Law::Premium linear future"));
+            }
+        }
+        assert!(settlement.quotation_multiplier.as_ref() == Some(&expected_size));
+        compiled += 1;
+    }
+    assert_eq!(compiled, list.len());
+
+    // Adversarial control: omitting `contract_size` on a FUTURE product fails closed
+    // (never falls back to 1).
+    let mut missing = list[0].clone();
+    missing["product_id"] = "NOSIZE-24DEC26-CDE".into();
+    missing["future_product_details"]["contract_size"] = Value::Null;
+    let body = serde_json::to_vec(&serde_json::json!({ "products": [missing] }))
+        .map_err(|e| e.to_string())?;
+    append(&mut view, "coinbase", "rest/products", &body);
+    let broken = view
+        .resolved_listing_by_code("coinbase", "NOSIZE-24DEC26-CDE")
+        .ok_or("missing NOSIZE listing")?;
+    assert!(
+        compiler.compile(&view, &broken).is_err(),
+        "CDE future without contract_size must fail closed"
+    );
+    Ok(())
+}

@@ -277,6 +277,7 @@ fn all_wallet_pages_and_fills_bind_the_account_snapshot() {
                 t.maker_rate.as_ref().map(fmt),
                 match t.order_fold {
                     view::OrderFeeFoldSpec::PerFill => "per fill",
+                    view::OrderFeeFoldSpec::PerFillNetted => "per fill netted",
                     view::OrderFeeFoldSpec::CumulativeCap { .. } => "cumulative cap",
                     view::OrderFeeFoldSpec::FeeAccumulator => "accumulator",
                 }

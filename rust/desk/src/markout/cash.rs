@@ -81,7 +81,7 @@ fn role_fees(
                 carry = next;
                 fee
             }
-            OrderFeeFoldSpec::PerFill => {
+            OrderFeeFoldSpec::PerFill | OrderFeeFoldSpec::PerFillNetted => {
                 if let FeeSchedule::FlatTicket { fee } = schedule {
                     if ticket {
                         Q::zero()

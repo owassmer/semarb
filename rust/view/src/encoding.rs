@@ -1730,6 +1730,7 @@ choice!(OrderFeeFoldSpec {
     0 => PerFill,
     1 => CumulativeCap { rounding, quantum, empirical_buy_per_price_level },
     2 => FeeAccumulator,
+    3 => PerFillNetted,
 });
 record!(RebateSpec { rate, rounding, quantum, timing });
 record!(ContractSpecRule { is_binary, full_payout, settlement_currency, trading_close, answer_side, contract_size, short_unbounded, admits_sell, exchange, measured });
