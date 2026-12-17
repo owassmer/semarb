@@ -311,7 +311,7 @@ impl Feed {
         self.last_ns = last_ns;
         let end = self.source.position();
         if overlaid.reread {
-            tally.reset_market = true;
+            tally.reread_market = true;
         }
         // The writer can lap the reader while books are scored. The
         // publication boundaries belong to the same read as the prices.

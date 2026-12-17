@@ -805,7 +805,7 @@ pub struct Top {
 }
 
 /// One listing's market.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Cell {
     pub origin: String,
     pub listing: Agreement,

@@ -864,6 +864,64 @@ mod tests {
     }
 
     #[test]
+    fn market_reread_preserves_resolutions_and_diffs_only_changed_cells() {
+        use crate::outcome::world::{BankrollState, PoolAccount};
+        use exact::schema::BookLevel;
+        let (mut fold, _) = crate::markout::tests::coinbase_book();
+        let listing = fold.view().resolved_listing_by_code("coinbase", "BTC-USD").unwrap();
+        let name = ("coinbase".to_owned(), scoped_key(listing.agreement.id()));
+        let delivery = intake::forecast::delivery(fold.view(), &listing).unwrap().unwrap();
+        let asset = scoped_key(delivery.exchange.quote.id());
+        let funds = BankrollState::new(asset.clone(), vec![PoolAccount {
+            origin: "coinbase".into(), account: "account".into(), asset,
+            available_cash: Q::from_u64(1000), maintenance_floor: Q::zero(), numeraire_rate: Q::one(),
+        }], vec![], vec![]).unwrap();
+        let mut projector = super::super::Projector::default();
+        let first = step(&mut projector, &fold, &funds);
+        let first_res = Arc::clone(first.books[&name].resolution.as_ref().unwrap());
+        drop(first);
+
+        // 1. Positive control: a `.changes` reread where no cell changed keeps 100% of cached
+        // resolutions (`Arc::ptr_eq`) and emits ZERO `changed` entries.
+        let all_slots: BTreeSet<usize> = (0..fold.folded().market.cells().len()).collect();
+        let clocks = Arc::new(view::market::MarketClocks::at(&fold.folded().market, fold.view().cut_u64()));
+        projector.observe_reread(&all_slots, &clocks);
+        let quiet_reread = projector
+            .advance(fold.folded(), Arc::new(funds.clone()), clocks, fold.view().last_stamp().unwrap())
+            .unwrap();
+        assert!(Arc::ptr_eq(&first_res, quiet_reread.books[&name].resolution.as_ref().unwrap()));
+        assert!(quiet_reread.changed.is_empty(), "unchanged reread must emit no changed books");
+        drop(quiet_reread);
+
+        // 2. Adversarial/parity control: a reread after one book moved emits ONLY the moved book
+        // while still preserving its cached `Arc<Resolution>`, and matches `PricingSnapshot::cold`.
+        let next_cut = fold.view().cut_u64();
+        let at = Stamp {
+            wall_ns: fold.view().last_stamp().unwrap().wall_ns + 1_000_000,
+            monotonic_ns: fold.view().last_stamp().unwrap().monotonic_ns + 1_000_000,
+        };
+        fold.folded_mut().apply(next_cut, at, &Event::BookSnapshot {
+            origin: "coinbase".into(),
+            stream_id: 1,
+            listing: listing.agreement.clone(),
+            extent: BookExtent::Full,
+            bids: vec![BookLevel { price: Q::from_u64(50_000), qty: Q::one() }],
+            asks: vec![BookLevel { price: Q::from_u64(50_010), qty: Q::one() }],
+            sequence: Some(99),
+        });
+        let all_slots: BTreeSet<usize> = (0..fold.folded().market.cells().len()).collect();
+        let clocks = Arc::new(view::market::MarketClocks::at(&fold.folded().market, fold.view().cut_u64()));
+        projector.observe_reread(&all_slots, &clocks);
+        let moved_reread = projector
+            .advance(fold.folded(), Arc::new(funds.clone()), clocks, at)
+            .unwrap();
+        assert!(Arc::ptr_eq(&first_res, moved_reread.books[&name].resolution.as_ref().unwrap()));
+        assert!(moved_reread.changed.contains_key(&name));
+        let cold = super::super::PricingSnapshot::cold(fold.folded(), Arc::new(funds), at).unwrap();
+        assert!(moved_reread.index.touch(&name) == cold.index.touch(&name));
+    }
+
+    #[test]
     fn moved_claims_retain_evidence_until_revision_or_retirement() {
         use crate::outcome::tests::decision::one_take;
         let (mut scoped, _, _) = one_take(10);

@@ -796,20 +796,34 @@ impl Folding {
     }
 
     /// Take the market's publications since the last drain into the clocks, the bankroll and
-    /// the projection. A reset market starts all three afresh.
-    fn observe(&mut self, market: &mut view::Market, cut: u64, reset: bool) -> (Arc<view::market::MarketClocks>, BTreeSet<usize>) {
+    /// the projection. A reset (`reset_view`) starts all three afresh (after a jump or restart);
+    /// a market-ring reread (`reread_market`) refreshes clocks, bankroll, and changed cells while
+    /// preserving `Projector`'s cached resolutions and the worker's `EconomicState`.
+    fn observe(
+        &mut self,
+        market: &mut view::Market,
+        cut: u64,
+        reset_view: bool,
+        reread_market: bool,
+    ) -> (Arc<view::market::MarketClocks>, BTreeSet<usize>) {
         let pending = market.take_changed_slots();
-        // A reset market is new in every slot.
-        let changed = match reset {
-            true => {
-                *self = Self { reset: true, ..Self::default() };
-                (0..market.cells().len()).collect()
-            }
-            false => pending,
+        let changed = if reset_view {
+            *self = Self { reset: true, ..Self::default() };
+            (0..market.cells().len()).collect()
+        } else if reread_market {
+            self.clocks = view::market::MarketClockIndex::default();
+            self.bankroll = desk::outcome::world::BankrollIndex::default();
+            (0..market.cells().len()).collect()
+        } else {
+            pending
         };
         self.bankroll.observe(&changed);
         self.current = self.clocks.freeze(market, cut, &changed);
-        self.projector.observe(&changed, &self.current);
+        if reread_market && !reset_view {
+            self.projector.observe_reread(&changed, &self.current);
+        } else {
+            self.projector.observe(&changed, &self.current);
+        }
         (Arc::clone(&self.current), changed)
     }
 
@@ -1897,7 +1911,11 @@ struct Checkpoint {
 struct Tally {
     finals: Finals,
     heads: Option<Heads>,
+    /// A jump or restart replaced the folded view: discard the projector and economic state.
     reset_market: bool,
+    /// The market change ring lapped and re-read cells from SHM while the folded view stayed
+    /// continuous: refresh clocks and diff changed cells without discarding cached resolutions.
+    reread_market: bool,
     policy_run: Option<(u64, u64)>,
     meaning: Meaning,
     semantic_next: u64,
@@ -1956,6 +1974,7 @@ impl Tally {
             finals: Finals::default(),
             heads: None,
             reset_market: true,
+            reread_market: false,
             policy_run: None,
             meaning,
             semantic_next: 0,
@@ -3341,9 +3360,12 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         // Draining here neither consumes a wake nor advances the WAL read.
         // Every drain reaches the clocks, the bankroll and the projection, whether or not the
         // worker is busy: the projection accumulates until the worker takes its next snapshot.
-        if changed_market || tally.cut != before_drain || tally.reset_market {
+        if changed_market || tally.cut != before_drain || tally.reset_market || tally.reread_market {
             let (clocks, changed) = folding.observe(
-                follower.market_mut(), tally.cut, std::mem::take(&mut tally.reset_market),
+                follower.market_mut(),
+                tally.cut,
+                std::mem::take(&mut tally.reset_market),
+                std::mem::take(&mut tally.reread_market),
             );
             snapshot.advance(&follower.folded().market, &mut market.source, &clocks, &changed)?;
         }
@@ -3409,7 +3431,10 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let custody = follower.view().last_stamp().ok_or("decision without a receipt stamp")?;
             let refreshing = Instant::now();
             let (clocks, changed) = folding.observe(
-                follower.market_mut(), cut, std::mem::take(&mut tally.reset_market),
+                follower.market_mut(),
+                cut,
+                std::mem::take(&mut tally.reset_market),
+                std::mem::take(&mut tally.reread_market),
             );
             snapshot.refresh(&follower.folded().market, &mut market.source, &clocks, &changed)?;
             let refresh = refreshing.elapsed();
@@ -3596,7 +3621,12 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         let started = Instant::now();
         let zstar_reads = zstar_tailer.as_mut().map(|t| t.poll(view.cut_u64())).transpose()?;
         let cut = view.cut_u64();
-        folding.observe(&mut fold.folded_mut().market, cut, std::mem::take(&mut tally.reset_market));
+        folding.observe(
+            &mut fold.folded_mut().market,
+            cut,
+            std::mem::take(&mut tally.reset_market),
+            std::mem::take(&mut tally.reread_market),
+        );
         let view = fold.folded();
         let made = tally.borrow_evidence(zstar_reads).and_then(|evidence| {
             let custody = view.last_stamp().ok_or("decision without a receipt stamp")?;
@@ -4833,7 +4863,7 @@ mod tests {
             let mut retained = EconomicState::default();
             let mut folding = Folding::default();
             for (reset, stop) in [(true, None), (false, Some(0)), (false, None), (true, None)] {
-                folding.observe(follower.market_mut(), cut, reset);
+                folding.observe(follower.market_mut(), cut, reset, false);
                 // A replayed read issues at its custody stamp, as decide_at's does.
                 let issued = follower.folded().last_stamp().ok_or("missing provisional clock")?;
                 let frozen = folding

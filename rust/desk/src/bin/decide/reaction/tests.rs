@@ -931,7 +931,7 @@ fn freeze(
     market: &mut view::Market,
     cut: u64,
 ) -> (Arc<desk::outcome::menu::BookIndex>, std::collections::BTreeSet<usize>) {
-    let (clocks, changed) = folding.observe(market, cut, false);
+    let (clocks, changed) = folding.observe(market, cut, false, false);
     let folded = view::Folded { view: view::View::new(), market: market.clone() };
     let mut index = desk::outcome::menu::BookIndex::at(&folded);
     index.clocks = clocks;

@@ -420,7 +420,7 @@ pub struct PayoutFix {
 
 /// Continuous stream tick state (index/benchmark ticks, live scores/milestones with true measured
 /// values). Orthogonal to periodic official releases and lifecycle transitions.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StreamTickState {
     pub party: Party,
     pub quantity: Quantity,
