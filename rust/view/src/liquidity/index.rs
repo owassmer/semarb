@@ -181,6 +181,18 @@ impl DepthEvents {
         self.record(cut, Change::Listing(key));
     }
 
+    pub(crate) fn agreement(&mut self, cut: u64, key: Key) {
+        self.record(cut, Change::Agreement(key));
+    }
+
+    pub(crate) fn source(&mut self, cut: u64, key: Key) {
+        self.record(cut, Change::Source(key));
+    }
+
+    pub(crate) fn terms(&mut self, cut: u64, origin: String) {
+        self.record(cut, Change::Terms(origin));
+    }
+
     pub(crate) fn funding(&mut self, cut: u64) {
         self.record(cut, Change::Funding);
     }
@@ -235,18 +247,18 @@ impl DepthEvents {
             | Event::OrderDispatched {
                 origin, account, ..
             } => Change::Account(origin.clone(), account.clone()),
-            Event::VenueTermDeclared(term) => Change::Terms(term.origin.clone()),
             Event::Maintenance { origin, .. } | Event::RfqSignal { origin, .. } => {
                 Change::Origin(origin.clone())
             }
-            Event::SourceServed { source, .. } | Event::SourceUnavailable { source, .. } => {
-                Change::Source(scoped_key(source.id()))
-            }
             Event::WordStated { .. } | Event::ClockReading { .. } => Change::Funding,
-            Event::AgreementTerms { agreement, .. } => {
-                Change::Agreement(scoped_key(agreement.id()))
-            }
+            // Recorded conditionally in `View::apply` only when the statement actually changed
+            // state, so unchanged periodic restatements never invalidate hundreds of thousands of
+            // dependent book resolutions.
             Event::ListingDeclared { .. }
+            | Event::AgreementTerms { .. }
+            | Event::VenueTermDeclared(_)
+            | Event::SourceServed { .. }
+            | Event::SourceUnavailable { .. }
             | Event::OfficialRelease { .. }
             | Event::ForecastIssued { .. }
             | Event::BookSnapshot { .. }

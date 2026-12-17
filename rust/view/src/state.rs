@@ -1274,8 +1274,10 @@ impl SourceLineage {
 
     /// Record one issuer-served revision into canonical publication/amendment order (never using
     /// fetch arrival order to override legal precedence).
-    fn record_revision(&mut self, incoming: SourceRevision) {
-        self.unavailable = None;
+    /// Returns `true` when the lineage actually changed (new revision, new body, new precedence
+    /// metadata, or recovery from unavailability); returns `false` on an unchanged restatement.
+    fn record_revision(&mut self, incoming: SourceRevision) -> bool {
+        let had_unavail = self.unavailable.take().is_some();
         let cut = incoming.observed_cut;
         if let Some(existing) = self
             .revisions
@@ -1314,18 +1316,19 @@ impl SourceLineage {
                 existing.body_stored = true;
             }
             if !precedence_changed && !body_arrived {
-                return;
+                return had_unavail;
             }
             // A late amendment link or verified body is part of the evidence cut
             // even when the bytes have already been observed.
             existing.record = incoming.record;
             if !precedence_changed && !self.has_conflict() {
-                return;
+                return true;
             }
         } else {
             self.revisions.push(incoming);
         }
         self.resolve_precedence(cut);
+        true
     }
 
     /// Only this source's editions participate. An amendment eliminates its
@@ -2883,8 +2886,9 @@ impl View {
                 let stated: Vec<stored::StoredParam> =
                     params.iter().map(|p| self.names.store_param(p)).collect();
                 let question_time = self.names.find(b"question_time");
-                let entry = self.agreements.entry(key).or_default();
+                let entry = self.agreements.entry(key.clone()).or_default();
                 let changed = stated.iter().any(|p| !entry.params.contains(p));
+                let first = entry.records.is_empty();
                 // A question revision replaces all coordinates parsed from that
                 // question, including when the new wording omits a precise time.
                 if changed {
@@ -2895,8 +2899,9 @@ impl View {
                     }
                     stored::upsert(&mut entry.params, stated);
                 }
-                if changed || entry.records.is_empty() {
+                if changed || first {
                     push_unique_record(&mut entry.records, rec_mag);
+                    self.depth_events.agreement(cut, key);
                 }
                 if self.is_pinned(agreement) {
                     for p in params {
@@ -2966,6 +2971,7 @@ impl View {
                 if !changed {
                     return;
                 }
+                self.depth_events.terms(cut, record.origin.clone());
                 let is_reward = matches!(record.rule, VenueTermRule::RestingReward(_));
                 let was_structural = self
                     .structural_venue_terms
@@ -3666,12 +3672,16 @@ impl View {
                     body_len: *body_len,
                     body_stored: *body_stored,
                 };
-                match self.source_lineages.get_mut(&key) {
+                let source_changed = match self.source_lineages.get_mut(&key) {
                     Some(lineage) => lineage.record_revision(rev),
                     None => {
                         self.source_lineages
-                            .insert(key, SourceLineage::new_with_revision(rev));
+                            .insert(key.clone(), SourceLineage::new_with_revision(rev));
+                        true
                     }
+                };
+                if source_changed {
+                    self.depth_events.source(cut, key);
                 }
             }
             Event::AccountSourceServed {
@@ -3713,7 +3723,9 @@ impl View {
                     body_stored: *body_stored,
                 };
                 match self.account_evidence_lineages.get_mut(&key) {
-                    Some(lineage) => lineage.record_revision(rev),
+                    Some(lineage) => {
+                        let _ = lineage.record_revision(rev);
+                    }
                     None => {
                         self.account_evidence_lineages
                             .insert(key, SourceLineage::new_with_revision(rev));
@@ -3733,15 +3745,23 @@ impl View {
                     observed_utc: observed_utc.clone(),
                     observed_cut: cut,
                 };
-                match self.source_lineages.get_mut(&key) {
+                let unavail_changed = match self.source_lineages.get_mut(&key) {
                     Some(lineage) => {
                         if lineage.revisions.is_empty() {
+                            let same = lineage.unavailable.as_ref().is_some_and(|prev| {
+                                prev.status_code == unavail.status_code
+                                    && prev.detail == unavail.detail
+                                    && prev.observed_utc == unavail.observed_utc
+                            });
                             lineage.unavailable = Some(unavail);
+                            !same
+                        } else {
+                            false
                         }
                     }
                     None => {
                         self.source_lineages.insert(
-                            key,
+                            key.clone(),
                             SourceLineage {
                                 source: source.clone(),
                                 revisions: Vec::new(),
@@ -3750,7 +3770,11 @@ impl View {
                                 unavailable: Some(unavail),
                             },
                         );
+                        true
                     }
+                };
+                if unavail_changed {
+                    self.depth_events.source(cut, key);
                 }
             }
             Event::Maintenance { origin, active } => {

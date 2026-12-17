@@ -1024,6 +1024,7 @@ impl Projector {
         }
         let mut invalid: BTreeSet<Name> = std::mem::take(&mut self.retry);
         let mut readers_hits = 0usize;
+        let mut top_readers: Vec<(usize, String)> = Vec::new();
         let mut reset_full = false;
         match self.cut.and_then(|first| view.menu_changes_since(first).map(|changes| (first, changes))) {
             Some((_first, changes)) => {
@@ -1041,6 +1042,16 @@ impl Projector {
                 for key in changes.listings.iter().chain(&changes.agreements).chain(&changes.sources) {
                     if let Some(names) = self.readers.get(key) {
                         readers_hits += names.len();
+                        if !names.is_empty() && std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+                            top_readers.push((
+                                names.len(),
+                                format!(
+                                    "{}:{}",
+                                    String::from_utf8_lossy(&key.0),
+                                    String::from_utf8_lossy(&key.1)
+                                ),
+                            ));
+                        }
                         invalid.extend(names.iter().cloned());
                     }
                 }
@@ -1099,12 +1110,15 @@ impl Projector {
             invalid.extend(self.excluded.range(first..).map(|(name, _)| name).take_while(|name| name.0 == *origin).cloned());
         }
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            top_readers.sort_by_key(|a| std::cmp::Reverse(a.0));
+            top_readers.truncate(5);
             eprintln!(
-                "projector_invalidate cut={} reset={} invalid={} readers={} acct_diff={:?} recourse_diff={:?} acct_terms_diff={:?} venue_terms_diff={:?} source_diff={:?}",
+                "projector_invalidate cut={} reset={} invalid={} readers={} top_readers={:?} acct_diff={:?} recourse_diff={:?} acct_terms_diff={:?} venue_terms_diff={:?} source_diff={:?}",
                 view.cut_u64(),
                 reset_full,
                 invalid.len(),
                 readers_hits,
+                top_readers,
                 acct_diff_origins,
                 recourse_diff_origins,
                 acct_term_diff_origins,

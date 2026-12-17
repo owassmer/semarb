@@ -1822,6 +1822,61 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_agreement_and_source_restatements_emit_no_menu_changes() {
+        use exact::name::{Quantity, Source};
+        use exact::schema::{Param, ParamValue};
+        let mut f = setup(false);
+        let ag = agreement("SERIES_SHARED");
+        let ag_key = scoped_key(ag.id());
+        let p1 = Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"fee_type")),
+            value: ParamValue::Quantity {
+                quantity: Quantity::of(Scoped::of(b"value", b"quadratic")),
+            },
+        };
+        let p2 = Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"fee_type")),
+            value: ParamValue::Quantity {
+                quantity: Quantity::of(Scoped::of(b"value", b"quadratic_with_maker_fees")),
+            },
+        };
+        let src = Source::of(Scoped::of(b"kalshi source", b"kalshi_rulebook"));
+        let src_key = scoped_key(src.id());
+        let doc1 = crate::RetainedSourceDocument::from_bytes(src.clone(), b"rulebook-v1".to_vec());
+        let doc2 = crate::RetainedSourceDocument::from_bytes(src.clone(), b"rulebook-v2".to_vec());
+
+        // First publication records both agreement and source changes.
+        let c0 = f.cut_u64();
+        f.apply(c0, stamp(c0), &Event::AgreementTerms { agreement: ag.clone(), params: vec![p1.clone()] });
+        f.apply(c0 + 1, stamp(c0 + 1), &doc1.clone().into_event());
+        let initial = f.menu_changes_since(c0).unwrap();
+        assert!(initial.agreements.contains(&ag_key));
+        assert!(initial.sources.contains(&src_key));
+
+        // Unchanged restatements + redundant SourceUnavailable after already served emit ZERO menu changes.
+        let c1 = f.cut_u64();
+        f.apply(c1, stamp(c1), &Event::AgreementTerms { agreement: ag.clone(), params: vec![p1] });
+        f.apply(c1 + 1, stamp(c1 + 1), &doc1.into_event());
+        f.apply(c1 + 2, stamp(c1 + 2), &Event::SourceUnavailable {
+            source: src,
+            status_code: 503,
+            detail: "transient".into(),
+            observed_utc: None,
+        });
+        let quiet = f.menu_changes_since(c1).unwrap();
+        assert!(quiet.agreements.is_empty(), "unchanged AgreementTerms must not dirty readers");
+        assert!(quiet.sources.is_empty(), "unchanged SourceServed/SourceUnavailable must not dirty readers");
+
+        // Genuine revisions DO emit changes immediately.
+        let c2 = f.cut_u64();
+        f.apply(c2, stamp(c2), &Event::AgreementTerms { agreement: ag, params: vec![p2] });
+        f.apply(c2 + 1, stamp(c2 + 1), &doc2.into_event());
+        let revised = f.menu_changes_since(c2).unwrap();
+        assert!(revised.agreements.contains(&ag_key));
+        assert!(revised.sources.contains(&src_key));
+    }
+
+    #[test]
     fn a_quiet_canonical_book_invalidates_its_alias_at_the_effective_halt() {
         let mut f = setup(true);
         let mut index = DepthIndex::default();

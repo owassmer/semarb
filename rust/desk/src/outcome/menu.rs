@@ -955,11 +955,51 @@ fn fee_floor(m: &LiveBook, price: &Q) -> Result<Q, String> {
     }
 }
 
-/// The scope's Tier-1 surplus basket: the exact primal-dual bracket over its claim books at full
-/// displayed depth and its admissible worlds (`proposer::bracket`, checked in `exact`), each
-/// level charged its fee floor. Where the bracket's lower bound is positive, the plan gains in
-/// every world if every leg fills whole; it is offered as one act and valued like any other,
-/// its fills and their joint law included. `None` where the books admit no surplus.
+fn fee_component_non_negative(part: &exact::fees::FeeComponent) -> bool {
+    use exact::fees::FeeComponent;
+    match part {
+        FeeComponent::Zero | FeeComponent::FlatTicket { .. } => true,
+        FeeComponent::PerContract { rate, .. }
+        | FeeComponent::Notional { rate, .. }
+        | FeeComponent::Quadratic { rate, .. }
+        | FeeComponent::MinTicketPerContract { rate, .. }
+        | FeeComponent::MinTicketNotional { rate, .. } => !rate.is_negative(),
+        FeeComponent::TieredNotional { tiers, .. } => tiers.iter().all(|t| !t.rate.is_negative()),
+        FeeComponent::CarryFinancing {
+            rate_per_period,
+            periods,
+            ..
+        } => !rate_per_period.mul(periods).is_negative(),
+    }
+}
+
+fn fee_schedule_non_negative(schedule: &exact::fees::FeeSchedule) -> bool {
+    use exact::fees::FeeSchedule;
+    match schedule {
+        FeeSchedule::Zero | FeeSchedule::FlatTicket { .. } => true,
+        FeeSchedule::PerContract { rate, .. }
+        | FeeSchedule::Notional { rate, .. }
+        | FeeSchedule::Quadratic { rate, .. }
+        | FeeSchedule::QuadraticCumulative { rate, .. }
+        | FeeSchedule::QuadraticAccumulator { rate, .. }
+        | FeeSchedule::MinTicketPerContract { rate, .. }
+        | FeeSchedule::MinTicketNotional { rate, .. } => !rate.is_negative(),
+        FeeSchedule::TieredNotional { tiers, .. } => tiers.iter().all(|t| !t.rate.is_negative()),
+        FeeSchedule::CarryFinancing {
+            rate_per_period,
+            periods,
+            ..
+        } => !rate_per_period.mul(periods).is_negative(),
+        FeeSchedule::Composite { parts, .. } => parts.iter().all(fee_component_non_negative),
+    }
+}
+
+/// The scope's Tier-1 surplus basket: the exact primal-dual bracket over its claim books across
+/// each book's authoritative executable route prefix and its admissible worlds (`proposer::bracket`,
+/// checked in `exact`), each level charged its fee floor. Where the bracket's lower bound is
+/// positive, the plan gains in every world if every leg fills whole; it is offered as one act and
+/// valued like any other, its fills and their joint law included. Empty where the books admit no
+/// executable surplus.
 fn surplus_basket(
     domain: &WorldDomain,
     claim_books: &[&LiveBook],
@@ -969,12 +1009,28 @@ fn surplus_basket(
     if claim_books.is_empty() {
         return Ok(Vec::new());
     }
+    let authoritative_len = |m: &LiveBook, side: Side| -> usize {
+        let (levels, cache) = if side == Side::Buy {
+            (&m.asks, &m.buy_routes)
+        } else {
+            (&m.bids, &m.sell_routes)
+        };
+        cache
+            .get_or_init(|| RouteLadder::build(m, side, levels, routes))
+            .0
+            .len()
+    };
     // Exact weak-duality fast-out for a single-claim scope: any long position earns at most
     // `min_w payoff(w) - min_l (ask_l + fee_floor_l)` per unit and any short position earns at
     // most `max_l (bid_l - fee_floor_l) - max_w payoff(w)` per unit. Skipping the rational simplex
     // LP when neither side can be strictly positive is mathematically equivalent to solving it.
     if claim_books.len() == 1 {
         let m = claim_books[0];
+        let buy_len = if m.admits_buy { authoritative_len(m, Side::Buy) } else { 0 };
+        let sell_len = if m.admits_sell { authoritative_len(m, Side::Sell) } else { 0 };
+        if buy_len == 0 && sell_len == 0 {
+            return Ok(Vec::new());
+        }
         let ci = domain
             .claim_index(&m.origin, &m.key)
             .ok_or("bracket book's claim is not in its scope's worlds")?;
@@ -998,20 +1054,30 @@ fn surplus_basket(
             });
         }
         if let (Some(p_min), Some(p_max)) = (p_min, p_max) {
+            let non_neg_fee = match &m.venue.terms().taker_fee {
+                Ok(schedule) => fee_schedule_non_negative(schedule),
+                Err(_) => false,
+            };
             let mut long_possible = false;
-            for l in m.asks.iter().filter(|_| m.admits_buy) {
+            for l in &m.asks[..buy_len] {
+                if non_neg_fee && l.price.compare(&p_min) != Cmp::Less {
+                    continue;
+                }
                 let f = fee_floor(m, &l.price)?;
                 if l.price.add(&f).compare(&p_min) == Cmp::Less {
                     long_possible = true;
+                    break;
                 }
             }
             let mut short_possible = false;
-            if m.admits_sell {
-                for l in m.bids.iter() {
-                    let f = fee_floor(m, &l.price)?;
-                    if l.price.sub(&f).compare(&p_max) == Cmp::Greater {
-                        short_possible = true;
-                    }
+            for l in &m.bids[..sell_len] {
+                if non_neg_fee && l.price.compare(&p_max) != Cmp::Greater {
+                    continue;
+                }
+                let f = fee_floor(m, &l.price)?;
+                if l.price.sub(&f).compare(&p_max) == Cmp::Greater {
+                    short_possible = true;
+                    break;
                 }
             }
             if !long_possible && !short_possible {
@@ -1021,28 +1087,35 @@ fn surplus_basket(
     }
     let mut books = Vec::with_capacity(claim_books.len());
     let mut columns = Vec::with_capacity(claim_books.len());
+    let mut any_executable = false;
     for m in claim_books {
         let ci = domain
             .claim_index(&m.origin, &m.key)
             .ok_or("bracket book's claim is not in its scope's worlds")?;
         columns.push(ci);
-        let mut asks = Vec::with_capacity(m.asks.len());
-        for l in m.asks.iter().filter(|_| m.admits_buy) {
+        let buy_len = if m.admits_buy { authoritative_len(m, Side::Buy) } else { 0 };
+        let sell_len = if m.admits_sell { authoritative_len(m, Side::Sell) } else { 0 };
+        let mut asks = Vec::with_capacity(buy_len);
+        for l in &m.asks[..buy_len] {
             asks.push(
                 BracketLevel::new(l.price.clone(), l.qty.clone(), fee_floor(m, &l.price)?)
                     .map_err(|e| e.to_string())?,
             );
         }
-        let mut bids = Vec::new();
-        if m.admits_sell {
-            for l in m.bids.iter() {
-                bids.push(
-                    BracketLevel::new(l.price.clone(), l.qty.clone(), fee_floor(m, &l.price)?)
-                        .map_err(|e| e.to_string())?,
-                );
-            }
+        let mut bids = Vec::with_capacity(sell_len);
+        for l in &m.bids[..sell_len] {
+            bids.push(
+                BracketLevel::new(l.price.clone(), l.qty.clone(), fee_floor(m, &l.price)?)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        if !asks.is_empty() || !bids.is_empty() {
+            any_executable = true;
         }
         books.push(InstrumentBook::new(asks, bids));
+    }
+    if !any_executable {
+        return Ok(Vec::new());
     }
     // A world where a claim is voided returns what each level paid, which is no fixed payoff
     // per unit, so the bracket (candidate generation only) leaves it out; the decision prices
@@ -1999,6 +2072,9 @@ impl Scoped {
                             available = available.min(cap);
                         }
                         let limit = round.apply(&m.tick, &level.price);
+                        if !limit.is_positive() {
+                            continue;
+                        }
                         if reach.as_ref() != Some(&available) && iter
                             .peek()
                             .is_some_and(|next| round.apply(&m.tick, &next.price) == limit)
@@ -2074,9 +2150,18 @@ impl Scoped {
                         }
                     }
                 }
+                let complement_cap = match m.venue.terms().award_funding() {
+                    Ok(exact::funding::AwardFunding::Complement { full }) => Some(full),
+                    Ok(exact::funding::AwardFunding::Premium { .. }) | Err(_) => None,
+                };
                 for (limit, knee_size) in candidate_limits {
                     if !limit.is_positive() {
                         continue;
+                    }
+                    if let Some(full) = &complement_cap {
+                        if limit.compare(full) != Cmp::Less {
+                            continue;
+                        }
                     }
                     let crosses = match (side, opp.first()) {
                         (Side::Buy, Some(a)) => limit.compare(&a.price) != Cmp::Less,
@@ -3432,6 +3517,96 @@ mod tests {
                 "adversarial: stale hedge book (> 2s) must reject both simultaneous and sequential baskets"
             );
             let _ = (k_key, p_key);
+        }
+
+        // 7. Authoritative route-prefix surplus certification + sub-tick take / complement-cap quote guards:
+        //    Deep levels beyond `OrderReach` (unregistered in `PortfolioInventory`) must NOT cause
+        //    `surplus_basket` to fail with `"surplus: taking slice has no authoritative route"`;
+        //    the executable prefix still certifies cleanly. Sub-tick bids (`$0.001`) and `$0.99`
+        //    one-sided Complement bids (`inside = $1.00`) must produce zero take/quote refusals.
+        {
+            let mut view = base.clone();
+            let k_agr = Agreement::of(NameScoped::of(b"kalshi market", b"KXBTCD-26DEC1711-T42799.99"));
+            let p_agr = Agreement::of(NameScoped::of(b"polymarket-us market", b"cpc-btc-above-hr-2026-12-17-1600z-42800"));
+            let cut = seq + 1;
+            let stamp = Stamp {
+                wall_ns: base_wall_ns + cut * 1_000_000,
+                monotonic_ns: cut * 1_000_000,
+            };
+            let tenth_cent = Q::from_u64_ratio(exact::num::Sign::Pos, 1, PosMag::from_u64(1000).unwrap());
+            let k_book = Event::BookSnapshot {
+                origin: "kalshi".into(),
+                stream_id: 1,
+                listing: k_agr,
+                extent: BookExtent::Full,
+                bids: vec![
+                    BookLevel { price: cents(65), qty: Q::from_u64(1000) },
+                    BookLevel { price: cents(64), qty: Q::from_u64(1000) },
+                    BookLevel { price: tenth_cent, qty: Q::from_u64(50) },
+                ],
+                asks: vec![BookLevel { price: cents(90), qty: Q::from_u64(10) }],
+                sequence: Some(1),
+            };
+            let p_book = Event::BookSnapshot {
+                origin: "polymarket-us".into(),
+                stream_id: 2,
+                listing: p_agr,
+                extent: BookExtent::Full,
+                bids: vec![BookLevel { price: cents(10), qty: Q::from_u64(10) }],
+                asks: vec![
+                    BookLevel { price: cents(45), qty: Q::from_u64(1000) },
+                    BookLevel { price: cents(46), qty: Q::from_u64(1000) },
+                ],
+                sequence: None,
+            };
+            // Also test one-sided $0.99 bid (no ask -> inside = $1.00 == full) on an extra Kalshi market.
+            let k_edge = Agreement::of(NameScoped::of(b"kalshi market", b"KXXRPD-26DEC1711-T0.7199"));
+            let k_edge_book = Event::BookSnapshot {
+                origin: "kalshi".into(),
+                stream_id: 1,
+                listing: k_edge,
+                extent: BookExtent::Full,
+                bids: vec![BookLevel { price: cents(99), qty: Q::from_u64(10) }],
+                asks: Vec::new(),
+                sequence: Some(2),
+            };
+            view.apply(cut, stamp, &k_book);
+            view.apply(cut, stamp, &p_book);
+            view.apply(cut, stamp, &k_edge_book);
+            let slots: BTreeSet<usize> = (0..view.market.cells().len()).collect();
+            let mut projector = Projector::default();
+            let snapshot = step(&mut projector, &view, &slots, &bankroll, stamp);
+            let deep_scoped = Scoped::from_snapshot(
+                &snapshot,
+                &mut Compiler::default().with_bodies(Some(Arc::clone(&bodies))),
+                &lowered,
+                [0; 32],
+                &bankroll,
+                &Anchors::default(),
+                stamp,
+                &mut MenuState::default(),
+            )
+            .expect("deep scoped");
+            assert!(
+                has_cross_venue_basket(&deep_scoped),
+                "surplus_basket must certify the authoritative route prefix instead of failing on deep levels; refusals={:?}",
+                deep_scoped.refusals,
+            );
+            assert!(
+                !deep_scoped.refusals.contains_key("surplus: taking slice has no authoritative route"),
+                "refusals={:?}",
+                deep_scoped.refusals,
+            );
+            assert!(
+                !deep_scoped.refusals.contains_key("take: an order has a positive quantity and limit"),
+                "sub-tick bid must not emit zero-limit take refusal; refusals={:?}",
+                deep_scoped.refusals,
+            );
+            assert!(
+                !deep_scoped.refusals.contains_key("quote: exact funding kernel rejected claim order debit"),
+                "$0.99 one-sided complement bid must not emit $1.00 quote debit refusal; refusals={:?}",
+                deep_scoped.refusals,
+            );
         }
     }
 }
