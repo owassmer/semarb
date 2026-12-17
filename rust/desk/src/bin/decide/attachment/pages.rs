@@ -7,7 +7,7 @@ use tape::blob::BlobStore;
 pub(super) type Digest = [u8; 32];
 
 // classified(measured_machine): serialization buffer, independent of the size of the economic population
-const PAGE: usize = 4 * 1024 * 1024;
+const PAGE: usize = 64 * 1024 * 1024;
 
 pub(super) struct Writer<'a> {
     store: &'a BlobStore,

@@ -3348,7 +3348,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             snapshot.advance(&follower.folded().market, &mut market.source, &clocks, &changed)?;
         }
         if submitter_idle && portfolio.searching.is_none() && standby.is_none() {
-            attachment.maintain(&follower, &tally, market, &ledger)?;
+            attachment.maintain(&follower, &tally, market, &ledger, terminal)?;
         }
         // Decode and lower off this thread. The market read remains
         // independently current and the capture owner rechecks custody.

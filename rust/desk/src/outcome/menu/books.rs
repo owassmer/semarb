@@ -784,6 +784,86 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_account_terms_and_restated_venue_terms_never_invalidate_resolutions() {
+        use crate::outcome::world::{BankrollState, PoolAccount};
+        use exact::name::Quantity;
+        use exact::schema::{Param, ParamValue};
+        let (mut fold, _) = crate::markout::tests::coinbase_book();
+        let listing = fold.view().resolved_listing_by_code("coinbase", "BTC-USD").unwrap();
+        let name = ("coinbase".to_owned(), scoped_key(listing.agreement.id()));
+        let delivery = intake::forecast::delivery(fold.view(), &listing).unwrap().unwrap();
+        let asset = scoped_key(delivery.exchange.quote.id());
+        let funds = BankrollState::new(asset.clone(), vec![PoolAccount {
+            origin: "coinbase".into(), account: "account".into(), asset,
+            available_cash: Q::one(), maintenance_floor: Q::zero(), numeraire_rate: Q::one(),
+        }], vec![], vec![]).unwrap();
+        let mut projector = super::super::Projector::default();
+        let resolution = |snapshot: &super::super::PricingSnapshot| {
+            Arc::clone(snapshot.books[&name].resolution.as_ref().unwrap())
+        };
+        let first = resolution(&step(&mut projector, &fold, &funds));
+        let at = fold.view().last_stamp().unwrap();
+
+        // 1. Positive control: non-resolution AccountTerms (e.g. shard_balance / event_exposure)
+        // must never invalidate resolutions for the origin's books.
+        let cut1 = fold.view().cut_u64();
+        fold.folded_mut().apply(cut1, at, &Event::AccountTerms {
+            replace_scope: false,
+            origin: "coinbase".into(),
+            account: "account".into(),
+            scope: Agreement::of(Scoped::of(b"shard", b"0")),
+            params: vec![Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"shard_balance")),
+                value: ParamValue::Scalar { value: Q::from_u64(42) },
+            }],
+        });
+        let after_shard = step(&mut projector, &fold, &funds);
+        assert!(Arc::ptr_eq(&first, &resolution(&after_shard)));
+        assert!(!after_shard.changed.contains_key(&name));
+        drop(after_shard);
+
+        // 2. Positive control: restating an identical structural VenueTermDeclared must not grow
+        // venue_term_records or invalidate the origin's books.
+        let term = fold
+            .view()
+            .structural_venue_terms_for("coinbase")
+            .next()
+            .expect("coinbase structural venue term")
+            .clone();
+        let before_records = fold.view().venue_term_records("coinbase", &term.id).len();
+        let cut2 = fold.view().cut_u64();
+        fold.folded_mut().apply(cut2, at, &Event::VenueTermDeclared(term.clone()));
+        assert_eq!(fold.view().venue_term_records("coinbase", &term.id).len(), before_records);
+        let after_restate = step(&mut projector, &fold, &funds);
+        assert!(Arc::ptr_eq(&first, &resolution(&after_restate)));
+        assert!(!after_restate.changed.contains_key(&name));
+        drop(after_restate);
+
+        // 3. Adversarial control: changing a resolution-bearing AccountTerms scope
+        // (`account/terms` read by FeeFormulaSpec::AccountParam) MUST invalidate and re-resolve!
+        let cut3 = fold.view().cut_u64();
+        fold.folded_mut().apply(cut3, at, &Event::AccountTerms {
+            replace_scope: false,
+            origin: "coinbase".into(),
+            account: "account".into(),
+            scope: Agreement::of(Scoped::of(b"account", b"terms")),
+            params: vec![Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"taker_fee_rate")),
+                value: ParamValue::Scalar {
+                    value: Q::from_u64_ratio(
+                        exact::num::Sign::Pos,
+                        1,
+                        exact::num::PosMag::from_u64(1000).unwrap(),
+                    ),
+                },
+            }],
+        });
+        let after_fee = step(&mut projector, &fold, &funds);
+        assert!(!Arc::ptr_eq(&first, &resolution(&after_fee)));
+        assert!(after_fee.changed.contains_key(&name));
+    }
+
+    #[test]
     fn moved_claims_retain_evidence_until_revision_or_retirement() {
         use crate::outcome::tests::decision::one_take;
         let (mut scoped, _, _) = one_take(10);

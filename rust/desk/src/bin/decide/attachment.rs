@@ -18,6 +18,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use tape::blob::BlobStore;
 use view::encoding::{decode_all, Encoded};
@@ -27,6 +28,8 @@ mod pages;
 use pages::{Digest, Reader, Writer};
 
 const FORM: &str = "semarb/decision-attachment/4";
+// classified(measured_machine): minimum wall-clock spacing between periodic background checkpoints so fsync bursts never starve hot-path pricing
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct Identity {
@@ -358,11 +361,17 @@ pub(super) struct Attachment {
     storage: Storage,
     writer: Option<JoinHandle<Result<(), String>>>,
     pending: Option<(String, IssuanceReceipt)>,
+    last_written: Option<Instant>,
 }
 
 impl Attachment {
     pub(super) fn open(tape: &Path, epoch: Digest) -> Result<Self, String> {
-        Ok(Self { storage: Storage::open(tape, epoch)?, writer: None, pending: None })
+        Ok(Self {
+            storage: Storage::open(tape, epoch)?,
+            writer: None,
+            pending: None,
+            last_written: None,
+        })
     }
 
     pub(super) fn restore(
@@ -397,19 +406,27 @@ impl Attachment {
         tally: &Tally,
         feed: &market::Feed,
         ledger: &Ledger,
+        force: bool,
     ) -> Result<(), String> {
         if self.writer.as_ref().is_some_and(|writer| !writer.is_finished()) {
             return Ok(());
         }
         if let Some(writer) = self.writer.take() {
             writer.join().map_err(|_| invalid("writer stopped"))??;
+            self.last_written = Some(Instant::now());
         }
-        if let Some((seed, issued)) = self.pending.take() {
-            let state = Frozen::pin(follower, tally, feed, ledger)?;
-            let storage = self.storage.clone();
-            let full = follower.full_observations();
-            self.writer = Some(thread::Builder::new().name("desk-checkpoint".into())
-                .spawn(move || storage.write(state, full, seed, Some(issued))).map_err(invalid)?);
+        let due = force
+            || self
+                .last_written
+                .is_none_or(|since| since.elapsed() >= CHECKPOINT_INTERVAL);
+        if due {
+            if let Some((seed, issued)) = self.pending.take() {
+                let state = Frozen::pin(follower, tally, feed, ledger)?;
+                let storage = self.storage.clone();
+                let full = follower.full_observations();
+                self.writer = Some(thread::Builder::new().name("desk-checkpoint".into())
+                    .spawn(move || storage.write(state, full, seed, Some(issued))).map_err(invalid)?);
+            }
         }
         Ok(())
     }

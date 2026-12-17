@@ -210,6 +210,7 @@ impl View {
             cash_readers: Default::default(),
             term_changes: Default::default(),
             rfq_deadlines: Default::default(),
+            structural_terms_cache: Default::default(),
             custody_only: false,
         };
         if let Some(stamp) = joined.last_stamp {

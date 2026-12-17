@@ -39,7 +39,7 @@ pub struct Resolution {
 }
 
 /// Whether the listing stands open for trading, as the view states it at the cut.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Standing {
     payout_fixed: bool,
     lifecycle: Option<LifecycleRecord>,
@@ -363,6 +363,154 @@ struct ApplicableTerm {
 
 /// The fold thread's half of the menu: which books the desk can trade, and the terms each binds
 /// under, kept current from the view's changes.
+#[derive(Clone, PartialEq, Eq, Default)]
+struct ResolutionAccountTerms {
+    holders: BTreeSet<String>,
+    params: BTreeMap<(String, Key), Vec<exact::schema::Param>>,
+    lifecycles: BTreeMap<(String, Key), Vec<LifecycleRecord>>,
+}
+
+fn collect_fee_account_scopes(spec: &view::terms::FeeFormulaSpec, scopes: &mut BTreeSet<Key>) {
+    use view::terms::{FeeFormulaSpec, RateSource};
+    let mut record = |rate: &RateSource| match rate {
+        RateSource::AccountParam(_) => {
+            scopes.insert((b"account".to_vec(), b"terms".to_vec()));
+        }
+        RateSource::AccountListingParam { scope, .. } => {
+            scopes.insert((b"account".to_vec(), scope.as_bytes().to_vec()));
+        }
+        RateSource::Const(_)
+        | RateSource::ListingParam(_)
+        | RateSource::ListingParamScaled { .. } => {}
+    };
+    match spec {
+        FeeFormulaSpec::Zero | FeeFormulaSpec::FlatTicket { .. } => {}
+        FeeFormulaSpec::Quadratic { rate, .. }
+        | FeeFormulaSpec::Notional { rate, .. }
+        | FeeFormulaSpec::PerContract { rate, .. }
+        | FeeFormulaSpec::MinTicketPerContract { rate, .. }
+        | FeeFormulaSpec::MinTicketNotional { rate, .. } => record(rate),
+        FeeFormulaSpec::Sum { parts, .. } => {
+            for part in parts {
+                collect_fee_account_scopes(part, scopes);
+            }
+        }
+    }
+}
+
+type HoldersByOrigin = BTreeMap<String, Vec<String>>;
+
+fn resolution_account_terms(
+    view: &view::Folded,
+    terms: &BTreeMap<String, Vec<ApplicableTerm>>,
+    accounts: &BTreeSet<(String, String)>,
+) -> (BTreeMap<String, ResolutionAccountTerms>, HoldersByOrigin) {
+    let mut holders_by_origin = BTreeMap::<String, BTreeSet<String>>::new();
+    for (origin, account, _) in view.account_term_keys() {
+        holders_by_origin
+            .entry(origin.clone())
+            .or_default()
+            .insert(account.clone());
+    }
+    let mut all_origins = BTreeSet::<String>::new();
+    all_origins.extend(holders_by_origin.keys().cloned());
+    all_origins.extend(terms.keys().cloned());
+    all_origins.extend(accounts.iter().map(|(o, _)| o.clone()));
+    for (origin, _, _) in view.account_lifecycles().keys() {
+        all_origins.insert(origin.clone());
+    }
+    let mut out = BTreeMap::<String, ResolutionAccountTerms>::new();
+    for origin in all_origins {
+        let mut scopes = BTreeSet::<Key>::new();
+        if let Some(rules) = terms.get(&origin) {
+            for rule in rules {
+                match &rule.term.rule {
+                    view::VenueTermRule::CapitalEnvironment(spec) => {
+                        for route in &spec.account_routes {
+                            if let Some(role) = &route.subaccount {
+                                scopes.insert((
+                                    role.registry.as_bytes().to_vec(),
+                                    role.code.as_bytes().to_vec(),
+                                ));
+                            }
+                        }
+                    }
+                    view::VenueTermRule::FeeFormula(spec) => {
+                        collect_fee_account_scopes(spec, &mut scopes);
+                    }
+                    view::VenueTermRule::PostingFormula(_)
+                    | view::VenueTermRule::OrderFeeFold(_)
+                    | view::VenueTermRule::Rebate(_)
+                    | view::VenueTermRule::BalancePrecision { .. }
+                    | view::VenueTermRule::LeastFill { .. }
+                    | view::VenueTermRule::PriceTick { .. }
+                    | view::VenueTermRule::TradingClose { .. }
+                    | view::VenueTermRule::ContractSpec(_)
+                    | view::VenueTermRule::OrderEndpoints(_)
+                    | view::VenueTermRule::RateQuota(_)
+                    | view::VenueTermRule::SharedBookMirror(_)
+                    | view::VenueTermRule::CashHistoryStreams(_)
+                    | view::VenueTermRule::FeedManifest(_)
+                    | view::VenueTermRule::TransferEndpoint(_)
+                    | view::VenueTermRule::ConversionEndpoint(_)
+                    | view::VenueTermRule::RestingReward(_) => {}
+                }
+            }
+        }
+        let mut holders = BTreeSet::<String>::new();
+        if let Some(set) = holders_by_origin.get(&origin) {
+            holders.clone_from(set);
+        }
+        let mut check_accounts = holders.clone();
+        for (o, a) in accounts {
+            if *o == origin {
+                check_accounts.insert(a.clone());
+            }
+        }
+        let mut params = BTreeMap::new();
+        for account in &check_accounts {
+            let cap_key = (b"capital_environment".to_vec(), account.as_bytes().to_vec());
+            let cap_scope = exact::name::Agreement::of(exact::name::Scoped::of(
+                &cap_key.0, &cap_key.1,
+            ));
+            if let Some(list) = view.account_term_params(&origin, account, &cap_scope) {
+                params.insert((account.clone(), cap_key), list.to_vec());
+            }
+            for scope_key in &scopes {
+                let scope = exact::name::Agreement::of(exact::name::Scoped::of(
+                    &scope_key.0, &scope_key.1,
+                ));
+                if let Some(list) = view.account_term_params(&origin, account, &scope) {
+                    params.insert((account.clone(), scope_key.clone()), list.to_vec());
+                }
+            }
+        }
+        let mut lifecycles = BTreeMap::new();
+        let low = (origin.clone(), String::new(), (Vec::new(), Vec::new()));
+        for ((o, account, target), history) in view
+            .account_lifecycles()
+            .range(low..)
+            .take_while(|((o, _, _), _)| *o == origin)
+        {
+            let _ = o;
+            lifecycles.insert((account.clone(), target.clone()), history.clone());
+        }
+        out.insert(
+            origin,
+            ResolutionAccountTerms {
+                holders,
+                params,
+                lifecycles,
+            },
+        );
+    }
+    let holders_vec = holders_by_origin
+        .into_iter()
+        .map(|(origin, set)| (origin, set.into_iter().collect()))
+        .collect();
+    (out, holders_vec)
+}
+
 #[derive(Default)]
 pub struct Projector {
     books: Arc<BTreeMap<Name, Arc<Projected>>>,
@@ -393,6 +541,7 @@ pub struct Projector {
     accounts: BTreeSet<(String, String)>,
     recourse: BTreeSet<(String, String, view::state::AccountKey)>,
     terms: BTreeMap<String, Vec<ApplicableTerm>>,
+    account_terms: BTreeMap<String, ResolutionAccountTerms>,
     term_cache: TermCache,
     cut: Option<u64>,
 }
@@ -421,6 +570,7 @@ impl Projector {
         clocks: Arc<view::market::MarketClocks>,
         at: Stamp,
     ) -> Result<PricingSnapshot, String> {
+        let started = std::time::Instant::now();
         let utc = view::terms::utc_from_wall_ns(at.wall_ns);
         self.moved_series.push(clocks.changed_series_shared());
         for moved in std::mem::take(&mut self.moved_series) {
@@ -433,7 +583,7 @@ impl Projector {
         self.step_ticks(view);
         let slots = std::mem::take(&mut self.slots);
         // Books whose terms must be resolved again, and books whose cell alone changed.
-        let resolve = self.invalidate(view, &bankroll, &utc)?;
+        let (resolve, holders_by_origin) = self.invalidate(view, &bankroll, &utc)?;
         let mut invalid = resolve.clone();
         for &slot in &slots {
             let cell = &view.market.cells()[slot];
@@ -452,6 +602,7 @@ impl Projector {
         let drivers = Arc::make_mut(drivers);
         index.set_clocks(clocks);
         let mut resolver = view.listing_resolver();
+        let invalid_count = invalid.len();
         for name in invalid {
             // A book at an origin the desk does not trade is observation's driver.
             let had_driver = drivers.remove(&name);
@@ -470,9 +621,26 @@ impl Projector {
             if had_driver || has_driver {
                 changed_drivers.insert(name.clone());
             }
-            let entry = Self::entry(view, &mut resolver, &name, &exposed, &acting, &resolve, books, &bankroll, &utc, term_cache);
+            let origin_holders: &[String] = match holders_by_origin.get(&name.0) {
+                Some(list) => list.as_slice(),
+                None => &[],
+            };
+            let entry = Self::entry(view, &mut resolver, &name, &exposed, &acting, &resolve, books, &bankroll, &utc, term_cache, origin_holders);
             match entry {
                 Ok(projected) => {
+                    let unchanged = books.get(&name).is_some_and(|old| {
+                        old.slot == projected.slot
+                            && !slots.contains(&projected.slot)
+                            && old.standing == projected.standing
+                            && match (&old.resolution, &projected.resolution) {
+                                (Ok(a), Ok(b)) => Arc::ptr_eq(a, b),
+                                (Err(a), Err(b)) => a == b,
+                                (Ok(_), Err(_)) | (Err(_), Ok(_)) => false,
+                            }
+                    });
+                    if unchanged {
+                        continue;
+                    }
                     if let Ok(r) = &projected.resolution {
                         for key in &r.readers {
                             readers.entry(key.clone()).or_default().insert(name.clone());
@@ -497,10 +665,21 @@ impl Projector {
             }
         }
         let pools_moved = self.pools_moved(&bankroll);
-        let claims = self.claims(view, &mut resolver, &exposed, &resolve, &bankroll, &utc);
-        let solicitations = self.solicitations(view, &mut resolver, &acting, &resolve, &bankroll, &utc);
+        let claims = self.claims(view, &mut resolver, &exposed, &resolve, &bankroll, &utc, &holders_by_origin);
+        let solicitations = self.solicitations(view, &mut resolver, &acting, &resolve, &bankroll, &utc, &holders_by_origin);
         let inventory = self.inventory(view, &slots, &exposed, pools_moved, &bankroll, &utc)?;
         self.cut = Some(view.cut_u64());
+        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            eprintln!(
+                "projector_advance cut={} invalid={} resolve={} changed={} slots={} secs={:.3}",
+                view.cut_u64(),
+                invalid_count,
+                resolve.len(),
+                self.changed.len(),
+                slots.len(),
+                started.elapsed().as_secs_f64(),
+            );
+        }
         let excluded = self.excluded_counts.clone();
         Ok(PricingSnapshot {
             cut: view.cut_u64(),
@@ -557,6 +736,7 @@ impl Projector {
 
     /// Every held or worked listing's terms. A worked listing's course is resolved for the
     /// order's own account, funded or not, as the order was placed from it.
+    #[allow(clippy::too_many_arguments)]
     fn claims(
         &mut self,
         view: &view::Folded,
@@ -565,6 +745,7 @@ impl Projector {
         resolve: &BTreeSet<Name>,
         bankroll: &BankrollState,
         utc: &UtcInstant,
+        holders_by_origin: &BTreeMap<String, Vec<String>>,
     ) -> Arc<BTreeMap<Name, Arc<ClaimTerms>>> {
         let mut working = BTreeMap::<Name, BTreeSet<String>>::new();
         for order in &bankroll.working_orders {
@@ -581,7 +762,11 @@ impl Projector {
                 continue;
             }
             let agreement = exact::name::Agreement::of(exact::name::Scoped::of(&name.1 .0, &name.1 .1));
-            let resolution = Self::resolve(resolver, view, &agreement, &name.0, bankroll, utc, &mut self.term_cache);
+            let origin_holders: &[String] = match holders_by_origin.get(&name.0) {
+                Some(list) => list.as_slice(),
+                None => &[],
+            };
+            let resolution = Self::resolve(resolver, view, &agreement, &name.0, bankroll, utc, &mut self.term_cache, origin_holders);
             let listing = view.listing(&agreement);
             let working = accounts.into_iter().flatten().map(|account| {
                 let course = match &listing {
@@ -603,6 +788,7 @@ impl Projector {
 
     /// Every open request for quote at a funded origin, with its listing's terms, resolved once
     /// per change to the declarations they read.
+    #[allow(clippy::too_many_arguments)]
     fn solicitations(
         &mut self,
         view: &view::Folded,
@@ -611,6 +797,7 @@ impl Projector {
         resolve: &BTreeSet<Name>,
         bankroll: &BankrollState,
         utc: &UtcInstant,
+        holders_by_origin: &BTreeMap<String, Vec<String>>,
     ) -> Arc<Vec<Arc<Solicitation>>> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
@@ -626,7 +813,11 @@ impl Projector {
             let resolution = match self.solicited.get(&key).filter(|_| !resolve.contains(&key)) {
                 Some(kept) => kept.clone(),
                 None => {
-                    let fresh = Self::resolve(resolver, view, &rfq.listing, &rfq.origin, bankroll, utc, &mut self.term_cache);
+                    let origin_holders: &[String] = match holders_by_origin.get(&rfq.origin) {
+                        Some(list) => list.as_slice(),
+                        None => &[],
+                    };
+                    let fresh = Self::resolve(resolver, view, &rfq.listing, &rfq.origin, bankroll, utc, &mut self.term_cache, origin_holders);
                     if let Ok(r) = &fresh {
                         for reader in &r.readers {
                             self.readers.entry(reader.clone()).or_default().insert(key.clone());
@@ -752,6 +943,7 @@ impl Projector {
         bankroll: &BankrollState,
         utc: &UtcInstant,
         term_cache: &mut TermCache,
+        holders: &[String],
     ) -> Result<Projected, Option<String>> {
         let agreement = exact::name::Agreement::of(exact::name::Scoped::of(&name.1 .0, &name.1 .1));
         let slot = view.market.slot(&name.0, &agreement).ok_or(None)?;
@@ -775,7 +967,7 @@ impl Projector {
         };
         let resolution = match kept {
             Some(kept) => Ok(Arc::clone(kept)),
-            None => Self::resolve(resolver, view, &cell.listing, &name.0, bankroll, utc, term_cache),
+            None => Self::resolve(resolver, view, &cell.listing, &name.0, bankroll, utc, term_cache, holders),
         };
         if let Err(reason) = &resolution {
             if !held {
@@ -792,8 +984,13 @@ impl Projector {
 
     /// Books whose resolution the view's changes since the last step invalidate, as the
     /// directory tracked them: changed declarations they read, origins whose clearing accounts,
-    /// recourse, account terms or venue terms changed, and bodies awaiting a retry.
-    fn invalidate(&mut self, view: &view::Folded, bankroll: &BankrollState, issued: &UtcInstant) -> Result<BTreeSet<Name>, String> {
+    /// recourse, resolution-bearing account terms or venue terms changed, and bodies awaiting a retry.
+    fn invalidate(
+        &mut self,
+        view: &view::Folded,
+        bankroll: &BankrollState,
+        issued: &UtcInstant,
+    ) -> Result<(BTreeSet<Name>, HoldersByOrigin), String> {
         let ledger = view.current_utc().ok_or("market without a custody clock")?;
         let mut terms = BTreeMap::<String, Vec<ApplicableTerm>>::new();
         for term in view.all_structural_venue_terms() {
@@ -808,16 +1005,28 @@ impl Projector {
         let recourse: BTreeSet<_> = view.accounts().values()
             .flat_map(|l| l.recourse.iter().map(|key| (l.origin.clone(), l.account.clone(), key.clone())))
             .collect();
+        let (account_terms, holders_by_origin) = resolution_account_terms(view, &terms, &accounts);
         let mut origins = BTreeSet::new();
+        let mut acct_diff_origins = Vec::new();
+        let mut recourse_diff_origins = Vec::new();
+        let mut acct_term_diff_origins = Vec::new();
+        let mut venue_term_diff_origins = Vec::new();
+        let mut source_diff_origins = Vec::new();
         for (origin, _) in accounts.symmetric_difference(&self.accounts) {
-            origins.insert(origin.clone());
+            if origins.insert(origin.clone()) {
+                acct_diff_origins.push(origin.clone());
+            }
         }
         for (origin, _, _) in recourse.symmetric_difference(&self.recourse) {
-            origins.insert(origin.clone());
+            if origins.insert(origin.clone()) {
+                recourse_diff_origins.push(origin.clone());
+            }
         }
         let mut invalid: BTreeSet<Name> = std::mem::take(&mut self.retry);
+        let mut readers_hits = 0usize;
+        let mut reset_full = false;
         match self.cut.and_then(|first| view.menu_changes_since(first).map(|changes| (first, changes))) {
-            Some((first, changes)) => {
+            Some((_first, changes)) => {
                 self.listings.extend(changes.listings.iter().cloned());
                 // A changed listing or lifecycle re-reads the book at every funded origin,
                 // an excluded one included: a declaration can admit it.
@@ -831,17 +1040,22 @@ impl Projector {
                 }
                 for key in changes.listings.iter().chain(&changes.agreements).chain(&changes.sources) {
                     if let Some(names) = self.readers.get(key) {
+                        readers_hits += names.len();
                         invalid.extend(names.iter().cloned());
                     }
                 }
-                for (origin, account) in &accounts {
-                    if view.account_terms_changed_since(origin, account, first) {
-                        origins.insert(origin.clone());
+                for origin in self.account_terms.keys().chain(account_terms.keys()) {
+                    if self.account_terms.get(origin) != account_terms.get(origin)
+                        && origins.insert(origin.clone())
+                    {
+                        acct_term_diff_origins.push(origin.clone());
                     }
                 }
                 for origin in self.terms.keys().chain(terms.keys()) {
-                    if self.terms.get(origin) != terms.get(origin) {
-                        origins.insert(origin.clone());
+                    if self.terms.get(origin) != terms.get(origin)
+                        && origins.insert(origin.clone())
+                    {
+                        venue_term_diff_origins.push(origin.clone());
                     }
                 }
                 if !changes.sources.is_empty() {
@@ -849,13 +1063,14 @@ impl Projector {
                     for (origin, rules) in &terms {
                         let cited = rules.iter().flat_map(|r| r.term.contract_citations())
                             .any(|c| changes.sources.contains(&scoped_key(c.version.source.id())));
-                        if cited {
-                            origins.insert(origin.clone());
+                        if cited && origins.insert(origin.clone()) {
+                            source_diff_origins.push(origin.clone());
                         }
                     }
                 }
             }
             None => {
+                reset_full = true;
                 // No linked cut: every book the market holds is resolved afresh.
                 self.term_cache.clear();
                 Arc::make_mut(&mut self.books).clear();
@@ -883,13 +1098,29 @@ impl Projector {
             let first = (origin.clone(), Key::default());
             invalid.extend(self.excluded.range(first..).map(|(name, _)| name).take_while(|name| name.0 == *origin).cloned());
         }
+        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            eprintln!(
+                "projector_invalidate cut={} reset={} invalid={} readers={} acct_diff={:?} recourse_diff={:?} acct_terms_diff={:?} venue_terms_diff={:?} source_diff={:?}",
+                view.cut_u64(),
+                reset_full,
+                invalid.len(),
+                readers_hits,
+                acct_diff_origins,
+                recourse_diff_origins,
+                acct_term_diff_origins,
+                venue_term_diff_origins,
+                source_diff_origins,
+            );
+        }
         self.accounts = accounts;
         self.recourse = recourse;
         self.terms = terms;
-        Ok(invalid)
+        self.account_terms = account_terms;
+        Ok((invalid, holders_by_origin))
     }
 
     /// Resolve `name`'s courses from the view: what [`super::books::Courses`] read.
+    #[allow(clippy::too_many_arguments)]
     fn resolve(
         resolver: &mut view::ListingResolver<'_>,
         view: &view::Folded,
@@ -898,6 +1129,7 @@ impl Projector {
         bankroll: &BankrollState,
         at: &UtcInstant,
         term_cache: &mut TermCache,
+        holders: &[String],
     ) -> Result<Arc<Resolution>, String> {
         let (current, _) = reading::outcome::CurrentListing::from_batch(resolver, agreement)
             .ok_or("book: no listing declaration")?;
@@ -922,12 +1154,62 @@ impl Projector {
         }
         readers.sort();
         readers.dedup();
-        let grid = match Fold::venue_for(view, origin, &listing, None, at) {
-            Ok((Ok(Venue::Claim(terms) | Venue::Delivery(terms, _)), _, tick, _, _)) => {
-                Some((tick, crate::outcome::reward::reserve_step_for_terms(&terms)))
+        // Fast exact path: when every account holder on `origin` is already resolved identically in
+        // `accounts`, the account-agnostic price grid matches that shared resolution without
+        // re-scanning `account_term_keys()` or re-running `resolve_venue_terms`.
+        let shared_grid = if !holders.is_empty() {
+            match &accounts {
+                Ok(courses) => {
+                    let mut shared: Option<&Course> = None;
+                    let mut all_match = true;
+                    for holder in holders {
+                        let mut found = None;
+                        for (a, res) in courses {
+                            if a == holder {
+                                if let Ok(course) = res {
+                                    found = Some(course);
+                                }
+                                break;
+                            }
+                        }
+                        let Some(course) = found else {
+                            all_match = false;
+                            break;
+                        };
+                        match shared {
+                            Some(first) if first.venue.terms() != course.venue.terms() => {
+                                all_match = false;
+                                break;
+                            }
+                            Some(_) => {}
+                            None => shared = Some(course),
+                        }
+                    }
+                    if all_match {
+                        shared.map(|c| {
+                            Some((
+                                c.tick.clone(),
+                                crate::outcome::reward::reserve_step_for_terms(c.venue.terms()),
+                            ))
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
             }
-            Ok((Err(_), _, tick, _, _)) => Some((tick, None)),
-            Err(_) => None,
+        } else {
+            None
+        };
+        let grid = match shared_grid {
+            Some(grid) => grid,
+            None => match Fold::venue_for(view, origin, &listing, None, at) {
+                Ok((Ok(Venue::Claim(terms) | Venue::Delivery(terms, _)), _, tick, _, _)) => {
+                    Some((tick, crate::outcome::reward::reserve_step_for_terms(&terms)))
+                }
+                Ok((Err(_), _, tick, _, _)) => Some((tick, None)),
+                Err(_) => None,
+            },
         };
         Ok(Arc::new(Resolution { listing: Arc::new(listing), accounts, compile, readers, grid }))
     }

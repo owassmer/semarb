@@ -443,6 +443,8 @@ pub(super) struct Activity {
     /// persisted: the cells path does not hold it, and after a restore the
     /// first statement retires the window, as a fresh socket's does.
     pub(super) stated: BTreeMap<(String, Key), (Vec<u8>, String)>,
+    /// Derived ceiling over active trigger `end_ns` across `series` (`None` until synced after restore).
+    max_trigger_end_ns: Option<u64>,
     evidence: Sha256,
 }
 
@@ -465,7 +467,7 @@ record!(Activity {
     series,
     run,
     evidence;
-    derive stated
+    derive stated, max_trigger_end_ns
 });
 
 impl Activity {
@@ -543,7 +545,16 @@ impl Activity {
         }
         let series_key = (party.clone(), quantity.clone());
         let tracker = self.series.entry(series_key).or_default();
-        tracker.observe(monotonic_ns, x);
+        if tracker.observe(monotonic_ns, x) {
+            if let Some(last) = tracker.intervals.last() {
+                let end = last.end_ns;
+                if let Some(cur) = self.max_trigger_end_ns {
+                    if end > cur {
+                        self.max_trigger_end_ns = Some(end);
+                    }
+                }
+            }
+        }
         tracker.cap_intervals();
         self.evidence.update(*b"T");
         for part in [
@@ -601,6 +612,7 @@ impl Activity {
         for tracker in self.series.values_mut() {
             tracker.archive_epoch(epoch);
         }
+        self.max_trigger_end_ns = Some(0);
         self.gap_epoch = self.gap_epoch.checked_add(1).expect("gap epoch fits u64");
         self.evidence.update(b"G");
     }
@@ -653,6 +665,7 @@ impl Activity {
         for tracker in self.series.values_mut() {
             tracker.archive_epoch(epoch);
         }
+        self.max_trigger_end_ns = Some(0);
         self.gap_epoch = self.gap_epoch.checked_add(1).expect("gap epoch fits u64");
         self.evidence.update(b"C");
     }
@@ -793,7 +806,22 @@ impl Activity {
 
     // Existing books update in place, without cloning the scoped key on every tick.
     pub(super) fn publish(&mut self, origin: &str, listing: &Agreement, epoch: u64, made: Made) {
-        let Self { books: all_books, series, .. } = self;
+        let Self { books: all_books, series, max_trigger_end_ns, .. } = self;
+        let trigger_ceiling = match *max_trigger_end_ns {
+            Some(ceiling) => ceiling,
+            None => {
+                let mut ceiling = 0u64;
+                for tracker in series.values() {
+                    if let Some(last) = tracker.intervals.last() {
+                        if last.end_ns > ceiling {
+                            ceiling = last.end_ns;
+                        }
+                    }
+                }
+                *max_trigger_end_ns = Some(ceiling);
+                ceiling
+            }
+        };
         let books = match all_books.get_mut(origin) {
             Some(books) => books,
             None => all_books.entry(origin.to_owned()).or_default(),
@@ -860,7 +888,7 @@ impl Activity {
             } else {
                 *old = fresh();
             }
-            if counted {
+            if counted && next_last <= trigger_ceiling {
                 for (series_key, tracker) in series.iter() {
                     if tracker.is_active_at(next_last) {
                         *old.cond_events.entry(series_key.clone()).or_default() += 1;

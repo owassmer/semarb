@@ -1757,6 +1757,7 @@ pub struct View {
     /// contract, fee, mirror, endpoint, and conservation lookups skip tens of thousands of
     /// `RestingReward` incentive periods with zero per-lookup allocation.
     structural_venue_terms: BTreeMap<String, BTreeSet<(String, String)>>,
+    structural_terms_cache: std::sync::OnceLock<BTreeMap<String, Vec<VenueTermRecord>>>,
     venue_term_records: BTreeMap<(String, String), Vec<Mag>>,
     rfqs: BTreeMap<(String, String), RfqRecord>,
     rfq_deadlines: RfqDeadlines,
@@ -2598,22 +2599,38 @@ impl View {
         &self.venue_terms
     }
 
+    fn cached_structural_terms(&self) -> &BTreeMap<String, Vec<VenueTermRecord>> {
+        self.structural_terms_cache.get_or_init(|| {
+            let mut out = BTreeMap::new();
+            for (origin, keys) in &self.structural_venue_terms {
+                let mut list = Vec::with_capacity(keys.len());
+                for key in keys {
+                    if let Some(term) = self.venue_terms.get(key) {
+                        list.push(term.clone());
+                    }
+                }
+                out.insert(origin.clone(), list);
+            }
+            out
+        })
+    }
+
     /// Structural (non-`RestingReward`) venue terms declared for `origin`, in canonical ID order.
     pub fn structural_venue_terms_for<'a>(
         &'a self,
         origin: &str,
     ) -> impl Iterator<Item = &'a VenueTermRecord> + 'a {
-        self.structural_venue_terms
+        self.cached_structural_terms()
             .get(origin)
             .into_iter()
-            .flat_map(|keys| keys.iter().filter_map(|key| self.venue_terms.get(key)))
+            .flat_map(|terms| terms.iter())
     }
 
     /// All structural (non-`RestingReward`) venue terms across every origin, in canonical order.
     pub fn all_structural_venue_terms(&self) -> impl Iterator<Item = &VenueTermRecord> {
-        self.structural_venue_terms
+        self.cached_structural_terms()
             .values()
-            .flat_map(|keys| keys.iter().filter_map(|key| self.venue_terms.get(key)))
+            .flat_map(|terms| terms.iter())
     }
 
     pub fn venue_term_records(&self, origin: &str, term_id: &str) -> &[Mag] {
@@ -2941,11 +2958,19 @@ impl View {
             }
             Event::VenueTermDeclared(record) => {
                 let key = (record.origin.clone(), record.id.clone());
-                push_unique_record(
-                    self.venue_term_records.entry(key.clone()).or_default(),
-                    rec_mag.clone(),
-                );
+                let changed = self.venue_terms.get(&key) != Some(record);
+                let records = self.venue_term_records.entry(key.clone()).or_default();
+                if changed || records.is_empty() {
+                    push_unique_record(records, rec_mag.clone());
+                }
+                if !changed {
+                    return;
+                }
                 let is_reward = matches!(record.rule, VenueTermRule::RestingReward(_));
+                let was_structural = self
+                    .structural_venue_terms
+                    .get(&record.origin)
+                    .is_some_and(|keys| keys.contains(&key));
                 self.venue_terms.insert(key.clone(), record.clone());
                 if is_reward {
                     if let Some(keys) = self.structural_venue_terms.get_mut(&record.origin) {
@@ -2954,11 +2979,15 @@ impl View {
                             self.structural_venue_terms.remove(&record.origin);
                         }
                     }
+                    if was_structural {
+                        self.structural_terms_cache = std::sync::OnceLock::new();
+                    }
                 } else {
                     self.structural_venue_terms
                         .entry(record.origin.clone())
                         .or_default()
                         .insert(key);
+                    self.structural_terms_cache = std::sync::OnceLock::new();
                 }
             }
             Event::RfqSignal { origin, listing, rfq_id, action, side, qty, price, details } => self.rfq(
@@ -3931,9 +3960,10 @@ impl View {
     fn structural_terms_of<'a, 'b>(
         &'a self, listing: &'b Listing,
     ) -> impl Iterator<Item = &'a VenueTermRecord> + 'b where 'a: 'b {
-        self.structural_venue_terms.iter()
+        self.cached_structural_terms()
+            .iter()
             .filter(move |(origin, _)| listing.belongs_to(origin))
-            .flat_map(|(_, keys)| keys.iter().filter_map(|key| self.venue_terms.get(key)))
+            .flat_map(|(_, terms)| terms.iter())
     }
 
     /// Only these symbolic parameters can affect structural scope matches.
@@ -11953,5 +11983,5 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived cash_readers, term_changes, funding_index, depth_events, deliveries, bindings, adoption, reservation_index, reserve_notices, rfq_deadlines });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived cash_readers, term_changes, funding_index, depth_events, deliveries, bindings, adoption, reservation_index, reserve_notices, rfq_deadlines, structural_terms_cache });
 crate::encoding::record!(OpenSet { members, completed, closed });
