@@ -370,6 +370,9 @@ pub struct Projector {
     ticks: Arc<BTreeMap<view::state::StreamTickKey, view::StreamTickState>>,
     listings: BTreeSet<Key>,
     series: BTreeSet<(Key, Key)>,
+    /// The series each drain since the last step moved, as the clocks froze them: shared, so a
+    /// drain copies no key, and the step takes each key once.
+    moved_series: Vec<Arc<BTreeSet<(Key, Key)>>>,
     /// Market slots published since the last step, accumulated while the worker is busy.
     slots: BTreeSet<usize>,
     readers: BTreeMap<Key, BTreeSet<Name>>,
@@ -393,7 +396,7 @@ impl Projector {
     /// every drain, whether or not the worker is busy, so no step loses a change.
     pub fn observe(&mut self, slots: &BTreeSet<usize>, clocks: &view::market::MarketClocks) {
         self.slots.extend(slots);
-        self.series.extend(clocks.changed_series().iter().cloned());
+        self.moved_series.push(clocks.changed_series_shared());
     }
 
     /// The worker has dropped the last snapshot: a step now edits the projection in place.
@@ -413,7 +416,14 @@ impl Projector {
         at: Stamp,
     ) -> Result<PricingSnapshot, String> {
         let utc = view::terms::utc_from_wall_ns(at.wall_ns);
-        self.series.extend(clocks.changed_series().iter().cloned());
+        self.moved_series.push(clocks.changed_series_shared());
+        for moved in std::mem::take(&mut self.moved_series) {
+            for key in moved.iter() {
+                if !self.series.contains(key) {
+                    self.series.insert(key.clone());
+                }
+            }
+        }
         self.step_ticks(view);
         let slots = std::mem::take(&mut self.slots);
         // Books whose terms must be resolved again, and books whose cell alone changed.

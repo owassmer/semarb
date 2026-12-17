@@ -6,6 +6,7 @@ use exact::name::Source;
 use exact::num::Q;
 use exact::schema::{Digest, SourceVersion};
 use sha2::{Digest as _, Sha256};
+use std::sync::Arc;
 
 /// A source version whose digest was computed from its retained bytes.
 ///
@@ -25,8 +26,9 @@ pub struct RetainedSourceDocument {
 /// Where a retained document's checked bytes are.
 #[derive(Clone, PartialEq, Eq)]
 enum Held {
-    /// In the state: a body made from a frame's own bytes.
-    Bytes(Vec<u8>),
+    /// In the state: a body made from a frame's own bytes. A document never changes, so every
+    /// copy of the state, and every compile input that cites it, shares the one allocation.
+    Bytes(Arc<[u8]>),
     /// In the tape's blob store under the version's digest, `len` bytes long, checked against
     /// both when the state took them.
     Stored { len: u64 },
@@ -41,7 +43,7 @@ impl RetainedSourceDocument {
         let digest = sha256_digest(&bytes);
         Self {
             version: SourceVersion { source, digest },
-            held: Held::Bytes(bytes),
+            held: Held::Bytes(Arc::from(bytes)),
         }
     }
 
@@ -129,7 +131,7 @@ impl RetainedSourceDocument {
     /// refused by name, never read as empty.
     pub fn bytes(&self, load: Option<BlobRead<'_>>) -> Result<std::borrow::Cow<'_, [u8]>, String> {
         let len = match &self.held {
-            Held::Bytes(bytes) => return Ok(std::borrow::Cow::Borrowed(bytes.as_slice())),
+            Held::Bytes(bytes) => return Ok(std::borrow::Cow::Borrowed(&bytes[..])),
             Held::Stored { len } => *len,
         };
         let address = <[u8; 32]>::try_from(self.version.digest.bytes())
@@ -159,7 +161,7 @@ impl Held {
         match self {
             Held::Bytes(bytes) => {
                 let len = u64::try_from(bytes.len()).expect("retained body length fits u64");
-                (Some(bytes), len, false)
+                (Some(bytes.to_vec()), len, false)
             }
             Held::Stored { len } => (None, len, true),
         }

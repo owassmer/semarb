@@ -5,15 +5,15 @@ use desk::{
     hot_path::market::{Dependency, Input, Publication, Source},
     outcome::menu::Scoped,
 };
-use exact::name::{Agreement, Party, Quantity, Scoped as Name};
+use exact::name::{Agreement, Party, Quantity};
 use intake::markets::Markets;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{mpsc::Sender, Arc},
 };
 use tape::shm::cells::CellsReader;
-use view::{encoding::Encoded, scoped_key, GuardSource, Key, Market};
+use view::{scoped_key, Cell, GuardSource, Key, Market, SocketBook};
 
 struct Priced {
     slot: u32,
@@ -32,10 +32,14 @@ pub(crate) struct Snapshot {
     pub(super) prepare: Sender<super::Registration>,
     pub(crate) clocks: Arc<view::market::MarketClocks>,
     menu: Option<(u64, [u8; 32])>,
-    prices: Arc<BTreeMap<Source, Result<Priced, &'static str>>>,
+    prices: Arc<HashMap<Source, Result<Priced, &'static str>>>,
     // The next cut is maintained beside the immutable priced cut. A
     // withdrawal is kept explicitly until that new cut becomes current.
-    pending: BTreeMap<Source, Option<Result<Priced, &'static str>>>,
+    // A book is kept by its market slot, which names one book for the
+    // market's life (a reset starts afresh), so its name is made once,
+    // when the refresh publishes it, however often a drain moves it.
+    books: HashMap<usize, Option<Result<Priced, &'static str>>>,
+    series: HashMap<(Key, Key), Option<Result<Priced, &'static str>>>,
     reset: bool,
 }
 
@@ -54,7 +58,8 @@ impl Snapshot {
                 .map_err(|e| e.to_string())?
                 .run(),
             prices: Arc::default(),
-            pending: BTreeMap::new(),
+            books: HashMap::new(),
+            series: HashMap::new(),
             reset: false,
             clocks: Arc::default(),
             menu: None,
@@ -73,7 +78,8 @@ impl Snapshot {
             clocks: Arc::clone(&self.clocks),
             menu: self.menu,
             prices: Arc::clone(&self.prices),
-            pending: BTreeMap::new(),
+            books: HashMap::new(),
+            series: HashMap::new(),
             reset: false,
         }
     }
@@ -96,12 +102,20 @@ impl Snapshot {
         if std::mem::take(&mut self.reset) {
             prices.clear();
         }
-        for (name, value) in std::mem::take(&mut self.pending) {
-            if let Some(value) = value {
-                prices.insert(name, value);
-            } else {
-                prices.remove(&name);
-            }
+        for (slot, value) in self.books.drain() {
+            let cell = market.cell(slot).ok_or("changed book outside the frozen market")?;
+            let name = Source::Book(cell.origin.clone(), scoped_key(cell.listing.id()));
+            match value {
+                Some(value) => prices.insert(name, value),
+                None => prices.remove(&name),
+            };
+        }
+        for ((party, quantity), value) in self.series.drain() {
+            let name = Source::Series(party, quantity);
+            match value {
+                Some(value) => prices.insert(name, value),
+                None => prices.remove(&name),
+            };
         }
         Ok(())
     }
@@ -118,40 +132,39 @@ impl Snapshot {
         }
         if clocks.revision == 1 {
             self.reset = true;
-            self.pending.clear();
-            for cell in market.cells() {
-                self.book(market, source, &cell.origin, &cell.listing);
+            self.books.clear();
+            self.series.clear();
+            for (slot, cell) in market.cells().iter().enumerate() {
+                self.book(slot, cell, source);
             }
         } else {
             for &slot in changed {
                 let cell = market
                     .cell(slot)
                     .ok_or("changed book outside the frozen market")?;
-                self.book(market, source, &cell.origin, &cell.listing);
+                self.book(slot, cell, source);
             }
         }
-        for (party, quantity) in clocks.changed_series() {
-            let guard = GuardSource::Stream {
-                party: Party::of(Name::of(&party.0, &party.1)),
-                quantity: Quantity::of(Name::of(&quantity.0, &quantity.1)),
-            };
-            let key = Source::Series(party.clone(), quantity.clone());
-            self.pending.insert(key, Some(revision(market, source, &guard)));
+        for key in clocks.changed_series() {
+            let value = Some(series_revision(market, source, &key.0, &key.1));
+            match self.series.get_mut(key) {
+                Some(held) => *held = value,
+                None => {
+                    self.series.insert(key.clone(), value);
+                }
+            }
         }
         Ok(())
     }
 
-    fn book(&mut self, market: &Market, source: &mut Markets, origin: &str, listing: &Agreement) {
-        let name = Source::Book(origin.to_owned(), scoped_key(listing.id()));
-        if market.book(origin, listing).is_none() {
-            self.pending.insert(name, None);
-            return;
-        }
-        let guard = GuardSource::Book {
-            origin: origin.to_owned(),
-            listing: listing.clone(),
-        };
-        self.pending.insert(name, Some(revision(market, source, &guard)));
+    /// The cell at `slot` is the one `(origin, listing)` names: the market finds a book by the
+    /// same names its cell holds, so its book is read here, where the drain left it.
+    fn book(&mut self, slot: usize, cell: &Cell, source: &mut Markets) {
+        let value = cell
+            .book
+            .as_ref()
+            .map(|book| book_revision(&cell.origin, &cell.listing, book, source));
+        self.books.insert(slot, value);
     }
 
     pub(crate) fn freeze(
@@ -232,49 +245,54 @@ fn unique_tick<'a>(
 
 /// The overlay retains the exact seqlock read that materialized the view.
 /// Reading the live ladder here would throw away every price that moved.
-fn revision(
+fn book_revision(
+    origin: &str,
+    listing: &Agreement,
+    priced: &SocketBook,
+    source: &mut Markets,
+) -> Result<Priced, &'static str> {
+    let slot = source
+        .cells()
+        .slot(origin, listing.id().registry(), listing.id().code())
+        .ok_or("no market slot for priced book")?;
+    if source.revision(slot).map(|(_, made)| made.stream_id) != Some(priced.stream_id) {
+        return Err("priced depth has a different stream");
+    }
+    published(source, slot, priced.cut, priced.updated_at, Input::Book { epoch: priced.epoch })
+}
+
+/// The measurement `party` publishes of `quantity`, by the keys the clocks name it by: the same
+/// bytes its names hold.
+fn series_revision(
     market: &Market,
     source: &mut Markets,
-    guard: &GuardSource,
+    party: &Key,
+    quantity: &Key,
 ) -> Result<Priced, &'static str> {
-    let (slot, receipt, stamp, input) = match guard {
-        GuardSource::Book { origin, listing } => {
-            let priced = market.book(origin, listing).ok_or("missing priced depth")?;
-            let slot = source
-                .cells()
-                .slot(origin, listing.id().registry(), listing.id().code())
-                .ok_or("no market slot for priced book")?;
-            if source.revision(slot).map(|(_, made)| made.stream_id) != Some(priced.stream_id) {
-                return Err("priced depth has a different stream");
-            }
-            (
-                slot,
-                priced.cut,
-                priced.updated_at,
-                Input::Book {
-                    epoch: priced.epoch,
-                },
-            )
-        }
-        GuardSource::Stream { party, quantity } => {
-            let priced = measurement(market, party, quantity)?;
-            let cells = source.cells();
-            let slot = cells
-                .series(
-                    (party.id().registry(), party.id().code()),
-                    (quantity.id().registry(), quantity.id().code()),
-                    priced.stream_label.as_bytes(),
-                )
-                .ok_or("no slot for priced measurement")?;
-            let mut unit = Vec::new();
-            priced.unit.encode(&mut unit);
-            if cells.series_unit(slot) != Some(unit.as_slice()) {
-                return Err("measurement unit changed since valuation");
-            }
-            let input = Input::series(priced.stream_label.clone(), priced.valid_at.as_ref())?;
-            (slot, priced.cut, priced.stamp, input)
-        }
-    };
+    let priced = unique_tick(market, party, quantity)?;
+    let slot = source
+        .cells()
+        .series(
+            (&party.0, &party.1),
+            (&quantity.0, &quantity.1),
+            priced.stream_label.as_bytes(),
+        )
+        .ok_or("no slot for priced measurement")?;
+    if !source.series_unit_is(slot, &priced.unit) {
+        return Err("measurement unit changed since valuation");
+    }
+    let input = Input::series(priced.stream_label.clone(), priced.valid_at.as_ref())?;
+    published(source, slot, priced.cut, priced.stamp, input)
+}
+
+/// The publication at `slot` that the overlay applied: it must be the one the market priced.
+fn published(
+    source: &Markets,
+    slot: u32,
+    receipt: u64,
+    stamp: view::Stamp,
+    input: Input,
+) -> Result<Priced, &'static str> {
     let (sequence, made) = source.revision(slot).ok_or("missing priced revision")?;
     if made.receipt != receipt
         || made.wall_ns != stamp.wall_ns

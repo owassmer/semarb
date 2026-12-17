@@ -17,6 +17,7 @@ use exact::name::{Agreement, Scoped};
 use exact::num::Q;
 use exact::schema::BookExtent;
 use exact::unit::UnitSpec;
+use view::encoding::Encoded as _;
 use tape::shm::cells::{BookName, CellRead, CellsReader, SeriesName, SeriesValue, NOT_INTEGER, NO_VALID_TIME};
 use tape::shm::changes::{Change, ChangesReader, Gap, Journal, Made, Ordered, Print, Taken, Top, VisitError};
 
@@ -49,6 +50,13 @@ pub struct Markets {
     named: HashMap<u32, (Arc<str>, Arc<Agreement>)>,
     /// The writer binds one immutable name and unit to each series slot for this run.
     series_names: HashMap<u32, (Arc<SeriesName>, Arc<UnitSpec>)>,
+    /// Each book slot's descriptor, hashed once: its name never changes within the run.
+    book_ids: HashMap<u32, [u8; 32]>,
+    /// Each series slot's descriptor, hashed once: its name and unit never change within the run.
+    series_ids: HashMap<u32, [u8; 32]>,
+    /// Each series slot's unit, decoded once, where its bytes are the encoding of what they
+    /// decode to; `None` where they are not, so no unit is ever the slot's.
+    series_units: HashMap<u32, Option<UnitSpec>>,
 }
 
 /// The change cursor and exact versions delivered to the paired market.
@@ -137,6 +145,30 @@ pub struct CellWitness {
     pub receipt: u64,
     pub monotonic_ns: u64,
     pub digest: [u8; 32],
+}
+
+/// The descriptor of the book at `slot`, named `origin` and `listing`: hashed the first time the
+/// slot is named, and the same bytes every time after, since a slot's name never changes.
+fn book_identity(ids: &mut HashMap<u32, [u8; 32]>, run: u64, slot: u32, origin: &str, listing: &Agreement) -> [u8; 32] {
+    *ids.entry(slot).or_insert_with(|| {
+        descriptor(run, &[b"book", origin.as_bytes(), listing.id().registry(), listing.id().code()])
+    })
+}
+
+/// The descriptor of the series at `slot`, from its name and unit as the cells hold them: hashed
+/// the first time the slot is read, since the writer binds both once for the run.
+fn series_identity(
+    ids: &mut HashMap<u32, [u8; 32]>, cells: &mut CellsReader, run: u64, slot: u32,
+) -> Result<[u8; 32], &'static str> {
+    if let Some(identity) = ids.get(&slot) {
+        return Ok(*identity);
+    }
+    let name = cells.series_name(slot).ok_or("series lacks its descriptor")?;
+    let unit = cells.series_unit(slot).ok_or("series lacks its unit")?;
+    let identity = descriptor(run, &[b"series", &name.party.0, &name.party.1,
+        &name.quantity.0, &name.quantity.1, &name.label, unit]);
+    ids.insert(slot, identity);
+    Ok(identity)
 }
 
 fn descriptor(run: u64, parts: &[&[u8]]) -> [u8; 32] {
@@ -450,6 +482,9 @@ impl Markets {
             revisions: HashMap::new(),
             named: HashMap::new(),
             series_names: HashMap::new(),
+            book_ids: HashMap::new(),
+            series_ids: HashMap::new(),
+            series_units: HashMap::new(),
         })
     }
 
@@ -482,15 +517,35 @@ impl Markets {
         } else {
             self.revisions.remove(&slot);
         }
-        let name = self.cells.series_name(slot).ok_or("series lacks its descriptor")?;
-        let unit = self.cells.series_unit(slot).ok_or("series lacks its unit")?;
-        let identity = descriptor(self.run, &[b"series", &name.party.0, &name.party.1,
-            &name.quantity.0, &name.quantity.1, &name.label, unit]);
+        let identity = series_identity(&mut self.series_ids, &mut self.cells, self.run, slot)?;
         Ok(Some(CellWitness {
             slot, stream_id: out.stream_id, epoch: None, identity,
             sequence: out.seq, receipt: out.receipt, monotonic_ns: out.monotonic_ns,
             digest: series_digest(out),
         }))
+    }
+
+    /// Whether `unit` encodes to the unit bytes the writer bound to series `slot`. Those bytes
+    /// never change within the run, so they are decoded once. Where they are the encoding of what
+    /// they decode to, a unit encodes to them exactly when it is that unit (encoding is one to
+    /// one); where they are not, no unit encodes to them.
+    pub fn series_unit_is(&mut self, slot: u32, unit: &UnitSpec) -> bool {
+        if let Some(bound) = self.series_units.get(&slot) {
+            return bound.as_ref() == Some(unit);
+        }
+        let Some(bytes) = self.cells.series_unit(slot) else { return false };
+        let bound = match view::encoding::decode_all::<UnitSpec>(bytes) {
+            Ok(decoded) => {
+                let mut canonical = Vec::new();
+                decoded.encode(&mut canonical);
+                (canonical == bytes).then_some(decoded)
+            }
+            // Bytes that decode to no unit: no unit encodes to them.
+            Err(_) => None,
+        };
+        let same = bound.as_ref() == Some(unit);
+        self.series_units.insert(slot, bound);
+        same
     }
 
     /// The position this reader takes next in the change feed: one past the last change it took.
@@ -689,9 +744,6 @@ impl Markets {
         let mut depths = ordered.books().iter();
         let mut values = ordered.values().iter();
         let run = self.run;
-        let identity = |origin: &str, listing: &Agreement| {
-            descriptor(run, &[b"book", origin.as_bytes(), listing.id().registry(), listing.id().code()])
-        };
         for change in &ordered.entries {
             change.change.commit_payload(hash);
             let exact = if change.change.has_value() {
@@ -707,7 +759,7 @@ impl Markets {
                     self.changed.insert(slot);
                     let (origin, listing) = self.named(slot).ok_or_else(|| invalid_change(change, "book name"))?;
                     let depth = depths.next().ok_or_else(|| invalid_change(change, "missing depth"))?;
-                    hash.update(&identity(&origin, &listing));
+                    hash.update(&book_identity(&mut self.book_ids, run, slot, &origin, &listing));
                     hash.update(&book_digest(depth, &mut self.ladders));
                     // Late frames of an ended listing cannot create new trials.
                     let top = Top { held: top.held && !market.is_retired(&listing), ..top };
@@ -715,17 +767,16 @@ impl Markets {
                 }
                 Change::Series { slot, cell_seq, .. } => {
                     let tick = self.series_tick(change, exact).ok_or_else(|| invalid_change(change, "series value or unit"))?;
-                    let name = &tick.name;
-                    let unit = self.cells.series_unit(slot).ok_or_else(|| invalid_change(change, "series unit"))?;
-                    hash.update(&descriptor(run, &[b"series", &name.party.0, &name.party.1,
-                        &name.quantity.0, &name.quantity.1, &name.label, unit]));
+                    let identity = series_identity(&mut self.series_ids, &mut self.cells, run, slot)
+                        .map_err(|why| invalid_change(change, why))?;
+                    hash.update(&identity);
                     self.revisions.insert(slot, (cell_seq, tick.made));
                     each(Observed::Series(tick));
                 }
                 Change::Print { slot, print } => {
                     let name = self.cells.book_name(slot).ok_or_else(|| invalid_change(change, "print name"))?;
                     let listing = listing_of(&name);
-                    hash.update(&identity(&name.origin, &listing));
+                    hash.update(&book_identity(&mut self.book_ids, run, slot, &name.origin, &listing));
                     let (price, quantity, side) = match print {
                         Print::Decimal { price, quantity, price_scale, quantity_scale, side } =>
                             (view::q_at(price, price_scale), view::q_at(quantity, quantity_scale), side),
@@ -771,7 +822,7 @@ impl Markets {
                     let kind = view::encoding::decode_all::<view::LifecycleKind>(&[kind])
                         .map_err(|_| invalid_change(change, "lifecycle kind"))?;
                     let listing = listing_of(&name);
-                    hash.update(&identity(&name.origin, &listing));
+                    hash.update(&book_identity(&mut self.book_ids, run, slot, &name.origin, &listing));
                     each(Observed::Lifecycle { origin: name.origin, listing, kind, made: change.made });
                 }
                 Change::Ended { slot } => {
@@ -781,7 +832,7 @@ impl Markets {
                     self.revisions.remove(&slot);
                     let name = self.cells.book_name(slot).ok_or_else(|| invalid_change(change, "ending name"))?;
                     let listing = listing_of(&name);
-                    hash.update(&identity(&name.origin, &listing));
+                    hash.update(&book_identity(&mut self.book_ids, run, slot, &name.origin, &listing));
                     market.retire_ended_listing(&listing);
                     each(Observed::Ended { origin: name.origin, listing, made: change.made });
                 }
@@ -812,8 +863,8 @@ impl Markets {
         listing: Arc<Agreement>, reads: &mut Vec<CellWitness>) -> usize {
         let mut applied = 0;
         reads.push(CellWitness {
-            slot, stream_id: self.read.stream_id, epoch: Some(self.read.epoch), identity: descriptor(self.run,
-                &[b"book", origin.as_bytes(), listing.id().registry(), listing.id().code()]),
+            slot, stream_id: self.read.stream_id, epoch: Some(self.read.epoch),
+            identity: book_identity(&mut self.book_ids, self.run, slot, &origin, &listing),
             sequence: self.read.seq, receipt: self.read.receipt, monotonic_ns: self.read.monotonic_ns,
             digest: book_digest(&self.read, &mut self.ladders),
         });

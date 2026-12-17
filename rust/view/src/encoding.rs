@@ -790,6 +790,25 @@ impl<T: Encoded> Encoded for VecDeque<T> {
     }
 }
 
+/// A shared sequence: the bytes of a `Vec` of the same items, in order, so sharing a sequence
+/// changes no state's bytes.
+impl<T: Encoded> Encoded for Arc<[T]> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_len(self.len(), out);
+        for item in self.iter() {
+            item.encode(out);
+        }
+    }
+    fn decode(input: &mut Input<'_>) -> Result<Self, Malformed> {
+        Ok(Vec::<T>::decode(input)?.into())
+    }
+    fn form(form: &mut Form) {
+        form.word("seq(");
+        form.of::<T>();
+        form.word(")");
+    }
+}
+
 impl<T: Encoded> Encoded for Box<[T]> {
     fn encode(&self, out: &mut Vec<u8>) {
         put_len(self.len(), out);

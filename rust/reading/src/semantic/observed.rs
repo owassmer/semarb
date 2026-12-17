@@ -678,6 +678,18 @@ fn tie_mode<'a>(places: u32, pairs: impl Iterator<Item = (&'a Q, &'a Q)>) -> Nea
     }
 }
 
+/// The sum of the values `path` holds from `first` to `last`, where it holds `count` of them: the
+/// window is whole. `None` where it holds another number.
+fn whole_sum(path: &BTreeMap<i64, Q>, first: i64, last: i64, count: u64) -> Option<Q> {
+    let mut sum = Q::zero();
+    let mut found = 0u64;
+    for (_, value) in path.range(first..=last) {
+        sum = sum.add(value);
+        found += 1;
+    }
+    (found == count).then_some(sum)
+}
+
 /// The first and last whole seconds of a window, in milliseconds of the UTC clock, and how many
 /// whole seconds lie between them, ends included.
 fn window(end_ms: i64, seconds: u64, closure: Closure) -> Option<(i64, i64, u64)> {
@@ -1143,12 +1155,52 @@ impl Observed {
         if required > self.paths.get(series)?.len() {
             return None;
         }
+        if shape.trim > 0 {
+            return self.extreme_of_means(series, span, shape, running.maximum);
+        }
+        // Each evaluation's window is the last one moved a second on: one value leaves it and one
+        // enters. Every value held is at a whole second, so the moved window is whole exactly
+        // where the value entering is held, and its sum is the last sum with the one value out
+        // and the other in. Every mean divides its sum by the same count, so the extreme mean is
+        // the extreme sum over that count: the mean `Self::mean` states for that window.
+        let path = self.paths.get(series)?;
+        let Ok(held) = u64::try_from(path.len()) else {
+            return None;
+        };
+        let mut at = span.0;
+        let (mut first, mut last, count) = window(at, shape.seconds, shape.closure)?;
+        if count > held {
+            return None;
+        }
+        let mut sum = whole_sum(path, first, last, count)?;
+        let mut extreme = sum.clone();
+        while at < span.1 {
+            at = at.checked_add(MS_PER_S)?;
+            let (next_first, next_last, next_count) = window(at, shape.seconds, shape.closure)?;
+            // Windows that do not move a whole second at once: each mean, taken whole.
+            if next_count != count
+                || Some(next_first) != first.checked_add(MS_PER_S)
+                || Some(next_last) != last.checked_add(MS_PER_S)
+            {
+                return self.extreme_of_means(series, span, shape, running.maximum);
+            }
+            let entering = path.get(&next_last)?;
+            let leaving = path.get(&first)?;
+            sum = sum.add(entering).sub(leaving);
+            (first, last) = (next_first, next_last);
+            extreme = if running.maximum { extreme.max(&sum) } else { extreme.min(&sum) };
+        }
+        Some(extreme.over(Sign::Pos, &PosQ::whole(PosMag::from_u64(count)?)))
+    }
+
+    /// The extreme of the means of every evaluation's window over `span`, each taken whole.
+    fn extreme_of_means(&self, series: &Series, span: Span, shape: &Shape, maximum: bool) -> Option<Q> {
         let mut at = span.0;
         let mut value = self.mean(series, at, shape)?;
         while at < span.1 {
             at = at.checked_add(MS_PER_S)?;
             let next = self.mean(series, at, shape)?;
-            value = if running.maximum { value.max(&next) } else { value.min(&next) };
+            value = if maximum { value.max(&next) } else { value.min(&next) };
         }
         Some(value)
     }
@@ -1918,6 +1970,80 @@ mod tests {
         assert!(observed.statistic(&series, span, &shape) == Some(ratio(170_753_167, 3600)));
         observed.paths.get_mut(&series).expect("prices").remove(&1_797_227_940_000);
         assert!(observed.statistic(&series, span, &shape).is_none());
+    }
+
+    /// A running statistic as each evaluation's own window states it: every mean taken whole,
+    /// one at each second of the span, and the extreme of them.
+    fn per_window(observed: &Observed, series: &Series, span: Span, shape: &Shape) -> Option<Q> {
+        let running = shape.running.as_ref()?;
+        let (first, last) = shape.bounds(span)?;
+        let required = usize::try_from((last - first) / MS_PER_S + 1).expect("a count");
+        if required > observed.paths.get(series)?.len() {
+            return None;
+        }
+        let mut at = span.0;
+        let mut value = observed.mean(series, at, shape)?;
+        while at < span.1 {
+            at += MS_PER_S;
+            let next = observed.mean(series, at, shape)?;
+            value = if running.maximum { value.max(&next) } else { value.min(&next) };
+        }
+        Some(value)
+    }
+
+    #[test]
+    fn a_moving_sum_states_every_running_extreme_each_window_states() {
+        let rows: Vec<(String, i64, String)> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/kalshi_relayed_cf_benchmarks_values.json"
+        )).expect("relayed prices");
+        let series = Series { publisher: b"cf benchmarks".to_vec(), id: "BRTI".into() };
+        let mut observed = Observed::default();
+        let path = observed.paths.entry(series.clone()).or_default();
+        for (id, ms, decimal) in rows {
+            if id == series.id {
+                path.insert(ms, crate::quantity::quantity(&decimal).expect("printed price"));
+            }
+        }
+        let (&from, _) = path.first_key_value().expect("a price");
+        let (&to, _) = path.last_key_value().expect("a price");
+        let check = |observed: &Observed| {
+            let (mut held, mut unheld) = (0, 0);
+            for seconds in [1, 2, 5, 10, 30, 60] {
+                for closure in [Closure::StartClosedEndOpen, Closure::StartOpenEndClosed] {
+                    for maximum in [true, false] {
+                        let shape = Shape {
+                            end: "close".into(), seconds, trim: 0, closure,
+                            running: Some(Running {
+                                start: "open".into(), interval: Closure::StartClosedEndOpen, maximum,
+                            }),
+                        };
+                        let mut start = from;
+                        while start <= to {
+                            for length in [0, 1, 2, 7, 30, 63] {
+                                let span = (start, start + length * MS_PER_S);
+                                let moved = observed.statistic(&series, span, &shape);
+                                assert!(moved == per_window(observed, &series, span, &shape),
+                                    "{seconds} s {closure:?} max {maximum} over {span:?}");
+                                if moved.is_some() { held += 1 } else { unheld += 1 }
+                            }
+                            start += MS_PER_S;
+                        }
+                    }
+                }
+            }
+            (held, unheld)
+        };
+        // Every price present: many running extremes held, and some windows reaching past the
+        // recording, which neither states.
+        let (held, unheld) = check(&observed);
+        assert!(held > 1000 && unheld > 1000, "{held} held, {unheld} unheld");
+        // A second missing inside the recording, and the last second, which only the final
+        // window of a span reaches: every window over either is unheld, the same either way.
+        let prices = observed.paths.get_mut(&series).expect("prices");
+        prices.remove(&(from + 20 * MS_PER_S)).expect("a recorded second");
+        prices.remove(&to).expect("the last second");
+        let (fewer, _) = check(&observed);
+        assert!(fewer < held && fewer > 0, "{fewer} held after removal, {held} before");
     }
 
     #[test]

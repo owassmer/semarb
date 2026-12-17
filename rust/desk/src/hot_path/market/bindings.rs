@@ -56,7 +56,7 @@ pub struct Dependency {
     pub max_age_ns: u64,
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Source {
     Book(String, Key),
     Series(Key, Key),

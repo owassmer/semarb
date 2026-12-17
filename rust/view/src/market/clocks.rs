@@ -58,7 +58,12 @@ impl Stamp {
 pub struct MarketClocks {
     pub cut: u64,
     pub revision: u64,
-    books: Pages<BookKey, Stamp>,
+    /// Each book's market slot, by its names: stated when the slot first selects a
+    /// publication, and never moved, since a slot names one book for the market's life.
+    slots: Pages<BookKey, usize>,
+    /// Each selected publication, by its book's slot: a frozen copy shares every page a
+    /// later freeze leaves, and copies of the pages it moves hold no names.
+    books: Pages<usize, Stamp>,
     latest: Pages<Socket, u64>,
     series: Pages<Series, (u64, u64)>,
     changed_series: Arc<BTreeSet<Series>>,
@@ -78,13 +83,17 @@ impl MarketClocks {
         }
     }
 
+    fn stamp(&self, key: &BookKey) -> Option<Stamp> {
+        self.books.get(self.slots.get(key)?).copied()
+    }
+
     pub fn observed(&self, key: &BookKey) -> Option<u64> {
-        self.arrival(&key.0, *self.books.get(key)?)
+        self.arrival(&key.0, self.stamp(key)?)
     }
 
     /// A streamless book has an independent freshness deadline.
     pub fn continuity(&self, key: &BookKey) -> Option<(u64, u64)> {
-        let (_, stream, epoch) = self.books.get(key)?.socket(&key.0)?;
+        let (_, stream, epoch) = self.stamp(key)?.socket(&key.0)?;
         Some((stream, epoch))
     }
 
@@ -97,7 +106,7 @@ impl MarketClocks {
         epoch: u64,
         exclusive_cut: u64,
     ) -> Option<u64> {
-        let stamp = *self.books.get(key)?;
+        let stamp = self.stamp(key)?;
         if (stamp.stream, stamp.raw, stamp.epoch) != (stream, raw, epoch)
             || stamp.receipt.checked_add(1)? != exclusive_cut
         {
@@ -109,6 +118,11 @@ impl MarketClocks {
     /// Includes newly ambiguous publications, even when no timestamp is usable.
     pub fn changed_series(&self) -> &BTreeSet<Series> {
         &self.changed_series
+    }
+
+    /// The same set, shared: a reader gathering it across freezes holds it without a copy.
+    pub fn changed_series_shared(&self) -> Arc<BTreeSet<Series>> {
+        Arc::clone(&self.changed_series)
     }
 
     pub fn stream(&self, key: &Series) -> Option<u64> {
@@ -142,14 +156,15 @@ impl MarketClocks {
 pub struct MarketClockIndex {
     current: Arc<MarketClocks>,
     members: BTreeMap<Socket, BTreeSet<(u64, usize)>>,
+    /// The slots whose names the clocks hold.
+    named: Vec<bool>,
 }
 
 impl MarketClockIndex {
     fn update(&mut self, slot: usize, cell: &Cell) {
-        let key = (cell.origin.clone(), scoped_key(cell.listing.id()));
         let snapshot = Arc::make_mut(&mut self.current);
         let next = Stamp::selected(cell);
-        let old = snapshot.books.get(&key).copied();
+        let old = snapshot.books.get(&slot).copied();
         if old == next {
             return;
         }
@@ -158,7 +173,10 @@ impl MarketClockIndex {
                 let members = self.members.get_mut(&socket).expect("selected socket");
                 members.remove(&(stamp.raw, slot));
                 if let Some(&(last, _)) = members.last() {
-                    snapshot.latest.insert(socket, last);
+                    // A shared page is copied on a write: write only a clock that moved.
+                    if snapshot.latest.get(&socket) != Some(&last) {
+                        snapshot.latest.insert(socket, last);
+                    }
                 } else {
                     self.members.remove(&socket);
                     snapshot.latest.remove(&socket);
@@ -169,13 +187,21 @@ impl MarketClockIndex {
             if let Some(socket) = stamp.socket(&cell.origin) {
                 let members = self.members.entry(socket.clone()).or_default();
                 members.insert((stamp.raw, slot));
-                snapshot
-                    .latest
-                    .insert(socket, members.last().expect("published book").0);
+                let last = members.last().expect("published book").0;
+                if snapshot.latest.get(&socket) != Some(&last) {
+                    snapshot.latest.insert(socket, last);
+                }
             }
-            snapshot.books.insert(key, stamp);
+            if self.named.get(slot) != Some(&true) {
+                if slot >= self.named.len() {
+                    self.named.resize(slot + 1, false);
+                }
+                self.named[slot] = true;
+                snapshot.slots.insert((cell.origin.clone(), scoped_key(cell.listing.id())), slot);
+            }
+            snapshot.books.insert(slot, stamp);
         } else {
-            snapshot.books.remove(&key);
+            snapshot.books.remove(&slot);
         }
     }
 
