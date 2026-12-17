@@ -22,7 +22,7 @@ use crate::semantic::egraph::{
 };
 use crate::semantic::graph::ByteSpan;
 use crate::semantic::live::{DecisionCensus, SystemOne};
-use crate::semantic::observed::ReadFixing;
+use crate::semantic::observed::{ReadFixing, TickWatch};
 
 encoded_record!(ClaimKey { registry, code });
 encoded_choice!(Clock {
@@ -284,10 +284,11 @@ impl Encoded for ReadFixing {
     }
 }
 
+encoded_record!(TickWatch { known, waits, lagging });
 encoded_record!(DecisionCensus {
     listings, unread, determinations, trials, untried, constructions,
     explained_constructions, unexplained_constructions, readings,
-    without_program, unexplained, refuted_kinds
+    without_program, unexplained, refuted_kinds, tick_frontier, watch
 });
 
 pub fn census_bytes(census: &DecisionCensus) -> Vec<u8> {

@@ -216,6 +216,12 @@ impl Subscription {
         }
     }
 
+    /// The verified publication covering `required`: the receipt it is next to take, and its
+    /// census.
+    pub(super) fn verified_census(&self, required: u64) -> Option<(u64, &DecisionCensus)> {
+        self.verified(required).map(|root| (root.cursor().next, root.decision_census()))
+    }
+
     fn verified(&self, required: u64) -> Option<&Subscriber> {
         match &self.stage {
             Stage::Verified(root) if root.cursor().next >= required => Some(root),

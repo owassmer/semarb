@@ -1876,7 +1876,6 @@ fn semantic_event(view: &view::View, cut: u64, event: &view::Event) -> bool {
         | view::Event::SourceServed { .. }
         | view::Event::SourceUnavailable { .. }
         | view::Event::VenueTermDeclared(_))
-        || reading::semantic::observed::recognizes_tick(event)
 }
 
 struct Checkpoint {
@@ -1894,6 +1893,15 @@ struct Tally {
     policy_run: Option<(u64, u64)>,
     meaning: Meaning,
     semantic_next: u64,
+    /// Each publisher tick taken since the publication priced from, by the cut after it: a tick
+    /// moves the catalog's search only where its watch says so ([`TickWatch`]), and then a
+    /// valuation waits for a publication that covers it. Ticks change no other meaning.
+    ///
+    /// [`TickWatch`]: reading::semantic::observed::TickWatch
+    ticks: std::collections::VecDeque<(u64, reading::semantic::observed::TickKey)>,
+    /// The cut before which this process took no tick (it attached there): a publication
+    /// priced from covers it.
+    ticks_floor: u64,
     prediction: prediction::State,
     last_fill_evidence: Arc<FillEvidence>,
     sleeves: SleeveLedger,
@@ -1930,6 +1938,8 @@ impl Tally {
             policy_run: None,
             meaning,
             semantic_next: 0,
+            ticks: std::collections::VecDeque::new(),
+            ticks_floor: 0,
             prediction: prediction::State::new()?,
             last_fill_evidence: Arc::default(),
             sleeves: SleeveLedger::new(),
@@ -2034,6 +2044,11 @@ impl Tally {
         if crossed || step.events.iter().any(|event| semantic_event(view, step.cut, event)) {
             self.semantic_next = self.cut;
         }
+        if let Meaning::Catalog(_) = &self.meaning {
+            for key in step.events.iter().filter_map(reading::semantic::observed::tick_key) {
+                self.ticks.push_back((self.cut, key));
+            }
+        }
         Ok(())
     }
 
@@ -2079,15 +2094,35 @@ impl Tally {
         self.heads.is_none_or(|heads| heads.catalog.next >= self.semantic_next)
     }
 
+    /// A valuation prices from a verified publication covering every other change of meaning,
+    /// and every tick after it that its watch says moves the search. A tick it covers, or one
+    /// that moves nothing, holds nothing back.
     fn semantics_ready(&mut self, covered: u64) -> Result<bool, String> {
         if !self.catalog_observed() {
             return Ok(false);
         }
-        match &mut self.meaning {
-            Meaning::Catalog(subscription) => subscription.ready(self.semantic_next, covered),
-            Meaning::Reconstruct { .. } => Ok(true),
+        let Meaning::Catalog(subscription) = &mut self.meaning else {
+            return Ok(true);
+        };
+        let mut required = self.semantic_next.max(self.ticks_floor);
+        loop {
+            if !subscription.ready(required, covered)? {
+                return Ok(false);
+            }
+            let (next, census) = subscription.verified_census(required)
+                .ok_or("a ready subscription without its publication")?;
+            self.ticks.retain(|(cut, _)| *cut > next);
+            let moving = self.ticks.iter()
+                .filter(|(_, key)| census.watch.matters(key))
+                .map(|(cut, _)| *cut)
+                .max();
+            match moving {
+                Some(cut) => required = cut,
+                None => return Ok(true),
+            }
         }
     }
+
 
     fn step_fast_only(
         &mut self,
@@ -2166,6 +2201,10 @@ impl Tally {
         let before = Instant::now();
         let pin = self.meaning.document_pin();
         let (publication, census) = self.meaning.read(self.semantic_next)?;
+        // The frontier the evidence states: the last change of meaning, ticks that moved the
+        // search included. Live reads the same as replay: nothing between the publication priced
+        // from and this cut moved the search (`semantics_ready`).
+        let frontier = self.semantic_next.max(census.tick_frontier);
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
             eprintln!("meaning {}", json!({
                 "cut": self.cut, "seconds": before.elapsed().as_secs_f64(), "work": publication.profile(),
@@ -2183,7 +2222,7 @@ impl Tally {
             cut: self.cut,
             gaps: &self.gaps,
             heads: self.heads,
-            semantic_next: self.semantic_next,
+            semantic_next: frontier,
             seed_digest: self.seed_digest,
             lowered,
             semantic_delta: publication.delta(),
@@ -2219,6 +2258,7 @@ impl Tally {
         let digest = self.digest_with_routes(&routes);
         let pin = self.meaning.document_pin();
         let (publication, census) = self.meaning.read(self.semantic_next)?;
+        let frontier = self.semantic_next.max(census.tick_frontier);
         let census = Self::census(census, pin);
         let lowered = Arc::clone(publication.snapshot());
         let fills = match live {
@@ -2236,7 +2276,7 @@ impl Tally {
             cut: self.cut,
             gaps: self.gaps.clone(),
             heads: self.heads,
-            semantic_next: self.semantic_next,
+            semantic_next: frontier,
             seed_digest: self.seed_digest,
             lowered,
             semantic_delta: Arc::clone(publication.delta()),
