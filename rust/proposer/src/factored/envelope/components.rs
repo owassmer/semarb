@@ -528,6 +528,8 @@ fn component_linear_upper(
             continue;
         }
         check_deadline()?;
+        let mass_low = floor_grid(mass);
+        let mass_high = ceil_grid(mass);
         for (s, scope) in sub_d.scopes.iter().enumerate() {
             for (i, leg) in scope.legs.iter().enumerate() {
                 if atom.fills[s][i] {
@@ -543,13 +545,16 @@ fn component_linear_upper(
             if value.is_zero() {
                 continue;
             }
+            // A positive term grows with the mass and a negative one shrinks with it, so the
+            // upper side takes the mass rounded toward the term's sign and the floor the other.
             let pos = value.is_positive();
+            let (mass_for_high, mass_for_low) = if pos { (&mass_high, &mass_low) } else { (&mass_low, &mass_high) };
             let x_denom = if pos { full_low } else { full_high };
-            let x_term = q_div(&value, x_denom)?.mul(mass);
+            let x_term = ceil_grid(&q_div(&value, x_denom)?).mul(mass_for_high);
             grad_high[j] = grad_high[j].add(&ceil_grid(&x_term));
             if !part.hold[j].is_zero() {
                 let h_denom = if pos { full_high } else { full_low };
-                let h_term = q_div(&value, h_denom)?.mul(mass).mul(&part.hold[j]);
+                let h_term = floor_grid(&q_div(&value, h_denom)?).mul(mass_for_low).mul(&part.hold[j]);
                 hold_floor = hold_floor.add(&floor_grid(&h_term));
             }
         }
