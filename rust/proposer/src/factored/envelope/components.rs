@@ -523,6 +523,8 @@ fn component_linear_upper(
     let mut hold_floor = Q::zero();
     let mut net = vec![Q::zero(); n];
     let mut touched = Vec::new();
+    let inverse_low_up = ceil_grid(&q_div(&Q::one(), full_low)?);
+    let inverse_high_down = floor_grid(&q_div(&Q::one(), full_high)?);
     for (atom, mass) in worst.support.iter().zip(&worst.law) {
         if mass.is_zero() {
             continue;
@@ -549,12 +551,14 @@ fn component_linear_upper(
             // upper side takes the mass rounded toward the term's sign and the floor the other.
             let pos = value.is_positive();
             let (mass_for_high, mass_for_low) = if pos { (&mass_high, &mass_low) } else { (&mass_low, &mass_high) };
-            let x_denom = if pos { full_low } else { full_high };
-            let x_term = ceil_grid(&q_div(&value, x_denom)?).mul(mass_for_high);
+            // Dividing by a wealth end is multiplying by its reciprocal, rounded once: up where a
+            // larger factor enlarges the term's bound and down where a smaller one does.
+            let x_scale = if pos { &inverse_low_up } else { &inverse_high_down };
+            let x_term = ceil_grid(&value.mul(x_scale)).mul(mass_for_high);
             grad_high[j] = grad_high[j].add(&ceil_grid(&x_term));
             if !part.hold[j].is_zero() {
-                let h_denom = if pos { full_high } else { full_low };
-                let h_term = floor_grid(&q_div(&value, h_denom)?).mul(mass_for_low).mul(&part.hold[j]);
+                let h_scale = if pos { &inverse_high_down } else { &inverse_low_up };
+                let h_term = floor_grid(&value.mul(h_scale)).mul(mass_for_low).mul(&part.hold[j]);
                 hold_floor = hold_floor.add(&floor_grid(&h_term));
             }
         }
