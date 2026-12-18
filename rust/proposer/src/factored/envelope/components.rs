@@ -445,6 +445,131 @@ fn component_linear_upper(
     full_high: &Q,
     goal: Goal,
 ) -> Result<Q> {
+    // The law's masses have unrelated denominators, so their exact sums grow a common
+    // denominator the size of the whole support. Every sum here is an upper bound's term, so it
+    // is carried as a pair of outward-rounded bounds on one dyadic grid: `high` wherever a larger
+    // value enlarges the bound and `low` wherever a smaller one does. Orders and holdings are
+    // nonnegative, so `max c_high x - c_low h` bounds `max c x - c h` for every `c` between them.
+    // classified(measured_machine): 2^-48 shared dyadic grid for the gradient's outward bounds
+    const GRADIENT_GRID_BITS: u32 = 48;
+    let grid = super::super::two_to(GRADIENT_GRID_BITS);
+    let floor_grid = |v: &Q| crate::qmath::q_floor_on_grid(v, &grid);
+    let ceil_grid = |v: &Q| crate::qmath::q_floor_on_grid(&v.neg(), &grid).neg();
+    let sub_d = &part.sub.domain;
+    let n = sub_d.columns;
+    let mut grad_high = vec![Q::zero(); n];
+    let mut grad_low = vec![Q::zero(); n];
+    if full_low == full_high {
+        // Common-uniform coupled supports repeat each scope's local outcome across
+        // other scopes' breakpoints. Sum probability mass via prefix sums once per run
+        // in cash units, and divide by the constant incumbent wealth once at the end.
+        let mut prefix_low = Vec::with_capacity(worst.law.len() + 1);
+        let mut prefix_high = Vec::with_capacity(worst.law.len() + 1);
+        prefix_low.push(Q::zero());
+        prefix_high.push(Q::zero());
+        for (i, mass) in worst.law.iter().enumerate() {
+            prefix_low.push(prefix_low[i].add(&floor_grid(mass)));
+            prefix_high.push(prefix_high[i].add(&ceil_grid(mass)));
+        }
+        for (s, scope) in sub_d.scopes.iter().enumerate() {
+            check_deadline()?;
+            for (i, leg) in scope.legs.iter().enumerate() {
+                let mut start = 0;
+                while start < worst.support.len() {
+                    let point = &worst.support[start];
+                    let world = point.worlds[s];
+                    let filled = point.fills[s][i];
+                    let mut end = start + 1;
+                    while end < worst.support.len()
+                        && worst.support[end].fills[s][i] == filled
+                        && (!filled || worst.support[end].worlds[s] == world)
+                    {
+                        end += 1;
+                    }
+                    let cash = &leg.cash[world];
+                    if filled && !cash.is_zero() {
+                        let weight_low = prefix_low[end].sub(&prefix_low[start]);
+                        let weight_high = prefix_high[end].sub(&prefix_high[start]);
+                        let (for_high, for_low) = if cash.is_positive() {
+                            (&weight_high, &weight_low)
+                        } else {
+                            (&weight_low, &weight_high)
+                        };
+                        let column = leg.column;
+                        grad_high[column] = grad_high[column].add(&ceil_grid(&cash.mul(for_high)));
+                        grad_low[column] = grad_low[column].add(&floor_grid(&cash.mul(for_low)));
+                    }
+                    start = end;
+                }
+            }
+        }
+        if grad_high
+            .iter()
+            .zip(&grad_low)
+            .zip(&part.hold)
+            .zip(&part.upper)
+            .all(|(((high, low), h), u)| (!high.is_positive() || h == u) && (!low.is_negative() || h.is_zero()))
+        {
+            return Ok(Q::zero());
+        }
+        let max_cash = match goal {
+            Goal::Publish => fast_dual_upper(&part.sub, &grad_high, &part.upper)?,
+            Goal::CloseGap => maximize(&part.sub, &grad_high, &part.upper)?.2,
+        };
+        let hold_cash = q_dot(&grad_low, &part.hold)?;
+        let bound_cash = max_cash.sub(&hold_cash).max(&Q::zero());
+        return q_div(&bound_cash, full_low);
+    }
+    let mut hold_floor = Q::zero();
+    let mut net = vec![Q::zero(); n];
+    let mut touched = Vec::new();
+    for (atom, mass) in worst.support.iter().zip(&worst.law) {
+        if mass.is_zero() {
+            continue;
+        }
+        check_deadline()?;
+        for (s, scope) in sub_d.scopes.iter().enumerate() {
+            for (i, leg) in scope.legs.iter().enumerate() {
+                if atom.fills[s][i] {
+                    if net[leg.column].is_zero() {
+                        touched.push(leg.column);
+                    }
+                    net[leg.column] = net[leg.column].add(&leg.cash[atom.worlds[s]]);
+                }
+            }
+        }
+        for j in touched.drain(..) {
+            let value = std::mem::replace(&mut net[j], Q::zero());
+            if value.is_zero() {
+                continue;
+            }
+            let pos = value.is_positive();
+            let x_denom = if pos { full_low } else { full_high };
+            let x_term = q_div(&value, x_denom)?.mul(mass);
+            grad_high[j] = grad_high[j].add(&ceil_grid(&x_term));
+            if !part.hold[j].is_zero() {
+                let h_denom = if pos { full_high } else { full_low };
+                let h_term = q_div(&value, h_denom)?.mul(mass).mul(&part.hold[j]);
+                hold_floor = hold_floor.add(&floor_grid(&h_term));
+            }
+        }
+    }
+    let max_x = match goal {
+        Goal::Publish => fast_dual_upper(&part.sub, &grad_high, &part.upper)?,
+        Goal::CloseGap => maximize(&part.sub, &grad_high, &part.upper)?.2,
+    };
+    Ok(max_x.sub(&hold_floor).max(&Q::zero()))
+}
+
+/// The same bound with every sum exact: the reference the outward-rounded bound is held to.
+#[cfg(test)]
+fn component_linear_upper_exact(
+    part: &Part,
+    worst: &WorstCase,
+    full_low: &Q,
+    full_high: &Q,
+    goal: Goal,
+) -> Result<Q> {
     let sub_d = &part.sub.domain;
     let n = sub_d.columns;
     if full_low == full_high {
@@ -854,6 +979,18 @@ pub(super) fn solve_partitioned(
         let mut full_upper = Q::zero();
         for (part, (_, alloc)) in parts.iter().zip(&solved) {
             let bound = component_linear_upper(part, &alloc.worst, &full_low, &full_high, goal)?;
+            #[cfg(test)]
+            {
+                // Sound: never below the exact bound. Tight: within the grid's accumulated slack.
+                let exact = component_linear_upper_exact(part, &alloc.worst, &full_low, &full_high, goal)?;
+                assert!(!q_lt(&bound, &exact), "the rounded component bound fell below the exact one");
+                let slack = Q::from_ratio(
+                    exact::num::Sign::Pos,
+                    exact::num::Mag::one(),
+                    super::super::two_to(16),
+                );
+                assert!(q_lt(&bound.sub(&exact), &slack), "the rounded component bound is loose");
+            }
             full_upper = full_upper.add(&bound);
         }
         let t_upper = t_upper_start.elapsed().as_secs_f64();
