@@ -374,6 +374,59 @@ fn component_linear_upper(
 ) -> Result<Q> {
     let sub_d = &part.sub.domain;
     let n = sub_d.columns;
+    if full_low == full_high {
+        // Common-uniform coupled supports repeat each scope's local outcome across
+        // other scopes' breakpoints. Sum probability mass via prefix sums once per run
+        // in cash units, and divide by the constant incumbent wealth once at the end.
+        let mut prefix = Vec::with_capacity(worst.law.len() + 1);
+        prefix.push(Q::zero());
+        for (i, mass) in worst.law.iter().enumerate() {
+            prefix.push(prefix[i].add(mass));
+        }
+        let mut cash_grad = vec![Q::zero(); n];
+        for (s, scope) in sub_d.scopes.iter().enumerate() {
+            check_deadline()?;
+            for (i, leg) in scope.legs.iter().enumerate() {
+                let mut start = 0;
+                while start < worst.support.len() {
+                    let point = &worst.support[start];
+                    let world = point.worlds[s];
+                    let filled = point.fills[s][i];
+                    let mut end = start + 1;
+                    while end < worst.support.len()
+                        && worst.support[end].fills[s][i] == filled
+                        && (!filled || worst.support[end].worlds[s] == world)
+                    {
+                        end += 1;
+                    }
+                    if filled && !leg.cash[world].is_zero() {
+                        let weight = prefix[end].sub(&prefix[start]);
+                        if !weight.is_zero() {
+                            let g = &mut cash_grad[leg.column];
+                            *g = if weight == Q::one() {
+                                g.add(&leg.cash[world])
+                            } else {
+                                g.add(&leg.cash[world].mul(&weight))
+                            };
+                        }
+                    }
+                    start = end;
+                }
+            }
+        }
+        if cash_grad
+            .iter()
+            .zip(&part.hold)
+            .zip(&part.upper)
+            .all(|((g, h), u)| (!g.is_positive() || h == u) && (!g.is_negative() || h.is_zero()))
+        {
+            return Ok(Q::zero());
+        }
+        let (_, _, max_cash) = maximize(&part.sub, &cash_grad, &part.upper)?;
+        let hold_cash = q_dot(&cash_grad, &part.hold)?;
+        let bound_cash = max_cash.sub(&hold_cash).max(&Q::zero());
+        return q_div(&bound_cash, full_low);
+    }
     let mut grad_x = vec![Q::zero(); n];
     let mut hold_floor = Q::zero();
     for (atom, mass) in worst.support.iter().zip(&worst.law) {
@@ -551,6 +604,8 @@ pub(super) fn solve_partitioned(
     terms: u64,
     goal: Goal,
 ) -> Result<(WorstCase, Allocation)> {
+    let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
+    let t0 = std::time::Instant::now();
     let Some((parts, full_low, full_high)) = partition(p, hold, upper)? else {
         return solve_master(p, hold, upper, tolerance, terms, goal);
     };
@@ -660,12 +715,16 @@ pub(super) fn solve_partitioned(
             (alloc.gain.is_positive() && alloc.units != part.hold).then_some(k)
         })
         .collect();
+    let t_solve = t0.elapsed().as_secs_f64();
     if !winners.is_empty() {
+        let t_upper_start = std::time::Instant::now();
         let mut full_upper = Q::zero();
         for (part, (_, alloc)) in parts.iter().zip(&solved) {
             let bound = component_linear_upper(part, &alloc.worst, &full_low, &full_high)?;
             full_upper = full_upper.add(&bound);
         }
+        let t_upper = t_upper_start.elapsed().as_secs_f64();
+        let t_lift_start = std::time::Instant::now();
         let lift_ctx = LiftCtx {
             problem: p,
             hold,
@@ -680,13 +739,21 @@ pub(super) fn solve_partitioned(
         }
         if let Some((inc, alloc)) = certify_lifted(&lift_ctx, &active_all)? {
             if goal == Goal::Publish || !q_lt(tolerance, &alloc.upper.sub(&alloc.gain)) {
+                if profile {
+                    eprintln!(
+                        "components_profile parts={} winners={} solve_s={t_solve:.3} upper_s={t_upper:.3} lift_s={:.3} outcome=lifted_all",
+                        parts.len(),
+                        winners.len(),
+                        t_lift_start.elapsed().as_secs_f64()
+                    );
+                }
                 return Ok((inc, alloc));
             }
         }
         // Fallback for `Goal::Publish` when stochastic cross-component interaction weakened the
         // combined move: try the highest-gain single component alone before full master fallback.
         if goal == Goal::Publish && winners.len() > 1 {
-            let mut ranked = winners;
+            let mut ranked = winners.clone();
             ranked.sort_by(|&a, &b| {
                 if q_lt(&solved[a].1.gain, &solved[b].1.gain) {
                     std::cmp::Ordering::Greater
@@ -700,9 +767,25 @@ pub(super) fn solve_partitioned(
                 let mut single = vec![false; parts.len()];
                 single[k] = true;
                 if let Some((inc, alloc)) = certify_lifted(&lift_ctx, &single)? {
+                    if profile {
+                        eprintln!(
+                            "components_profile parts={} winners={} solve_s={t_solve:.3} upper_s={t_upper:.3} lift_s={:.3} outcome=lifted_single",
+                            parts.len(),
+                            winners.len(),
+                            t_lift_start.elapsed().as_secs_f64()
+                        );
+                    }
                     return Ok((inc, alloc));
                 }
             }
+        }
+        if profile {
+            eprintln!(
+                "components_profile parts={} winners={} solve_s={t_solve:.3} upper_s={t_upper:.3} lift_s={:.3} outcome=fallback_master",
+                parts.len(),
+                winners.len(),
+                t_lift_start.elapsed().as_secs_f64()
+            );
         }
     }
 
