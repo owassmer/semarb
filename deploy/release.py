@@ -301,6 +301,25 @@ followers = sorted([instance(unit.stem) for unit in (release / 'systemd').glob('
 sh('systemctl', 'enable', 'semarb-capture', *followers)
 # A new tape starts every follower; an upgrade restarts only the units it chose (`restart`).
 chosen = [unit for unit in followers if restart is None or unit_file(unit) in restart]
+# When capture stays up across an upgrade, promote an active decide instance via warm standby
+# handoff (`handoff.py`) instead of cold-restarting it so Decision #1 never runs cold.
+warm_desk = None
+if (restart is not None and 'semarb-capture.service' not in restart
+        and 'root' in globals() and 'tape' in globals()
+        and (release / 'handoff.py').is_file()
+        and sh('systemctl', 'is-active', 'semarb-capture', check=False).strip() == 'active'):
+    for unit in chosen:
+        if unit.startswith('semarb-desk@') and sh('systemctl', 'is-active', unit, check=False).strip() == 'active':
+            warm_desk = unit
+            break
+if warm_desk is not None:
+    standby = warm_desk[:-1] + ('b' if warm_desk.endswith('a') else 'a')
+    done = subprocess.run(['python3', '-IS', str(release / 'handoff.py'), warm_desk, standby, str(tape),
+                           str(root / 'desk-decisions.jsonl')],
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if done.returncode == 0:
+        chosen = [unit for unit in chosen if unit != warm_desk]
+        followers = [standby if unit == warm_desk else unit for unit in followers]
 if chosen:
     sh('systemctl', 'restart', *chosen)
 """

@@ -1210,6 +1210,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "catalog"
+version = "0.0.0"
+dependencies = [
+ "evidence",
+ "exact",
+ "intake",
+ "mimalloc",
+ "reading",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tape",
+ "view",
+ "zstd 0.14.5",
+]
+
+[[package]]
 name = "cbc"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2506,6 +2524,7 @@ dependencies = [
 name = "desk"
 version = "0.0.0"
 dependencies = [
+ "catalog",
  "chrono",
  "chrono-tz",
  "evidence",

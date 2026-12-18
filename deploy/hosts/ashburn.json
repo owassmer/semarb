@@ -49,7 +49,7 @@
     },
     {
       "name": "catalog",
-      "package": "desk"
+      "package": "catalog"
     }
   ],
   "files": {

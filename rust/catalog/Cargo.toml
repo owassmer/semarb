@@ -1,0 +1,30 @@
+# Standalone System One semantic catalog service and shared startup/tape-body helpers.
+# Isolated from `proposer`, `latent`, and `desk::outcome` so proposer/decide deploys leave
+# the `catalog` binary SHA-256 bit-identical and never restart `semarb-catalog.service`.
+[package]
+name = "catalog"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+exact = { path = "../exact" }
+intake = { path = "../intake" }
+mimalloc = "0.1.52"
+reading = { path = "../reading", default-features = false }
+rustix = { version = "1", features = ["event"] }
+serde = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+tape = { path = "../tape" }
+view = { path = "../view" }
+zstd = "0.14"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs", "thread"] }
+
+[dev-dependencies]
+evidence = { path = "../evidence" }
+
+[lints]
+workspace = true

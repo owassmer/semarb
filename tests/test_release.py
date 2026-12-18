@@ -597,3 +597,66 @@ def test_every_unit_the_host_places_is_one_the_release_ships():
 
 def test_decide_states_its_stage_timings_from_its_own_unit():
     assert "Environment=SEMARB_DESK_PROFILE=1" in (ROOT / "deploy/systemd/semarb-desk@.service").read_text()
+
+
+def test_catalog_binary_is_isolated_from_desk_and_upgrade_uses_warm_handoff(tmp_path):
+    import tomllib
+    bins = {b["name"]: b["package"] for b in HOST["binaries"]}
+    assert bins["catalog"] == "catalog"
+    assert bins["decide"] == "desk"
+    catalog_toml = tomllib.loads((ROOT / "rust/catalog/Cargo.toml").read_text())
+    deps = set(catalog_toml.get("dependencies", {}).keys())
+    assert deps.isdisjoint({"proposer", "latent", "desk"})
+
+    # Positive: when capture stays up and decide is active, upgrade runs warm handoff.py instead
+    # of cold-restarting the writer instance.
+    handoff_calls = []
+    restart_calls = []
+    class FakeResult:
+        def __init__(self, rc):
+            self.returncode = rc
+            self.stdout = b""
+    class FakeSubprocess:
+        PIPE = -1
+        STDOUT = -2
+        @staticmethod
+        def run(argv, **kwargs):
+            handoff_calls.append(argv)
+            return FakeResult(0)
+    def fake_sh(*argv, **kwargs):
+        if argv[:2] == ("systemctl", "is-active"):
+            return "active\n"
+        if argv[:2] == ("systemctl", "restart"):
+            restart_calls.append(argv)
+        return ""
+    ns = dict(
+        units=tmp_path,
+        release=ROOT / "deploy",
+        restart={"semarb-desk@.service", "semarb-catalog.service"},
+        root=tmp_path,
+        tape=tmp_path / "tape-test",
+        sh=fake_sh,
+        subprocess=FakeSubprocess,
+    )
+    exec(release.START_FOLLOWERS, ns)
+    assert len(handoff_calls) == 1
+    assert handoff_calls[0][2].endswith("handoff.py")
+    assert handoff_calls[0][3:5] == ["semarb-desk@a", "semarb-desk@b"]
+    assert restart_calls == [("systemctl", "restart", "semarb-catalog")]
+    assert "semarb-desk@b" in ns["followers"]
+
+    # Adversarial / fallback: when capture ALSO restarts, decide restarts cold without handoff.py.
+    handoff_calls.clear()
+    restart_calls.clear()
+    ns2 = dict(
+        units=tmp_path,
+        release=ROOT / "deploy",
+        restart={"semarb-capture.service", "semarb-desk@.service"},
+        root=tmp_path,
+        tape=tmp_path / "tape-test",
+        sh=fake_sh,
+        subprocess=FakeSubprocess,
+    )
+    exec(release.START_FOLLOWERS, ns2)
+    assert handoff_calls == []
+    assert restart_calls == [("systemctl", "restart", "semarb-desk@a")]

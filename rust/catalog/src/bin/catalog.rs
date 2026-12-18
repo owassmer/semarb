@@ -81,7 +81,7 @@ const IDLE: Duration = Duration::from_millis(5);
 // classified(estimated_band): how long a re-pin capture did not answer waits before it goes again
 const RETRY: Duration = Duration::from_secs(1);
 
-use desk::catalog::{self as factors, read_frame, write_frame};
+use catalog::catalog::{self as factors, read_frame, write_frame};
 
 /// Why a search naming an open instant is refused.
 const NO_OPEN: &str = "a listing's open instant is not among what the view states of a listing; search by issuer, kind, parent and expiring_before";
@@ -123,7 +123,7 @@ fn main() -> Result<(), String> {
     match command.as_deref() {
         Some("serve") => serve(&Serve::parse(&rest)?),
         Some("identity") => identity_cmd(&IdentityArgs::parse(&rest)?),
-        Some("wait") => desk::startup::wait(flags(&rest)?, &[intake::Plane::Catalog]),
+        Some("wait") => catalog::startup::wait(flags(&rest)?, &[intake::Plane::Catalog]),
         Some(other) => Err(format!("unknown command {other}: {USAGE}")),
         None => Err(USAGE.to_owned()),
     }
@@ -228,7 +228,7 @@ fn live_reader(
 fn identity_json(tape: &Path, blob_dir: Option<&PathBuf>) -> Result<serde_json::Value, String> {
     let dir = ops::plane_dir(tape, &ops::identity(), intake::Plane::Catalog);
     let blobs = blob_store(tape, blob_dir)?;
-    let bodies = desk::tape_bodies(blobs);
+    let bodies = catalog::tape_bodies(blobs);
     let documents = factors::Documents::at(tape)?;
     let epoch = documents.epoch(tape)?;
     let fresh = live_reader(&documents, bodies)?;
@@ -331,7 +331,7 @@ fn serve(options: &Serve) -> Result<(), String> {
     let dir = ops::plane_dir(tape, &ops::identity(), intake::Plane::Catalog);
     let ring = ops::plane_ring(&options.ring, intake::Plane::Catalog);
     let blobs = blob_store(tape, options.blob_dir.as_ref())?;
-    let bodies = desk::tape_bodies(blobs.clone());
+    let bodies = catalog::tape_bodies(blobs.clone());
     let mut identity = ring_identity(&ring)?;
     let mut checked = identity;
     let documents = factors::Documents::at(tape)?;
@@ -1318,7 +1318,7 @@ mod tests {
     /// declarations place on the market alone, as most of a live tape is.
     fn recording(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let writer = TapeWriter::open(path, TapeConfig::unbounded())?;
-        let rows: Vec<Value> = serde_json::from_str(include_str!("zstar-state/btc_pair.json"))?;
+        let rows: Vec<Value> = serde_json::from_str(include_str!("../../../desk/src/bin/zstar-state/btc_pair.json"))?;
         let first_wall = rows.first().and_then(|row| row["receipt"]["recorded"].as_u64()).ok_or("a recorded first row")?;
         intake::declarations::declare(&writer, &["kalshi", "governing-document"]);
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join("rows/sources");
@@ -1401,7 +1401,7 @@ mod tests {
             publisher.ring(&ring, 64 << 20, 1, 0)?;
             let follower = attach(&ring, &blobs)?;
             let history = History { tape: tape.to_owned(), dir, blobs, anchor: None, repair: None };
-            let book = factors::Book::open(tape, desk::tape_bodies(history.blobs.clone()))?;
+            let book = factors::Book::open(tape, catalog::tape_bodies(history.blobs.clone()))?;
             Ok(Self { publisher, follower, store, history, ring, book })
         }
 
@@ -1439,7 +1439,7 @@ mod tests {
             writer.pass(self.publisher.taken());
             assert!(matches!(lapped.poll_transition(), Ok(Followed::Gap { .. })));
             let mut recovered = factors::Book::open(
-                &self.history.tape, desk::tape_bodies(self.history.blobs.clone()),
+                &self.history.tape, catalog::tape_bodies(self.history.blobs.clone()),
             )?;
             let receive = |reply: CatalogReply| -> Result<CatalogReply, Box<dyn std::error::Error>> {
                 let (mut sender, mut receiver) = UnixStream::pair()?;
@@ -1496,7 +1496,7 @@ mod tests {
             let target = self.publisher.taken();
             let _idle = tape::shm::RingWriter::create(&self.ring, capacity, 4, target, &preamble)?;
             let mut idle = attach(&self.ring, &self.history.blobs)?;
-            let mut bridged = factors::Book::open(&self.history.tape, desk::tape_bodies(self.history.blobs.clone()))?;
+            let mut bridged = factors::Book::open(&self.history.tape, catalog::tape_bodies(self.history.blobs.clone()))?;
             for _ in 0..2 {
                 assert!(!self.history.recover(&mut idle, &mut bridged.one, std::time::Duration::ZERO)?);
             }
@@ -1568,7 +1568,7 @@ mod tests {
         recording(&tape)?;
         let blobs = TapeReader::open(&tape)?.blob_store();
         let blobs_for_repin = blobs.clone();
-        let bodies = desk::tape_bodies(blobs.clone());
+        let bodies = catalog::tape_bodies(blobs.clone());
 
         // The whole fold, as capture's publisher folds the tape.
         let mut whole = Fold::with_blob_store(blobs.clone());
@@ -1936,7 +1936,7 @@ mod tests {
         let tape = root.join("tape");
         recording(&tape)?;
         let blobs = TapeReader::open(&tape)?.blob_store();
-        let bodies = desk::tape_bodies(blobs.clone());
+        let bodies = catalog::tape_bodies(blobs.clone());
         let records: Vec<tape::record::Envelope> = {
             let mut reader = TapeReader::open(&tape)?;
             let mut all = Vec::new();
@@ -2241,7 +2241,7 @@ mod tests {
         assert_eq!(before["cut0_digest"].as_str().map(str::len), Some(64));
 
         let blobs = TapeReader::open(&tape)?.blob_store();
-        let bodies = desk::tape_bodies(blobs.clone());
+        let bodies = catalog::tape_bodies(blobs.clone());
         let ops_dir = ops::plane_dir(&tape, &ops::identity(), intake::Plane::Catalog);
         let mut store = ops::Store::open_dir(&ops_dir, 0)?;
         let mut publisher = Publisher::new(Fold::exact_with_blob_store(blobs.clone()).for_plane(intake::Plane::Catalog));
@@ -2306,7 +2306,7 @@ mod tests {
         let tape = root.join("tape");
         recording(&tape)?;
         let blobs = TapeReader::open(&tape)?.blob_store();
-        let bodies = desk::tape_bodies(blobs.clone());
+        let bodies = catalog::tape_bodies(blobs.clone());
         let records: Vec<tape::record::Envelope> = {
             let mut reader = TapeReader::open(&tape)?;
             let mut all = Vec::new();
@@ -2450,7 +2450,7 @@ mod tests {
         let tape = root.join("tape");
         recording(&tape)?;
         let blobs = TapeReader::open(&tape)?.blob_store();
-        let bodies = desk::tape_bodies(blobs.clone());
+        let bodies = catalog::tape_bodies(blobs.clone());
         let records: Vec<tape::record::Envelope> = {
             let mut reader = TapeReader::open(&tape)?;
             let mut all = Vec::new();

@@ -19,6 +19,7 @@ members = [
     "wire",
     "codec",
     "capture",
+    "catalog",
     "intake",
     "desk",
     "latent",

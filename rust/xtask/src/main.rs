@@ -65,8 +65,14 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
     ("capture", "tape"),
     ("capture", "view"),
     ("capture", "wire"),
+    ("catalog", "exact"),
+    ("catalog", "intake"),
+    ("catalog", "reading"),
+    ("catalog", "tape"),
+    ("catalog", "view"),
     ("codec", "exact"),
     ("codec", "view"),
+    ("desk", "catalog"),
     ("desk", "exact"),
     ("desk", "intake"),
     ("desk", "latent"),
@@ -784,7 +790,7 @@ const FORBIDDEN_NETWORK_CRATES: &[&str] = &[
 /// Workspace crates that must remain strictly network/socket-free (only `wire` and `capture`
 /// may touch sockets/TLS/HTTP).
 const NON_NETWORK_CRATES: &[&str] = &[
-    "exact", "proposer", "view", "desk", "latent", "reading", "codec", "intake", "tape",
+    "exact", "proposer", "view", "catalog", "desk", "latent", "reading", "codec", "intake", "tape",
 ];
 
 /// Hold a workspace's packages to `ALLOWED_WORKSPACE_EDGES`: every normal or build dependency of
