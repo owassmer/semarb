@@ -1172,9 +1172,14 @@ fn run(
         funded: OnceLock::new(),
     };
     if work.is_empty() {
+        let live = input.expiry.is_some() || input.change.is_some();
         let priced = input.solve(input.credal, None, None, active_expiry, &auction, |priced| {
-            if let Some(change) = &input.change {
-                if !priced.decision.changed.iter().any(|&i| input.unavailable(&priced.joint.columns[i], None)) {
+            if !priced.decision.changed.iter().any(|&i| input.unavailable(&priced.joint.columns[i], None)) {
+                if live && !priced.decision.changed.is_empty() {
+                    // A certified executable portfolio is sent now. Repricing its binding
+                    // capital is the next comparison's work, recorded as interrupted here.
+                    auction.stop.store(true, Ordering::Release);
+                } else if let Some(change) = &input.change {
                     change.certified(&auction.stop);
                 }
             }
@@ -1202,13 +1207,17 @@ fn run(
     let (active, results, repriced) = if input.expiry.is_some() || input.change.is_some() {
         let active_stop = Arc::clone(&auction.stop);
         let active_priced = input.solve(input.credal, None, None, active_expiry, &auction, |priced| {
-            if let Some(change) = &input.change {
-                if !priced
-                    .decision
-                    .changed
-                    .iter()
-                    .any(|&i| input.unavailable(&priced.joint.columns[i], None))
-                {
+            if !priced
+                .decision
+                .changed
+                .iter()
+                .any(|&i| input.unavailable(&priced.joint.columns[i], None))
+            {
+                if !priced.decision.changed.is_empty() {
+                    // A certified executable portfolio is sent now. Repricing its binding
+                    // capital is the next comparison's work, recorded as interrupted here.
+                    active_stop.store(true, Ordering::Release);
+                } else if let Some(change) = &input.change {
                     change.certified(&active_stop);
                 }
             }
