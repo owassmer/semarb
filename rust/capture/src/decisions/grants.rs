@@ -228,16 +228,13 @@ impl Grants {
         Ok(prior)
     }
 
-    pub(crate) fn verify_switch(&self, bindings: &Arc<Bindings>, ready: &GrantReady, now: u64) -> Result<(), &'static str> {
+    pub(crate) fn verify_switch(&self, bindings: &Arc<Bindings>, ready: &GrantReady) -> Result<(), &'static str> {
         let next = self.candidate(ready)?;
         if !Arc::ptr_eq(bindings, &next.bindings) {
             return Err("decision_superseded");
         }
         if self.last_intent.is_some_and(|intent| intent.0 >= ready.through) {
             return Err("reservation_after_proof");
-        }
-        if !ready.failed.is_empty() && self.live_until.last().is_some_and(|&(until, _)| now < until) {
-            return Err("incomplete_successor");
         }
         Ok(())
     }

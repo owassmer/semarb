@@ -5071,8 +5071,9 @@ mod plane1_custody_drills {
             partial.seq = replacement.0;
             partial.through = replacement.0 + 1;
             partial.binding = candidate.policy().unwrap().clone();
-            assert_eq!(active.verify_switch(&candidate, &partial, tape::clock::now().monotonic_ns),
-                Err("incomplete_successor"));
+            // A fresh successor decision with valid ready orders supersedes the prior
+            // decision even when some candidate orders failed prepare (no stale-grant deadlock).
+            assert_eq!(active.verify_switch(&candidate, &partial), Ok(()));
             assert!(active.preparation(seq.0).unwrap().1.as_deref() == Some(&ready));
         }
         let mut invalid = requests;

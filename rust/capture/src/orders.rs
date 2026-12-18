@@ -4135,7 +4135,29 @@ fn handle_order(
             let consumed = if use_custody_grant {
                 current.consume_scaled_contingent(request, slot.identity, clock::now().monotonic_ns)
             } else {
-                current.consume_live(request, slot, clock::now().monotonic_ns)
+                match current.consume_live(request, slot, clock::now().monotonic_ns) {
+                    Err("funding_changed_before_commit" | "reservation_advancing")
+                        if slot.has_pool() =>
+                    {
+                        // A sibling order's `OrderSubmitted` just invalidated the pool's prior
+                        // `FundingRevision`; wait for custody to finish `Pool::advance` through
+                        // the committed WAL frontier and re-verify under the exact kernel once.
+                        drop(current);
+                        if ledger.view_at(tape::record::Seq(0), |_| ()).is_err() {
+                            let _ = pending.reply(false, "custody_ledger_ended");
+                            return;
+                        }
+                        current = match inbox.grants.try_lock() {
+                            Ok(guard) => guard,
+                            Err(_) => {
+                                let _ = pending.reply(false, "decision_publication_in_progress");
+                                return;
+                            }
+                        };
+                        current.consume_live(request, slot, clock::now().monotonic_ns)
+                    }
+                    other => other,
+                }
             };
             if let Err(reason) = consumed {
                 let _ = pending.reply(false, reason);

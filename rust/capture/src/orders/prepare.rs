@@ -272,25 +272,39 @@ impl Pool {
             let Some(proof) = start.wire.funding.clone() else { continue };
             let asset = Asset::of(Scoped::of(b"asset", start.wire.asset.as_bytes()));
             let mut remaining = Q::zero();
-            let members = indices.iter().map(|&index| {
-                let slot = slots[index].as_ref()?;
+            let mut members = BTreeMap::new();
+            let mut pooled_indices = Vec::with_capacity(indices.len());
+            for index in indices {
+                let Some(slot) = slots[index].as_ref() else { continue };
                 let wire = &slot.wire;
-                let decoded = &wire.decoded.as_ref()?.0;
+                let Some((decoded, _, _)) = wire.decoded.as_ref() else { continue };
                 // Closing inventory and bilateral claims carry independent
-                // obligations. Never infer either from a cash transfer.
-                if slot.authorization.as_ref()?.owners.len() != 1 || decoded.reduce_only
-                    || wire.asset != start.wire.asset {
-                    return None;
+                // obligations; keep them off the shared cash-transfer pool without
+                // stripping standard sibling entries on the same account.
+                if slot.authorization.as_ref().is_none_or(|a| a.owners.len() != 1)
+                    || decoded.reduce_only
+                    || wire.asset != start.wire.asset
+                {
+                    continue;
                 }
                 let template = slot.template.lock().expect("unpublished template");
-                let Act::Enter { listing, intent, .. } = &template.request.act else { return None };
+                let Act::Enter { listing, intent, .. } = &template.request.act else { continue };
                 remaining = remaining.add(&wire.prepared.debit);
-                Some((wire.client_order_id.clone(), Member {
-                    index, debit: wire.prepared.debit.clone(), loss: wire.prepared.loss.clone(),
-                    listing: listing.clone(), intent: *intent,
-                }))
-            }).collect::<Option<BTreeMap<_, _>>>();
-            let Some(members) = members else { continue };
+                members.insert(
+                    wire.client_order_id.clone(),
+                    Member {
+                        index,
+                        debit: wire.prepared.debit.clone(),
+                        loss: wire.prepared.loss.clone(),
+                        listing: listing.clone(),
+                        intent: *intent,
+                    },
+                );
+                pooled_indices.push(index);
+            }
+            if members.is_empty() {
+                continue;
+            }
             let target = Arc::downgrade(changes);
             let pool = Arc::new_cyclic(|weak: &std::sync::Weak<Pool>| {
                 let weak = weak.clone();
@@ -304,7 +318,7 @@ impl Pool {
                 Pool { owner, asset, members, notify,
                     state: std::sync::Mutex::new(Coverage { proof, remaining, folded: BTreeSet::new() }) }
             });
-            for index in indices {
+            for index in pooled_indices {
                 let slot = Arc::get_mut(slots[index].as_mut().expect("bound slot")).expect("private slot");
                 slot.pool = Some(pool.clone());
             }
@@ -337,7 +351,6 @@ impl Pool {
                                     || held.listing.as_ref() != Some(&member.listing)
                                     || held.order_intent != Some(member.intent)
                                     || held.terminal_filled_cut.is_some()
-                                    || !view.liquidity_reservations().contains_key(&k)
                                     || view.submission_cut(&k) != Some(delta.cut)
                                 {
                                     return false;
@@ -740,6 +753,10 @@ impl Slot {
     // debit invalidates the former proof and must not revoke that intent.
     pub(crate) fn check_dispatch(&self) -> Result<(), &'static str> {
         self.group.check().map(|_| ())
+    }
+
+    pub(crate) fn has_pool(&self) -> bool {
+        self.pool.is_some()
     }
 
     pub(crate) fn check(&self) -> Result<(), &'static str> {
@@ -1155,7 +1172,7 @@ impl Context {
         let receipt = Arc::new(result.clone());
         let _switch = grants.switch.lock().map_err(|_| "decision_publication_lost")?;
         let mut current = grants.lock().map_err(|_| "decision_publication_lost")?;
-        current.verify_switch(&bindings, &result, clock::now().monotonic_ns)?;
+        current.verify_switch(&bindings, &result)?;
         for slot in prepared.iter().flatten() {
             slot.check()?;
         }
