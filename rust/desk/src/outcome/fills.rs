@@ -691,7 +691,7 @@ now: Option<u64>,
     let mut replaced = 0;
     let mut visited = 0;
     let mut unchanged = 0;
-    let mut totals = BTreeMap::new();
+    let mut totals = segments::RefusalTotals::default();
     let mut seen = BTreeSet::new();
     let contexts_empty = statistics.contexts.is_empty();
     for menu in &scoped.menus {
@@ -722,13 +722,25 @@ now: Option<u64>,
                         && reused.matches_statistics(statistics)
                     {
                         let update = if let Some(prior_cold) = reused.cold_key() {
-                            let coupled = streams_for(origin, listing);
-                            match reads.cold_floors_if_same_levels(
-                                origin, listing, &coupled, at, priced, prior_cold,
-                            ) {
-                                Some(new_floors) if prior_cold.floors_match(new_floors) => Some(None),
-                                Some(new_floors) => Some(Some(new_floors)),
-                                None => None,
+                            if reads.rtt_ns(origin).is_none() {
+                                if reads.cold_levels_match(origin, listing, prior_cold) {
+                                    if prior_cold.floors_match(None) {
+                                        Some(None)
+                                    } else {
+                                        Some(Some(None))
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                let coupled = streams_for(origin, listing);
+                                match reads.cold_floors_if_same_levels(
+                                    origin, listing, &coupled, at, priced, prior_cold,
+                                ) {
+                                    Some(new_floors) if prior_cold.floors_match(new_floors) => Some(None),
+                                    Some(new_floors) => Some(Some(new_floors)),
+                                    None => None,
+                                }
                             }
                         } else {
                             Some(None)
@@ -1146,10 +1158,7 @@ now: Option<u64>,
                 flush_deferred_cold(&mut cold_orders, &cold_read, cond, &mut laws, &mut refusals);
             }
             (
-                std::sync::Arc::new(segments::Segment {
-                    laws: super::joint::FillBlock::new(laws),
-                    refusals: Arc::new(refusals),
-                }),
+                segments::Segment::new(super::joint::FillBlock::new(laws), refusals),
                 None,
             )
         };
@@ -1188,7 +1197,7 @@ now: Option<u64>,
     }
     output.publish(index);
     index.bands = bands;
-    Ok((output, totals))
+    Ok((output, totals.into_map()))
 }
 
 #[cfg(test)]

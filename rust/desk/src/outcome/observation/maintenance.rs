@@ -353,46 +353,91 @@ impl State {
             }
         }
         let mut triggers = groups.clone();
-        let mut strata = BTreeMap::new();
         let at = view::terms::utc_from_wall_ns(cut.issued.wall_ns);
         self.evaluated = dirty.len();
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
             self.visited = snapshot.touched.union(&dirty).count();
         }
-        for name in &dirty {
-            let price = self.prices.get_mut(name).ok_or("orphan forecast timer")?;
-            let mut output = Block::default();
+        let dirty_names: Vec<Name> = dirty.into_iter().collect();
+        let state = super::LawState {
+            paths: &head.paths,
+            agreements: &head.agreement,
+            units: &head.units,
+            incompatible: &head.incompatible,
+            risk: head.risk,
+        };
+        type EvaluatedRow = (Option<Calibrated>, Option<i64>, Block);
+        let eval_slice = |slice: &[Name]| -> Result<Vec<EvaluatedRow>, String> {
+            let local_market =
+                head.public
+                    .indexed_market(cut.view, &head.units, self.surfaces.clone());
+            let mut strata = BTreeMap::new();
+            let mut out = Vec::with_capacity(slice.len());
+            for name in slice {
+                let price = self.prices.get(name).ok_or("orphan forecast timer")?;
+                let mut output = Block::default();
+                let result = Head::law_inner(&state, &mut strata, &price.plan.fixing, &at);
+                let (calibrated, next) = match result {
+                    Ok(mut calibrated) => {
+                        let priced =
+                            price.price(name, &local_market, &mut calibrated, head, at_ms, &mut output);
+                        let next = next_time(head, price, &calibrated, at_ms);
+                        match priced {
+                            Ok(()) => (Some(calibrated), next),
+                            Err(why) => {
+                                output.refuse(why);
+                                (None, next)
+                            }
+                        }
+                    }
+                    Err(why) => {
+                        output.refuse(why);
+                        (None, upcoming(head, &price.series, at_ms))
+                    }
+                };
+                out.push((calibrated, next, output));
+            }
+            Ok(out)
+        };
+        let workers = match std::thread::available_parallelism() {
+            Ok(n) => n.get(),
+            Err(_) => 1,
+        };
+        // classified(measured_machine): parallelize dirty forecast evaluations when enough listings
+        // changed to amortize scoped worker dispatch.
+        let parallel_threshold = 32usize;
+        let evaluated_rows: Vec<(Option<Calibrated>, Option<i64>, Block)> =
+            if workers > 1 && dirty_names.len() >= parallel_threshold {
+                let chunk_size = dirty_names.len().div_ceil(workers);
+                let chunks: Vec<&[Name]> = dirty_names.chunks(chunk_size).collect();
+                let results: Vec<Result<Vec<_>, String>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunks[1..]
+                        .iter()
+                        .map(|&chunk| scope.spawn(move || eval_slice(chunk)))
+                        .collect();
+                    let first = eval_slice(chunks[0]);
+                    std::iter::once(first)
+                        .chain(handles.into_iter().map(|h| h.join().expect("forecast worker")))
+                        .collect()
+                });
+                let mut flat = Vec::with_capacity(dirty_names.len());
+                for chunk in results {
+                    flat.extend(chunk?);
+                }
+                flat
+            } else {
+                eval_slice(&dirty_names)?
+            };
+        for (name, (new_calibrated, new_next, output)) in
+            dirty_names.into_iter().zip(evaluated_rows)
+        {
+            let price = self.prices.get_mut(&name).ok_or("orphan forecast timer")?;
             if let Some(t) = price.next.take() {
                 self.timers.remove(&(t, name.clone()));
             }
-            let state = super::LawState {
-                paths: &head.paths,
-                agreements: &head.agreement,
-                units: &head.units,
-                incompatible: &head.incompatible,
-                risk: head.risk,
-            };
-            let result = Head::law_inner(&state, &mut strata, &price.plan.fixing, &at);
             let previous = price.calibrated.take();
-            price.calibrated = match result {
-                Ok(mut calibrated) => {
-                    let result =
-                        price.price(name, &market, &mut calibrated, head, at_ms, &mut output);
-                    price.next = next_time(head, price, &calibrated, at_ms);
-                    match result {
-                        Ok(()) => Some(calibrated),
-                        Err(why) => {
-                            output.refuse(why);
-                            None
-                        }
-                    }
-                }
-                Err(why) => {
-                    output.refuse(why);
-                    price.next = upcoming(head, &price.series, at_ms);
-                    None
-                }
-            };
+            price.calibrated = new_calibrated;
+            price.next = new_next;
             if let Some(t) = price.next {
                 self.timers.insert((t, name.clone()));
             }
@@ -430,7 +475,7 @@ impl State {
                 if let Some(old) = &previous {
                     let program = old.law.program.measurement();
                     stream.changed.insert(program.clone());
-                    unlink(&mut stream.programs, &program, name);
+                    unlink(&mut stream.programs, &program, &name);
                 }
                 if let Some(new) = &price.calibrated {
                     let program = new.law.program.measurement();

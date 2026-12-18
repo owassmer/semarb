@@ -10,7 +10,7 @@ use super::{
 use crate::outcome::{credal::OrderRef, menu::least_role_course, observation::ConditionalLaw, Due};
 use crate::outcome::world::WorldGrid;
 use exact::schema::Side;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Weak};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -104,14 +104,14 @@ pub(super) struct Family<'a> {
 
 pub(super) struct Rules<'a> {
     active: &'a LawBook<'a>,
-    coupled: &'a BTreeSet<Key>,
+    coupled: &'a HashSet<Key>,
     conditional: BTreeSet<&'a Key>,
 }
 
 impl Family<'_> {
     pub fn index<'a>(
         &'a self,
-        coupled: &'a BTreeSet<Key>,
+        coupled: &'a HashSet<Key>,
         budget: &Budget<'_>,
     ) -> Result<Rules<'a>, BuildError> {
         let mut conditional = BTreeSet::new();
@@ -256,7 +256,9 @@ pub(super) fn requirements(menu: &Menu, rules: &Rules<'_>) -> Option<Requirement
     if !menu.holdings.is_empty() || !menu.working.is_empty() {
         return None;
     }
-    if rules.coupled.contains(&claim.listing) || rules.conditional.contains(&claim.listing) {
+    if (!rules.coupled.is_empty() && rules.coupled.contains(&claim.listing))
+        || (!rules.conditional.is_empty() && rules.conditional.contains(&claim.listing))
+    {
         return None;
     }
     let row = rules.active.requirements(&claim.origin, &claim.listing);
@@ -513,7 +515,7 @@ mod tests {
         assert_eq!(first.columns.len(), 1);
         let rules = Rules {
             active: &base,
-            coupled: &BTreeSet::new(),
+            coupled: &HashSet::new(),
             conditional: BTreeSet::new(),
         };
         let required = requirements(&scoped.menus[0], &rules).unwrap();
@@ -544,7 +546,7 @@ mod tests {
             .unwrap();
         let rules = Rules {
             active: &base,
-            coupled: &BTreeSet::new(),
+            coupled: &HashSet::new(),
             conditional: BTreeSet::new(),
         };
         let scale = &joint.wealth_scale;

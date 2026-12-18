@@ -1333,20 +1333,20 @@ fn share_rate(pool: &Q, mine: &Q, others: &Q) -> Result<Q, String> {
     })
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct QuoteRate {
     id: Key,
-    program: Program,
+    program: std::sync::Arc<Program>,
     period: (Q, Q),
     rate: Q,
 }
 
 // A menu coordinate is only a lookup hint. Compare the actual quote, grid,
 // ladders, declaration and program period before borrowing any computation.
-#[cfg_attr(test, derive(PartialEq))]
 struct Scored {
     order: OrderRef,
     tick: PosQ,
+    cell: std::sync::Weak<view::market::Cell>,
     levels: std::sync::Arc<(view::Ladder, view::Ladder)>,
     rates: Vec<QuoteRate>,
     payout: Option<(Q, Q, Q)>,
@@ -1358,6 +1358,25 @@ struct Scored {
     winner_octave: Option<usize>,
     winner_programs: Vec<usize>,
     winner: Option<Horizon>,
+}
+
+#[cfg(test)]
+impl PartialEq for Scored {
+    fn eq(&self, other: &Self) -> bool {
+        self.order == other.order
+            && self.tick == other.tick
+            && self.levels == other.levels
+            && self.rates == other.rates
+            && self.payout == other.payout
+            && self.binding == other.binding
+            && self.reserve == other.reserve
+            && self.contact == other.contact
+            && self.lefts == other.lefts
+            && self.same_asset == other.same_asset
+            && self.winner_octave == other.winner_octave
+            && self.winner_programs == other.winner_programs
+            && self.winner == other.winner
+    }
 }
 
 // Keep a weak reference so edits via Arc::make_mut and allocator reuse
@@ -1535,7 +1554,7 @@ impl Scored {
 
 #[derive(Default)]
 struct Scoring {
-    scores: Vec<Scored>,
+    scores: Vec<std::sync::Arc<Scored>>,
     visited: usize,
     unchanged: usize,
     searches: usize,
@@ -2441,11 +2460,29 @@ impl Rewards {
             scores: std::cell::OnceCell<Q>,
         }
         struct Display<'a> {
+            cell: &'a std::sync::Arc<view::market::Cell>,
             book: &'a view::SocketBook,
             levels: std::cell::OnceCell<std::sync::Arc<(view::Ladder, view::Ladder)>>,
             walks: BTreeMap<Key, (PosQ, QuotedSide, QuotedSide)>,
         }
-        let jobs = index.jobs(self, scoped, admission);
+        // Pre-compute calendar payout release dates once per distinct `(period_end_ns, days)`
+        // instead of repeating `after_business_days` across ~28k quotes every cut.
+        let mut payout_days: BTreeMap<(super::credal::OrderedQ<Q>, u32), Q> = BTreeMap::new();
+        for program in self.programs.values() {
+            if let (Some(days), Some((_, period_end_ns, _))) =
+                (program.payout_business_days, program.window_at(now))
+            {
+                let key = (super::credal::OrderedQ(period_end_ns.clone()), days);
+                if let std::collections::btree_map::Entry::Vacant(slot) = payout_days.entry(key) {
+                    let release = super::joint::after_business_days(&period_end_ns, days)?
+                        .sub(now)
+                        .max(&Q::zero())
+                        .over(Sign::Pos, &per_second);
+                    slot.insert(release);
+                }
+            }
+        }
+        let jobs = index.jobs(self, scoped, admission).to_vec();
         type BatchOutcome = Result<(Vec<Law>, BTreeMap<String, u64>, Scoring), String>;
         let prior = &index.scores;
         let same_counts = index.counts.as_ref().is_some_and(|old|
@@ -2550,13 +2587,16 @@ impl Rewards {
                     let buy = leg.side == Side::Buy;
                     let display = displays.entry((&leg.origin, &leg.listing)).or_insert_with(|| {
                         let name = (leg.origin.clone(), leg.listing.clone());
-                        snapshot.index.cell(&name).and_then(|cell| cell.book.as_ref()).map(|book| Display {
-                            levels: std::cell::OnceCell::new(),
-                            book,
-                            walks: BTreeMap::new(),
+                        snapshot.index.cell(&name).and_then(|cell| {
+                            cell.book.as_ref().map(|book| Display {
+                                cell,
+                                levels: std::cell::OnceCell::new(),
+                                book,
+                                walks: BTreeMap::new(),
+                            })
                         })
                     });
-                    let Some(Display { book, walks, levels }) = display else {
+                    let Some(Display { cell, book, walks, levels }) = display else {
                         refuse("reward: a program's market shows no full book to walk");
                         continue;
                     };
@@ -2575,8 +2615,9 @@ impl Rewards {
                             rows.iter().find(|old| {
                                 old.order == order
                                     && old.tick == tick
-                                    && old.levels.0 == book.bids
-                                    && old.levels.1 == book.asks
+                                    && (old.cell.upgrade().is_some_and(|prior_cell| {
+                                        std::sync::Arc::ptr_eq(&prior_cell, cell)
+                                    }) || (old.levels.0 == book.bids && old.levels.1 == book.asks))
                             })
                         });
                     let levels = match previous {
@@ -2619,11 +2660,12 @@ impl Rewards {
                         };
                         any_active_program = true;
                         let period = (start, period_end_ns.clone());
-                        let saved = previous.and_then(|old| old.rates.iter()
-                            .find(|row| row.id == *id && row.program == *program && row.period == period));
-                        let rate = if let Some(row) = saved {
+                        let saved = previous.and_then(|old| old.rates.iter().find(|row| {
+                            row.id == *id && *row.program == *program && row.period == period
+                        }));
+                        let (rate, program_arc) = if let Some(row) = saved {
                             scoring.unchanged += 1;
-                            row.rate.clone()
+                            (row.rate.clone(), std::sync::Arc::clone(&row.program))
                         } else {
                             let side = |levels: &view::Ladder| QuotedSide {
                                 depth: walk_levels(program, levels.iter()),
@@ -2656,18 +2698,24 @@ impl Rewards {
                                 continue;
                             }
                             let pool = program.side_snapshot_at(now).over(Sign::Pos, &program.snapshot_seconds);
-                            share_rate(&pool, &mine, scores)?
+                            (share_rate(&pool, &mine, scores)?, std::sync::Arc::new(program.clone()))
                         };
                         scoring.visited += 1;
-                        rates.push(QuoteRate { id: id.clone(), program: program.clone(), period, rate: rate.clone() });
+                        rates.push(QuoteRate { id: id.clone(), program: program_arc, period, rate: rate.clone() });
                         let left = effective_end_ns.sub(now).over(Sign::Pos, &per_second);
                         let credited = match program.payout_business_days {
-                            Some(days) => Some(
-                                super::joint::after_business_days(&period_end_ns, days)?
-                                    .sub(now)
-                                    .max(&Q::zero())
-                                    .over(Sign::Pos, &per_second),
-                            ),
+                            Some(days) => {
+                                let key = (super::credal::OrderedQ(period_end_ns.clone()), days);
+                                match payout_days.get(&key) {
+                                    Some(release) => Some(release.clone()),
+                                    None => Some(
+                                        super::joint::after_business_days(&period_end_ns, days)?
+                                            .sub(now)
+                                            .max(&Q::zero())
+                                            .over(Sign::Pos, &per_second),
+                                    ),
+                                }
+                            }
                             None => None,
                         };
                         active.push((program, rate, left, credited));
@@ -2722,6 +2770,7 @@ impl Rewards {
                             });
                             (winner, old.winner_octave, old.winner_programs.clone())
                         });
+                    let retained_hit = retained.is_some();
                     let (best, winner_octave, winner_programs) = if let Some(retained) = retained {
                         scoring.retained += 1;
                         retained
@@ -2931,11 +2980,38 @@ impl Rewards {
                         };
                         (winner.rate.clone(), winner.seconds.clone(), amount)
                     });
-                    let lefts = active.into_iter().map(|(_, _, left, _)| left).collect();
-                    scoring.scores.push(Scored {
-                        order: order.clone(), tick, levels, rates, payout: payout.clone(),
-                        binding, reserve, contact, lefts, same_asset, winner_octave, winner_programs, winner: best.clone(),
-                    });
+                    // When the quote retained its exact prior winner and cell pointer, keep the
+                    // prior `Arc<Scored>` untouched (`prior.lefts >= new_lefts` remains valid for
+                    // future monotone retention checks, and release was already refreshed on `best`).
+                    if let Some(old) = previous.filter(|old| {
+                        retained_hit
+                            && changed_mask == 0
+                            && old.binding.0.ptr_eq(&binding.0)
+                            && old.binding.1 == binding.1
+                            && old.cell.upgrade().is_some_and(|prior_cell| {
+                                std::sync::Arc::ptr_eq(&prior_cell, cell)
+                            })
+                    }) {
+                        scoring.scores.push(std::sync::Arc::clone(old));
+                    } else {
+                        let lefts = active.into_iter().map(|(_, _, left, _)| left).collect();
+                        scoring.scores.push(std::sync::Arc::new(Scored {
+                            order: order.clone(),
+                            tick,
+                            cell: std::sync::Arc::downgrade(cell),
+                            levels,
+                            rates,
+                            payout: payout.clone(),
+                            binding,
+                            reserve,
+                            contact,
+                            lefts,
+                            same_asset,
+                            winner_octave,
+                            winner_programs,
+                            winner: best.clone(),
+                        }));
+                    }
                     let Some(best) = best else {
                         refuse("reward: at its bounded rate the period's end is short of the minimum payout");
                         continue;
@@ -2967,8 +3043,10 @@ impl Rewards {
         let results = pricing::ordered("rates", &jobs, score_batch);
         let mut laws = Vec::new();
         let mut refusals: BTreeMap<String, u64> = BTreeMap::new();
-        let mut next: std::collections::HashMap<String, std::collections::HashMap<Key, Vec<Scored>>> =
-            std::collections::HashMap::with_capacity(prior.len());
+        let mut next: std::collections::HashMap<
+            String,
+            std::collections::HashMap<Key, Vec<std::sync::Arc<Scored>>>,
+        > = std::collections::HashMap::with_capacity(prior.len());
         let mut visited = 0;
         let mut unchanged = 0;
         let mut searches = 0;

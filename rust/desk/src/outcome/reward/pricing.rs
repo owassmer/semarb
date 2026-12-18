@@ -12,13 +12,15 @@ pub(super) fn ordered<T: Sync, S: Default, U: Send + Sync>(
         Ok(n) => n.get(),
         Err(_) => 1,
     };
-    // classified(measured_machine): amortize scoped worker startup on small quote sets.
-    let parallel_threshold = 64usize;
-    if workers == 1 || jobs.len() < workers.max(parallel_threshold) {
+    // classified(measured_machine): batch jobs per worker task so large universes amortize
+    // per-batch accumulator and atomic index overhead while keeping work balanced across cores.
+    let batch_size = 64usize;
+    let chunks: Vec<&[T]> = jobs.chunks(batch_size).collect();
+    if workers == 1 || chunks.len() <= 1 {
         return vec![price(jobs, &mut S::default())];
     }
     let next = AtomicUsize::new(0);
-    let out: Vec<_> = jobs.iter().map(|_| OnceLock::new()).collect();
+    let out: Vec<_> = chunks.iter().map(|_| OnceLock::new()).collect();
     let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
     let worker = || {
         let mut scratch = S::default();
@@ -26,12 +28,12 @@ pub(super) fn ordered<T: Sync, S: Default, U: Send + Sync>(
         let mut slowest = std::time::Duration::ZERO;
         loop {
             let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some(job) = jobs.get(index) else { break };
+            let Some(chunk) = chunks.get(index) else { break };
             let start = profile.then(std::time::Instant::now);
-            let result = price(std::slice::from_ref(job), &mut scratch);
+            let result = price(chunk, &mut scratch);
             assert!(out[index].set(result).is_ok());
             if let Some(start) = start {
-                visits += 1;
+                visits += chunk.len();
                 slowest = slowest.max(start.elapsed());
             }
         }

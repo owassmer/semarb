@@ -79,6 +79,9 @@ pub(super) trait Reads {
         priced: bool,
         prior: &depth::ColdKey,
     ) -> Option<Option<(u64, u64, u64)>>;
+    /// Fast displayed-ladder match check used when `rtt_ns(origin)` is `None` (so `floors_of`
+    /// is guaranteed `None` without resolving streams or depletion clocks).
+    fn cold_levels_match(&self, origin: &str, listing: &Key, prior: &depth::ColdKey) -> bool;
     /// Measured median round-trip latency for `origin` (used for sequential parent delay).
     fn rtt_ns(&self, origin: &str) -> Option<u64>;
     /// The print flow's contact rate for a resting leg at `at`.
@@ -149,15 +152,22 @@ impl Reads for LiveReads<'_> {
         if !prior.levels_match(levels) {
             return None;
         }
+        let Some(rtt) = self.routes.measured(origin) else {
+            return Some(None);
+        };
         let (span, triggered) = self.fills.activity.span_and_triggered(&name, streams, self.books, now);
         Some(depth::floors_of(
             span,
             triggered,
             self.books.observed(&name),
-            self.routes.measured(origin),
+            Some(rtt),
             now,
             priced,
         ))
+    }
+    fn cold_levels_match(&self, origin: &str, listing: &Key, prior: &depth::ColdKey) -> bool {
+        let name = (origin.to_owned(), listing.clone());
+        prior.levels_match(self.books.displayed(&name))
     }
     fn rtt_ns(&self, origin: &str) -> Option<u64> {
         self.routes.measured(origin)
@@ -588,12 +598,15 @@ impl Reads for FillEvidence {
                 if !prior.levels_match(entry.book.levels.as_ref()) {
                     return false;
                 }
+                let Some(rtt) = self.routes.measured(origin) else {
+                    return prior.floors_match(None);
+                };
                 let (span, triggered, observed_ns) = self.resolve_cold(origin, entry, streams, now);
                 let floors = depth::floors_of(
                     span,
                     triggered,
                     observed_ns,
-                    self.routes.measured(origin),
+                    Some(rtt),
                     now,
                     priced,
                 );
@@ -616,17 +629,26 @@ impl Reads for FillEvidence {
                 if !prior.levels_match(entry.book.levels.as_ref()) {
                     return None;
                 }
+                let Some(rtt) = self.routes.measured(origin) else {
+                    return Some(None);
+                };
                 let (span, triggered, observed_ns) = self.resolve_cold(origin, entry, streams, now);
                 Some(depth::floors_of(
                     span,
                     triggered,
                     observed_ns,
-                    self.routes.measured(origin),
+                    Some(rtt),
                     now,
                     priced,
                 ))
             }
             None => prior.levels_match(None).then_some(None),
+        }
+    }
+    fn cold_levels_match(&self, origin: &str, listing: &Key, prior: &depth::ColdKey) -> bool {
+        match self.entry(origin, listing) {
+            Some(entry) => prior.levels_match(entry.book.levels.as_ref()),
+            None => prior.levels_match(None),
         }
     }
     fn rtt_ns(&self, origin: &str) -> Option<u64> {

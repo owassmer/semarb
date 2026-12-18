@@ -1,13 +1,14 @@
 //! Coordinates for world, combination and settlement laws. A repeated
 //! listing also couples its scopes for adverse screening. Position edits
 //! change both consumers together, including when a duplicate disappears.
-use super::{Arc, BTreeMap, BTreeSet, Budget, BuildError, Key, Menu, WorldDomain};
+use super::{Arc, BTreeSet, Budget, BuildError, Key, Menu, WorldDomain};
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 #[derive(Clone, Default)]
 pub(super) struct Index {
-    pub positions: BTreeMap<Key, Vec<(usize, usize)>>,
-    pub coupled: BTreeSet<Key>,
+    pub positions: HashMap<Key, Vec<(usize, usize)>>,
+    pub coupled: HashSet<Key>,
 }
 
 #[derive(Default)]
@@ -44,6 +45,48 @@ impl History {
         budget: &Budget<'_>,
     ) -> Result<(Arc<Index>, BTreeSet<usize>), BuildError> {
         let mut held = BTreeSet::new();
+        // If a scope insertion/deletion shifted most of the tail (e.g. `210,251 -> 209,960`),
+        // rebuild the flat HashMap in one linear pass instead of cloning + removing/reinserting
+        // 200k entries one by one.
+        // classified(measured_machine): switch from per-slot incremental removal/insertion to a
+        // linear HashMap rebuild when a scope insertion/deletion shifts thousands of slots at once.
+        let shift_rebuild_threshold = 4096usize;
+        let mut mismatches = 0usize;
+        let sample_end = self.domains.len().min(menus.len());
+        let mut s_check = 0usize;
+        while s_check < sample_end {
+            if !Arc::ptr_eq(&self.domains[s_check], &menus[s_check].domain) {
+                mismatches += 1;
+                if mismatches > shift_rebuild_threshold {
+                    break;
+                }
+            }
+            s_check += 1;
+        }
+        if mismatches > shift_rebuild_threshold {
+            let mut positions: HashMap<Key, Vec<(usize, usize)>> =
+                HashMap::with_capacity(menus.len());
+            let mut coupled: HashSet<Key> = HashSet::new();
+            let mut domains = Vec::with_capacity(menus.len());
+            for (s, menu) in menus.iter().enumerate() {
+                budget.check()?;
+                if !menu.holdings.is_empty() {
+                    held.insert(s);
+                }
+                let domain = &menu.domain;
+                for (i, claim) in domain.claims.iter().enumerate() {
+                    let locations = positions.entry(claim.listing.clone()).or_default();
+                    locations.push((s, i));
+                    if locations.len() == 2 {
+                        coupled.insert(claim.listing.clone());
+                    }
+                }
+                domains.push(domain.clone());
+            }
+            self.domains = domains;
+            self.index = Arc::new(Index { positions, coupled });
+            return Ok((self.index.clone(), held));
+        }
         // Finish each individual replacement before observing interruption.
         // The next cut can resume from any such coherent prefix.
         while self.domains.len() > menus.len() {

@@ -138,12 +138,12 @@ impl<'a> Inputs<'a> {
             }
             if let Some(assets) = anchors.assets.get(&book.key) {
                 rewards.assets.push((position, assets.clone()));
-            }
-            if !anchors.quotes.is_empty() {
-                for buy in [true, false] {
-                    let key = (book.origin.clone(), book.key.clone(), buy);
-                    if let Some(quotes) = anchors.quotes.get(&key) {
-                        rewards.quotes.push((position, buy, quotes.clone()));
+                if !anchors.quotes.is_empty() {
+                    for buy in [true, false] {
+                        let key = (book.origin.clone(), book.key.clone(), buy);
+                        if let Some(quotes) = anchors.quotes.get(&key) {
+                            rewards.quotes.push((position, buy, quotes.clone()));
+                        }
                     }
                 }
             }

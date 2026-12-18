@@ -13,9 +13,62 @@ use std::{
 type Name = (String, Key);
 type Counts = BTreeMap<String, u64>;
 
+pub(super) const REFUSAL_COLD_MISSING: &str = "fill law: cold IOC missing latency or depletion rate";
+pub(super) const REFUSAL_ZERO_FLOOR: &str = "fill law: measured whole-fill floor is zero";
+pub(super) const REFUSAL_NO_CONTACT: &str = "fill law: no contact evidence for resting order";
+
+#[derive(Default)]
+pub(super) struct RefusalTotals {
+    fast: [u64; 3],
+    other: Counts,
+}
+
+impl RefusalTotals {
+    pub(super) fn into_map(mut self) -> Counts {
+        for (idx, reason) in [REFUSAL_COLD_MISSING, REFUSAL_ZERO_FLOOR, REFUSAL_NO_CONTACT]
+            .into_iter()
+            .enumerate()
+        {
+            if self.fast[idx] != 0 {
+                *self.other.entry(reason.to_owned()).or_default() += self.fast[idx];
+            }
+        }
+        self.other
+    }
+}
+
+fn split_refusals(refusals: &Counts) -> ([u64; 3], Counts) {
+    let mut fast = [0u64; 3];
+    let mut other = Counts::new();
+    for (reason, &count) in refusals {
+        if reason == REFUSAL_COLD_MISSING {
+            fast[0] += count;
+        } else if reason == REFUSAL_ZERO_FLOOR {
+            fast[1] += count;
+        } else if reason == REFUSAL_NO_CONTACT {
+            fast[2] += count;
+        } else {
+            other.insert(reason.clone(), count);
+        }
+    }
+    (fast, other)
+}
+
 pub(super) struct Segment {
     pub laws: FillBlock,
-    pub refusals: Arc<Counts>,
+    fast_refusals: [u64; 3],
+    other_refusals: Arc<Counts>,
+}
+
+impl Segment {
+    pub(super) fn new(laws: FillBlock, refusals: Counts) -> Arc<Self> {
+        let (fast_refusals, other) = split_refusals(&refusals);
+        Arc::new(Self {
+            laws,
+            fast_refusals,
+            other_refusals: Arc::new(other),
+        })
+    }
 }
 
 pub(super) fn cold_segment(
@@ -23,34 +76,34 @@ pub(super) fn cold_segment(
     floors: Option<(u64, u64, u64)>,
 ) -> Arc<Segment> {
     let count = u64::try_from(template.orders_len()).expect("cold order count fits u64");
+    let (mut fast_refusals, other) = split_refusals(template.static_refusals());
+    let other_refusals = Arc::new(other);
     match floors {
         Some((lo, fav, unfav)) if lo > 0 && count > 0 => Arc::new(Segment {
             laws: FillBlock::cold(Arc::clone(template), (lo, fav, unfav)),
-            refusals: Arc::clone(template.static_refusals()),
+            fast_refusals,
+            other_refusals,
         }),
         Some(_) if count > 0 => {
-            let mut refusals = (**template.static_refusals()).clone();
-            *refusals
-                .entry("fill law: measured whole-fill floor is zero".into())
-                .or_default() += count;
+            fast_refusals[1] += count;
             Arc::new(Segment {
                 laws: FillBlock::new(Vec::new()),
-                refusals: Arc::new(refusals),
+                fast_refusals,
+                other_refusals,
             })
         }
         None if count > 0 => {
-            let mut refusals = (**template.static_refusals()).clone();
-            *refusals
-                .entry("fill law: cold IOC missing latency or depletion rate".into())
-                .or_default() += count;
+            fast_refusals[0] += count;
             Arc::new(Segment {
                 laws: FillBlock::new(Vec::new()),
-                refusals: Arc::new(refusals),
+                fast_refusals,
+                other_refusals,
             })
         }
         Some(_) | None => Arc::new(Segment {
             laws: FillBlock::new(Vec::new()),
-            refusals: Arc::clone(template.static_refusals()),
+            fast_refusals,
+            other_refusals,
         }),
     }
 }
@@ -159,12 +212,17 @@ impl FillLaws {
             .flat_map(|(_, segment)| segment.laws.rows().iter())
     }
 
-    pub(super) fn push(&mut self, segment: &Arc<Segment>, totals: &mut Counts) {
-        for (reason, &count) in segment.refusals.iter() {
-            if let Some(total) = totals.get_mut(reason) {
-                *total += count;
-            } else {
-                totals.insert(reason.clone(), count);
+    pub(super) fn push(&mut self, segment: &Arc<Segment>, totals: &mut RefusalTotals) {
+        totals.fast[0] += segment.fast_refusals[0];
+        totals.fast[1] += segment.fast_refusals[1];
+        totals.fast[2] += segment.fast_refusals[2];
+        if !segment.other_refusals.is_empty() {
+            for (reason, &count) in segment.other_refusals.iter() {
+                if let Some(total) = totals.other.get_mut(reason) {
+                    *total += count;
+                } else {
+                    totals.other.insert(reason.clone(), count);
+                }
             }
         }
         if segment.laws.is_empty() {
@@ -331,12 +389,7 @@ mod tests {
             order: Box::new(order.clone()),
             upper: Q::one(),
         };
-        let group = |rows| {
-            Arc::new(Segment {
-                laws: FillBlock::new(rows),
-                refusals: Arc::new(Counts::new()),
-            })
-        };
+        let group = |rows| Segment::new(FillBlock::new(rows), Counts::new());
         let a = group(vec![contact(&order)]);
         let b = group(vec![contact(&other)]);
         let pair = group(vec![contact(&order), contact(&other)]);
@@ -344,7 +397,7 @@ mod tests {
         let mut publish = |blocks: &[&Arc<Segment>]| {
             let mut output = FillLaws::start(&mut index);
             for block in blocks {
-                output.push(block, &mut Counts::new());
+                output.push(block, &mut RefusalTotals::default());
             }
             output.publish(&mut index);
             output
