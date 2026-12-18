@@ -848,6 +848,371 @@ struct LiftCtx<'a> {
     full_upper: &'a Q,
 }
 
+/// Exact `[delta_min, delta_max]` range of component `k`'s cash increment
+/// `Δ_k(ω_k, f_k) = W_k(units; ω_k, f_k) - W_k(hold; ω_k, f_k)` over all admissible
+/// worlds and fill subsets of `domain`.
+fn component_delta_range(domain: &FactoredDomain, units: &[Q], hold: &[Q]) -> (Q, Q) {
+    let mut total_min = Q::zero();
+    let mut total_max = Q::zero();
+    for scope in &domain.scopes {
+        if scope.worlds == 0 {
+            continue;
+        }
+        let mut scope_min: Option<Q> = None;
+        let mut scope_max: Option<Q> = None;
+        for w in 0..scope.worlds {
+            let mut w_min = Q::zero();
+            let mut w_max = Q::zero();
+            for leg in &scope.legs {
+                let dx = units[leg.column].sub(&hold[leg.column]);
+                if dx.is_zero() {
+                    continue;
+                }
+                let contrib = leg.cash[w].mul(&dx);
+                if contrib.is_negative() {
+                    w_min = w_min.add(&contrib);
+                } else if contrib.is_positive() {
+                    w_max = w_max.add(&contrib);
+                }
+            }
+            scope_min = Some(match scope_min {
+                Some(prev) => prev.min(&w_min),
+                None => w_min,
+            });
+            scope_max = Some(match scope_max {
+                Some(prev) => prev.max(&w_max),
+                None => w_max,
+            });
+        }
+        if let Some(m) = scope_min {
+            total_min = total_min.add(&m);
+        }
+        if let Some(m) = scope_max {
+            total_max = total_max.add(&m);
+        }
+    }
+    (total_min, total_max)
+}
+
+/// Construct the 2-world bracketed domain `D_br` for component `part`:
+/// adds one unconstrained 2-world scope with `base = [0, other_hi - other_lo]` so
+/// `#![no_std] exact::factored::same_law_lower(&D_br, units, hold, dual)` evaluates
+/// `min_{B in {other_lo, other_hi}} log((W_k(x_k) + B) / (W_k(h_k) + B))` pointwise inside
+/// `E_{P_k}[·]`, discharging the exact hypothesis of Lean 4's
+/// `SemArb.FactorCertificates.telescoping_additive_log_growth` with zero edits to `rust/exact`.
+fn bracketed_component_domain(part: &Part, other_lo: &Q, other_hi: &Q) -> FactoredDomain {
+    let sub = &part.sub.domain;
+    let mut scopes = sub.scopes.clone();
+    let spread = other_hi.sub(other_lo);
+    if spread.is_positive() {
+        scopes.push(FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(), spread],
+            continuation: vec![Q::zero(), Q::zero()],
+            legs: Vec::new(),
+            terms: Vec::new(),
+        });
+    }
+    FactoredDomain {
+        free_wealth: other_lo.clone(),
+        columns: sub.columns,
+        bounds: sub.bounds.clone(),
+        scopes,
+        atoms: sub.atoms.clone(),
+    }
+}
+
+/// Refine a sorted secant breakpoint grid once by inserting the midpoint of every interval
+/// (`CONSTITUTION.md §V.3` refinement-on-failure).
+fn refine_breakpoints(knots: &[Q], floor_grid: &impl Fn(&Q) -> Q) -> Vec<Q> {
+    let two = Q::from_u64(2);
+    let mut out = Vec::with_capacity(knots.len() * 2);
+    for pair in knots.windows(2) {
+        out.push(pair[0].clone());
+        if let Ok(mid) = q_div(&pair[0].add(&pair[1]), &two) {
+            let snapped = floor_grid(&mid);
+            if q_lt(&pair[0], &snapped) && q_lt(&snapped, &pair[1]) {
+                out.push(snapped);
+            }
+        }
+    }
+    if let Some(last) = knots.last() {
+        out.push(last.clone());
+    }
+    out.sort_by(crate::qmath::q_cmp);
+    out.dedup();
+    out
+}
+
+/// Compositional additive certification for disjoint Milestone B winners backed by machine-checked
+/// `SemArb.FactorCertificates.telescoping_additive_log_growth` (zero runtime `couple_parts`
+/// Cartesian law products; zero cross-component independence assumption; falls back cleanly to
+/// `certify_lifted` / `solve_master` whenever joint search or tighter gap closure is needed).
+fn certify_compositional(
+    ctx: &LiftCtx<'_>,
+    active_parts: &[bool],
+) -> Result<Option<(WorstCase, Allocation)>> {
+    let p = ctx.problem;
+    let d = &p.domain;
+    let hold = ctx.hold;
+    let terms = ctx.terms;
+    let parts = ctx.parts;
+    let solved = ctx.solved;
+    let full_upper = ctx.full_upper;
+
+    let mut units = hold.to_vec();
+    let mut prices = vec![Q::zero(); p.portfolio_b.len()];
+    let mut dual_rows = vec![Q::zero(); d.bounds.len()];
+    let mut rounds = 0usize;
+    let mut generated = 0usize;
+
+    for (k, (part, (_, alloc))) in parts.iter().zip(solved).enumerate() {
+        rounds += alloc.rounds;
+        generated += alloc.generated;
+        if active_parts[k] {
+            for (&orig, val) in part.columns.old.iter().zip(&alloc.units) {
+                units[orig] = val.clone();
+            }
+            for (&orig, price) in part.resources.old.iter().zip(&alloc.prices) {
+                prices[orig] = price.clone();
+            }
+        }
+    }
+    if units == hold {
+        return Ok(None);
+    }
+
+    let primal = hold_point(p, &units)?;
+    if verdict_to_result(check_sparse_primal(&p.portfolio_a, &p.portfolio_b, &primal)).is_err() {
+        return Ok(None);
+    }
+    let (x_low, x_high) = wealth_range(d, &units);
+    if !x_low.is_positive() {
+        return Ok(None);
+    }
+    let (h_low, h_high) = wealth_range(d, hold);
+    if !h_low.is_positive() {
+        return Ok(None);
+    }
+
+    // classified(measured_machine): 2^-40 shared dyadic grid for compositional dual coordinates
+    const COMP_GRID_BITS: u32 = 40;
+    let grid = super::super::two_to(COMP_GRID_BITS);
+    let floor_grid = |v: &Q| crate::qmath::q_floor_on_grid(v, &grid);
+    let ceil_grid = |v: &Q| crate::qmath::q_floor_on_grid(&v.neg(), &grid).neg();
+    let two = Q::from_u64(2);
+
+    let mut run_lo = h_low.clone();
+    let mut run_hi = h_high.clone();
+    let mut total_gain = Q::zero();
+
+    for (k, (part, (_, alloc))) in parts.iter().zip(solved).enumerate() {
+        if !active_parts[k] {
+            continue;
+        }
+        check_deadline()?;
+        let (delta_min, delta_max) = component_delta_range(&part.sub.domain, &alloc.units, &part.hold);
+        let next_lo = run_lo.add(&delta_min);
+        let next_hi = run_hi.add(&delta_max);
+        if !next_lo.is_positive() {
+            return Ok(None);
+        }
+        let other_lo = run_lo.sub(&part.hold_low);
+        let other_hi = run_hi.sub(&part.hold_high);
+        if q_lt(&other_hi, &other_lo) {
+            return Ok(None);
+        }
+        let bracketed = bracketed_component_domain(part, &other_lo, &other_hi);
+        let (bx_lo, bx_hi) = wealth_range(&bracketed, &alloc.units);
+        let (bh_lo, bh_hi) = wealth_range(&bracketed, &part.hold);
+        if !bx_lo.is_positive() || !bh_lo.is_positive() {
+            return Ok(None);
+        }
+        let raw_lo = bx_lo.min(&bh_lo);
+        let raw_hi = bx_hi.max(&bh_hi);
+        let lo_floor = floor_grid(&raw_lo);
+        let lo = if lo_floor.is_positive() { lo_floor } else { raw_lo };
+        let hi_raw = if lo == raw_hi { lo.add(&lo) } else { raw_hi };
+        let hi = ceil_grid(&hi_raw);
+        let mut knots = vec![lo.clone(), hi.clone()];
+        let mid = q_div(&lo.add(&hi), &two)?;
+        for knot in [mid, bx_lo, bx_hi, bh_lo, bh_hi]
+            .into_iter()
+            .chain(alloc.worst.dual.breakpoints.iter().cloned())
+        {
+            let snapped = floor_grid(&knot);
+            if q_lt(&lo, &snapped) && q_lt(&snapped, &hi) {
+                knots.push(snapped);
+            }
+        }
+        knots.sort_by(crate::qmath::q_cmp);
+        knots.dedup();
+
+        let eval_part = |rows: &[Q], bp: &[Q]| -> Result<Q> {
+            let dual = FactoredDual {
+                normalization: Q::zero(),
+                rows: rows.to_vec(),
+                breakpoints: bp.to_vec(),
+                log_terms: terms,
+            };
+            let mesh = verdict_to_result(same_law_lower(&bracketed, &alloc.units, &part.hold, &dual))?;
+            if mesh.is_positive() {
+                Ok(mesh)
+            } else {
+                let ep = direction::endpoint_floor(&bracketed, &alloc.units, &part.hold, rows)?;
+                Ok(mesh.max(&ep))
+            }
+        };
+
+        let base_rows: Vec<Q> = alloc
+            .worst
+            .dual
+            .rows
+            .iter()
+            .map(|r| if r.is_zero() { Q::zero() } else { floor_grid(r) })
+            .collect();
+        let mut best_rows = base_rows;
+        let mut best_gain = eval_part(&best_rows, &knots)?;
+
+        // §V.3 refinement-on-failure: when widened combined wealth `[run_lo, run_hi]` weakens the
+        // component's original secant prices, try `part_hi / hi` attenuation, uniform scalings,
+        // and one midpoint grid refinement — every candidate verified strictly by `#![no_std]`
+        // `exact::factored::same_law_lower`.
+        if !best_gain.is_positive() {
+            let mut candidates: Vec<Vec<Q>> = Vec::with_capacity(4);
+            if let Some(part_hi) = alloc.worst.dual.breakpoints.last() {
+                if part_hi.is_positive() {
+                    let mut by_hi = Vec::with_capacity(alloc.worst.dual.rows.len());
+                    for row_price in &alloc.worst.dual.rows {
+                        if row_price.is_zero() {
+                            by_hi.push(Q::zero());
+                        } else {
+                            by_hi.push(floor_grid(&q_div(&row_price.mul(part_hi), &hi)?));
+                        }
+                    }
+                    candidates.push(by_hi);
+                }
+            }
+            for (num, den) in [(3u64, 4u64), (1, 2), (1, 4)] {
+                let num_q = Q::from_u64(num);
+                let den_q = Q::from_u64(den);
+                let scaled = best_rows
+                    .iter()
+                    .map(|r| {
+                        if r.is_zero() {
+                            Ok(Q::zero())
+                        } else {
+                            Ok(floor_grid(&q_div(&r.mul(&num_q), &den_q)?))
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                candidates.push(scaled);
+            }
+            let refined_knots = refine_breakpoints(&knots, &floor_grid);
+            for cand in candidates {
+                let g = eval_part(&cand, &knots)?;
+                if q_lt(&best_gain, &g) {
+                    best_gain = g;
+                    best_rows = cand.clone();
+                    if best_gain.is_positive() {
+                        break;
+                    }
+                }
+                let g_ref = eval_part(&cand, &refined_knots)?;
+                if q_lt(&best_gain, &g_ref) {
+                    best_gain = g_ref;
+                    best_rows = cand;
+                    if best_gain.is_positive() {
+                        break;
+                    }
+                }
+            }
+            if !best_gain.is_positive() {
+                let g_ref = eval_part(&best_rows, &refined_knots)?;
+                if q_lt(&best_gain, &g_ref) {
+                    best_gain = g_ref;
+                }
+            }
+        }
+        if !best_gain.is_positive() {
+            return Ok(None);
+        }
+        total_gain = total_gain.add(&best_gain);
+        for (&orig, row_price) in part.rows.old.iter().zip(&best_rows) {
+            dual_rows[orig] = row_price.clone();
+        }
+        run_lo = next_lo;
+        run_hi = next_hi;
+    }
+
+    if !total_gain.is_positive() || q_lt(full_upper, &total_gain) {
+        return Ok(None);
+    }
+
+    let Opt::Some { value: h_low_log } = exact::logarithm::log_interval(&h_low, terms) else {
+        return Ok(None);
+    };
+    let Opt::Some { value: h_high_log } = exact::logarithm::log_interval(&h_high, terms) else {
+        return Ok(None);
+    };
+    let Opt::Some { value: x_high_log } = exact::logarithm::log_interval(&x_high, terms) else {
+        return Ok(None);
+    };
+    let chosen_lower = h_low_log.lower.add(&total_gain);
+    let chosen_upper = h_high_log.upper.add(full_upper).min(&x_high_log.upper);
+    if q_lt(&chosen_upper, &chosen_lower) {
+        return Ok(None);
+    }
+
+    let x_end = if x_low == x_high { x_low.add(&x_low) } else { x_high.clone() };
+    let h_end = if h_low == h_high { h_low.add(&h_low) } else { h_high.clone() };
+    let worst = WorstCase {
+        lower: exact::factored::CheckedFactored {
+            lower: chosen_lower,
+            wealth_min: x_low.clone(),
+            wealth_max: x_high,
+        },
+        upper: chosen_upper,
+        dual: FactoredDual {
+            normalization: Q::zero(),
+            rows: dual_rows,
+            breakpoints: vec![x_low, x_end],
+            log_terms: terms,
+        },
+        support: Vec::new(),
+        law: Vec::new(),
+    };
+    let incumbent = WorstCase {
+        lower: exact::factored::CheckedFactored {
+            lower: h_low_log.lower,
+            wealth_min: h_low.clone(),
+            wealth_max: h_high,
+        },
+        upper: h_high_log.upper,
+        dual: FactoredDual {
+            normalization: Q::zero(),
+            rows: vec![Q::zero(); d.bounds.len()],
+            breakpoints: vec![h_low, h_end],
+            log_terms: terms,
+        },
+        support: Vec::new(),
+        law: Vec::new(),
+    };
+
+    Ok(Some((
+        incumbent,
+        Allocation {
+            units,
+            worst,
+            gain: total_gain,
+            upper: full_upper.clone(),
+            prices,
+            rounds,
+            generated,
+        },
+    )))
+}
+
 /// Certify candidate `units` (built from a subset of winning disjoint components) directly on the
 /// full original `FactoredProblem` through the `#![no_std]` exact kernel.
 fn certify_lifted(
@@ -1204,6 +1569,22 @@ pub(super) fn solve_partitioned(
         for &k in &winners {
             active_all[k] = true;
         }
+        // Compositional additive certification (Lean 4 `telescoping_additive_log_growth`):
+        // certifies all disjoint Milestone B winners in O(sum |S_k|) without runtime `couple_parts`
+        // Cartesian products, falling back to `certify_lifted` / `solve_master` if needed.
+        if goal == Goal::Publish {
+            if let Some((inc, alloc)) = certify_compositional(&lift_ctx, &active_all)? {
+                if profile {
+                    eprintln!(
+                        "components_profile parts={} winners={} solve_s={t_solve:.3} upper_s={t_upper:.3} lift_s={:.3} outcome=compositional_all",
+                        parts.len(),
+                        winners.len(),
+                        t_lift_start.elapsed().as_secs_f64()
+                    );
+                }
+                return Ok((inc, alloc));
+            }
+        }
         if let Some((inc, alloc)) = certify_lifted(&lift_ctx, &active_all)? {
             if goal == Goal::Publish || !q_lt(tolerance, &alloc.upper.sub(&alloc.gain)) {
                 if profile {
@@ -1233,6 +1614,17 @@ pub(super) fn solve_partitioned(
             for k in ranked {
                 let mut single = vec![false; parts.len()];
                 single[k] = true;
+                if let Some((inc, alloc)) = certify_compositional(&lift_ctx, &single)? {
+                    if profile {
+                        eprintln!(
+                            "components_profile parts={} winners={} solve_s={t_solve:.3} upper_s={t_upper:.3} lift_s={:.3} outcome=compositional_single",
+                            parts.len(),
+                            winners.len(),
+                            t_lift_start.elapsed().as_secs_f64()
+                        );
+                    }
+                    return Ok((inc, alloc));
+                }
                 if let Some((inc, alloc)) = certify_lifted(&lift_ctx, &single)? {
                     if profile {
                         eprintln!(
@@ -1569,5 +1961,192 @@ mod tests {
             !q_lt(&bound, &primal_val),
             "dyadic rounded upper bound must stay strictly >= any feasible primal objective"
         );
+    }
+
+    #[test]
+    fn compositional_additive_certificate_sound_under_adversarial_correlation_and_stochastic_hold() {
+        // 1. Positive + Adversarial correlation soundness:
+        //    Three disjoint venues/pools (each winning with P >= 3/4, payoff +1 vs -1/2).
+        //    `certify_compositional` certifies all 3 jointly with ZERO `couple_parts` Cartesian
+        //    products (`support.is_empty()`), computes a valid `cash_difference_floor`, AND its
+        //    certified `gain` stays <= true E_P[log(W(x)/W(h))] under BOTH 100% comonotonic
+        //    (perfectly positively correlated) AND 100% anti-correlated joint laws!
+        let mut scopes = Vec::new();
+        let mut coeffs = Vec::new();
+        let mut bounds = Vec::new();
+        for k in 0..3usize {
+            scopes.push(FactoredScope {
+                worlds: 2,
+                base: vec![Q::zero(), Q::zero()],
+                continuation: vec![Q::zero(), Q::zero()],
+                legs: vec![FactoredLeg {
+                    column: k,
+                    cash: vec![Q::one(), q(-1, 2)],
+                }],
+                terms: vec![FactoredTerm {
+                    world: 0,
+                    row: k,
+                    legs: vec![0],
+                    coefficient: Q::one(),
+                }],
+            });
+            bounds.push(q(3, 4));
+            coeffs.push(SparseCoefficient {
+                row: k,
+                column: k,
+                value: Q::one(),
+            });
+            coeffs.push(SparseCoefficient {
+                row: k,
+                column: 3 + k,
+                value: Q::one(),
+            });
+        }
+        let p = FactoredProblem {
+            domain: FactoredDomain {
+                free_wealth: Q::from_u64(10),
+                columns: 3,
+                bounds,
+                scopes,
+                atoms: Vec::new(),
+            }
+            .into(),
+            portfolio_a: SparseMatrix {
+                rows: 3,
+                columns: 6,
+                coefficients: coeffs,
+            }
+            .into(),
+            portfolio_b: vec![Q::from_u64(2), Q::from_u64(2), Q::from_u64(2)].into(),
+        };
+        let hold = vec![Q::zero(); 3];
+        let upper = vec![Q::from_u64(2); 3];
+        let (inc, alloc) =
+            solve_partitioned(&p, &hold, &upper, &q(1, 100), 12, Goal::Publish).unwrap();
+        assert!(alloc.gain.is_positive());
+        assert!(alloc.units.iter().all(Q::is_positive));
+        assert!(
+            alloc.worst.support.is_empty() && inc.support.is_empty(),
+            "compositional certification must bypass runtime couple_parts Cartesian products"
+        );
+        assert!(!q_lt(&alloc.upper, &alloc.gain));
+        let cash_floor = cash_difference_floor(&p.domain, &alloc.units, &hold, &alloc.worst)
+            .expect("cash_difference_floor must work on compositional WorstCase");
+        assert!(cash_floor.is_positive());
+
+        // Check adversarial joint laws:
+        // (a) Perfect positive correlation: P(0,0,0)=3/4, P(1,1,1)=1/4.
+        let mut w_all_win = Q::from_u64(10);
+        let mut w_all_lose = Q::from_u64(10);
+        for u in &alloc.units {
+            w_all_win = w_all_win.add(u);
+            w_all_lose = w_all_lose.sub(&u.mul(&q(1, 2)));
+        }
+        let ratio_win = q_div(&w_all_win, &Q::from_u64(10)).unwrap();
+        let ratio_lose = q_div(&w_all_lose, &Q::from_u64(10)).unwrap();
+        let Opt::Some { value: log_win } = exact::logarithm::log_interval(&ratio_win, 16) else {
+            panic!("log win");
+        };
+        let Opt::Some { value: log_lose } = exact::logarithm::log_interval(&ratio_lose, 16) else {
+            panic!("log lose");
+        };
+        let e_pos_corr_upper = q(3, 4).mul(&log_win.upper).add(&q(1, 4).mul(&log_lose.upper));
+        assert!(
+            !q_lt(&e_pos_corr_upper, &alloc.gain),
+            "compositional gain must never exceed true expected log growth under 100% positive correlation"
+        );
+
+        // (b) Maximal negative correlation (disjoint losses):
+        //     P(1,0,0)=1/4, P(0,1,0)=1/4, P(0,0,1)=1/4, P(0,0,0)=1/4.
+        let mut e_neg_corr_upper = q(1, 4).mul(&log_win.upper);
+        for lose_idx in 0..3 {
+            let mut w = Q::from_u64(10);
+            for (k, u) in alloc.units.iter().enumerate() {
+                if k == lose_idx {
+                    w = w.sub(&u.mul(&q(1, 2)));
+                } else {
+                    w = w.add(u);
+                }
+            }
+            let r = q_div(&w, &Q::from_u64(10)).unwrap();
+            let Opt::Some { value: lr } = exact::logarithm::log_interval(&r, 16) else {
+                panic!("log mixed");
+            };
+            e_neg_corr_upper = e_neg_corr_upper.add(&q(1, 4).mul(&lr.upper));
+        }
+        assert!(
+            !q_lt(&e_neg_corr_upper, &alloc.gain),
+            "compositional gain must never exceed true expected log growth under maximal negative correlation"
+        );
+
+        // 2. Positive: stochastic non-zero held wealth (`hold != 0` with base swings) still
+        //    certifies cleanly via world-dependent bracketed domains.
+        let mut p_stoch = p.clone();
+        Arc::make_mut(&mut p_stoch.domain).scopes[0].base = vec![Q::from_u64(2), Q::zero()];
+        Arc::make_mut(&mut p_stoch.domain).scopes[1].base = vec![Q::from_u64(1), Q::zero()];
+        let hold_stoch = vec![q(1, 2), Q::zero(), Q::zero()];
+        let (_, alloc_stoch) =
+            solve_partitioned(&p_stoch, &hold_stoch, &upper, &q(1, 100), 12, Goal::Publish).unwrap();
+        assert!(alloc_stoch.gain.is_positive());
+        assert!(alloc_stoch.worst.support.is_empty());
+
+        // 3. Adversarial (§6.2(3) coupled bundle preservation):
+        //    Two legs sharing a single world scope where NEITHER leg alone has positive EV, yet
+        //    buying BOTH legs together yields a sure +1/2 arbitrage — `partition` keeps them
+        //    together (returns `None`) and joint search certifies the bundle!
+        let coupled_bundle = FactoredProblem {
+            domain: FactoredDomain {
+                free_wealth: Q::from_u64(10),
+                columns: 2,
+                bounds: Vec::new(),
+                scopes: vec![FactoredScope {
+                    worlds: 2,
+                    base: vec![Q::zero(), Q::zero()],
+                    continuation: vec![Q::zero(), Q::zero()],
+                    legs: vec![
+                        FactoredLeg {
+                            column: 0,
+                            cash: vec![q(3, 4), q(-1, 4)],
+                        },
+                        FactoredLeg {
+                            column: 1,
+                            cash: vec![q(-1, 4), q(3, 4)],
+                        },
+                    ],
+                    terms: Vec::new(),
+                }],
+                atoms: Vec::new(),
+            }
+            .into(),
+            portfolio_a: SparseMatrix {
+                rows: 2,
+                columns: 4,
+                coefficients: vec![
+                    SparseCoefficient { row: 0, column: 0, value: Q::one() },
+                    SparseCoefficient { row: 0, column: 2, value: Q::one() },
+                    SparseCoefficient { row: 1, column: 1, value: Q::one() },
+                    SparseCoefficient { row: 1, column: 3, value: Q::one() },
+                ],
+            }
+            .into(),
+            portfolio_b: vec![Q::from_u64(2), Q::from_u64(2)].into(),
+        };
+        assert!(
+            partition(&coupled_bundle, &[Q::zero(), Q::zero()], &[Q::from_u64(2), Q::from_u64(2)])
+                .unwrap()
+                .is_none(),
+            "coupled bundle sharing a world scope must stay in one component"
+        );
+        let (_, bundle_alloc) = solve_partitioned(
+            &coupled_bundle,
+            &[Q::zero(), Q::zero()],
+            &[Q::from_u64(2), Q::from_u64(2)],
+            &q(1, 100),
+            12,
+            Goal::Publish,
+        )
+        .unwrap();
+        assert!(bundle_alloc.gain.is_positive());
+        assert!(bundle_alloc.units[0].is_positive() && bundle_alloc.units[1].is_positive());
     }
 }

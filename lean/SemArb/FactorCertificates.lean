@@ -421,23 +421,25 @@ theorem telescoping_log_ratio
     congr 1
     field_simp [ne_of_gt hbase, ne_of_gt hn]
 
-/-- Compositional additive log-growth certificate under arbitrary cross-component dependence:
-if each component `k < m` certifies `gain k ≤ ∑ w, p w * bracketedLogIncrement (lo k) (hi k) (delta k w)`
-against a scalar bracket `[lo k, hi k]` enclosing the running wealth `runningWealth base delta k w`,
+/-- Compositional additive log-growth certificate under arbitrary cross-component dependence
+(supporting both constant and world-dependent stochastic incumbent wealth):
+if each component `k < m` certifies
+`gain k ≤ ∑ w, p w * bracketedLogIncrement (lo k w) (hi k w) (delta k w)`
+against brackets `[lo k w, hi k w]` enclosing the running wealth `runningWealth base delta k w`,
 then `∑ k < m, gain k` is a sound exact lower bound on the joint portfolio's expected log growth
 `∑ w, p w * log ((base w + ∑ k < m, delta k w) / base w)` for ANY joint law `p` on `W`
 (zero cross-component independence assumption; eliminates runtime `couple_parts` joint-law
 products across disjoint components while preserving joint search for coupled §6.2(3) bundles). -/
 theorem telescoping_additive_log_growth
-    (m : ℕ) (p base : W → ℝ) (delta : ℕ → W → ℝ) (lo hi gain : ℕ → ℝ)
+    (m : ℕ) (p base : W → ℝ) (delta : ℕ → W → ℝ) (lo hi : ℕ → W → ℝ) (gain : ℕ → ℝ)
     (hbase_pos : ∀ w, 0 < base w)
     (hp : ∀ w, 0 ≤ p w)
-    (hlo_pos : ∀ k < m, 0 < lo k)
-    (hbr_lo : ∀ k < m, ∀ w, lo k ≤ runningWealth base delta k w)
-    (hbr_hi : ∀ k < m, ∀ w, runningWealth base delta k w ≤ hi k)
-    (hsolv : ∀ k < m, ∀ w, 0 < lo k + delta k w)
+    (hlo_pos : ∀ k < m, ∀ w, 0 < lo k w)
+    (hbr_lo : ∀ k < m, ∀ w, lo k w ≤ runningWealth base delta k w)
+    (hbr_hi : ∀ k < m, ∀ w, runningWealth base delta k w ≤ hi k w)
+    (hsolv : ∀ k < m, ∀ w, 0 < lo k w + delta k w)
     (hcomp : ∀ k < m,
-      gain k ≤ ∑ w, p w * bracketedLogIncrement (lo k) (hi k) (delta k w)) :
+      gain k ≤ ∑ w, p w * bracketedLogIncrement (lo k w) (hi k w) (delta k w)) :
     (∑ k ∈ Finset.range m, gain k) ≤
       ∑ w, p w * Real.log (runningWealth base delta m w / base w) := by
   have hpos : ∀ k ≤ m, ∀ w, 0 < runningWealth base delta k w := by
@@ -453,20 +455,20 @@ theorem telescoping_additive_log_growth
       linarith [hbr_lo j hj w, hsolv j hj w]
   have hsum :
       (∑ k ∈ Finset.range m, gain k) ≤
-        ∑ k ∈ Finset.range m, ∑ w, p w * bracketedLogIncrement (lo k) (hi k) (delta k w) := by
+        ∑ k ∈ Finset.range m, ∑ w, p w * bracketedLogIncrement (lo k w) (hi k w) (delta k w) := by
     apply Finset.sum_le_sum
     intro k hk
     exact hcomp k (Finset.mem_range.mp hk)
   rw [Finset.sum_comm] at hsum
   have hpoint :
-      (∑ w, ∑ k ∈ Finset.range m, p w * bracketedLogIncrement (lo k) (hi k) (delta k w)) ≤
+      (∑ w, ∑ k ∈ Finset.range m, p w * bracketedLogIncrement (lo k w) (hi k w) (delta k w)) ≤
         ∑ w, p w * Real.log (runningWealth base delta m w / base w) := by
     apply Finset.sum_le_sum
     intro w _
     rw [← Finset.mul_sum]
     apply mul_le_mul_of_nonneg_left _ (hp w)
     have hinner :
-        (∑ k ∈ Finset.range m, bracketedLogIncrement (lo k) (hi k) (delta k w)) ≤
+        (∑ k ∈ Finset.range m, bracketedLogIncrement (lo k w) (hi k w) (delta k w)) ≤
           ∑ k ∈ Finset.range m,
             Real.log (runningWealth base delta (k + 1) w / runningWealth base delta k w) := by
       apply Finset.sum_le_sum
@@ -477,10 +479,27 @@ theorem telescoping_additive_log_growth
         simp [runningWealth, Finset.sum_range_succ, add_assoc]
       rw [hstep]
       exact bracketed_log_increment_le
-        (lo k) (hi k) (runningWealth base delta k w) (delta k w)
-        (hlo_pos k hkm) (hbr_lo k hkm w) (hbr_hi k hkm w) (hsolv k hkm w)
+        (lo k w) (hi k w) (runningWealth base delta k w) (delta k w)
+        (hlo_pos k hkm w) (hbr_lo k hkm w) (hbr_hi k hkm w) (hsolv k hkm w)
     exact hinner.trans_eq (telescoping_log_ratio m base delta w (fun k hk => hpos k hk w))
   exact hsum.trans hpoint
+
+/-- Scalar-bracket specialization of `telescoping_additive_log_growth` when each component's
+running wealth is enclosed in a constant interval `[lo k, hi k]`. -/
+theorem telescoping_additive_log_growth_scalar
+    (m : ℕ) (p base : W → ℝ) (delta : ℕ → W → ℝ) (lo hi gain : ℕ → ℝ)
+    (hbase_pos : ∀ w, 0 < base w)
+    (hp : ∀ w, 0 ≤ p w)
+    (hlo_pos : ∀ k < m, 0 < lo k)
+    (hbr_lo : ∀ k < m, ∀ w, lo k ≤ runningWealth base delta k w)
+    (hbr_hi : ∀ k < m, ∀ w, runningWealth base delta k w ≤ hi k)
+    (hsolv : ∀ k < m, ∀ w, 0 < lo k + delta k w)
+    (hcomp : ∀ k < m,
+      gain k ≤ ∑ w, p w * bracketedLogIncrement (lo k) (hi k) (delta k w)) :
+    (∑ k ∈ Finset.range m, gain k) ≤
+      ∑ w, p w * Real.log (runningWealth base delta m w / base w) :=
+  telescoping_additive_log_growth m p base delta (fun k _ => lo k) (fun k _ => hi k) gain
+    hbase_pos hp (fun k hk _ => hlo_pos k hk) hbr_lo hbr_hi hsolv hcomp
 
 end TelescopingAdditiveGrowth
 
@@ -500,3 +519,4 @@ end SemArb.FactorCertificates
 #print axioms SemArb.FactorCertificates.bracketed_log_increment_le
 #print axioms SemArb.FactorCertificates.telescoping_log_ratio
 #print axioms SemArb.FactorCertificates.telescoping_additive_log_growth
+#print axioms SemArb.FactorCertificates.telescoping_additive_log_growth_scalar
