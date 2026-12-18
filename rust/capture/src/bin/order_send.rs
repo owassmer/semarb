@@ -81,6 +81,7 @@ fn run() -> Result<String, String> {
         decision: None,
         guards: Vec::new(),
         contingent: None,
+        semantic: None,
     };
     let mut bytes = Vec::new();
     request.encode(&mut bytes);

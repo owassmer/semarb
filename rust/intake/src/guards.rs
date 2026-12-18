@@ -8,13 +8,13 @@
 //! band, and the boundary holds what the cancel's wire needs. A breached order's guards are
 //! released with the breach, so it is sent once; a fill, a cancel or a close releases them too.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 
 use exact::name::{Party, Quantity, Scoped};
 use exact::num::{Cmp, Q};
-use view::{Event, GuardSource, Market, Op, QuoteGuard, Transition};
+use view::{Event, GuardSource, LifecycleKind, Market, Op, QuoteGuard, SemanticGuard, Transition};
 
 /// A guard on a resting order, as the boundary that admitted the order registers it.
 #[derive(Clone)]
@@ -50,12 +50,60 @@ fn name_key(id: &Scoped) -> NameKey {
 
 #[derive(Default)]
 struct Index {
-    /// Each guarded order's account and guards.
+    /// Each guarded order's account and quote guards.
     orders: HashMap<Order, (String, Vec<QuoteGuard>)>,
     /// The orders each book guards: by origin, then the listing's registry, then its code.
     books: HashMap<String, ListingOrders>,
     /// The orders each stream guards, by the stream's party and quantity.
     streams: HashMap<(NameKey, NameKey), Vec<Order>>,
+    /// Each order carrying a wire-speed [`SemanticGuard`].
+    semantic_orders: HashMap<Order, (String, SemanticGuard)>,
+    /// Reverse index: `declaration_key` -> guarded orders watching that listing/ancestor digest.
+    by_decl: HashMap<Vec<u8>, Vec<Order>>,
+    /// Reverse index: listing `(registry, code)` -> guarded orders requiring it open/undetermined.
+    by_listing: HashMap<view::Key, Vec<Order>>,
+    /// Reverse index: governing source `(registry, code)` -> guarded orders watching its digest.
+    by_source: HashMap<view::Key, Vec<Order>>,
+    /// Orders ordered by exclusive wall-clock validity ceiling (`valid_until_ns`).
+    by_valid_until: BTreeMap<u64, Vec<Order>>,
+    /// Reverse index: `SemGen` key hash -> guarded orders bound to that relational digest (Step 3).
+    by_semgen: HashMap<u64, Vec<Order>>,
+    /// Live catalog-lane mutations observed in this run for zero-lock-on-catalog pre-send checks.
+    live_decl: HashMap<Vec<u8>, [u8; 32]>,
+    /// Listings observed determined or finalized on the catalog lane (monotone: never cleared).
+    determined: HashSet<view::Key>,
+    /// Listings currently in a non-open lifecycle state (`Halted`/`Closed`/`Finalized`/`CorporateAction`).
+    halted: HashSet<view::Key>,
+    /// Live governing-source digest observed on the catalog lane (`None` = `SourceUnavailable`).
+    live_sources: HashMap<view::Key, Option<[u8; 32]>>,
+    /// Latest catalog/lane transition cut and wall clock observed.
+    last_cut: u64,
+    last_wall_ns: u64,
+}
+
+fn push_unique_order(slot: &mut Vec<Order>, order: &Order) {
+    if !slot.contains(order) {
+        slot.push(order.clone());
+    }
+}
+
+fn remove_order_from<K: Eq + std::hash::Hash>(map: &mut HashMap<K, Vec<Order>>, key: &K, order: &Order) {
+    if let Some(orders) = map.get_mut(key) {
+        orders.retain(|o| o != order);
+        if orders.is_empty() {
+            map.remove(key);
+        }
+    }
+}
+
+fn non_open_lifecycle(kind: LifecycleKind) -> bool {
+    matches!(
+        kind,
+        LifecycleKind::Halted
+            | LifecycleKind::Closed
+            | LifecycleKind::Finalized
+            | LifecycleKind::CorporateAction
+    )
 }
 
 impl Index {
@@ -71,21 +119,74 @@ impl Index {
                     .or_default()
                     .entry(code)
                     .or_default();
-                if !orders.contains(order) {
-                    orders.push(order.clone());
-                }
+                push_unique_order(orders, order);
             }
             GuardSource::Stream { party, quantity } => {
                 let orders = self.streams.entry((name_key(party.id()), name_key(quantity.id()))).or_default();
-                if !orders.contains(order) {
-                    orders.push(order.clone());
-                }
+                push_unique_order(orders, order);
             }
         }
     }
 
-    /// Take `order` out of every key it is guarded under: its account and guards.
-    fn remove(&mut self, order: &Order) -> Option<(String, Vec<QuoteGuard>)> {
+    fn add_semantic(&mut self, order: &Order, account: String, guard: SemanticGuard) {
+        // Remove any prior semantic guard for the same order before indexing the new one.
+        let _ = self.remove_semantic(order);
+        for (decl_key, _) in &guard.declarations {
+            push_unique_order(self.by_decl.entry(decl_key.clone()).or_default(), order);
+        }
+        for listing_key in &guard.open_listings {
+            push_unique_order(self.by_listing.entry(listing_key.clone()).or_default(), order);
+        }
+        for (source_key, _) in &guard.sources {
+            push_unique_order(self.by_source.entry(source_key.clone()).or_default(), order);
+        }
+        if let Some(until) = guard.valid_until_ns {
+            push_unique_order(self.by_valid_until.entry(until).or_default(), order);
+        }
+        for &(key_hash, _) in &guard.sem_gens {
+            push_unique_order(self.by_semgen.entry(key_hash).or_default(), order);
+        }
+        self.semantic_orders.insert(order.clone(), (account, guard));
+    }
+
+    fn remove_semantic(&mut self, order: &Order) -> Option<String> {
+        let (account, guard) = self.semantic_orders.remove(order)?;
+        for (decl_key, _) in &guard.declarations {
+            remove_order_from(&mut self.by_decl, decl_key, order);
+        }
+        for listing_key in &guard.open_listings {
+            remove_order_from(&mut self.by_listing, listing_key, order);
+        }
+        for (source_key, _) in &guard.sources {
+            remove_order_from(&mut self.by_source, source_key, order);
+        }
+        if let Some(until) = guard.valid_until_ns {
+            if let Some(orders) = self.by_valid_until.get_mut(&until) {
+                orders.retain(|o| o != order);
+                if orders.is_empty() {
+                    self.by_valid_until.remove(&until);
+                }
+            }
+        }
+        for &(key_hash, _) in &guard.sem_gens {
+            remove_order_from(&mut self.by_semgen, &key_hash, order);
+        }
+        Some(account)
+    }
+
+    /// Take `order` out of every quote AND semantic guard key it is registered under, returning
+    /// its account if either was present.
+    fn remove_any(&mut self, order: &Order) -> Option<String> {
+        let quote_account = self.remove_quotes(order).map(|(account, _)| account);
+        let sem_account = self.remove_semantic(order);
+        match quote_account {
+            Some(account) => Some(account),
+            None => sem_account,
+        }
+    }
+
+    /// Take `order` out of every quote guard key it is guarded under: its account and guards.
+    fn remove_quotes(&mut self, order: &Order) -> Option<(String, Vec<QuoteGuard>)> {
         let (account, guards) = self.orders.remove(order)?;
         for guard in &guards {
             match &guard.source {
@@ -110,16 +211,46 @@ impl Index {
                 }
                 GuardSource::Stream { party, quantity } => {
                     let key = (name_key(party.id()), name_key(quantity.id()));
-                    if let Some(orders) = self.streams.get_mut(&key) {
-                        orders.retain(|o| o != order);
-                        if orders.is_empty() {
-                            self.streams.remove(&key);
-                        }
-                    }
+                    remove_order_from(&mut self.streams, &key, order);
                 }
             }
         }
         Some((account, guards))
+    }
+
+    fn check_semantic_against_live(&self, guard: &SemanticGuard, wall_ns: u64) -> Result<(), &'static str> {
+        if guard.valid_until_ns.is_some_and(|until| wall_ns >= until) {
+            return Err("semantic_guard_expired");
+        }
+        for (decl_key, expected) in &guard.declarations {
+            if self.live_decl.get(decl_key).is_some_and(|actual| actual != expected) {
+                return Err("semantic_guard_declaration_changed");
+            }
+        }
+        for listing_key in &guard.open_listings {
+            if self.determined.contains(listing_key) || self.halted.contains(listing_key) {
+                return Err("semantic_guard_listing_not_open");
+            }
+        }
+        for (source_key, expected) in &guard.sources {
+            if let Some(actual) = self.live_sources.get(source_key) {
+                if actual.as_ref() != Some(expected) {
+                    return Err("semantic_guard_source_changed");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn active_count(&self) -> usize {
+        self.orders.len() + self.semantic_orders.len()
+    }
+
+    fn next_valid_until(&self) -> u64 {
+        match self.by_valid_until.keys().next() {
+            Some(&ts) => ts,
+            None => u64::MAX,
+        }
     }
 
     /// The orders guarded by the book of `listing` on `origin`.
@@ -174,11 +305,14 @@ pub fn stream_breached(guard: &QuoteGuard, value: &Q) -> bool {
 }
 
 /// The guards of a capture's resting orders, shared by the boundary that registers them and the
-/// market lane that checks them.
+/// market/catalog lane that checks them.
 pub struct GuardBook {
     index: Mutex<Index>,
-    /// How many orders are guarded. A step is checked only while one is.
+    /// How many order guards are active (quote + semantic). A market-only step is skipped when 0.
     guarded: AtomicUsize,
+    /// Earliest `valid_until_ns` among active semantic guards (`u64::MAX` when none) for O(1)
+    /// lock-free wall-clock checks in `capture::orders`.
+    min_valid_until: AtomicU64,
     breaches: mpsc::Sender<GuardBreach>,
     /// Called after a step's breaches are sent, so the boundary takes them at once.
     wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -191,6 +325,7 @@ impl GuardBook {
         let book = GuardBook {
             index: Mutex::new(Index::default()),
             guarded: AtomicUsize::new(0),
+            min_valid_until: AtomicU64::new(u64::MAX),
             breaches,
             wake: OnceLock::new(),
         };
@@ -199,6 +334,27 @@ impl GuardBook {
 
     fn lock(&self) -> MutexGuard<'_, Index> {
         self.index.lock().expect("guard book poisoned")
+    }
+
+    fn sync_atomics(&self, index: &Index) {
+        self.guarded.store(index.active_count(), Ordering::Release);
+        self.min_valid_until.store(index.next_valid_until(), Ordering::Release);
+    }
+
+    fn emit_breaches(&self, index: &mut Index, breached: Vec<Order>, cut: u64) -> bool {
+        let mut sent = false;
+        for order in breached {
+            if let Some(account) = index.remove_any(&order) {
+                let (origin, client_order_id) = order;
+                // A boundary that has gone takes no breach; there is no order left to cancel.
+                let _ = self.breaches.send(GuardBreach { client_order_id, origin, account, cut });
+                sent = true;
+            }
+        }
+        if sent {
+            self.sync_atomics(index);
+        }
+        sent
     }
 
     /// What the boundary calls after the lane sends a breach: its poll's wake. Set once.
@@ -215,17 +371,92 @@ impl GuardBook {
         let mut index = self.lock();
         index.add(&order, &guard);
         index.orders.entry(order).or_insert_with(|| (account, Vec::new())).1.push(guard);
-        self.guarded.store(index.orders.len(), Ordering::Release);
+        self.sync_atomics(&index);
     }
 
-    /// Release every guard of an order that is no longer resting: filled, cancelled or closed.
+    /// Register a wire-speed [`SemanticGuard`] for a resting order. Atomically checks against
+    /// live catalog-lane state under the same lock so any mutation arriving between pre-send and
+    /// registration fires an immediate [`GuardBreach`] with zero TOCTOU gap.
+    pub fn register_semantic(
+        &self,
+        client_order_id: String,
+        origin: String,
+        account: String,
+        guard: SemanticGuard,
+    ) {
+        if guard.is_empty() {
+            return;
+        }
+        let order = (origin, client_order_id);
+        let mut index = self.lock();
+        let wall_ns = index.last_wall_ns;
+        if index.check_semantic_against_live(&guard, wall_ns).is_err() {
+            let cut = index.last_cut;
+            let _ = index.remove_any(&order);
+            self.sync_atomics(&index);
+            let (origin, client_order_id) = order;
+            let _ = self.breaches.send(GuardBreach { client_order_id, origin, account, cut });
+            drop(index);
+            if let Some(wake) = self.wake.get() {
+                wake();
+            }
+            return;
+        }
+        index.add_semantic(&order, account, guard);
+        self.sync_atomics(&index);
+    }
+
+    /// Check a [`SemanticGuard`] pre-send against live catalog-lane mutations and `wall_ns`.
+    pub fn check_semantic_pre_send(
+        &self,
+        guard: &SemanticGuard,
+        wall_ns: u64,
+    ) -> Result<(), &'static str> {
+        if guard.valid_until_ns.is_some_and(|until| wall_ns >= until) {
+            return Err("semantic_guard_expired");
+        }
+        if guard.declarations.is_empty()
+            && guard.open_listings.is_empty()
+            && guard.sources.is_empty()
+        {
+            return Ok(());
+        }
+        let index = self.lock();
+        index.check_semantic_against_live(guard, wall_ns)
+    }
+
+    /// Check whether any active resting semantic guard's `valid_until_ns` has elapsed at `wall_ns`.
+    /// Costs one atomic load (~2 ns, zero lock) when no semantic deadline is due.
+    pub fn check_wall_clock(&self, wall_ns: u64, cut: u64) {
+        if wall_ns < self.min_valid_until.load(Ordering::Acquire) {
+            return;
+        }
+        let mut index = self.lock();
+        let mut breached = Vec::new();
+        for (&until, orders) in &index.by_valid_until {
+            if until > wall_ns {
+                break;
+            }
+            breached.extend(orders.iter().cloned());
+        }
+        let sent = self.emit_breaches(&mut index, breached, cut);
+        drop(index);
+        if sent {
+            if let Some(wake) = self.wake.get() {
+                wake();
+            }
+        }
+    }
+
+    /// Release every quote and semantic guard of an order that is no longer resting: filled,
+    /// cancelled, or closed.
     pub fn release(&self, origin: &str, client_order_id: &str) {
         let mut index = self.lock();
-        let _ = index.remove(&(origin.to_owned(), client_order_id.to_owned()));
-        self.guarded.store(index.orders.len(), Ordering::Release);
+        let _ = index.remove_any(&(origin.to_owned(), client_order_id.to_owned()));
+        self.sync_atomics(&index);
     }
 
-    /// How many orders are guarded.
+    /// How many orders have active quote or semantic guards.
     pub fn guarded(&self) -> usize {
         self.guarded.load(Ordering::Acquire)
     }
@@ -262,17 +493,12 @@ impl GuardBook {
         if breached.is_empty() {
             return;
         }
-        for order in breached {
-            if let Some((account, _)) = index.remove(&order) {
-                let (origin, client_order_id) = order;
-                // A boundary that has gone takes no breach; there is no order left to cancel.
-                let _ = self.breaches.send(GuardBreach { client_order_id, origin, account, cut });
-            }
-        }
-        self.guarded.store(index.orders.len(), Ordering::Release);
+        let sent = self.emit_breaches(&mut index, breached, cut);
         drop(index);
-        if let Some(wake) = self.wake.get() {
-            wake();
+        if sent {
+            if let Some(wake) = self.wake.get() {
+                wake();
+            }
         }
     }
 
@@ -305,29 +531,47 @@ impl GuardBook {
         if breached.is_empty() {
             return;
         }
-        for order in breached {
-            if let Some((account, _)) = index.remove(&order) {
-                let (origin, client_order_id) = order;
-                // A boundary that has gone takes no breach; there is no order left to cancel.
-                let _ = self.breaches.send(GuardBreach { client_order_id, origin, account, cut });
-            }
-        }
-        self.guarded.store(index.orders.len(), Ordering::Release);
+        let sent = self.emit_breaches(&mut index, breached, cut);
         drop(index);
-        if let Some(wake) = self.wake.get() {
-            wake();
+        if sent {
+            if let Some(wake) = self.wake.get() {
+                wake();
+            }
         }
     }
 
-    /// Check the guards on every cell and stream `transition` touched, against `market` as it
-    /// stands after the transition's market halves are applied, and send each breached order
-    /// once. The lane calls this with its market, for every step, in order.
+    /// Check the guards on every cell, stream, and semantic event `transition` touched, against
+    /// `market` as it stands after the transition's market halves are applied, and send each
+    /// breached order once. The lane calls this with its market, for every step, in order.
     pub fn check(&self, market: &Market, transition: &Transition) {
-        if self.guarded.load(Ordering::Acquire) == 0 {
+        let has_semantic_event = transition.ops.iter().any(|op| {
+            matches!(
+                op,
+                Op::Apply {
+                    event: Event::ListingDeclared { .. }
+                        | Event::AgreementTerms { .. }
+                        | Event::Determination { .. }
+                        | Event::SettlementFinalized { .. }
+                        | Event::LifecycleSignal { .. }
+                        | Event::SourceServed { .. }
+                        | Event::SourceUnavailable { .. },
+                    ..
+                }
+            )
+        });
+        if !has_semantic_event && self.guarded.load(Ordering::Acquire) == 0 {
             return;
         }
         let mut index = self.lock();
+        index.last_cut = index.last_cut.max(transition.cut);
+        index.last_wall_ns = index.last_wall_ns.max(transition.stamp.wall_ns);
         let mut breached: Vec<Order> = Vec::new();
+        for (&until, orders) in &index.by_valid_until {
+            if until > transition.stamp.wall_ns {
+                break;
+            }
+            breached.extend(orders.iter().cloned());
+        }
         for op in &transition.ops {
             match op {
                 Op::Apply { event, .. } => {
@@ -373,6 +617,62 @@ impl GuardBook {
                         // The origin's books are halted: an order guarded by one has nothing
                         // to stand behind.
                         breached.extend(index.origin_orders(Some(origin.as_str())));
+                    } else if matches!(event, Event::ListingDeclared { .. } | Event::AgreementTerms { .. }) {
+                        if let Some((decl_key, digest)) = event.declares() {
+                            index.live_decl.insert(decl_key.clone(), digest);
+                            if let Some(orders) = index.by_decl.get(&decl_key) {
+                                for order in orders {
+                                    let Some((_, guard)) = index.semantic_orders.get(order) else { continue };
+                                    let changed = guard
+                                        .declarations
+                                        .iter()
+                                        .any(|(k, expected)| *k == decl_key && *expected != digest);
+                                    if changed {
+                                        breached.push(order.clone());
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Event::Determination { listing, .. } | Event::SettlementFinalized { listing } = event {
+                        let key = name_key(listing.id());
+                        index.determined.insert(key.clone());
+                        if let Some(orders) = index.by_listing.get(&key) {
+                            breached.extend(orders.iter().cloned());
+                        }
+                    } else if let Event::LifecycleSignal { target, kind, .. } = event {
+                        let key = name_key(target.id());
+                        if non_open_lifecycle(*kind) {
+                            index.halted.insert(key.clone());
+                            if let Some(orders) = index.by_listing.get(&key) {
+                                breached.extend(orders.iter().cloned());
+                            }
+                        } else {
+                            index.halted.remove(&key);
+                        }
+                    } else if let Event::SourceServed { source, digest, .. } = event {
+                        let key = name_key(source.id());
+                        let Ok(sha) = <[u8; 32]>::try_from(digest.bytes()) else {
+                            continue;
+                        };
+                        index.live_sources.insert(key.clone(), Some(sha));
+                        if let Some(orders) = index.by_source.get(&key) {
+                            for order in orders {
+                                let Some((_, guard)) = index.semantic_orders.get(order) else { continue };
+                                let changed = guard
+                                    .sources
+                                    .iter()
+                                    .any(|(k, expected)| *k == key && *expected != sha);
+                                if changed {
+                                    breached.push(order.clone());
+                                }
+                            }
+                        }
+                    } else if let Event::SourceUnavailable { source, .. } = event {
+                        let key = name_key(source.id());
+                        index.live_sources.insert(key.clone(), None);
+                        if let Some(orders) = index.by_source.get(&key) {
+                            breached.extend(orders.iter().cloned());
+                        }
                     }
                 }
                 Op::RetireSubscription { origin, listing, .. } => {
@@ -414,16 +714,7 @@ impl GuardBook {
         if breached.is_empty() {
             return;
         }
-        let mut sent = false;
-        for order in breached {
-            if let Some((account, _)) = index.remove(&order) {
-                let (origin, client_order_id) = order;
-                // A boundary that has gone takes no breach; there is no order left to cancel.
-                let _ = self.breaches.send(GuardBreach { client_order_id, origin, account, cut: transition.cut });
-                sent = true;
-            }
-        }
-        self.guarded.store(index.orders.len(), Ordering::Release);
+        let sent = self.emit_breaches(&mut index, breached, transition.cut);
         drop(index);
         if sent {
             if let Some(wake) = self.wake.get() {
@@ -582,5 +873,261 @@ mod tests {
         assert!(book_breached(&guard(None, Some(cents(44))), Some(&bid), Some(&ask)));
         assert!(book_breached(&guard(Some(cents(1)), None), None, Some(&ask)));
         assert!(!book_breached(&guard(None, None), None, None));
+    }
+
+    #[test]
+    fn semantic_guards_breach_on_rule_edit_source_change_determination_halt_and_expiry_without_false_breaches(
+    ) {
+        use exact::name::Source;
+        use exact::schema::{Digest, Param, ParamValue};
+
+        let (lane, guards, breaches) = lane_with_guards();
+        let lx = listing("KXSEM-1");
+        let lx_key = name_key(lx.id());
+        let src_const = Source::of(Scoped::of(b"kalshi", b"api"));
+        let doc_src = Source::of(Scoped::of(b"issuer", b"rulebook-pdf"));
+        let doc_key = name_key(doc_src.id());
+        let decl_v1 = Event::ListingDeclared {
+            listing: lx.clone(),
+            constituting_source: src_const.clone(),
+            params: vec![Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"title")),
+                value: ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"kalshi/text", b"rule-v1")),
+                },
+            }],
+            legs: Vec::new(),
+        };
+        let (decl_key, digest_v1) = decl_v1.declares().expect("declaration digest");
+        let sha_v1 = [0x11; 32];
+        let sha_v2 = [0x22; 32];
+
+        let base_guard = SemanticGuard {
+            declarations: vec![(decl_key.clone(), digest_v1)],
+            open_listings: vec![lx_key.clone()],
+            sources: vec![(doc_key.clone(), sha_v1)],
+            valid_until_ns: Some(1_000_000),
+            sem_gens: Vec::new(),
+        };
+
+        // 1. Seed identical declaration + identical source + Activated lifecycle: 0 breaches!
+        lane.apply(&Transition {
+            cut: 1,
+            stamp: Stamp { wall_ns: 100, monotonic_ns: 100 },
+            ops: vec![
+                Op::Apply { event: decl_v1.clone(), sequenced: true, sending_wall_ns: None },
+                Op::Apply {
+                    event: Event::SourceServed {
+                        source: doc_src.clone(),
+                        digest: Digest::from_bytes(&sha_v1).expect("32-byte digest"),
+                        version_tag: None,
+                        published_at: None,
+                        effective_at: None,
+                        supersedes: None,
+                        content_type: None,
+                        body: None,
+                        body_len: Some(12),
+                        body_stored: false,
+                    },
+                    sequenced: true,
+                    sending_wall_ns: None,
+                },
+                Op::Apply {
+                    event: Event::LifecycleSignal {
+                        origin: "kalshi".to_owned(),
+                        target: lx.clone(),
+                        kind: LifecycleKind::Activated,
+                        detail: String::new(),
+                        effective_at: None,
+                    },
+                    sequenced: true,
+                    sending_wall_ns: None,
+                },
+            ],
+        });
+        assert!(guards.check_semantic_pre_send(&base_guard, 500).is_ok());
+        assert_eq!(
+            guards.check_semantic_pre_send(&base_guard, 1_000_000),
+            Err("semantic_guard_expired")
+        );
+
+        // Register order with BOTH a QuoteGuard and a SemanticGuard.
+        let quote_source = GuardSource::Book { origin: "kalshi".to_owned(), listing: lx.clone() };
+        guards.register(guarded("ord-decl", quote_source.clone(), Some(cents(30)), None));
+        guards.register_semantic("ord-decl".to_owned(), "kalshi".to_owned(), "acct-1".to_owned(), base_guard.clone());
+        assert!(breaches.try_recv().is_err());
+
+        // Identical declaration restatement + identical source digest must NOT breach.
+        lane.apply(&Transition {
+            cut: 2,
+            stamp: Stamp { wall_ns: 200, monotonic_ns: 200 },
+            ops: vec![Op::Apply { event: decl_v1, sequenced: true, sending_wall_ns: None }],
+        });
+        assert!(breaches.try_recv().is_err());
+
+        // 2. Rule edit (changed ListingDeclared) breaches ONCE and removes BOTH quote & semantic guards.
+        let decl_v2 = Event::ListingDeclared {
+            listing: lx.clone(),
+            constituting_source: src_const,
+            params: vec![Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"title")),
+                value: ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"kalshi/text", b"rule-v2-amended")),
+                },
+            }],
+            legs: Vec::new(),
+        };
+        let (_, digest_v2) = decl_v2.declares().expect("v2 digest");
+        assert_ne!(digest_v1, digest_v2);
+        lane.apply(&Transition {
+            cut: 3,
+            stamp: Stamp { wall_ns: 300, monotonic_ns: 300 },
+            ops: vec![Op::Apply { event: decl_v2, sequenced: true, sending_wall_ns: None }],
+        });
+        let b = breaches.try_recv().expect("rule edit must breach");
+        assert_eq!((b.client_order_id.as_str(), b.cut), ("ord-decl", 3));
+        assert!(breaches.try_recv().is_err(), "combined quote+semantic guard must breach once");
+        assert_eq!(guards.guarded(), 0);
+        // Pre-send with stale v1 digest now fails closed.
+        assert_eq!(
+            guards.check_semantic_pre_send(&base_guard, 350),
+            Err("semantic_guard_declaration_changed")
+        );
+        // Zero TOCTOU gap: registering stale v1 semantic guard immediately fires breach!
+        guards.register_semantic("ord-toctou".to_owned(), "kalshi".to_owned(), "acct-1".to_owned(), base_guard.clone());
+        assert_eq!(breaches.try_recv().expect("TOCTOU immediate breach").client_order_id, "ord-toctou");
+
+        // 3. Governing PDF amendment (`SourceServed` with sha_v2) breaches resting order.
+        let guard_v2 = SemanticGuard {
+            declarations: vec![(decl_key.clone(), digest_v2)],
+            open_listings: vec![lx_key.clone()],
+            sources: vec![(doc_key.clone(), sha_v1)],
+            valid_until_ns: Some(1_000_000),
+            sem_gens: Vec::new(),
+        };
+        guards.register_semantic("ord-pdf".to_owned(), "kalshi".to_owned(), "acct-1".to_owned(), guard_v2);
+        lane.apply(&Transition {
+            cut: 4,
+            stamp: Stamp { wall_ns: 400, monotonic_ns: 400 },
+            ops: vec![Op::Apply {
+                event: Event::SourceServed {
+                    source: doc_src.clone(),
+                    digest: Digest::from_bytes(&sha_v2).expect("32-byte digest"),
+                    version_tag: None,
+                    published_at: None,
+                    effective_at: None,
+                    supersedes: None,
+                    content_type: None,
+                    body: None,
+                    body_len: Some(16),
+                    body_stored: false,
+                },
+                sequenced: true,
+                sending_wall_ns: None,
+            }],
+        });
+        assert_eq!(breaches.try_recv().expect("PDF revision breach").client_order_id, "ord-pdf");
+
+        // 4. Wall-clock expiry via `check_wall_clock` breaches resting order with zero frames.
+        let guard_exp = SemanticGuard {
+            declarations: vec![(decl_key.clone(), digest_v2)],
+            open_listings: vec![lx_key.clone()],
+            sources: vec![(doc_key.clone(), sha_v2)],
+            valid_until_ns: Some(5_000),
+            sem_gens: Vec::new(),
+        };
+        guards.register_semantic("ord-exp".to_owned(), "kalshi".to_owned(), "acct-1".to_owned(), guard_exp.clone());
+        guards.check_wall_clock(4_999, 4);
+        assert!(breaches.try_recv().is_err());
+        guards.check_wall_clock(5_000, 4);
+        assert_eq!(breaches.try_recv().expect("wall-clock expiry breach").client_order_id, "ord-exp");
+
+        // 5. Lifecycle Halted breaches; Resumed clears halt; Determination is monotone (never cleared by Resumed).
+        let guard_life = SemanticGuard {
+            declarations: vec![(decl_key, digest_v2)],
+            open_listings: vec![lx_key],
+            sources: vec![(doc_key, sha_v2)],
+            valid_until_ns: None,
+            sem_gens: Vec::new(),
+        };
+        guards.register_semantic("ord-halt".to_owned(), "kalshi".to_owned(), "acct-1".to_owned(), guard_life.clone());
+        lane.apply(&Transition {
+            cut: 5,
+            stamp: Stamp { wall_ns: 600, monotonic_ns: 600 },
+            ops: vec![Op::Apply {
+                event: Event::LifecycleSignal {
+                    origin: "kalshi".to_owned(),
+                    target: lx.clone(),
+                    kind: LifecycleKind::Halted,
+                    detail: "halt".to_owned(),
+                    effective_at: None,
+                },
+                sequenced: true,
+                sending_wall_ns: None,
+            }],
+        });
+        assert_eq!(breaches.try_recv().expect("halt breach").client_order_id, "ord-halt");
+        assert_eq!(guards.check_semantic_pre_send(&guard_life, 650), Err("semantic_guard_listing_not_open"));
+        lane.apply(&Transition {
+            cut: 6,
+            stamp: Stamp { wall_ns: 700, monotonic_ns: 700 },
+            ops: vec![Op::Apply {
+                event: Event::LifecycleSignal {
+                    origin: "kalshi".to_owned(),
+                    target: lx.clone(),
+                    kind: LifecycleKind::Resumed,
+                    detail: String::new(),
+                    effective_at: None,
+                },
+                sequenced: true,
+                sending_wall_ns: None,
+            }],
+        });
+        assert!(guards.check_semantic_pre_send(&guard_life, 750).is_ok());
+
+        // Determination breaches and stays breached even if a late Resumed signal arrives.
+        guards.register_semantic("ord-det".to_owned(), "kalshi".to_owned(), "acct-1".to_owned(), guard_life.clone());
+        lane.apply(&Transition {
+            cut: 7,
+            stamp: Stamp { wall_ns: 800, monotonic_ns: 800 },
+            ops: vec![Op::Apply {
+                event: Event::Determination {
+                    listing: lx.clone(),
+                    value: Q::one(),
+                    unit: UnitSpec::of(
+                        Dimension::Asset { asset: Asset::of(Scoped::of(b"asset", b"USD")) },
+                        Denominator::One,
+                        PosQ::one(),
+                    ),
+                    basis: None,
+                    label: "yes".to_owned(),
+                    preliminary: false,
+                    stated_underlying: None,
+                },
+                sequenced: true,
+                sending_wall_ns: None,
+            }],
+        });
+        assert_eq!(breaches.try_recv().expect("determination breach").client_order_id, "ord-det");
+        lane.apply(&Transition {
+            cut: 8,
+            stamp: Stamp { wall_ns: 900, monotonic_ns: 900 },
+            ops: vec![Op::Apply {
+                event: Event::LifecycleSignal {
+                    origin: "kalshi".to_owned(),
+                    target: lx,
+                    kind: LifecycleKind::Resumed,
+                    detail: String::new(),
+                    effective_at: None,
+                },
+                sequenced: true,
+                sending_wall_ns: None,
+            }],
+        });
+        assert_eq!(
+            guards.check_semantic_pre_send(&guard_life, 950),
+            Err("semantic_guard_listing_not_open"),
+            "determination must remain monotone after Resumed"
+        );
     }
 }

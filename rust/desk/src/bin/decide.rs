@@ -751,6 +751,299 @@ type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
 
 /// The pricing worker's caches: everything prepare_at keeps between valuations. None of it
 /// reads the view; the fold thread's [`Folding`] does.
+/// Read-only ledger snapshot of semantic digests and future structural term boundaries carried
+/// from the fold thread (`Folding::freeze`) to the pricing worker (`prepare_at`) via `Arc`.
+#[derive(Clone, Default)]
+struct SemanticLedgerSnap {
+    /// Active listing (`b'L'`) and ancestor (`b'A'`) declaration digests (`View::last_declared`).
+    declared: std::collections::HashMap<Vec<u8>, [u8; 32]>,
+    /// Active ancestor keys (`b'A'` declaration keys) per `(origin, listing_key)`.
+    ancestors: std::collections::HashMap<(String, Key), Vec<Vec<u8>>>,
+    /// Active governing-document content SHA-256 digests (`View::source_content_digest`).
+    sources: BTreeMap<Key, [u8; 32]>,
+    /// `ContractSpec` / `TradingClose` terms carrying an effective boundary strictly `> wall_ns`.
+    future_structural: Vec<view::VenueTermRecord>,
+}
+
+#[derive(Default)]
+struct SemanticSupportCache {
+    /// Cached `(claim_key -> (ancestors, bound governing source keys))` indexed by `semantic_delta.revision`.
+    revision: u64,
+    claim_meta: std::collections::HashMap<Key, (Vec<Vec<u8>>, Vec<Key>)>,
+}
+
+fn instant_u64_ns(instant: &exact::instant::UtcInstant) -> Option<u64> {
+    match instant.ticks_ns() {
+        exact::num::Int::Zero => Some(0),
+        exact::num::Int::Of { sign: Sign::Pos, mag } => {
+            let m = mag.as_mag();
+            (m.limb_len() <= 1).then(|| m.limb_at(0))
+        }
+        exact::num::Int::Of { sign: Sign::Neg, .. } => None,
+    }
+}
+
+fn build_semantic_ledger_snap(
+    view: &Folded,
+    snapshot: &PricingSnapshot,
+    wall_ns: u64,
+) -> Arc<SemanticLedgerSnap> {
+    let mut snap = SemanticLedgerSnap::default();
+    let mut active: BTreeSet<(&str, Key)> = BTreeSet::new();
+    for cell in view.market.cells() {
+        let has_depth = cell
+            .book
+            .as_ref()
+            .is_some_and(|b| !b.bids.is_empty() || !b.asks.is_empty());
+        if !has_depth {
+            continue;
+        }
+        let listing_key = view::scoped_key(cell.listing.id());
+        let name = (cell.origin.clone(), listing_key.clone());
+        if snapshot.listing(&name).is_some() {
+            active.insert((cell.origin.as_str(), listing_key));
+        }
+    }
+    for holding in &snapshot.bankroll.holdings {
+        active.insert((holding.origin.as_str(), holding.holding.listing.clone()));
+    }
+    for working in &snapshot.bankroll.working_orders {
+        active.insert((working.origin.as_str(), view::scoped_key(working.listing.id())));
+    }
+    for ((origin, _), rfq) in view.view.open_rfqs() {
+        active.insert((origin.as_str(), view::scoped_key(rfq.listing.id())));
+    }
+    let mut resolver = view.view.listing_resolver();
+    for (origin, listing_key) in active {
+        let ag = Agreement::of(Name::of(&listing_key.0, &listing_key.1));
+        let decl_key = view::declaration_key(b'L', ag.id());
+        if let Some(&d) = view.view.last_declared(&decl_key) {
+            snap.declared.insert(decl_key, d);
+        }
+        if let Some((_, lineage)) = resolver.listing_with_lineage(&ag) {
+            let mut anc_keys = Vec::new();
+            for anc in lineage.into_iter().skip(1) {
+                let anc_ag = Agreement::of(Name::of(&anc.0, &anc.1));
+                let ak = view::declaration_key(b'A', anc_ag.id());
+                if let Some(&ad) = view.view.last_declared(&ak) {
+                    snap.declared.insert(ak.clone(), ad);
+                    anc_keys.push(ak);
+                }
+            }
+            if !anc_keys.is_empty() {
+                snap.ancestors.insert((origin.to_owned(), listing_key), anc_keys);
+            }
+        }
+    }
+    for (skey, lineage) in view.view.source_lineages() {
+        if let view::SourceResolution::Active { version, .. } = lineage.resolution() {
+            let bytes = version.digest.bytes();
+            let mut sha = [0u8; 32];
+            if bytes.len() == sha.len() {
+                sha.copy_from_slice(bytes);
+                snap.sources.insert(skey.clone(), sha);
+            }
+        }
+    }
+    for term in view.view.all_structural_venue_terms() {
+        if matches!(
+            term.rule,
+            view::VenueTermRule::ContractSpec(_) | view::VenueTermRule::TradingClose { .. }
+        ) && term
+            .effective_from
+            .iter()
+            .chain(&term.effective_until)
+            .filter_map(instant_u64_ns)
+            .any(|b| b > wall_ns)
+        {
+            snap.future_structural.push(term.clone());
+        }
+    }
+    Arc::new(snap)
+}
+
+fn next_term_boundary_from(
+    terms: &[view::VenueTermRecord],
+    origin: &str,
+    listing: &view::Listing,
+    wall_ns: u64,
+) -> Option<u64> {
+    if terms.is_empty() {
+        return None;
+    }
+    let Ok(code) = std::str::from_utf8(listing.agreement.id().code()) else {
+        return None;
+    };
+    let mut ctx: Option<BTreeMap<String, String>> = None;
+    let mut earliest: Option<u64> = None;
+    for term in terms {
+        if term.origin != origin || term.scope.role.is_some() {
+            continue;
+        }
+        let matches_scope = if term.scope.when.is_empty() {
+            true
+        } else {
+            let map = ctx.get_or_insert_with(|| {
+                view::terms::build_term_context(code, Some(listing), &[])
+            });
+            view::terms::scope_specificity(&term.scope, None, map).is_some()
+        };
+        if !matches_scope {
+            continue;
+        }
+        for instant in term.effective_from.iter().chain(&term.effective_until) {
+            if let Some(boundary) = instant_u64_ns(instant).filter(|&b| b > wall_ns) {
+                earliest = Some(match earliest {
+                    Some(prior) => prior.min(boundary),
+                    None => boundary,
+                });
+            }
+        }
+    }
+    earliest
+}
+
+impl SemanticSupportCache {
+    fn build(
+        &mut self,
+        ledger_snap: &SemanticLedgerSnap,
+        snapshot: &PricingSnapshot,
+        lowered: &LoweredJointRelation,
+        revision: u64,
+        scoped: &Scoped,
+        wall_ns: u64,
+    ) -> BTreeMap<(String, Key), view::SemanticGuard> {
+        if self.revision != revision || (self.claim_meta.is_empty() && !lowered.claims.is_empty()) {
+            self.claim_meta.clear();
+            for row in &lowered.claims {
+                if row.depends.sources.is_empty() && row.depends.ancestors.is_empty() {
+                    continue;
+                }
+                let claim_key = (
+                    row.claim.registry.as_bytes().to_vec(),
+                    row.claim.code.as_bytes().to_vec(),
+                );
+                let entry = self.claim_meta.entry(claim_key).or_default();
+                for anc in &row.depends.ancestors {
+                    let anc_ag = Agreement::of(Name::of(&anc.0, &anc.1));
+                    entry.0.push(view::declaration_key(b'A', anc_ag.id()));
+                }
+                for (reg, code) in &row.depends.sources {
+                    entry.1.push((reg.as_bytes().to_vec(), code.as_bytes().to_vec()));
+                }
+            }
+            for (ancs, srcs) in self.claim_meta.values_mut() {
+                ancs.sort();
+                ancs.dedup();
+                srcs.sort();
+                srcs.dedup();
+            }
+            self.revision = revision;
+        }
+        let mut unique: BTreeSet<(&str, &Key)> = BTreeSet::new();
+        for menu in &scoped.menus {
+            for alt in menu.alternatives.iter() {
+                for leg in &alt.legs {
+                    unique.insert((leg.origin.as_str(), &leg.listing));
+                }
+            }
+        }
+        let mut out: BTreeMap<(String, Key), view::SemanticGuard> = BTreeMap::new();
+        for (origin, listing_key) in unique {
+            let map_key = (origin.to_owned(), listing_key.clone());
+            let ag = Agreement::of(Name::of(&listing_key.0, &listing_key.1));
+            let decl_key = view::declaration_key(b'L', ag.id());
+            let mut declarations = Vec::new();
+            if let Some(&d) = ledger_snap.declared.get(&decl_key) {
+                declarations.push((decl_key, d));
+            }
+            if let Some(anc_keys) = ledger_snap.ancestors.get(&map_key) {
+                for ak in anc_keys {
+                    if let Some(&ad) = ledger_snap.declared.get(ak) {
+                        declarations.push((ak.clone(), ad));
+                    }
+                }
+            }
+            let mut sources = Vec::new();
+            if let Some((ancs, bound)) = self.claim_meta.get(listing_key) {
+                for ak in ancs {
+                    if let Some(&ad) = ledger_snap.declared.get(ak) {
+                        declarations.push((ak.clone(), ad));
+                    }
+                }
+                for skey in bound {
+                    if let Some(&sha) = ledger_snap.sources.get(skey) {
+                        sources.push((skey.clone(), sha));
+                    }
+                }
+            }
+            declarations.sort();
+            declarations.dedup();
+            sources.sort();
+            sources.dedup();
+            let mut valid_until_ns: Option<u64> = None;
+            if let Some(resolved) = snapshot.listing(&map_key) {
+                if let view::ScheduledTradingClose::Declared(close) =
+                    resolved.scheduled_trading_close()
+                {
+                    valid_until_ns = instant_u64_ns(&close);
+                }
+                if let Some(boundary) = next_term_boundary_from(
+                    &ledger_snap.future_structural,
+                    origin,
+                    resolved,
+                    wall_ns,
+                ) {
+                    valid_until_ns = Some(match valid_until_ns {
+                        Some(prior) => prior.min(boundary),
+                        None => boundary,
+                    });
+                }
+            }
+            let guard = view::SemanticGuard {
+                declarations,
+                open_listings: vec![listing_key.clone()],
+                sources,
+                valid_until_ns,
+                sem_gens: Vec::new(),
+            };
+            out.insert(map_key, guard);
+        }
+        out
+    }
+}
+
+fn merge_column_semantic_guard(
+    legs: &[desk::outcome::Leg],
+    semantic_guards: &BTreeMap<(String, Key), view::SemanticGuard>,
+) -> Option<view::SemanticGuard> {
+    let mut merged = view::SemanticGuard::default();
+    for leg in legs {
+        let Some(part) = semantic_guards.get(&(leg.origin.clone(), leg.listing.clone())) else {
+            continue;
+        };
+        merged.declarations.extend(part.declarations.iter().cloned());
+        merged.open_listings.extend(part.open_listings.iter().cloned());
+        merged.sources.extend(part.sources.iter().cloned());
+        merged.sem_gens.extend(part.sem_gens.iter().copied());
+        if let Some(until) = part.valid_until_ns {
+            merged.valid_until_ns = Some(match merged.valid_until_ns {
+                Some(prior) => prior.min(until),
+                None => until,
+            });
+        }
+    }
+    merged.declarations.sort();
+    merged.declarations.dedup();
+    merged.open_listings.sort();
+    merged.open_listings.dedup();
+    merged.sources.sort();
+    merged.sources.dedup();
+    merged.sem_gens.sort();
+    merged.sem_gens.dedup();
+    (!merged.is_empty()).then_some(merged)
+}
+
 #[derive(Default)]
 struct EconomicState {
     amounts: Arc<amounts::State>,
@@ -762,6 +1055,7 @@ struct EconomicState {
     menus: desk::outcome::menu::MenuState,
     fills: desk::outcome::fills::FillIndex,
     rewards: desk::outcome::reward::RewardIndex,
+    semantic_support: SemanticSupportCache,
 }
 
 /// The fold thread's half of the economy: the market clocks, the bankroll and the tradable
@@ -772,6 +1066,9 @@ struct Folding {
     bankroll: desk::outcome::world::BankrollIndex,
     projector: Projector,
     current: Arc<view::market::MarketClocks>,
+    semantic_cut: u64,
+    semantic_dirty_slots: BTreeSet<usize>,
+    semantic_snap: Arc<SemanticLedgerSnap>,
     /// The market was reset since the last snapshot: the worker starts its caches afresh.
     reset: bool,
 }
@@ -780,6 +1077,7 @@ struct Folding {
 /// snapshot and the custody figures the decision records.
 struct Fold {
     snapshot: PricingSnapshot,
+    semantic: Arc<SemanticLedgerSnap>,
     custody: view::Stamp,
     ledgers: Vec<Value>,
     equity: AccountEquity,
@@ -827,6 +1125,7 @@ impl Folding {
         } else {
             self.projector.observe(&changed, &self.current);
         }
+        self.semantic_dirty_slots.extend(changed.iter().copied());
         (Arc::clone(&self.current), changed)
     }
 
@@ -851,7 +1150,59 @@ impl Folding {
         let equity = account_equity(&view.view, &bankroll);
         let realized_cash = sleeves.realized_cash(&view.view);
         let snapshot = self.projector.advance(view, Arc::new(bankroll), Arc::clone(&self.current), issued)?;
-        Ok(Some(Fold { snapshot, custody, ledgers, equity, realized_cash, reset: std::mem::take(&mut self.reset) }))
+        if self.semantic_cut == 0 || self.semantic_cut != cut {
+            self.semantic_snap = build_semantic_ledger_snap(view, &snapshot, issued.wall_ns);
+            self.semantic_cut = cut;
+            self.semantic_dirty_slots.clear();
+        } else if !self.semantic_dirty_slots.is_empty() {
+            let dirty = std::mem::take(&mut self.semantic_dirty_slots);
+            let mut missing: Vec<(String, Key)> = Vec::new();
+            let cells = view.market.cells();
+            for slot in dirty {
+                let Some(cell) = cells.get(slot) else { continue };
+                let has_depth = cell
+                    .book
+                    .as_ref()
+                    .is_some_and(|b| !b.bids.is_empty() || !b.asks.is_empty());
+                if !has_depth {
+                    continue;
+                }
+                let decl_key = view::declaration_key(b'L', cell.listing.id());
+                if !self.semantic_snap.declared.contains_key(&decl_key) {
+                    let name = (cell.origin.clone(), view::scoped_key(cell.listing.id()));
+                    if snapshot.listing(&name).is_some() {
+                        missing.push(name);
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                let snap = Arc::make_mut(&mut self.semantic_snap);
+                let mut resolver = view.view.listing_resolver();
+                for (origin, listing_key) in missing {
+                    let ag = Agreement::of(Name::of(&listing_key.0, &listing_key.1));
+                    let decl_key = view::declaration_key(b'L', ag.id());
+                    if let Some(&d) = view.view.last_declared(&decl_key) {
+                        snap.declared.insert(decl_key, d);
+                    }
+                    if let Some((_, lineage)) = resolver.listing_with_lineage(&ag) {
+                        let mut anc_keys = Vec::new();
+                        for anc in lineage.into_iter().skip(1) {
+                            let anc_ag = Agreement::of(Name::of(&anc.0, &anc.1));
+                            let ak = view::declaration_key(b'A', anc_ag.id());
+                            if let Some(&ad) = view.view.last_declared(&ak) {
+                                snap.declared.insert(ak.clone(), ad);
+                                anc_keys.push(ak);
+                            }
+                        }
+                        if !anc_keys.is_empty() {
+                            snap.ancestors.insert((origin, listing_key), anc_keys);
+                        }
+                    }
+                }
+            }
+        }
+        let semantic = Arc::clone(&self.semantic_snap);
+        Ok(Some(Fold { snapshot, semantic, custody, ledgers, equity, realized_cash, reset: std::mem::take(&mut self.reset) }))
     }
 }
 
@@ -1131,6 +1482,14 @@ fn prepare_at(
     let semantic_revision = evidence.semantic_delta.revision;
     let semantic_revision_claims = evidence.semantic_delta.changed_claims.len();
     let semantic_lowered_claims = evidence.semantic_delta.lowered_claims;
+    let semantic_guards = state.semantic_support.build(
+        &fold.semantic,
+        snapshot,
+        lowered,
+        semantic_revision,
+        &scoped,
+        issued.wall_ns,
+    );
     let system_one = lowered_summary(&evidence.census, &evidence.totals, lowered, branch_laws + active_only.laws.len() + zstar_law_count);
     let sleeves = evidence.sleeves.clone();
     let realized_cash = fold.realized_cash.clone();
@@ -1235,6 +1594,7 @@ fn prepare_at(
                 times: &times,
                 fixings: &fixings,
                 dependencies: &dependencies,
+                semantic_guards: &semantic_guards,
                 issued, menu, chain, cut, deadline_monotonic_ns,
             }, |bundle| {
                 let conditional::Bundle { priced, mut requests, mut sleeve_orders, mut branches, acts, active, interrupted, repriced, selection_limit, displaced } = bundle;
@@ -1478,6 +1838,7 @@ fn requests_with_sleeves(
     times: &InputTimes,
     fixings: &Fixings,
     dependencies: &BTreeMap<(String, Key), Vec<QuoteGuard>>,
+    semantic_guards: &BTreeMap<(String, Key), view::SemanticGuard>,
     issued: view::Stamp,
     menu: [u8; 32],
     chain: [u8; 32],
@@ -1595,6 +1956,7 @@ fn requests_with_sleeves(
         } else {
             None
         };
+        let semantic = merge_column_semantic_guard(&joint.columns[column].unit, semantic_guards);
         out.push(OrderRequest {
             client_order_id,
             origin: leg.origin.clone(),
@@ -1609,6 +1971,7 @@ fn requests_with_sleeves(
             }),
             guards,
             contingent,
+            semantic,
         });
     }
     for (column, order) in cancel {
@@ -1629,6 +1992,7 @@ fn requests_with_sleeves(
             }),
             guards: Vec::new(),
             contingent: None,
+            semantic: None,
         });
     }
     Ok((out, sleeve_orders))
@@ -5998,6 +6362,7 @@ mod tests {
             &InputTimes::at(&folded),
             &Fixings::new(),
             &BTreeMap::new(),
+            &BTreeMap::new(),
             stamp,
             [0u8; 32],
             [0u8; 32],
@@ -6077,6 +6442,7 @@ mod tests {
                 times,
                 fixings: &Fixings::new(),
                 dependencies: &BTreeMap::from([(claim.clone(), contingent[1].guards.clone())]),
+                semantic_guards: &BTreeMap::new(),
                 issued: stamp,
                 menu: [0; 32],
                 chain: [0; 32],
@@ -6188,6 +6554,7 @@ mod tests {
             times: &times,
             fixings: &Fixings::new(),
             dependencies: &BTreeMap::from([(claim.clone(), competing[1].guards.clone())]),
+            semantic_guards: &BTreeMap::new(),
             issued: stamp,
             menu: [0; 32],
             chain: [0; 32],
@@ -6715,6 +7082,7 @@ mod tests {
                 decision: None,
                 guards: Vec::new(),
                 contingent: None,
+                semantic: None,
             },
             OrderRequest {
                 client_order_id: "rest-1".into(),
@@ -6732,6 +7100,7 @@ mod tests {
                 decision: None,
                 guards: Vec::new(),
                 contingent: None,
+                semantic: None,
             },
         ];
         assert!(authorize_requests(&mut reqs, |_| Ok(1)).is_err());

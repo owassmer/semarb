@@ -762,7 +762,7 @@ impl Event {
 
 
 /// The entity named by the last declaration of this kind, including after retirement.
-pub(crate) fn declaration_key(kind: u8, id: &Scoped) -> Vec<u8> {
+pub fn declaration_key(kind: u8, id: &Scoped) -> Vec<u8> {
     use crate::encoding::Encoded;
     let mut entity = vec![kind];
     id.encode(&mut entity);

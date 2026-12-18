@@ -125,6 +125,7 @@ pub use trigger::GrantTrigger;
 use crate::transition::Op;
 use crate::transition::OrderRequest;
 use crate::transition::QuoteGuard;
+use crate::transition::SemanticGuard;
 use crate::transition::Transition;
 use exact::amount::Rounding;
 use exact::certificate::UnderlyingDomain;
@@ -1524,6 +1525,7 @@ choice!(GuardSource {
     1 => Stream { party, quantity },
 });
 record!(QuoteGuard { source, low, high });
+record!(SemanticGuard { declarations, open_listings, sources, valid_until_ns, sem_gens });
 // One field order defines both the canonical record and the fragments
 // custody can encode independently before and after a crossing.
 macro_rules! staged_record {
@@ -1555,7 +1557,7 @@ record!(Exercise { request, reads });
 staged_record!(OrderRequest {
     encode_action(client_order_id, origin, account, act),
     encode_deadline(deadline_monotonic_ns),
-    encode_authority(decision, guards, contingent),
+    encode_authority(decision, guards, contingent, semantic),
 });
 choice!(Act {
     0 => Enter { listing, intent, quantity, limit, immediate, post_only },
@@ -2202,6 +2204,13 @@ mod tests {
                 },
                 child_lot: PosQ::one(),
             }),
+            semantic: Some(SemanticGuard {
+                declarations: vec![(b"Ldemo".to_vec(), [0x11; 32])],
+                open_listings: vec![(b"kalshi market".to_vec(), b"KXTEST-26".to_vec())],
+                sources: vec![((b"issuer".to_vec(), b"rulebook".to_vec()), [0x22; 32])],
+                valid_until_ns: Some(1_800_000_000_000_000_000),
+                sem_gens: vec![(0xdead_beef, 0xcafe_babe)],
+            }),
         };
         let cancel = OrderRequest {
             client_order_id: "first-contact-1-cancel".to_owned(),
@@ -2212,6 +2221,7 @@ mod tests {
             decision: Some(DecisionRef { menu: [7; 32], alternative: 2, chain: [9; 32], cut: 39 }),
             guards: Vec::new(),
             contingent: None,
+            semantic: None,
         };
         assert!(round(&enter) && round(&cancel));
         let reads: Vec<_> = enter.guards.iter().enumerate().map(|(slot, guard)| MarketRead {

@@ -1412,6 +1412,7 @@ pub fn serve_order_boundary_with_planes(
             }
         }
         inbox.expire_contingent(ledger.contingent());
+        ledger.guards().check_wall_clock(clock::now().wall_ns, inbox.last_custody_cut);
         if let Some(rx) = lane_guard_rx.as_ref() {
             while let Ok(breach) = rx.try_recv() {
                 inbox.on_guard_breach(breach);
@@ -2835,6 +2836,14 @@ impl Asked {
         }
     }
 
+    fn semantic_guard(&self) -> Option<&view::SemanticGuard> {
+        match self {
+            Asked::Request(exercise) => exercise.request.semantic.as_ref(),
+            #[cfg(test)]
+            Asked::Wire(_) => None,
+        }
+    }
+
     /// The submission, with the order id and origin it names.
     fn read(payload: &[u8]) -> Result<Self, &'static str> {
         if let Some(exercise) = exercise::decode(payload) {
@@ -3447,6 +3456,12 @@ fn handle_order(
     local.wall_ns = asked_at.0.wall_ns;
     local.monotonic_ns = asked_at.0.monotonic_ns;
     local.sessions = Arc::clone(&inbox.broker.sessions);
+    if let Some(sem) = asked.semantic_guard() {
+        if let Err(reason) = ledger.guards().check_semantic_pre_send(sem, local.wall_ns) {
+            let _ = pending.reply(false, reason);
+            return;
+        }
+    }
     // Only evidence already adopted by custody can enter admission.
     let enter_info = match &asked {
         Asked::Request(_) if prepared.is_some() => None,
@@ -3571,6 +3586,12 @@ fn handle_order(
                         }
                         None => exercise.request.clone(),
                     };
+                    if let Some(sem) = &effective_request.semantic {
+                        folded
+                            .view
+                            .check_semantic_guard(sem, local.wall_ns)
+                            .map_err(Refusal::reply)?;
+                    }
                     let mut prep = prepare_request_bytes(folded, &effective_request, &local)?;
                     prep.rights = rights;
                     prep.contingent_parent_filled = parent_filled_arg;
@@ -4295,6 +4316,23 @@ fn dispatch_committed(
         );
         return;
     }
+    if !is_cancel {
+        if let Some(sem) = source.semantic_guard() {
+            if let Err(reason) = ledger.guards().check_semantic_pre_send(sem, clock::now().wall_ns) {
+                refuse_pre_send(
+                    pending,
+                    writer,
+                    stop,
+                    client_order_id,
+                    origin,
+                    account,
+                    reason,
+                    &mut inbox.pending_intents,
+                );
+                return;
+            }
+        }
+    }
 
     // 3. Dispatch strictly by the venue's declared `OrderTransport` (zero venue-name switches!).
     let mut probe = WriteProbe::new(
@@ -4415,6 +4453,14 @@ fn dispatch_committed(
                                 account: account.to_owned(),
                                 guard,
                             });
+                        }
+                        if let Some(sem) = source.semantic_guard() {
+                            ledger.guards().register_semantic(
+                                client_order_id.to_owned(),
+                                origin.to_owned(),
+                                account.to_owned(),
+                                sem.clone(),
+                            );
                         }
                     }
                     let dispatch = Dispatch {
@@ -4631,6 +4677,14 @@ fn dispatch_committed(
                                 account: account.to_owned(),
                                 guard,
                             });
+                        }
+                        if let Some(sem) = source.semantic_guard() {
+                            ledger.guards().register_semantic(
+                                client_order_id.to_owned(),
+                                origin.to_owned(),
+                                account.to_owned(),
+                                sem.clone(),
+                            );
                         }
                     }
                     return;
@@ -5797,6 +5851,7 @@ mod tests {
             decision: None,
             guards: Vec::new(),
             contingent: None,
+            semantic: None,
         };
         let local = Local {
             wall_ns: st.wall_ns,

@@ -19,9 +19,9 @@ pub mod transition;
 
 pub use custody::{CatalogReply, CatalogRequest, PinListing, Pinned, PinnedSource, PIN_LISTING_CHANNEL};
 pub use event::{
-    scoped_key, AccountFact, CustodyScope, DispatchOutcome, Event, LevelOp, LevelUpdate,
-    LifecycleKind, OrderIntent, PositionBasis, PositionFact, PostingOrder, RfqAction, RfqDetails,
-    RfqLegSelection, SettlementClaimInput, Stamp, StatedValue,
+    declaration_key, scoped_key, AccountFact, CustodyScope, DispatchOutcome, Event, LevelOp,
+    LevelUpdate, LifecycleKind, OrderIntent, PositionBasis, PositionFact, PostingOrder, RfqAction,
+    RfqDetails, RfqLegSelection, SettlementClaimInput, Stamp, StatedValue,
 };
 pub use source::{
     ConservationObligation, ConservationRequirement, ConservationSubject, OccurrenceSource,
@@ -33,7 +33,7 @@ pub use market::{
 };
 pub use transition::{
     Act, ContingentParent, DecisionRef, Exercise, GuardSource, MarketRead, Op, OrderRequest,
-    ParentFillOutcome, QuoteGuard, Transition, format_q_ratio, parse_q_ratio,
+    ParentFillOutcome, QuoteGuard, SemanticGuard, Transition, format_q_ratio, parse_q_ratio,
     scale_contingent_quantity,
 };
 pub use state::{

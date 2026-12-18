@@ -38,6 +38,7 @@ fn take() -> OrderRequest {
         deadline_monotonic_ns: 100,
         guards: Vec::new(),
         contingent: None,
+        semantic: None,
     }
 }
 

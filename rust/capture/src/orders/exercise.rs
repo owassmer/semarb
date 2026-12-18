@@ -390,6 +390,7 @@ mod tests {
             decision: Some(DecisionRef { menu: [7; 32], alternative: 0, chain: [9; 32], cut: 39 }),
             guards: vec![QuoteGuard { source, low: Some(Q::from_u64(100_000)), high: None }],
             contingent: None,
+            semantic: None,
         };
         let good = Exercise { request, reads: vec![upstream, target] };
         let mut bytes = Vec::new();
@@ -526,6 +527,7 @@ mod tests {
             decision: Some(DecisionRef { menu: [3; 32], alternative: 0, chain: [5; 32], cut: 105 }),
             guards: Vec::new(),
             contingent: None,
+            semantic: None,
         };
         let good = Exercise { request, reads: vec![target] };
         // Positive: calm 4s-old book executes cleanly at 10.5s (inside 12s continuity deadline).

@@ -2291,6 +2291,7 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
         decision: None,
         guards: Vec::new(),
         contingent: None,
+        semantic: None,
     };
 
     // The venue receives exactly the body a hand-written wire for this order states.
@@ -2359,6 +2360,7 @@ fn an_order_request_reaches_the_venue_as_the_wire_its_terms_state() {
         decision: None,
         guards: Vec::new(),
         contingent: None,
+        semantic: None,
     };
     // Reuse native requests on the real submission socket. A resumed
     // cancellation has priority even after the entries were classified.
@@ -2583,6 +2585,7 @@ fn an_order_on_a_listing_its_venue_halted_is_refused_and_nothing_is_sent() {
         decision: None,
         guards: Vec::new(),
         contingent: None,
+        semantic: None,
     };
     let mut bytes = Vec::new();
     view::encoding::Encoded::encode(&request, &mut bytes);
@@ -2852,7 +2855,7 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
             ).unwrap(),
             immediate: true, post_only: false,
         },
-        deadline_monotonic_ns: deadline, decision: None, guards: Vec::new(), contingent: None,
+        deadline_monotonic_ns: deadline, decision: None, guards: Vec::new(), contingent: None, semantic: None,
     };
     let mut inbox = super::OrderInbox { cells_path: Some(path.clone()), ..Default::default() };
     assert!(inbox.read_shm_cell("kalshi", &listing, 2).is_none());
@@ -3590,6 +3593,7 @@ mod guard_cancel_drills {
                 high: None,
             }],
             contingent: None,
+            semantic: None,
         };
         let mut encoded = Vec::new();
         view::encoding::Encoded::encode(&req, &mut encoded);
@@ -3639,6 +3643,317 @@ mod guard_cancel_drills {
 
         let findings = audited(&dir);
         assert_eq!(findings.len(), 2, "enter + MarketLane guard cancel");
+        assert_eq!(findings[0].verdict, Verdict::Supported);
+        assert_eq!(findings[1].verdict, Verdict::Supported);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semantic_guard_refuses_stale_pre_send_and_cancels_resting_on_catalog_rule_edit() {
+        use exact::name::{Agreement, Scoped};
+        use exact::num::{PosMag, PosQ, Sign, Q};
+        use view::{Act, OrderIntent, OrderRequest, SemanticGuard};
+
+        let dir = scratch("semantic-guard-drill");
+        let _ = fs::remove_dir_all(&dir);
+        let (cfg, listener, server_cfg) = seed(&dir);
+        let run_id = tape::clock::now().wall_ns;
+        let writer =
+            Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open_live"));
+        let stop = StopSignal::new();
+
+        let running = crate::applier::spawn_run(
+            &writer, None, None, run_id, &Arc::new(crate::latency::LatencyRegistry::new()), &stop,
+        ).expect("start both planes");
+        let (fold_handle, ledger) = running.custody;
+
+        writer
+            .append_durable(Record::Began {
+                run_id,
+                monotonic_clock: tape::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0; 32],
+            })
+            .expect("began");
+        let bundle =
+            codec::provenance::load_scoped_bundle(&loopback_sources(), |origin| origin == "kalshi")
+                .expect("loopback bundle");
+        let governor = Arc::new(crate::governor::RateGovernor::new());
+        let _ = governor.configure_from_term_events(&bundle.declarations);
+        for source in bundle.frames {
+            writer
+                .append_with_class(
+                    Record::Frame {
+                        stream_id: 99,
+                        origin: source.origin,
+                        channel: source.channel,
+                        account: String::new(),
+                        direction: tape::record::Direction::In,
+                        kind: 200,
+                        payload: source.payload,
+                    },
+                    StorageClass::Permanent,
+                )
+                .expect("bundle frame");
+        }
+        writer
+            .append_durable(Record::Word {
+                said: "SemanticGuard pre-send and resting cancel drill".to_owned(),
+                at: "2026-12-14T21:00:00Z".to_owned(),
+                given_in: "semantic-guard-drill".to_owned(),
+                acting: vec!["kalshi".to_owned()],
+                withdrawn_bound: None,
+            })
+            .expect("word");
+        let pin = super::catalog_pin(&dir, "KXKA");
+        writer.append_durable(intake::pin::encode_record(&pin)).expect("pin in custody");
+        let listing = Agreement::of(Scoped::of(b"kalshi market", b"KXKA"));
+        let decl_key = view::declaration_key(b'L', listing.id());
+        let actual_digest = ledger
+            .now({
+                let decl_key = decl_key.clone();
+                move |folded| folded.view.last_declared(&decl_key).copied()
+            })
+            .expect("synced")
+            .expect("KXKA declaration digest in custody");
+        let cells_path = crate::applier::cells_path(&dir, None);
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let (cancel_tx, cancel_rx) = mpsc::channel::<(String, String, Instant)>();
+        let accepts_srv = Arc::clone(&accepts);
+        let server_stop_srv = Arc::clone(&server_stop);
+        let server = thread::spawn(move || {
+            listener.set_nonblocking(true).expect("nb");
+            let give_up = Instant::now() + Duration::from_secs(30);
+            while !server_stop_srv.load(Ordering::SeqCst) && Instant::now() < give_up {
+                let stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let server_cfg = Arc::clone(&server_cfg);
+                let cancel_tx = cancel_tx.clone();
+                thread::spawn(move || {
+                    stream.set_nonblocking(false).expect("blocking");
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let conn = ServerConnection::new(server_cfg).expect("srv conn");
+                    let mut tls = StreamOwned::new(conn, stream);
+                    while let Some((method, target, body)) = read_request(&mut tls) {
+                        if method == "DELETE" {
+                            let arrived = Instant::now();
+                            let path_part = target.split('?').next().expect("delete path");
+                            let oid = path_part.rsplit('/').next().expect("delete oid");
+                            let _ = cancel_tx.send((method, target.clone(), arrived));
+                            let payload = format!(
+                                r#"{{"order_id":"{oid}","reduced_by":"5.00","ts_ms":1796885253069}}"#
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+                                payload.len()
+                            );
+                            let _ = tls.write_all(resp.as_bytes());
+                            let _ = tls.flush();
+                            continue;
+                        }
+                        let cid = serde_json::from_slice::<serde_json::Value>(&body)
+                            .expect("order json")["client_order_id"]
+                            .as_str()
+                            .expect("cid")
+                            .to_owned();
+                        let payload = format!(
+                            r#"{{"order_id":"ex-{cid}","client_order_id":"{cid}","fill_count":"0.00","remaining_count":"5.00","ts_ms":1796885233179}}"#
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = tls.write_all(resp.as_bytes());
+                        let _ = tls.flush();
+                    }
+                });
+            }
+        });
+
+        let submissions = Submissions::bind(&dir).expect("bind submissions");
+        let boundary_writer = Arc::clone(&writer);
+        let boundary_ledger = ledger.clone();
+        let boundary_creds = Arc::clone(&cfg.credentials);
+        let boundary_trust = Arc::clone(&cfg.trust);
+        let boundary_overrides = cfg.host_overrides.clone();
+        let boundary_gov = Arc::clone(&governor);
+        let boundary_stop = stop.clone();
+        let boundary = thread::spawn(move || {
+            serve_order_boundary_with_planes(
+                submissions,
+                boundary_writer,
+                boundary_ledger,
+                boundary_creds,
+                boundary_trust,
+                boundary_overrides,
+                None,
+                boundary_gov,
+                boundary_stop,
+                run_id,
+                None,
+                PlaneBoundaryConfig { cells_path: Some(cells_path), ..PlaneBoundaryConfig::default() },
+                codec::declared().expect("fixture bindings"),
+            );
+        });
+
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        while accepts.load(Ordering::SeqCst) < 2 && Instant::now() < ready_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(accepts.load(Ordering::SeqCst) >= 2);
+
+        let ratio = |num: u64, den: u64| {
+            Q::Of {
+                sign: Sign::Pos,
+                size: PosQ::of(
+                    PosMag::from_u64(num).expect("num"),
+                    PosMag::from_u64(den).expect("den"),
+                ),
+            }
+        };
+        let make_req = |id: &str, sem: SemanticGuard| {
+            let req = OrderRequest {
+                client_order_id: id.to_owned(),
+                origin: "kalshi".to_owned(),
+                account: Some("drill-key".to_owned()),
+                act: Act::Enter {
+                    listing: listing.clone(),
+                    intent: OrderIntent::BuyLong,
+                    quantity: Q::from_u64(5),
+                    limit: ratio(45, 100),
+                    immediate: false,
+                    post_only: true,
+                },
+                deadline_monotonic_ns: tape::clock::now().monotonic_ns + 5_000_000_000,
+                decision: None,
+                guards: Vec::new(),
+                contingent: None,
+                semantic: Some(sem),
+            };
+            let mut bytes = Vec::new();
+            view::encoding::Encoded::encode(&req, &mut bytes);
+            bytes
+        };
+        let now_wall = tape::clock::now().wall_ns;
+        let lx_key = view::scoped_key(listing.id());
+
+        // Adversarial 1: expired `valid_until_ns` refuses pre-send before touching the wire.
+        let expired_bytes = make_req(
+            "ord-sem-exp",
+            SemanticGuard {
+                declarations: vec![(decl_key.clone(), actual_digest)],
+                open_listings: vec![lx_key.clone()],
+                sources: Vec::new(),
+                valid_until_ns: Some(now_wall - 1),
+                sem_gens: Vec::new(),
+            },
+        );
+        let exp_err = Submitter::new(&dir).send(&expired_bytes).expect_err("expired guard must refuse").to_string();
+        assert_eq!(exp_err, "submission refused: semantic_guard_expired");
+
+        // Adversarial 2: mismatched declaration digest refuses pre-send before touching the wire.
+        let mut bad_digest = actual_digest;
+        bad_digest[0] ^= 0xff;
+        let stale_bytes = make_req(
+            "ord-sem-stale",
+            SemanticGuard {
+                declarations: vec![(decl_key.clone(), bad_digest)],
+                open_listings: vec![lx_key.clone()],
+                sources: Vec::new(),
+                valid_until_ns: Some(now_wall + 60_000_000_000),
+                sem_gens: Vec::new(),
+            },
+        );
+        let stale_err = Submitter::new(&dir).send(&stale_bytes).expect_err("stale declaration digest must refuse").to_string();
+        assert_eq!(stale_err, "submission refused: semantic_guard_declaration_changed");
+
+        // Positive: valid SemanticGuard enters cleanly (HTTP 201) and registers on GuardBook.
+        let valid_bytes = make_req(
+            "ord-sem-live",
+            SemanticGuard {
+                declarations: vec![(decl_key, actual_digest)],
+                open_listings: vec![lx_key],
+                sources: Vec::new(),
+                valid_until_ns: Some(now_wall + 60_000_000_000),
+                sem_gens: Vec::new(),
+            },
+        );
+        assert_eq!(
+            Submitter::new(&dir).send(&valid_bytes).expect("valid semantic guard enters"),
+            "http 201"
+        );
+
+        // Live catalog-plane rule edit for KXKA arrives on the tape: catalog applier -> MarketLane
+        // -> GuardBook::check detects the changed declaration digest and immediately fires DELETE!
+        let pushed = Instant::now();
+        writer
+            .append_with_class(
+                Record::Frame {
+                    stream_id: 99,
+                    origin: "kalshi".to_owned(),
+                    channel: "rest/events".to_owned(),
+                    account: String::new(),
+                    direction: tape::record::Direction::In,
+                    kind: 200,
+                    payload: serde_json::json!({
+                        "events": [{
+                            "event_ticker": "EVKA",
+                            "series_ticker": "KXKA",
+                            "title": "Amended KXKA rules",
+                            "markets": [{
+                                "ticker": "KXKA",
+                                "event_ticker": "EVKA",
+                                "title": "Amended KXKA market",
+                                "rules_primary": "Amended governing settlement text v2",
+                                "status": "active",
+                                "can_close_early": false,
+                                "fractional_trading_enabled": true,
+                                "price_ranges": [{
+                                    "start": "0.0000",
+                                    "end": "1.0000",
+                                    "step": "0.0100"
+                                }]
+                            }]
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                },
+                StorageClass::Permanent,
+            )
+            .expect("append amended KXKA catalog frame");
+
+        let (method, target, arrived) = cancel_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("catalog-plane rule edit must trigger wire DELETE cancel");
+        println!(
+            "live catalog-plane SemanticGuard rule-edit-to-wire cancel: {} us",
+            arrived.duration_since(pushed).as_micros()
+        );
+        assert_eq!(method, "DELETE");
+        assert_eq!(
+            target,
+            "/trade-api/v2/portfolio/events/orders/ex-ord-sem-live?market_ticker=KXKA"
+        );
+
+        stop.trigger("semantic_guard_drill_done");
+        server_stop.store(true, Ordering::SeqCst);
+        boundary.join().expect("boundary join");
+        writer.close("semantic_guard_drill_done").expect("close");
+        fold_handle.join().expect("fold join");
+        running.catalog.0.join().expect("catalog join");
+        let _ = server.join();
+
+        let findings = audited(&dir);
+        assert_eq!(findings.len(), 2, "enter + SemanticGuard cancel");
         assert_eq!(findings[0].verdict, Verdict::Supported);
         assert_eq!(findings[1].verdict, Verdict::Supported);
         let _ = fs::remove_dir_all(&dir);
@@ -4265,6 +4580,7 @@ mod plane1_custody_drills {
             decision: Some(view::DecisionRef { menu, chain, alternative: 0, cut }),
             guards: vec![view::QuoteGuard { source, low: Some(ratio(47, 100)), high: Some(ratio(51, 100)) }],
             contingent: None,
+            semantic: None,
         };
         let mut canonical = take_req.clone();
         canonical.deadline_monotonic_ns = 0;
@@ -4325,6 +4641,7 @@ mod plane1_custody_drills {
             decision: Some(view::DecisionRef { menu, chain, alternative: 2, cut }),
             guards: Vec::new(),
             contingent: None,
+            semantic: None,
         };
         grant["acts"].as_array_mut().unwrap().push(json!({"column": 2}));
         grant["orders"].as_array_mut().unwrap().push(json!(rest_req.client_order_id));
@@ -4680,6 +4997,7 @@ mod plane1_custody_drills {
             decision: None,
             guards: Vec::new(),
             contingent: None,
+            semantic: None,
         };
         let err_unknown = submitter
             .send(&encode_order_req(&unknown_req))
@@ -4709,6 +5027,7 @@ mod plane1_custody_drills {
             decision: None,
             guards: Vec::new(),
             contingent: None,
+            semantic: None,
         };
         let err_tampered = submitter
             .send(&encode_order_req(&tampered_req))
@@ -4760,6 +5079,7 @@ mod plane1_custody_drills {
             decision: None,
             guards: Vec::new(),
             contingent: None,
+            semantic: None,
         };
         let err_stale = submitter
             .send(&encode_order_req(&stale_take_req))
@@ -5844,6 +6164,7 @@ mod plane1_custody_drills {
             decision: Some(DecisionRef { menu, chain, alternative: alt, cut }),
             guards: Vec::new(),
             contingent,
+            semantic: None,
         };
 
         // Publish one jointly funded grant covering Scenario A (col 0: full 10/10) and
@@ -6009,6 +6330,7 @@ mod plane1_custody_drills {
                 decision: None,
                 guards,
                 contingent,
+                semantic: None,
             }
         };
 
@@ -6639,6 +6961,7 @@ mod plane1_custody_drills {
                 high: None,
             }],
             contingent: None,
+            semantic: None,
         };
 
         let publish_policy = |publication: &mut crate::decisions::grants::Publication,
@@ -7100,6 +7423,7 @@ mod order_fast_path_drills {
             decision: None,
             guards: Vec::new(),
             contingent: None,
+            semantic: None,
         };
 
         // 1. Exact parity between direct-byte fast path and legacy `serde_json::Value` path.

@@ -905,16 +905,22 @@ fn bind(
     if now.monotonic_ns >= expires {
         return Err("decision_order_expired_or_extended".into());
     }
+    if let Some(sem) = &request.semantic {
+        view.check_semantic_guard(sem, now.wall_ns)?;
+    }
     local.wall_ns = now.wall_ns;
     local.monotonic_ns = now.monotonic_ns;
     let at = utc_from_wall_ns(now.wall_ns);
     let (_, _, account) = destination(view, origin, request.account.as_deref(), local, &at)
         .map_err(|err| err.reason)?;
     let targets = listings(view, &request)?;
-    let (venue, until) = venues.entry(origin.clone()).or_insert_with(|| {
+    let (venue, mut until) = venues.entry(origin.clone()).or_insert_with(|| {
         let (binding, until) = view.bind_venue(origin, &at);
         (Arc::new(binding), until)
     }).clone();
+    if let Some(sem_until) = request.semantic.as_ref().and_then(|s| s.valid_until_ns) {
+        earlier(&mut until, &utc_from_wall_ns(sem_until));
+    }
     for listing in &targets {
         let key = view::scoped_key(listing.id());
         if let Some(reason) = failures.get(&(origin.clone(), key.clone())) {

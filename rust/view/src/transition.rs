@@ -59,6 +59,40 @@ pub struct QuoteGuard {
     pub high: Option<Q>,
 }
 
+/// Wire-speed semantic validity region attached to an [`OrderRequest`] (`CONSTITUTION.md` §6.3):
+/// verified pre-send in `capture::orders` and watched continuously on the catalog/market lane in
+/// `intake::guards::GuardBook` while the order rests. Any breach aborts pre-send or cancels the
+/// resting order immediately without waiting on downstream pricing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SemanticGuard {
+    /// Canonical declaration keys (`declaration_key(b'L' | b'A', scoped)`) bound to their exact
+    /// 32-byte declaration digests (`View::last_declared`) at valuation. Any declaration change on
+    /// a watched listing or ancestor breaches immediately.
+    pub declarations: Vec<(Vec<u8>, [u8; 32])>,
+    /// Listing keys (`(registry, code)`) that must remain open and undetermined (no
+    /// `Determination`, `SettlementFinalized`, retirement, or non-open `LifecycleSignal`).
+    pub open_listings: Vec<crate::Key>,
+    /// Bound governing-document sources (`(registry, code)`) with their expected SHA-256 content
+    /// digests. A `SourceServed` with a different digest or `SourceUnavailable` breaches immediately.
+    pub sources: Vec<(crate::Key, [u8; 32])>,
+    /// Exclusive wall-clock validity ceiling in nanoseconds (`min(trading_close, next
+    /// ContractSpec / TradingClose boundary)`). `None` leaves wall-clock ceiling unguarded.
+    pub valid_until_ns: Option<u64>,
+    /// Relational System One semantic generation expectations (`(key_hash, state_digest)`) checked
+    /// lock-free against the catalog's SHM `SemGen` table for cross-claim $\Gamma$ refutations.
+    pub sem_gens: Vec<(u64, u64)>,
+}
+
+impl SemanticGuard {
+    pub fn is_empty(&self) -> bool {
+        self.declarations.is_empty()
+            && self.open_listings.is_empty()
+            && self.sources.is_empty()
+            && self.valid_until_ns.is_none()
+            && self.sem_gens.is_empty()
+    }
+}
+
 /// A market observation used to exercise a conditional order. Reads are in
 /// guard order, followed by the target book for an immediate entry. The cut
 /// is exclusive. A cell sequence identifies a complete publication within
@@ -231,6 +265,9 @@ pub struct OrderRequest {
     /// When present, this order is held in `capture::orders` until the named parent IOC confirms
     /// filled on custody, then scaled strictly to the parent's confirmed fill before dispatch.
     pub contingent: Option<ContingentParent>,
+    /// Wire-speed semantic validity region checked pre-send in `capture::orders` and continuously
+    /// while resting in `intake::guards::GuardBook`; `None` for cancels and unguarded requests.
+    pub semantic: Option<SemanticGuard>,
 }
 
 impl OrderRequest {

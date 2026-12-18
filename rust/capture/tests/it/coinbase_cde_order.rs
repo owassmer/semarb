@@ -153,6 +153,7 @@ fn coinbase_cde_future_routes_through_recourse_subaccount_and_enforces_bounds() 
         decision: None,
         guards: Vec::new(),
         contingent: None,
+        semantic: None,
     };
 
     // Positive: 1 contract of SHP-20DEC30-CDE (`contract_size = 10000`, notional $33.00 + fee)
@@ -526,6 +527,7 @@ fn coinbase_cde_custody_mode_matches_full_fold_bounds_while_dropping_other_produ
         decision: None,
         guards: Vec::new(),
         contingent: None,
+        semantic: None,
     };
     let wire_full = wire_request(full.folded(), &req, &local).expect("full wire_request");
     let wire_cust = wire_request(custody.folded(), &req, &local).expect("custody wire_request");

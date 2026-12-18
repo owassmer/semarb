@@ -93,6 +93,7 @@ fn an_order_the_venue_states_open_at_the_tape_start_is_held_and_its_cancel_admit
         decision: None,
         guards: Vec::new(),
         contingent: None,
+        semantic: None,
     };
     let local = Local {
         wall_ns,
@@ -118,6 +119,7 @@ fn an_order_the_venue_states_open_at_the_tape_start_is_held_and_its_cancel_admit
         decision: None,
         guards: Vec::new(),
         contingent: None,
+        semantic: None,
     };
     if let Err(refusal) = wire_request(view, &by_venue_id, &local) {
         panic!(
@@ -137,6 +139,7 @@ fn an_order_the_venue_states_open_at_the_tape_start_is_held_and_its_cancel_admit
         decision: None,
         guards: Vec::new(),
         contingent: None,
+        semantic: None,
     };
     let Err(refusal) = wire_request(view, &unknown_id, &local) else {
         panic!("unknown raw venue id must be refused");

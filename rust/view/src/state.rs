@@ -2456,6 +2456,136 @@ impl View {
         self.declared.get(entity)
     }
 
+    /// SHA-256 content digest of the currently active governing document for `key`, or `None` when
+    /// unacquired, unavailable, or in normative conflict.
+    pub fn source_content_digest(&self, key: &Key) -> Option<[u8; 32]> {
+        let lineage = self.source_lineages.get(key)?;
+        match lineage.resolution() {
+            SourceResolution::Active { version, .. } => {
+                let bytes = version.digest.bytes();
+                let mut out = [0u8; 32];
+                if bytes.len() == out.len() {
+                    out.copy_from_slice(bytes);
+                    Some(out)
+                } else {
+                    None
+                }
+            }
+            SourceResolution::NormativeConflict { .. }
+            | SourceResolution::Unavailable { .. }
+            | SourceResolution::Unacquired => None,
+        }
+    }
+
+    /// Check whether a [`crate::SemanticGuard`] still holds against this view at wall clock
+    /// `wall_ns`. Checks `valid_until_ns`, every watched listing/ancestor declaration digest held
+    /// by this view, open/undetermined status of every watched listing, and bound governing-source
+    /// digests. Fails closed with a specific static reason on any breach.
+    pub fn check_semantic_guard(
+        &self,
+        guard: &crate::SemanticGuard,
+        wall_ns: u64,
+    ) -> Result<(), &'static str> {
+        if guard.valid_until_ns.is_some_and(|until| wall_ns >= until) {
+            return Err("semantic_guard_expired");
+        }
+        for (decl_key, expected) in &guard.declarations {
+            if self.declared.get(decl_key).is_some_and(|actual| actual != expected) {
+                return Err("semantic_guard_declaration_changed");
+            }
+        }
+        for listing_key in &guard.open_listings {
+            let ag = Agreement::of(Scoped::of(&listing_key.0, &listing_key.1));
+            if self.payout_fix(&ag).is_some() || self.is_retired(&ag) {
+                return Err("semantic_guard_listing_not_open");
+            }
+            if let Some(latest) = self.lifecycle_signals.get(listing_key).and_then(|v| v.last()) {
+                if matches!(
+                    latest.kind,
+                    LifecycleKind::Halted
+                        | LifecycleKind::Closed
+                        | LifecycleKind::Finalized
+                        | LifecycleKind::CorporateAction
+                ) {
+                    return Err("semantic_guard_listing_not_open");
+                }
+            }
+        }
+        for (source_key, expected_sha) in &guard.sources {
+            if let Some(lineage) = self.source_lineages.get(source_key) {
+                match lineage.resolution() {
+                    SourceResolution::Active { version, .. }
+                        if version.digest.bytes() == expected_sha.as_slice() => {}
+                    SourceResolution::Active { .. }
+                    | SourceResolution::NormativeConflict { .. }
+                    | SourceResolution::Unavailable { .. } => {
+                        return Err("semantic_guard_source_changed");
+                    }
+                    SourceResolution::Unacquired => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Earliest future `ContractSpec` / `TradingClose` effective boundary (strictly `> wall_ns`)
+    /// matching `(origin, listing)`. Used to cap a [`crate::SemanticGuard`]'s `valid_until_ns`.
+    pub fn next_structural_term_boundary_after(
+        &self,
+        origin: &str,
+        listing: &Listing,
+        wall_ns: u64,
+    ) -> Option<u64> {
+        let Ok(code) = std::str::from_utf8(listing.agreement.id().code()) else {
+            return None;
+        };
+        let mut ctx: Option<BTreeMap<String, String>> = None;
+        let mut earliest: Option<u64> = None;
+        for term in self.all_structural_venue_terms() {
+            if term.origin != origin
+                || !matches!(
+                    term.rule,
+                    VenueTermRule::ContractSpec(_) | VenueTermRule::TradingClose { .. }
+                )
+            {
+                continue;
+            }
+            if term.effective_from.is_none() && term.effective_until.is_none() {
+                continue;
+            }
+            let scope_matches = if term.scope.role.is_some() {
+                false
+            } else if term.scope.when.is_empty() {
+                true
+            } else {
+                let map = ctx.get_or_insert_with(|| {
+                    crate::terms::build_term_context(code, Some(listing), &[])
+                });
+                crate::terms::scope_specificity(&term.scope, None, map).is_some()
+            };
+            if !scope_matches {
+                continue;
+            }
+            for instant in term.effective_from.iter().chain(&term.effective_until) {
+                let ns = match instant.ticks_ns() {
+                    Int::Zero => Some(0u64),
+                    Int::Of { sign: Sign::Pos, mag } => {
+                        let m = mag.as_mag();
+                        (m.limb_len() <= 1).then(|| m.limb_at(0))
+                    }
+                    Int::Of { sign: Sign::Neg, .. } => None,
+                };
+                if let Some(boundary) = ns.filter(|&b| b > wall_ns) {
+                    earliest = Some(match earliest {
+                        Some(prior) => prior.min(boundary),
+                        None => boundary,
+                    });
+                }
+            }
+        }
+        earliest
+    }
+
     /// The canonical declaration keys of current listings only. A restored recorder
     /// needs neither a resolved copy of every contract nor tombstones of retired ones.
     pub fn listed_entities(&self) -> impl ExactSizeIterator<Item = Vec<u8>> + '_ {
