@@ -3404,18 +3404,51 @@ impl InputTimes {
     }
 
     fn observed_with_age(&self, req: &OrderRequest, at: u64, aged: bool) -> Result<u64, String> {
+        let mut own_unaged = None;
         let first = match &req.act {
             Act::Enter { listing, .. } => {
                 let book_ns = self.book(&req.origin, listing)?;
                 if book_ns > at {
                     return Err("order cites a future book".into());
                 }
-                if aged { book_ns } else { at }
+                if aged {
+                    book_ns
+                } else {
+                    own_unaged = Some((req.origin.as_str(), listing));
+                    at
+                }
             }
             Act::RfqQuote { observed, .. } => observed.monotonic_ns,
             Act::Cancel { .. } => at,
         };
-        self.oldest(first, &req.guards, at)
+        let mut oldest = first;
+        if oldest > at {
+            return Err("order cites a future book".into());
+        }
+        for guard in &req.guards {
+            let observed = match &guard.source {
+                GuardSource::Book { origin, listing } => self.book(origin, listing)?,
+                GuardSource::Stream { party, quantity } => self
+                    .clocks
+                    .stream(&(scoped_key(party.id()), scoped_key(quantity.id())))
+                    .ok_or("guard lacks a unique publisher observation")?,
+            };
+            if observed > at {
+                return Err("guard cites future evidence".into());
+            }
+            // A lone passive/limit order's own maker-touch QuoteGuard checks live touch
+            // equality at wire time in capture::orders; a quiet book's historical last-tick
+            // stamp must not drag the order's read-anchored authority into the past.
+            let is_own_unaged = matches!(
+                (&guard.source, own_unaged),
+                (GuardSource::Book { origin, listing }, Some((req_origin, req_listing)))
+                    if origin == req_origin && listing == req_listing
+            );
+            if !is_own_unaged {
+                oldest = oldest.min(observed);
+            }
+        }
+        Ok(oldest)
     }
 
     // Stop a live search only on an explicit economic/caller deadline (`cap > 0`).
@@ -6969,6 +7002,59 @@ mod tests {
         assert_eq!(
             InputTimes::at(&folded).require_current(&read(late), &key.0, &key.1, None, &leg, false),
             Err("order lacks a book".to_owned()),
+        );
+        // Positive + adversarial control: a lone passive maker carrying its own self-book
+        // maker-touch QuoteGuard keeps read-anchored authority (`late`) even when the quiet book
+        // last ticked 150 s ago, whereas an aged joint leg (or an external book guard) still uses
+        // the guard's book stamp (`1`).
+        let self_listing = Agreement::of(NScoped::of(b"kalshi market", b"KX-QUIET"));
+        let self_guard = QuoteGuard {
+            source: GuardSource::Book {
+                origin: "kalshi".into(),
+                listing: self_listing.clone(),
+            },
+            low: Some(q(52, 100)),
+            high: None,
+        };
+        let passive_req = OrderRequest {
+            client_order_id: "passive-self-guard".into(),
+            origin: "kalshi".into(),
+            account: None,
+            act: Act::Enter {
+                listing: self_listing,
+                intent: view::OrderIntent::BuyLong,
+                quantity: Q::from_u64(10),
+                limit: q(52, 100),
+                immediate: false,
+                post_only: true,
+            },
+            deadline_monotonic_ns: 0,
+            decision: Some(DecisionRef {
+                menu: [1; 32],
+                alternative: 0,
+                chain: [2; 32],
+                cut: 1,
+            }),
+            guards: vec![self_guard],
+            contingent: None,
+            semantic: None,
+        };
+        assert_eq!(
+            lone.observed_with_age(&passive_req, late, false),
+            Ok(late),
+            "lone passive maker self-book guard must stay read-anchored"
+        );
+        assert_eq!(
+            lone.observed_with_age(&passive_req, late, true),
+            Ok(1),
+            "aged joint order must still age to the book's own stamp"
+        );
+        let mut auth_req = vec![passive_req];
+        let grants = authorize_requests(&mut auth_req, |r| lone.observed_with_age(r, late, false))
+            .expect("authorize self-guarded passive order");
+        assert_eq!(
+            grants[0]["expires_monotonic_ns"],
+            late + GUARDED_TRANSPORT_CEILING_NS
         );
 
         // Positive + adversarial control for Pareto-minimal conditional replacements:
