@@ -7,7 +7,72 @@ use exact::sparse::check_sparse_lp;
 mod frontier;
 pub(super) use frontier::bounded;
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, OnceLock, RwLock};
+
+// classified(measured_machine): bound shared funding path cache across concurrent Milestone B component lanes
+const PATHS_CACHE_MAX: usize = 65_536;
+// classified(measured_machine): retain per-component joint direction LP solutions across concurrent Milestone B components
+const JOINT_CACHE_MAX: usize = 128;
+
+fn hash_q<H: Hasher>(q: &Q, state: &mut H) {
+    match q {
+        Q::Zero => false.hash(state),
+        Q::Of { sign, size } => {
+            true.hash(state);
+            matches!(sign, exact::num::Sign::Pos).hash(state);
+            for mag in [size.numer().as_mag(), size.denom().as_mag()] {
+                mag.limb_len().hash(state);
+                for i in 0..mag.limb_len() {
+                    mag.limb_at(i).hash(state);
+                }
+            }
+        }
+    }
+}
+
+fn hash_matrix<H: Hasher>(m: &SparseMatrix, state: &mut H) {
+    m.rows.hash(state);
+    m.columns.hash(state);
+    m.coefficients.len().hash(state);
+    for e in &m.coefficients {
+        e.row.hash(state);
+        e.column.hash(state);
+        hash_q(&e.value, state);
+    }
+}
+
+fn block_key(matrix: &SparseMatrix, rhs: &[Q], cost: &[Q], native: usize) -> u64 {
+    let mut h = DefaultHasher::new();
+    native.hash(&mut h);
+    hash_matrix(matrix, &mut h);
+    rhs.len().hash(&mut h);
+    for v in rhs {
+        hash_q(v, &mut h);
+    }
+    cost.len().hash(&mut h);
+    for v in cost {
+        hash_q(v, &mut h);
+    }
+    h.finish()
+}
+
+fn joint_key(a: &SparseMatrix, b: &[Q], c: &[Q], n: usize, resources: usize) -> u64 {
+    let mut h = DefaultHasher::new();
+    n.hash(&mut h);
+    resources.hash(&mut h);
+    hash_matrix(a, &mut h);
+    b.len().hash(&mut h);
+    for v in b {
+        hash_q(v, &mut h);
+    }
+    c.len().hash(&mut h);
+    for v in c {
+        hash_q(v, &mut h);
+    }
+    h.finish()
+}
 
 // Ties are path-dependent. Reuse only an exact prefix of the sequence of
 // effective local costs on an identical matrix, RHS and native dimension.
@@ -22,7 +87,7 @@ struct PathPrices {
     terminal: Arc<Dictionary>,
 }
 
-static PATHS: Mutex<Vec<Mutex<Option<PathPrices>>>> = Mutex::new(Vec::new());
+static PATHS: OnceLock<RwLock<HashMap<u64, Arc<PathPrices>>>> = OnceLock::new();
 
 struct Block {
     columns: Vec<usize>,
@@ -239,7 +304,7 @@ struct JointPrice {
     price: DirectionPrice,
 }
 
-static JOINT: Mutex<Option<std::sync::Arc<JointPrice>>> = Mutex::new(None);
+static JOINT: OnceLock<RwLock<HashMap<u64, Arc<JointPrice>>>> = OnceLock::new();
 
 pub(super) fn solve(
     a: &SparseMatrix,
@@ -250,8 +315,10 @@ pub(super) fn solve(
 ) -> Result<Option<DirectionPrice>> {
     let start = std::time::Instant::now();
     check_deadline()?;
-    let prior = match JOINT.try_lock() {
-        Ok(saved) => saved.clone(),
+    let jkey = joint_key(a, b, c, n, resources);
+    let joint_cache = JOINT.get_or_init(Default::default);
+    let prior = match joint_cache.read() {
+        Ok(map) => map.get(&jkey).cloned(),
         Err(_) => None,
     };
     if let Some(saved) = prior.filter(|old| old.native == n && old.resources == resources
@@ -265,7 +332,15 @@ pub(super) fn solve(
         return Ok(Some(price));
     }
     let Partition { shared, mut blocks } = partition(a, b, c, n, resources);
-    let paths = support::Previous::take(&PATHS, blocks.len());
+    let block_keys: Vec<u64> = blocks
+        .iter()
+        .map(|block| block_key(&block.matrix, &block.rhs, &block.cost, block.columns.len()))
+        .collect();
+    let paths_cache = PATHS.get_or_init(Default::default);
+    let cached_paths: Vec<Option<Arc<PathPrices>>> = match paths_cache.read() {
+        Ok(map) => block_keys.iter().map(|k| map.get(k).cloned()).collect(),
+        Err(_) => vec![None; blocks.len()],
+    };
     let m = shared.len();
     let mut prices = vec![Q::zero(); m + blocks.len()];
     let mut changed = vec![true; m];
@@ -286,7 +361,7 @@ pub(super) fn solve(
         let before = proposals.len();
         let price_one = |id: usize, block: &mut Block, prices: &[Q], local_pivots: &mut usize| -> Result<Option<Proposal>> {
             check_deadline()?;
-            let slot = paths.slots[id].lock().expect("exclusive funding block");
+            let slot = cached_paths[id].as_deref();
             // Convexity prices change the admission threshold only. A block
             // reads no shared prices outside the rows named by its links.
             let covered = block.reduced.is_some() && !block.links.iter().any(|link| changed[link.row]);
@@ -298,7 +373,7 @@ pub(super) fn solve(
                 }
                 assert!(block.last.as_ref().is_some_and(|(cost, _)| *cost == cold));
             }
-            if !covered && !block.price(prices, local_pivots, slot.as_ref())? {
+            if !covered && !block.price(prices, local_pivots, slot)? {
                 if profile {
                     eprintln!("funding: unresolved block {id} with {} rows in round {rounds}", block.rows.len());
                 }
@@ -471,22 +546,42 @@ pub(super) fn solve(
         eprintln!("funding_work bases_reused={bases} blocks={} visited={} reused={reused} recomputed={} pivots={pivots} unchanged_prices={unchanged}",
             blocks.len(), blocks.len() * rounds, count - reused);
     }
-    for (block, slot) in blocks.into_iter().zip(&paths.slots) {
+    let mut updated_paths = Vec::new();
+    for (block, key) in blocks.into_iter().zip(block_keys) {
         if !block.failed && block.cached != block.history.len() {
-            *slot.lock().expect("exclusive funding block") = Some(PathPrices {
-                initial: block.initial.expect("priced first basis"), terminal: block.basis,
-                matrix: block.matrix, rhs: block.rhs, native: block.columns.len(), steps: block.history,
-            });
+            updated_paths.push((
+                key,
+                Arc::new(PathPrices {
+                    initial: block.initial.expect("priced first basis"),
+                    terminal: block.basis,
+                    matrix: block.matrix,
+                    rhs: block.rhs,
+                    native: block.columns.len(),
+                    steps: block.history,
+                }),
+            ));
+        }
+    }
+    if !updated_paths.is_empty() {
+        if let Ok(mut map) = paths_cache.write() {
+            if map.len() > PATHS_CACHE_MAX || updated_paths.len() > PATHS_CACHE_MAX - map.len() {
+                map.clear();
+            }
+            for (k, v) in updated_paths {
+                map.insert(k, v);
+            }
         }
     }
     let price = DirectionPrice { primal, dual, objective, pivots: pivots + master_pivots };
-    let saved = std::sync::Arc::new(JointPrice {
+    let saved = Arc::new(JointPrice {
         a: a.clone(), b: b.to_vec(), c: c.to_vec(), native: n, resources, price: price.clone(),
     });
-    let _old = match JOINT.try_lock() {
-        Ok(mut slot) => slot.replace(saved),
-        Err(_) => None,
-    };
+    if let Ok(mut map) = joint_cache.write() {
+        if map.len() >= JOINT_CACHE_MAX && !map.contains_key(&jkey) {
+            map.clear();
+        }
+        map.insert(jkey, saved);
+    }
     Ok(Some(price))
 }
 
@@ -529,5 +624,44 @@ mod tests {
                 assert_eq!(warm.prefix, usize::from(!changed));
             }
         }
+    }
+
+    #[test]
+    fn alternating_disjoint_components_retain_joint_and_block_path_caches() {
+        // Two independent shared-budget problems (modeling concurrent Kalshi & PMUS Milestone B
+        // components) must never evict each other's JOINT or PATHS entries across cuts.
+        let make = |budget: u64, n_blocks: usize, base_cost: u64, tweak_last: bool| {
+            let mut rows = Rows::default();
+            let shared = rows.push(Q::from_u64(budget));
+            let mut cost = Vec::with_capacity(n_blocks);
+            for j in 0..n_blocks {
+                rows.add(shared, j, Q::one());
+                let cap = rows.push(if tweak_last && j + 1 == n_blocks {
+                    Q::from_u64(2)
+                } else {
+                    Q::one()
+                });
+                rows.add(cap, j, Q::one());
+                cost.push(Q::from_u64(base_cost + u64::try_from(j).unwrap()).neg());
+            }
+            rows.standard(cost)
+        };
+        let (a1, b1, c1) = make(2, 4, 1, false);
+        let (a2, b2, c2) = make(3, 5, 100, false);
+
+        let p1_cold = solve(&a1, &b1, &c1, 4, 1).unwrap().unwrap();
+        assert!(p1_cold.pivots > 0);
+        let p2_cold = solve(&a2, &b2, &c2, 5, 1).unwrap().unwrap();
+        assert!(p2_cold.pivots > 0);
+
+        // Re-solving component 1 after component 2 must hit JOINT cache with 0 pivots.
+        let p1_warm = solve(&a1, &b1, &c1, 4, 1).unwrap().unwrap();
+        assert_eq!(p1_warm.pivots, 0);
+        assert!(p1_warm.primal == p1_cold.primal && p1_warm.objective == p1_cold.objective);
+
+        // Changing only 1 block of component 2 must reuse PATHS for its 4 unchanged blocks.
+        let (a2b, b2b, c2b) = make(3, 5, 100, true);
+        let p2_inc = solve(&a2b, &b2b, &c2b, 5, 1).unwrap().unwrap();
+        assert!(p2_inc.pivots < p2_cold.pivots);
     }
 }

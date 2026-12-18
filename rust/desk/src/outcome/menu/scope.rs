@@ -77,6 +77,10 @@ impl Funding {
     pub fn account(&self, origin: &str, account: &str) -> Option<&Arc<()>> {
         self.accounts.get(origin)?.get(account)
     }
+
+    pub fn marks(&self) -> Weak<()> {
+        Arc::downgrade(&self.marks)
+    }
 }
 
 #[derive(Default)]

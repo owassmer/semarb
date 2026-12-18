@@ -464,20 +464,29 @@ impl Alternatives {
     }
 }
 
-pub(super) fn compute_menu_id(
-    cut: u64,
-    chain: &[u8; 32],
-    numeraire: &Key,
-    alternatives: &Alternatives,
-) -> MenuId {
+pub(super) fn menu_id_prefix(cut: u64, chain: &[u8; 32], numeraire: &Key) -> Sha256 {
     let mut h = Sha256::new();
     h.update(b"semarb:menu:v2");
     h.update(cut.to_le_bytes());
     h.update(chain);
     field(&mut h, &numeraire.0);
     field(&mut h, &numeraire.1);
+    h
+}
+
+pub(super) fn compute_menu_id_with_prefix(prefix: &Sha256, alternatives: &Alternatives) -> MenuId {
+    let mut h = prefix.clone();
     h.update(alternatives.content().digest);
     h.finalize()
+}
+
+pub(super) fn compute_menu_id(
+    cut: u64,
+    chain: &[u8; 32],
+    numeraire: &Key,
+    alternatives: &Alternatives,
+) -> MenuId {
+    compute_menu_id_with_prefix(&menu_id_prefix(cut, chain, numeraire), alternatives)
 }
 
 impl Menu {
@@ -1718,57 +1727,300 @@ impl Scoped {
             };
             working.push((Working { order: o, leg }, settlement));
         }
-        let layout = state.layout.bind(&markets, bankroll, &working, lowered, publication);
+        let (layout, layout_rebuilt) =
+            state.layout.bind(&markets, bankroll, &working, lowered, publication);
         lap("coupling", &mut timing);
 
-        let build = |jobs: &[layout::Job]| {
-            let mut menus = Vec::with_capacity(jobs.len());
-            let mut refused = BTreeMap::new();
-            for job in jobs {
+        let publication_weak = publication.map(Arc::downgrade);
+        let marks_weak = state.funding.marks();
+        let can_warm = !layout_rebuilt
+            && snapshot.solicitations.is_empty()
+            && !state.warm.had_solicitations
+            && state.warm.scopes.len() == layout.jobs.len()
+            && state.warm.generation.ptr_eq(&markets.generation)
+            && state
+                .warm
+                .relation
+                .as_ref()
+                .zip(publication_weak.as_ref())
+                .is_some_and(|(a, b)| a.ptr_eq(b))
+            && state.warm.marks.ptr_eq(&marks_weak)
+            && state.warm.numeraire == bankroll.numeraire
+            && state.warm.anchors_assets == reward_anchors.assets
+            && state.warm.anchors_quotes == reward_anchors.quotes;
+
+        let prefix = menu_id_prefix(cut, &chain, &bankroll.numeraire);
+        let threads = menu_threads();
+        // classified(measured_machine): avoid worker dispatch overhead on tiny cuts
+        let parallel_threshold = 64usize;
+        let mut any_domain_changed = !can_warm;
+        let menus = if can_warm {
+            let mut dirty_jobs = BTreeSet::new();
+            for &idx in &markets.changed_indices {
+                if let Some(&job_idx) = layout.book_to_job.get(idx) {
+                    dirty_jobs.insert(job_idx);
+                }
+            }
+            for &j in &state.warm.exposed_jobs {
+                dirty_jobs.insert(j);
+            }
+            for &j in &layout.exposed_jobs {
+                dirty_jobs.insert(j);
+            }
+            let mut shape_changed = false;
+            for &j in &dirty_jobs {
+                let job = &layout.jobs[j];
                 let orders = job.working.iter().map(|&i| working[i].clone()).collect();
-                match Self::scope_menu(
+                let mut local_refused = BTreeMap::new();
+                let next_entry = match Self::scope_menu(
                     snapshot, bankroll, &layout::Projection { job, lowered, by_claim: &layout.factors },
                     &markets,
                     job.holdings.clone(), orders, &now, cut, &at, chain, &inventory,
-                    &reserved, &mut refused, reward_anchors, &state.worlds, &state.funding,
+                    &reserved, &mut local_refused, reward_anchors, &state.worlds, &state.funding,
                 ) {
                     Ok(mut menu) => {
-                        cover::offer(&mut menu, &markets, &job.books, &mut refused);
-                        menus.push(menu);
+                        cover::offer(&mut menu, &markets, &job.books, &mut local_refused);
+                        let has_baskets = !menu.alternatives.baskets().is_empty();
+                        books::CachedEntry::Menu(books::CachedScope {
+                            domain: menu.domain,
+                            alternatives: menu.alternatives,
+                            holdings: menu.holdings,
+                            working: menu.working,
+                            refusals: local_refused,
+                            has_baskets,
+                        })
                     }
-                    Err(reason) => *refused.entry(format!("scope: {reason}")).or_default() += 1,
+                    Err(reason) => books::CachedEntry::Refused(format!("scope: {reason}")),
+                };
+                let prev_entry = std::mem::replace(&mut state.warm.scopes[j], next_entry);
+                match prev_entry {
+                    books::CachedEntry::Menu(old) => {
+                        for (reason, count) in old.refusals {
+                            state.warm.sub_refusal(&reason, count);
+                        }
+                        if old.has_baskets {
+                            state.warm.basket_scopes.remove(&j);
+                        }
+                        match &state.warm.scopes[j] {
+                            books::CachedEntry::Menu(new_c) => {
+                                if !Arc::ptr_eq(&old.domain, &new_c.domain) {
+                                    any_domain_changed = true;
+                                }
+                            }
+                            books::CachedEntry::Refused(_) => {
+                                any_domain_changed = true;
+                                shape_changed = true;
+                            }
+                        }
+                    }
+                    books::CachedEntry::Refused(old_reason) => {
+                        state.warm.sub_refusal(&old_reason, 1);
+                        if matches!(state.warm.scopes[j], books::CachedEntry::Menu(_)) {
+                            any_domain_changed = true;
+                            shape_changed = true;
+                        }
+                    }
+                }
+                match state.warm.scopes[j].clone() {
+                    books::CachedEntry::Menu(new_c) => {
+                        for (reason, &count) in &new_c.refusals {
+                            state.warm.add_refusal(reason, count);
+                        }
+                        if new_c.has_baskets {
+                            state.warm.basket_scopes.insert(j);
+                        }
+                    }
+                    books::CachedEntry::Refused(reason) => {
+                        state.warm.add_refusal(&reason, 1);
+                    }
                 }
             }
-            (menus, refused)
-        };
-        // classified(measured_machine): avoid worker dispatch overhead on tiny cuts
-        let parallel_threshold = 64usize;
-        let mut menus = Vec::with_capacity(layout.jobs.len());
-        let mut merge = |(batch, counts): (Vec<Menu>, BTreeMap<String, u64>)| {
-            menus.extend(batch);
-            for (reason, count) in counts {
-                *refusals.entry(reason).or_default() += count;
+            state.warm.exposed_jobs = layout.exposed_jobs.iter().copied().collect();
+            if shape_changed {
+                state.warm.all_ok = state
+                    .warm
+                    .scopes
+                    .iter()
+                    .all(|e| matches!(e, books::CachedEntry::Menu(_)));
             }
-        };
-        let threads = menu_threads();
-        if threads > 1 && layout.jobs.len() >= parallel_threshold {
-            let chunk_size = layout.jobs.len().div_ceil(threads);
-            std::thread::scope(|scope| {
-                let workers: Vec<_> = layout.jobs.chunks(chunk_size)
-                    .map(|chunk| scope.spawn(|| build(chunk))).collect();
-                for worker in workers {
-                    merge(worker.join().expect("scope worker"));
+            for (reason, &count) in &state.warm.refusals {
+                *refusals.entry(reason.clone()).or_default() += count;
+            }
+            let assemble = |entries: &[books::CachedEntry]| -> Vec<Menu> {
+                let mut out = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    if let books::CachedEntry::Menu(cached) = entry {
+                        let id = compute_menu_id_with_prefix(&prefix, &cached.alternatives);
+                        out.push(Menu {
+                            id,
+                            cut,
+                            at,
+                            now: now.clone(),
+                            chain,
+                            numeraire: bankroll.numeraire.clone(),
+                            domain: Arc::clone(&cached.domain),
+                            inventory: Arc::clone(&inventory),
+                            reserved_uses: Arc::clone(&reserved),
+                            alternatives: cached.alternatives.clone(),
+                            holdings: cached.holdings.clone(),
+                            working: cached.working.clone(),
+                        });
+                    }
                 }
-            });
+                out
+            };
+            let mut menus = Vec::with_capacity(state.warm.scopes.len());
+            if threads > 1 && state.warm.scopes.len() >= parallel_threshold {
+                let chunk_size = state.warm.scopes.len().div_ceil(threads);
+                std::thread::scope(|scope| {
+                    let workers: Vec<_> = state
+                        .warm
+                        .scopes
+                        .chunks(chunk_size)
+                        .map(|chunk| scope.spawn(|| assemble(chunk)))
+                        .collect();
+                    for worker in workers {
+                        menus.extend(worker.join().expect("warm scope assembly worker"));
+                    }
+                });
+            } else {
+                menus = assemble(&state.warm.scopes);
+            }
+            drop(markets);
+            if state.warm.all_ok {
+                super::joint::tranche::offer_slots(
+                    &mut menus,
+                    state.warm.basket_scopes.iter().copied(),
+                    bankroll,
+                    &mut refusals,
+                    |leg| state.admits_take(leg),
+                )?;
+                state.publish_warm(&menus, &dirty_jobs, at)?;
+            } else {
+                super::joint::tranche::offer(&mut menus, bankroll, &mut refusals, |leg| {
+                    state.admits_take(leg)
+                })?;
+                state.publish(&menus, at)?;
+            }
+            if any_domain_changed || shape_changed {
+                state.worlds.retain_live()?;
+            }
+            menus
         } else {
-            merge(build(&layout.jobs));
-        }
-        drop(markets);
-        // Structural scope reuse cannot retain a prior cut's buying power
-        // or outstanding reservations. Price any smaller tranche as its own act.
-        super::joint::tranche::offer(&mut menus, bankroll, &mut refusals, |leg| state.admits_take(leg))?;
-        state.publish(&menus, at)?;
-        state.worlds.retain_live()?;
+            let build = |jobs: &[layout::Job]| {
+                let mut entries = Vec::with_capacity(jobs.len());
+                let mut menus = Vec::with_capacity(jobs.len());
+                let mut refused = BTreeMap::new();
+                for job in jobs {
+                    let orders = job.working.iter().map(|&i| working[i].clone()).collect();
+                    let mut local_refused = BTreeMap::new();
+                    match Self::scope_menu(
+                        snapshot, bankroll, &layout::Projection { job, lowered, by_claim: &layout.factors },
+                        &markets,
+                        job.holdings.clone(), orders, &now, cut, &at, chain, &inventory,
+                        &reserved, &mut local_refused, reward_anchors, &state.worlds, &state.funding,
+                    ) {
+                        Ok(mut menu) => {
+                            cover::offer(&mut menu, &markets, &job.books, &mut local_refused);
+                            for (reason, &count) in &local_refused {
+                                *refused.entry(reason.clone()).or_default() += count;
+                            }
+                            let has_baskets = !menu.alternatives.baskets().is_empty();
+                            entries.push(books::CachedEntry::Menu(books::CachedScope {
+                                domain: Arc::clone(&menu.domain),
+                                alternatives: menu.alternatives.clone(),
+                                holdings: menu.holdings.clone(),
+                                working: menu.working.clone(),
+                                refusals: local_refused,
+                                has_baskets,
+                            }));
+                            menus.push(menu);
+                        }
+                        Err(reason) => {
+                            let msg = format!("scope: {reason}");
+                            *refused.entry(msg.clone()).or_default() += 1;
+                            entries.push(books::CachedEntry::Refused(msg));
+                        }
+                    }
+                }
+                (entries, menus, refused)
+            };
+            let mut warm_entries = Vec::with_capacity(layout.jobs.len());
+            let mut menus = Vec::with_capacity(layout.jobs.len());
+            let mut scope_refusals = BTreeMap::new();
+            let mut merge = |(entries, batch, counts): (Vec<books::CachedEntry>, Vec<Menu>, BTreeMap<String, u64>)| {
+                warm_entries.extend(entries);
+                menus.extend(batch);
+                for (reason, count) in counts {
+                    *scope_refusals.entry(reason.clone()).or_default() += count;
+                    *refusals.entry(reason).or_default() += count;
+                }
+            };
+            if threads > 1 && layout.jobs.len() >= parallel_threshold {
+                let chunk_size = layout.jobs.len().div_ceil(threads);
+                std::thread::scope(|scope| {
+                    let workers: Vec<_> = layout
+                        .jobs
+                        .chunks(chunk_size)
+                        .map(|chunk| scope.spawn(|| build(chunk)))
+                        .collect();
+                    for worker in workers {
+                        merge(worker.join().expect("scope worker"));
+                    }
+                });
+            } else {
+                merge(build(&layout.jobs));
+            }
+            let generation = markets.generation.clone();
+            let exposed_jobs: BTreeSet<usize> = layout.exposed_jobs.iter().copied().collect();
+            drop(markets);
+            let mut basket_scopes = BTreeSet::new();
+            let mut all_ok = true;
+            for (j, entry) in warm_entries.iter().enumerate() {
+                match entry {
+                    books::CachedEntry::Menu(c) => {
+                        if c.has_baskets {
+                            basket_scopes.insert(j);
+                        }
+                    }
+                    books::CachedEntry::Refused(_) => {
+                        all_ok = false;
+                    }
+                }
+            }
+            state.warm = books::WarmScopes {
+                generation,
+                relation: publication_weak,
+                marks: marks_weak,
+                numeraire: bankroll.numeraire.clone(),
+                anchors_assets: reward_anchors.assets.clone(),
+                anchors_quotes: reward_anchors.quotes.clone(),
+                exposed_jobs,
+                had_solicitations: !snapshot.solicitations.is_empty(),
+                scopes: warm_entries,
+                refusals: scope_refusals,
+                basket_scopes,
+                all_ok,
+            };
+            // Structural scope reuse cannot retain a prior cut's buying power
+            // or outstanding reservations. Price any smaller tranche as its own act.
+            if state.warm.all_ok {
+                super::joint::tranche::offer_slots(
+                    &mut menus,
+                    state.warm.basket_scopes.iter().copied(),
+                    bankroll,
+                    &mut refusals,
+                    |leg| state.admits_take(leg),
+                )?;
+            } else {
+                super::joint::tranche::offer(&mut menus, bankroll, &mut refusals, |leg| {
+                    state.admits_take(leg)
+                })?;
+            }
+            state.publish(&menus, at)?;
+            state.worlds.retain_live()?;
+            menus
+        };
         lap("scopes", &mut timing);
         Ok(Self {
             cut,

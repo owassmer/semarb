@@ -159,10 +159,20 @@ pub(in crate::outcome) fn offer(
     refusals: &mut BTreeMap<String, u64>,
     admits: impl Fn(&Leg) -> bool,
 ) -> Result<(), String> {
+    offer_slots(menus, 0..menus.len(), bankroll, refusals, admits)
+}
+
+pub(in crate::outcome) fn offer_slots(
+    menus: &mut [Menu],
+    slots: impl IntoIterator<Item = usize>,
+    bankroll: &BankrollState,
+    refusals: &mut BTreeMap<String, u64>,
+    admits: impl Fn(&Leg) -> bool,
+) -> Result<(), String> {
     let mut standing = Vec::new();
     let mut visited = 0;
     let mut added = 0;
-    for slot in 0..menus.len() {
+    for slot in slots {
         if menus[slot].alternatives.baskets().is_empty() {
             continue;
         }

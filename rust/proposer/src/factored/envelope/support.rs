@@ -8,34 +8,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-// A worker owns the previous comparison's local results exclusively for
-// this solve. An overlapping solve starts cold. Publish completed entries
-// even on expiry, so work already checked survives an interrupted search.
-// Slot numbers only propose matches. Each reader compares its full inputs.
-pub(super) struct Previous<T: 'static> {
-    home: &'static Mutex<Vec<Mutex<Option<T>>>>,
-    pub(super) slots: Vec<Mutex<Option<T>>>,
-}
-
-impl<T: 'static> Previous<T> {
-    pub(super) fn take(home: &'static Mutex<Vec<Mutex<Option<T>>>>, count: usize) -> Self {
-        let mut slots = match home.try_lock() {
-            Ok(mut old) => std::mem::take(&mut *old),
-            Err(_) => Vec::new(),
-        };
-        slots.resize_with(count, Mutex::default);
-        Self { home, slots }
-    }
-}
-
-impl<T: 'static> Drop for Previous<T> {
-    fn drop(&mut self) {
-        if let Ok(mut old) = self.home.try_lock() {
-            std::mem::swap(&mut *old, &mut self.slots);
-        }
-    }
-}
-
 // classified(measured_machine): bound shared screen/feasible cache cardinality across concurrent Milestone B component lanes
 const KEYED_CACHE_MAX: usize = 65_536;
 

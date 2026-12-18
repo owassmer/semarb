@@ -77,6 +77,8 @@ pub(super) struct Layout {
     relation: Option<Weak<LoweredJointRelation>>,
     extra: Extra,
     pub jobs: Vec<Job>,
+    pub book_to_job: Vec<usize>,
+    pub exposed_jobs: Vec<usize>,
     pub factors: Arc<Incidence>,
 }
 
@@ -104,7 +106,7 @@ impl Cache {
         working: &[BoundWorking],
         lowered: &LoweredJointRelation,
         publication: Option<&Arc<LoweredJointRelation>>,
-    ) -> &Layout {
+    ) -> (&Layout, bool) {
         let extra = Extra {
             numeraire: bankroll.numeraire.clone(),
             bilateral: markets[markets.public..]
@@ -146,13 +148,14 @@ impl Cache {
         let previous = self.0.as_ref().filter(|old| {
             old.relation.as_ref().zip(relation.as_ref()).is_some_and(|(a, b)| a.ptr_eq(b))
         });
-        if !previous.is_some_and(|old| old.public.ptr_eq(&markets.generation) && old.extra == extra) {
+        let rebuilt = !previous.is_some_and(|old| old.public.ptr_eq(&markets.generation) && old.extra == extra);
+        if rebuilt {
             // Membership and custody can move between semantic publications.
             // They change which occurrences join, never the occurrences themselves.
             let factors = previous.map(|old| Arc::clone(&old.factors));
             self.0 = Some(Layout::build(markets, lowered, relation, extra, factors));
         }
-        self.0.as_ref().expect("layout bound")
+        (self.0.as_ref().expect("layout bound"), rebuilt)
     }
 }
 
@@ -266,9 +269,11 @@ impl Layout {
                 idx
             }
         };
+        let mut book_to_job = Vec::with_capacity(markets.len());
         for i in 0..markets.len() {
             let slot = job_slot(components.find(i), &mut jobs);
             jobs[slot].books.push(i);
+            book_to_job.push(slot);
         }
         for (position, node) in held.into_iter().enumerate() {
             let slot = job_slot(components.find(node), &mut jobs);
@@ -278,11 +283,19 @@ impl Layout {
             let slot = job_slot(components.find(node), &mut jobs);
             jobs[slot].working.push(position);
         }
+        let mut exposed_jobs = Vec::new();
+        for (j, job) in jobs.iter().enumerate() {
+            if !job.holdings.is_empty() || !job.working.is_empty() {
+                exposed_jobs.push(j);
+            }
+        }
         Self {
             public: markets.generation.clone(),
             relation,
             extra,
             jobs,
+            book_to_job,
+            exposed_jobs,
             factors,
         }
     }
@@ -322,7 +335,7 @@ mod tests {
         let (markets, _) = directory.materialize();
         let mut cache = Cache::default();
         let incidence = cache.bind(&markets, &bankroll, &[], &publication, Some(&publication))
-            .factors.clone();
+            .0.factors.clone();
         assert_eq!(incidence[&leg.listing], [(0, 0), (0, 1)]);
         bankroll.holdings.push(crate::outcome::world::HeldClaim {
             origin: leg.origin.clone(),
@@ -336,11 +349,11 @@ mod tests {
             venue: claims[0].venue.clone(),
             settlement: claims[0].settlement.clone(),
         });
-        let held_layout = cache.bind(&markets, &bankroll, &[], &publication, Some(&publication));
+        let (held_layout, _) = cache.bind(&markets, &bankroll, &[], &publication, Some(&publication));
         assert!(Arc::ptr_eq(&incidence, &held_layout.factors));
         assert_eq!(held_layout.jobs[0].holdings, [0]);
         let withdrawn = Arc::new(LoweredJointRelation::default());
-        let empty = cache.bind(&markets, &bankroll, &[], &withdrawn, Some(&withdrawn));
+        let (empty, _) = cache.bind(&markets, &bankroll, &[], &withdrawn, Some(&withdrawn));
         assert!(empty.factors.is_empty());
         let by_claim = incidence;
         let job = Job::default();

@@ -116,7 +116,13 @@ impl Directory {
     }
 
     pub fn materialize(&mut self) -> (Markets<'_>, Refusals) {
-        for name in std::mem::take(&mut self.refresh) {
+        // classified(measured_machine): splice small membership edits in place instead of rebuilding the full 200k-entry Vec
+        const SPLICE_LIMIT: usize = 64;
+        let refresh = std::mem::take(&mut self.refresh);
+        let splice_allowed = refresh.len() <= SPLICE_LIMIT;
+        let mut changed_indices = Vec::new();
+        let mut membership_changed = false;
+        for name in refresh {
             let target = (&name.0, &name.1);
             let first = self
                 .ordered
@@ -130,11 +136,17 @@ impl Directory {
             };
             if end - first != current.len() {
                 // A membership edit shifts dense menu coordinates.
-                self.ordered = self.admitted.values().flatten().cloned().collect();
                 self.generation = Arc::default();
+                membership_changed = true;
+                if splice_allowed {
+                    self.ordered.splice(first..end, current.iter().cloned());
+                    continue;
+                }
+                self.ordered = self.admitted.values().flatten().cloned().collect();
                 break;
             }
-            for (old, new) in self.ordered[first..end].iter_mut().zip(current) {
+            for (offset, (old, new)) in self.ordered[first..end].iter_mut().zip(current).enumerate()
+            {
                 if old.account != new.account
                     || old.settlement.is_some() != new.settlement.is_some()
                     || (!Arc::ptr_eq(&old.venue, &new.venue)
@@ -142,15 +154,23 @@ impl Directory {
                             != super::layout::delivery_assets(&new.venue))
                 {
                     self.generation = Arc::default();
+                    membership_changed = true;
                 }
                 *old = new.clone();
+                if !membership_changed {
+                    changed_indices.push(first + offset);
+                }
             }
+        }
+        if membership_changed {
+            changed_indices.clear();
         }
         let markets = Markets {
             public: self.ordered.len(),
             rows: &mut self.ordered,
             originals: BTreeMap::new(),
             generation: Arc::downgrade(&self.generation),
+            changed_indices,
         };
         (markets, self.totals.clone())
     }
@@ -281,6 +301,7 @@ impl Directory {
 pub(super) struct Markets<'a> {
     pub generation: std::sync::Weak<()>,
     pub public: usize,
+    pub changed_indices: Vec<usize>,
     rows: &'a mut Vec<Arc<LiveBook>>,
     originals: BTreeMap<usize, Arc<LiveBook>>,
 }
@@ -302,6 +323,7 @@ impl Markets<'_> {
             self.originals
                 .entry(index)
                 .or_insert_with(|| self.rows[index].clone());
+            self.changed_indices.push(index);
         }
         Arc::make_mut(&mut self.rows[index])
     }

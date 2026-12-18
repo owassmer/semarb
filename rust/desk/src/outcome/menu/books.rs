@@ -323,11 +323,61 @@ impl Solicited {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct CachedScope {
+    pub domain: Arc<super::WorldDomain>,
+    pub alternatives: super::Alternatives,
+    pub holdings: Vec<usize>,
+    pub working: Vec<super::Working>,
+    pub refusals: BTreeMap<String, u64>,
+    pub has_baskets: bool,
+}
+
+#[derive(Clone)]
+pub(super) enum CachedEntry {
+    Menu(CachedScope),
+    Refused(String),
+}
+
+#[derive(Default)]
+pub(super) struct WarmScopes {
+    pub generation: std::sync::Weak<()>,
+    pub relation: Option<std::sync::Weak<super::LoweredJointRelation>>,
+    pub marks: std::sync::Weak<()>,
+    pub numeraire: Key,
+    pub anchors_assets: BTreeMap<Key, BTreeSet<Key>>,
+    pub anchors_quotes: BTreeMap<(String, Key, bool), Vec<super::super::reward::AnchorQuote>>,
+    pub exposed_jobs: BTreeSet<usize>,
+    pub had_solicitations: bool,
+    pub scopes: Vec<CachedEntry>,
+    pub refusals: BTreeMap<String, u64>,
+    pub basket_scopes: BTreeSet<usize>,
+    pub all_ok: bool,
+}
+
+impl WarmScopes {
+    pub fn sub_refusal(&mut self, reason: &str, count: u64) {
+        if let Some(total) = self.refusals.get_mut(reason) {
+            *total -= count;
+            if *total == 0 {
+                self.refusals.remove(reason);
+            }
+        }
+    }
+
+    pub fn add_refusal(&mut self, reason: &str, count: u64) {
+        if count > 0 {
+            *self.refusals.entry(reason.to_owned()).or_default() += count;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct MenuState {
     pub(super) layout: super::layout::Cache,
     pub(super) directory: super::directory::Directory,
     pub(super) worlds: super::super::world::WorldCache,
+    pub(super) warm: WarmScopes,
     // Directory work is consumed on each warm step. Depth and prediction
     // retain the union of all publications until a successful menu cut.
     pending_books: BTreeSet<usize>,
@@ -560,6 +610,78 @@ impl MenuState {
         Ok(())
     }
 
+    pub(super) fn publish_warm(
+        &mut self,
+        menus: &[super::Menu],
+        dirty_scopes: &BTreeSet<usize>,
+        issued: view::Stamp,
+    ) -> Result<(), String> {
+        if self.lost_parent || self.prior.len() != menus.len() {
+            return self.publish(menus, issued);
+        }
+        let now = view::terms::utc_from_wall_ns(issued.wall_ns);
+        let cut = self.cut.ok_or("menu publication without a synchronized directory")?;
+        let revision = self
+            .delta
+            .revision
+            .checked_add(1)
+            .ok_or("menu revision overflow")?;
+        let mut changed = BTreeSet::new();
+        let mut positions = BTreeMap::<Name, Vec<(usize, usize)>>::new();
+        let mut mark = |domain: &super::WorldDomain| {
+            changed.extend(domain.claims.iter().map(|c| (c.origin.clone(), c.listing.clone())));
+        };
+        for &scope in dirty_scopes {
+            let menu = &menus[scope];
+            if menu.cut != cut || menu.at != issued || menu.now != now {
+                self.lost_parent = true;
+                return Err("menu publication has inconsistent cut or clock".into());
+            }
+            let domain = &menu.domain;
+            if let Some(old) = self.prior[scope].as_ref() {
+                if same_domain(old, domain) {
+                    continue;
+                }
+                mark(old);
+            }
+            for (i, claim) in domain.claims.iter().enumerate() {
+                let name = (claim.origin.clone(), claim.listing.clone());
+                positions.entry(name).or_default().push((scope, i));
+            }
+            mark(domain);
+            self.prior[scope] = if domain.claims.is_empty() {
+                None
+            } else {
+                Some(domain.clone())
+            };
+        }
+        let changed_slots = std::mem::take(&mut self.pending);
+        let changed_slot_names = changed_slots
+            .iter()
+            .filter_map(|&slot| {
+                self.names
+                    .get(slot)
+                    .and_then(|name| name.as_ref())
+                    .map(|name| (slot, name.clone()))
+            })
+            .collect();
+        self.delta = MenuDelta {
+            issued: Some(issued),
+            parent: (self.delta.revision != 0 && !self.lost_parent).then_some(self.delta.cut),
+            changed_series: std::mem::take(&mut self.pending_series),
+            changed_listings: std::mem::take(&mut self.pending_listings),
+            cut,
+            revision,
+            changed_slots,
+            changed_slot_names,
+            changed_drivers: std::mem::take(&mut self.pending_drivers),
+            changed_claims: changed,
+            positions,
+        };
+        self.lost_parent = false;
+        Ok(())
+    }
+
     pub(super) fn changed_books(
         &mut self,
         snapshot: &super::PricingSnapshot,
@@ -627,6 +749,7 @@ impl MenuState {
         let fresh = self.cut.is_none();
         if fresh {
             self.directory = super::directory::Directory::default();
+            self.warm = WarmScopes::default();
             self.lost_parent = true;
             self.courses.clear();
             self.names.clear();
