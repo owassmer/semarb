@@ -3939,7 +3939,29 @@ fn evict_ended_absorbs_sufficient_statistics_retracts_dead_clauses_and_matches_c
         .collect();
     assert_eq!(live_codes, BTreeSet::from(["KXHIGHNY-LIVE-A", "KXHIGHNY-LIVE-B"]));
 
-    // Sufficient statistics from all 120 settled trials are preserved identically!
+    // Sufficient statistics from all 120 settled trials are preserved identically, while all 120
+    // dead contracts are actually purged out of SystemOne.listings, Observed.listings, and capped
+    // in Construction.trials!
+    assert_eq!(
+        booted.decision_census().listings,
+        2,
+        "only the 2 live siblings may remain in SystemOne.listings; all 120 settled listings must be purged"
+    );
+    assert!(
+        booted.observed_listing_count() <= 26,
+        "Observed.listings must purge settled contracts beyond the 2 live + 8/unidentified-group exemplars (got {}, unpurged={})",
+        booted.observed_listing_count(),
+        full_ref.observed_listing_count()
+    );
+    assert!(
+        booted.observed_listing_count() * 4 < full_ref.observed_listing_count(),
+        "Observed.listings must shrink >4x after purging ended contracts"
+    );
+    assert!(
+        booted.max_retained_construction_trials() <= 16,
+        "redundant confirming Trial payloads must be capped (got {})",
+        booted.max_retained_construction_trials()
+    );
     assert_eq!(booted.decision_census().trials, full_ref.decision_census().trials);
     assert_eq!(
         booted.decision_census().explained_constructions,
@@ -3947,6 +3969,22 @@ fn evict_ended_absorbs_sufficient_statistics_retracts_dead_clauses_and_matches_c
     );
     assert!(booted.decision_census().evict_ended);
     assert!(!full_ref.decision_census().evict_ended);
+    // Streaming Meaning root write_to matches root::write byte-for-byte AND shrinks dramatically
+    // relative to the unpurged fold!
+    let mut streamed_root = Vec::new();
+    root::write_to(&booted, &mut streamed_root).map_err(|e| e.to_string())?;
+    let root_bytes_check = root::write(&booted);
+    assert_eq!(
+        streamed_root, root_bytes_check,
+        "streaming root::write_to must match root::write byte-for-byte"
+    );
+    let full_root_bytes = root::write(&full_ref);
+    assert!(
+        streamed_root.len() * 3 < full_root_bytes.len(),
+        "purged Meaning root must be >3x smaller than unpurged fold (purged={}, full={})",
+        streamed_root.len(),
+        full_root_bytes.len()
+    );
     // Live sibling programs match the full non-evicting fold identically.
     let ref_lowered = full_ref.lowered()?;
     for code in ["KXHIGHNY-LIVE-A", "KXHIGHNY-LIVE-B"] {
@@ -4014,12 +4052,24 @@ fn evict_ended_absorbs_sufficient_statistics_retracts_dead_clauses_and_matches_c
     assert_eq!(after_end.claims.len(), 1);
     assert_eq!(after_end.claims[0].claim.code, "KXHIGHNY-LIVE-B");
     assert_eq!(
+        booted.decision_census().listings,
+        1,
+        "settling live_a must purge live_a out of SystemOne.listings immediately"
+    );
+    assert_eq!(
         booted.graph().clause_count(),
         1,
         "dead clause for live_a must be completely deleted from CredalEGraph"
     );
 
-    // 5. Finalized lifecycle on `live_b` retracts the last live clause cleanly to 0 claims.
+    // Adversarial late restatement control: re-delivering an event on already-purged `live_a`
+    // must stay a zero-work no-op and never resurrect `live_a` into listings or CredalEGraph.
+    booted.apply_transition(&view, [&end_a])?;
+    assert_eq!(booted.decision_census().listings, 1);
+    assert_eq!(booted.graph().clause_count(), 1);
+
+    // 5. Finalized lifecycle on `live_b` retracts the last live clause cleanly to 0 claims
+    //    and leaves the learned Construction intact even with 0 live members.
     let fin_b = Event::LifecycleSignal {
         origin: "kalshi".into(),
         target: live_b.clone(),
@@ -4031,6 +4081,11 @@ fn evict_ended_absorbs_sufficient_statistics_retracts_dead_clauses_and_matches_c
     view.apply(fin_seq, stamp, &fin_b);
     booted.apply_transition(&view, [&fin_b])?;
     assert_eq!(booted.evicted_ended_count(), 122);
+    assert_eq!(booted.decision_census().listings, 0);
+    assert!(
+        booted.decision_census().explained_constructions >= 1,
+        "learned Construction must survive even after every open contract expires"
+    );
     let empty_after = booted.lowered()?;
     assert!(empty_after.claims.is_empty());
     assert_eq!(booted.graph().clause_count(), 0);

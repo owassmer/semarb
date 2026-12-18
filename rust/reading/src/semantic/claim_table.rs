@@ -81,6 +81,11 @@ impl ClaimTable {
         &self.keys[id.index()]
     }
 
+    /// Stream `keys` in bounded chunks for Meaning root persistence (exact wire parity with `Encoded`).
+    pub(super) fn encode_stream(&self, out: &mut super::root::RootSink<'_>) -> std::io::Result<()> {
+        out.put_slice(&self.keys)
+    }
+
     /// Rebuild the derived reverse lookup map after restoring `keys` from a Meaning root.
     pub(super) fn rebuild_index(&mut self) {
         self.index.clear();

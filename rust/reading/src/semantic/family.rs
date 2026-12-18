@@ -486,6 +486,10 @@ impl<M: Ord + Clone, F: Ord + Clone, V: Ord + Clone> Family<M, F, V> {
         self.members.len()
     }
 
+    pub fn member_ids(&self) -> impl Iterator<Item = &M> {
+        self.members.keys()
+    }
+
     /// How many of its members are held unaligned.
     pub fn unaligned(&self) -> usize {
         self.members

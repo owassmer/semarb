@@ -11,9 +11,89 @@ use view::encoding::{Encoded, Form, Input, Malformed};
 use view::{encoded_choice, encoded_record};
 
 encoded_record!(SystemOne {
-    origin_cut, evict_ended, ended, receipts, tick_frontier, declarations, construction_search, text_keys, version, claims, graph, term_clock, scope_index, listings, unread, hidden, cohorts, inheritors, constructions, decision, recount, authority_counts, by_clause, combinations_by_leg, aligned, whole_text, names, values, scalar_run, observing, under, verbatim, fixed_on, fixing_of, fixing_basis, fixing_dirty, verbatim_of, verbatim_signed, anchors, counts, changed_trials, changed_terms, changed_parents, changed_pools, stated_under, kinds, untried, families, undeclared, weighed, pools, pool_programs, prior_pools, applicable, pages, documents, unreadable_governing, naming, at_tick_zero, tick_zero, reading_kind, without_candidates, lessons, keeping, taught, taught_records, deferred, rebuilds, observed;
+    origin_cut, evict_ended, ended, purged, receipts, tick_frontier, declarations, construction_search, text_keys, version, claims, graph, term_clock, scope_index, listings, unread, hidden, cohorts, inheritors, constructions, decision, recount, authority_counts, by_clause, combinations_by_leg, aligned, whole_text, names, values, scalar_run, observing, under, verbatim, fixed_on, fixing_of, fixing_basis, fixing_dirty, verbatim_of, verbatim_signed, anchors, counts, changed_trials, changed_terms, changed_parents, changed_pools, stated_under, kinds, untried, families, undeclared, weighed, pools, pool_programs, prior_pools, applicable, pages, documents, unreadable_governing, naming, at_tick_zero, tick_zero, reading_kind, without_candidates, lessons, keeping, taught, taught_records, deferred, rebuilds, observed;
     derived strings, compiler, reader, bodies, programs
 });
+
+impl SystemOne {
+    /// Stream every persisted field of `SystemOne` in the exact `encoded_record!` field order
+    /// through bounded 64 KiB chunks so Meaning root serialization never allocates multi-GB buffers.
+    pub(in crate::semantic) fn encode_stream(
+        &self,
+        out: &mut crate::semantic::root::RootSink<'_>,
+    ) -> std::io::Result<()> {
+        out.put(&self.origin_cut)?;
+        out.put(&self.evict_ended)?;
+        out.put_btree_set(&self.ended)?;
+        out.put_btree_set(&self.purged)?;
+        out.put(&self.receipts)?;
+        out.put(&self.tick_frontier)?;
+        out.put(&self.declarations)?;
+        out.put(&self.construction_search)?;
+        out.put(&self.text_keys)?;
+        out.put(&self.version)?;
+        self.claims.encode_stream(out)?;
+        self.graph.encode_stream(out)?;
+        out.put(&self.term_clock)?;
+        out.put_btree_map(&self.scope_index)?;
+        out.put_btree_map(&self.listings)?;
+        out.put_btree_map(&self.unread)?;
+        out.put_btree_map(&self.hidden)?;
+        out.put_btree_map(&self.cohorts)?;
+        out.put_btree_map(&self.inheritors)?;
+        out.put_btree_map(&self.constructions)?;
+        out.put(&self.decision)?;
+        out.put_btree_set(&self.recount)?;
+        out.put_btree_map(&self.authority_counts)?;
+        out.put_btree_map(&self.by_clause)?;
+        out.put_btree_map(&self.combinations_by_leg)?;
+        self.aligned.encode_stream(out)?;
+        out.put_btree_map(&self.whole_text)?;
+        out.put_btree_map(&self.names)?;
+        out.put_btree_map(&self.values)?;
+        out.put(&self.scalar_run)?;
+        out.put_btree_map(&self.observing)?;
+        out.put_btree_map(&self.under)?;
+        out.put_btree_map(&self.verbatim)?;
+        out.put_btree_map(&self.fixed_on)?;
+        out.put_btree_map(&self.fixing_of)?;
+        out.put_btree_map(&self.fixing_basis)?;
+        out.put_hash_set(&self.fixing_dirty)?;
+        out.put_btree_map(&self.verbatim_of)?;
+        out.put_btree_map(&self.verbatim_signed)?;
+        out.put_btree_map(&self.anchors)?;
+        out.put_btree_map(&self.counts)?;
+        out.put_btree_set(&self.changed_trials)?;
+        out.put_btree_set(&self.changed_terms)?;
+        out.put_btree_set(&self.changed_parents)?;
+        out.put_btree_set(&self.changed_pools)?;
+        out.put_btree_map(&self.stated_under)?;
+        out.put_btree_map(&self.kinds)?;
+        out.put_btree_map(&self.untried)?;
+        out.put_hash_map(&self.families)?;
+        out.put_btree_map(&self.undeclared)?;
+        out.put_btree_map(&self.weighed)?;
+        out.put_btree_map(&self.pools)?;
+        out.put_btree_map(&self.pool_programs)?;
+        out.put_btree_map(&self.prior_pools)?;
+        out.put(&self.applicable)?;
+        out.put_btree_map(&self.pages)?;
+        out.put(&self.documents)?;
+        out.put_btree_map(&self.unreadable_governing)?;
+        out.put_btree_map(&self.naming)?;
+        out.put_btree_map(&self.at_tick_zero)?;
+        out.put_btree_map(&self.tick_zero)?;
+        out.put_btree_map(&self.reading_kind)?;
+        out.put_btree_set(&self.without_candidates)?;
+        out.put_slice(&self.lessons)?;
+        out.put(&self.keeping)?;
+        out.put_btree_map(&self.taught)?;
+        out.put_btree_set(&self.taught_records)?;
+        out.put(&self.deferred)?;
+        out.put(&self.rebuilds)?;
+        self.observed.encode_stream(out)
+    }
+}
 
 encoded_choice!(Coordinate {
     0 => Number(f0),
@@ -33,7 +113,7 @@ impl Encoded for FamilyKey {
 }
 encoded_record!(Listed { read, written, construction, form, determined, binding });
 encoded_record!(Occurrences { declarations, written });
-encoded_record!(PendingRestatement { touched, anchors });
+encoded_record!(PendingRestatement { touched, anchors, purge });
 encoded_record!(Read { claim, pool, terms, terms_hash, parents, references_closed, text, texts, layer, scalars, numerals, sources, dependencies, legs, fields, scalar_fields, roles, text_spans });
 encoded_record!(ScalarRun { ordered, sorted, ids });
 encoded_record!(ScopeGroup { context, members });
@@ -107,7 +187,7 @@ encoded_choice!(Slot {
     1 => Word(f0),
 });
 encoded_record!(Lesson { evidence, record, choice, programs, layers, slots, bodies, construction });
-encoded_record!(Construction { pool, space, unexplained, members, offers, literals, trials, failures, slots, strikes, coordinates; derived form_prefix });
+encoded_record!(Construction { pool, space, unexplained, members, settled_members, offers, literals, trials, absorbed_trials, failures, slots, strikes, coordinates; derived form_prefix });
 encoded_record!(Binding { fixing, declared, governing, documents, evidence, combination });
 
 impl Encoded for PortLayout {

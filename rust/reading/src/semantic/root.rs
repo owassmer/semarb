@@ -17,8 +17,112 @@ use super::live::SystemOne;
 use super::wire::{collecting_programs, holding_programs};
 use crate::formula::{Graph, Program};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{self, Write};
 use view::encoding::{Encoded, Forms, Input};
+
+// classified(measured_machine): flush streaming Meaning root chunks every 64 KiB for bounded scratch memory
+const STREAM_FLUSH_BYTES: usize = 64 * 1024;
+
+/// Streaming encoder sink writing `view::encoding` bytes in bounded 64 KiB chunks straight to `W`.
+pub(super) struct RootSink<'a> {
+    buf: Vec<u8>,
+    sink: &'a mut dyn Write,
+}
+
+impl<'a> RootSink<'a> {
+    pub(super) fn new(sink: &'a mut dyn Write) -> Self {
+        Self {
+            buf: Vec::with_capacity(STREAM_FLUSH_BYTES),
+            sink,
+        }
+    }
+
+    fn maybe_flush(&mut self) -> io::Result<()> {
+        if self.buf.len() >= STREAM_FLUSH_BYTES {
+            self.sink.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    pub(super) fn put<T: Encoded>(&mut self, value: &T) -> io::Result<()> {
+        value.encode(&mut self.buf);
+        self.maybe_flush()
+    }
+
+    pub(super) fn put_slice<T: Encoded>(&mut self, items: &[T]) -> io::Result<()> {
+        items.len().encode(&mut self.buf);
+        for item in items {
+            item.encode(&mut self.buf);
+            self.maybe_flush()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn put_btree_map<K: Encoded, V: Encoded>(&mut self, map: &BTreeMap<K, V>) -> io::Result<()> {
+        map.len().encode(&mut self.buf);
+        for (key, value) in map {
+            key.encode(&mut self.buf);
+            value.encode(&mut self.buf);
+            self.maybe_flush()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn put_btree_set<T: Encoded>(&mut self, set: &BTreeSet<T>) -> io::Result<()> {
+        set.len().encode(&mut self.buf);
+        for item in set {
+            item.encode(&mut self.buf);
+            self.maybe_flush()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn put_hash_map<K: Encoded + Ord, V: Encoded>(&mut self, map: &HashMap<K, V>) -> io::Result<()> {
+        let mut entries: Vec<(&K, &V)> = map.iter().collect();
+        entries.sort_unstable_by_key(|(a, _)| *a);
+        entries.len().encode(&mut self.buf);
+        for (key, value) in entries {
+            key.encode(&mut self.buf);
+            value.encode(&mut self.buf);
+            self.maybe_flush()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn put_hash_set<T: Encoded + Ord>(&mut self, set: &HashSet<T>) -> io::Result<()> {
+        let mut items: Vec<&T> = set.iter().collect();
+        items.sort_unstable();
+        items.len().encode(&mut self.buf);
+        for item in items {
+            item.encode(&mut self.buf);
+            self.maybe_flush()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            self.sink.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+}
+
+struct HashSink(Sha256);
+
+impl Write for HashSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Build-time SHA-256 over the semantic source closure (`reading/src`, `view/src`, `exact/src`).
 /// Capture-, codec-, and decide-only releases keep the same identity and warm-restore across
@@ -51,24 +155,36 @@ pub fn form() -> [u8; 32] {
 /// `partitions`, raw-reply witness, and `rows/sources` witness decoding without falsely
 /// invalidating warm restarts on unrelated capture or codec edits.
 pub fn cut0_digest(fresh: &SystemOne) -> [u8; 32] {
-    Sha256::digest(write(fresh)).into()
+    let mut hasher = HashSink(Sha256::new());
+    write_to(fresh, &mut hasher).expect("hashing Meaning root into Sha256 cannot fail");
+    hasher.0.finalize().into()
+}
+
+/// Stream `one`'s root directly into `sink` in bounded 64 KiB chunks (zero multi-GB in-memory
+/// intermediate `Vec<u8>` buffers; byte-for-byte identical to [`write`]).
+pub fn write_to<W: Write>(one: &SystemOne, sink: &mut W) -> io::Result<()> {
+    let (pass1, programs) = collecting_programs(|| -> io::Result<()> {
+        let mut discard = io::sink();
+        let mut out = RootSink::new(&mut discard);
+        one.encode_stream(&mut out)?;
+        out.finish()
+    });
+    pass1?;
+    let mut out = RootSink::new(sink);
+    out.put(&form())?;
+    out.put(&programs.len())?;
+    for (id, program) in &programs {
+        out.put(id)?;
+        out.put(program.graph())?;
+    }
+    one.encode_stream(&mut out)?;
+    out.finish()
 }
 
 /// `one`'s root.
 pub fn write(one: &SystemOne) -> Vec<u8> {
-    let (body, programs) = collecting_programs(|| {
-        let mut body = Vec::new();
-        one.encode(&mut body);
-        body
-    });
-    let mut out = Vec::with_capacity(body.len());
-    form().encode(&mut out);
-    programs.len().encode(&mut out);
-    for (id, program) in &programs {
-        id.encode(&mut out);
-        program.graph().encode(&mut out);
-    }
-    out.extend_from_slice(&body);
+    let mut out = Vec::new();
+    write_to(one, &mut out).expect("writing Meaning root into memory cannot fail");
     out
 }
 

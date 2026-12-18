@@ -27,7 +27,7 @@ use reading::semantic::{live::SystemOne, root as semantic_root};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -307,6 +307,182 @@ pub fn find_compatible(ops_dir: &Path, identity: Identity) -> Result<Option<Comp
     Ok(None)
 }
 
+struct HashingZstdWriter<'a, W: Write> {
+    encoder: zstd::stream::Encoder<'a, W>,
+    hasher: Sha256,
+    raw_len: u64,
+}
+
+impl<'a, W: Write> HashingZstdWriter<'a, W> {
+    fn new(inner: W, level: i32) -> io::Result<Self> {
+        let mut encoder = zstd::stream::Encoder::new(inner, level)?;
+        encoder.include_checksum(true)?;
+        Ok(Self {
+            encoder,
+            hasher: Sha256::new(),
+            raw_len: 0,
+        })
+    }
+
+    fn finish(self) -> io::Result<(W, [u8; 32], u64)> {
+        let inner = self.encoder.finish()?;
+        let sha: [u8; 32] = self.hasher.finalize().into();
+        Ok((inner, sha, self.raw_len))
+    }
+}
+
+impl<W: Write> Write for HashingZstdWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.encoder.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        let added = u64::try_from(n).map_err(|_| io::Error::other("chunk length fits u64"))?;
+        self.raw_len = self
+            .raw_len
+            .checked_add(added)
+            .ok_or_else(|| io::Error::other("Meaning root exceeds u64 bytes"))?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.encoder.flush()
+    }
+}
+
+struct StagedRoot {
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+    cut: u64,
+    view_cut: u64,
+    raw_len: u64,
+    compressed_bytes: u64,
+}
+
+/// Stream `one` directly through a 64 KiB zstd encoder + SHA-256 hasher into a staged `.tmp`
+/// file (zero multi-GB in-memory `Vec<u8>` buffer), rewind to write the authenticated 232-byte
+/// header, and return the staged file ready for background `sync_all` + atomic rename + pruning.
+fn stage_root_file_streaming(
+    ops_dir: &Path,
+    identity: Identity,
+    cut: u64,
+    view_cut: u64,
+    chain: [u8; 32],
+    one: &SystemOne,
+) -> Result<StagedRoot, String> {
+    if cut == 0 || view_cut == 0 || view_cut > cut {
+        return Err(format!("invalid Meaning root cut={cut} view_cut={view_cut}"));
+    }
+    let dir = meaning_dir(ops_dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let tag = identity.tag();
+    let final_path = dir.join(format!("root_{tag}_{cut:020}.zst"));
+    let tmp_path = dir.join(format!(".root_{tag}_{cut:020}.{}.zst.tmp", std::process::id()));
+    let write_res = (|| -> io::Result<(u64, u64)> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(&[0u8; HEADER_BYTES])?;
+        let (mut file, payload_sha256, raw_len) = {
+            let mut writer = HashingZstdWriter::new(file, ZSTD_LEVEL)?;
+            semantic_root::write_to(one, &mut writer)?;
+            writer.finish()?
+        };
+        let compressed_bytes = file.stream_position()?;
+        let header = Header {
+            identity,
+            cut,
+            view_cut,
+            chain,
+            payload_sha256,
+            raw_len,
+        };
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header.encode())?;
+        file.flush()?;
+        Ok((raw_len, compressed_bytes))
+    })();
+    match write_res {
+        Ok((raw_len, compressed_bytes)) => Ok(StagedRoot {
+            tmp_path,
+            final_path,
+            cut,
+            view_cut,
+            raw_len,
+            compressed_bytes,
+        }),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(format!("stream Meaning root {}: {err}", tmp_path.display()))
+        }
+    }
+}
+
+fn commit_staged_root(
+    ops_dir: &Path,
+    identity: Identity,
+    staged: &StagedRoot,
+    keep: usize,
+) -> Result<(PathBuf, u64), String> {
+    let sync_res = (|| -> io::Result<()> {
+        let file = fs::OpenOptions::new().write(true).open(&staged.tmp_path)?;
+        file.sync_all()
+    })();
+    if let Err(err) = sync_res {
+        let _ = fs::remove_file(&staged.tmp_path);
+        return Err(format!("sync {}: {err}", staged.tmp_path.display()));
+    }
+    if let Err(err) = fs::rename(&staged.tmp_path, &staged.final_path) {
+        let _ = fs::remove_file(&staged.tmp_path);
+        return Err(format!(
+            "rename {} -> {}: {err}",
+            staged.tmp_path.display(),
+            staged.final_path.display()
+        ));
+    }
+    sync_parent_dir(&staged.final_path).map_err(|e| format!("sync {}: {e}", staged.final_path.display()))?;
+    prune_roots(ops_dir, identity, staged.cut, &staged.final_path, keep)?;
+    Ok((staged.final_path.clone(), staged.compressed_bytes))
+}
+
+fn prune_roots(
+    ops_dir: &Path,
+    identity: Identity,
+    cut: u64,
+    final_path: &Path,
+    keep: usize,
+) -> Result<(), String> {
+    let keep_count = keep.max(1);
+    let existing = list_roots(ops_dir).map_err(|e| format!("list roots after write: {e}"))?;
+    let mut removed = false;
+    let mut kept_own = 0usize;
+    for (old_cut, old_path) in existing {
+        match read_header(&old_path) {
+            Ok(header) if header.identity == identity => {
+                kept_own += 1;
+                if kept_own > keep_count && old_cut < cut {
+                    if let Err(e) = fs::remove_file(&old_path) {
+                        eprintln!("catalog: prune old Meaning root {}: {e}", old_path.display());
+                    } else {
+                        removed = true;
+                    }
+                }
+            }
+            Ok(_) | Err(_) => {
+                // Once the active identity has durably persisted a root, prune superseded
+                // foreign-identity and unreadable roots so retired builds never leak disk.
+                if old_path != final_path {
+                    if let Err(e) = fs::remove_file(&old_path) {
+                        eprintln!("catalog: prune retired Meaning root {}: {e}", old_path.display());
+                    } else {
+                        removed = true;
+                    }
+                }
+            }
+        }
+    }
+    if removed {
+        let _ = sync_parent_dir(final_path);
+    }
+    Ok(())
+}
+
 /// Write a single Meaning root atomically (`tmp` -> zstd stream -> `sync_all` -> `rename` ->
 /// `sync_parent_dir`) and prune older roots beyond `keep`.
 pub fn write_root_file(
@@ -361,39 +537,7 @@ pub fn write_root_file(
         return Err(format!("rename {} -> {}: {err}", tmp_path.display(), final_path.display()));
     }
     sync_parent_dir(&final_path).map_err(|e| format!("sync {}: {e}", dir.display()))?;
-
-    let keep_count = keep.max(1);
-    let existing = list_roots(ops_dir).map_err(|e| format!("list roots after write: {e}"))?;
-    let mut removed = false;
-    let mut kept_own = 0usize;
-    for (old_cut, old_path) in existing {
-        match read_header(&old_path) {
-            Ok(header) if header.identity == identity => {
-                kept_own += 1;
-                if kept_own > keep_count && old_cut < cut {
-                    if let Err(e) = fs::remove_file(&old_path) {
-                        eprintln!("catalog: prune old Meaning root {}: {e}", old_path.display());
-                    } else {
-                        removed = true;
-                    }
-                }
-            }
-            Ok(_) | Err(_) => {
-                // Once the active identity has durably persisted a root, prune superseded
-                // foreign-identity and unreadable roots so retired builds never leak disk.
-                if old_path != final_path {
-                    if let Err(e) = fs::remove_file(&old_path) {
-                        eprintln!("catalog: prune retired Meaning root {}: {e}", old_path.display());
-                    } else {
-                        removed = true;
-                    }
-                }
-            }
-        }
-    }
-    if removed {
-        let _ = sync_parent_dir(&final_path);
-    }
+    prune_roots(ops_dir, identity, cut, &final_path, keep)?;
     Ok((final_path, compressed_bytes))
 }
 
@@ -693,13 +837,6 @@ pub fn restore_latest(
     })
 }
 
-struct PendingRoot {
-    cut: u64,
-    view_cut: u64,
-    chain: [u8; 32],
-    raw: Vec<u8>,
-}
-
 struct ClearOnDrop(Arc<AtomicBool>);
 
 impl Drop for ClearOnDrop {
@@ -708,10 +845,12 @@ impl Drop for ClearOnDrop {
     }
 }
 
-/// Background writer thread that compresses, hashes, syncs, renames, and prunes Meaning roots
-/// off the catalog serving thread.
+/// Background writer thread that syncs, atomically renames, and prunes streamed Meaning roots
+/// off the catalog serving thread with zero multi-GB in-memory payload buffers.
 pub struct RootWriter {
-    tx: Option<mpsc::SyncSender<PendingRoot>>,
+    ops_dir: PathBuf,
+    identity: Identity,
+    tx: Option<mpsc::SyncSender<StagedRoot>>,
     busy: Arc<AtomicBool>,
     handle: Option<JoinHandle<Result<(), String>>>,
 }
@@ -726,9 +865,10 @@ pub struct RootSnapshot<'a> {
 
 impl RootWriter {
     pub fn spawn(ops_dir: PathBuf, identity: Identity, keep: usize) -> Result<Self, String> {
-        let (tx, rx) = mpsc::sync_channel::<PendingRoot>(1);
+        let (tx, rx) = mpsc::sync_channel::<StagedRoot>(1);
         let busy = Arc::new(AtomicBool::new(false));
         let worker_busy = Arc::clone(&busy);
+        let worker_ops_dir = ops_dir.clone();
         let handle = thread::Builder::new()
             .name("catalog-meaning-root".to_owned())
             .spawn(move || -> Result<(), String> {
@@ -736,23 +876,14 @@ impl RootWriter {
                 for job in rx {
                     let _guard = ClearOnDrop(Arc::clone(&worker_busy));
                     let started = Instant::now();
-                    let raw_len = job.raw.len();
-                    match write_root_file(
-                        &ops_dir,
-                        identity,
-                        job.cut,
-                        job.view_cut,
-                        job.chain,
-                        &job.raw,
-                        keep,
-                    ) {
+                    match commit_staged_root(&worker_ops_dir, identity, &job, keep) {
                         Ok((path, compressed)) => {
                             println!(
-                                "catalog: wrote Meaning root {} at cut {} (view_cut {}, {} -> {} bytes, {} ms)",
+                                "catalog: wrote Meaning root {} at cut {} (view_cut {}, {} -> {} bytes, {} ms sync)",
                                 path.display(),
                                 job.cut,
                                 job.view_cut,
-                                raw_len,
+                                job.raw_len,
                                 compressed,
                                 started.elapsed().as_millis()
                             );
@@ -768,14 +899,17 @@ impl RootWriter {
             })
             .map_err(|e| format!("spawn Meaning root writer thread: {e}"))?;
         Ok(Self {
+            ops_dir,
+            identity,
             tx: Some(tx),
             busy,
             handle: Some(handle),
         })
     }
 
-    /// Submit a non-blocking periodic snapshot if the writer thread is idle. Returns `true` when
-    /// queued (serializing `root::write(one)` only when the writer is actually free).
+    /// Submit a non-blocking periodic snapshot if the writer thread is idle. Streams `one`
+    /// directly through a 64 KiB zstd encoder to a staged `.tmp` file (zero multi-GB RAM spike)
+    /// and hands `fsync`/rename/pruning to the background worker.
     pub fn try_submit(
         &self,
         cut: u64,
@@ -793,22 +927,34 @@ impl RootWriter {
             return false;
         }
         let started = Instant::now();
-        let raw = semantic_root::write(one);
-        let write_ms = started.elapsed().as_millis();
-        match tx.try_send(PendingRoot {
+        let staged = match stage_root_file_streaming(
+            &self.ops_dir,
+            self.identity,
             cut,
             view_cut,
             chain,
-            raw,
-        }) {
+            one,
+        ) {
+            Ok(staged) => staged,
+            Err(why) => {
+                eprintln!("catalog: failed to stream Meaning root at cut {cut}: {why}");
+                self.busy.store(false, Ordering::Release);
+                return false;
+            }
+        };
+        let stream_ms = started.elapsed().as_millis();
+        let raw_len = staged.raw_len;
+        let compressed_bytes = staged.compressed_bytes;
+        match tx.try_send(staged) {
             Ok(()) => {
                 println!(
-                    "catalog: queued Meaning root at cut {} ({} ms encode)",
-                    cut, write_ms
+                    "catalog: queued streamed Meaning root at cut {} ({} -> {} bytes, {} ms)",
+                    cut, raw_len, compressed_bytes, stream_ms
                 );
                 true
             }
-            Err(_) => {
+            Err(mpsc::TrySendError::Full(staged) | mpsc::TrySendError::Disconnected(staged)) => {
+                let _ = fs::remove_file(&staged.tmp_path);
                 self.busy.store(false, Ordering::Release);
                 false
             }
@@ -821,14 +967,16 @@ impl RootWriter {
         if let Some(snap) = final_cut {
             if snap.cut > 0 && snap.view_cut > 0 && snap.view_cut <= snap.cut {
                 if let Some(tx) = &self.tx {
-                    let raw = semantic_root::write(snap.one);
-                    tx.send(PendingRoot {
-                        cut: snap.cut,
-                        view_cut: snap.view_cut,
-                        chain: snap.chain,
-                        raw,
-                    })
-                    .map_err(|_| "Meaning root writer thread exited unexpectedly".to_owned())?;
+                    let staged = stage_root_file_streaming(
+                        &self.ops_dir,
+                        self.identity,
+                        snap.cut,
+                        snap.view_cut,
+                        snap.chain,
+                        snap.one,
+                    )?;
+                    tx.send(staged)
+                        .map_err(|_| "Meaning root writer thread exited unexpectedly".to_owned())?;
                 }
             }
         }
@@ -894,5 +1042,54 @@ mod tests {
         assert_eq!(parse_root_filename("root_0123456789abcdeg_00000000000000000042.zst"), None);
         assert_eq!(parse_root_filename("root_0123_00000000000000000042.zst"), None);
         assert_eq!(parse_root_filename(".root_0123456789abcdef_00000000000000000042.1.zst.tmp"), None);
+    }
+
+    #[test]
+    fn streaming_root_writer_matches_in_memory_write_and_rejects_tamper() {
+        let ops = std::env::temp_dir().join(format!("sa-stream-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ops);
+        let mut one = SystemOne::new("stream-test").expect("fresh system one");
+        one.set_evict_ended(true).expect("enable evict_ended");
+        let id = Identity::of([42; 32], &one);
+        let chain = [7; 32];
+        let writer = RootWriter::spawn(ops.clone(), id, MAX_KEPT_ROOTS).expect("spawn writer");
+        writer
+            .flush_and_join(Some(RootSnapshot {
+                cut: 123,
+                view_cut: 123,
+                chain,
+                one: &one,
+            }))
+            .expect("streamed root write");
+
+        let roots = list_roots(&ops).expect("list roots");
+        assert_eq!(roots.len(), 1);
+        let (cut, path) = &roots[0];
+        assert_eq!(*cut, 123);
+        let header = read_header(path).expect("read header");
+        assert_eq!(header.identity, id);
+        assert_eq!(header.cut, 123);
+        assert_eq!(header.chain, chain);
+        let payload = read_and_verify_payload(path, &header).expect("verify streamed payload");
+        assert_eq!(
+            payload,
+            semantic_root::write(&one),
+            "streamed Meaning root payload must match semantic_root::write byte-for-byte"
+        );
+        let mut fresh = SystemOne::new("stream-test").expect("fresh");
+        fresh.set_evict_ended(true).expect("evict_ended");
+        let restored = semantic_root::read(fresh, &payload).expect("restore streamed root");
+        assert_eq!(semantic_root::write(&restored), payload);
+
+        // Adversarial control: 1-byte tamper in compressed payload fails closed.
+        let mut bytes = fs::read(path).expect("read root file");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(path, &bytes).expect("tamper root file");
+        assert!(
+            read_and_verify_payload(path, &header).is_err(),
+            "tampered streamed Meaning root must fail closed"
+        );
+        fs::remove_dir_all(&ops).expect("cleanup");
     }
 }

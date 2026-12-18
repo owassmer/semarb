@@ -505,6 +505,14 @@ impl Windows {
         self.series.push(series);
         idx
     }
+
+    fn all_refuted(&self) -> bool {
+        !self.series.is_empty()
+            && self
+                .shapes
+                .values()
+                .all(|trials| trials.refuted.len() >= self.series.len())
+    }
 }
 
 #[derive(Default)]
@@ -1503,6 +1511,55 @@ impl Observed {
             self.leave(previous.group_key(), claim);
         }
         self.retract(claim);
+    }
+
+    /// Purge an ended/settled listing from per-listing maps (`listings`, `mentions`, `doc_claims`,
+    /// `by_pool`, `members`, `forecasts`, `trialed`, and `Group.tried`) AFTER its determination
+    /// has already been absorbed into `Group.{reads, identified, windows, determinations, ...}`
+    /// without calling [`Self::retract`]. Retains at most `MAX_RETAINED_ENDED_GROUP_TRIALS`
+    /// ended exemplars only for groups that are not yet uniquely identified or refuted.
+    pub(super) fn purge_ended(&mut self, claim: ClaimId) {
+        // classified(measured_machine): retain at most 8 ended exemplars per unidentified fixing group
+        const MAX_RETAINED_ENDED_GROUP_TRIALS: usize = 8;
+        let retain_for_unidentified = self.trialed.get(&claim).is_some_and(|key| {
+            self.groups.get(key).is_some_and(|group| {
+                !group.identified
+                    && group.windows.as_ref().is_none_or(|w| !w.all_refuted())
+                    && group.tried.len() <= MAX_RETAINED_ENDED_GROUP_TRIALS
+            })
+        });
+        if retain_for_unidentified {
+            self.forecasts.remove(&claim);
+            return;
+        }
+        if let Some(key) = self.trialed.remove(&claim) {
+            if let Some(group) = self.groups.get_mut(&key) {
+                group.tried.remove(&claim);
+            }
+        }
+        if let Some(previous) = self.listings.remove(&claim) {
+            revise_mentions(&mut self.mentions, &mut self.mention_work, claim, &previous.tokens, &[]);
+            for doc_id in &previous.doc_ids {
+                if let Some(claims) = self.doc_claims.get_mut(doc_id) {
+                    claims.remove(&claim);
+                    if claims.is_empty() {
+                        self.doc_claims.remove(doc_id);
+                    }
+                }
+            }
+            if let Some(members) = self.by_pool.get_mut(&previous.pool) {
+                members.remove(&claim);
+                if members.is_empty() {
+                    self.by_pool.remove(&previous.pool);
+                }
+            }
+            self.leave(previous.group_key(), claim);
+        }
+        self.forecasts.remove(&claim);
+    }
+
+    pub(super) fn listing_count(&self) -> usize {
+        self.listings.len()
     }
 
     fn leave(&mut self, key: &GroupKey, claim: ClaimId) {

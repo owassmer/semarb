@@ -28,3 +28,13 @@ generic_record!(Pairing<V> { by_fill, by_value });
 generic_record!(Held<F, V> { text, digest, length, fields, shared, aligned, fills });
 generic_record!(Family<M, F, V> { members, order, differences, slots, pairings, conflicts, nonnumeric });
 generic_record!(Families<K, M, F, V> { cells, families });
+
+impl<K: Encoded + Ord, M: Encoded + Ord, F: Encoded + Ord, V: Encoded + Ord> Families<K, M, F, V> {
+    pub(in crate::semantic) fn encode_stream(
+        &self,
+        out: &mut crate::semantic::root::RootSink<'_>,
+    ) -> std::io::Result<()> {
+        out.put(&self.cells)?;
+        out.put_btree_map(&self.families)
+    }
+}
