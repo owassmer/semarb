@@ -2218,6 +2218,76 @@ pub(super) mod decision {
         });
         let bad_joint = assemble(&scoped, &bankroll, &bad, &BTreeMap::new()).expect("assemble bad");
         assert!(decide(&bad_joint).is_err(), "contradictory multi-scope Law::Rows must be infeasible");
+
+        // Positive + adversarial control for automatic `(Resource ∪ World-Factor)` component
+        // partitioning & checked spend-right slice lifting (`PricingCut::connected_scopes` +
+        // `PricingCut::price_component_reporting`): add 20 unrelated dormant scopes on the same
+        // pool and verify a branch affecting `EXCL-A` restricts strictly to `[0, 1]` (capturing
+        // `EXCL-B` via `Law::Rows` while skipping all 20 dormant scopes), lifts onto the full
+        // 22-scope `Joint` with checked spend-right slices, and matches exact execution.
+        let mut wide_menus = scoped.menus.clone();
+        for i in 0..20usize {
+            wide_menus.push(make_menu(&format!("DORMANT-{i:02}")));
+        }
+        let wide_scoped = Scoped {
+            cut: 1,
+            chain: [0u8; 32],
+            menus: wide_menus,
+            refusals: BTreeMap::new(),
+            timing: BTreeMap::new(),
+        };
+        let book = crate::outcome::joint::LawBook::new(&credal.laws, &[]);
+        let cut = crate::outcome::joint::PricingCut::new(&wide_scoped, &bankroll);
+        let origin = String::from("kalshi");
+        let excl_a = make_key("EXCL-A");
+        let affected_a = std::collections::BTreeSet::from([(&origin, &excl_a)]);
+        let sub_a = cut.connected_scopes(&affected_a, &book);
+        assert_eq!(
+            sub_a,
+            vec![0, 1],
+            "connected_scopes must pull in Law::Rows partner EXCL-B and skip all 20 dormant scopes"
+        );
+        let lifted = cut
+            .price_component_reporting(
+                crate::outcome::joint::ComponentQuery {
+                    affected: &affected_a,
+                    credal: &book,
+                    base: &BTreeMap::new(),
+                    goal: proposer::factored::envelope::Goal::Publish,
+                    sleeves: &crate::outcome::sleeve::SleeveLedger::new(),
+                    sleeve_of: None,
+                },
+                crate::outcome::joint::SearchBudget::default(),
+                |_| {},
+            )
+            .expect("component pricing")
+            .expect("strict sub-component must be used");
+        assert_eq!(lifted.joint.columns.len(), 22, "lifted joint must preserve full 22-scope coordinates");
+        assert_eq!(lifted.decision.tier, Some(Tier::CredalGrowth));
+        assert_eq!(lifted.decision.changed, vec![0, 1]);
+        assert!(lifted.decision.units[2..].iter().all(Q::is_zero));
+
+        // Adversarial: an affected dormant scope must isolate strictly to its own 1-scope
+        // component without pulling in `EXCL-A`/`EXCL-B`, and must hold cleanly.
+        let dormant_5 = make_key("DORMANT-05");
+        let affected_d = std::collections::BTreeSet::from([(&origin, &dormant_5)]);
+        assert_eq!(cut.connected_scopes(&affected_d, &book), vec![7]);
+        let dormant_priced = cut
+            .price_component_reporting(
+                crate::outcome::joint::ComponentQuery {
+                    affected: &affected_d,
+                    credal: &book,
+                    base: &BTreeMap::new(),
+                    goal: proposer::factored::envelope::Goal::Publish,
+                    sleeves: &crate::outcome::sleeve::SleeveLedger::new(),
+                    sleeve_of: None,
+                },
+                crate::outcome::joint::SearchBudget::default(),
+                |_| {},
+            )
+            .expect("dormant component pricing")
+            .expect("strict 1-scope component must be used");
+        assert_eq!(dormant_priced.decision.tier, None);
     }
 }
 

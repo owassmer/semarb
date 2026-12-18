@@ -3247,7 +3247,289 @@ pub fn price_until(
     PricingCut::new(scoped, bankroll).price_until(&laws, base, goal, sleeves, sleeve_of, control)
 }
 
+/// Inputs for solving a single `(Resource ∪ World-Factor)` connected component of a
+/// [`PricingCut`] (used by §IV `ConditionalLaw` branches so a branch touching a few scopes
+/// never re-solves thousands of unrelated dormant scopes while checking full spend-right slices).
+pub struct ComponentQuery<'a> {
+    pub affected: &'a BTreeSet<(&'a String, &'a Key)>,
+    pub credal: &'a LawBook<'a>,
+    pub base: &'a BTreeMap<view::state::AccountKey, Q>,
+    pub goal: Goal,
+    pub sleeves: &'a SleeveLedger,
+    pub sleeve_of: Option<&'a dyn Fn(&Column) -> Sleeve>,
+}
+
+fn uf_find(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
+fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra != rb {
+        if ra < rb {
+            parent[rb] = ra;
+        } else {
+            parent[ra] = rb;
+        }
+    }
+}
+
 impl PricingCut<'_> {
+    /// Automatic `(Resource ∪ World-Factor)` connected component(s) of `self.scoped.menus`
+    /// touching `affected` (plus any scope carrying open inventory or working orders so
+    /// incumbent wealth stays exact). Zero closed venue enumerations: edges come strictly from
+    /// shared listings/depth resources, delivery assets, and `credal` world factors.
+    pub fn connected_scopes(
+        &self,
+        affected: &BTreeSet<(&String, &Key)>,
+        credal: &LawBook<'_>,
+    ) -> Vec<usize> {
+        let n = self.scoped.menus.len();
+        if n == 0 || affected.is_empty() {
+            return Vec::new();
+        }
+        let mut parent: Vec<usize> = (0..n).collect();
+        let mut by_listing: std::collections::HashMap<&Key, usize> =
+            std::collections::HashMap::with_capacity(n);
+        let mut by_asset: std::collections::HashMap<Key, usize> =
+            std::collections::HashMap::new();
+        let mut touched_scopes = BTreeSet::new();
+
+        let held_keys: std::collections::HashSet<(&str, &Key)> = self
+            .bankroll
+            .holdings
+            .iter()
+            .map(|h| (h.origin.as_str(), &h.holding.listing))
+            .collect();
+
+        for (s, menu) in self.scoped.menus.iter().enumerate() {
+            if !menu.working.is_empty() {
+                touched_scopes.insert(s);
+            }
+            for claim in &menu.domain.claims {
+                let first = *by_listing.entry(&claim.listing).or_insert(s);
+                uf_union(&mut parent, first, s);
+                if affected.contains(&(&claim.origin, &claim.listing))
+                    || held_keys.contains(&(claim.origin.as_str(), &claim.listing))
+                {
+                    touched_scopes.insert(s);
+                }
+                if let super::Venue::Delivery(_, exchange) = claim.venue.as_ref() {
+                    for asset in [exchange.base.id(), exchange.quote.id()] {
+                        let key = view::scoped_key(asset);
+                        if key != self.bankroll.numeraire {
+                            let first = *by_asset.entry(key).or_insert(s);
+                            uf_union(&mut parent, first, s);
+                        }
+                    }
+                }
+            }
+            for working in &menu.working {
+                let first = *by_listing.entry(&working.leg.listing).or_insert(s);
+                uf_union(&mut parent, first, s);
+                if affected.contains(&(&working.leg.origin, &working.leg.listing)) {
+                    touched_scopes.insert(s);
+                }
+            }
+            for alt in menu.alternatives.iter() {
+                for leg in &alt.legs {
+                    let first = *by_listing.entry(&leg.listing).or_insert(s);
+                    uf_union(&mut parent, first, s);
+                    if affected.contains(&(&leg.origin, &leg.listing)) {
+                        touched_scopes.insert(s);
+                    }
+                }
+            }
+        }
+
+        // Union scopes linked by any multi-claim settlement law / combination / joint world row.
+        for law in credal.settlement() {
+            match law {
+                Law::Combination { output, legs, .. } => {
+                    let mut first = by_listing.get(output).copied();
+                    for (leg, _) in legs {
+                        if let Some(&s) = by_listing.get(leg) {
+                            match first {
+                                Some(root) => uf_union(&mut parent, root, s),
+                                None => first = Some(s),
+                            }
+                        }
+                    }
+                }
+                Law::Rows { claims, .. } => {
+                    let mut first = None;
+                    for claim in claims {
+                        if let Some(&s) = by_listing.get(claim) {
+                            match first {
+                                Some(root) => uf_union(&mut parent, root, s),
+                                None => first = Some(s),
+                            }
+                        }
+                    }
+                }
+                Law::World { at, .. } => {
+                    let mut first = None;
+                    for (_, key, _) in at.iter() {
+                        if let Some(&s) = by_listing.get(key) {
+                            match first {
+                                Some(root) => uf_union(&mut parent, root, s),
+                                None => first = Some(s),
+                            }
+                        }
+                    }
+                }
+                Law::Event { .. }
+                | Law::ConditionalFill { .. }
+                | Law::Contact { .. }
+                | Law::Accrual(_)
+                | Law::SequentialFill { .. }
+                | Law::SequentialConditionalFill { .. } => {}
+            }
+        }
+
+        let roots: BTreeSet<usize> = touched_scopes
+            .into_iter()
+            .map(|s| uf_find(&mut parent, s))
+            .collect();
+        (0..n)
+            .filter(|&s| roots.contains(&uf_find(&mut parent, s)))
+            .collect()
+    }
+
+    /// Solve only the `(Resource ∪ World-Factor)` connected component(s) touching `query.affected`,
+    /// lift any winning allocation onto the full `Joint`'s column coordinates, and verify its
+    /// checked spend-right slice & shared depth on the full `Joint`. Returns `Ok(None)` when the
+    /// component covers the entire cut or requires full-cut fallback.
+    pub fn price_component_reporting(
+        &self,
+        query: ComponentQuery<'_>,
+        control: SearchBudget,
+        mut report: impl FnMut(&Priced),
+    ) -> Result<Option<Priced>, String> {
+        let sub_scopes = self.connected_scopes(query.affected, query.credal);
+        if sub_scopes.is_empty() || sub_scopes.len() >= self.scoped.menus.len() {
+            return Ok(None);
+        }
+        let sub_scoped = Scoped {
+            cut: self.scoped.cut,
+            chain: self.scoped.chain,
+            menus: sub_scopes
+                .iter()
+                .map(|&s| self.scoped.menus[s].clone())
+                .collect(),
+            refusals: BTreeMap::new(),
+            timing: BTreeMap::new(),
+        };
+        let mut sub_cut = PricingCut::new(&sub_scoped, self.bankroll);
+        if let Some(classifier) = self.classifier {
+            sub_cut = sub_cut.with_classifier(classifier);
+        }
+        let deadline = control.duration.map(|b| Instant::now() + b);
+        let interrupt = control.interrupt.clone();
+        let budget = Budget {
+            deadline,
+            interrupt: interrupt.as_deref(),
+        };
+        let sub_priced = sub_cut.price_reporting(
+            query.credal,
+            query.base,
+            query.goal,
+            query.sleeves,
+            query.sleeve_of,
+            control,
+            &mut report,
+        )?;
+        if sub_priced.decision.timed_out || sub_priced.decision.tier.is_none() {
+            return Ok(Some(sub_priced));
+        }
+
+        // Lift the qualified component decision onto the full cut's `Joint` and check its spend-right
+        // slice (`can_arm`) and shared depth (`shared_depth_available`) on the full matrix.
+        let full_joint = match assemble_until(self, query.credal, &sub_priced.rates, &budget) {
+            Ok(joint) => joint,
+            Err(BuildError::Interrupted) => {
+                let mut timed = sub_priced;
+                timed.decision.timed_out = true;
+                timed.decision.tier = None;
+                timed.decision.changed.clear();
+                return Ok(Some(timed));
+            }
+            Err(BuildError::Invalid(reason)) => return Err(reason),
+        };
+        let mut source_to_col: std::collections::HashMap<(bool, usize, usize), usize> =
+            std::collections::HashMap::with_capacity(full_joint.columns.len());
+        for (j, col) in full_joint.columns.iter().enumerate() {
+            let key = match col.source {
+                Source::Menu { scope, alternative } => (false, scope, alternative),
+                Source::Working { scope, order } => (true, scope, order),
+            };
+            source_to_col.insert(key, j);
+        }
+        let mut full_units = (*full_joint.hold).clone();
+        let mut full_changed = Vec::with_capacity(sub_priced.decision.changed.len());
+        let mut armed_check: BTreeMap<usize, Q> = BTreeMap::new();
+        for &local_j in &sub_priced.decision.changed {
+            let key = match sub_priced.joint.columns[local_j].source {
+                Source::Menu { scope, alternative } => (false, sub_scopes[scope], alternative),
+                Source::Working { scope, order } => (true, sub_scopes[scope], order),
+            };
+            let Some(&full_j) = source_to_col.get(&key) else {
+                return Ok(None);
+            };
+            let val = sub_priced.decision.units[local_j].clone();
+            let delta = val.sub(&full_joint.hold[full_j]);
+            if delta.is_positive() {
+                armed_check.insert(full_j, delta);
+            }
+            full_units[full_j] = val;
+            full_changed.push(full_j);
+        }
+        full_changed.sort_unstable();
+        if !full_joint.can_arm(&armed_check)? || !full_joint.shared_depth_available(&full_units)? {
+            return Ok(None);
+        }
+        let mut full_prices = vec![Q::zero(); full_joint.problem.portfolio_b.len()];
+        for (&sub_row, &full_row) in sub_priced
+            .joint
+            .pool_rows
+            .iter()
+            .zip(&full_joint.pool_rows)
+        {
+            if let (Some(sr), Some(fr)) = (sub_row, full_row) {
+                if let Some(price) = sub_priced.decision.prices.get(sr) {
+                    full_prices[fr] = price.clone();
+                }
+            }
+        }
+        let lifted = Decision {
+            tier: sub_priced.decision.tier,
+            units: Arc::new(full_units),
+            changed: full_changed,
+            chosen: sub_priced.decision.chosen,
+            holding: sub_priced.decision.holding,
+            same_law_lower: sub_priced.decision.same_law_lower,
+            portfolio_upper: sub_priced.decision.portfolio_upper,
+            generated: sub_priced.decision.generated,
+            rounds: sub_priced.decision.rounds,
+            refusals: full_joint.refusals.clone(),
+            prices: Arc::new(full_prices),
+            timed_out: false,
+            interrupted_after: sub_priced.decision.interrupted_after,
+        };
+        Ok(Some(Priced {
+            refined: false,
+            joint: full_joint,
+            decision: lifted,
+            rates: sub_priced.rates,
+            searches: sub_priced.searches,
+        }))
+    }
+
     pub fn price_until(
         &self,
         credal: &LawBook<'_>,

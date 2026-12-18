@@ -8,7 +8,7 @@ use super::{
 use desk::hot_path::market::{Bindings, Dependency, Input, Publication, Source};
 use desk::outcome::{
     credal::Law,
-    joint::{Joint, LawBook, PricingCut, Refinement, SearchBudget},
+    joint::{ComponentQuery, Joint, LawBook, PricingCut, Refinement, SearchBudget},
     observation::ConditionalLaw,
 };
 use serde::{Deserialize, Serialize};
@@ -93,28 +93,57 @@ impl Pricing<'_> {
         &self,
         credal: &LawBook<'_>,
         index: Option<usize>,
+        affected: Option<&BTreeSet<(&String, &Key)>>,
         deadline: Option<Instant>,
         auction: &Auction<'_>,
-        report: impl FnMut(&Priced),
+        mut report: impl FnMut(&Priced),
     ) -> Result<Priced, String> {
         let branch = index.map(|id| &self.contingent[id]);
-        let mut priced = auction.cut.price_reporting(
-            credal,
-            self.rates,
-            proposer::factored::envelope::Goal::Publish,
-            self.sleeves,
-            None,
-            SearchBudget {
-                duration: deadline.map(remaining),
-                interrupt: Some(Arc::clone(&auction.stop)),
-                replay_refined: index.is_none() && self.replay_refined,
-                replay_after: match index {
-                    Some(id) => self.repriced_branches.get(&id).copied(),
-                    None => self.replay_after,
-                },
+        let make_budget = || SearchBudget {
+            duration: deadline.map(remaining),
+            interrupt: Some(Arc::clone(&auction.stop)),
+            replay_refined: index.is_none() && self.replay_refined,
+            replay_after: match index {
+                Some(id) => self.repriced_branches.get(&id).copied(),
+                None => self.replay_after,
             },
-            report,
-        )?;
+        };
+        let mut priced = match (index, affected) {
+            (Some(_), Some(affected)) => {
+                match auction.cut.price_component_reporting(
+                    ComponentQuery {
+                        affected,
+                        credal,
+                        base: self.rates,
+                        goal: proposer::factored::envelope::Goal::Publish,
+                        sleeves: self.sleeves,
+                        sleeve_of: None,
+                    },
+                    make_budget(),
+                    &mut report,
+                )? {
+                    Some(component) => component,
+                    None => auction.cut.price_reporting(
+                        credal,
+                        self.rates,
+                        proposer::factored::envelope::Goal::Publish,
+                        self.sleeves,
+                        None,
+                        make_budget(),
+                        report,
+                    )?,
+                }
+            }
+            (None, _) | (Some(_), None) => auction.cut.price_reporting(
+                credal,
+                self.rates,
+                proposer::factored::envelope::Goal::Publish,
+                self.sleeves,
+                None,
+                make_budget(),
+                report,
+            )?,
+        };
         if priced.decision.tier.is_some()
             && priced
                 .decision
@@ -684,7 +713,7 @@ impl Pricing<'_> {
     ) -> Result<Answer, String> {
         let law = &self.contingent[index];
         let credal = self.credal.replace(law)?;
-        let priced = self.solve(&credal, Some(index), deadline, auction, report)?;
+        let priced = self.solve(&credal, Some(index), Some(affected), deadline, auction, report)?;
         let reference = &auction.funded;
         let proposal = self.classify(&priced, index, affected)?;
         // Retain a single funding reference and release every other world
@@ -1141,7 +1170,7 @@ fn run(
         funded: OnceLock::new(),
     };
     if work.is_empty() {
-        let priced = input.solve(input.credal, None, active_expiry, &auction, |priced| {
+        let priced = input.solve(input.credal, None, None, active_expiry, &auction, |priced| {
             if let Some(change) = &input.change {
                 if !priced.decision.changed.iter().any(|&i| input.unavailable(&priced.joint.columns[i], None)) {
                     change.certified(&auction.stop);
@@ -1170,7 +1199,7 @@ fn run(
     // `interrupted_branches` for exact deterministic replay.
     let (active, results, repriced) = if input.expiry.is_some() || input.change.is_some() {
         let active_stop = Arc::clone(&auction.stop);
-        let active_priced = input.solve(input.credal, None, active_expiry, &auction, |priced| {
+        let active_priced = input.solve(input.credal, None, None, active_expiry, &auction, |priced| {
             if let Some(change) = &input.change {
                 if !priced
                     .decision
@@ -1282,7 +1311,7 @@ fn run(
             let active_sender = send.clone();
             let pricing = &input;
             scope.spawn(move || {
-                let active = pricing.solve(pricing.credal, None, None, auction, |priced| {
+                let active = pricing.solve(pricing.credal, None, None, None, auction, |priced| {
                     if priced.searches == 1 {
                         let eligible = !priced.decision.changed.iter()
                             .any(|&i| pricing.unavailable(&priced.joint.columns[i], None));

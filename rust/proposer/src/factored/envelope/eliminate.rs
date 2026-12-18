@@ -395,7 +395,7 @@ pub(super) fn reduce(
             .count();
         eprintln!("residual scopes {}, holdings {holding}, working {working}, products {products}, joint {}",sub.domain.scopes.len(),sub.domain.atoms.len());
     }
-    let (baseline, mut best) = solve_master(&sub, &h, &u, tolerance, terms, goal)?;
+    let (baseline, mut best) = components::solve_partitioned(&sub, &h, &u, tolerance, terms, goal)?;
     let started = std::time::Instant::now();
     best.units = ext.columns.restore(&best.units);
     best.prices = ext.resources.restore(&best.prices);

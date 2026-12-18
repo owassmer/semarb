@@ -391,6 +391,7 @@ impl Alternatives {
 
 /// Content-addressed menu of one scope's acts at a single decision cut, bound to the bus
 /// chain digest and the cut's deduplicated [`PortfolioInventory`].
+#[derive(Clone)]
 pub struct Menu {
     pub id: MenuId,
     pub cut: u64,

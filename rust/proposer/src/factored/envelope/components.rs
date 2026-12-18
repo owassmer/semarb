@@ -1,0 +1,872 @@
+//! Automatic connected-component partitioning of the `(Pool ∪ Resource ∪ World-Factor)`
+//! bipartite graph (`CONSTITUTION.md` §6.2, `ACCEPTANCE.md` C2).
+//!
+//! Two variables/scopes belong to the same component iff they are linked by any shared scope leg,
+//! any shared `portfolio_a` row (cash pool, shared collateral group, shared depth resource, or
+//! inventory limit), or any shared evidence row / joint atom in `domain.bounds`. Disjoint
+//! components carry zero closed venue enumerations, solve independently in parallel with
+//! certified-surplus and small components prioritized first, and compose into a single
+//! full-problem allocation independently certified through the `#![no_std]` exact kernel.
+use super::*;
+use exact::factored::FactoredScope;
+
+struct Part {
+    scopes: eliminate::Index,
+    columns: eliminate::Index,
+    rows: eliminate::Index,
+    resources: eliminate::Index,
+    has_strict: bool,
+    sub: FactoredProblem,
+    hold: Vec<Q>,
+    upper: Vec<Q>,
+    hold_low: Q,
+    hold_high: Q,
+}
+
+fn find(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
+fn union(parent: &mut [usize], a: usize, b: usize) {
+    let ra = find(parent, a);
+    let rb = find(parent, b);
+    if ra != rb {
+        if ra < rb {
+            parent[rb] = ra;
+        } else {
+            parent[ra] = rb;
+        }
+    }
+}
+
+/// Partition `p` into disjoint `(Pool ∪ Resource ∪ World-Factor)` connected components.
+/// Returns `None` when the problem forms a single component or carries non-standard rows.
+fn partition(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Option<(Vec<Part>, Q, Q)>> {
+    let d = &p.domain;
+    let n_scopes = d.scopes.len();
+    let n_cols = d.columns;
+    let n_port = p.portfolio_b.len();
+    let n_ev = d.bounds.len();
+    if n_scopes <= 1 {
+        return Ok(None);
+    }
+    // Require standard identity slacks on portfolio rows (exact same invariant as `eliminate.rs`).
+    for e in &p.portfolio_a.coefficients {
+        if e.column >= n_cols && (e.column != n_cols + e.row || e.value != Q::one()) {
+            return Ok(None);
+        }
+    }
+
+    let col_off = n_scopes;
+    let port_off = col_off + n_cols;
+    let ev_off = port_off + n_port;
+    let total = ev_off + n_ev;
+    let mut parent: Vec<usize> = (0..total).collect();
+
+    let mut col_seen = vec![false; n_cols];
+    let mut ev_seen = vec![false; n_ev];
+    let mut port_seen = vec![false; n_port];
+
+    for (s, scope) in d.scopes.iter().enumerate() {
+        for leg in &scope.legs {
+            col_seen[leg.column] = true;
+            union(&mut parent, s, col_off + leg.column);
+        }
+        for term in &scope.terms {
+            ev_seen[term.row] = true;
+            union(&mut parent, s, ev_off + term.row);
+        }
+    }
+    for atom in &d.atoms {
+        ev_seen[atom.row] = true;
+        for test in &atom.tests {
+            union(&mut parent, test.scope, ev_off + atom.row);
+        }
+    }
+    for e in &p.portfolio_a.coefficients {
+        if e.column < n_cols && !e.value.is_zero() {
+            port_seen[e.row] = true;
+            union(&mut parent, col_off + e.column, port_off + e.row);
+        }
+    }
+    // Any orphan column, orphan nonzero evidence row, or orphan negative portfolio bound keeps the
+    // problem whole so no unattached constraint can be dropped.
+    if col_seen.iter().any(|&seen| !seen)
+        || ev_seen.iter().enumerate().any(|(r, &seen)| !seen && !d.bounds[r].is_zero())
+        || port_seen
+            .iter()
+            .enumerate()
+            .any(|(r, &seen)| !seen && p.portfolio_b[r].is_negative())
+    {
+        return Ok(None);
+    }
+
+    let mut groups: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for s in 0..n_scopes {
+        groups.entry(find(&mut parent, s)).or_default().push(s);
+    }
+    if groups.len() <= 1 {
+        return Ok(None);
+    }
+
+    let strict = strict_entries(d);
+    let mut root_to_part: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    let mut scope_masks: Vec<Vec<bool>> = Vec::with_capacity(groups.len());
+    let mut col_masks: Vec<Vec<bool>> = Vec::with_capacity(groups.len());
+    let mut ev_masks: Vec<Vec<bool>> = Vec::with_capacity(groups.len());
+    let mut port_masks: Vec<Vec<bool>> = Vec::with_capacity(groups.len());
+    let mut atom_lists: Vec<Vec<usize>> = Vec::with_capacity(groups.len());
+    for (root, scopes) in groups {
+        let idx = scope_masks.len();
+        root_to_part.insert(root, idx);
+        let mut sm = vec![false; n_scopes];
+        for s in scopes {
+            sm[s] = true;
+        }
+        scope_masks.push(sm);
+        col_masks.push(vec![false; n_cols]);
+        ev_masks.push(vec![false; n_ev]);
+        port_masks.push(vec![false; n_port]);
+        atom_lists.push(Vec::new());
+    }
+    for (j, _) in col_seen.iter().enumerate() {
+        let Some(&idx) = root_to_part.get(&find(&mut parent, col_off + j)) else {
+            return Ok(None);
+        };
+        col_masks[idx][j] = true;
+    }
+    for r in 0..n_ev {
+        if ev_seen[r] {
+            let Some(&idx) = root_to_part.get(&find(&mut parent, ev_off + r)) else {
+                return Ok(None);
+            };
+            ev_masks[idx][r] = true;
+        }
+    }
+    for r in 0..n_port {
+        if port_seen[r] {
+            let Some(&idx) = root_to_part.get(&find(&mut parent, port_off + r)) else {
+                return Ok(None);
+            };
+            port_masks[idx][r] = true;
+        }
+    }
+    for (a, atom) in d.atoms.iter().enumerate() {
+        let Some(&idx) = root_to_part.get(&find(&mut parent, ev_off + atom.row)) else {
+            return Ok(None);
+        };
+        atom_lists[idx].push(a);
+    }
+
+    // Measure each component's standalone incumbent wealth range `[hold_low_k, hold_high_k]`.
+    let mut parts_raw = Vec::with_capacity(scope_masks.len());
+    let mut sum_low = Q::zero();
+    let mut sum_high = Q::zero();
+    for idx in 0..scope_masks.len() {
+        check_deadline()?;
+        let scopes = eliminate::Index::keep(&scope_masks[idx]);
+        let columns = eliminate::Index::keep(&col_masks[idx]);
+        let rows = eliminate::Index::keep(&ev_masks[idx]);
+        let resources = eliminate::Index::keep(&port_masks[idx]);
+        let mut kept: Vec<FactoredScope> = Vec::with_capacity(scopes.old.len());
+        for &s in &scopes.old {
+            let (local_scope, lift) = eliminate::restrict(&d.scopes[s], &columns, &rows);
+            if lift.is_some() {
+                return Ok(None);
+            }
+            kept.push(local_scope);
+        }
+        let mut atoms = Vec::with_capacity(atom_lists[idx].len());
+        for &a in &atom_lists[idx] {
+            let mut atom = d.atoms[a].clone();
+            atom.row = rows.new[atom.row];
+            for test in &mut atom.tests {
+                test.scope = scopes.new[test.scope];
+            }
+            atoms.push(atom);
+        }
+        let sub_hold = columns.select(hold);
+        let sub_upper = columns.select(upper);
+        let has_strict = columns.old.iter().any(|&j| strict[j]);
+        let local_domain = FactoredDomain {
+            free_wealth: Q::zero(),
+            columns: columns.old.len(),
+            bounds: rows.select(&d.bounds),
+            scopes: kept,
+            atoms,
+        };
+        let (hold_low, hold_high) = wealth_range(&local_domain, &sub_hold);
+        sum_low = sum_low.add(&hold_low);
+        sum_high = sum_high.add(&hold_high);
+        parts_raw.push((
+            scopes,
+            columns,
+            rows,
+            resources,
+            has_strict,
+            local_domain,
+            sub_hold,
+            sub_upper,
+            hold_low,
+            hold_high,
+        ));
+    }
+
+    let full_low = d.free_wealth.add(&sum_low);
+    let full_high = d.free_wealth.add(&sum_high);
+    if !full_low.is_positive() {
+        return Ok(None);
+    }
+
+    // Build each component's standalone `FactoredProblem` with `free_wealth_k = full_low - hold_low_k`
+    // (exact when outside incumbent wealth is constant, strictly conservative for solvency otherwise).
+    let mut parts = Vec::with_capacity(parts_raw.len());
+    for (
+        scopes,
+        columns,
+        rows,
+        resources,
+        has_strict,
+        mut local_domain,
+        sub_hold,
+        sub_upper,
+        hold_low,
+        hold_high,
+    ) in parts_raw
+    {
+        local_domain.free_wealth = full_low.sub(&hold_low);
+        let n = columns.old.len();
+        let count = resources.old.len();
+        let mut coefficients = Vec::new();
+        for e in &p.portfolio_a.coefficients {
+            if !port_masks[parts.len()][e.row] {
+                continue;
+            }
+            let row = resources.new[e.row];
+            if e.column >= n_cols {
+                coefficients.push(SparseCoefficient {
+                    row,
+                    column: n + row,
+                    value: Q::one(),
+                });
+            } else {
+                coefficients.push(SparseCoefficient {
+                    row,
+                    column: columns.new[e.column],
+                    value: e.value.clone(),
+                });
+            }
+        }
+        let sub = FactoredProblem {
+            domain: local_domain.into(),
+            portfolio_a: SparseMatrix {
+                rows: count,
+                columns: n + count,
+                coefficients,
+            }
+            .into(),
+            portfolio_b: resources
+                .old
+                .iter()
+                .map(|&r| p.portfolio_b[r].clone())
+                .collect::<Vec<_>>()
+                .into(),
+        };
+        parts.push(Part {
+            scopes,
+            columns,
+            rows,
+            resources,
+            has_strict,
+            sub,
+            hold: sub_hold,
+            upper: sub_upper,
+            hold_low,
+            hold_high,
+        });
+    }
+    Ok(Some((parts, full_low, full_high)))
+}
+
+/// Couple component marginal distributions `(support_k, law_k)` into one full-domain joint
+/// distribution whose marginals on each component match `(support_k, law_k)` identically.
+fn couple_parts(
+    d: &FactoredDomain,
+    parts: &[Part],
+    marginals: &[(&[FactoredPoint], &[Q])],
+) -> Result<(Vec<FactoredPoint>, Vec<Q>)> {
+    struct Cursor<'a> {
+        scopes: &'a [usize],
+        points: &'a [FactoredPoint],
+        masses: &'a [Q],
+        pos: usize,
+        end: Q,
+    }
+    let mut cursors: Vec<Cursor<'_>> = parts
+        .iter()
+        .zip(marginals)
+        .map(|(part, &(points, masses))| Cursor {
+            scopes: &part.scopes.old,
+            points,
+            masses,
+            pos: 0,
+            end: Q::zero(),
+        })
+        .collect();
+    let mut point = seed(d);
+    let mut start = Q::zero();
+    let mut out_points = Vec::new();
+    let mut out_masses = Vec::new();
+    while q_lt(&start, &Q::one()) {
+        check_deadline()?;
+        let mut next_end = Q::one();
+        for c in &mut cursors {
+            if c.end == start {
+                let atom = c
+                    .points
+                    .get(c.pos)
+                    .ok_or_else(|| invalid("short component marginal support"))?;
+                let mass = c
+                    .masses
+                    .get(c.pos)
+                    .ok_or_else(|| invalid("short component marginal mass"))?;
+                for (i, &s) in c.scopes.iter().enumerate() {
+                    point.worlds[s] = atom.worlds[i];
+                    point.fills[s].clone_from(&atom.fills[i]);
+                }
+                c.end = c.end.add(mass);
+                c.pos += 1;
+            }
+            next_end = next_end.min(&c.end);
+        }
+        if !q_lt(&start, &next_end) {
+            return Err(invalid("nonpositive coupled component mass"));
+        }
+        out_points.push(point.clone());
+        out_masses.push(next_end.sub(&start));
+        start = next_end;
+    }
+    if cursors
+        .iter()
+        .any(|c| c.end != Q::one() || c.pos != c.points.len())
+    {
+        return Err(invalid("excess component marginal mass"));
+    }
+    Ok((out_points, out_masses))
+}
+
+/// Sound linear upper bound on component `k`'s contribution to full-problem log growth under its
+/// own feasible law `P_k = (worst.support, worst.law)`:
+///   `E_{P_k}[Δ_k(x_k) / W(h)] <= sum_j x_j E_{P_k}[pos(c_j)/h_low + neg(c_j)/h_high]`
+///                             `- sum_j h_j E_{P_k}[pos(c_j)/h_high + neg(c_j)/h_low]`.
+/// Because `log(1 + sum_k Δ_k/W(h)) <= sum_k Δ_k/W(h)` for every sign of `Δ_k` and the product
+/// law `⊗ P_k` is admissible in `K`, summing these bounds across all disjoint components yields a
+/// mathematically exact global upper bound over every feasible portfolio of the full problem.
+fn component_linear_upper(
+    part: &Part,
+    worst: &WorstCase,
+    full_low: &Q,
+    full_high: &Q,
+) -> Result<Q> {
+    let sub_d = &part.sub.domain;
+    let n = sub_d.columns;
+    let mut grad_x = vec![Q::zero(); n];
+    let mut hold_floor = Q::zero();
+    for (atom, mass) in worst.support.iter().zip(&worst.law) {
+        if mass.is_zero() {
+            continue;
+        }
+        let mut net = vec![Q::zero(); n];
+        for (s, scope) in sub_d.scopes.iter().enumerate() {
+            for (i, leg) in scope.legs.iter().enumerate() {
+                if atom.fills[s][i] {
+                    net[leg.column] = net[leg.column].add(&leg.cash[atom.worlds[s]]);
+                }
+            }
+        }
+        for j in 0..n {
+            if net[j].is_zero() {
+                continue;
+            }
+            let pos = net[j].is_positive();
+            let x_denom = if pos { full_low } else { full_high };
+            let x_term = q_div(&net[j], x_denom)?.mul(mass);
+            grad_x[j] = grad_x[j].add(&x_term);
+            if !part.hold[j].is_zero() {
+                let h_denom = if pos { full_high } else { full_low };
+                let h_term = q_div(&net[j], h_denom)?.mul(mass).mul(&part.hold[j]);
+                hold_floor = hold_floor.add(&h_term);
+            }
+        }
+    }
+    let (_, _, max_x) = maximize(&part.sub, &grad_x, &part.upper)?;
+    Ok(max_x.sub(&hold_floor).max(&Q::zero()))
+}
+
+struct LiftCtx<'a> {
+    problem: &'a FactoredProblem,
+    hold: &'a [Q],
+    terms: u64,
+    parts: &'a [Part],
+    solved: &'a [(WorstCase, Allocation)],
+    full_upper: &'a Q,
+}
+
+/// Certify candidate `units` (built from a subset of winning disjoint components) directly on the
+/// full original `FactoredProblem` through the `#![no_std]` exact kernel.
+fn certify_lifted(
+    ctx: &LiftCtx<'_>,
+    active_parts: &[bool],
+) -> Result<Option<(WorstCase, Allocation)>> {
+    let p = ctx.problem;
+    let d = &p.domain;
+    let hold = ctx.hold;
+    let terms = ctx.terms;
+    let parts = ctx.parts;
+    let solved = ctx.solved;
+    let full_upper = ctx.full_upper;
+    let mut units = hold.to_vec();
+    let mut prices = vec![Q::zero(); p.portfolio_b.len()];
+    let mut dual_rows = vec![Q::zero(); d.bounds.len()];
+    let mut rounds = 0usize;
+    let mut generated = 0usize;
+
+    for (k, (part, (_, alloc))) in parts.iter().zip(solved).enumerate() {
+        rounds += alloc.rounds;
+        generated += alloc.generated;
+        if active_parts[k] {
+            for (&orig, val) in part.columns.old.iter().zip(&alloc.units) {
+                units[orig] = val.clone();
+            }
+            for (&orig, price) in part.resources.old.iter().zip(&alloc.prices) {
+                prices[orig] = price.clone();
+            }
+            for (&orig, row_price) in part.rows.old.iter().zip(&alloc.worst.dual.rows) {
+                dual_rows[orig] = row_price.clone();
+            }
+        }
+    }
+    if units == hold {
+        return Ok(None);
+    }
+
+    let primal = hold_point(p, &units)?;
+    if verdict_to_result(check_sparse_primal(&p.portfolio_a, &p.portfolio_b, &primal)).is_err() {
+        return Ok(None);
+    }
+    let (x_low, x_high) = wealth_range(d, &units);
+    if !x_low.is_positive() {
+        return Ok(None);
+    }
+    let (h_low, h_high) = wealth_range(d, hold);
+
+    // Couple the winning components' worst-case laws with the remaining components' incumbent laws.
+    let mut worst_margs: Vec<(&[FactoredPoint], &[Q])> = Vec::with_capacity(parts.len());
+    let mut inc_margs: Vec<(&[FactoredPoint], &[Q])> = Vec::with_capacity(parts.len());
+    for (k, (inc, alloc)) in solved.iter().enumerate() {
+        if active_parts[k] {
+            worst_margs.push((&alloc.worst.support, &alloc.worst.law));
+        } else {
+            worst_margs.push((&inc.support, &inc.law));
+        }
+        inc_margs.push((&inc.support, &inc.law));
+    }
+    let (worst_support, worst_law) = couple_parts(d, parts, &worst_margs)?;
+    let (inc_support, inc_law) = couple_parts(d, parts, &inc_margs)?;
+
+    // Build sorted strictly increasing secant breakpoints covering both `[x_low, x_high]` and
+    // `[h_low, h_high]`, including interior knots from the winning components' duals.
+    let lo = x_low.min(&h_low);
+    let raw_hi = x_high.max(&h_high);
+    let hi = if lo == raw_hi { lo.add(&lo) } else { raw_hi };
+    let two = Q::from_u64(2);
+    let mid = q_div(&lo.add(&hi), &two)?;
+    let mut knots = vec![lo.clone(), hi.clone(), mid, x_low, x_high, h_low.clone(), h_high.clone()];
+    for (k, (_, alloc)) in solved.iter().enumerate() {
+        if active_parts[k] {
+            for bp in &alloc.worst.dual.breakpoints {
+                if q_lt(&lo, bp) && q_lt(bp, &hi) {
+                    knots.push(bp.clone());
+                }
+            }
+        }
+    }
+    knots.sort_by(crate::qmath::q_cmp);
+    knots.dedup();
+    let dual = FactoredDual {
+        normalization: Q::zero(),
+        rows: dual_rows,
+        breakpoints: knots,
+        log_terms: terms,
+    };
+    let worst = absolute(d, &units, dual, worst_support, worst_law)?;
+
+    let h_end = if h_low == h_high { h_low.add(&h_low) } else { h_high };
+    let inc_dual = FactoredDual {
+        normalization: Q::zero(),
+        rows: vec![Q::zero(); d.bounds.len()],
+        breakpoints: vec![h_low, h_end],
+        log_terms: terms,
+    };
+    let incumbent = absolute(d, hold, inc_dual, inc_support, inc_law)?;
+
+    let mesh = verdict_to_result(same_law_lower(d, &units, hold, &worst.dual))?;
+    let gain = if mesh.is_positive() {
+        mesh
+    } else {
+        let ep = direction::endpoint_floor(d, &units, hold, &worst.dual.rows)?;
+        mesh.max(&ep)
+    };
+    if !gain.is_positive() || q_lt(full_upper, &gain) {
+        return Ok(None);
+    }
+
+    Ok(Some((
+        incumbent,
+        Allocation {
+            units,
+            worst,
+            gain,
+            upper: full_upper.clone(),
+            prices,
+            rounds,
+            generated,
+        },
+    )))
+}
+
+/// Automatically decompose `p` into disjoint `(Pool ∪ Resource ∪ World-Factor)` connected
+/// components, solve them in parallel prioritizing certified-surplus and small components, and
+/// return a full-domain kernel-certified solution whenever valid; otherwise delegate to
+/// `solve_master`.
+pub(super) fn solve_partitioned(
+    p: &FactoredProblem,
+    hold: &[Q],
+    upper: &[Q],
+    tolerance: &Q,
+    terms: u64,
+    goal: Goal,
+) -> Result<(WorstCase, Allocation)> {
+    let Some((parts, full_low, full_high)) = partition(p, hold, upper)? else {
+        return solve_master(p, hold, upper, tolerance, terms, goal);
+    };
+    let d = &p.domain;
+    let all_constant_incumbent = parts.iter().all(|part| part.hold_low == part.hold_high);
+
+    // Deterministic priority order: certified structural surplus first, then smallest scope count.
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by_key(|&k| (!parts[k].has_strict, parts[k].scopes.old.len(), parts[k].scopes.old[0]));
+
+    let workers = worker_threads().min(parts.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let dl = current_deadline();
+    let intr = current_interrupt();
+    type PartOutcome = Result<(WorstCase, Allocation)>;
+    let results: Vec<std::sync::Mutex<Option<PartOutcome>>> =
+        (0..parts.len()).map(|_| std::sync::Mutex::new(None)).collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let parts = &parts;
+            let order = &order;
+            let next = &next;
+            let results = &results;
+            let intr = intr.clone();
+            scope.spawn(move || {
+                with_deadline(dl, || {
+                    with_interrupt(intr, || {
+                        while let Some(&k) =
+                            order.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                        {
+                            let part = &parts[k];
+                            let answer = solve_component(
+                                &part.sub,
+                                &part.hold,
+                                &part.upper,
+                                tolerance,
+                                terms,
+                                goal,
+                            );
+                            let mut slot = results[k].lock().expect("component slot");
+                            *slot = Some(answer);
+                        }
+                    })
+                });
+            });
+        }
+    });
+
+    let mut solved: Vec<(WorstCase, Allocation)> = Vec::with_capacity(parts.len());
+    for slot in results {
+        let answer = slot
+            .into_inner()
+            .expect("component slot")
+            .ok_or_else(|| invalid("missing component solve result"))??;
+        solved.push(answer);
+    }
+
+    // Case 1: Every disjoint component proved stationary hold (`gain == 0`, `upper == 0`) with
+    // constant incumbent wealth: lift their adverse supports into one exact global certificate.
+    if all_constant_incumbent
+        && solved
+            .iter()
+            .zip(&parts)
+            .all(|((_, alloc), part)| alloc.units == part.hold && alloc.gain.is_zero() && alloc.upper.is_zero())
+    {
+        let margs: Vec<(&[FactoredPoint], &[Q])> = solved
+            .iter()
+            .map(|(_, alloc)| (alloc.worst.support.as_slice(), alloc.worst.law.as_slice()))
+            .collect();
+        let (support, law) = couple_parts(d, &parts, &margs)?;
+        let mut dual_rows = vec![Q::zero(); d.bounds.len()];
+        for (part, (_, alloc)) in parts.iter().zip(&solved) {
+            for (&orig, row_price) in part.rows.old.iter().zip(&alloc.worst.dual.rows) {
+                dual_rows[orig] = row_price.clone();
+            }
+        }
+        let dual = FactoredDual {
+            normalization: Q::zero(),
+            rows: dual_rows,
+            breakpoints: vec![full_low.clone(), full_low.add(&full_low)],
+            log_terms: terms,
+        };
+        let worst = absolute(d, hold, dual, support, law)?;
+        let rounds = solved.iter().map(|(_, a)| a.rounds).sum();
+        let generated = solved.iter().map(|(_, a)| a.generated).sum();
+        let allocation = Allocation {
+            units: hold.to_vec(),
+            gain: Q::zero(),
+            upper: Q::zero(),
+            prices: vec![Q::zero(); p.portfolio_b.len()],
+            rounds,
+            generated,
+            worst: worst.clone(),
+        };
+        return Ok((worst, allocation));
+    }
+
+    // Case 2: At least one component found a strictly positive act. Compute the exact additive
+    // global upper bound from the component laws and certify the combined portfolio on the full
+    // original domain through the `#![no_std]` kernel.
+    let winners: Vec<usize> = solved
+        .iter()
+        .zip(&parts)
+        .enumerate()
+        .filter_map(|(k, ((_, alloc), part))| {
+            (alloc.gain.is_positive() && alloc.units != part.hold).then_some(k)
+        })
+        .collect();
+    if !winners.is_empty() {
+        let mut full_upper = Q::zero();
+        for (part, (_, alloc)) in parts.iter().zip(&solved) {
+            let bound = component_linear_upper(part, &alloc.worst, &full_low, &full_high)?;
+            full_upper = full_upper.add(&bound);
+        }
+        let lift_ctx = LiftCtx {
+            problem: p,
+            hold,
+            terms,
+            parts: &parts,
+            solved: &solved,
+            full_upper: &full_upper,
+        };
+        let mut active_all = vec![false; parts.len()];
+        for &k in &winners {
+            active_all[k] = true;
+        }
+        if let Some((inc, alloc)) = certify_lifted(&lift_ctx, &active_all)? {
+            if goal == Goal::Publish || !q_lt(tolerance, &alloc.upper.sub(&alloc.gain)) {
+                return Ok((inc, alloc));
+            }
+        }
+        // Fallback for `Goal::Publish` when stochastic cross-component interaction weakened the
+        // combined move: try the highest-gain single component alone before full master fallback.
+        if goal == Goal::Publish && winners.len() > 1 {
+            let mut ranked = winners;
+            ranked.sort_by(|&a, &b| {
+                if q_lt(&solved[a].1.gain, &solved[b].1.gain) {
+                    std::cmp::Ordering::Greater
+                } else if q_lt(&solved[b].1.gain, &solved[a].1.gain) {
+                    std::cmp::Ordering::Less
+                } else {
+                    a.cmp(&b)
+                }
+            });
+            for k in ranked {
+                let mut single = vec![false; parts.len()];
+                single[k] = true;
+                if let Some((inc, alloc)) = certify_lifted(&lift_ctx, &single)? {
+                    return Ok((inc, alloc));
+                }
+            }
+        }
+    }
+
+    solve_master(p, hold, upper, tolerance, terms, goal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::factored::{FactoredLeg, FactoredScope, FactoredTerm};
+    use exact::num::{PosMag, Sign};
+
+    fn q(n: i64, d: u64) -> Q {
+        let sign = if n < 0 { Sign::Neg } else { Sign::Pos };
+        Q::from_u64_ratio(sign, n.unsigned_abs(), PosMag::from_u64(d).unwrap())
+    }
+
+    #[test]
+    fn disjoint_pool_components_partition_automatically_and_certify_jointly_without_shared_pool_leak() {
+        // Two completely disjoint venues/pools (Pool 0 on scope 0, Pool 1 on scope 1) with
+        // separate cash rows and separate world-factor evidence rows: partition MUST find 2
+        // components, solve them in parallel, and certify the combined portfolio on the full
+        // original problem via exact::factored.
+        let scope_a = FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(); 2],
+            continuation: vec![Q::zero(); 2],
+            legs: vec![FactoredLeg {
+                column: 0,
+                cash: vec![q(1, 2), q(-1, 4)],
+            }],
+            terms: vec![FactoredTerm {
+                world: 0,
+                row: 0,
+                legs: vec![0],
+                coefficient: Q::one(),
+            }],
+        };
+        let scope_b = FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(); 2],
+            continuation: vec![Q::zero(); 2],
+            legs: vec![FactoredLeg {
+                column: 1,
+                cash: vec![q(3, 5), q(-1, 5)],
+            }],
+            terms: vec![FactoredTerm {
+                world: 0,
+                row: 1,
+                legs: vec![0],
+                coefficient: Q::one(),
+            }],
+        };
+        // Portfolio rows: col 0 <= 2 (Pool A cash), col 1 <= 3 (Pool B cash).
+        let disjoint = FactoredProblem {
+            domain: FactoredDomain {
+                free_wealth: Q::from_u64(10),
+                columns: 2,
+                bounds: vec![q(3, 4), q(3, 4)],
+                scopes: vec![scope_a.clone(), scope_b.clone()],
+                atoms: Vec::new(),
+            }
+            .into(),
+            portfolio_a: SparseMatrix {
+                rows: 2,
+                columns: 4,
+                coefficients: vec![
+                    SparseCoefficient { row: 0, column: 0, value: Q::one() },
+                    SparseCoefficient { row: 0, column: 2, value: Q::one() },
+                    SparseCoefficient { row: 1, column: 1, value: Q::one() },
+                    SparseCoefficient { row: 1, column: 3, value: Q::one() },
+                ],
+            }
+            .into(),
+            portfolio_b: vec![Q::from_u64(2), Q::from_u64(3)].into(),
+        };
+        let hold = vec![Q::zero(), Q::zero()];
+        let upper = vec![Q::from_u64(2), Q::from_u64(3)];
+        let tol = q(1, 100);
+        let (parts, _, _) = partition(&disjoint, &hold, &upper).unwrap().expect("2 disjoint components");
+        assert_eq!(parts.len(), 2, "disjoint pools must partition automatically into 2 components");
+
+        let (_, alloc) = solve_partitioned(&disjoint, &hold, &upper, &tol, 12, Goal::Publish).unwrap();
+        assert!(alloc.gain.is_positive(), "combined disjoint acts must certify positive gain");
+        assert!(alloc.units[0].is_positive() && alloc.units[1].is_positive());
+        assert!(!q_lt(&alloc.upper, &alloc.gain));
+        let primal = hold_point(&disjoint, &alloc.units).unwrap();
+        verdict_to_result(check_sparse_primal(&disjoint.portfolio_a, &disjoint.portfolio_b, &primal))
+            .expect("lifted portfolio must satisfy full sparse primal");
+
+        // Adversarial control: coupling col 0 and col 1 through ONE shared pool row (budget = 2)
+        // MUST merge them into 1 component so they NEVER double-spend the shared pool!
+        let coupled = FactoredProblem {
+            domain: disjoint.domain.clone(),
+            portfolio_a: SparseMatrix {
+                rows: 1,
+                columns: 3,
+                coefficients: vec![
+                    SparseCoefficient { row: 0, column: 0, value: Q::one() },
+                    SparseCoefficient { row: 0, column: 1, value: Q::one() },
+                    SparseCoefficient { row: 0, column: 2, value: Q::one() },
+                ],
+            }
+            .into(),
+            portfolio_b: vec![Q::from_u64(2)].into(),
+        };
+        assert!(
+            partition(&coupled, &hold, &upper).unwrap().is_none(),
+            "columns sharing a cash pool row must stay in one component"
+        );
+        let (_, shared_alloc) =
+            solve_partitioned(&coupled, &hold, &upper, &tol, 12, Goal::Publish).unwrap();
+        assert!(
+            !q_lt(&Q::from_u64(2), &shared_alloc.units[0].add(&shared_alloc.units[1])),
+            "shared cash pool must never be double-spent"
+        );
+    }
+
+    #[test]
+    fn stationary_disjoint_components_certify_zero_gain_in_parallel() {
+        // Two disjoint losing bets across separate pools: both components prove zero gain and
+        // lift cleanly into a single exact zero-gain certificate.
+        let mk_scope = |col: usize, row: usize| FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(); 2],
+            continuation: vec![Q::zero(); 2],
+            legs: vec![FactoredLeg {
+                column: col,
+                cash: vec![q(1, 4), q(-3, 4)],
+            }],
+            terms: vec![FactoredTerm {
+                world: 0,
+                row,
+                legs: vec![0],
+                coefficient: Q::one(),
+            }],
+        };
+        let p = FactoredProblem {
+            domain: FactoredDomain {
+                free_wealth: Q::from_u64(10),
+                columns: 2,
+                bounds: vec![q(1, 2), q(1, 2)],
+                scopes: vec![mk_scope(0, 0), mk_scope(1, 1)],
+                atoms: Vec::new(),
+            }
+            .into(),
+            portfolio_a: SparseMatrix {
+                rows: 2,
+                columns: 4,
+                coefficients: vec![
+                    SparseCoefficient { row: 0, column: 0, value: Q::one() },
+                    SparseCoefficient { row: 0, column: 2, value: Q::one() },
+                    SparseCoefficient { row: 1, column: 1, value: Q::one() },
+                    SparseCoefficient { row: 1, column: 3, value: Q::one() },
+                ],
+            }
+            .into(),
+            portfolio_b: vec![Q::from_u64(2), Q::from_u64(2)].into(),
+        };
+        let hold = vec![Q::zero(), Q::zero()];
+        let upper = vec![Q::from_u64(2), Q::from_u64(2)];
+        let (_, alloc) =
+            solve_partitioned(&p, &hold, &upper, &q(1, 100), 12, Goal::Publish).unwrap();
+        assert!(alloc.units == hold);
+        assert!(alloc.gain.is_zero() && alloc.upper.is_zero());
+    }
+}

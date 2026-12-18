@@ -27,6 +27,7 @@ use exact::{
 mod branches;
 pub use branches::Branches;
 mod chain;
+mod components;
 mod direction;
 mod eliminate;
 mod funding;
@@ -1010,7 +1011,7 @@ fn optimize(
     if let Some(result) = eliminate::reduce(problem, hold, upper, tolerance, terms, goal)? {
         return Ok(result);
     }
-    solve_master(problem, hold, upper, tolerance, terms, goal)
+    components::solve_partitioned(problem, hold, upper, tolerance, terms, goal)
 }
 
 // The same residual problem can survive a change to projected markets.
@@ -1089,6 +1090,18 @@ fn solve_master(
     Ok(answer)
 }
 
+fn solve_component(
+    problem: &FactoredProblem,
+    hold: &[Q],
+    upper: &[Q],
+    tolerance: &Q,
+    terms: u64,
+    goal: Goal,
+) -> Result<(WorstCase, Allocation)> {
+    check_deadline()?;
+    solve_fresh_mode(problem, hold, upper, tolerance, terms, goal, false)
+}
+
 fn solve_fresh(
     problem: &FactoredProblem,
     hold: &[Q],
@@ -1097,11 +1110,27 @@ fn solve_fresh(
     terms: u64,
     goal: Goal,
 ) -> Result<(WorstCase, Allocation)> {
+    solve_fresh_mode(problem, hold, upper, tolerance, terms, goal, true)
+}
+
+fn solve_fresh_mode(
+    problem: &FactoredProblem,
+    hold: &[Q],
+    upper: &[Q],
+    tolerance: &Q,
+    terms: u64,
+    goal: Goal,
+    use_paused: bool,
+) -> Result<(WorstCase, Allocation)> {
     let d = &problem.domain;
     let (low, high) = wealth_range(d, hold);
-    let paused = match goal.state().paused.try_lock() {
-        Ok(mut slot) => slot.take(),
-        Err(_) => None,
+    let paused = if use_paused {
+        match goal.state().paused.try_lock() {
+            Ok(mut slot) => slot.take(),
+            Err(_) => None,
+        }
+    } else {
+        None
     };
     let resume = paused.filter(|v| v.goal == goal && v.terms == terms && v.tolerance == *tolerance
         && v.hold == hold && v.upper == upper && v.problem.domain == problem.domain
@@ -1247,15 +1276,17 @@ fn solve_fresh(
     };
     let result = match search.solve(&mut frontier, goal) {
         Err(ProposerError::BudgetExceeded) => {
-            let saved = Box::new(Paused {
-                problem: problem.clone(), hold: hold.to_vec(), upper: upper.to_vec(),
-                tolerance: tolerance.clone(), terms, goal, frontier, cuts: search.cuts,
-                solvency: search.solvency, precision: search.terms, rounds: search.rounds,
-            });
-            let _previous = match goal.state().paused.try_lock() {
-                Ok(mut slot) => slot.replace(saved),
-                Err(_) => None,
-            };
+            if use_paused {
+                let saved = Box::new(Paused {
+                    problem: problem.clone(), hold: hold.to_vec(), upper: upper.to_vec(),
+                    tolerance: tolerance.clone(), terms, goal, frontier, cuts: search.cuts,
+                    solvency: search.solvency, precision: search.terms, rounds: search.rounds,
+                });
+                let _previous = match goal.state().paused.try_lock() {
+                    Ok(mut slot) => slot.replace(saved),
+                    Err(_) => None,
+                };
+            }
             return Err(ProposerError::BudgetExceeded);
         }
         result => result?,
