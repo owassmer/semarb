@@ -500,7 +500,7 @@ impl WorldDomain {
                     table.add_void_basis(&voidable_cols);
                     if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
                         eprintln!(
-                            "world_closure claims={} seeds={seeds} basis={} mdd_nodes={} mdd_models={} outcomes={}",
+                            "world_closure claims={} seeds={seeds} basis={} mdd_nodes={} mdd_models={:?} outcomes={}",
                             idx.len(),
                             table.rows.len(),
                             fmdd.node_count(),
@@ -1260,7 +1260,7 @@ mod basket_tests {
                 }
             }
         }
-        assert_eq!(domain.mdd.model_count(), 128);
+        assert_eq!(domain.mdd.model_count(), Some(128));
         let mdd_rows = domain.mdd.enumerate();
         assert_eq!(mdd_rows.len(), cold.len());
         let cold_set: BTreeSet<Vec<(Resolution, RuleBasisTag)>> = cold
@@ -1323,7 +1323,7 @@ mod basket_tests {
             "20-claim voidable ROMDD compile must stay sub-second (took {elapsed:?})"
         );
         // Exact model count: 20 * 2^19 (winner stays 1, others in {0, Void}) + 2^20 (all in {0, Void})
-        assert_eq!(domain.mdd.model_count(), 11_534_336);
+        assert_eq!(domain.mdd.model_count(), Some(11_534_336));
         assert!(
             domain.mdd.node_count() < 200,
             "ROMDD must stay O(N) compact (got {} nodes)",
@@ -1380,7 +1380,7 @@ mod basket_tests {
         }
         // Existential projection onto 2 active claims yields at most 8 exact worlds (3^2 - {1,1}).
         let projected = domain.mdd.project(&[2, 7]);
-        assert_eq!(projected.model_count(), 8);
+        assert_eq!(projected.model_count(), Some(8));
     }
 
     #[test]

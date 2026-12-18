@@ -108,6 +108,10 @@ fn ledger_segment_name(index: u64) -> String {
     format!("ledger_{index:08}.zst")
 }
 
+fn custody_segment_name(index: u64) -> String {
+    format!("custody_{index:08}.zst")
+}
+
 fn parse_prefixed_segment_index(name: &str, prefix: &[u8]) -> Option<u64> {
     let bytes = name.as_bytes();
     let expected_len = prefix.len() + 8 + 4;
@@ -149,6 +153,11 @@ pub fn list_segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
 /// Sorted list of `(segment_index, path)` for permanent ledger segments (`ledger_XXXXXXXX.zst`).
 pub fn list_ledger_segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     list_prefixed_segments(dir, b"ledger_")
+}
+
+/// Sorted list of `(segment_index, path)` for permanent custody segments (`custody_XXXXXXXX.zst`).
+pub fn list_custody_segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
+    list_prefixed_segments(dir, b"custody_")
 }
 
 /// Directory, inside the tape directory, where the recorder leaves one receipt per archived file.
@@ -281,6 +290,7 @@ impl DirLock {
 
 struct RecoveredDir {
     next_seq: Seq,
+    next_custody_index: u64,
     next_ledger_index: u64,
     next_market_index: u64,
     retention: RetentionState,
@@ -456,6 +466,105 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
         }
     }
 
+    // 3b. Verify/recover permanent custody_* segments (strict consecutive indices from 0).
+    let custody_segs = list_custody_segments(dir)?;
+    let mut custody_runs = SeqRuns::new();
+    let mut max_custody_idx: Option<u64> = None;
+    let custody_last_pos = custody_segs.len().checked_sub(1);
+    for (pos, (idx, path)) in custody_segs.iter().enumerate() {
+        if let Some(prev) = max_custody_idx {
+            if *idx != prev + 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "missing permanent custody segment: expected custody_{:08}.zst, found custody_{idx:08}.zst",
+                        prev + 1
+                    ),
+                ));
+            }
+        } else if *idx != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "permanent custody segments must begin at custody_00000000.zst, found custody_{idx:08}.zst"
+                ),
+            ));
+        }
+        let is_last = Some(pos) == custody_last_pos;
+        if let Some((_sha256, expected_bytes, sealed_runs)) = retention.sealed_custodies.get(idx) {
+            let meta = fs::metadata(path)?;
+            if !meta.is_file() || meta.len() != *expected_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "sealed permanent custody_{idx:08}.zst size mismatch: expected {} bytes, found {}",
+                        expected_bytes,
+                        meta.len()
+                    ),
+                ));
+            }
+            let mut prev_end: Option<u64> = None;
+            for &run in sealed_runs {
+                if let Some(pe) = prev_end {
+                    if run.start <= pe {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "overlapping seq_runs in sealed receipt for custody_{idx:08}.zst"
+                            ),
+                        ));
+                    }
+                }
+                if custody_runs.intersects_run(run) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("duplicate custody seq in sealed receipt for custody_{idx:08}.zst"),
+                    ));
+                }
+                custody_runs.insert_run(run);
+                prev_end = Some(run.end_inclusive);
+            }
+            max_custody_idx = Some(*idx);
+            continue;
+        }
+        let envs = if is_last {
+            let recov = recover_envelopes_tail(path)?;
+            if !recov.removed_empty {
+                let f = File::open(path)?;
+                flush_process(&f)?;
+                max_custody_idx = Some(*idx);
+            }
+            recov.items
+        } else {
+            max_custody_idx = Some(*idx);
+            verify_closed_envelopes(path)?
+        };
+        let mut prev_in_seg: Option<Seq> = None;
+        for env in envs {
+            if let Some(p) = prev_in_seg {
+                if env.seq <= p {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "non-monotonic custody seq {} after {} in {}",
+                            env.seq.0,
+                            p.0,
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            if custody_runs.contains(env.seq) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("duplicate custody seq {}", env.seq.0),
+                ));
+            }
+            custody_runs.insert_seq(env.seq);
+            prev_in_seg = Some(env.seq);
+        }
+    }
+
     // 4. Verify/recover surviving rolling seg_* segments.
     let market_segs = list_segments(dir)?;
     let mut market_runs = SeqRuns::new();
@@ -465,7 +574,7 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
     let mut last_surviving_market_idx: Option<u64> = None;
     let mut market_tail_repaired: Option<(u64, Option<Seq>)> = None;
     let market_last_pos = market_segs.len().checked_sub(1);
-    let has_dual_store = !ledger_segs.is_empty() || retention_path.exists();
+    let has_dual_store = !ledger_segs.is_empty() || !custody_segs.is_empty() || retention_path.exists();
 
     for (pos, (idx, path)) in market_segs.iter().enumerate() {
         if let Some(prev) = last_surviving_market_idx {
@@ -588,7 +697,7 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
                     ));
                 }
             }
-            if market_runs.contains(env.seq) || ledger_runs.contains(env.seq) {
+            if market_runs.contains(env.seq) || ledger_runs.contains(env.seq) || custody_runs.contains(env.seq) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("duplicate seq {} across tape stores", env.seq.0),
@@ -629,7 +738,10 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
             start: 0,
             end_inclusive: prefix_end,
         };
-        if ledger_runs.intersects_run(prefix_run) || market_runs.intersects_run(prefix_run) {
+        if ledger_runs.intersects_run(prefix_run)
+            || custody_runs.intersects_run(prefix_run)
+            || market_runs.intersects_run(prefix_run)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "post-checkpoint tape segment overlaps verified prefix sequence range",
@@ -638,6 +750,8 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
     }
     if ledger_runs.intersects(&retention.pruned_runs)
         || ledger_runs.intersects(&retention.torn_runs)
+        || custody_runs.intersects(&retention.pruned_runs)
+        || custody_runs.intersects(&retention.torn_runs)
         || market_runs.intersects(&retention.pruned_runs)
         || market_runs.intersects(&retention.torn_runs)
     {
@@ -647,12 +761,18 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
         ));
     }
 
-    // 6. Linear two-pointer disjoint merge across post-prefix ledger and market stores (plus the
-    //    single `0..=prefix_end` checkpoint run), detecting ANY cross-store duplicate seq in O(n).
-    let mut all_covered = ledger_runs.merge_disjoint(&market_runs).map_err(|dup| {
+    // 6. Linear two-pointer disjoint merge across post-prefix custody, ledger, and market stores
+    //    (plus the single `0..=prefix_end` checkpoint run), detecting ANY cross-store duplicate seq in O(n).
+    let perm_covered = ledger_runs.merge_disjoint(&custody_runs).map_err(|dup| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("duplicate seq {} across ledger and market stores", dup.0),
+            format!("duplicate seq {} across ledger and custody stores", dup.0),
+        )
+    })?;
+    let mut all_covered = perm_covered.merge_disjoint(&market_runs).map_err(|dup| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("duplicate seq {} across permanent and market stores", dup.0),
         )
     })?;
     if let Some(prefix_end) = retention.verified_prefix_through {
@@ -758,6 +878,12 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
         }
     }
 
+    let next_custody_index = match max_custody_idx {
+        Some(m) => m
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "custody index overflow"))?,
+        None => 0,
+    };
     let next_ledger_index = match max_ledger_idx {
         Some(m) => m
             .checked_add(1)
@@ -773,6 +899,7 @@ fn scan_and_recover_dir(dir: &Path) -> io::Result<RecoveredDir> {
 
     Ok(RecoveredDir {
         next_seq,
+        next_custody_index,
         next_ledger_index,
         next_market_index,
         retention,
@@ -793,11 +920,14 @@ struct Inner {
     /// and permanent stores has been durably synced to disk (`None` if no durable record yet).
     durable_watermark: Option<Seq>,
     stream_id_base: u64,
+    custody_segment_index: u64,
     ledger_segment_index: u64,
     market_segment_index: u64,
+    custody_writer: Option<SegmentWriter>,
     ledger_writer: Option<SegmentWriter>,
     market_writer: Option<SegmentWriter>,
     retention_writer: Option<SegmentWriter>,
+    open_custody_runs: SeqRuns,
     open_ledger_runs: SeqRuns,
     open_market_runs: SeqRuns,
     closed_market_runs: BTreeMap<u64, SeqRuns>,
@@ -841,6 +971,7 @@ pub struct TapeWriter {
     /// What makes this process's own durable records durable without the disk's thread
     /// ([`crate::custody`]); held by the writer that sequences live.
     custody: Option<Arc<Mutex<crate::custody::Custody>>>,
+    custody_lane_active: Arc<AtomicBool>,
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -906,17 +1037,21 @@ impl TapeWriter {
         } else {
             None
         };
+        let custody_lane_active = Arc::new(AtomicBool::new(recov.retention.custody_lane_since.is_some()));
         let inner = Arc::new(Mutex::new(Inner {
             dir: dir.to_path_buf(),
             config,
             next_seq: recov.next_seq,
             durable_watermark,
             stream_id_base,
+            custody_segment_index: recov.next_custody_index,
             ledger_segment_index: recov.next_ledger_index,
             market_segment_index: recov.next_market_index,
+            custody_writer: None,
             ledger_writer: None,
             market_writer: None,
             retention_writer: None,
+            open_custody_runs: SeqRuns::new(),
             open_ledger_runs: SeqRuns::new(),
             open_market_runs: SeqRuns::new(),
             closed_market_runs: recov.closed_market_runs,
@@ -1009,9 +1144,43 @@ impl TapeWriter {
             guard.compactor_tx = Some(tx);
             guard.compactor_handle = Some(jh);
         }
-        let writer=Self { inner,live:None,custody:None };
+        let writer=Self { inner,live:None,custody:None,custody_lane_active };
         writer.take_custody(dir)?;
         Ok(writer)
+    }
+
+    /// Durably activate the dedicated `custody_XXXXXXXX.zst` lane from the current `next_seq`
+    /// onward (idempotent across restarts: preserves the earliest activation cut). Once active,
+    /// durable custody/control records (`Began`, `Stopped`, `Word`, `OrderIntent`, `OrderOutcome`,
+    /// `EconomicDecision`, `Forecast`) and explicit `StorageClass::Custody` frames write into
+    /// `custody_*.zst` so `TapeReader::open_at_custody` skips `ledger_*.zst` at and past that cut.
+    pub fn activate_custody_lane(&self) -> io::Result<Seq> {
+        let _front = self.ordered()?;
+        let mut guard = self.inner.lock().expect("tape mutex poisoned");
+        guard.ensure_writable()?;
+        if let Some(since) = guard.retention.custody_lane_since {
+            self.custody_lane_active.store(true, Ordering::Release);
+            return Ok(since);
+        }
+        let since = guard.next_seq;
+        let rec = RetentionRecord::CustodyLaneActivated { since_seq: since };
+        let dir = guard.dir.clone();
+        if let Err(err) = append_retention_durable(&dir, &mut guard.retention_writer, &rec) {
+            guard.needs_recovery = true;
+            let _ = guard.retention_writer.take();
+            return Err(err);
+        }
+        guard.retention.apply(rec)?;
+        self.custody_lane_active.store(true, Ordering::Release);
+        Ok(since)
+    }
+
+    fn default_durable_class(&self) -> StorageClass {
+        if self.custody_lane_active.load(Ordering::Acquire) {
+            StorageClass::Custody
+        } else {
+            StorageClass::Permanent
+        }
     }
 
     /// Whoever opens a tape to write takes what its custody file holds first: a durable record
@@ -1021,10 +1190,11 @@ impl TapeWriter {
     fn take_custody(&self,dir:&Path)->io::Result<()>{
         let Some((mut custody,held))=crate::custody::Custody::held(dir)? else {return Ok(());};
         let next=self.next_seq();
+        let class = self.default_durable_class();
         let mut taken=0u64;
         for env in held {
             if env.seq>=next {
-                let actual=self.append_inner(env.record,StorageClass::Permanent,true,&[],None)?;
+                let actual=self.append_inner(env.record,class,true,&[],None)?;
                 if env.seq>actual.seq {
                     let rec=RetentionRecord::CustodyRecovered {
                         tape_seq: actual.seq,
@@ -1116,13 +1286,16 @@ impl TapeWriter {
                 "tape writer is closed",
             ));
         }
+        let _ = guard.custody_writer.take();
         let _ = guard.ledger_writer.take();
         let _ = guard.market_writer.take();
         let _ = guard.retention_writer.take();
         let recov = scan_and_recover_dir(&guard.dir)?;
         guard.next_seq = recov.next_seq;
+        guard.custody_segment_index = recov.next_custody_index;
         guard.ledger_segment_index = recov.next_ledger_index;
         guard.market_segment_index = recov.next_market_index;
+        guard.open_custody_runs = SeqRuns::new();
         guard.open_ledger_runs = SeqRuns::new();
         guard.open_market_runs = SeqRuns::new();
         guard.closed_market_runs = recov.closed_market_runs;
@@ -1220,6 +1393,15 @@ impl TapeWriter {
             };
             let end_run = rows.peek().is_none_or(|next| next.2 != class);
             let (writer, limit) = match class {
+                StorageClass::Custody => {
+                    if guard.custody_writer.is_none() {
+                        let path = guard
+                            .dir
+                            .join(custody_segment_name(guard.custody_segment_index));
+                        guard.custody_writer = Some(SegmentWriter::create(&path)?);
+                    }
+                    (&mut guard.custody_writer, max_segment_bytes)
+                }
                 StorageClass::Permanent => {
                     if guard.ledger_writer.is_none() {
                         let path = guard
@@ -1257,16 +1439,19 @@ impl TapeWriter {
             };
             guard.next_seq = env.seq.next();
             match class {
+                StorageClass::Custody => guard.open_custody_runs.insert_seq(env.seq),
                 StorageClass::Permanent => guard.open_ledger_runs.insert_seq(env.seq),
                 StorageClass::Rolling => guard.open_market_runs.insert_seq(env.seq),
             }
             if rotate {
                 let result = match class {
+                    StorageClass::Custody => Self::rotate_custody_locked(&mut guard),
                     StorageClass::Permanent => Self::rotate_ledger_locked(&mut guard),
                     StorageClass::Rolling => Self::rotate_market_locked(&mut guard),
                 };
                 if let Err(err) = result {
                     guard.needs_recovery = true;
+                    let _ = guard.custody_writer.take();
                     let _ = guard.ledger_writer.take();
                     let _ = guard.market_writer.take();
                     return Err(err);
@@ -1279,7 +1464,7 @@ impl TapeWriter {
     /// Append a permanent record inside its own `xxHash64`-checksummed zstd frame with causal
     /// market-store barrier and `F_FULLFSYNC` before returning.
     pub fn append_durable(&self, record: Record) -> io::Result<Envelope> {
-        self.append_inner(record, StorageClass::Permanent, true, &[], None)
+        self.append_inner(record, self.default_durable_class(), true, &[], None)
     }
 
     /// Append a durable permanent record while atomically pinning `evidence_seqs` so those
@@ -1289,7 +1474,7 @@ impl TapeWriter {
         record: Record,
         evidence_seqs: &[Seq],
     ) -> io::Result<Envelope> {
-        self.append_inner(record, StorageClass::Permanent, true, evidence_seqs, None)
+        self.append_inner(record, self.default_durable_class(), true, evidence_seqs, None)
     }
 
     /// Append a durable permanent record while atomically flushing & fsyncing the rolling market
@@ -1303,7 +1488,7 @@ impl TapeWriter {
     ) -> io::Result<Envelope> {
         self.append_inner(
             record,
-            StorageClass::Permanent,
+            self.default_durable_class(),
             true,
             &[],
             Some(prefix_start),
@@ -1533,6 +1718,23 @@ impl TapeWriter {
         let max_segment_bytes = guard.config.max_segment_bytes;
         let rolling_max_bytes = guard.config.rolling_max_bytes();
         let write_res: io::Result<bool> = match class {
+            StorageClass::Custody => {
+                if guard.custody_writer.is_none() {
+                    let path = guard
+                        .dir
+                        .join(custody_segment_name(guard.custody_segment_index));
+                    guard.custody_writer = Some(SegmentWriter::create(&path)?);
+                }
+                let writer = guard.custody_writer.as_mut().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "no open custody segment")
+                })?;
+                let res: io::Result<()> = if durable {
+                    writer.append_durable_frame(&env).map(|_| ())
+                } else {
+                    writer.append(&env).and_then(|_| writer.flush())
+                };
+                res.map(|()| writer.uncompressed_bytes() >= max_segment_bytes)
+            }
             StorageClass::Permanent => {
                 if guard.ledger_writer.is_none() {
                     let path = guard
@@ -1571,6 +1773,9 @@ impl TapeWriter {
             Err(err) => {
                 guard.needs_recovery = true;
                 match class {
+                    StorageClass::Custody => {
+                        let _ = guard.custody_writer.take();
+                    }
                     StorageClass::Permanent => {
                         let _ = guard.ledger_writer.take();
                     }
@@ -1588,17 +1793,20 @@ impl TapeWriter {
             guard.durable_watermark = Some(env.seq);
         }
         match class {
+            StorageClass::Custody => guard.open_custody_runs.insert_seq(env.seq),
             StorageClass::Permanent => guard.open_ledger_runs.insert_seq(env.seq),
             StorageClass::Rolling => guard.open_market_runs.insert_seq(env.seq),
         }
 
         if should_rotate {
             let rot_res = match class {
+                StorageClass::Custody => Self::rotate_custody_locked(&mut guard),
                 StorageClass::Permanent => Self::rotate_ledger_locked(&mut guard),
                 StorageClass::Rolling => Self::rotate_market_locked(&mut guard),
             };
             if let Err(err) = rot_res {
                 guard.needs_recovery = true;
+                let _ = guard.custody_writer.take();
                 let _ = guard.ledger_writer.take();
                 let _ = guard.market_writer.take();
                 return Err(err);
@@ -1606,6 +1814,36 @@ impl TapeWriter {
         }
 
         Ok(env)
+    }
+
+    fn seal_custody_receipt_locked(guard: &mut Inner, closed_idx: u64, (file_sha256, file_bytes): ([u8;32],u64)) -> io::Result<()> {
+        let finished_runs = std::mem::take(&mut guard.open_custody_runs);
+        if finished_runs.is_empty() {
+            return Ok(());
+        }
+
+        let rec = RetentionRecord::CustodySegmentSealed {
+            segment_index: closed_idx,
+            file_sha256,
+            file_bytes,
+            seq_runs: finished_runs.to_vec(),
+        };
+        let dir = guard.dir.clone();
+        append_retention_durable(&dir, &mut guard.retention_writer, &rec)?;
+        guard.retention.apply(rec)?;
+        Ok(())
+    }
+
+    fn rotate_custody_locked(guard: &mut Inner) -> io::Result<()> {
+        let closed_idx = guard.custody_segment_index;
+        if let Some(writer) = guard.custody_writer.take() {
+            Self::seal_custody_receipt_locked(guard, closed_idx, writer.finish_receipt()?)?;
+        }
+        guard.custody_segment_index = guard
+            .custody_segment_index
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "custody index overflow"))?;
+        Ok(())
     }
 
     fn seal_ledger_receipt_locked(guard: &mut Inner, closed_idx: u64, (file_sha256, file_bytes): ([u8;32],u64)) -> io::Result<()> {
@@ -1906,6 +2144,9 @@ impl TapeWriter {
     pub fn flush(&self) -> io::Result<()> {
         let _front=self.ordered()?;
         let mut guard = self.inner.lock().expect("tape mutex poisoned");
+        if let Some(writer) = guard.custody_writer.as_mut() {
+            writer.flush()?;
+        }
         if let Some(writer) = guard.ledger_writer.as_mut() {
             writer.flush()?;
         }
@@ -1932,10 +2173,19 @@ impl TapeWriter {
         guard.next_seq
     }
 
-    /// Highest active segment index across both stores.
+    /// Highest active segment index across all stores.
     pub fn segment_index(&self) -> u64 {
         let guard = self.inner.lock().expect("tape mutex poisoned");
-        guard.market_segment_index.max(guard.ledger_segment_index)
+        guard
+            .market_segment_index
+            .max(guard.ledger_segment_index)
+            .max(guard.custody_segment_index)
+    }
+
+    /// Active permanent custody segment index.
+    pub fn custody_segment_index(&self) -> u64 {
+        let guard = self.inner.lock().expect("tape mutex poisoned");
+        guard.custody_segment_index
     }
 
     /// Active permanent ledger segment index.
@@ -1990,20 +2240,48 @@ impl TapeWriter {
                 reason: reason.into(),
             },
         };
-        if guard.ledger_writer.is_none() {
-            let path = guard
-                .dir
-                .join(ledger_segment_name(guard.ledger_segment_index));
-            guard.ledger_writer = Some(SegmentWriter::create(&path)?);
-        }
-        if let Some(mut lw) = guard.ledger_writer.take() {
-            let closed_idx = guard.ledger_segment_index;
-            lw.append(&env)?;
-            let receipt = lw.finish_receipt()?;
-            guard.next_seq = env.seq.next();
-            guard.durable_watermark = Some(env.seq);
-            guard.open_ledger_runs.insert_seq(env.seq);
-            Self::seal_ledger_receipt_locked(&mut guard, closed_idx, receipt)?;
+        if guard.retention.custody_lane_since.is_some() {
+            if let Some(lw) = guard.ledger_writer.take() {
+                let closed_idx = guard.ledger_segment_index;
+                let receipt = lw.finish_receipt()?;
+                Self::seal_ledger_receipt_locked(&mut guard, closed_idx, receipt)?;
+            }
+            if guard.custody_writer.is_none() {
+                let path = guard
+                    .dir
+                    .join(custody_segment_name(guard.custody_segment_index));
+                guard.custody_writer = Some(SegmentWriter::create(&path)?);
+            }
+            if let Some(mut cw) = guard.custody_writer.take() {
+                let closed_idx = guard.custody_segment_index;
+                cw.append(&env)?;
+                let receipt = cw.finish_receipt()?;
+                guard.next_seq = env.seq.next();
+                guard.durable_watermark = Some(env.seq);
+                guard.open_custody_runs.insert_seq(env.seq);
+                Self::seal_custody_receipt_locked(&mut guard, closed_idx, receipt)?;
+            }
+        } else {
+            if let Some(cw) = guard.custody_writer.take() {
+                let closed_idx = guard.custody_segment_index;
+                let receipt = cw.finish_receipt()?;
+                Self::seal_custody_receipt_locked(&mut guard, closed_idx, receipt)?;
+            }
+            if guard.ledger_writer.is_none() {
+                let path = guard
+                    .dir
+                    .join(ledger_segment_name(guard.ledger_segment_index));
+                guard.ledger_writer = Some(SegmentWriter::create(&path)?);
+            }
+            if let Some(mut lw) = guard.ledger_writer.take() {
+                let closed_idx = guard.ledger_segment_index;
+                lw.append(&env)?;
+                let receipt = lw.finish_receipt()?;
+                guard.next_seq = env.seq.next();
+                guard.durable_watermark = Some(env.seq);
+                guard.open_ledger_runs.insert_seq(env.seq);
+                Self::seal_ledger_receipt_locked(&mut guard, closed_idx, receipt)?;
+            }
         }
         if let Some(rw) = guard.retention_writer.take() {
             rw.finish()?;
@@ -2048,13 +2326,15 @@ pub fn compact_retention_manifest(dir: &Path) -> io::Result<RetentionCompactionS
         match rec {
             RetentionRecord::LedgerSegmentSealed { .. }
             | RetentionRecord::MarketSegmentSealed { .. }
+            | RetentionRecord::CustodySegmentSealed { .. }
             | RetentionRecord::VerifiedPrefix { .. } => {}
             other @ (RetentionRecord::EvidencePin { .. }
             | RetentionRecord::EvidenceRangePin { .. }
             | RetentionRecord::PromotedEnvelope(_)
             | RetentionRecord::SegmentPruned { .. }
             | RetentionRecord::TornTailDropped { .. }
-            | RetentionRecord::CustodyRecovered { .. }) => kept_non_sealed.push(other),
+            | RetentionRecord::CustodyRecovered { .. }
+            | RetentionRecord::CustodyLaneActivated { .. }) => kept_non_sealed.push(other),
         }
     }
 
@@ -2078,6 +2358,12 @@ pub fn compact_retention_manifest(dir: &Path) -> io::Result<RetentionCompactionS
                         !orig_state.pruned_segments.contains(idx)
                             && !orig_state.prefix_markets.contains_key(idx)
                     })
+                    .flat_map(|(_, (_, _, runs))| runs.iter()),
+            )
+            .chain(
+                orig_state
+                    .sealed_custodies
+                    .iter()
                     .flat_map(|(_, (_, _, runs))| runs.iter()),
             )
             .any(|r| r.start <= prev_run.end_inclusive);
@@ -2115,6 +2401,32 @@ pub fn compact_retention_manifest(dir: &Path) -> io::Result<RetentionCompactionS
             let (sha, bytes) = hash_file(seg_path)?;
             orig_state
                 .sealed_ledgers
+                .insert(*idx, (sha, bytes, runs.to_vec()));
+        }
+    }
+    let custody_segs_on_disk = list_custody_segments(dir)?;
+    let custody_last_pos = custody_segs_on_disk.len().checked_sub(1);
+    for (pos, (idx, seg_path)) in custody_segs_on_disk.iter().enumerate() {
+        if orig_state.sealed_custodies.contains_key(idx) {
+            continue;
+        }
+        let envs = if Some(pos) == custody_last_pos {
+            let r = recover_envelopes_tail(seg_path)?;
+            if r.removed_empty {
+                continue;
+            }
+            r.items
+        } else {
+            verify_closed_envelopes(seg_path)?
+        };
+        let mut runs = SeqRuns::new();
+        for env in &envs {
+            runs.insert_seq(env.seq);
+        }
+        if !runs.is_empty() {
+            let (sha, bytes) = hash_file(seg_path)?;
+            orig_state
+                .sealed_custodies
                 .insert(*idx, (sha, bytes, runs.to_vec()));
         }
     }
@@ -2282,6 +2594,21 @@ pub fn compact_retention_manifest(dir: &Path) -> io::Result<RetentionCompactionS
                     }
                 }
             }
+            if !valid {
+                break;
+            }
+            for (_, _, runs) in orig_state.sealed_custodies.values() {
+                if let Some(first) = runs.first() {
+                    if first.start <= through {
+                        if first.start == 0 {
+                            valid = false;
+                            break;
+                        }
+                        through = first.start - 1;
+                        shrunk = true;
+                    }
+                }
+            }
             if !valid || !shrunk {
                 break;
             }
@@ -2434,6 +2761,18 @@ pub fn compact_retention_manifest(dir: &Path) -> io::Result<RetentionCompactionS
                 file_sha256,
                 file_bytes,
                 seq_runs,
+            };
+            expected_state.apply(rec.clone())?;
+            let body = encode_retention_body(&rec)?;
+            w.append_raw(&body)?;
+            records_after += 1;
+        }
+        for (&segment_index, (file_sha256, file_bytes, seq_runs)) in &orig_state.sealed_custodies {
+            let rec = RetentionRecord::CustodySegmentSealed {
+                segment_index,
+                file_sha256: *file_sha256,
+                file_bytes: *file_bytes,
+                seq_runs: seq_runs.clone(),
             };
             expected_state.apply(rec.clone())?;
             let body = encode_retention_body(&rec)?;
@@ -2680,10 +3019,12 @@ pub struct TapeReader {
     dir: PathBuf,
     archive_dir: Option<PathBuf>,
     blob_dir: Option<PathBuf>,
+    custody: StoreCursor,
     ledger: StoreCursor,
     market: StoreCursor,
     retention_reader: Option<SegmentReader>,
     retention: RetentionState,
+    peek_custody: Option<Envelope>,
     peek_ledger: Option<Envelope>,
     peek_market: Option<Envelope>,
     started: bool,
@@ -2691,25 +3032,28 @@ pub struct TapeReader {
     has_dual_store: bool,
     rolling_limit: Option<u64>,
     rolling_read: u64,
+    /// When `Some(c)`, skip all `ledger_*` records with `seq >= c` (used by `open_at_custody`
+    /// once the dedicated `custody_*` lane is active at `c`).
+    custody_only_from: Option<Seq>,
 }
 
 impl TapeReader {
     /// Open a tape directory for unified local replay/tailing.
     pub fn open(dir: &Path) -> io::Result<Self> {
-        Self::open_inner(dir, None, None)
+        Self::open_inner(dir, None, None, false)
     }
 
-    /// Open a tape directory reading 100% of permanent `ledger_*` records to live EOF while
+    /// Open a tape directory reading 100% of permanent `custody_*` + `ledger_*` records to live EOF while
     /// capping rolling `seg_*` market-data records at `max_rolling` (enforcing zero-gap continuity
-    /// across the checked rolling prefix and strict monotonicity across the full ledger).
+    /// across the checked rolling prefix and strict monotonicity across the full permanent stores).
     pub fn open_with_rolling_limit(dir: &Path, max_rolling: u64) -> io::Result<Self> {
-        Self::open_inner(dir, None, Some(max_rolling))
+        Self::open_inner(dir, None, Some(max_rolling), false)
     }
 
     /// Open a tape directory with an archival directory so pruned rolling segments are
     /// transparently verified by SHA-256 and rehydrated into the unpruned timeline.
     pub fn open_with_archive(dir: &Path, archive_dir: &Path) -> io::Result<Self> {
-        Self::open_inner(dir, Some(archive_dir.to_path_buf()), None)
+        Self::open_inner(dir, Some(archive_dir.to_path_buf()), None, false)
     }
 
     /// Open a tape directory directly at a specific process run starting at `began_seq`, using
@@ -2719,7 +3063,7 @@ impl TapeReader {
     /// enforces strict contiguity within the requested run from `began_seq` onward (making zero
     /// coverage assertions about runs preceding `began_seq`).
     pub fn open_at_run(dir: &Path, began_seq: Seq) -> io::Result<Self> {
-        Self::open_inner(dir, None, None)?.at(began_seq, true)
+        Self::open_inner(dir, None, None, false)?.at(began_seq, true)
     }
 
     /// Open a tape directory at the record `seq`, whichever store holds it: [`Self::read_next`]
@@ -2728,16 +3072,26 @@ impl TapeReader {
     /// the record after the checkpoint. Segments wholly before `seq` are skipped by their sealed
     /// `seq_runs` receipts, as for a run; contiguity is enforced from `seq` on.
     pub fn open_at(dir: &Path, seq: Seq) -> io::Result<Self> {
-        Self::open_inner(dir, None, None)?.at(seq, false)
+        Self::open_inner(dir, None, None, false)?.at(seq, false)
     }
 
-    /// Open a tape directory at `seq` reading only permanent `ledger_*` records
+    /// Open a tape directory at `seq` reading only permanent `custody_*` + `ledger_*` records
     /// (`max_rolling = 0`), skipping all rolling `seg_*` market-data segments.
     ///
     /// Used by catalog-plane recovery (`History::bridge`), since every catalog-plane receipt is
-    /// recorded in `StorageClass::Permanent` and rolling market-data frames are discarded.
+    /// recorded in permanent stores and rolling market-data frames are discarded.
     pub fn open_at_permanent(dir: &Path, seq: Seq) -> io::Result<Self> {
-        Self::open_inner(dir, None, Some(0))?.at(seq, false)
+        Self::open_inner(dir, None, Some(0), false)?.at(seq, false)
+    }
+
+    /// Open a tape directory at `seq` for custody-plane recovery:
+    /// - Always skips rolling `seg_*` market-data segments (`max_rolling = 0`).
+    /// - When the dedicated `custody_*` lane was activated at `since_seq` (`CustodyLaneActivated`),
+    ///   skips `ledger_*` completely for `seq >= since_seq` (reading only `custody_*`).
+    /// - For legacy prefixes `< since_seq` (or tapes without `CustodyLaneActivated`), reads
+    ///   `ledger_*` + `custody_*` while still skipping all rolling `seg_*` segments.
+    pub fn open_at_custody(dir: &Path, seq: Seq) -> io::Result<Self> {
+        Self::open_inner(dir, None, Some(0), true)?.at(seq, false)
     }
 
     /// [`Self::open_at_run`], reading at most `max_rolling` rolling records. With 0 it reads the
@@ -2748,7 +3102,7 @@ impl TapeReader {
         began_seq: Seq,
         max_rolling: u64,
     ) -> io::Result<Self> {
-        Self::open_inner(dir, None, Some(max_rolling))?.at(began_seq, true)
+        Self::open_inner(dir, None, Some(max_rolling), false)?.at(began_seq, true)
     }
 
     /// Position the reader at the record `began_seq`; with `run`, that record must be a run's
@@ -2756,85 +3110,119 @@ impl TapeReader {
     fn at(self, began_seq: Seq, run: bool) -> io::Result<Self> {
         let mut reader = self;
         let target = began_seq.0;
+        let skip_ledger_all = reader.custody_only_from.is_some_and(|c| began_seq >= c);
 
-        // 1. Seek permanent ledger cursor via VerifiedPrefix + sealed `seq_runs` receipts to the
-        //    segment containing `began_seq` (or the first segment after the last segment strictly below `target`).
-        let mut ledger_start_idx: Option<u64> = None;
-        let mut last_sealed_ledger_below: Option<u64> = None;
-        for (&idx, sum) in &reader.retention.prefix_ledgers {
-            if sum.min_seq <= target && target <= sum.max_seq {
-                ledger_start_idx = Some(idx);
+        // 0. Seek permanent custody cursor via sealed `seq_runs` receipts.
+        let mut custody_start_idx: Option<u64> = None;
+        let mut last_sealed_custody_below: Option<u64> = None;
+        for (&idx, (_, _, runs)) in &reader.retention.sealed_custodies {
+            if runs
+                .iter()
+                .any(|r| r.start <= target && target <= r.end_inclusive)
+            {
+                custody_start_idx = Some(idx);
                 break;
             }
-            if sum.max_seq < target {
-                last_sealed_ledger_below = Some(match last_sealed_ledger_below {
+            if runs.last().is_some_and(|r| r.end_inclusive < target) {
+                last_sealed_custody_below = Some(match last_sealed_custody_below {
                     Some(prev) => prev.max(idx),
                     None => idx,
                 });
             }
         }
-        if ledger_start_idx.is_none() {
-            for (&idx, (_, _, runs)) in &reader.retention.sealed_ledgers {
-                if runs
-                    .iter()
-                    .any(|r| r.start <= target && target <= r.end_inclusive)
-                {
+        let custody_seek_idx = match (custody_start_idx, last_sealed_custody_below) {
+            (Some(idx), _) => Some(idx),
+            (None, Some(prev)) => Some(prev + 1),
+            (None, None) => None,
+        };
+        if let Some(idx) = custody_seek_idx {
+            if idx > 0 {
+                reader.custody.current_index = Some(idx - 1);
+            }
+        }
+
+        // 1. Seek permanent ledger cursor via VerifiedPrefix + sealed `seq_runs` receipts (skipped
+        //    entirely when `open_at_custody` begins at or past `custody_lane_since`).
+        if !skip_ledger_all {
+            let mut ledger_start_idx: Option<u64> = None;
+            let mut last_sealed_ledger_below: Option<u64> = None;
+            for (&idx, sum) in &reader.retention.prefix_ledgers {
+                if sum.min_seq <= target && target <= sum.max_seq {
                     ledger_start_idx = Some(idx);
                     break;
                 }
-                if runs.last().is_some_and(|r| r.end_inclusive < target) {
+                if sum.max_seq < target {
                     last_sealed_ledger_below = Some(match last_sealed_ledger_below {
                         Some(prev) => prev.max(idx),
                         None => idx,
                     });
                 }
             }
-        }
-        let ledger_seek_idx = match (ledger_start_idx, last_sealed_ledger_below) {
-            (Some(idx), _) => Some(idx),
-            (None, Some(prev)) => Some(prev + 1),
-            (None, None) => None,
-        };
-        if let Some(idx) = ledger_seek_idx {
-            if idx > 0 {
-                reader.ledger.current_index = Some(idx - 1);
+            if ledger_start_idx.is_none() {
+                for (&idx, (_, _, runs)) in &reader.retention.sealed_ledgers {
+                    if runs
+                        .iter()
+                        .any(|r| r.start <= target && target <= r.end_inclusive)
+                    {
+                        ledger_start_idx = Some(idx);
+                        break;
+                    }
+                    if runs.last().is_some_and(|r| r.end_inclusive < target) {
+                        last_sealed_ledger_below = Some(match last_sealed_ledger_below {
+                            Some(prev) => prev.max(idx),
+                            None => idx,
+                        });
+                    }
+                }
+            }
+            let ledger_seek_idx = match (ledger_start_idx, last_sealed_ledger_below) {
+                (Some(idx), _) => Some(idx),
+                (None, Some(prev)) => Some(prev + 1),
+                (None, None) => None,
+            };
+            if let Some(idx) = ledger_seek_idx {
+                if idx > 0 {
+                    reader.ledger.current_index = Some(idx - 1);
+                }
             }
         }
 
         // 2. Seek rolling market cursor via VerifiedPrefix + sealed `seq_runs` receipts ONLY past
         //    segments whose entire sequence span lies strictly below `target`.
-        let mut last_sealed_market_below: Option<u64> = None;
-        for (&idx, sum) in &reader.retention.prefix_markets {
-            if sum.max_seq < target {
-                last_sealed_market_below = Some(match last_sealed_market_below {
-                    Some(prev) => prev.max(idx),
-                    None => idx,
-                });
-            } else if sum.min_seq >= target {
-                break;
+        if !reader.rolling_capped() {
+            let mut last_sealed_market_below: Option<u64> = None;
+            for (&idx, sum) in &reader.retention.prefix_markets {
+                if sum.max_seq < target {
+                    last_sealed_market_below = Some(match last_sealed_market_below {
+                        Some(prev) => prev.max(idx),
+                        None => idx,
+                    });
+                } else if sum.min_seq >= target {
+                    break;
+                }
             }
-        }
-        for (&idx, (_, _, runs)) in &reader.retention.sealed_markets {
-            if runs.last().is_some_and(|r| r.end_inclusive < target) {
-                last_sealed_market_below = Some(match last_sealed_market_below {
-                    Some(prev) => prev.max(idx),
-                    None => idx,
-                });
-            } else if runs.first().is_some_and(|r| r.start >= target) {
-                break;
+            for (&idx, (_, _, runs)) in &reader.retention.sealed_markets {
+                if runs.last().is_some_and(|r| r.end_inclusive < target) {
+                    last_sealed_market_below = Some(match last_sealed_market_below {
+                        Some(prev) => prev.max(idx),
+                        None => idx,
+                    });
+                } else if runs.first().is_some_and(|r| r.start >= target) {
+                    break;
+                }
             }
-        }
-        let market_seek_idx = last_sealed_market_below.map(|prev| prev + 1);
-        if let Some(idx) = market_seek_idx {
-            if idx > 0 {
-                reader.market.current_index = Some(idx - 1);
+            let market_seek_idx = last_sealed_market_below.map(|prev| prev + 1);
+            if let Some(idx) = market_seek_idx {
+                if idx > 0 {
+                    reader.market.current_index = Some(idx - 1);
+                }
             }
         }
 
-        // 3. Advance ledger cursor to its first record at or after `began_seq`; for a run, that
-        //    record is `began_seq` itself and a `Record::Began`.
-        let mut first_ledger: Option<Envelope> = None;
-        while let Some(env) = reader.ledger.next_envelope(
+        // 3. Advance custody and ledger cursors to their first records at or after `began_seq`;
+        //    for a run, `began_seq` itself must exist in custody or ledger and be a `Record::Began`.
+        let mut first_custody: Option<Envelope> = None;
+        while let Some(env) = reader.custody.next_envelope(
             &reader.retention.pruned_segments,
             &reader.retention.pruned_segment_info,
             false,
@@ -2842,12 +3230,34 @@ impl TapeReader {
             if env.seq < began_seq {
                 continue;
             }
-            first_ledger = Some(env);
+            first_custody = Some(env);
             break;
         }
+        let mut first_ledger: Option<Envelope> = None;
+        if !skip_ledger_all {
+            while let Some(env) = reader.ledger.next_envelope(
+                &reader.retention.pruned_segments,
+                &reader.retention.pruned_segment_info,
+                false,
+            )? {
+                if env.seq < began_seq {
+                    continue;
+                }
+                if reader.custody_only_from.is_some_and(|c| env.seq >= c) {
+                    break;
+                }
+                first_ledger = Some(env);
+                break;
+            }
+        }
         if run {
-            match &first_ledger {
-                Some(env) if env.seq == began_seq => {
+            let began_candidate = match (&first_custody, &first_ledger) {
+                (Some(c), _) if c.seq == began_seq => Some(c),
+                (_, Some(l)) if l.seq == began_seq => Some(l),
+                _ => None,
+            };
+            match began_candidate {
+                Some(env) => {
                     if !matches!(env.record, Record::Began { .. }) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -2858,7 +3268,7 @@ impl TapeReader {
                         ));
                     }
                 }
-                Some(_) | None => {
+                None => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("open_at_run({}) refused: Record::Began not found", began_seq.0),
@@ -2892,6 +3302,7 @@ impl TapeReader {
             }
         }
 
+        reader.peek_custody = first_custody;
         reader.peek_ledger = first_ledger;
         reader.started = true;
         reader.next_expected = began_seq;
@@ -2921,15 +3332,18 @@ impl TapeReader {
         dir: &Path,
         archive_dir: Option<PathBuf>,
         rolling_limit: Option<u64>,
+        custody_only: bool,
     ) -> io::Result<Self> {
         let mut reader = Self {
             dir: dir.to_path_buf(),
             archive_dir: archive_dir.clone(),
             blob_dir: None,
+            custody: StoreCursor::new(dir.to_path_buf(), b"custody_", None),
             ledger: StoreCursor::new(dir.to_path_buf(), b"ledger_", None),
             market: StoreCursor::new(dir.to_path_buf(), b"seg_", archive_dir),
             retention_reader: None,
             retention: RetentionState::default(),
+            peek_custody: None,
             peek_ledger: None,
             peek_market: None,
             started: false,
@@ -2937,8 +3351,12 @@ impl TapeReader {
             has_dual_store: false,
             rolling_limit,
             rolling_read: 0,
+            custody_only_from: None,
         };
         reader.refresh_retention()?;
+        if custody_only {
+            reader.custody_only_from = reader.retention.custody_lane_since;
+        }
         Ok(reader)
     }
 
@@ -2954,6 +3372,11 @@ impl TapeReader {
             .is_some_and(|lim| self.rolling_read >= lim)
     }
 
+    fn ledger_capped(&self) -> bool {
+        self.custody_only_from
+            .is_some_and(|since| self.next_expected >= since)
+    }
+
     fn refresh_retention(&mut self) -> io::Result<()> {
         let path = self.dir.join(RETENTION_FILE);
         if self.retention_reader.is_none() && path.exists() {
@@ -2966,7 +3389,10 @@ impl TapeReader {
                 self.retention.apply(rec)?;
             }
         }
-        if !self.has_dual_store && !list_ledger_segments(&self.dir)?.is_empty() {
+        if !self.has_dual_store
+            && (!list_ledger_segments(&self.dir)?.is_empty()
+                || !list_custody_segments(&self.dir)?.is_empty())
+        {
             self.has_dual_store = true;
         }
         Ok(())
@@ -2974,12 +3400,25 @@ impl TapeReader {
 
     fn fill_peeks(&mut self) -> io::Result<()> {
         let enforce_zero = self.has_dual_store;
-        if self.peek_ledger.is_none() {
-            self.peek_ledger = self.ledger.next_envelope(
+        if self.peek_custody.is_none() {
+            self.peek_custody = self.custody.next_envelope(
                 &self.retention.pruned_segments,
                 &self.retention.pruned_segment_info,
                 true,
             )?;
+        }
+        if self.ledger_capped() {
+            self.peek_ledger = None;
+        } else if self.peek_ledger.is_none() {
+            let env = self.ledger.next_envelope(
+                &self.retention.pruned_segments,
+                &self.retention.pruned_segment_info,
+                true,
+            )?;
+            self.peek_ledger = match env {
+                Some(e) if self.custody_only_from.is_some_and(|c| e.seq >= c) => None,
+                other => other,
+            };
         }
         if self.peek_market.is_none() && !self.rolling_capped() {
             self.peek_market = self.market.next_envelope(
@@ -2994,9 +3433,11 @@ impl TapeReader {
     fn check_and_advance_expected(&mut self, env_seq: Seq) -> io::Result<()> {
         if !self.started {
             let must_start_at_zero = !self.rolling_capped()
+                && self.custody_only_from.is_none()
                 && (self.has_dual_store
                     || self.market.current_index == Some(0)
-                    || self.ledger.current_index == Some(0));
+                    || self.ledger.current_index == Some(0)
+                    || self.custody.current_index == Some(0));
             if must_start_at_zero && env_seq != Seq(0) {
                 let omitted_ok = self.archive_dir.is_none()
                     && self.retention.covers_omitted_range(0, env_seq.0 - 1);
@@ -3027,6 +3468,7 @@ impl TapeReader {
         }
         if env_seq > self.next_expected {
             let omitted_ok = self.rolling_capped()
+                || self.custody_only_from.is_some()
                 || (self.archive_dir.is_none()
                     && self
                         .retention
@@ -3046,10 +3488,11 @@ impl TapeReader {
     }
 
     fn min_candidate_seq(&self) -> Option<Seq> {
+        let c = self.peek_custody.as_ref().map(|e| e.seq);
         let l = self.peek_ledger.as_ref().map(|e| e.seq);
         let m = self.peek_market.as_ref().map(|e| e.seq);
         let p = self.retention.promoted.keys().next().copied();
-        [l, m, p].into_iter().flatten().min()
+        [c, l, m, p].into_iter().flatten().min()
     }
 
     /// Read the next available envelope in strict ascending `Seq` order across all stores,
@@ -3073,8 +3516,9 @@ impl TapeReader {
         };
 
         // If `min_seq > next_expected`, refresh once more in case a concurrent flush or prune
-        // landed between the two store reads (skipped once rolling cap is reached).
+        // landed between the store reads (skipped once rolling/ledger cap is active).
         if !self.rolling_capped()
+            && self.custody_only_from.is_none()
             && ((self.started && min_seq > self.next_expected)
                 || (!self.started && self.has_dual_store && min_seq > Seq(0)))
         {
@@ -3087,10 +3531,20 @@ impl TapeReader {
 
         // Verify strict uniqueness across stores (with exact byte-equality deduplication ONLY for
         // a promoted envelope overlapping its not-yet-unlinked rolling segment).
+        let from_custody = self.peek_custody.as_ref().is_some_and(|e| e.seq == min_seq);
         let from_ledger = self.peek_ledger.as_ref().is_some_and(|e| e.seq == min_seq);
         let from_market = self.peek_market.as_ref().is_some_and(|e| e.seq == min_seq);
         let from_promoted = self.retention.promoted.contains_key(&min_seq);
 
+        if from_custody && (from_ledger || from_market || from_promoted) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "duplicate seq {} in custody and another store",
+                    min_seq.0
+                ),
+            ));
+        }
         if from_ledger && from_market {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -3110,7 +3564,9 @@ impl TapeReader {
             ));
         }
 
-        let env = if from_ledger {
+        let env = if from_custody {
+            self.peek_custody.take().expect("checked")
+        } else if from_ledger {
             self.peek_ledger.take().expect("checked")
         } else if from_market && from_promoted {
             let m_env = self.peek_market.take().expect("checked");
@@ -3656,7 +4112,7 @@ mod tests {
             StorageClass::Rolling => include_str!(
                 "../../../rows/evidence/fixtures/kalshi/orderbook_snapshot_populated.json"
             ),
-            StorageClass::Permanent => {
+            StorageClass::Custody | StorageClass::Permanent => {
                 include_str!("../../../rows/evidence/fixtures/kalshi/lifecycle_settled.json")
             }
         };
@@ -5247,5 +5703,167 @@ mod tests {
             Some(Seq(10))
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custody_lane_separates_segments_skips_ledger_and_market_and_handles_legacy_prefix() {
+        // Part 1: Fresh tape with custody lane activated at Seq(0).
+        let dir = fresh_dir("custody-lane-fresh");
+        {
+            let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open fresh");
+            assert_eq!(w.activate_custody_lane().expect("activate"), Seq(0));
+            let b = w
+                .append_durable(Record::Began {
+                    run_id: 1,
+                    monotonic_clock: crate::clock::MONOTONIC_CLOCK.to_owned(),
+                    binary_sha256: [7u8; 32],
+                })
+                .expect("began");
+            assert_eq!(b.seq, Seq(0));
+            let cat = w
+                .append_with_class(rolling_frame("catalog-dump", 1), StorageClass::Permanent)
+                .expect("catalog");
+            assert_eq!(cat.seq, Seq(1));
+            let mkt = w
+                .append_with_class(rolling_frame("l2-tick", 2), StorageClass::Rolling)
+                .expect("market");
+            assert_eq!(mkt.seq, Seq(2));
+            let cust = w
+                .append_with_class(rolling_frame("private-fill", 3), StorageClass::Custody)
+                .expect("custody");
+            assert_eq!(cust.seq, Seq(3));
+            let cat2 = w
+                .append_with_class(rolling_frame("catalog-dump-2", 4), StorageClass::Permanent)
+                .expect("catalog2");
+            assert_eq!(cat2.seq, Seq(4));
+            assert_eq!(w.close("done").expect("close"), Seq(5));
+        }
+
+        assert_eq!(list_custody_segments(&dir).expect("cust").len(), 1);
+        assert_eq!(list_ledger_segments(&dir).expect("ledg").len(), 1);
+        assert_eq!(list_segments(&dir).expect("mkt").len(), 1);
+
+        // Full reader merges all 3 lanes in exact ascending order [0..=5].
+        let mut full = TapeReader::open(&dir).expect("full");
+        let mut full_seqs = Vec::new();
+        while let Some(env) = full.read_next().expect("read full") {
+            full_seqs.push(env.seq.0);
+        }
+        assert_eq!(full_seqs, vec![0, 1, 2, 3, 4, 5]);
+
+        // open_at_run finds Began inside custody_00000000.zst.
+        let mut run = TapeReader::open_at_run(&dir, Seq(0)).expect("open_at_run custody began");
+        assert_eq!(run.read_next().expect("began").expect("some").seq, Seq(0));
+
+        // open_at_permanent reads custody + ledger, skipping rolling seg_*.zst.
+        let mut perm = TapeReader::open_at_permanent(&dir, Seq(0)).expect("open_at_permanent");
+        let mut perm_seqs = Vec::new();
+        while let Some(env) = perm.read_next().expect("read perm") {
+            perm_seqs.push(env.seq.0);
+        }
+        assert_eq!(perm_seqs, vec![0, 1, 3, 4, 5]);
+
+        // Compaction preserves CustodyLaneActivated & CustodySegmentSealed cleanly.
+        compact_retention_manifest(&dir).expect("compact fresh custody lane");
+
+        // Adversarial control: corrupt BOTH ledger_00000000.zst and seg_00000000.zst;
+        // open_at_custody(Seq(0)) MUST NOT even open them and still returns [0, 3, 5]!
+        fs::write(dir.join(ledger_segment_name(0)), b"corrupt-ledger").expect("corrupt ledger");
+        fs::write(dir.join(market_segment_name(0)), b"corrupt-market").expect("corrupt market");
+        let mut cust_reader = TapeReader::open_at_custody(&dir, Seq(0)).expect("open_at_custody");
+        let mut cust_seqs = Vec::new();
+        while let Some(env) = cust_reader.read_next().expect("read custody") {
+            cust_seqs.push(env.seq.0);
+        }
+        assert_eq!(cust_seqs, vec![0, 3, 5]);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Part 2: Legacy upgrade mid-tape — Run 1 writes legacy ledger + seg; Run 2 activates
+        // custody lane at Seq(4). open_at_custody(Seq(0)) reads legacy permanent [0, 2, 3]
+        // (skipping rolling 1), then switches to custody_* at Seq(4) reading [4, 7, 8]
+        // (skipping post-activation ledger 5 and rolling 6).
+        let dir2 = fresh_dir("custody-lane-upgrade");
+        {
+            let w1 = TapeWriter::open(&dir2, TapeConfig::unbounded()).expect("open legacy");
+            assert_eq!(
+                w1.append_durable(Record::Began {
+                    run_id: 1,
+                    monotonic_clock: crate::clock::MONOTONIC_CLOCK.to_owned(),
+                    binary_sha256: [1u8; 32],
+                })
+                .expect("b0")
+                .seq,
+                Seq(0)
+            );
+            assert_eq!(
+                w1.append_with_class(rolling_frame("legacy-l2", 1), StorageClass::Rolling)
+                    .expect("m1")
+                    .seq,
+                Seq(1)
+            );
+            assert_eq!(
+                w1.append_with_class(rolling_frame("legacy-fill", 2), StorageClass::Permanent)
+                    .expect("p2")
+                    .seq,
+                Seq(2)
+            );
+            assert_eq!(w1.close("run1").expect("c1"), Seq(3));
+        }
+        {
+            let w2 = TapeWriter::open(&dir2, TapeConfig::unbounded()).expect("open upgraded");
+            assert_eq!(w2.activate_custody_lane().expect("activate run2"), Seq(4));
+            // Idempotent across second activation call:
+            assert_eq!(w2.activate_custody_lane().expect("idempotent"), Seq(4));
+            assert_eq!(
+                w2.append_durable(Record::Began {
+                    run_id: 2,
+                    monotonic_clock: crate::clock::MONOTONIC_CLOCK.to_owned(),
+                    binary_sha256: [2u8; 32],
+                })
+                .expect("b4")
+                .seq,
+                Seq(4)
+            );
+            assert_eq!(
+                w2.append_with_class(rolling_frame("post-catalog", 3), StorageClass::Permanent)
+                    .expect("p5")
+                    .seq,
+                Seq(5)
+            );
+            assert_eq!(
+                w2.append_with_class(rolling_frame("post-l2", 4), StorageClass::Rolling)
+                    .expect("m6")
+                    .seq,
+                Seq(6)
+            );
+            assert_eq!(
+                w2.append_with_class(rolling_frame("post-fill", 5), StorageClass::Custody)
+                    .expect("c7")
+                    .seq,
+                Seq(7)
+            );
+            assert_eq!(w2.close("run2").expect("c2"), Seq(8));
+        }
+        let mut from0 = TapeReader::open_at_custody(&dir2, Seq(0)).expect("open_at_custody 0");
+        let mut seqs0 = Vec::new();
+        while let Some(env) = from0.read_next().expect("read0") {
+            seqs0.push(env.seq.0);
+        }
+        assert_eq!(seqs0, vec![0, 2, 3, 4, 7, 8]);
+
+        let mut from4 = TapeReader::open_at_custody(&dir2, Seq(4)).expect("open_at_custody 4");
+        let mut seqs4 = Vec::new();
+        while let Some(env) = from4.read_next().expect("read4") {
+            seqs4.push(env.seq.0);
+        }
+        assert_eq!(seqs4, vec![4, 7, 8]);
+
+        let mut full2 = TapeReader::open(&dir2).expect("full2");
+        let mut full2_seqs = Vec::new();
+        while let Some(env) = full2.read_next().expect("read full2") {
+            full2_seqs.push(env.seq.0);
+        }
+        assert_eq!(full2_seqs, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

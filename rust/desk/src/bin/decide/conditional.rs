@@ -1697,7 +1697,11 @@ fn dependencies(
             u64::MAX
         } else if guarded {
             match observed {
-                Some(obs) if request.deadline_monotonic_ns > obs.saturating_add(base_age) => {
+                Some(obs)
+                    if obs
+                        .checked_add(base_age)
+                        .is_some_and(|lim| request.deadline_monotonic_ns > lim) =>
+                {
                     request.deadline_monotonic_ns - obs
                 }
                 _ => base_age,

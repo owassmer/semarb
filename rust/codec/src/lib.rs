@@ -413,6 +413,56 @@ pub fn frame_is_rolling_market_data(codecs: &Codecs, origin: &str, channel: &str
     }
 }
 
+/// Storage-lane classification derived directly from declared channel planes (`Codecs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameStorage {
+    Custody,
+    Permanent,
+    Rolling,
+}
+
+/// Exact storage-class predicate aligned with `intake::Session::reads` for `Plane::Custody`:
+/// - `FrameStorage::Rolling` for inbound market-plane-only frames (`allow_rolling && place == Place::one(Plane::Market)`).
+/// - `FrameStorage::Permanent` for frames positively proven NOT to touch `Plane::Custody`
+///   (`channel != DECLARATIONS`, binding known, and `plane`/`sent_plane` returns `Ok(place)` with
+///   `!place.has(Plane::Custody)`).
+/// - `FrameStorage::Custody` for every custody-plane frame, declaration frame, unplaced/unknown
+///   frame, or capture-internal frame (a fail-closed superset of every frame custody reads).
+pub fn frame_storage_class(
+    codecs: &Codecs,
+    origin: &str,
+    channel: &str,
+    inbound: bool,
+    kind: u16,
+    payload: &[u8],
+    allow_rolling: bool,
+) -> FrameStorage {
+    if channel == DECLARATIONS || codecs.binding(origin, channel).is_err() {
+        return FrameStorage::Custody;
+    }
+    let place = if inbound {
+        codecs.plane(origin, channel, payload)
+    } else {
+        codecs.sent_plane(origin, channel, payload)
+    };
+    match place {
+        Ok(place) => {
+            if place.has(Plane::Custody) {
+                FrameStorage::Custody
+            } else if allow_rolling
+                && inbound
+                && kind != FRAME_KIND_HISTORY_COMPLETE
+                && place == Place::one(Plane::Market)
+            {
+                FrameStorage::Rolling
+            } else {
+                FrameStorage::Permanent
+            }
+        }
+        Err(_) => FrameStorage::Custody,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

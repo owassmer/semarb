@@ -541,6 +541,14 @@ fn append_or_stop(sink: &AsyncTapeSink, stop: &StopSignal, record: Record) -> bo
     append_stamped(sink, stop, clock::now(), record)
 }
 
+fn storage_class_of(class: codec::FrameStorage) -> StorageClass {
+    match class {
+        codec::FrameStorage::Custody => StorageClass::Custody,
+        codec::FrameStorage::Permanent => StorageClass::Permanent,
+        codec::FrameStorage::Rolling => StorageClass::Rolling,
+    }
+}
+
 fn append_stamped(
     sink: &AsyncTapeSink,
     stop: &StopSignal,
@@ -551,21 +559,26 @@ fn append_stamped(
         Record::Frame {
             origin,
             channel,
-            direction: Direction::In,
+            direction,
             kind,
             payload,
             ..
-        } if codec::frame_is_rolling_market_data(sink.codecs(), origin, channel, *kind, payload) => {
-            StorageClass::Rolling
-        }
+        } => storage_class_of(codec::frame_storage_class(
+            sink.codecs(),
+            origin,
+            channel,
+            *direction == Direction::In,
+            *kind,
+            payload,
+            *direction == Direction::In,
+        )),
         Record::Began { .. }
         | Record::Stopped { .. }
         | Record::Word { .. }
         | Record::OrderIntent { .. }
         | Record::OrderOutcome { .. }
         | Record::Forecast { .. }
-        | Record::EconomicDecision { .. }
-        | Record::Frame { .. } => StorageClass::Permanent,
+        | Record::EconomicDecision { .. } => StorageClass::Custody,
     };
     append_with_known_class(sink, stop, stamp, record, class)
 }
@@ -605,7 +618,7 @@ fn record_session_environment(
             kind: 1,
             payload,
         },
-        StorageClass::Permanent,
+        StorageClass::Custody,
     );
 }
 
@@ -638,7 +651,7 @@ fn record_stream_closed(
             kind: 1,
             payload,
         },
-        StorageClass::Permanent,
+        StorageClass::Custody,
     );
 }
 
@@ -1918,6 +1931,15 @@ fn record_ws_out(
     account: &str,
     payload: Vec<u8>,
 ) -> Result<(), String> {
+    let class = storage_class_of(codec::frame_storage_class(
+        sink.codecs(),
+        origin,
+        channel,
+        false,
+        1,
+        &payload,
+        false,
+    ));
     let frame = Record::Frame {
         stream_id,
         origin: origin.to_owned(),
@@ -1927,7 +1949,7 @@ fn record_ws_out(
         kind: 1,
         payload,
     };
-    let env = sink.sequence_with_own_cells(clock::now(), frame, StorageClass::Permanent)
+    let env = sink.sequence_with_own_cells(clock::now(), frame, class)
         .ok_or("sequence outgoing websocket frame")?;
     if let Some(cells) = cells {
         cells.deliver(&env);
@@ -2583,17 +2605,20 @@ fn process_ws_payload(
     // Classify in parallel on socket-reader threads (`~50 ns` zero-alloc fast path) so the single
     // serial `tape-writer` thread never blocks compressing `30k+/s` bursts on JSON parsing, while
     // deferring governing URL / lifecycle symbol scans until strictly AFTER `sink.enqueue`!
-    let is_rolling = !first_frame
-        && codec::frame_is_rolling_market_data(sink.codecs(), origin, &spec.channel, frame_kind, &payload);
+    let storage_class = storage_class_of(codec::frame_storage_class(
+        sink.codecs(),
+        origin,
+        &spec.channel,
+        true,
+        frame_kind,
+        &payload,
+        !first_frame,
+    ));
+    let is_rolling = storage_class == StorageClass::Rolling;
     let post_enqueue_scan = if !is_rolling && frame_kind == 1 {
         Some(payload.clone())
     } else {
         None
-    };
-    let storage_class = if is_rolling {
-        StorageClass::Rolling
-    } else {
-        StorageClass::Permanent
     };
     // The socket's thread writes its own market cells below, from the receipt.
     let Some(receipt) = sink.sequence_with_own_cells(
@@ -2622,7 +2647,7 @@ fn process_ws_payload(
         // before: recorded for the catalog, after the frame that stated it.
         for (source, event) in cells.deliver(&receipt) {
             if sink
-                .sequence_with_own_cells(clock::now(), intake::lifecycle::encode_record(stream_id, source, &event), StorageClass::Permanent)
+                .sequence_with_own_cells(clock::now(), intake::lifecycle::encode_record(stream_id, source, &event), StorageClass::Custody)
                 .is_none()
             {
                 stop.trigger("tape_write_error");

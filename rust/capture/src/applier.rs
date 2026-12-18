@@ -1303,7 +1303,7 @@ fn project_history(writer: &TapeWriter, publisher: &Publisher, row: &Published) 
                 custody_chain: row.chain,
                 pins: publisher.view().retention_pins(origin),
             };
-            writer.ingest(clock::now(), intake::pin::retention(&proof), tape::retention::StorageClass::Permanent)
+            writer.ingest(clock::now(), intake::pin::retention(&proof), tape::retention::StorageClass::Custody)
                 .map_err(|e| format!("record custody history prefix for {origin}: {e}"))?;
         }
     }
@@ -1358,7 +1358,7 @@ fn follow_custody(
             }
         }
     };
-    let mut apply_one = |env: &Envelope, live: bool, publisher: &mut Publisher| -> Result<(), String> {
+    let mut apply_one = |env: &Envelope, live: bool, publisher: &mut Publisher, store: &mut Option<StoreFeed>| -> Result<(), String> {
         let step = publisher
             .take(env)
             .map_err(|err| format!("custody fold {:?}: {err}", env.seq))?;
@@ -1368,7 +1368,7 @@ fn follow_custody(
         // A receipt custody's plane does not read has no step: nothing to note, and the store is
         // current through it once it holds the steps before it.
         let Some(published) = step else {
-            if let Some(feed) = &mut store {
+            if let Some(feed) = store.as_mut() {
                 // A carried checkpoint due here goes in at the store's last step.
                 if let Some(ref mut m) = marks {
                     if m.due(env) {
@@ -1376,7 +1376,7 @@ fn follow_custody(
                         if publisher.fold().carried(&mut buf).is_ok()
                             && report_hand(feed.carry_at_last(buf, publisher.taken()), "custody's ops store")
                         {
-                            store = None;
+                            *store = None;
                             return Ok(());
                         }
                     }
@@ -1411,7 +1411,7 @@ fn follow_custody(
             .lock()
             .expect("undecoded poisoned")
             .note(env, published.step.decode_error.as_ref());
-        if let Some(feed) = &mut store {
+        if let Some(feed) = store.as_mut() {
             let count = Counted::of(publisher.fold().count(), &published.step.receipt);
             let mut carried = None;
             if let Some(ref mut m) = marks {
@@ -1424,7 +1424,7 @@ fn follow_custody(
             }
             let cut = env.seq.0;
             if report_hand(feed.hand(Some((Arc::clone(&published), count)), carried, cut), "custody's ops store") {
-                store = None;
+                *store = None;
             }
         }
         Ok(())
@@ -1442,12 +1442,13 @@ fn follow_custody(
         Ok(stop.is_stopped() && behind > drain)
     };
 
-    // 1. Catch up through all receipts already on disk before `tap.first()`, collecting pending
-    //    `as_custody` reads on every step so reads never starve behind catch-up.
+    // 1. Catch up through all custody-plane receipts already on disk before `tap.first()`,
+    //    skipping rolling `seg_*` market-data segments (and post-activation catalog `ledger_*`
+    //    segments) via `TapeReader::open_at_custody`.
     let first = tap.first().0;
     let mut abandoned = false;
     if publisher.taken() < first {
-        let mut reader = TapeReader::open_at(&writer.dir(), Seq(publisher.taken()))
+        let mut reader = TapeReader::open_at_custody(&writer.dir(), Seq(publisher.taken()))
             .map_err(|err| format!("open tape for custody catch-up: {err}"))?;
         while publisher.taken() < first {
             if far_behind(reader.next_seq())? {
@@ -1463,15 +1464,17 @@ fn follow_custody(
             if env.seq.0 >= first {
                 break;
             }
-            apply_one(&env, false, publisher)?;
+            apply_one(&env, false, publisher, &mut store)?;
             waiting.extend(asked.try_iter());
             answer_custody(&mut waiting, publisher);
         }
-        if publisher.taken() < first && !abandoned {
-            return Err(format!(
-                "the tape ends at {}, before this run's first record {first}",
-                publisher.taken()
-            ));
+        if !abandoned && publisher.taken() < first {
+            // Every remaining receipt in `[publisher.taken(), first)` was skipped by
+            // `open_at_custody` because it lives in rolling `seg_*` or non-custody `ledger_*`.
+            publisher.pass(first);
+            if let Some(feed) = &mut store {
+                feed.pass(first);
+            }
         }
     }
     // The tap starts at this writer's Began. The checkpoint can be
@@ -1513,7 +1516,7 @@ fn follow_custody(
         };
         match taken {
             Taken::Receipt(env) => {
-                apply_one(&env, true, publisher)?;
+                apply_one(&env, true, publisher, &mut store)?;
                 waiting.extend(asked.try_iter());
                 answer_custody(&mut waiting, publisher);
             }
@@ -1523,7 +1526,7 @@ fn follow_custody(
             }
             Taken::Spilled(at) => {
                 tap.wait_archived(at).map_err(|err| format!("custody spill at {at:?}: {err}"))?;
-                let mut reader = TapeReader::open_at(&writer.dir(), at)
+                let mut reader = TapeReader::open_at_custody(&writer.dir(), at)
                     .map_err(|err| format!("reopen custody tape after spill at {at:?}: {err}"))?;
                 let mut rejoin: Option<Seq> = None;
                 loop {
@@ -1532,20 +1535,50 @@ fn follow_custody(
                     }
                     if let Some(until) = rejoin {
                         if reader.next_seq() >= until {
+                            publisher.pass(until.0);
+                            if let Some(feed) = &mut store {
+                                feed.pass(until.0);
+                            }
                             break;
                         }
                     }
-                    let env = match read_spill(&mut reader)? {
-                        Some(env) => env,
+                    match reader
+                        .read_next()
+                        .map_err(|err| format!("read custody spill at {:?}: {err}", reader.next_seq()))?
+                    {
+                        Some(env) => {
+                            if let Some(until) = rejoin {
+                                if env.seq >= until {
+                                    publisher.pass(until.0);
+                                    if let Some(feed) = &mut store {
+                                        feed.pass(until.0);
+                                    }
+                                    break;
+                                }
+                            }
+                            apply_one(&env, true, publisher, &mut store)?;
+                            waiting.extend(asked.try_iter());
+                            answer_custody(&mut waiting, publisher);
+                        }
                         None if rejoin.is_none() => {
-                            rejoin = Some(tap.rejoin());
+                            let until = tap.rejoin();
+                            rejoin = Some(until);
+                            if until.0 > 0 {
+                                tap.wait_archived(Seq(until.0 - 1))
+                                    .map_err(|err| format!("custody spill rejoin archive at {}: {err}", until.0 - 1))?;
+                            }
                             continue;
                         }
-                        None => published_receipt(&tap, &mut reader)?,
-                    };
-                    apply_one(&env, true, publisher)?;
-                    waiting.extend(asked.try_iter());
-                    answer_custody(&mut waiting, publisher);
+                        None => {
+                            if let Some(until) = rejoin {
+                                publisher.pass(until.0);
+                                if let Some(feed) = &mut store {
+                                    feed.pass(until.0);
+                                }
+                            }
+                            break;
+                        }
+                    }
                 }
             }
             Taken::Ended => break,

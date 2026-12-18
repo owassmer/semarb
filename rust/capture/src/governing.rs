@@ -915,7 +915,7 @@ fn append_governing_header_for_digest(
                 kind: 200,
                 payload,
             },
-            StorageClass::Permanent,
+            StorageClass::Custody,
         )
         .map_err(|e| format!("tape write error: {e}"))?;
     Ok(())
@@ -1046,7 +1046,7 @@ fn record_unavailable(
                 kind: status,
                 payload: header.to_string().into_bytes(),
             },
-            StorageClass::Permanent,
+            StorageClass::Custody,
         )
         .map_err(|e| format!("tape write error: {e}"))?;
     Ok(())
@@ -1198,7 +1198,7 @@ fn record_governing_root_summary(
                 kind: status,
                 payload: Value::Object(obj).to_string().into_bytes(),
             },
-            StorageClass::Permanent,
+            StorageClass::Custody,
         )
         .map_err(|e| format!("tape write error: {e}"))?;
     Ok(())

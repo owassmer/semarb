@@ -297,21 +297,25 @@ impl WorldMdd {
         out
     }
 
-    /// Exact count of admissible worlds represented by this ROMDD (saturating at `u128::MAX`),
+    /// Exact count of admissible worlds represented by this ROMDD (`None` if exceeding `u128::MAX`),
     /// computed in `O(|nodes|)` without enumerating rows.
-    pub fn model_count(&self) -> u128 {
+    pub fn model_count(&self) -> Option<u128> {
         if self.root == FALSE_NODE {
-            return 0;
+            return Some(0);
         }
         if self.root == TRUE_NODE {
-            return 1;
+            return Some(1);
         }
-        let mut counts = vec![0u128; self.nodes.len()];
-        counts[usize::try_from(TRUE_NODE).expect("1 fits")] = 1;
+        let mut counts: Vec<Option<u128>> = vec![Some(0u128); self.nodes.len()];
+        counts[usize::try_from(TRUE_NODE).expect("1 fits")] = Some(1);
         for id in 2..self.nodes.len() {
-            let mut sum = 0u128;
+            let mut sum = Some(0u128);
             for &(_, child) in &self.nodes[id].edges {
-                sum = sum.saturating_add(counts[usize::try_from(child).expect("u32 fits")]);
+                let add = counts[usize::try_from(child).expect("u32 fits")];
+                sum = match (sum, add) {
+                    (Some(a), Some(b)) => a.checked_add(b),
+                    (None, Some(_)) | (Some(_), None) | (None, None) => None,
+                };
             }
             counts[id] = sum;
         }

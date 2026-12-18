@@ -8,13 +8,19 @@ use crate::record::{decode_body, encode_envelope, Envelope, Seq, MAX_ENVELOPE_BY
 
 /// Storage class for a tape record.
 ///
+/// - `Custody`: stored in dedicated unpruned `custody_XXXXXXXX.zst` segments (never dropped by
+///   `--retain-segments`). Holds every custody-plane record (`Began`, `Stopped`, `Word`,
+///   `OrderIntent`, `OrderOutcome`, `EconomicDecision`, `Forecast`, declarations, private
+///   order/fill/balance/position frames, and unplaced frames) so custody recovery replays only
+///   the tiny custody lane without scanning catalog REST dumps or rolling market data.
 /// - `Permanent`: stored in unpruned `ledger_XXXXXXXX.zst` segments (never dropped by
-///   `--retain-segments`). Default for all custody, account, provenance, lifecycle, determination,
-///   mixed, and unrecognized records.
+///   `--retain-segments`). Holds catalog declarations, governing bodies, and other non-rolling
+///   permanent records.
 /// - `Rolling`: stored in `seg_XXXXXXXX.zst` segments eligible for bounded retention pruning once
 ///   closed, archived (if configured), and verified to have zero unpromoted pinned dependencies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageClass {
+    Custody,
     Permanent,
     Rolling,
 }
@@ -24,6 +30,7 @@ pub enum StorageClass {
 pub enum StoreKind {
     Ledger,
     Market,
+    Custody,
 }
 
 /// Inclusive sequence range `[start..=end_inclusive]`.
@@ -362,6 +369,19 @@ pub enum RetentionRecord {
         tape_seq: Seq,
         original_seq: Seq,
     },
+    /// Sealed receipt for a closed permanent custody segment `custody_XXXXXXXX.zst`.
+    CustodySegmentSealed {
+        segment_index: u64,
+        file_sha256: [u8; 32],
+        file_bytes: u64,
+        seq_runs: Vec<SeqRun>,
+    },
+    /// Records the sequence number from which the dedicated `custody_XXXXXXXX.zst` lane holds
+    /// every custody-plane receipt so `TapeReader::open_at_custody` skips `ledger_*.zst` at and
+    /// past `since_seq` (and skips `ledger_*.zst` entirely when `since_seq == Seq(0)`).
+    CustodyLaneActivated {
+        since_seq: Seq,
+    },
 }
 
 /// Reconstructed in-memory view of `retention.zst`.
@@ -378,12 +398,15 @@ pub struct RetentionState {
     pub torn_runs: SeqRuns,
     pub sealed_ledgers: BTreeMap<u64, ([u8; 32], u64, Vec<SeqRun>)>,
     pub sealed_markets: BTreeMap<u64, ([u8; 32], u64, Vec<SeqRun>)>,
+    pub sealed_custodies: BTreeMap<u64, ([u8; 32], u64, Vec<SeqRun>)>,
     pub verified_prefix_through: Option<u64>,
     pub prefix_ledgers: BTreeMap<u64, SealedSegmentSummary>,
     pub prefix_markets: BTreeMap<u64, SealedSegmentSummary>,
     /// Mapping `tape_seq -> original_seq` for custody `write_ahead` records re-sequenced after
     /// an abrupt crash dropped unpersisted market frames ahead of the archive thread.
     pub custody_recovered: BTreeMap<Seq, Seq>,
+    /// First `Seq` at which every custody-plane record is written to `custody_*.zst`.
+    pub custody_lane_since: Option<Seq>,
 }
 
 impl RetentionState {
@@ -663,6 +686,55 @@ impl RetentionState {
                     self.custody_recovered.insert(tape_seq, original_seq);
                 }
             }
+            RetentionRecord::CustodySegmentSealed {
+                segment_index,
+                file_sha256,
+                file_bytes,
+                seq_runs,
+            } => {
+                for run in &seq_runs {
+                    if run.start > run.end_inclusive {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "invalid sealed custody seq run {}..={} for custody {segment_index}",
+                                run.start, run.end_inclusive
+                            ),
+                        ));
+                    }
+                }
+                if let Some((prev_sha, prev_bytes, prev_runs)) =
+                    self.sealed_custodies.get(&segment_index)
+                {
+                    if prev_sha != &file_sha256
+                        || prev_bytes != &file_bytes
+                        || prev_runs != &seq_runs
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "conflicting CustodySegmentSealed receipt for custody_{segment_index:08}.zst"
+                            ),
+                        ));
+                    }
+                } else {
+                    self.sealed_custodies
+                        .insert(segment_index, (file_sha256, file_bytes, seq_runs));
+                }
+            }
+            RetentionRecord::CustodyLaneActivated { since_seq } => match self.custody_lane_since {
+                None => self.custody_lane_since = Some(since_seq),
+                Some(prev) if since_seq >= prev => {}
+                Some(prev) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "non-monotonic CustodyLaneActivated {} < {}",
+                            since_seq.0, prev.0
+                        ),
+                    ));
+                }
+            },
         }
         Ok(())
     }
@@ -718,6 +790,8 @@ const RTAG_LEDGER_SEGMENT_SEALED_V2: u8 = 8; // classified(wire_fact): SemArb ta
 const RTAG_MARKET_SEGMENT_SEALED_V2: u8 = 9; // classified(wire_fact): SemArb tape retention record tag v1
 const RTAG_VERIFIED_PREFIX: u8 = 10; // classified(wire_fact): SemArb tape retention record tag v1
 const RTAG_CUSTODY_RECOVERED: u8 = 11; // classified(wire_fact): SemArb tape retention record tag v1
+const RTAG_CUSTODY_SEGMENT_SEALED_V2: u8 = 12; // classified(wire_fact): SemArb tape retention record tag v1
+const RTAG_CUSTODY_LANE_ACTIVATED: u8 = 13; // classified(wire_fact): SemArb tape retention record tag v1
 
 fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
     loop {
@@ -880,6 +954,7 @@ pub fn encode_retention_body(rec: &RetentionRecord) -> io::Result<Vec<u8>> {
             body.push(match store {
                 StoreKind::Ledger => 0,
                 StoreKind::Market => 1,
+                StoreKind::Custody => 2,
             });
             put_u64(&mut body, *segment_index);
             let n = u32::try_from(seq_runs.len()).map_err(|_| {
@@ -902,6 +977,12 @@ pub fn encode_retention_body(rec: &RetentionRecord) -> io::Result<Vec<u8>> {
             file_sha256,
             file_bytes,
             seq_runs,
+        }
+        | RetentionRecord::CustodySegmentSealed {
+            segment_index,
+            file_sha256,
+            file_bytes,
+            seq_runs,
         } => {
             if seq_runs.len() > MAX_SEQ_RUNS {
                 return Err(io::Error::new(
@@ -912,13 +993,15 @@ pub fn encode_retention_body(rec: &RetentionRecord) -> io::Result<Vec<u8>> {
             let rtag = match rec {
                 RetentionRecord::LedgerSegmentSealed { .. } => RTAG_LEDGER_SEGMENT_SEALED_V2,
                 RetentionRecord::MarketSegmentSealed { .. } => RTAG_MARKET_SEGMENT_SEALED_V2,
+                RetentionRecord::CustodySegmentSealed { .. } => RTAG_CUSTODY_SEGMENT_SEALED_V2,
                 RetentionRecord::EvidencePin { .. }
                 | RetentionRecord::EvidenceRangePin { .. }
                 | RetentionRecord::PromotedEnvelope(_)
                 | RetentionRecord::SegmentPruned { .. }
                 | RetentionRecord::TornTailDropped { .. }
                 | RetentionRecord::VerifiedPrefix { .. }
-                | RetentionRecord::CustodyRecovered { .. } => unreachable!(),
+                | RetentionRecord::CustodyRecovered { .. }
+                | RetentionRecord::CustodyLaneActivated { .. } => unreachable!(),
             };
             body.push(rtag);
             put_u64(&mut body, *segment_index);
@@ -975,6 +1058,10 @@ pub fn encode_retention_body(rec: &RetentionRecord) -> io::Result<Vec<u8>> {
             body.push(RTAG_CUSTODY_RECOVERED);
             put_u64(&mut body, tape_seq.0);
             put_u64(&mut body, original_seq.0);
+        }
+        RetentionRecord::CustodyLaneActivated { since_seq } => {
+            body.push(RTAG_CUSTODY_LANE_ACTIVATED);
+            put_u64(&mut body, since_seq.0);
         }
     }
     if body.len() > MAX_ENVELOPE_BYTES {
@@ -1183,6 +1270,7 @@ pub fn decode_retention_body(body: &[u8]) -> io::Result<RetentionRecord> {
             let store = match cur.u8()? {
                 0 => StoreKind::Ledger,
                 1 => StoreKind::Market,
+                2 => StoreKind::Custody,
                 other => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1270,7 +1358,9 @@ pub fn decode_retention_body(body: &[u8]) -> io::Result<RetentionRecord> {
                 }
             }
         }
-        RTAG_LEDGER_SEGMENT_SEALED_V2 | RTAG_MARKET_SEGMENT_SEALED_V2 => {
+        RTAG_LEDGER_SEGMENT_SEALED_V2
+        | RTAG_MARKET_SEGMENT_SEALED_V2
+        | RTAG_CUSTODY_SEGMENT_SEALED_V2 => {
             let segment_index = cur.u64()?;
             let mut file_sha256 = [0u8; 32];
             file_sha256.copy_from_slice(cur.take(32)?);
@@ -1328,8 +1418,15 @@ pub fn decode_retention_body(body: &[u8]) -> io::Result<RetentionRecord> {
                     file_bytes,
                     seq_runs,
                 }
-            } else {
+            } else if tag == RTAG_MARKET_SEGMENT_SEALED_V2 {
                 RetentionRecord::MarketSegmentSealed {
+                    segment_index,
+                    file_sha256,
+                    file_bytes,
+                    seq_runs,
+                }
+            } else {
+                RetentionRecord::CustodySegmentSealed {
                     segment_index,
                     file_sha256,
                     file_bytes,
@@ -1398,6 +1495,9 @@ pub fn decode_retention_body(body: &[u8]) -> io::Result<RetentionRecord> {
                 original_seq,
             }
         }
+        RTAG_CUSTODY_LANE_ACTIVATED => RetentionRecord::CustodyLaneActivated {
+            since_seq: Seq(cur.u64()?),
+        },
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

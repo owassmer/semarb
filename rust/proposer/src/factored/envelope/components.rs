@@ -2098,7 +2098,7 @@ mod tests {
             domain: FactoredDomain {
                 free_wealth: Q::from_u64(10),
                 columns: 2,
-                bounds: Vec::new(),
+                bounds: vec![Q::one()],
                 scopes: vec![FactoredScope {
                     worlds: 2,
                     base: vec![Q::zero(), Q::zero()],
@@ -2113,7 +2113,20 @@ mod tests {
                             cash: vec![q(-1, 4), q(3, 4)],
                         },
                     ],
-                    terms: Vec::new(),
+                    terms: vec![
+                        FactoredTerm {
+                            world: 0,
+                            row: 0,
+                            legs: vec![0, 1],
+                            coefficient: Q::one(),
+                        },
+                        FactoredTerm {
+                            world: 1,
+                            row: 0,
+                            legs: vec![0, 1],
+                            coefficient: Q::one(),
+                        },
+                    ],
                 }],
                 atoms: Vec::new(),
             }

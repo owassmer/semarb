@@ -666,7 +666,7 @@ impl AsyncTapeSink {
         };
         for (source, event) in stated {
             let record = intake::lifecycle::encode_record(*stream_id, source, &event);
-            if self.sequence_with_own_cells(clock::now(), record, StorageClass::Permanent).is_none() {
+            if self.sequence_with_own_cells(clock::now(), record, StorageClass::Custody).is_none() {
                 return;
             }
         }
@@ -793,6 +793,9 @@ fn run_with(
         TapeWriter::open_live(&config.directory, tape_cfg)
             .map_err(|err| format!("open tape {}: {err}", config.directory.display()))?,
     );
+    writer
+        .activate_custody_lane()
+        .map_err(|err| format!("activate custody lane {}: {err}", config.directory.display()))?;
 
     let run_id = clock::now().wall_ns;
     let ops = config.ops.map(|carry_every| applier::Ops { forms: intake::ops::identity(), carry_every });
@@ -933,7 +936,7 @@ fn run_with(
                     kind: 200,
                     payload: source.payload,
                 },
-                StorageClass::Permanent,
+                StorageClass::Custody,
             ) {
                 return Err(cleanup_on_startup_error(
                     handles,
@@ -1519,7 +1522,7 @@ fn run_with(
                 kind: 0,
                 payload,
             },
-            StorageClass::Permanent,
+            StorageClass::Custody,
         ) {
             return Err(cleanup_on_startup_error(
                 handles,
@@ -1924,7 +1927,7 @@ fn run_with(
                         kind: 1,
                         payload,
                     },
-                    StorageClass::Permanent,
+                    StorageClass::Custody,
                 );
             }
         }
@@ -1994,7 +1997,7 @@ fn run_with(
                 kind: 1,
                 payload,
             },
-            StorageClass::Permanent,
+            StorageClass::Custody,
         );
     }
 
