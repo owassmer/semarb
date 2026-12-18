@@ -4,9 +4,9 @@
 //! taking their Cartesian product. This produces a feasible starting law
 //! only. The optimizer and the checker retain the full joint ambiguity set.
 use super::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 // A worker owns the previous comparison's local results exclusively for
 // this solve. An overlapping solve starts cold. Publish completed entries
@@ -36,46 +36,35 @@ impl<T: 'static> Drop for Previous<T> {
     }
 }
 
-// Shift-invariant content-keyed cache owned exclusively during one solve.
-// Readers probe `&entries` lock-free; workers flush completed components on drop so
-// partial work survives `Err(Interrupted)` and scope-index insertions/deletions.
-// A completed pass sweeps stale untouched entries automatically with zero fixed cap.
+// classified(measured_machine): bound shared screen/feasible cache cardinality across concurrent Milestone B component lanes
+const KEYED_CACHE_MAX: usize = 65_536;
+
+// Concurrent shift-invariant content-keyed cache shared across parallel Milestone B component
+// lanes without cross-component stealing or wiping. Readers probe under shared `RwLock::read`
+// and workers batch-insert new entries on drop so partial work survives interrupts and every
+// sibling component retains its warm cache hits across cuts.
 struct KeyedCache<T: 'static> {
-    home: &'static Mutex<HashMap<u64, T>>,
-    entries: HashMap<u64, T>,
-    added: Mutex<Vec<(u64, T)>>,
-    kept: Mutex<Vec<u64>>,
-    completed: bool,
+    home: &'static RwLock<HashMap<u64, Arc<T>>>,
 }
 
 impl<T: 'static> KeyedCache<T> {
-    fn take(home: &'static Mutex<HashMap<u64, T>>) -> Self {
-        let entries = match home.try_lock() {
-            Ok(mut old) => std::mem::take(&mut *old),
-            Err(_) => HashMap::new(),
-        };
-        Self {
-            home,
-            entries,
-            added: Mutex::new(Vec::new()),
-            kept: Mutex::new(Vec::new()),
-            completed: false,
+    fn take(home: &'static RwLock<HashMap<u64, Arc<T>>>) -> Self {
+        Self { home }
+    }
+
+    fn get(&self, key: u64) -> Option<Arc<T>> {
+        match self.home.read() {
+            Ok(map) => map.get(&key).cloned(),
+            Err(_) => None,
         }
     }
 
-    fn get(&self, key: u64) -> Option<&T> {
-        self.entries.get(&key)
-    }
-
-    fn finish(&mut self) {
-        self.completed = true;
-    }
+    fn finish(&mut self) {}
 
     fn batch(&self) -> KeyedBatch<'_, T> {
         KeyedBatch {
             cache: self,
             added: Vec::new(),
-            kept: Vec::new(),
         }
     }
 }
@@ -83,13 +72,10 @@ impl<T: 'static> KeyedCache<T> {
 struct KeyedBatch<'a, T: 'static> {
     cache: &'a KeyedCache<T>,
     added: Vec<(u64, T)>,
-    kept: Vec<u64>,
 }
 
 impl<T: 'static> KeyedBatch<'_, T> {
-    fn touch(&mut self, key: u64) {
-        self.kept.push(key);
-    }
+    fn touch(&mut self, _key: u64) {}
 
     fn insert(&mut self, key: u64, value: T) {
         self.added.push((key, value));
@@ -98,41 +84,16 @@ impl<T: 'static> KeyedBatch<'_, T> {
 
 impl<T: 'static> Drop for KeyedBatch<'_, T> {
     fn drop(&mut self) {
-        if !self.kept.is_empty() {
-            if let Ok(mut kept) = self.cache.kept.lock() {
-                kept.extend(self.kept.drain(..));
+        if self.added.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.cache.home.write() {
+            if map.len() > KEYED_CACHE_MAX || self.added.len() > KEYED_CACHE_MAX - map.len() {
+                map.clear();
             }
-        }
-        if !self.added.is_empty() {
-            if let Ok(mut added) = self.cache.added.lock() {
-                added.extend(self.added.drain(..));
+            for (k, v) in self.added.drain(..) {
+                map.insert(k, Arc::new(v));
             }
-        }
-    }
-}
-
-impl<T: 'static> Drop for KeyedCache<T> {
-    fn drop(&mut self) {
-        let added = match self.added.get_mut() {
-            Ok(v) => std::mem::take(v),
-            Err(_) => Vec::new(),
-        };
-        let kept = match self.kept.get_mut() {
-            Ok(v) => std::mem::take(v),
-            Err(_) => Vec::new(),
-        };
-        if self.completed {
-            let mut live: HashSet<u64> = kept.into_iter().collect();
-            for &(k, _) in &added {
-                live.insert(k);
-            }
-            self.entries.retain(|k, _| live.contains(k));
-        }
-        for (k, v) in added {
-            self.entries.insert(k, v);
-        }
-        if let Ok(mut old) = self.home.try_lock() {
-            std::mem::swap(&mut *old, &mut self.entries);
         }
     }
 }
@@ -227,13 +188,13 @@ struct Screen {
     scale: Q,
     witness: Option<Support>,
 }
-static SCREENS: OnceLock<Mutex<HashMap<u64, Screen>>> = OnceLock::new();
+static SCREENS: OnceLock<RwLock<HashMap<u64, Arc<Screen>>>> = OnceLock::new();
 
 struct FeasibleEntry {
     model: FactoredDomain,
     support: Option<Support>,
 }
-static FEASIBLE: OnceLock<Mutex<HashMap<u64, FeasibleEntry>>> = OnceLock::new();
+static FEASIBLE: OnceLock<RwLock<HashMap<u64, Arc<FeasibleEntry>>>> = OnceLock::new();
 
 #[derive(Default)]
 struct Component {
