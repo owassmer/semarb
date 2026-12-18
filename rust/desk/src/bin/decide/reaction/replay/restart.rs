@@ -501,3 +501,210 @@ fn initial_scan_binds_partial_rosters_without_delivering_their_changes() {
         "market book evidence at 0: market publication digest mismatch");
     assert_eq!(damaged.overlay.feed.source.position(), 0);
 }
+
+#[test]
+fn live_cells_overlay_ahead_of_empirical_drain_replays_byte_identical_and_rejects_tampering() {
+    use view::encoding::Encoded as _;
+    let path = Scratch(std::env::temp_dir().join(format!(
+        "decide-live-cells-replay-{}-{}",
+        std::process::id(),
+        tape::clock::now().monotonic_ns,
+    )));
+    let writer = TapeWriter::open(&path.0, TapeConfig::unbounded()).unwrap();
+    let mut rows = vec![writer
+        .append(Record::Began {
+            run_id: 1,
+            monotonic_clock: "test".into(),
+            binary_sha256: [0; 32],
+        })
+        .unwrap()];
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+    for frame in intake::provenance::load_source_bundle(&sources).unwrap().frames {
+        rows.push(
+            writer
+                .append(Record::Frame {
+                    origin: frame.origin,
+                    channel: frame.channel,
+                    stream_id: 0,
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 200,
+                    payload: frame.payload,
+                })
+                .unwrap(),
+        );
+    }
+    let fixture: Value = serde_json::from_slice(include_bytes!(
+        "../../../../../../../rows/evidence/fixtures/coinbase/ws_l2_snapshot_spot.json",
+    ))
+    .unwrap();
+    let append_book = |stream_id: u64, product: &str, seq: u64| {
+        let mut payload = fixture.clone();
+        payload["sequence_num"] = seq.into();
+        let mut event = fixture["events"][0].clone();
+        event["product_id"] = product.into();
+        payload["events"] = Value::Array(vec![event]);
+        writer
+            .append(Record::Frame {
+                origin: "coinbase".into(),
+                channel: "ws/advanced".into(),
+                stream_id,
+                account: String::new(),
+                direction: Direction::In,
+                kind: 1,
+                payload: serde_json::to_vec(&payload).unwrap(),
+            })
+            .unwrap()
+    };
+    let btc_env = append_book(62, "BTC-USD", 0);
+    let eth_env = append_book(62, "ETH-USD", 1);
+    rows.push(btc_env.clone());
+    rows.push(eth_env.clone());
+    writer.flush().unwrap();
+
+    // Live simulation: capture decodes BOTH BTC-USD (receipt 1) and ETH-USD (receipt 2) into
+    // SHM `Cells` + `<ring>.changes`. Background empirical fold drains ONLY receipt 1 (BTC-USD),
+    // while hot-loop `LiveCellsReader` syncs BOTH directly from SHM `Cells` without waiting.
+    let live_dir = Scratch(std::env::temp_dir().join(format!(
+        "decide-live-cells-shm-{}-{}",
+        std::process::id(),
+        tape::clock::now().monotonic_ns,
+    )));
+    std::fs::create_dir(&live_dir.0).unwrap();
+    let live_ring = live_dir.0.join("live.ring");
+    let live_cells_shm = Arc::new(Cells::create(&live_ring.with_extension("cells"), 1).unwrap());
+    let mut live_pub = Publishers::new(writer.blob_store());
+    let mut live_sockets = Replay::new(
+        Arc::clone(&live_cells_shm),
+        Arc::clone(live_pub.catalog.codecs()),
+    );
+    let mut live_tally = Tally::reconstruct(desk::tape_bodies(writer.blob_store())).unwrap();
+    let mut live_replica = Replica::new(writer.blob_store());
+    for env in &rows {
+        if let Some(step) = live_pub.take(env).unwrap() {
+            let applied = live_replica.apply(&step).unwrap();
+            live_tally
+                .step_published(&applied, live_replica.folded(), live_replica.heads())
+                .unwrap();
+        }
+    }
+    let decision_cut = live_tally.cut;
+    for env in &rows[..rows.len() - 2] {
+        live_sockets.take(env).unwrap();
+    }
+    live_sockets.take(&btc_env).unwrap();
+
+    let mut emp_feed = market::Feed::open(&live_ring).unwrap();
+    let mut emp_market = view::Market::default();
+    let empty_grids = desk::outcome::reward::RewardGridSnapshot::default();
+    let (changed, _, _) = emp_feed
+        .drain_bounded(
+            &mut emp_market,
+            &empty_grids,
+            &mut live_tally.prediction,
+            decision_cut,
+            market::DrainBudget {
+                max_entries: 1,
+                max_duration: std::time::Duration::from_secs(60),
+                yield_flag: None,
+            },
+        )
+        .unwrap();
+    assert!(changed);
+    assert_eq!(emp_feed.source.position(), 1);
+
+    // Receipt 2 (ETH-USD) arrives in live SHM `Cells` while empirical fold stays at position 1.
+    live_sockets.take(&eth_env).unwrap();
+    let mut hot_reader = intake::markets::LiveCellsReader::open(&live_ring).unwrap();
+    let mut hot_market = view::Market::default();
+    let synced = hot_reader.sync(&mut hot_market).unwrap();
+    assert_eq!(synced.books_applied, 2);
+
+    let ahead = hot_reader.witnesses_ahead_of(&emp_feed.source.slot_witnesses());
+    assert_eq!(ahead.len(), 1, "only ETH-USD is ahead of empirical cursor 1");
+    let live_read = market::commit_live_cells(&ahead).expect("non-empty live_cells");
+    let stamp = live_replica.folded().last_stamp().unwrap();
+    let wall_ns = stamp.wall_ns.max(1);
+    let mono_ns = stamp
+        .monotonic_ns
+        .max(synced.last_ns)
+        .max(live_read.last_ns)
+        .max(1);
+    let obs_digest = live_tally.prediction.obs.digest();
+    let recorded_read = emp_feed
+        .seal_read(&obs_digest, wall_ns, mono_ns, Some(live_read))
+        .unwrap();
+    let cited = serde_json::to_value(&recorded_read).unwrap();
+    assert!(cited.get("live_cells").is_some());
+
+    // Positive control: cold `Split` replays `Drain #1` + `live_cells` overlay and reproduces
+    // `hot_market` byte-for-byte identically, then restores `emp_market` cleanly on `restore_emp_market`.
+    let run_replay = |cited_val: &Value| -> Result<(Vec<u8>, Vec<u8>), String> {
+        let mut replay_tally = Tally::reconstruct(desk::tape_bodies(writer.blob_store()))?;
+        let mut split = Split::open(&path.0, 1, std::iter::once((decision_cut, cited_val)))?;
+        for env in &rows {
+            split.take(env, &mut replay_tally)?;
+        }
+        split.drain_at(decision_cut, &mut replay_tally)?;
+        split.advance(cited_val, &mut replay_tally)?;
+        let mut with_live = Vec::new();
+        split.folded().market.encode(&mut with_live);
+        split.restore_emp_market();
+        let mut restored_emp = Vec::new();
+        split.folded().market.encode(&mut restored_emp);
+        Ok((with_live, restored_emp))
+    };
+
+    let (replayed_hot, replayed_emp) = run_replay(&cited).unwrap();
+    let mut expected_hot = Vec::new();
+    let mut expected_emp = Vec::new();
+    hot_market.encode(&mut expected_hot);
+    emp_market.encode(&mut expected_emp);
+    assert_eq!(
+        replayed_hot, expected_hot,
+        "cold replay with live_cells must reproduce hot live SHM market byte-for-byte"
+    );
+    assert_eq!(
+        replayed_emp, expected_emp,
+        "restore_emp_market must leave empirical market uncontaminated by live_cells"
+    );
+    assert_ne!(
+        expected_hot, expected_emp,
+        "positive control must exercise a non-trivial live_cells delta"
+    );
+
+    // Adversarial control 1: 1-bit tamper on `live_cells.read_digest` fails closed.
+    let mut bad_digest = cited.clone();
+    let orig = bad_digest["live_cells"]["read_digest"].as_str().unwrap().to_owned();
+    let flipped = if orig.as_bytes()[0] == b'0' {
+        format!("1{}", &orig[1..])
+    } else {
+        format!("0{}", &orig[1..])
+    };
+    bad_digest["live_cells"]["read_digest"] = flipped.into();
+    assert!(run_replay(&bad_digest).is_err(), "tampered live_cells read_digest must fail closed");
+
+    // Adversarial control 2: altered `live_cells.last_ns` fails closed.
+    let mut bad_ns = cited.clone();
+    bad_ns["live_cells"]["last_ns"] = (mono_ns + 1).into();
+    assert!(run_replay(&bad_ns).is_err(), "tampered live_cells last_ns must fail closed");
+
+    // Adversarial control 3: corrupted descriptor `identity` fails closed.
+    let mut bad_id = cited.clone();
+    let id = bad_id["live_cells"]["entries"][0]["identity"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let flipped_id = if id.as_bytes()[0] == b'0' {
+        format!("1{}", &id[1..])
+    } else {
+        format!("0{}", &id[1..])
+    };
+    bad_id["live_cells"]["entries"][0]["identity"] = flipped_id.into();
+    assert!(run_replay(&bad_id).is_err(), "tampered live_cells identity must fail closed");
+
+    // Adversarial control 4: `ended = true` without `masked = true` fails closed.
+    let mut bad_ended = cited.clone();
+    bad_ended["live_cells"]["entries"][0]["ended"] = true.into();
+    assert!(run_replay(&bad_ended).is_err(), "unmasked ended live_cells entry must fail closed");
+}

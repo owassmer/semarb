@@ -1,0 +1,667 @@
+//! Dedicated background slow-path empirical accumulator thread (`ObservationHead`, `Fills`,
+//! `Rewards`, `Markout`, and `<ring>.changes` draining).
+//!
+//! Strictly isolates historical market-change bursts from the hot decision loop (`ACCEPTANCE.md`
+//! B3): the background worker consumes `<ring>.changes` in bounded preemptible slices while the
+//! hot decision loop polls custody/catalog rings continuously, syncs live SHM `Cells` directly
+//! via [`intake::markets::LiveCellsReader`], and preempts the worker at the next whole-receipt
+//! boundary (`< 50 us`) only when applying a ledger step or sealing a decision snapshot.
+use super::{market, prediction};
+use desk::markout::latency::RoundTrips;
+use desk::outcome::{
+    fills::{Count as FillCount, FillEvidence, Kind as FillKind},
+    menu::PricingSnapshot,
+    observation::PricingSnapshot as ObservationSnapshot,
+    reward::{Count as RewardCount, Kind as RewardKind, RewardGridSnapshot, Rewards},
+};
+use intake::{bus::join::Follower, bus::Receipt, FoldOutcome};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, MutexGuard,
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+use view::{Event, Folded, Lane, Market, View};
+
+// classified(measured_machine): bounded per-slice entry cap for background empirical draining
+const EMPIRICAL_SLICE_ENTRIES: usize = 4_096;
+// classified(measured_machine): bounded per-slice wall-time cap (10 ms) for background empirical draining
+const EMPIRICAL_SLICE_TIME: Duration = Duration::from_millis(10);
+// classified(measured_machine): idle poll cadence (2 ms) when `<ring>.changes` is caught up
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// Immutable empirical evidence bundle sealed at a decision boundary for the pricing worker.
+pub(super) struct SealedDecision {
+    pub read: market::Read,
+    pub obs: ObservationSnapshot,
+    pub obs_digest: [u8; 32],
+    pub fills: Arc<FillEvidence>,
+    pub fills_digest: [u8; 32],
+    pub fills_kinds: Arc<BTreeMap<FillKind, FillCount>>,
+    pub rewards: Rewards,
+    pub rewards_digest: [u8; 32],
+    pub rewards_kinds: Arc<BTreeMap<RewardKind, RewardCount>>,
+    pub routes: RoundTrips,
+    pub market_cursor: Option<(u64, u64)>,
+}
+
+struct WakeState {
+    paused: bool,
+    stop: bool,
+    has_more: bool,
+}
+
+struct Core {
+    prediction: prediction::State,
+    feed: market::Feed,
+    lane: Lane,
+    grids: Arc<RewardGridSnapshot>,
+    last_fill_evidence: Arc<FillEvidence>,
+    cut: u64,
+    fatal: Option<String>,
+}
+
+fn current_utc(view: &View) -> exact::instant::UtcInstant {
+    match view.current_utc() {
+        Some(now) => now,
+        None => view::terms::utc_from_wall_ns(0),
+    }
+}
+
+fn step_moves_reward_grids(step: &FoldOutcome) -> bool {
+    step.events.iter().any(|event| {
+        matches!(
+            event,
+            Event::VenueTermDeclared(_)
+                | Event::ListingDeclared { .. }
+                | Event::AgreementTerms { .. }
+                | Event::Maintenance { .. }
+        )
+    })
+}
+
+/// Exclusive paused view over [`Core`] while the background empirical worker is parked between
+/// slices. Dropping this guard atomically unpauses and wakes the background worker.
+pub(super) struct DecisionGuard<'a> {
+    guard: Option<MutexGuard<'a, Core>>,
+    yield_requested: &'a AtomicBool,
+    wake: &'a (Mutex<WakeState>, Condvar),
+}
+
+impl Drop for DecisionGuard<'_> {
+    fn drop(&mut self) {
+        // Drop the `core` mutex first before acquiring `wake` so lock ordering stays acyclic.
+        drop(self.guard.take());
+        self.yield_requested.store(false, Ordering::Release);
+        let (lock, cvar) = self.wake;
+        if let Ok(mut state) = lock.lock() {
+            state.paused = false;
+            cvar.notify_one();
+        }
+    }
+}
+
+impl DecisionGuard<'_> {
+    fn core(&self) -> &Core {
+        self.guard.as_ref().expect("guard alive until drop")
+    }
+
+    fn core_mut(&mut self) -> &mut Core {
+        self.guard.as_mut().expect("guard alive until drop")
+    }
+
+    /// Snapshot of every slot's last applied `(sequence, content_digest)` in the background
+    /// empirical fold, used to compute the exact live-SHM delta ahead of `<ring>.changes`.
+    pub(super) fn slot_witnesses(&self) -> HashMap<u32, (u64, [u8; 32])> {
+        self.core().feed.source.slot_witnesses()
+    }
+
+    /// Copy any newer stream ticks (such as exact `NOT_INTEGER` rationals that only travel via
+    /// `<ring>.changes`) from the empirical lane's market into `target`.
+    pub(super) fn sync_non_integer_series(&self, target: &mut Market) {
+        for (key, tick) in self.core().lane.market.stream_ticks() {
+            let needs = match target.stream_ticks().get(key) {
+                Some(existing) => tick.cut > existing.cut,
+                None => true,
+            };
+            if needs {
+                target.tick(key.clone(), tick.clone());
+            }
+        }
+    }
+
+    /// Seal immutable empirical evidence and the decision-boundary [`market::Read`] (including
+    /// any live SHM cell delta ahead of the background empirical cursor), then unpause the worker.
+    pub(super) fn seal_decision(
+        mut self,
+        snapshot: &PricingSnapshot,
+        reset: bool,
+        wall_ns: u64,
+        monotonic_ns: u64,
+        live_cells: Option<market::LiveCellsRead>,
+    ) -> Result<SealedDecision, String> {
+        let core = self.core_mut();
+        let routes = core.prediction.round_trips();
+        let obs_digest = core.prediction.obs.digest();
+        let fills_digest = core.prediction.fills.digest();
+        let rewards_digest = core.prediction.rewards.digest();
+        let read = core
+            .feed
+            .seal_read(&obs_digest, wall_ns, monotonic_ns, live_cells)?;
+        let empty = FillEvidence::default();
+        let previous = if reset {
+            &empty
+        } else {
+            &core.last_fill_evidence
+        };
+        let fills = Arc::new(core.prediction.fills.evidence(previous, snapshot, &routes));
+        core.last_fill_evidence = Arc::clone(&fills);
+        let obs = core.prediction.obs.pricing_snapshot();
+        let rewards = core.prediction.rewards.counts();
+        let fills_kinds = Arc::clone(core.prediction.fills.kinds());
+        let rewards_kinds = Arc::clone(core.prediction.rewards.kinds());
+        let market_cursor = core.prediction.market_cursor();
+        Ok(SealedDecision {
+            read,
+            obs,
+            obs_digest,
+            fills,
+            fills_digest,
+            fills_kinds,
+            rewards,
+            rewards_digest,
+            rewards_kinds,
+            routes,
+            market_cursor,
+        })
+    }
+}
+
+/// Handle to the background empirical accumulator worker owned by `decide live`.
+pub(super) struct Handle {
+    run: u64,
+    core: Arc<Mutex<Core>>,
+    wake: Arc<(Mutex<WakeState>, Condvar)>,
+    yield_requested: Arc<AtomicBool>,
+    changed_flag: Arc<AtomicBool>,
+    reread_flag: Arc<AtomicBool>,
+    fatal_flag: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Handle {
+    pub(super) fn start(
+        prediction: prediction::State,
+        feed: market::Feed,
+        emp_market: Market,
+        view: &View,
+        cut: u64,
+    ) -> Result<Self, String> {
+        let run = feed.source.run();
+        let now = current_utc(view);
+        let grids = Arc::new(prediction.rewards.snapshot_grids(view, &now));
+        let lane = Lane::of(emp_market, view);
+        let core = Arc::new(Mutex::new(Core {
+            prediction,
+            feed,
+            lane,
+            grids,
+            last_fill_evidence: Arc::default(),
+            cut,
+            fatal: None,
+        }));
+        let wake = Arc::new((
+            Mutex::new(WakeState {
+                paused: false,
+                stop: false,
+                has_more: true,
+            }),
+            Condvar::new(),
+        ));
+        let yield_requested = Arc::new(AtomicBool::new(false));
+        let changed_flag = Arc::new(AtomicBool::new(false));
+        let reread_flag = Arc::new(AtomicBool::new(false));
+        let fatal_flag = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let core = Arc::clone(&core);
+            let wake = Arc::clone(&wake);
+            let yield_requested = Arc::clone(&yield_requested);
+            let changed_flag = Arc::clone(&changed_flag);
+            let reread_flag = Arc::clone(&reread_flag);
+            let fatal_flag = Arc::clone(&fatal_flag);
+            thread::Builder::new()
+                .name("empirical".into())
+                .spawn(move || {
+                    worker_loop(
+                        core,
+                        wake,
+                        yield_requested,
+                        changed_flag,
+                        reread_flag,
+                        fatal_flag,
+                    );
+                })
+                .map_err(|e| format!("empirical thread: {e}"))?
+        };
+        Ok(Self {
+            run,
+            core,
+            wake,
+            yield_requested,
+            changed_flag,
+            reread_flag,
+            fatal_flag,
+            worker: Some(worker),
+        })
+    }
+
+    pub(super) fn run(&self) -> u64 {
+        self.run
+    }
+
+    /// Lock-free check of whether the background empirical worker advanced or reread since the
+    /// last hot-loop poll (`(changed, reread)`).
+    pub(super) fn take_activity(&self) -> (bool, bool) {
+        (
+            self.changed_flag.swap(false, Ordering::AcqRel),
+            self.reread_flag.swap(false, Ordering::AcqRel),
+        )
+    }
+
+    pub(super) fn pause_for_decision(&self) -> Result<DecisionGuard<'_>, String> {
+        {
+            let (lock, _) = &*self.wake;
+            let mut state = lock.lock().map_err(|_| "empirical wake lock poisoned")?;
+            state.paused = true;
+        }
+        self.yield_requested.store(true, Ordering::Release);
+        let guard = match self.core.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                self.unpause();
+                return Err("empirical core lock poisoned".into());
+            }
+        };
+        if let Some(err) = &guard.fatal {
+            let reason = err.clone();
+            drop(guard);
+            self.unpause();
+            return Err(reason);
+        }
+        Ok(DecisionGuard {
+            guard: Some(guard),
+            yield_requested: &self.yield_requested,
+            wake: &self.wake,
+        })
+    }
+
+    fn unpause(&self) {
+        self.yield_requested.store(false, Ordering::Release);
+        let (lock, cvar) = &*self.wake;
+        if let Ok(mut state) = lock.lock() {
+            state.paused = false;
+            cvar.notify_one();
+        }
+    }
+
+    pub(super) fn check_fatal(&self) -> Result<(), String> {
+        if !self.fatal_flag.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let guard = self.pause_for_decision()?;
+        drop(guard);
+        Ok(())
+    }
+
+    /// Apply one verified catalog/custody ledger step to `prediction` against the exact
+    /// empirical lane market (temporarily swapping `emp_market` into `follower` for zero-clone
+    /// bit-for-bit parity with cold replay).
+    pub(super) fn apply_step(
+        &self,
+        prior_cut: u64,
+        receipt: &Receipt,
+        follower: &mut Follower,
+        step: &FoldOutcome,
+    ) -> Result<(), String> {
+        let mut paused = self.pause_for_decision()?;
+        let core = paused.core_mut();
+        core.lane.apply_transition(&step.transition);
+        core.prediction.cover(prior_cut, step.cut)?;
+        std::mem::swap(follower.market_mut(), &mut core.lane.market);
+        let applied = core.prediction.apply(receipt, follower.folded(), step);
+        std::mem::swap(follower.market_mut(), &mut core.lane.market);
+        applied?;
+        core.cut = core.prediction.next();
+        if step_moves_reward_grids(step) {
+            let now = current_utc(follower.view());
+            core.grids = Arc::new(core.prediction.rewards.snapshot_grids(follower.view(), &now));
+        }
+        Ok(())
+    }
+
+    /// Advance `prediction` and `emp_market` across a `jump::land` gap without touching live SHM.
+    pub(super) fn jump(&self, to: u64, folded: &Folded) -> Result<(), String> {
+        let mut paused = self.pause_for_decision()?;
+        let core = paused.core_mut();
+        core.prediction.jump(to, folded)?;
+        core.lane = Lane::of(folded.market.clone(), &folded.view);
+        let now = current_utc(&folded.view);
+        core.grids = Arc::new(core.prediction.rewards.snapshot_grids(&folded.view, &now));
+        core.last_fill_evidence = Arc::default();
+        core.cut = to;
+        Ok(())
+    }
+
+    /// Acknowledge a durable decision receipt so its pending drain prefix advances cleanly.
+    pub(super) fn recorded(&self) -> Result<(), String> {
+        let mut paused = self.pause_for_decision()?;
+        paused.core_mut().feed.recorded()
+    }
+
+    /// Drain all currently queued `<ring>.changes` entries to idle (used on `--until` terminal
+    /// shutdown so every published change before the terminal cut is folded deterministically).
+    pub(super) fn drain_to_idle(&self) -> Result<bool, String> {
+        let mut paused = self.pause_for_decision()?;
+        let core = paused.core_mut();
+        let mut any_changed = false;
+        while core.feed.source.has_pending() {
+            let Core {
+                ref mut feed,
+                ref mut lane,
+                ref grids,
+                ref mut prediction,
+                cut,
+                ..
+            } = *core;
+            let (changed, reread, has_more) = feed.drain_bounded(
+                &mut lane.market,
+                grids,
+                prediction,
+                cut,
+                market::DrainBudget {
+                    max_entries: usize::MAX,
+                    max_duration: Duration::MAX,
+                    yield_flag: None,
+                },
+            )?;
+            any_changed |= changed;
+            if reread {
+                self.reread_flag.store(true, Ordering::Release);
+            }
+            if !has_more {
+                break;
+            }
+        }
+        Ok(any_changed)
+    }
+
+    /// Borrow the paired empirical state `(feed, emp_market, prediction)` briefly for attachment
+    /// checkpointing while keeping the background worker cleanly parked.
+    pub(super) fn with_checkpoint_state<R>(
+        &self,
+        f: impl FnOnce(&market::Feed, &Market, &prediction::State) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let paused = self.pause_for_decision()?;
+        let core = paused.core();
+        f(&core.feed, &core.lane.market, &core.prediction)
+    }
+
+    fn shutdown(&mut self) {
+        self.yield_requested.store(true, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.wake;
+            if let Ok(mut state) = lock.lock() {
+                state.stop = true;
+                state.paused = false;
+                cvar.notify_all();
+            }
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn worker_loop(
+    core: Arc<Mutex<Core>>,
+    wake: Arc<(Mutex<WakeState>, Condvar)>,
+    yield_requested: Arc<AtomicBool>,
+    changed_flag: Arc<AtomicBool>,
+    reread_flag: Arc<AtomicBool>,
+    fatal_flag: Arc<AtomicBool>,
+) {
+    loop {
+        {
+            let (lock, cvar) = &*wake;
+            let mut state = match lock.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            while !state.stop && (state.paused || !state.has_more) {
+                if state.paused {
+                    state = match cvar.wait(state) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                } else {
+                    let (g, _) = match cvar.wait_timeout(state, WORKER_POLL_INTERVAL) {
+                        Ok(res) => res,
+                        Err(_) => return,
+                    };
+                    state = g;
+                    break;
+                }
+            }
+            if state.stop {
+                return;
+            }
+            if state.paused {
+                continue;
+            }
+        }
+        let outcome = {
+            let mut guard = match core.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            if guard.fatal.is_some() {
+                return;
+            }
+            if !guard.feed.source.has_pending() {
+                Ok(false)
+            } else {
+                let Core {
+                    ref mut feed,
+                    ref mut lane,
+                    ref grids,
+                    ref mut prediction,
+                    cut,
+                    ..
+                } = *guard;
+                match feed.drain_bounded(
+                    &mut lane.market,
+                    grids,
+                    prediction,
+                    cut,
+                    market::DrainBudget {
+                        max_entries: EMPIRICAL_SLICE_ENTRIES,
+                        max_duration: EMPIRICAL_SLICE_TIME,
+                        yield_flag: Some(&yield_requested),
+                    },
+                ) {
+                    Ok((changed, reread, has_more)) => {
+                        if changed {
+                            changed_flag.store(true, Ordering::Release);
+                        }
+                        if reread {
+                            reread_flag.store(true, Ordering::Release);
+                        }
+                        Ok(has_more)
+                    }
+                    Err(err) => {
+                        guard.fatal = Some(err);
+                        fatal_flag.store(true, Ordering::Release);
+                        Err(())
+                    }
+                }
+            }
+        };
+        {
+            let (lock, _) = &*wake;
+            if let Ok(mut state) = lock.lock() {
+                match outcome {
+                    Ok(has_more) => state.has_more = has_more,
+                    Err(()) => return,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::name::{Agreement, Scoped};
+    use intake::markets::LiveCellsReader;
+    use tape::shm::{
+        cells::{CellBook, Cells},
+        changes::{Change, Images, Level, Made, Top},
+    };
+
+    #[test]
+    fn background_empirical_worker_drains_preempts_and_seals_live_delta_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "semarb-empirical-worker-{}-{}",
+            std::process::id(),
+            tape::clock::now().monotonic_ns
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ring = dir.join("pub.ring");
+        let cells = Cells::with_change_capacity(&ring.with_extension("cells"), 11, 256).unwrap();
+        let changes = cells.changes();
+        let a = Agreement::of(Scoped::of(b"kalshi/market", b"EMP-A"));
+        let b = Agreement::of(Scoped::of(b"kalshi/market", b"EMP-B"));
+        let slot_a = cells.slot("kalshi", a.id().registry(), a.id().code()).unwrap();
+        let slot_b = cells.slot("kalshi", b.id().registry(), b.id().code()).unwrap();
+
+        let publish = |slot: u32, r: u64, bid: i64, ask: i64| {
+            let bids = [(bid, 5)];
+            let asks = [(ask, 5)];
+            let cb = CellBook {
+                book_sequence: r,
+                receipt: r,
+                epoch: 0,
+                wall_ns: r * 1_000_000,
+                monotonic_ns: r * 1_000_000,
+                stream_id: 1,
+                bid_scales: (2, 0),
+                ask_scales: (2, 0),
+                flags: 0,
+                bids: &bids,
+                asks: &asks,
+            };
+            let seq = cells.write(slot, &cb).unwrap();
+            let made = Made {
+                receipt: r,
+                stream_id: 1,
+                wall_ns: r * 1_000_000,
+                monotonic_ns: r * 1_000_000,
+            };
+            let top = Top {
+                epoch: 0,
+                held: true,
+                bid: Some(Level { price: bid, quantity: 5, price_scale: 2, quantity_scale: 0 }),
+                ask: Some(Level { price: ask, quantity: 5, price_scale: 2, quantity_scale: 0 }),
+            };
+            let mut images = Images::default();
+            images.push(0, slot, seq, &cb);
+            changes
+                .publish_images(made, &[Change::Book { slot, cell_seq: seq, top }], &mut images)
+                .unwrap();
+        };
+
+        publish(slot_a, 1, 45, 55);
+        publish(slot_b, 2, 46, 56);
+
+        let pred = prediction::State::new().unwrap();
+        let feed = market::Feed::open(&ring).unwrap();
+        let view = View::default();
+        let handle = Handle::start(pred, feed, Market::default(), &view, 0).unwrap();
+
+        // Background worker drains the initial burst asynchronously without hot-loop blocking.
+        handle.drain_to_idle().unwrap();
+        handle.check_fatal().unwrap();
+
+        let mut live_reader = LiveCellsReader::open(&ring).unwrap();
+        let mut live_market = Market::default();
+        let synced = live_reader.sync(&mut live_market).unwrap();
+        assert_eq!(synced.books_applied, 2);
+
+        // Park worker, verify zero live_cells delta when caught up, then publish a newer live book
+        // directly into SHM Cells while worker is parked and verify exact delta sealing.
+        let guard = handle.pause_for_decision().unwrap();
+        assert!(
+            live_reader.witnesses_ahead_of(&guard.slot_witnesses()).is_empty(),
+            "caught-up empirical worker must have zero live_cells delta"
+        );
+        publish(slot_a, 3, 47, 57);
+        let synced2 = live_reader.sync(&mut live_market).unwrap();
+        assert_eq!(synced2.books_applied, 1);
+        let ahead = live_reader.witnesses_ahead_of(&guard.slot_witnesses());
+        assert_eq!(ahead.len(), 1);
+        let live_read = market::commit_live_cells(&ahead);
+        assert!(live_read.is_some());
+
+        let mut folded = Folded { view: View::default(), market: live_market.clone() };
+        let stamp = view::Stamp { wall_ns: 10_000_000, monotonic_ns: 10_000_000 };
+        folded.apply(
+            0,
+            stamp,
+            &Event::Maintenance {
+                origin: "kalshi".into(),
+                active: false,
+            },
+        );
+        let utc = view::terms::utc_from_wall_ns(stamp.wall_ns);
+        let bankroll = Arc::new(
+            crate::BankrollState::from_view(
+                &folded,
+                &mut crate::Compiler::default(),
+                crate::numeraire(),
+                &utc,
+            )
+            .unwrap(),
+        );
+        let clocks = Arc::new(view::market::MarketClocks::at(&folded.market, 0));
+        let mut projector = desk::outcome::menu::Projector::default();
+        let slots = (0..folded.market.cells().len()).collect();
+        projector.observe(&slots, &clocks);
+        let snap = projector.advance(&folded, bankroll, clocks, stamp).unwrap();
+        let sealed = guard
+            .seal_decision(&snap, true, stamp.wall_ns, stamp.monotonic_ns, live_read)
+            .unwrap();
+        assert!(sealed.read.live_cells.is_some());
+        handle.recorded().unwrap();
+
+        // After unpausing and draining to idle, the worker catches up to receipt 3 and delta clears.
+        handle.drain_to_idle().unwrap();
+        let guard2 = handle.pause_for_decision().unwrap();
+        assert!(
+            live_reader.witnesses_ahead_of(&guard2.slot_witnesses()).is_empty(),
+            "after worker catches up, live_cells delta must clear to empty"
+        );
+        drop(guard2);
+        drop(handle);
+        drop(cells);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

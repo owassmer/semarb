@@ -8,10 +8,10 @@
 //! every cell it holds is then to be read again. A new capture run is a new pair of files, which
 //! a reader opens anew.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 
 use exact::name::{Agreement, Scoped};
 use exact::num::Q;
@@ -46,6 +46,12 @@ pub struct Markets {
     ladders: LadderHashes,
     /// Revisions that produced the overlay, independent of subsequent cell writes.
     revisions: HashMap<u32, (u64, Made)>,
+    /// Last applied `(sequence, digest)` per slot for exact live-vs-empirical delta computation.
+    slot_witnesses: HashMap<u32, (u64, [u8; 32])>,
+    /// Deterministic reverse lookup from 32-byte cell descriptor hash to `(slot, is_series)`
+    /// populated lazily on replay when resolving `live_cells` entries across physical slot orders.
+    identity_slots: HashMap<[u8; 32], (u32, bool)>,
+    identity_scanned: u32,
     /// Each book slot's origin and listing, read once: a slot's name never changes.
     named: HashMap<u32, (Arc<str>, Arc<Agreement>)>,
     /// The writer binds one immutable name and unit to each series slot for this run.
@@ -286,6 +292,9 @@ pub struct Overlaid {
     pub books: usize,
     /// Whether every cell was read again: the first overlay of a run, or after a gap.
     pub reread: bool,
+    /// Whether additional unpublished/queued change entries remained in the ring when a bounded
+    /// overlay slice stopped at its entry or wall-clock budget.
+    pub has_more: bool,
 }
 
 /// A series' value as one change wrote it, as a tally reads it: the series' name; the value, an
@@ -480,6 +489,9 @@ impl Markets {
             read: CellRead::default(),
             ladders: LadderHashes::default(),
             revisions: HashMap::new(),
+            slot_witnesses: HashMap::new(),
+            identity_slots: HashMap::new(),
+            identity_scanned: 0,
             named: HashMap::new(),
             series_names: HashMap::new(),
             book_ids: HashMap::new(),
@@ -499,11 +511,176 @@ impl Markets {
         self.revisions.get(&slot).copied()
     }
 
+    /// Whether unread entries are queued in `<ring>.changes` or the initial whole scan has not run.
+    pub fn has_pending(&self) -> bool {
+        !self.whole || self.changes.position() < self.changes.reserved()
+    }
+
+    /// Whether the underlying SHM `Cells` mapping still belongs to the active capture writer run.
+    pub fn current(&self) -> bool {
+        self.cells.current()
+    }
+
+    /// Snapshot of every slot's last applied `(sequence, content_digest)` in this overlay, used
+    /// to identify the exact subset of live SHM `Cells` ahead of the background empirical fold.
+    pub fn slot_witnesses(&self) -> HashMap<u32, (u64, [u8; 32])> {
+        self.slot_witnesses.clone()
+    }
+
+    /// Resolve a deterministic 32-byte cell descriptor digest (`book_identity` or `series_identity`)
+    /// to `(local_slot, is_series)` in this reader's `CellsReader`, caching across all named slots.
+    pub fn slot_for_identity(&mut self, identity: &[u8; 32]) -> Option<(u32, bool)> {
+        if let Some(&hit) = self.identity_slots.get(identity) {
+            return Some(hit);
+        }
+        let total = self.cells.named();
+        while self.identity_scanned < total {
+            let slot = self.identity_scanned;
+            self.identity_scanned += 1;
+            if self.cells.is_series_slot(slot) {
+                if let Ok(id) = series_identity(&mut self.series_ids, &mut self.cells, self.run, slot) {
+                    self.identity_slots.insert(id, (slot, true));
+                }
+            } else if let Some((origin, listing)) = self.named(slot) {
+                let id = book_identity(&mut self.book_ids, self.run, slot, &origin, &listing);
+                self.identity_slots.insert(id, (slot, false));
+            }
+        }
+        self.identity_slots.get(identity).copied()
+    }
+
+    /// Apply one replay-pinned live SHM book image onto `market` and return its exact
+    /// [`CellWitness`] (single mechanism shared with [`LiveCellsReader::sync`]).
+    pub fn apply_live_book_replay(
+        &mut self,
+        market: &mut view::Market,
+        slot: u32,
+        image: &CellRead,
+        ended: bool,
+    ) -> io::Result<CellWitness> {
+        let (origin, listing) = self
+            .named(slot)
+            .ok_or_else(|| io::Error::other(format!("unnamed live replay book slot {slot}")))?;
+        let digest = book_digest(image, &mut self.ladders);
+        let witness = CellWitness {
+            slot,
+            stream_id: image.stream_id,
+            epoch: Some(image.epoch),
+            identity: book_identity(&mut self.book_ids, self.run, slot, &origin, &listing),
+            sequence: image.seq,
+            receipt: image.receipt,
+            monotonic_ns: image.monotonic_ns,
+            digest,
+        };
+        if ended {
+            market.retire_ended_listing(&listing);
+        } else if !market.is_retired(&listing) {
+            if let Some(old) = market.book(&origin, &listing) {
+                if old.stream_id != image.stream_id {
+                    market.retire_subscription(
+                        &origin,
+                        old.stream_id,
+                        &listing,
+                        BookExtent::Full,
+                        image.epoch,
+                    );
+                }
+            }
+            if crate::liquidity::apply_cell(market, &origin, &listing, image).is_err() {
+                market.retire_subscription(
+                    &origin,
+                    image.stream_id,
+                    &listing,
+                    BookExtent::Full,
+                    image.epoch,
+                );
+            }
+        }
+        Ok(witness)
+    }
+
+    /// Apply one replay-pinned live SHM series value onto `market` and return its exact
+    /// [`CellWitness`] (single mechanism shared with [`LiveCellsReader::sync`]).
+    pub fn apply_live_series_replay(
+        &mut self,
+        market: &mut view::Market,
+        slot: u32,
+        value: &SeriesValue,
+    ) -> io::Result<CellWitness> {
+        let identity = series_identity(&mut self.series_ids, &mut self.cells, self.run, slot)
+            .map_err(io::Error::other)?;
+        let digest = series_digest(value);
+        let witness = CellWitness {
+            slot,
+            stream_id: value.stream_id,
+            epoch: None,
+            identity,
+            sequence: value.seq,
+            receipt: value.receipt,
+            monotonic_ns: value.monotonic_ns,
+            digest,
+        };
+        if value.flags & NOT_INTEGER == 0 {
+            let quantity = crate::book_cells::series_quantity(value.value, value.scale, value.flags)
+                .ok_or_else(|| io::Error::other("live replay series value out of range"))?;
+            let (name, unit) = match self.series_names.entry(slot) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let name = self
+                        .cells
+                        .series_name(slot)
+                        .ok_or_else(|| io::Error::other("missing live replay series name"))?;
+                    let unit_bytes = self
+                        .cells
+                        .series_unit(slot)
+                        .ok_or_else(|| io::Error::other("missing live replay series unit"))?;
+                    let unit = view::encoding::decode_all::<UnitSpec>(unit_bytes)
+                        .map_err(|_| io::Error::other("invalid live replay series unit"))?;
+                    entry.insert((Arc::new(name), Arc::new(unit)))
+                }
+            };
+            let stream_label = String::from_utf8(name.label.clone())
+                .map_err(|_| io::Error::other("invalid live replay series label"))?;
+            let valid_at = (value.flags & NO_VALID_TIME == 0).then(|| {
+                exact::instant::UtcInstant::on(
+                    exact::name::Clock::of(Scoped::of(b"published", &name.party.1)),
+                    exact::num::Int::of(
+                        exact::num::Sign::Pos,
+                        exact::num::Mag::from_u64(value.valid_ns),
+                    ),
+                    exact::instant::Precision::of(exact::num::PosMag::one()),
+                )
+            });
+            let key = (name.party.clone(), name.quantity.clone(), stream_label.clone());
+            market.tick(
+                key,
+                view::StreamTickState {
+                    party: exact::name::Party::of(Scoped::of(&name.party.0, &name.party.1)),
+                    quantity: exact::name::Quantity::of(Scoped::of(
+                        &name.quantity.0,
+                        &name.quantity.1,
+                    )),
+                    stream_label,
+                    value: quantity,
+                    unit: (**unit).clone(),
+                    valid_at,
+                    stamp: view::Stamp {
+                        wall_ns: value.wall_ns,
+                        monotonic_ns: value.monotonic_ns,
+                    },
+                    cut: value.receipt,
+                },
+            );
+        }
+        Ok(witness)
+    }
+
     /// Include the initial or post-gap series image in the same revision
     /// index as incremental ticks. Its sequence comes from this very read.
     pub fn read_series(&mut self, slot: u32, out: &mut SeriesValue) -> Result<Option<CellWitness>, String> {
         if !self.cells.read_series(slot, out) {
             self.revisions.remove(&slot);
+            self.slot_witnesses.remove(&slot);
             return Ok(None);
         }
         let made = Made {
@@ -512,16 +689,19 @@ impl Markets {
             monotonic_ns: out.monotonic_ns,
             stream_id: out.stream_id,
         };
+        let digest = series_digest(out);
         if out.flags & NOT_INTEGER == 0 {
             self.revisions.insert(slot, (out.seq, made));
+            self.slot_witnesses.insert(slot, (out.seq, digest));
         } else {
             self.revisions.remove(&slot);
+            self.slot_witnesses.remove(&slot);
         }
         let identity = series_identity(&mut self.series_ids, &mut self.cells, self.run, slot)?;
         Ok(Some(CellWitness {
             slot, stream_id: out.stream_id, epoch: None, identity,
             sequence: out.seq, receipt: out.receipt, monotonic_ns: out.monotonic_ns,
-            digest: series_digest(out),
+            digest,
         }))
     }
 
@@ -605,10 +785,39 @@ impl Markets {
     ///
     /// Capture's exact fold publishes no step of the market's ([`crate::split`]), so a follower's
     /// market ([`crate::bus::Follower::market_mut`]) has this as its one writer.
-    pub fn overlay(&mut self, market: &mut view::Market, mut each: impl FnMut(Observed)) -> io::Result<Overlaid> {
+    pub fn overlay(&mut self, market: &mut view::Market, each: impl FnMut(Observed)) -> io::Result<Overlaid> {
+        self.overlay_bounded_with_yield(market, usize::MAX, std::time::Duration::MAX, None, each)
+    }
+
+    /// Bounded variant of [`Self::overlay`] for slow-path empirical accumulators: stops cleanly
+    /// at a whole-receipt publication boundary once `max_entries` entries or `max_duration` wall
+    /// time have been processed (after taking at least one publication), setting `done.has_more`
+    /// when additional entries remain queued in the changes ring.
+    pub fn overlay_bounded(
+        &mut self,
+        market: &mut view::Market,
+        max_entries: usize,
+        max_duration: std::time::Duration,
+        each: impl FnMut(Observed),
+    ) -> io::Result<Overlaid> {
+        self.overlay_bounded_with_yield(market, max_entries, max_duration, None, each)
+    }
+
+    /// Bounded variant of [`Self::overlay`] that additionally yields at the next whole-receipt
+    /// boundary whenever `yield_flag` is raised by the hot decision loop.
+    pub fn overlay_bounded_with_yield(
+        &mut self,
+        market: &mut view::Market,
+        max_entries: usize,
+        max_duration: std::time::Duration,
+        yield_flag: Option<&AtomicBool>,
+        mut each: impl FnMut(Observed),
+    ) -> io::Result<Overlaid> {
         let replay = self.replay.take();
         let mut done = Overlaid::default();
         let mut prefix = 0;
+        let started = std::time::Instant::now();
+        let mut taken_entries = 0usize;
         if !self.cells.current() {
             if self.journal.is_some() || replay.is_some() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "ordered reader requires a new capture run"));
@@ -632,6 +841,15 @@ impl Markets {
         let mut commitment = None;
         let bound = self.changes.reserved();
         while self.changes.position() < bound {
+            if replay.is_none()
+                && taken_entries > 0
+                && (taken_entries >= max_entries
+                    || started.elapsed() >= max_duration
+                    || yield_flag.is_some_and(|flag| flag.load(Ordering::Acquire)))
+            {
+                done.has_more = true;
+                break;
+            }
             let from = self.changes.position();
             let found = match self.ordered.next(&mut self.changes, self.journal.as_mut()) {
                 Ok(found) => found,
@@ -661,6 +879,13 @@ impl Markets {
                 io::Error::new(io::ErrorKind::InvalidData, "empty market publication")
             })?.made;
             let count = self.changes.position() - from;
+            taken_entries = match usize::try_from(count) {
+                Ok(n) => match taken_entries.checked_add(n) {
+                    Some(total) => total,
+                    None => usize::MAX,
+                },
+                Err(_) => usize::MAX,
+            };
             if self.ordered.repaired {
                 done.repaired += count;
             }
@@ -730,6 +955,7 @@ impl Markets {
         let _ = market.retire_all();
         self.changed.clear();
         self.revisions.clear();
+        self.slot_witnesses.clear();
         self.whole = true;
         self.cells.named()
     }
@@ -765,12 +991,28 @@ impl Markets {
                     let top = Top { held: top.held && !market.is_retired(&listing), ..top };
                     each(Observed::Book { slot, origin, listing, top, made: change.made, depth });
                 }
-                Change::Series { slot, cell_seq, .. } => {
+                Change::Series { slot, cell_seq, value } => {
                     let tick = self.series_tick(change, exact).ok_or_else(|| invalid_change(change, "series value or unit"))?;
                     let identity = series_identity(&mut self.series_ids, &mut self.cells, run, slot)
                         .map_err(|why| invalid_change(change, why))?;
                     hash.update(&identity);
                     self.revisions.insert(slot, (cell_seq, tick.made));
+                    if value.flags & NOT_INTEGER == 0 {
+                        let sv = SeriesValue {
+                            seq: cell_seq,
+                            value: value.units,
+                            scale: value.scale,
+                            flags: value.flags,
+                            valid_ns: value.valid_ns,
+                            receipt: change.made.receipt,
+                            wall_ns: change.made.wall_ns,
+                            monotonic_ns: change.made.monotonic_ns,
+                            stream_id: change.made.stream_id,
+                        };
+                        self.slot_witnesses.insert(slot, (cell_seq, series_digest(&sv)));
+                    } else {
+                        self.slot_witnesses.remove(&slot);
+                    }
                     each(Observed::Series(tick));
                 }
                 Change::Print { slot, print } => {
@@ -813,6 +1055,9 @@ impl Markets {
                         self.revisions.retain(|key, _| {
                             self.named.get(key).is_none_or(|(origin, _)| origin.as_ref() != name.origin)
                         });
+                        self.slot_witnesses.retain(|key, _| {
+                            self.named.get(key).is_none_or(|(origin, _)| origin.as_ref() != name.origin)
+                        });
                         market.retire_origin(&name.origin);
                     }
                     each(Observed::Origin { origin: name.origin, halted, made: change.made });
@@ -830,6 +1075,7 @@ impl Markets {
                     // withdrawals in the named prefix.
                     if slot >= prefix { self.changed.remove(&slot); }
                     self.revisions.remove(&slot);
+                    self.slot_witnesses.remove(&slot);
                     let name = self.cells.book_name(slot).ok_or_else(|| invalid_change(change, "ending name"))?;
                     let listing = listing_of(&name);
                     hash.update(&book_identity(&mut self.book_ids, run, slot, &name.origin, &listing));
@@ -862,13 +1108,15 @@ impl Markets {
     fn apply_read(&mut self, market: &mut view::Market, slot: u32, origin: Arc<str>,
         listing: Arc<Agreement>, reads: &mut Vec<CellWitness>) -> usize {
         let mut applied = 0;
+        let digest = book_digest(&self.read, &mut self.ladders);
         reads.push(CellWitness {
             slot, stream_id: self.read.stream_id, epoch: Some(self.read.epoch),
             identity: book_identity(&mut self.book_ids, self.run, slot, &origin, &listing),
             sequence: self.read.seq, receipt: self.read.receipt, monotonic_ns: self.read.monotonic_ns,
-            digest: book_digest(&self.read, &mut self.ladders),
+            digest,
         });
         if market.is_retired(&listing) {
+            self.slot_witnesses.remove(&slot);
             return 0;
         }
         // The cell has already selected among its live sockets. Retaining
@@ -887,12 +1135,16 @@ impl Markets {
                     monotonic_ns: self.read.monotonic_ns,
                 };
                 self.revisions.insert(slot, (self.read.seq, made));
+                self.slot_witnesses.insert(slot, (self.read.seq, digest));
                 applied += 1;
             }
             // No book the market can hold: the socket closed or retired it, the origin is in
             // maintenance, or its figures are no 64-bit decimal (their exact form is the
             // socket's frame on the tape). Whatever the market held of it goes.
-            Err(_) => market.retire_subscription(&origin, self.read.stream_id, &listing, BookExtent::Full, self.read.epoch),
+            Err(_) => {
+                self.slot_witnesses.insert(slot, (self.read.seq, digest));
+                market.retire_subscription(&origin, self.read.stream_id, &listing, BookExtent::Full, self.read.epoch);
+            }
         }
         applied
     }
@@ -1000,6 +1252,429 @@ impl Markets {
             Some(slot) => self.cells.read_series(slot, out),
             None => false,
         }
+    }
+}
+
+/// Outcome of one lock-free direct SHM `Cells` sync on the hot decision path (zero `<ring>.changes`
+/// traversal, zero head-of-line blocking behind historical market-change bursts).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveCellsSync {
+    pub changed: bool,
+    pub books_applied: usize,
+    pub series_applied: usize,
+    pub reads: Vec<CellWitness>,
+    pub last_receipt: Option<u64>,
+    pub last_ns: u64,
+}
+
+/// Common read-only SHM cell-revision interface shared by [`Markets`] (ordered changes overlay)
+/// and [`LiveCellsReader`] (direct lock-free live SHM cells reader on the hot decision loop).
+pub trait CellSource {
+    fn run(&self) -> u64;
+    fn revision(&self, slot: u32) -> Option<(u64, Made)>;
+    fn cells(&mut self) -> &mut CellsReader;
+    fn series_unit_is(&mut self, slot: u32, unit: &UnitSpec) -> bool;
+}
+
+impl CellSource for Markets {
+    fn run(&self) -> u64 {
+        self.run()
+    }
+    fn revision(&self, slot: u32) -> Option<(u64, Made)> {
+        self.revision(slot)
+    }
+    fn cells(&mut self) -> &mut CellsReader {
+        self.cells()
+    }
+    fn series_unit_is(&mut self, slot: u32, unit: &UnitSpec) -> bool {
+        self.series_unit_is(slot, unit)
+    }
+}
+
+/// One live SHM cell whose state on the hot decision loop is ahead of the background empirical
+/// fold's `<ring>.changes` cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveCellDiff {
+    pub witness: CellWitness,
+    pub is_series: bool,
+    pub masked: bool,
+    pub ended: bool,
+}
+
+/// Lock-free direct SHM `Cells` consumer for the hot decision loop: scans atomic slot stamps
+/// `(seq, ended, origin_seq)` (~1 ns/slot) and decodes only books/series whose live cell,
+/// ended mark, or owner-origin maintenance epoch actually advanced since the last hot sync,
+/// emitting exact [`LiveCellDiff`] records for decision-boundary equal-evidence replay.
+pub struct LiveCellsReader {
+    cells: CellsReader,
+    run: u64,
+    /// Per-slot last observed `(seq, ended, origin_seq)`.
+    last_state: HashMap<u32, (u64, bool, Option<u64>)>,
+    /// Per-origin-slot last observed `(origin_seq, epoch, halted, origin_name)`.
+    origin_states: HashMap<u32, (u64, u64, bool, Arc<str>)>,
+    revisions: HashMap<u32, (u64, Made)>,
+    /// Live state per slot in canonical ascending slot order for diffing against `Markets::slot_witnesses`.
+    diffs: BTreeMap<u32, LiveCellDiff>,
+    named: HashMap<u32, (Arc<str>, Arc<Agreement>)>,
+    series_names: HashMap<u32, (Arc<SeriesName>, Arc<UnitSpec>)>,
+    series_units: HashMap<u32, Option<UnitSpec>>,
+    book_ids: HashMap<u32, [u8; 32]>,
+    series_ids: HashMap<u32, [u8; 32]>,
+    ladders: LadderHashes,
+    read: CellRead,
+}
+
+impl CellSource for LiveCellsReader {
+    fn run(&self) -> u64 {
+        self.run
+    }
+    fn revision(&self, slot: u32) -> Option<(u64, Made)> {
+        self.revisions.get(&slot).copied()
+    }
+    fn cells(&mut self) -> &mut CellsReader {
+        &mut self.cells
+    }
+    fn series_unit_is(&mut self, slot: u32, unit: &UnitSpec) -> bool {
+        if let Some(bound) = self.series_units.get(&slot) {
+            return bound.as_ref() == Some(unit);
+        }
+        let Some(bytes) = self.cells.series_unit(slot) else {
+            return false;
+        };
+        let bound = match view::encoding::decode_all::<UnitSpec>(bytes) {
+            Ok(decoded) => {
+                let mut canonical = Vec::new();
+                decoded.encode(&mut canonical);
+                (canonical == bytes).then_some(decoded)
+            }
+            Err(_) => None,
+        };
+        let same = bound.as_ref() == Some(unit);
+        self.series_units.insert(slot, bound);
+        same
+    }
+}
+
+impl LiveCellsReader {
+    pub fn open(ring: &Path) -> io::Result<Self> {
+        let cells = CellsReader::open(&ring.with_extension("cells"))?;
+        let run = cells.run();
+        Ok(Self {
+            cells,
+            run,
+            last_state: HashMap::new(),
+            origin_states: HashMap::new(),
+            revisions: HashMap::new(),
+            diffs: BTreeMap::new(),
+            named: HashMap::new(),
+            series_names: HashMap::new(),
+            series_units: HashMap::new(),
+            book_ids: HashMap::new(),
+            series_ids: HashMap::new(),
+            ladders: LadderHashes::default(),
+            read: CellRead::default(),
+        })
+    }
+
+    pub fn run(&self) -> u64 {
+        self.run
+    }
+
+    pub fn current(&self) -> bool {
+        self.cells.current()
+    }
+
+    pub fn cells(&mut self) -> &mut CellsReader {
+        &mut self.cells
+    }
+
+    pub fn revision(&self, slot: u32) -> Option<(u64, Made)> {
+        self.revisions.get(&slot).copied()
+    }
+
+    /// Collect every live cell whose `(sequence, content_digest)` differs from `covered`
+    /// (the background empirical accumulator's last applied slot witnesses), in ascending slot order.
+    pub fn witnesses_ahead_of(&self, covered: &HashMap<u32, (u64, [u8; 32])>) -> Vec<LiveCellDiff> {
+        self.diffs
+            .iter()
+            .filter_map(|(&slot, diff)| {
+                let current = (diff.witness.sequence, diff.witness.digest);
+                match covered.get(&slot) {
+                    Some(&seen) if seen == current && !diff.ended => None,
+                    None if diff.ended || diff.masked => None,
+                    _ => Some(diff.clone()),
+                }
+            })
+            .collect()
+    }
+
+    /// Clear cached per-slot stamps so the next [`Self::sync`] reads every published live cell.
+    pub fn reset(&mut self) {
+        self.last_state.clear();
+        self.origin_states.clear();
+        self.revisions.clear();
+        self.diffs.clear();
+    }
+
+    fn named(&mut self, slot: u32) -> Option<(Arc<str>, Arc<Agreement>)> {
+        if let Some((origin, listing)) = self.named.get(&slot) {
+            return Some((Arc::clone(origin), Arc::clone(listing)));
+        }
+        let name = self.cells.book_name(slot)?;
+        if name.is_origin() {
+            return None;
+        }
+        let listing = Arc::new(listing_of(&name));
+        let origin: Arc<str> = Arc::from(name.origin);
+        self.named.insert(slot, (Arc::clone(&origin), Arc::clone(&listing)));
+        Some((origin, listing))
+    }
+
+    /// Synchronize `market` directly from lock-free SHM `Cells` without reading `<ring>.changes`.
+    /// Only slots whose atomic sequence, ended mark, or owner-origin state moved since the prior
+    /// call are copied and applied.
+    pub fn sync(&mut self, market: &mut view::Market) -> io::Result<LiveCellsSync> {
+        if !self.cells.current() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "capture restarted during live cells sync",
+            ));
+        }
+        let mut out = LiveCellsSync::default();
+        let mut series_val = SeriesValue::default();
+        let count = self.cells.named();
+        for slot in 0..count {
+            let (seq, ended, origin_plus_one) = self.cells.slot_stamp(slot);
+            if self.cells.is_series_slot(slot) {
+                if seq == 0 || (seq & 1 == 0 && self.last_state.get(&slot) == Some(&(seq, false, None))) {
+                    continue;
+                }
+                if !self.cells.read_series(slot, &mut series_val) {
+                    continue;
+                }
+                if self.last_state.get(&slot) == Some(&(series_val.seq, false, None)) {
+                    continue;
+                }
+                self.last_state.insert(slot, (series_val.seq, false, None));
+                if series_val.flags & NOT_INTEGER != 0 {
+                    // Exact non-integer series rationals live in `<ring>.changes`, not SHM `Cells`.
+                    self.revisions.remove(&slot);
+                    self.diffs.remove(&slot);
+                    continue;
+                }
+                let Ok(identity) = series_identity(&mut self.series_ids, &mut self.cells, self.run, slot) else {
+                    continue;
+                };
+                out.changed = true;
+                out.last_receipt = out.last_receipt.max(Some(series_val.receipt));
+                out.last_ns = out.last_ns.max(series_val.monotonic_ns);
+                let witness = CellWitness {
+                    slot,
+                    stream_id: series_val.stream_id,
+                    epoch: None,
+                    identity,
+                    sequence: series_val.seq,
+                    receipt: series_val.receipt,
+                    monotonic_ns: series_val.monotonic_ns,
+                    digest: series_digest(&series_val),
+                };
+                self.diffs.insert(
+                    slot,
+                    LiveCellDiff {
+                        witness: witness.clone(),
+                        is_series: true,
+                        masked: false,
+                        ended: false,
+                    },
+                );
+                out.reads.push(witness);
+                let made = Made {
+                    receipt: series_val.receipt,
+                    stream_id: series_val.stream_id,
+                    wall_ns: series_val.wall_ns,
+                    monotonic_ns: series_val.monotonic_ns,
+                };
+                self.revisions.insert(slot, (series_val.seq, made));
+                let Some(quantity) = crate::book_cells::series_quantity(
+                    series_val.value,
+                    series_val.scale,
+                    series_val.flags,
+                ) else {
+                    continue;
+                };
+                let (name, unit) = match self.series_names.entry(slot) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let Some(name) = self.cells.series_name(slot) else { continue };
+                        let Some(unit_bytes) = self.cells.series_unit(slot) else { continue };
+                        let Ok(unit) = view::encoding::decode_all::<UnitSpec>(unit_bytes) else {
+                            continue;
+                        };
+                        entry.insert((Arc::new(name), Arc::new(unit)))
+                    }
+                };
+                let Ok(stream_label) = String::from_utf8(name.label.clone()) else { continue };
+                let valid_at = (series_val.flags & NO_VALID_TIME == 0).then(|| {
+                    exact::instant::UtcInstant::on(
+                        exact::name::Clock::of(Scoped::of(b"published", &name.party.1)),
+                        exact::num::Int::of(
+                            exact::num::Sign::Pos,
+                            exact::num::Mag::from_u64(series_val.valid_ns),
+                        ),
+                        exact::instant::Precision::of(exact::num::PosMag::one()),
+                    )
+                });
+                let key = (name.party.clone(), name.quantity.clone(), stream_label.clone());
+                market.tick(
+                    key,
+                    view::StreamTickState {
+                        party: exact::name::Party::of(Scoped::of(&name.party.0, &name.party.1)),
+                        quantity: exact::name::Quantity::of(Scoped::of(
+                            &name.quantity.0,
+                            &name.quantity.1,
+                        )),
+                        stream_label,
+                        value: quantity,
+                        unit: (**unit).clone(),
+                        valid_at,
+                        stamp: view::Stamp {
+                            wall_ns: series_val.wall_ns,
+                            monotonic_ns: series_val.monotonic_ns,
+                        },
+                        cut: series_val.receipt,
+                    },
+                );
+                out.series_applied += 1;
+                continue;
+            }
+            if origin_plus_one == 0 {
+                // Origin maintenance/epoch slot: interned strictly before any book slot of this origin.
+                if let Some((oseq, epoch, halted)) = self.cells.read_origin(slot) {
+                    let changed_origin = match self.origin_states.get(&slot) {
+                        Some(&(prev_seq, prev_epoch, prev_halted, _)) => {
+                            prev_seq != oseq || prev_epoch != epoch || prev_halted != halted
+                        }
+                        None => oseq != 0,
+                    };
+                    if changed_origin {
+                        let origin_name = match self.origin_states.get(&slot) {
+                            Some((_, _, _, existing)) => Arc::clone(existing),
+                            None => match self.cells.book_name(slot) {
+                                Some(name) if name.is_origin() => Arc::from(name.origin),
+                                _ => continue,
+                            },
+                        };
+                        if halted {
+                            market.retire_origin(&origin_name);
+                        }
+                        self.origin_states.insert(slot, (oseq, epoch, halted, origin_name));
+                        out.changed = true;
+                    }
+                }
+                continue;
+            }
+            let origin_slot = origin_plus_one - 1;
+            let oseq = self.origin_states.get(&origin_slot).map(|&(s, _, _, _)| s);
+            if seq == 0 {
+                if ended && self.last_state.get(&slot) != Some(&(0, true, oseq)) {
+                    self.last_state.insert(slot, (0, true, oseq));
+                    if let Some((_, listing)) = self.named(slot) {
+                        market.retire_ended_listing(&listing);
+                        self.revisions.remove(&slot);
+                        self.diffs.remove(&slot);
+                        out.changed = true;
+                    }
+                }
+                continue;
+            }
+            if seq & 1 == 0 && self.last_state.get(&slot) == Some(&(seq, ended, oseq)) {
+                continue;
+            }
+            let Some((origin, listing)) = self.named(slot) else {
+                continue;
+            };
+            if !self.cells.read(slot, &mut self.read) {
+                continue;
+            }
+            let state = (self.read.seq, ended, oseq);
+            if self.last_state.get(&slot) == Some(&state) {
+                continue;
+            }
+            self.last_state.insert(slot, state);
+            out.changed = true;
+            out.last_receipt = out.last_receipt.max(Some(self.read.receipt));
+            out.last_ns = out.last_ns.max(self.read.monotonic_ns);
+            let masked = ended || (self.read.flags & tape::shm::cells::NO_BOOK != 0);
+            let witness = CellWitness {
+                slot,
+                stream_id: self.read.stream_id,
+                epoch: Some(self.read.epoch),
+                identity: book_identity(&mut self.book_ids, self.run, slot, &origin, &listing),
+                sequence: self.read.seq,
+                receipt: self.read.receipt,
+                monotonic_ns: self.read.monotonic_ns,
+                digest: book_digest(&self.read, &mut self.ladders),
+            };
+            self.diffs.insert(
+                slot,
+                LiveCellDiff {
+                    witness: witness.clone(),
+                    is_series: false,
+                    masked,
+                    ended,
+                },
+            );
+            out.reads.push(witness);
+            if ended {
+                self.revisions.remove(&slot);
+                market.retire_ended_listing(&listing);
+                continue;
+            }
+            if market.is_retired(&listing) {
+                self.revisions.remove(&slot);
+                continue;
+            }
+            if let Some(old) = market.book(&origin, &listing) {
+                if old.stream_id != self.read.stream_id {
+                    market.retire_subscription(
+                        &origin,
+                        old.stream_id,
+                        &listing,
+                        BookExtent::Full,
+                        self.read.epoch,
+                    );
+                }
+            }
+            match crate::liquidity::apply_cell(market, &origin, &listing, &self.read) {
+                Ok(()) => {
+                    let made = Made {
+                        receipt: self.read.receipt,
+                        stream_id: self.read.stream_id,
+                        wall_ns: self.read.wall_ns,
+                        monotonic_ns: self.read.monotonic_ns,
+                    };
+                    self.revisions.insert(slot, (self.read.seq, made));
+                    out.books_applied += 1;
+                }
+                Err(_) => {
+                    self.revisions.remove(&slot);
+                    market.retire_subscription(
+                        &origin,
+                        self.read.stream_id,
+                        &listing,
+                        BookExtent::Full,
+                        self.read.epoch,
+                    );
+                }
+            }
+        }
+        if !self.cells.current() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "capture restarted during live cells sync",
+            ));
+        }
+        Ok(out)
     }
 }
 
@@ -1640,6 +2315,127 @@ mod tests {
         for kind in ['d', 'n', 'l'] {
             let _ = std::fs::remove_file(format!("{}.{kind}0", ring.with_extension("cells").display()));
         }
+    }
+
+    #[test]
+    fn overlay_bounded_slices_bursts_and_live_cells_reader_syncs_directly_without_changes_ring() {
+        use tape::shm::changes::{Images, Level};
+        let dir = std::env::temp_dir().join(format!(
+            "semarb-bounded-live-cells-{}-{}",
+            std::process::id(),
+            tape::clock::now().monotonic_ns
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ring = dir.join("pub.ring");
+        let cells = Cells::with_change_capacity(&ring.with_extension("cells"), 9, 128).unwrap();
+        let changes = cells.changes();
+        let a = Agreement::of(Scoped::of(b"kalshi/market", b"BOUNDED-A"));
+        let b = Agreement::of(Scoped::of(b"kalshi/market", b"BOUNDED-B"));
+        let slot_a = cells.slot("kalshi", a.id().registry(), a.id().code()).unwrap();
+        let slot_b = cells.slot("kalshi", b.id().registry(), b.id().code()).unwrap();
+
+        let make_made = |receipt: u64| Made {
+            receipt,
+            stream_id: 1,
+            wall_ns: receipt * 1_000_000,
+            monotonic_ns: receipt * 1_000_000,
+        };
+
+        // Publish 4 separate book updates into the changes ring (simulating a burst).
+        for r in 1..=4u64 {
+            let slot = if r % 2 == 1 { slot_a } else { slot_b };
+            let bid = 40 + i64::try_from(r).unwrap();
+            let ask = 50 + i64::try_from(r).unwrap();
+            let bids = [(bid, 10)];
+            let asks = [(ask, 10)];
+            let cb = CellBook {
+                book_sequence: r,
+                receipt: r,
+                epoch: 0,
+                wall_ns: r * 1_000_000,
+                monotonic_ns: r * 1_000_000,
+                stream_id: 1,
+                bid_scales: (2, 0),
+                ask_scales: (2, 0),
+                flags: 0,
+                bids: &bids,
+                asks: &asks,
+            };
+            let seq = cells.write(slot, &cb).unwrap();
+            let top = Top {
+                epoch: 0,
+                held: true,
+                bid: Some(Level { price: bid, quantity: 10, price_scale: 2, quantity_scale: 0 }),
+                ask: Some(Level { price: ask, quantity: 10, price_scale: 2, quantity_scale: 0 }),
+            };
+            let mut images = Images::default();
+            images.push(0, slot, seq, &cb);
+            changes
+                .publish_images(make_made(r), &[Change::Book { slot, cell_seq: seq, top }], &mut images)
+                .unwrap();
+        }
+
+        // 1. LiveCellsReader syncs BOTH live books directly from SHM Cells without ever touching
+        //    the changes ring, and a second sync with no writes is a zero-work no-op.
+        let mut live_reader = LiveCellsReader::open(&ring).unwrap();
+        let mut live_market = view::Market::default();
+        let first = live_reader.sync(&mut live_market).unwrap();
+        assert!(first.changed);
+        assert_eq!(first.books_applied, 2);
+        assert_eq!(first.reads.len(), 2);
+        assert_eq!(first.last_receipt, Some(4));
+        let quiet = live_reader.sync(&mut live_market).unwrap();
+        assert!(!quiet.changed && quiet.reads.is_empty());
+
+        // 2. Bounded overlay slices the 4-run burst at 2 entries/slice (`has_more == true` then `false`),
+        //    converging to the exact same final books as unbounded overlay.
+        let mut bounded = Markets::open_oldest(&ring).unwrap();
+        let mut bounded_market = view::Market::default();
+        let s1 = bounded
+            .overlay_bounded(&mut bounded_market, 2, std::time::Duration::from_secs(60), |_| {})
+            .unwrap();
+        assert!(s1.has_more, "first bounded slice must leave remaining burst entries");
+        assert_eq!(s1.runs.len(), 2);
+        let s2 = bounded
+            .overlay_bounded(&mut bounded_market, 2, std::time::Duration::from_secs(60), |_| {})
+            .unwrap();
+        assert!(!s2.has_more, "second slice drains the remaining 2 entries");
+        assert_eq!(s2.runs.len(), 2);
+        assert!(
+            live_reader.witnesses_ahead_of(&bounded.slot_witnesses()).is_empty(),
+            "once empirical drain catches up, live_cells delta must be empty"
+        );
+
+        let mut full = Markets::open_oldest(&ring).unwrap();
+        let mut full_market = view::Market::default();
+        full.overlay(&mut full_market, |_| {}).unwrap();
+        let mut b_enc = Vec::new();
+        let mut f_enc = Vec::new();
+        let mut l_enc = Vec::new();
+        bounded_market.encode(&mut b_enc);
+        full_market.encode(&mut f_enc);
+        live_market.encode(&mut l_enc);
+        assert_eq!(b_enc, f_enc, "bounded overlay must converge identically to full overlay");
+        assert_eq!(l_enc, f_enc, "direct LiveCellsReader must match exact live SHM books");
+
+        // 3. Adversarial controls: Ended mark and Origin maintenance halt must retire live books
+        //    on the very next direct SHM sync even with zero changes-ring consumption.
+        cells.end(slot_a);
+        let ended_sync = live_reader.sync(&mut live_market).unwrap();
+        assert!(ended_sync.changed);
+        assert!(live_market.book("kalshi", &a).is_none(), "ended listing must retire immediately");
+        assert!(live_market.book("kalshi", &b).is_some(), "unended sibling stays live");
+        let diffs_after_end = live_reader.witnesses_ahead_of(&bounded.slot_witnesses());
+        assert_eq!(diffs_after_end.len(), 1);
+        assert!(diffs_after_end[0].ended && diffs_after_end[0].witness.slot == slot_a);
+
+        cells.origin("kalshi", 1, true).unwrap();
+        let halted_sync = live_reader.sync(&mut live_market).unwrap();
+        assert!(halted_sync.changed);
+        assert!(live_market.book("kalshi", &b).is_none(), "origin maintenance halt must retire books");
+
+        drop(cells);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

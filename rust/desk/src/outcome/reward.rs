@@ -755,6 +755,20 @@ fn spread_tier(bid: Option<&Q>, ask: Option<&Q>, tick: &PosQ) -> Option<u8> {
 type ReserveStep = (PosQ, Option<Q>);
 pub(crate) type VenueGrid = (PosQ, Option<ReserveStep>);
 
+/// Compact resolved price-tick grids for active reward-program markets so off-thread empirical
+/// accumulators can fold market changes without borrowing or cloning `view::View`.
+#[derive(Clone, Default)]
+pub struct RewardGridSnapshot {
+    cut: u64,
+    grids: std::collections::HashMap<(String, Key), Option<VenueGrid>>,
+}
+
+impl RewardGridSnapshot {
+    pub fn cut(&self) -> u64 {
+        self.cut
+    }
+}
+
 /// Declarative per-contract reserve quantum (`balance_grid / least_fill`) when coarser than
 /// `price_tick` (e.g. Kalshi's `$0.0001 / 0.01 = $0.01` ceil-to-cent reserve step over `$0.001`
 /// sub-cent ticks, `#2869`).
@@ -2010,47 +2024,114 @@ impl Rewards {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn rescore(
+    /// Snapshot the resolved price-tick grids for every market covered by an active reward
+    /// program so an off-thread empirical accumulator can fold market changes without borrowing
+    /// or cloning `view::View`.
+    pub fn snapshot_grids(&self, view: &View, at: &UtcInstant) -> RewardGridSnapshot {
+        let mut origins: BTreeSet<String> = view
+            .venue_terms()
+            .values()
+            .map(|t| t.origin.clone())
+            .collect();
+        origins.extend(view.origin_states().into_keys());
+        let mut grids = std::collections::HashMap::new();
+        for market in self.of_market.keys() {
+            let listing = exact::name::Agreement::of(exact::name::Scoped::of(&market.0, &market.1));
+            for origin in &origins {
+                if !view::Listing::registry_belongs_to(&market.0, origin) {
+                    continue;
+                }
+                let cache_key = (origin.clone(), market.clone());
+                grids
+                    .entry(cache_key)
+                    .or_insert_with(|| Self::venue_grid(view, origin, &listing, at));
+            }
+        }
+        RewardGridSnapshot {
+            cut: view.cut_u64(),
+            grids,
+        }
+    }
+
+    /// Fold one market change using a pre-resolved [`RewardGridSnapshot`] (used by the async
+    /// background empirical accumulator thread with zero `View` lock or clone).
+    pub fn market_change_with_grids(
         &mut self,
-        view: &View,
+        grids: &RewardGridSnapshot,
+        change: &intake::markets::Observed<'_>,
+    ) {
+        use intake::markets::Observed;
+        match change {
+            Observed::Book { origin, listing, top, made, depth, .. } => {
+                if self.of_market.is_empty() {
+                    return;
+                }
+                let key = scoped_key(listing.id());
+                if !self.of_market.contains_key(&key) {
+                    return;
+                }
+                if !top.held || depth.stream_id != made.stream_id {
+                    self.withdraw(origin, &key);
+                    return;
+                }
+                if !self.can_score(origin, made.monotonic_ns) {
+                    return;
+                }
+                let utc = view::terms::utc_from_wall_ns(made.wall_ns);
+                let resolved_grid = grids
+                    .grids
+                    .get(&(origin.to_string(), key.clone()))
+                    .and_then(Clone::clone);
+                self.rescore_grid(
+                    resolved_grid,
+                    origin,
+                    &key,
+                    |program| {
+                        let side = |levels: &[(i64, i64)], (p, q)| {
+                            walk_levels(program, levels.iter().map(|&(price, qty)| BookLevel {
+                                price: view::q_at(price, p),
+                                qty: view::q_at(qty, q),
+                            }))
+                        };
+                        (side(&depth.bids, depth.bid_scales), side(&depth.asks, depth.ask_scales))
+                    },
+                    made.monotonic_ns,
+                    &utc,
+                );
+            }
+            Observed::Print { origin, listing, print, made } => self.print(
+                origin,
+                &scoped_key(listing.id()),
+                &print.price,
+                &print.quantity,
+                made.monotonic_ns,
+            ),
+            Observed::Ended { origin, listing, .. } | Observed::Lifecycle { origin, listing, .. } => {
+                self.withdraw(origin, &scoped_key(listing.id()))
+            }
+            Observed::Origin { origin, halted, .. } => {
+                if *halted {
+                    self.first_print_ns.remove(origin);
+                    for seats in self.open.values_mut() {
+                        seats.retain(|(venue, _), _| venue != origin);
+                    }
+                }
+            }
+            Observed::Series(_) => {}
+            Observed::Discontinuity { .. } => self.interrupt(),
+        }
+    }
+
+    fn rescore_grid(
+        &mut self,
+        resolved_grid: Option<VenueGrid>,
         origin: &str,
         market: &Key,
-        listing: &exact::name::Agreement,
         walks: impl Fn(&Program) -> (Walk, Walk),
         now_ns: u64,
         at: &UtcInstant,
     ) {
         let now = &at.ticks_ns().to_q();
-        let cut = view.cut_u64();
-        if self.grid_cache_cut != cut {
-            self.grid_cache.clear();
-            self.grid_time_bounded.clear();
-            self.grid_cache_cut = cut;
-        }
-        let time_bounded = match self.grid_time_bounded.get(origin) {
-            Some(&bounded) => bounded,
-            None => {
-                let bounded = view
-                    .structural_venue_terms_for(origin)
-                    .any(|t| t.effective_from.is_some() || t.effective_until.is_some());
-                self.grid_time_bounded.insert(origin.to_owned(), bounded);
-                bounded
-            }
-        };
-        let resolved_grid = if time_bounded {
-            Self::venue_grid(view, origin, listing, at)
-        } else {
-            let cache_key = (origin.to_owned(), market.clone());
-            match self.grid_cache.get(&cache_key) {
-                Some(cached) => cached.clone(),
-                None => {
-                    let computed = Self::venue_grid(view, origin, listing, at);
-                    self.grid_cache.insert(cache_key, computed.clone());
-                    computed
-                }
-            }
-        };
         let Some((tick, _)) = resolved_grid else {
             self.refused.insert(
                 market.clone(),
@@ -2087,6 +2168,49 @@ impl Rewards {
                 end.sub(&start),
             );
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rescore(
+        &mut self,
+        view: &View,
+        origin: &str,
+        market: &Key,
+        listing: &exact::name::Agreement,
+        walks: impl Fn(&Program) -> (Walk, Walk),
+        now_ns: u64,
+        at: &UtcInstant,
+    ) {
+        let cut = view.cut_u64();
+        if self.grid_cache_cut != cut {
+            self.grid_cache.clear();
+            self.grid_time_bounded.clear();
+            self.grid_cache_cut = cut;
+        }
+        let time_bounded = match self.grid_time_bounded.get(origin) {
+            Some(&bounded) => bounded,
+            None => {
+                let bounded = view
+                    .structural_venue_terms_for(origin)
+                    .any(|t| t.effective_from.is_some() || t.effective_until.is_some());
+                self.grid_time_bounded.insert(origin.to_owned(), bounded);
+                bounded
+            }
+        };
+        let resolved_grid = if time_bounded {
+            Self::venue_grid(view, origin, listing, at)
+        } else {
+            let cache_key = (origin.to_owned(), market.clone());
+            match self.grid_cache.get(&cache_key) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let computed = Self::venue_grid(view, origin, listing, at);
+                    self.grid_cache.insert(cache_key, computed.clone());
+                    computed
+                }
+            }
+        };
+        self.rescore_grid(resolved_grid, origin, market, walks, now_ns, at);
     }
 
     /// State a program under the name of its agreement.

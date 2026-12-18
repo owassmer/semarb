@@ -2,7 +2,7 @@
 //! updates. The ledger owner supplies the view at exactly the same chain.
 //! Keep these parts paired without serializing a second ledger in strategy.
 use super::{
-    format_ratio, jump, market, parse_ratio, prediction, Follower, Ledger, SeedEvidence,
+    empirical, format_ratio, jump, market, parse_ratio, prediction, Follower, Ledger, SeedEvidence,
     SeedSource, SleeveLedger, Tally,
 };
 #[cfg(test)]
@@ -30,7 +30,7 @@ mod pages;
 use pages::Writer;
 use pages::{ChannelWriter, Digest, Reader};
 
-const FORM: &str = "semarb/decision-attachment/4";
+const FORM: &str = "semarb/decision-attachment/5";
 // classified(measured_machine): minimum wall-clock spacing (30 min) between periodic background checkpoints so ext4 fsync bursts never starve hot-path pricing; shutdown/handoff always checkpoints immediately
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1800);
 // classified(measured_machine): bounded channel depth for pipelined 64 MiB checkpoint pages (<= 320 MiB peak in-flight memory)
@@ -254,6 +254,7 @@ impl Storage {
     /// off-thread `desk-checkpoint` worker without deep-cloning `view::Market`,
     /// `JointOutcomes`, or `prediction::State` (eliminating both the `+8.87 GB`
     /// checkpoint clone OOM spike and fold-thread SHA-256/`fsync` stalls).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn stream_live(
         &self,
@@ -265,8 +266,29 @@ impl Storage {
         empirical: String,
         issued: Option<IssuanceReceipt>,
     ) -> Result<JoinHandle<Result<(), String>>, String> {
+        self.stream_live_parts(
+            follower,
+            tally,
+            CheckpointSource {
+                feed,
+                market: &follower.folded().market,
+                prediction: &tally.prediction,
+                ledger,
+                full_observations,
+                empirical,
+                issued,
+            },
+        )
+    }
+
+    fn stream_live_parts(
+        &self,
+        follower: &Follower,
+        tally: &Tally,
+        parts: CheckpointSource<'_>,
+    ) -> Result<JoinHandle<Result<(), String>>, String> {
         let cut = tally.cut;
-        let retained = feed.retain()?;
+        let retained = parts.feed.retain()?;
         let policy_run = tally
             .policy_run
             .ok_or("decision checkpoint outside a policy run")?;
@@ -275,9 +297,9 @@ impl Storage {
             || follower.view().cut_u64() != cut
             || policy_run.0 >= cut
             || policy_run.1 != retained.position().0
-            || tally.prediction.next() != cut
+            || parts.prediction.next() != cut
             || tally.semantic_next > cut
-            || tally.prediction.market_cursor() != Some(retained.position())
+            || parts.prediction.market_cursor() != Some(retained.position())
         {
             return Err("unpaired receipt, market or prediction at decision checkpoint".into());
         }
@@ -298,19 +320,20 @@ impl Storage {
             policy_run,
             sleeves: tally.sleeves.clone(),
             gaps: tally.gaps.clone(),
-            opening: ledger
+            opening: parts
+                .ledger
                 .opening
                 .iter()
                 .map(|(k, q)| (k.clone(), format_ratio(q)))
                 .collect(),
-            first_ns: ledger.first_ns.as_ref().map(format_ratio),
+            first_ns: parts.ledger.first_ns.as_ref().map(format_ratio),
         };
         let shell = RootShell {
             heads,
-            identity: self.identity(full_observations),
+            identity: self.identity(parts.full_observations),
             source,
-            empirical,
-            issued,
+            empirical: parts.empirical,
+            issued: parts.issued,
             semantic_next: tally.semantic_next,
             parent_through_ns: tally.parent_through_ns,
         };
@@ -330,7 +353,7 @@ impl Storage {
             let mut market = ChannelWriter::new(&tx, StreamMsg::Market);
             {
                 let mut bytes = Vec::new();
-                follower.folded().market.encode(&mut bytes);
+                parts.market.encode(&mut bytes);
                 market.write_all(&bytes).map_err(invalid)?;
             }
             {
@@ -343,7 +366,7 @@ impl Storage {
             market.finish().map_err(invalid)?;
 
             let mut prediction = ChannelWriter::new(&tx, StreamMsg::Prediction);
-            tally.prediction.write_checkpoint(&mut prediction)?;
+            parts.prediction.write_checkpoint(&mut prediction)?;
             prediction.finish().map_err(invalid)?;
 
             tx.send(StreamMsg::Commit(Box::new(shell)))
@@ -368,13 +391,16 @@ impl Storage {
         for msg in rx {
             match msg {
                 StreamMsg::Control(bytes) => {
-                    control.push(self.store.put_staged(&bytes).map_err(invalid)?);
+                    let compressed = pages::compress_page(&bytes).map_err(invalid)?;
+                    control.push(self.store.put_staged(&compressed).map_err(invalid)?);
                 }
                 StreamMsg::Market(bytes) => {
-                    market.push(self.store.put_staged(&bytes).map_err(invalid)?);
+                    let compressed = pages::compress_page(&bytes).map_err(invalid)?;
+                    market.push(self.store.put_staged(&compressed).map_err(invalid)?);
                 }
                 StreamMsg::Prediction(bytes) => {
-                    prediction.push(self.store.put_staged(&bytes).map_err(invalid)?);
+                    let compressed = pages::compress_page(&bytes).map_err(invalid)?;
+                    prediction.push(self.store.put_staged(&compressed).map_err(invalid)?);
                 }
                 StreamMsg::Commit(shell) => {
                     let shell = *shell;
@@ -595,6 +621,16 @@ impl Storage {
     }
 }
 
+struct CheckpointSource<'a> {
+    feed: &'a market::Feed,
+    market: &'a view::Market,
+    prediction: &'a prediction::State,
+    ledger: &'a Ledger,
+    full_observations: bool,
+    empirical: String,
+    issued: Option<IssuanceReceipt>,
+}
+
 pub(super) struct Attachment {
     storage: Storage,
     writer: Option<JoinHandle<Result<(), String>>>,
@@ -638,11 +674,11 @@ impl Attachment {
         self.pending = Some((digest, issued));
     }
 
-    pub(super) fn maintain(
+    pub(super) fn maintain_empirical(
         &mut self,
         follower: &Follower,
         tally: &Tally,
-        feed: &market::Feed,
+        empirical: &empirical::Handle,
         ledger: &Ledger,
         force: bool,
     ) -> Result<(), String> {
@@ -660,15 +696,21 @@ impl Attachment {
         if due {
             if let Some((seed, issued)) = self.pending.take() {
                 let started = Instant::now();
-                let handle = self.storage.stream_live(
-                    follower,
-                    tally,
-                    feed,
-                    ledger,
-                    follower.full_observations(),
-                    seed,
-                    Some(issued),
-                )?;
+                let handle = empirical.with_checkpoint_state(|feed, emp_market, prediction| {
+                    self.storage.stream_live_parts(
+                        follower,
+                        tally,
+                        CheckpointSource {
+                            feed,
+                            market: emp_market,
+                            prediction,
+                            ledger,
+                            full_observations: follower.full_observations(),
+                            empirical: seed,
+                            issued: Some(issued),
+                        },
+                    )
+                })?;
                 eprintln!(
                     "decide checkpoint: cut={} stream_secs={:.3}",
                     tally.cut,

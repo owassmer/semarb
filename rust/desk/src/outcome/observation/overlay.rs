@@ -9,7 +9,7 @@ use exact::{
     unit::UnitSpec,
 };
 use intake::markets::{Markets, Observed, Overlaid, SeriesTick};
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
 use tape::shm::{
     cells::{SeriesValue, NO_VALID_TIME},
     changes::{Made, Top},
@@ -103,6 +103,21 @@ impl Head {
         &mut self,
         market: &mut Market,
         source: &mut Markets,
+        each: impl FnMut(Observed),
+    ) -> Result<Overlaid, String> {
+        self.overlay_bounded(market, source, usize::MAX, std::time::Duration::MAX, None, each)
+    }
+
+    /// Bounded variant of [`Self::overlay`] for the background empirical accumulator thread:
+    /// processes at most `max_entries` entries or `max_duration` wall time (yielding early at a
+    /// whole-receipt boundary if `yield_flag` is raised by the hot decision loop).
+    pub fn overlay_bounded(
+        &mut self,
+        market: &mut Market,
+        source: &mut Markets,
+        max_entries: usize,
+        max_duration: std::time::Duration,
+        yield_flag: Option<&AtomicBool>,
         mut each: impl FnMut(Observed),
     ) -> Result<Overlaid, String> {
         // Keep the preceding publication across calls. The depth snapshot in
@@ -126,21 +141,27 @@ impl Head {
             let mut inline = Some(&mut *self);
             let mut worker = None;
             let mut pending = Vec::new();
-            let overlaid = source.overlay(market, |change| {
-                if let Some(input) = ForecastChange::project(&change) {
-                    pending.push(input);
-                    if pending.len() == CHUNK {
-                        let (tx, _) = worker.get_or_insert_with(|| {
-                            let head = inline.take().expect("single forecast owner");
-                            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<ForecastChange>>(QUEUED);
-                            (tx, scope.spawn(move || head.forecasts(rx.into_iter().flatten())))
-                        });
-                        let full = std::mem::replace(&mut pending, Vec::with_capacity(CHUNK));
-                        tx.send(full).expect("forecast reader alive until sender closes");
+            let overlaid = source.overlay_bounded_with_yield(
+                market,
+                max_entries,
+                max_duration,
+                yield_flag,
+                |change| {
+                    if let Some(input) = ForecastChange::project(&change) {
+                        pending.push(input);
+                        if pending.len() == CHUNK {
+                            let (tx, _) = worker.get_or_insert_with(|| {
+                                let head = inline.take().expect("single forecast owner");
+                                let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<ForecastChange>>(QUEUED);
+                                (tx, scope.spawn(move || head.forecasts(rx.into_iter().flatten())))
+                            });
+                            let full = std::mem::replace(&mut pending, Vec::with_capacity(CHUNK));
+                            tx.send(full).expect("forecast reader alive until sender closes");
+                        }
                     }
-                }
-                each(change);
-            });
+                    each(change);
+                },
+            );
             let batch = if let Some((tx, task)) = worker {
                 if !pending.is_empty() {
                     tx.send(pending).expect("forecast reader alive until sender closes");

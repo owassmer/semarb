@@ -2,7 +2,7 @@
 //! current cut without replacing a forecast that is awaiting its label.
 use super::{allocate, f, identity, lead_id, Commitment, EProcess, Midpoint, Path, Public, Series};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use view::{Key, Stamp};
 
@@ -53,6 +53,9 @@ pub(super) struct Responses {
 #[derive(Clone, Default)]
 struct Horizon {
     fits: HashMap<usize, Fit>,
+    /// Slots permanently refuted at this horizon: their `Fit` and `Box<Scores>` are evicted
+    /// immediately rather than held in RAM and serialized across every checkpoint.
+    refuted: HashSet<usize>,
     pending: BTreeMap<i64, BTreeMap<usize, Trial>>,
     live: BTreeMap<Source, Prediction>,
     own: Option<f64>,
@@ -150,6 +153,14 @@ impl Horizon {
                 {
                     let actual = value.ln() - trial.spot.ln();
                     fit.score(trial, actual);
+                    if fit
+                        .evidence
+                        .as_ref()
+                        .is_some_and(|e| e.score.refuted || e.incremental.refuted)
+                    {
+                        self.fits.remove(&source);
+                        self.refuted.insert(source);
+                    }
                 }
             }
         }
@@ -180,6 +191,9 @@ impl Horizon {
         last: i64,
         allocate: &mut impl FnMut() -> Result<f64, String>,
     ) -> Result<(), String> {
+        if self.refuted.contains(&slot) {
+            return Ok(());
+        }
         let fit = match self.fits.entry(slot) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => e.insert(Fit {
@@ -409,14 +423,14 @@ impl Responses {
         };
         let mut changed = false;
         for (&h, state) in &mut self.horizons {
-            let Some(fit) = state.fits.remove(&slot) else {
-                continue;
-            };
-            if let Some(last) = fit.due {
-                let trials = state.pending.get_mut(&last).expect("issued horizon");
-                trials.remove(&slot).expect("pending response");
-                if trials.is_empty() {
-                    state.pending.remove(&last);
+            state.refuted.remove(&slot);
+            if let Some(fit) = state.fits.remove(&slot) {
+                if let Some(last) = fit.due {
+                    let trials = state.pending.get_mut(&last).expect("issued horizon");
+                    trials.remove(&slot).expect("pending response");
+                    if trials.is_empty() {
+                        state.pending.remove(&last);
+                    }
                 }
             }
             if state.live.remove(source).is_some() {
@@ -700,25 +714,50 @@ impl Store for Source {
 }
 
 // Preserve the original horizon and source ordering, independent of
-// discovery order. Attachment reconstructs both derived indexes.
+// discovery order. Encode the sorted `Source` table ONCE per `Responses`
+// instead of repeating every source string across every horizon, and store
+// permanently refuted slots as 4-byte dense IDs without dead `Fit`/`Scores`.
 impl Store for Responses {
     fn save(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
-        let mut slots: Vec<_> = self.slots.iter().collect();
+        let mut referenced: HashSet<usize> = HashSet::new();
+        for state in self.horizons.values() {
+            referenced.extend(state.fits.keys().copied());
+            referenced.extend(state.refuted.iter().copied());
+        }
+        let mut slots: Vec<(&Source, usize)> = self
+            .slots
+            .iter()
+            .filter_map(|(source, &slot)| referenced.contains(&slot).then_some((source.as_ref(), slot)))
+            .collect();
         slots.sort_unstable_by_key(|(source, _)| *source);
+        let mut dense_of: HashMap<usize, u32> = HashMap::with_capacity(slots.len());
+        slots.len().save(out)?;
+        for (idx, &(source, slot)) in slots.iter().enumerate() {
+            let dense_id = u32::try_from(idx).map_err(|_| malformed())?;
+            dense_of.insert(slot, dense_id);
+            source.save(out)?;
+        }
         self.horizons.len().save(out)?;
         for (h, state) in &self.horizons {
             h.save(out)?;
             state.fits.len().save(out)?;
-            for &(source, slot) in &slots {
-                let Some(fit) = state.fits.get(slot) else {
+            for &(_, slot) in &slots {
+                let Some(fit) = state.fits.get(&slot) else {
                     continue;
                 };
-                source.save(out)?;
+                dense_of[&slot].save(out)?;
                 fit.save(out)?;
                 if let Some(last) = fit.due {
-                    state.pending[&last][slot].save(out)?;
+                    state.pending[&last][&slot].save(out)?;
                 }
             }
+            let mut refuted_ids: Vec<u32> = state
+                .refuted
+                .iter()
+                .filter_map(|slot| dense_of.get(slot).copied())
+                .collect();
+            refuted_ids.sort_unstable();
+            refuted_ids.save(out)?;
             state.live.save(out)?;
             state.own.save(out)?;
         }
@@ -727,6 +766,12 @@ impl Store for Responses {
     }
     fn load(input: &mut impl std::io::Read) -> std::io::Result<Self> {
         let mut responses = Self::default();
+        let source_count = usize::load(input)?;
+        let mut slot_of_dense: Vec<usize> = Vec::with_capacity(source_count);
+        for _ in 0..source_count {
+            let source = Source::load(input)?;
+            slot_of_dense.push(responses.slot(&source));
+        }
         for _ in 0..usize::load(input)? {
             let h = i64::load(input)?;
             if responses
@@ -738,7 +783,8 @@ impl Store for Responses {
             }
             let mut state = Horizon::default();
             for _ in 0..usize::load(input)? {
-                let slot = responses.slot(&Source::load(input)?);
+                let dense_id = usize::try_from(u32::load(input)?).map_err(|_| malformed())?;
+                let &slot = slot_of_dense.get(dense_id).ok_or_else(malformed)?;
                 let fit = Fit::load(input)?;
                 if let Some(last) = fit.due {
                     state
@@ -748,6 +794,13 @@ impl Store for Responses {
                         .insert(slot, Trial::load(input)?);
                 }
                 if state.fits.insert(slot, fit).is_some() {
+                    return Err(malformed());
+                }
+            }
+            for raw_id in Vec::<u32>::load(input)? {
+                let dense_id = usize::try_from(raw_id).map_err(|_| malformed())?;
+                let &slot = slot_of_dense.get(dense_id).ok_or_else(malformed)?;
+                if state.fits.contains_key(&slot) || !state.refuted.insert(slot) {
                     return Err(malformed());
                 }
             }
@@ -930,5 +983,71 @@ mod tests {
             digest.finalize()
         };
         assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn refuted_fits_evict_scores_and_compact_table_preserves_roundtrip_parity() {
+        let mut state = Responses::default();
+        let src_refuted = Source::Book(
+            "kalshi".into(),
+            (b"kalshi/market".to_vec(), b"REFUTED-BOOK-LONG-NAME".to_vec()),
+        );
+        let src_live = Source::Book(
+            "kalshi".into(),
+            (b"kalshi/market".to_vec(), b"LIVE-BOOK-LONG-NAME".to_vec()),
+        );
+        let s_ref = state.slot(&src_refuted);
+        let s_live = state.slot(&src_live);
+        for &h in &[1i64, 2, 4, 8, 16, 32] {
+            let horizon = state.horizons.entry(h).or_default();
+            horizon.refuted.insert(s_ref);
+            horizon.fits.insert(
+                s_live,
+                Fit {
+                    due: None,
+                    alpha: 0.01,
+                    xx: 1.0,
+                    xy: 0.5,
+                    evidence: None,
+                },
+            );
+        }
+        let mut bytes = Vec::new();
+        state.save(&mut bytes).unwrap();
+        let restored = Responses::load(&mut bytes.as_slice()).unwrap();
+        let mut again = Vec::new();
+        restored.save(&mut again).unwrap();
+        assert_eq!(bytes, again, "compact Responses table must round-trip byte-identically");
+        let r_ref = restored.slots[&src_refuted];
+        for h in [1i64, 2, 4, 8, 16, 32] {
+            let hz = &restored.horizons[&h];
+            assert!(hz.refuted.contains(&r_ref));
+            assert!(!hz.fits.contains_key(&r_ref));
+        }
+        // Attempting to issue on a refuted slot must stay a no-op and never re-allocate a Fit.
+        let mut check = restored;
+        let anchor = Anchor {
+            cut: 10,
+            stamp: Stamp { wall_ns: 10_000_000_000, monotonic_ns: 10 },
+            at_ms: 10_000,
+            spot: 100.0,
+        };
+        check
+            .horizons
+            .get_mut(&1)
+            .unwrap()
+            .issue((r_ref, &src_refuted), anchor.point(), 0.05, anchor, 12_000, &mut || Ok(0.01))
+            .unwrap();
+        assert!(!check.horizons[&1].fits.contains_key(&r_ref));
+        assert!(check.horizons[&1].refuted.contains(&r_ref));
+        // Retiring removes from both fits and refuted cleanly.
+        let series = Series {
+            publisher: (b"kalshi".to_vec(), b"cfbenchmarks_value".to_vec()),
+            id: b"BRTI".to_vec(),
+        };
+        let mut commitment = Commitment::default();
+        check.retire(&series, &src_refuted, &mut commitment);
+        assert!(!check.slots.contains_key(&src_refuted));
+        assert!(check.horizons.values().all(|hz| !hz.refuted.contains(&r_ref)));
     }
 }

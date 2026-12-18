@@ -1,12 +1,17 @@
 //! Custody and the sockets publish independently. The ledger chain names
 //! one prefix. Each market input keeps its own publication and both clocks.
-use super::{hex, Tally};
+use super::{hex, prediction, Tally};
 use intake::{
     bus::join::Follower,
-    markets::{MarketCursor, Markets, Observed},
+    markets::{LiveCellDiff, MarketCursor, Markets, Observed},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{atomic::AtomicBool, Arc},
+    time::Duration,
+};
 use tape::shm::changes::Made;
 use view::{scoped_key, Stamp};
 
@@ -75,6 +80,91 @@ fn commit_reads(reads: &[intake::markets::CellWitness]) -> (Vec<Coordinate>, Str
     (coordinates, hex(&hash.finalize()))
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// One live SHM cell read ahead of the background empirical fold's `<ring>.changes` cursor.
+/// Carries its deterministic 32-byte descriptor hash (`identity`) so cold replay resolves the
+/// exact book or series independent of physical slot numbering.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub(super) struct LiveCellEntry {
+    pub slot: u32,
+    pub receipt: u64,
+    pub stream_id: u64,
+    pub identity: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_series: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub masked: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ended: bool,
+}
+
+/// Decision-boundary commitment to live SHM `Cells` synced directly by the hot decision loop
+/// ahead of `schedule`'s `<ring>.changes` cursor (`None` when empirical drain is caught up).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub(super) struct LiveCellsRead {
+    pub entries: Vec<LiveCellEntry>,
+    pub read_digest: String,
+    pub last_ns: u64,
+}
+
+pub(super) fn commit_live_cells(diffs: &[LiveCellDiff]) -> Option<LiveCellsRead> {
+    if diffs.is_empty() {
+        return None;
+    }
+    let witnesses: Vec<_> = diffs.iter().map(|d| d.witness.clone()).collect();
+    let (_, read_digest) = commit_reads(&witnesses);
+    let mut last_ns = 0u64;
+    let mut entries = Vec::with_capacity(diffs.len());
+    for diff in diffs {
+        last_ns = last_ns.max(diff.witness.monotonic_ns);
+        entries.push(LiveCellEntry {
+            slot: diff.witness.slot,
+            receipt: diff.witness.receipt,
+            stream_id: diff.witness.stream_id,
+            identity: hex(&diff.witness.identity),
+            is_series: diff.is_series,
+            masked: diff.masked,
+            ended: diff.ended,
+        });
+    }
+    Some(LiveCellsRead {
+        entries,
+        read_digest,
+        last_ns,
+    })
+}
+
+pub(super) fn verify_live_cells(
+    witnesses: &[intake::markets::CellWitness],
+    cited: &LiveCellsRead,
+) -> Result<(), String> {
+    if witnesses.len() != cited.entries.len() {
+        return Err(format!(
+            "live cells count differs: replayed {}, cited {}",
+            witnesses.len(),
+            cited.entries.len()
+        ));
+    }
+    let (_, digest) = commit_reads(witnesses);
+    if digest != cited.read_digest {
+        return Err("live cells read digest mismatch".into());
+    }
+    let mut last_ns = 0u64;
+    for witness in witnesses {
+        last_ns = last_ns.max(witness.monotonic_ns);
+    }
+    if last_ns != cited.last_ns {
+        return Err(format!(
+            "live cells monotonic stamp differs: replayed {last_ns}, cited {}",
+            cited.last_ns
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Read {
     run: u64,
@@ -87,6 +177,8 @@ pub(super) struct Read {
     #[serde(with = "schedule")]
     pub schedule: Vec<Arc<Drain>>,
     gaps: Vec<(u64, u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_cells: Option<LiveCellsRead>,
 }
 
 impl Read {
@@ -179,16 +271,21 @@ pub(super) struct ReplaySlots {
 }
 
 impl ReplaySlots {
+    pub(super) fn align_slot(&mut self, local: u32, recorded: u32) -> Result<(), String> {
+        if *self.recorded.entry(recorded).or_insert(local) != local
+            || *self.local.entry(local).or_insert(recorded) != recorded
+        {
+            return Err("inconsistent market cell mapping".into());
+        }
+        Ok(())
+    }
+
     fn align(&mut self, actual: &mut [Arc<Drain>], cited: &[Arc<Drain>]) -> Result<(), String> {
         for (drain, expected) in actual.iter_mut().zip(cited) {
             drain.verify_images(expected)?;
             let drain = Arc::make_mut(drain);
             for (Coordinate(local, ..), Coordinate(recorded, ..)) in drain.reads.iter_mut().zip(&expected.reads) {
-                if *self.recorded.entry(*recorded).or_insert(*local) != *local
-                    || *self.local.entry(*local).or_insert(*recorded) != *recorded
-                {
-                    return Err("inconsistent market cell mapping".into());
-                }
+                self.align_slot(*local, *recorded)?;
                 *local = *recorded;
             }
         }
@@ -206,6 +303,13 @@ impl Drain {
         }
         Ok(())
     }
+}
+
+/// Preemption and slice budget for the background empirical accumulator thread.
+pub(super) struct DrainBudget<'a> {
+    pub max_entries: usize,
+    pub max_duration: Duration,
+    pub yield_flag: Option<&'a AtomicBool>,
 }
 
 impl Feed {
@@ -256,6 +360,91 @@ impl Feed {
             last_ns: 0,
             gaps: Vec::new(),
         }
+    }
+
+    /// Bounded slow-path empirical drain executed on the dedicated background `empirical` thread:
+    /// advances `market` + `prediction::{obs, fills, rewards}` across at most `budget.max_entries`
+    /// entries or `budget.max_duration` wall time (yielding early at the next whole-receipt
+    /// boundary if `budget.yield_flag` is raised), returning `(changed, reread, has_more)`.
+    pub(super) fn drain_bounded(
+        &mut self,
+        market: &mut view::Market,
+        grids: &desk::outcome::reward::RewardGridSnapshot,
+        prediction: &mut prediction::State,
+        cut: u64,
+        budget: DrainBudget<'_>,
+    ) -> Result<(bool, bool, bool), String> {
+        let previous_gaps = self.gaps.len();
+        let mut latest = self.latest;
+        let mut last_ns = self.last_ns;
+        let mut record = |made: Made| {
+            latest = latest.max(Some(made.receipt));
+            last_ns = last_ns.max(made.monotonic_ns);
+        };
+        let overlaid = prediction.obs.overlay_bounded(
+            market,
+            &mut self.source,
+            budget.max_entries,
+            budget.max_duration,
+            budget.yield_flag,
+            |change| {
+                prediction.fills.market_change(&change);
+                prediction.rewards.market_change_with_grids(grids, &change);
+                match change {
+                    Observed::Book { made, .. } => record(made),
+                    Observed::Print {
+                        origin,
+                        listing,
+                        print,
+                        made,
+                    } => {
+                        record(made);
+                        prediction.fills.start_flow(made.monotonic_ns);
+                        prediction.fills.print(
+                            &origin,
+                            scoped_key(listing.id()),
+                            print.side,
+                            &print.price,
+                            &print.quantity,
+                        );
+                    }
+                    Observed::Series(tick) => record(tick.made),
+                    Observed::Origin { made, .. }
+                    | Observed::Ended { made, .. }
+                    | Observed::Lifecycle { made, .. } => record(made),
+                    Observed::Discontinuity { run, from, to } => {
+                        if from < to {
+                            self.gaps.push((run, from, to));
+                        }
+                    }
+                }
+            },
+        )?;
+        if self.source.run() != self.run {
+            return Err("market run differs from exact follower".into());
+        }
+        self.latest = latest;
+        self.last_ns = last_ns;
+        let end = self.source.position();
+        let runs = overlaid.runs;
+        let changed = overlaid.reread || !runs.is_empty() || previous_gaps != self.gaps.len();
+        if changed {
+            for witness in &overlaid.reads {
+                self.last_ns = self.last_ns.max(witness.monotonic_ns);
+            }
+            let (reads, read_digest) = commit_reads(&overlaid.reads);
+            prediction.market(self.run, end)?;
+            self.schedule.push(Arc::new(Drain {
+                cut,
+                end,
+                runs,
+                reads,
+                read_digest,
+                change_digest: overlaid.change_digest.map(|digest| hex(&digest)),
+                depth_pages: overlaid.depth_pages,
+            }));
+        }
+        Ok((changed, overlaid.reread, overlaid.has_more))
     }
 
     pub(super) fn drain(
@@ -336,9 +525,35 @@ impl Feed {
         Ok(changed)
     }
 
-    /// Seal the overlay just observed at its completion clock. A second
-    /// drain here would move the boundary while the decision is being
-    /// assembled and can make a burst outlive every executable quote.
+    pub(super) fn seal_read(
+        &mut self,
+        obs_digest: &[u8; 32],
+        wall_ns: u64,
+        monotonic_ns: u64,
+        live_cells: Option<LiveCellsRead>,
+    ) -> Result<Read, String> {
+        if self.last_ns > monotonic_ns
+            || live_cells.as_ref().is_some_and(|live| live.last_ns > monotonic_ns)
+        {
+            return Err("market evidence is in the future".into());
+        }
+        let end = self.source.position();
+        self.pending = Some((end, self.schedule.len(), self.gaps.len()));
+        Ok(Read {
+            schedule: self.schedule.clone(),
+            run: self.run,
+            begin: self.begin,
+            end,
+            wall_ns,
+            monotonic_ns,
+            observations: hex(obs_digest),
+            last_receipt: self.latest,
+            gaps: self.gaps.clone(),
+            live_cells,
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn read_drained(
         &mut self,
         tally: &Tally,
@@ -363,6 +578,7 @@ impl Feed {
             observations: hex(&tally.prediction.obs.digest()),
             last_receipt: self.latest,
             gaps: self.gaps.clone(),
+            live_cells: None,
         }
     }
 
@@ -380,11 +596,25 @@ impl Feed {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn verify(&mut self, tally: &Tally, cited: &Read, slots: &mut ReplaySlots) -> Result<(), String> {
-        if self.last_ns > cited.monotonic_ns {
+        self.verify_with_live(tally, cited, slots, None)
+    }
+
+    pub(super) fn verify_with_live(
+        &mut self,
+        tally: &Tally,
+        cited: &Read,
+        slots: &mut ReplaySlots,
+        verified_live: Option<LiveCellsRead>,
+    ) -> Result<(), String> {
+        if self.last_ns > cited.monotonic_ns
+            || verified_live.as_ref().is_some_and(|live| live.last_ns > cited.monotonic_ns)
+        {
             return Err("market evidence is in the future".into());
         }
         let mut actual = self.finish(tally, cited.wall_ns, cited.monotonic_ns);
+        actual.live_cells = verified_live;
         slots.align(&mut actual.schedule, &cited.schedule)?;
         if actual != *cited {
             return Err(format!(

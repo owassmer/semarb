@@ -2,7 +2,10 @@
 //! which the reader copied slots. Decode in publication order, pin each
 //! cited cell while it is current, and deliver only the recorded prefix.
 use super::{market, BTreeMap, BTreeSet, Change, Publication, Split, VecDeque};
-use tape::shm::cells::{CellRead, CellsReader};
+use tape::shm::{
+    cells::{CellRead, CellsReader, SeriesValue},
+    changes::{Made, Value as ChangeValue},
+};
 
 #[path = "series.rs"]
 mod series;
@@ -20,6 +23,8 @@ pub(super) struct Witnesses {
     attached: bool,
     wanted: BTreeMap<Key, usize>,
     held: BTreeMap<Key, BTreeMap<u32, CellRead>>,
+    wanted_series: BTreeMap<Key, usize>,
+    held_series: BTreeMap<Key, BTreeMap<u32, SeriesValue>>,
     local: BTreeMap<u32, u32>,
     recorded: BTreeMap<u32, u32>,
 }
@@ -39,6 +44,17 @@ impl Witnesses {
         }
     }
 
+    pub(super) fn plan_live(&mut self, live: &market::LiveCellsRead) {
+        for entry in &live.entries {
+            let key = (entry.receipt, entry.stream_id);
+            if entry.is_series {
+                *self.wanted_series.entry(key).or_default() += 1;
+            } else {
+                *self.wanted.entry(key).or_default() += 1;
+            }
+        }
+    }
+
     pub(super) fn reset(&mut self) -> Result<(), String> {
         if !self.staged.is_empty() {
             return Err("undelivered market publication at writer boundary".into());
@@ -48,6 +64,7 @@ impl Witnesses {
         self.local.clear();
         self.recorded.clear();
         self.held.clear();
+        self.held_series.clear();
         Ok(())
     }
 
@@ -63,6 +80,69 @@ impl Witnesses {
             self.held.entry(key).or_default().insert(slot, pinned);
         }
         Ok(())
+    }
+
+    pub(super) fn pin_series(
+        &mut self,
+        slot: u32,
+        cell_seq: u64,
+        value: ChangeValue,
+        made: Made,
+    ) {
+        let key = (made.receipt, made.stream_id);
+        if self.wanted_series.contains_key(&key) {
+            let pinned = SeriesValue {
+                seq: cell_seq,
+                value: value.units,
+                scale: value.scale,
+                flags: value.flags,
+                valid_ns: value.valid_ns,
+                receipt: made.receipt,
+                wall_ns: made.wall_ns,
+                monotonic_ns: made.monotonic_ns,
+                stream_id: made.stream_id,
+            };
+            self.held_series.entry(key).or_default().insert(slot, pinned);
+        }
+    }
+
+    pub(super) fn take_live_book(&mut self, key: Key, local_slot: u32) -> Result<CellRead, String> {
+        let image = self
+            .held
+            .get(&key)
+            .and_then(|images| images.get(&local_slot))
+            .cloned()
+            .ok_or_else(|| format!("missing live replay book for slot {local_slot} at {key:?}"))?;
+        let remaining = self.wanted.get_mut(&key).ok_or("unplanned live book read")?;
+        *remaining -= 1;
+        if *remaining == 0 {
+            self.wanted.remove(&key);
+            self.held.remove(&key);
+        }
+        Ok(image)
+    }
+
+    pub(super) fn take_live_series(
+        &mut self,
+        key: Key,
+        local_slot: u32,
+    ) -> Result<SeriesValue, String> {
+        let value = self
+            .held_series
+            .get(&key)
+            .and_then(|values| values.get(&local_slot))
+            .cloned()
+            .ok_or_else(|| format!("missing live replay series for slot {local_slot} at {key:?}"))?;
+        let remaining = self
+            .wanted_series
+            .get_mut(&key)
+            .ok_or("unplanned live series read")?;
+        *remaining -= 1;
+        if *remaining == 0 {
+            self.wanted_series.remove(&key);
+            self.held_series.remove(&key);
+        }
+        Ok(value)
     }
 
     // A copy can straddle two unequal snapshots of the same instruments.

@@ -6,6 +6,7 @@ use desk::{
     outcome::menu::Scoped,
 };
 use exact::name::{Agreement, Party, Quantity};
+#[cfg(test)]
 use intake::markets::Markets;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -96,10 +97,10 @@ impl Snapshot {
         self.tracker.register(orders, record);
     }
 
-    pub(crate) fn refresh(
+    pub(crate) fn refresh<S: intake::markets::CellSource>(
         &mut self,
         market: &Market,
-        source: &mut Markets,
+        source: &mut S,
         clocks: &view::market::MarketClocks,
         changed: &BTreeSet<usize>,
     ) -> Result<(), String> {
@@ -154,10 +155,10 @@ impl Snapshot {
         Ok(())
     }
 
-    pub(crate) fn advance(
+    pub(crate) fn advance<S: intake::markets::CellSource>(
         &mut self,
         market: &Market,
-        source: &mut Markets,
+        source: &mut S,
         clocks: &view::market::MarketClocks,
         changed: &BTreeSet<usize>,
     ) -> Result<(), String> {
@@ -200,7 +201,7 @@ impl Snapshot {
 
     /// The cell at `slot` is the one `(origin, listing)` names: the market finds a book by the
     /// same names its cell holds, so its book is read here, where the drain left it.
-    fn book(&mut self, slot: usize, cell: &Cell, source: &mut Markets) {
+    fn book<S: intake::markets::CellSource>(&mut self, slot: usize, cell: &Cell, source: &mut S) {
         let value = cell.book.as_ref().map(|book| {
             if slot >= self.book_slots.len() {
                 self.book_slots.resize(slot + 1, None);
@@ -302,11 +303,11 @@ fn unique_tick_by_probe<'a>(
 
 /// The overlay retains the exact seqlock read that materialized the view.
 /// Reading the live ladder here would throw away every price that moved.
-fn book_revision(
+fn book_revision<S: intake::markets::CellSource>(
     origin: &str,
     listing: &Agreement,
     priced: &SocketBook,
-    source: &mut Markets,
+    source: &mut S,
     cached_slot: &mut Option<u32>,
 ) -> Result<Priced, &'static str> {
     let slot = match *cached_slot {
@@ -329,9 +330,9 @@ fn book_revision(
 /// The measurement `party` publishes of `quantity`, by the keys the clocks name it by: the same
 /// bytes its names hold. Within one writer run, each `(party, quantity, stream_label)` maps to a
 /// single immutable SHM slot, so we resolve it once and reuse the slot + BTree probe key.
-fn series_revision(
+fn series_revision<S: intake::markets::CellSource>(
     market: &Market,
-    source: &mut Markets,
+    source: &mut S,
     cache: &mut HashMap<(Key, Key), SeriesSlot>,
     key: &(Key, Key),
 ) -> Result<Priced, &'static str> {
@@ -381,8 +382,8 @@ fn series_revision(
 }
 
 /// The publication at `slot` that the overlay applied: it must be the one the market priced.
-fn published(
-    source: &Markets,
+fn published<S: intake::markets::CellSource>(
+    source: &S,
     slot: u32,
     receipt: u64,
     stamp: view::Stamp,

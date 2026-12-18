@@ -196,6 +196,9 @@ pub(crate) struct Split {
     publisher: Publishers,
     lane: Arc<intake::lane::MarketLane>,
     follower: Follower,
+    /// Empirical `view::Market` saved temporarily while a decision's `live_cells` overlay is
+    /// installed in `follower.market_mut()` for `decide_at` + `conditional::replay`.
+    saved_emp_market: Option<view::Market>,
     reader: TapeReader,
     _scratch: Scratch,
 }
@@ -250,6 +253,9 @@ impl Split {
             if cited["end"] != cursor {
                 return Err(format!("incomplete market schedule at {cursor}"));
             }
+            if let Some(live) = &read.live_cells {
+                witness.plan_live(live);
+            }
             schedule.push_back(read.schedule.into_iter().map(Arc::unwrap_or_clone).collect());
             previous = cut;
         }
@@ -290,9 +296,16 @@ impl Split {
             publisher,
             lane,
             follower,
+            saved_emp_market: None,
             reader,
             _scratch: scratch,
         })
+    }
+
+    pub(crate) fn restore_emp_market(&mut self) {
+        if let Some(emp) = self.saved_emp_market.take() {
+            *self.follower.market_mut() = emp;
+        }
     }
 
     pub(crate) fn folded(&self) -> &view::Folded {
@@ -304,6 +317,7 @@ impl Split {
     }
 
     pub(crate) fn take(&mut self, env: &Envelope, tally: &mut Tally) -> Result<[u8; 32], String> {
+        self.restore_emp_market();
         if let Record::Began { run_id, .. } = &env.record {
             if self.began.is_some_and(|(_, run)| run == *run_id) {
                 return Err("duplicate market publisher run".into());
@@ -384,9 +398,14 @@ impl Split {
                     self.overlay.decoded.book_image(entry, &mut depth).map_err(|e| e.to_string())?;
                     self.witness.pin(self.overlay.feed.source.cells(), slot, &depth)?;
                     images.books.push(std::mem::take(&mut depth));
-                } else if entry.change.has_value() {
-                    self.overlay.decoded.value_image(entry, &mut exact).map_err(|e| e.to_string())?;
-                    images.values.push(std::mem::take(&mut exact));
+                } else {
+                    if let Change::Series { slot, cell_seq, value } = entry.change {
+                        self.witness.pin_series(slot, cell_seq, value, entry.made);
+                    }
+                    if entry.change.has_value() {
+                        self.overlay.decoded.value_image(entry, &mut exact).map_err(|e| e.to_string())?;
+                        images.values.push(std::mem::take(&mut exact));
+                    }
                 }
             }
             if !cited {
@@ -476,6 +495,7 @@ impl Split {
     }
 
     pub(crate) fn drain_at(&mut self, cut: u64, tally: &mut Tally) -> Result<(), String> {
+        self.restore_emp_market();
         // Each recorded read owns its drains, even when a later read
         // advances the market at exactly the same custody prefix.
         while self.schedule.front().and_then(|read| read.front()).is_some_and(|drain| drain.cut <= cut) {
@@ -495,12 +515,83 @@ impl Split {
     }
 
     pub(crate) fn advance(&mut self, cited: &Value, tally: &mut Tally) -> Result<view::Stamp, String> {
+        self.restore_emp_market();
         let read = market::Read::deserialize(cited).map_err(|e| format!("market read: {e}"))?;
         let issued = read.at(self.folded().last_stamp().ok_or("market read without a custody clock")?)?;
         if self.schedule.pop_front().is_none_or(|drains| !drains.is_empty()) {
             return Err("incomplete decision publication".into());
         }
-        self.overlay.feed.verify(tally, &read, &mut self.overlay.slots)?;
+        let Some(live) = read.live_cells.clone() else {
+            self.overlay
+                .feed
+                .verify_with_live(tally, &read, &mut self.overlay.slots, None)?;
+            return Ok(issued);
+        };
+        if live.entries.is_empty() {
+            return Err("empty live_cells overlay".into());
+        }
+        let mut last_slot: Option<u32> = None;
+        let mut to_release = BTreeSet::new();
+        for entry in &live.entries {
+            if last_slot.is_some_and(|prior| prior >= entry.slot) {
+                return Err("unordered or repeated live_cells slot".into());
+            }
+            if entry.ended && !entry.masked {
+                return Err("ended live_cells entry must be masked".into());
+            }
+            last_slot = Some(entry.slot);
+            to_release.insert((entry.receipt, entry.stream_id));
+        }
+        for (receipt, stream) in to_release {
+            self.release(receipt, stream)?;
+        }
+        let mut live_market = self.follower.folded().market.clone();
+        let mut witnesses = Vec::with_capacity(live.entries.len());
+        for entry in &live.entries {
+            let identity = crate::parse_digest(&entry.identity)?;
+            let (local_slot, is_series) = self
+                .overlay
+                .feed
+                .source
+                .slot_for_identity(&identity)
+                .ok_or_else(|| format!("unknown live_cells identity at slot {}", entry.slot))?;
+            if is_series != entry.is_series {
+                return Err(format!("live_cells kind mismatch at slot {}", entry.slot));
+            }
+            self.overlay.slots.align_slot(local_slot, entry.slot)?;
+            let mut witness = if is_series {
+                let value = self
+                    .witness
+                    .take_live_series((entry.receipt, entry.stream_id), local_slot)?;
+                self.overlay
+                    .feed
+                    .source
+                    .apply_live_series_replay(&mut live_market, local_slot, &value)
+                    .map_err(|e| e.to_string())?
+            } else {
+                let mut image = self
+                    .witness
+                    .take_live_book((entry.receipt, entry.stream_id), local_slot)?;
+                if entry.masked {
+                    image.flags |= tape::shm::cells::NO_BOOK;
+                    image.bids.clear();
+                    image.asks.clear();
+                }
+                self.overlay
+                    .feed
+                    .source
+                    .apply_live_book_replay(&mut live_market, local_slot, &image, entry.ended)
+                    .map_err(|e| e.to_string())?
+            };
+            witness.slot = entry.slot;
+            witnesses.push(witness);
+        }
+        market::verify_live_cells(&witnesses, &live)?;
+        self.overlay
+            .feed
+            .verify_with_live(tally, &read, &mut self.overlay.slots, Some(live))?;
+        let emp = std::mem::replace(self.follower.market_mut(), live_market);
+        self.saved_emp_market = Some(emp);
         Ok(issued)
     }
 }

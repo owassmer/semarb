@@ -1049,6 +1049,62 @@ impl CellsReader {
         u32::try_from(self.known).expect("a slot number fits u32")
     }
 
+    /// Read the current published sequence, ended mark, and origin slot (+1, or 0 for non-book)
+    /// of `slot` without copying payload levels (`seq == 0` when unpublished; odd while a writer
+    /// is mid-update).
+    pub fn slot_stamp(&mut self, slot: u32) -> (u64, bool, u32) {
+        let at_slot = usize::try_from(slot).expect("u32 fits usize");
+        if u64::from(slot) >= self.known {
+            self.refresh();
+            if u64::from(slot) >= self.known {
+                return (0, false, 0);
+            }
+        }
+        let dseg = at_slot / SLOTS_PER_SEGMENT;
+        let at = (at_slot % SLOTS_PER_SEGMENT) * DESC;
+        let Some(desc) = segment_of(&mut self.slots, &self.base, 'd', dseg) else {
+            return (0, false, 0);
+        };
+        let seq = desc.atomic_u64(at + D_SEQ).load(Ordering::Acquire);
+        let ended = desc.atomic_u64(at + D_ENDED).load(Ordering::Acquire) != 0;
+        let origin = u32::try_from(desc.atomic_u64(at + D_ORIGIN).load(Ordering::Relaxed))
+            .expect("origin slot fits u32");
+        (seq, ended, origin)
+    }
+
+    /// Read an origin slot's consistent `(seq, epoch, in_maintenance)`.
+    pub fn read_origin(&mut self, slot: u32) -> Option<(u64, u64, bool)> {
+        if !self.current() {
+            return None;
+        }
+        let at_slot = usize::try_from(slot).expect("u32 fits usize");
+        if u64::from(slot) >= self.known {
+            self.refresh();
+            if u64::from(slot) >= self.known {
+                return None;
+            }
+        }
+        let desc = segment_of(&mut self.slots, &self.base, 'd', at_slot / SLOTS_PER_SEGMENT)?;
+        let at = (at_slot % SLOTS_PER_SEGMENT) * DESC;
+        let mark = origin_mark(desc, at);
+        self.current().then_some(mark)
+    }
+
+    /// Read the current published sequence counter of `slot` without copying payload levels
+    /// (`0` when unpublished; odd while a writer is mid-update).
+    pub fn slot_seq(&mut self, slot: u32) -> u64 {
+        self.slot_stamp(slot).0
+    }
+
+    /// Whether `slot` names a published series (as opposed to an orderbook or origin slot).
+    pub fn is_series_slot(&mut self, slot: u32) -> bool {
+        let at = usize::try_from(slot).expect("u32 fits usize");
+        if at >= self.by_slot.len() {
+            self.refresh();
+        }
+        self.by_slot.get(at).and_then(|n| n.first()) == Some(&SERIES_NAME)
+    }
+
     /// The book or origin the slot at `slot` is named for, once a writer has published it: `None`
     /// for a series' slot. An origin's own slot (its state) names no listing: its registry and
     /// code are empty.

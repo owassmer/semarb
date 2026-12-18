@@ -70,6 +70,8 @@ use desk::outcome::forecast::{reader as zstar, Disputes, Finals};
 mod amounts;
 #[path = "decide/attachment.rs"]
 mod attachment;
+#[path = "decide/empirical.rs"]
+mod empirical;
 #[path = "decide/conditional.rs"]
 mod conditional;
 #[path = "decide/handoff.rs"]
@@ -422,17 +424,33 @@ struct FrozenSeed {
 
 impl FrozenSeed {
     fn capture(tally: &Tally, chain: [u8; 32]) -> Self {
+        Self::capture_with(
+            tally,
+            chain,
+            tally.prediction.market_cursor(),
+            tally.prediction.fills.kinds().clone(),
+            tally.prediction.rewards.kinds().clone(),
+        )
+    }
+
+    fn capture_with(
+        tally: &Tally,
+        chain: [u8; 32],
+        market: Option<(u64, u64)>,
+        fills: Arc<BTreeMap<desk::outcome::fills::Kind, SeedFillCount>>,
+        rewards: Arc<BTreeMap<desk::outcome::reward::Kind, desk::outcome::reward::Count>>,
+    ) -> Self {
         Self {
             source: SeedSource {
                 first_ns: tally.first_ns,
                 through_ns: tally.through_ns,
                 cut: tally.cut,
                 chain,
-                market: tally.prediction.market_cursor(),
+                market,
                 parent: tally.seed_digest,
             },
-            fills: tally.prediction.fills.kinds().clone(),
-            rewards: tally.prediction.rewards.kinds().clone(),
+            fills,
+            rewards,
             sleeves: tally.sleeves.clone(),
         }
     }
@@ -2366,7 +2384,10 @@ struct Tally {
     /// publication priced from covers it.
     floor: u64,
     prediction: prediction::State,
-    last_fill_evidence: Arc<FillEvidence>,
+    /// When `true`, `live()` moved `prediction` into the dedicated background [`empirical::Handle`]
+    /// worker so hot-loop ledger folds and jumps forward directly to `empirical` instead of
+    /// mutating the placeholder `self.prediction`.
+    prediction_offloaded: bool,
     sleeves: SleeveLedger,
     gaps: Vec<(u64, u64)>,
     term_clock: TermClock,
@@ -2421,7 +2442,7 @@ impl Tally {
             changes: Changes::new(),
             floor: 0,
             prediction: prediction::State::new()?,
-            last_fill_evidence: Arc::default(),
+            prediction_offloaded: false,
             sleeves: SleeveLedger::new(),
             gaps: Vec::new(),
             term_clock: TermClock::default(),
@@ -2468,7 +2489,9 @@ impl Tally {
         }
         // The ring validated its predecessor chain (or recovery relinked
         // the stored steps). Only that proof can cover a market-only tail.
-        self.prediction.cover(self.cut, applied.outcome.cut)?;
+        if !self.prediction_offloaded {
+            self.prediction.cover(self.cut, applied.outcome.cut)?;
+        }
         self.step_ledger(&applied.receipt, view, &applied.outcome)?;
         if let Meaning::Catalog(subscription) = &mut self.meaning {
             if view.cut_u64() != self.cut {
@@ -2648,10 +2671,16 @@ impl Tally {
             self.policy_run = None;
         }
         self.sleeves.observe_receipt(receipt, step.cut, self.policy_run)?;
-        self.prediction.apply(receipt, view, step)?;
+        if !self.prediction_offloaded {
+            self.prediction.apply(receipt, view, step)?;
+        }
         self.finals.advance(&view.view, &step.transition);
         self.sleeves.observe_step(&view.view, step);
-        self.cut = self.prediction.next();
+        self.cut = if self.prediction_offloaded {
+            step.cut.checked_add(1).ok_or("prediction cursor exhausted")?
+        } else {
+            self.prediction.next()
+        };
         Ok(())
     }
 
@@ -2661,11 +2690,26 @@ impl Tally {
     }
 
     fn digest_with_routes(&self, routes: &RoundTrips) -> [u8; 32] {
+        self.digest_from_parts(
+            &self.prediction.obs.digest(),
+            &self.prediction.fills.digest(),
+            routes,
+            &self.prediction.rewards.digest(),
+        )
+    }
+
+    fn digest_from_parts(
+        &self,
+        obs_digest: &[u8; 32],
+        fills_digest: &[u8; 32],
+        routes: &RoundTrips,
+        rewards_digest: &[u8; 32],
+    ) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(self.prediction.obs.digest());
-        h.update(self.prediction.fills.digest());
+        h.update(obs_digest);
+        h.update(fills_digest);
         h.update(routes.digest());
-        h.update(self.prediction.rewards.digest());
+        h.update(rewards_digest);
         h.update(self.sleeves.digest());
         if let Some(pin) = self.meaning.document_pin() {
             h.update(b"semarb/system-one/documents/v1");
@@ -2750,16 +2794,6 @@ impl Tally {
 
     /// Owned snapshot of evidence (used by `replay()` when a recorded decision cites an earlier cut).
     fn evidence(&mut self) -> Result<Evidence, String> {
-        self.owned_evidence(None)
-    }
-
-    /// Owned live evidence for the pricing worker: seals incremental [`FillEvidence`] against
-    /// `snapshot` without deep-cloning `Fills::{flow, activity}` on the fold thread.
-    fn live_evidence(&mut self, snapshot: &PricingSnapshot, reset: bool) -> Result<Evidence, String> {
-        self.owned_evidence(Some((snapshot, reset)))
-    }
-
-    fn owned_evidence(&mut self, live: Option<(&PricingSnapshot, bool)>) -> Result<Evidence, String> {
         if !self.catalog_observed() {
             return Err("catalog has not observed a change in governing evidence".into());
         }
@@ -2771,16 +2805,7 @@ impl Tally {
         let semantic_evict_ended = census.evict_ended;
         let census = Self::census(census, pin, withheld);
         let lowered = Arc::clone(publication.snapshot());
-        let fills = match live {
-            Some((snapshot, reset)) => {
-                let empty = FillEvidence::default();
-                let previous = if reset { &empty } else { &self.last_fill_evidence };
-                let sealed = Arc::new(self.prediction.fills.evidence(previous, snapshot, &routes));
-                self.last_fill_evidence = Arc::clone(&sealed);
-                FillOwned::Owned(sealed)
-            }
-            None => FillOwned::Live(Box::new(self.prediction.fills.counts())),
-        };
+        let fills = FillOwned::Live(Box::new(self.prediction.fills.counts()));
         Ok(Evidence {
             disputes: Arc::clone(&self.finals.disputes),
             cut: self.cut,
@@ -2799,6 +2824,49 @@ impl Tally {
             fills,
             routes,
             rewards: self.prediction.rewards.counts(),
+            sleeves: self.sleeves.clone(),
+            digest,
+        })
+    }
+
+    /// Owned live evidence assembled from the background [`empirical::Handle`]'s sealed snapshot.
+    fn live_evidence_from_empirical(
+        &mut self,
+        sealed: empirical::SealedDecision,
+    ) -> Result<Evidence, String> {
+        if !self.catalog_observed() {
+            return Err("catalog has not observed a change in governing evidence".into());
+        }
+        let digest = self.digest_from_parts(
+            &sealed.obs_digest,
+            &sealed.fills_digest,
+            &sealed.routes,
+            &sealed.rewards_digest,
+        );
+        let pin = self.meaning.document_pin();
+        let (publication, census, published, withheld) = self.meaning.priced(self.cut, &self.changes)?;
+        let semantic_origin = census.origin_cut;
+        let semantic_evict_ended = census.evict_ended;
+        let census = Self::census(census, pin, withheld);
+        let lowered = Arc::clone(publication.snapshot());
+        Ok(Evidence {
+            disputes: Arc::clone(&self.finals.disputes),
+            cut: self.cut,
+            gaps: self.gaps.clone(),
+            heads: self.heads,
+            semantic_next: self.semantic_next,
+            semantic_origin,
+            semantic_evict_ended,
+            semantic_publication: published,
+            seed_digest: self.seed_digest,
+            lowered,
+            semantic_delta: Arc::clone(publication.delta()),
+            census,
+            totals: publication.totals().clone(),
+            obs: sealed.obs,
+            fills: FillOwned::Owned(sealed.fills),
+            routes: sealed.routes,
+            rewards: sealed.rewards,
             sleeves: self.sleeves.clone(),
             digest,
         })
@@ -3790,7 +3858,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     // replayed to reach the present.
     pulse.stage(pulse::Stage::Repairing);
     let landing = Instant::now();
-    let (carried, mut market, mut ledger) =
+    let (carried, mut pending_feed, mut ledger) =
         match attachment.restore(&ring, &follower, &mut tally, initial.prior.as_ref())? {
             Some((feed, ledger, carried)) => (carried, Some(feed), ledger),
             None => (jump::Carried::genesis(seed_prior(&tape, &mut tally)?), None, Ledger::default()),
@@ -3798,10 +3866,12 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     (follower, _) = jump::land(&tape, &ring, &blobs, &mut tally, carried, &owner, false)?;
     // What the last landing took, and where decide has followed from since.
     let mut landed = jump::Landed { took: landing.elapsed(), at: Instant::now(), cut: tally.cut };
-    eprintln!("decide live: attached at {}{}", tally.cut, match &market {
+    eprintln!("decide live: attached at {}{}", tally.cut, match &pending_feed {
         Some(feed) => format!(" market {}/{}", feed.source.run(), feed.source.position()),
         None => String::new(),
     });
+    let mut empirical: Option<empirical::Handle> = None;
+    let mut live_cells: Option<intake::markets::LiveCellsReader> = None;
     let mut chain = follower.chain().ok_or("a landed follower without its chain")?;
     let slot = Arc::new((
         Mutex::new(SubmitterSlot {
@@ -3894,7 +3964,11 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 .map_err(|s| format!("ring stopped: {s:?}"))?
             {
                 Followed::Step(applied) => {
+                    let prior_cut = tally.cut;
                     tally.step_published(&applied, follower.folded(), follower.heads())?;
+                    if let Some(emp) = &empirical {
+                        emp.apply_step(prior_cut, &applied.receipt, &mut follower, &applied.outcome)?;
+                    }
                     chain = applied.chain;
                     wake.pending = true;
                 }
@@ -3904,7 +3978,17 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     pulse.stage(pulse::Stage::Repairing);
                     let landing = Instant::now();
                     let carried = jump::Carried::taken(&mut follower)?;
-                    (follower, _) = jump::land(&tape, &ring, &blobs, &mut tally, carried, &owner, true)?;
+                    let (next_follower, crossed) =
+                        jump::land(&tape, &ring, &blobs, &mut tally, carried, &owner, true)?;
+                    follower = next_follower;
+                    if crossed.is_some() {
+                        if let Some(emp) = &empirical {
+                            emp.jump(tally.cut, follower.folded())?;
+                        }
+                        if let Some(cells) = &mut live_cells {
+                            cells.reset();
+                        }
+                    }
                     landed = jump::Landed { took: landing.elapsed(), at: Instant::now(), cut: tally.cut };
                     chain = follower.chain().ok_or("a landed follower without its chain")?;
                     through = through.max(tally.cut);
@@ -3927,7 +4011,10 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 return Err(format!("the submitter stopped: {reason}"));
             }
             if let Some((equity, at_ns, digest)) = guard.recorded_ledger.take() {
-                market.as_mut().ok_or("decision ACK without market feed")?.recorded()?;
+                empirical
+                    .as_ref()
+                    .ok_or("decision ACK without empirical worker")?
+                    .recorded()?;
                 ledger.note(&equity, &at_ns);
                 let issued = guard.cursor.prior.clone().ok_or("decision ACK without an issuance")?;
                 attachment.acknowledge(digest, issued);
@@ -3953,7 +4040,17 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 pulse.stage(pulse::Stage::Repairing);
                 let landing = Instant::now();
                 let carried = jump::Carried::taken(&mut follower)?;
-                (follower, _) = jump::land(&tape, &ring, &blobs, &mut tally, carried, &owner, false)?;
+                let (next_follower, crossed) =
+                    jump::land(&tape, &ring, &blobs, &mut tally, carried, &owner, false)?;
+                follower = next_follower;
+                if crossed.is_some() {
+                    if let Some(emp) = &empirical {
+                        emp.jump(tally.cut, follower.folded())?;
+                    }
+                    if let Some(cells) = &mut live_cells {
+                        cells.reset();
+                    }
+                }
                 landed = jump::Landed { took: landing.elapsed(), at: Instant::now(), cut: tally.cut };
                 chain = follower.chain().ok_or("a landed follower without its chain")?;
                 pulse.progress(tally.cut, follower.published());
@@ -3977,26 +4074,47 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             std::thread::yield_now();
             continue;
         }
-        // The seed covers an exclusive position in one recording. Attach to
-        // the cells as they are now and state what was published after it.
-        let market = match &mut market {
-            Some(feed) => feed,
+        // The seed covers an exclusive position in one recording. Attach the background
+        // empirical accumulator to `<ring>.changes` and the hot decision loop directly to SHM
+        // `Cells` so market bursts never head-of-line block custody polls or live pricing.
+        let empirical = match &mut empirical {
+            Some(handle) => handle,
             None => {
-                let run = follower.writer();
-                let start = match tally.prediction.market_cursor() {
-                    Some((old, end)) if old == run => end,
-                    previous @ Some(_) => {
-                        tally.prediction.replace_market(previous, run)?;
-                        0
+                let feed = match pending_feed.take() {
+                    Some(feed) => feed,
+                    None => {
+                        let run = follower.writer();
+                        let start = match tally.prediction.market_cursor() {
+                            Some((old, end)) if old == run => end,
+                            previous @ Some(_) => {
+                                tally.prediction.replace_market(previous, run)?;
+                                0
+                            }
+                            None => 0,
+                        };
+                        market::Feed::live(&ring, run, start)?
                     }
-                    None => 0,
                 };
-                market.insert(market::Feed::live(&ring, run, start)?)
+                let pred = std::mem::replace(&mut tally.prediction, prediction::State::new()?);
+                tally.prediction_offloaded = true;
+                let emp_market = follower.folded().market.clone();
+                let handle =
+                    empirical::Handle::start(pred, feed, emp_market, follower.view(), tally.cut)?;
+                let reader = intake::markets::LiveCellsReader::open(&ring)
+                    .map_err(|e| format!("live market cells: {e}"))?;
+                if reader.run() != handle.run() {
+                    return Err("live cells and market changes belong to different runs".into());
+                }
+                live_cells = Some(reader);
+                tally.reread_market = true;
+                empirical.insert(handle)
             }
         };
-        if market.source.run() != follower.writer() {
+        let live_cells = live_cells.as_mut().ok_or("missing live cells reader")?;
+        if empirical.run() != follower.writer() || live_cells.run() != follower.writer() {
             return Err("market and ledger publications belong to different runs".into());
         }
+        empirical.check_fatal()?;
         // Let the independent catalog reader decode during market repair.
         let readiness = if tally.cut != 0 {
             tally.semantics_ready(follower.covered())?
@@ -4010,14 +4128,24 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         wake.pending |= portfolio.funding.take_improvement();
         pulse.stage(pulse::Stage::Draining);
-        let changed_market = market.drain(&mut follower, &mut tally)?;
+        let (emp_changed, emp_reread) = empirical.take_activity();
+        let terminal_drained = if terminal {
+            empirical.drain_to_idle()?
+        } else {
+            false
+        };
+        if emp_reread {
+            tally.reread_market = true;
+        }
+        let live_sync = live_cells
+            .sync(follower.market_mut())
+            .map_err(|e| format!("live cells sync: {e}"))?;
         let observed = tape::clock::now();
+        let changed_market = live_sync.changed || emp_changed || terminal_drained;
         wake.pending |= changed_market;
         // Index actual new receipts while solving or awaiting custody.
         // The old snapshot still owns its priced inputs and issuance chain.
-        // Draining here neither consumes a wake nor advances the WAL read.
-        // Every drain reaches the clocks, the bankroll and the projection, whether or not the
-        // worker is busy: the projection accumulates until the worker takes its next snapshot.
+        // Syncing live SHM Cells here neither consumes a wake nor advances the WAL read.
         if changed_market || tally.cut != before_drain || tally.reset_market || tally.reread_market {
             let (clocks, changed) = folding.observe(
                 follower.market_mut(),
@@ -4025,10 +4153,10 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 std::mem::take(&mut tally.reset_market),
                 std::mem::take(&mut tally.reread_market),
             );
-            snapshot.advance(&follower.folded().market, &mut market.source, &clocks, &changed)?;
+            snapshot.advance(&follower.folded().market, live_cells, &clocks, &changed)?;
         }
         if submitter_idle && portfolio.searching.is_none() && standby.is_none() {
-            attachment.maintain(&follower, &tally, market, &ledger, terminal)?;
+            attachment.maintain_empirical(&follower, &tally, empirical, &ledger, terminal)?;
         }
         // Decode and lower off this thread. The market read remains
         // independently current and the capture owner rechecks custody.
@@ -4087,44 +4215,121 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let cut = follower.view().cut_u64();
             let custody = follower.view().last_stamp().ok_or("decision without a receipt stamp")?;
             let refreshing = Instant::now();
+            // Park the background empirical worker at a whole-receipt boundary (< 50 us) so
+            // live SHM `Cells` are guaranteed >= the empirical fold on every slot and replay
+            // reproduces this exact equal-evidence boundary byte-for-byte.
+            let emp_guard = empirical.pause_for_decision()?;
+            let _ = live_cells
+                .sync(follower.market_mut())
+                .map_err(|e| format!("live cells sync: {e}"))?;
+            emp_guard.sync_non_integer_series(follower.market_mut());
+            let emp_witnesses = emp_guard.slot_witnesses();
+            let ahead = live_cells.witnesses_ahead_of(&emp_witnesses);
+            let live_read = market::commit_live_cells(&ahead);
             let (clocks, changed) = folding.observe(
                 follower.market_mut(),
                 cut,
                 std::mem::take(&mut tally.reset_market),
                 std::mem::take(&mut tally.reread_market),
             );
-            snapshot.refresh(&follower.folded().market, &mut market.source, &clocks, &changed)?;
+            snapshot.refresh(&follower.folded().market, live_cells, &clocks, &changed)?;
             let refresh = refreshing.elapsed();
             // Stamp the market read after fold housekeeping (observe/advance/refresh/checkpoint)
             // completes so fold maintenance never eats the live authority clock.
             let observed = tape::clock::now();
-            let read = market.read_drained(&tally, observed)?;
-            let issue = PricingCut { cut, started, seed: FrozenSeed::capture(&tally, chain) };
             // A failed or unfunded read cannot rearm a spent timer. Only
             // deadlines computed for the new menu describe future work.
             wake = ValuationWake::default();
-            let frozen = read.at(custody).and_then(|issued| {
+            let frozen = if observed.monotonic_ns < custody.monotonic_ns
+                || observed.wall_ns == 0
+                || live_read.as_ref().is_some_and(|live| live.last_ns > observed.monotonic_ns)
+            {
+                Err("valuation clock or market cursor regressed".into())
+            } else {
+                let issued = view::Stamp {
+                    wall_ns: observed.wall_ns,
+                    monotonic_ns: observed.monotonic_ns,
+                };
                 folding.freeze(follower.folded(), &mut fold_compiler, issued, &tally.sleeves)
-            });
+            };
             match frozen {
-                Ok(Some(fold)) => match tally.live_evidence(&fold.snapshot, fold.reset) {
-                    Ok(evidence) => {
-                        let change = Arc::new(conditional::Change::default());
-                        schedule.send(PricingJob {
-                            fold, evidence,
-                            zstar: zstar_tailer.as_ref().map(|reader| reader.current().clone()),
-                            market: read, cursor, chain, ledger: ledger.clone(),
-                            change: Arc::clone(&change), issue,
-                            reaction: snapshot.publication(), refresh,
-                        }).map_err(|_| "portfolio worker stopped")?;
-                        portfolio.searching = Some(Search { cut, change });
+                Ok(Some(fold)) => {
+                    match emp_guard.seal_decision(
+                        &fold.snapshot,
+                        fold.reset,
+                        observed.wall_ns,
+                        observed.monotonic_ns,
+                        live_read,
+                    ) {
+                        Ok(sealed) => {
+                            let read = sealed.read.clone();
+                            let issue = PricingCut {
+                                cut,
+                                started,
+                                seed: FrozenSeed::capture_with(
+                                    &tally,
+                                    chain,
+                                    sealed.market_cursor,
+                                    Arc::clone(&sealed.fills_kinds),
+                                    Arc::clone(&sealed.rewards_kinds),
+                                ),
+                            };
+                            match tally.live_evidence_from_empirical(sealed) {
+                                Ok(evidence) => {
+                                    let change = Arc::new(conditional::Change::default());
+                                    schedule.send(PricingJob {
+                                        fold,
+                                        evidence,
+                                        zstar: zstar_tailer.as_ref().map(|reader| reader.current().clone()),
+                                        market: read,
+                                        cursor,
+                                        chain,
+                                        ledger: ledger.clone(),
+                                        change: Arc::clone(&change),
+                                        issue,
+                                        reaction: snapshot.publication(),
+                                        refresh,
+                                    }).map_err(|_| "portfolio worker stopped")?;
+                                    portfolio.searching = Some(Search { cut, change });
+                                }
+                                Err(reason) => {
+                                    dispatch(&slot, issue.finish(Err(reason)))?;
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            let issue = PricingCut {
+                                cut,
+                                started,
+                                seed: FrozenSeed::capture_with(
+                                    &tally,
+                                    chain,
+                                    None,
+                                    Arc::default(),
+                                    Arc::default(),
+                                ),
+                            };
+                            dispatch(&slot, issue.finish(Err(reason)))?;
+                        }
                     }
-                    Err(reason) => {
-                        dispatch(&slot, issue.finish(Err(reason)))?;
-                    }
-                },
-                Ok(None) => wake = ValuationWake::priced(&[folding.bankroll.next_deadline()]),
+                }
+                Ok(None) => {
+                    drop(emp_guard);
+                    wake = ValuationWake::priced(&[folding.bankroll.next_deadline()]);
+                }
                 Err(reason) => {
+                    drop(emp_guard);
+                    let issue = PricingCut {
+                        cut,
+                        started,
+                        seed: FrozenSeed::capture_with(
+                            &tally,
+                            chain,
+                            None,
+                            Arc::default(),
+                            Arc::default(),
+                        ),
+                    };
                     dispatch(&slot, issue.finish(Err(reason)))?;
                 }
             }
@@ -4823,6 +5028,9 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             if let Some(cells) = recorded.get("market_cells") {
                 conditional::replay(&mut made, &folded.market, cells)?;
             }
+            if let Some(replay) = split.as_mut() {
+                replay.restore_emp_market();
+            }
             if made.record != recorded {
                 let differing: Vec<String> = match (made.record.as_object(), recorded.as_object()) {
                     (Some(replayed), Some(original)) => replayed
@@ -4880,19 +5088,23 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
-fn chain_of(record: &Value) -> Result<[u8; 32], String> {
-    let text = record
-        .get("chain")
-        .and_then(Value::as_str)
-        .ok_or("a decision record without its chain")?;
+pub(crate) fn parse_digest(text: &str) -> Result<[u8; 32], String> {
     if text.len() != 64 || !text.is_ascii() {
-        return Err("a chain is 32 bytes".into());
+        return Err("a digest is 32 bytes".into());
     }
     let mut out = [0u8; 32];
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|e| e.to_string())?;
     }
     Ok(out)
+}
+
+fn chain_of(record: &Value) -> Result<[u8; 32], String> {
+    let text = record
+        .get("chain")
+        .and_then(Value::as_str)
+        .ok_or("a decision record without its chain")?;
+    parse_digest(text).map_err(|_| "a chain is 32 bytes".into())
 }
 
 fn main() -> ExitCode {

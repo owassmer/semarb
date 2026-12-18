@@ -11,6 +11,20 @@ pub(super) type Digest = [u8; 32];
 
 // classified(measured_machine): serialization buffer, independent of the size of the economic population
 const PAGE: usize = 64 * 1024 * 1024;
+// classified(measured_machine): fast zstd level-1 page compression (~500 MB/s, 4-8x reduction on prediction checkpoints)
+const ZSTD_LEVEL: i32 = 1;
+
+pub(super) fn compress_page(raw: &[u8]) -> io::Result<Vec<u8>> {
+    zstd::bulk::compress(raw, ZSTD_LEVEL).map_err(io::Error::other)
+}
+
+fn decompress_page(compressed: &[u8]) -> io::Result<Vec<u8>> {
+    let raw = zstd::stream::decode_all(compressed).map_err(io::Error::other)?;
+    if raw.is_empty() || raw.len() > PAGE {
+        return Err(io::Error::other("invalid decompressed attachment page length"));
+    }
+    Ok(raw)
+}
 
 #[cfg(test)]
 pub(super) struct Writer<'a> {
@@ -44,7 +58,8 @@ impl Write for Writer<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         if !self.bytes.is_empty() {
-            self.pages.push(self.store.put(&self.bytes)?);
+            let compressed = compress_page(&self.bytes)?;
+            self.pages.push(self.store.put(&compressed)?);
             self.bytes.clear();
         }
         Ok(())
@@ -136,15 +151,58 @@ impl Read for Reader<'_> {
         let Some(digest) = self.pages.next() else { return Ok(0) };
         let len = self.store.path_for(digest).metadata()?.len();
         let count = usize::try_from(len).map_err(io::Error::other)?;
-        if count == 0 || count > PAGE {
-            return Err(io::Error::other("invalid attachment page length"));
+        if count == 0 {
+            return Err(io::Error::other("empty attachment page"));
         }
         let mut blob = self.store.reader(*digest, len)?;
-        let bytes = self.page.get_mut();
-        bytes.resize(count, 0);
-        blob.read_exact(bytes)?;
+        let mut compressed = vec![0u8; count];
+        blob.read_exact(&mut compressed)?;
         blob.finish()?;
+        let raw = decompress_page(&compressed)?;
+        *self.page.get_mut() = raw;
         self.page.set_position(0);
         self.page.read(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zstd_compressed_attachment_pages_roundtrip_and_reject_tampering() {
+        let dir = std::env::temp_dir().join(format!(
+            "semarb-attach-zstd-{}-{}",
+            std::process::id(),
+            tape::clock::now().monotonic_ns
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = BlobStore::new(dir.clone());
+        let mut payload = Vec::new();
+        for i in 0..4_000u32 {
+            payload.extend_from_slice(&i.to_le_bytes());
+            payload.extend_from_slice(b"semarb/decision-attachment/zstd-control-payload");
+        }
+        let mut writer = Writer::new(&store);
+        writer.write_all(&payload).unwrap();
+        let pages = writer.finish().unwrap();
+        assert_eq!(pages.len(), 1);
+        let on_disk = std::fs::metadata(store.path_for(&pages[0])).unwrap().len();
+        assert!(
+            on_disk * 4 < u64::try_from(payload.len()).unwrap(),
+            "zstd level-1 page must compress repetitive checkpoint bytes >4x (disk={on_disk}, raw={})",
+            payload.len()
+        );
+        let mut restored = Vec::new();
+        Reader::new(&store, &pages).read_to_end(&mut restored).unwrap();
+        assert_eq!(restored, payload);
+
+        // Adversarial control: corrupting a stored compressed page must fail closed.
+        let mut raw_blob = std::fs::read(store.path_for(&pages[0])).unwrap();
+        raw_blob[0] ^= 0xff;
+        std::fs::write(store.path_for(&pages[0]), raw_blob).unwrap();
+        let mut broken = Vec::new();
+        assert!(Reader::new(&store, &pages).read_to_end(&mut broken).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
