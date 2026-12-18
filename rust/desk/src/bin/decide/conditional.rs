@@ -1685,13 +1685,26 @@ fn dependencies(
         if decision.cut != clocks.cut {
             return Err("entry references a different market clock cut".into());
         }
-        let age = validity_ns(!matches!(
+        let base_age = validity_ns(!matches!(
             request.act,
             Act::Enter {
                 immediate: false,
                 ..
             }
         ));
+        let guarded = !request.guards.is_empty() || request.semantic.is_some();
+        let age = if guarded && request.deadline_monotonic_ns == u64::MAX {
+            u64::MAX
+        } else if guarded {
+            match observed {
+                Some(obs) if request.deadline_monotonic_ns > obs.saturating_add(base_age) => {
+                    request.deadline_monotonic_ns - obs
+                }
+                _ => base_age,
+            }
+        } else {
+            base_age
+        };
         let is_probe = request.contingent.is_none()
             && contingent_parents.contains(request.client_order_id.as_str());
         let mut require = |source: &GuardSource, unaged_probe: bool| -> Result<(), String> {
@@ -1792,6 +1805,9 @@ fn bind_freshness(
     } else {
         observed
     };
+    if input.max_age_ns == u64::MAX {
+        return Ok(());
+    }
     let deadline = anchor
         .checked_add(input.max_age_ns)
         .ok_or("book deadline overflow")?;

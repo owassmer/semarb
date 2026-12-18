@@ -182,6 +182,18 @@ pub(super) struct Read {
 }
 
 impl Read {
+    pub(super) fn run(&self) -> u64 {
+        self.run
+    }
+
+    pub(super) fn wall_ns(&self) -> u64 {
+        self.wall_ns
+    }
+
+    pub(super) fn monotonic_ns(&self) -> u64 {
+        self.monotonic_ns
+    }
+
     pub(super) fn at(&self, custody: Stamp) -> Result<Stamp, String> {
         if self.monotonic_ns < custody.monotonic_ns || self.wall_ns == 0 || self.end < self.begin {
             return Err("valuation clock or market cursor regressed".into());

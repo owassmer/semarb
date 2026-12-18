@@ -656,6 +656,19 @@ enum FillOwned {
     Owned(Arc<FillEvidence>),
 }
 
+/// How `decide_at` encodes `evidence.market` into the decision record:
+/// - `Store`: live mode writes the bulky schedule/cells snapshot once into the tape's
+///   content-addressed `BlobStore` and embeds only `{run, monotonic_ns, wall_ns, blob}` (~148 B),
+///   defusing the 64 MiB envelope limit and eliminating multi-second WAL/IPC copies.
+/// - `HashOnly`: replay of blob-backed decisions verifies bit-identical SHA-256 + length.
+/// - `Inline`: replay of legacy inline tapes or unit tests without a tape blob store.
+#[derive(Clone)]
+enum MarketEvidenceMode {
+    Inline,
+    Store(tape::blob::BlobStore),
+    HashOnly,
+}
+
 /// Borrowed view of `Evidence` so `live()` and `shadow()` decide with zero deep-clones of
 /// `LoweredJointRelation` (40k+ factors), `Fills`, and `Rewards`.
 struct EvidenceRef<'a> {
@@ -666,6 +679,7 @@ struct EvidenceRef<'a> {
     interrupted_branches: Vec<usize>,
     repriced_branches: BTreeMap<usize, usize>,
     market: Option<market::Read>,
+    market_blobs: MarketEvidenceMode,
     cut: u64,
     gaps: &'a [(u64, u64)],
     semantic_next: u64,
@@ -701,6 +715,7 @@ impl Evidence {
             interrupted_branches: Vec::new(),
             repriced_branches: BTreeMap::new(),
             market: None,
+            market_blobs: MarketEvidenceMode::Inline,
             cut: self.cut,
             gaps: &self.gaps,
             heads: self.heads,
@@ -1505,6 +1520,7 @@ fn prepare_at(
     let replay_refined = evidence.replay_refined;
     let interrupted_branches = evidence.interrupted_branches;
     let repriced_branches = evidence.repriced_branches;
+    let market_blobs = evidence.market_blobs;
     let mut ev_obj = json!({
         "cut": evidence.cut,
         "gaps": evidence.gaps,
@@ -1735,7 +1751,33 @@ fn prepare_at(
                 }
                 if let Some(read) = market_read {
                     let encoding = Instant::now();
-                    ev_obj["market"] = serde_json::to_value(read).map_err(|e| e.to_string())?;
+                    ev_obj["market"] = match &market_blobs {
+                        MarketEvidenceMode::Inline => {
+                            serde_json::to_value(&read).map_err(|e| e.to_string())?
+                        }
+                        MarketEvidenceMode::Store(store) => {
+                            let raw = serde_json::to_vec(&read).map_err(|e| e.to_string())?;
+                            let sha256 = store.put(&raw).map_err(|e| format!("store market evidence blob: {e}"))?;
+                            let len = u64::try_from(raw.len()).map_err(|_| "market evidence length overflow")?;
+                            json!({
+                                "run": read.run(),
+                                "monotonic_ns": read.monotonic_ns(),
+                                "wall_ns": read.wall_ns(),
+                                "blob": { "sha256": hex(&sha256), "bytes": len },
+                            })
+                        }
+                        MarketEvidenceMode::HashOnly => {
+                            let raw = serde_json::to_vec(&read).map_err(|e| e.to_string())?;
+                            let sha256 = tape::blob::sha256_bytes(&raw);
+                            let len = u64::try_from(raw.len()).map_err(|_| "market evidence length overflow")?;
+                            json!({
+                                "run": read.run(),
+                                "monotonic_ns": read.monotonic_ns(),
+                                "wall_ns": read.wall_ns(),
+                                "blob": { "sha256": hex(&sha256), "bytes": len },
+                            })
+                        }
+                    };
                     timing["market_evidence"] = json!(encoding.elapsed().as_secs_f64());
                 }
                 record["evidence"] = ev_obj;
@@ -2769,6 +2811,7 @@ impl Tally {
             interrupted_branches: Vec::new(),
             repriced_branches: BTreeMap::new(),
             market: None,
+            market_blobs: MarketEvidenceMode::Inline,
             cut: self.cut,
             gaps: &self.gaps,
             heads: self.heads,
@@ -3016,11 +3059,13 @@ impl PricingJob {
         kinds: &mut BTreeMap<String, u64>,
         submit: &Arc<(Mutex<SubmitterSlot>, Condvar)>,
         publication: &mut intake::markets::Markets,
+        blobs: &tape::blob::BlobStore,
     ) -> Answered {
         let Self { fold, evidence, zstar, market, cursor, chain, ledger, change, issue, mut reaction, refresh } = self;
         let mut read = evidence.as_ref();
         read.cursor = Some(cursor);
         read.market = Some(market);
+        read.market_blobs = MarketEvidenceMode::Store(blobs.clone());
         read.zstar_reads = zstar.as_ref();
         let prepared = prepare_at(
             &fold, compiler, read, kinds, chain, &ledger, 0, Some(change), None, economic,
@@ -3740,28 +3785,38 @@ fn issue(
     Ok(issuance)
 }
 
-// classified(measured_machine): 60s transport liveness ceiling for orders guarded by live QuoteGuard/SemanticGuard at capture::orders
-const GUARDED_TRANSPORT_CEILING_NS: u64 = 60_000_000_000;
-
 /// Bind the canonical bytes and a separate, nonrenewable expiry to the action.
+/// Guarded orders (`QuoteGuard` and/or `SemanticGuard` + SHM `SemGen` + source-epoch liveness at
+/// `capture::orders::exercise`) carry no artificial transport ceiling: they honor their explicit
+/// economic deadline if present, or remain live until superseded or any guard/epoch breaches.
+/// Unguarded orders retain strict observation-window freshness (`validity_ns`).
 fn authorize_requests(
     requests: &mut [OrderRequest],
     observed: impl Fn(&OrderRequest) -> Result<u64, String>,
 ) -> Result<Vec<Value>, String> {
     let mut witnesses = Vec::with_capacity(requests.len());
     for req in requests {
+        let obs = observed(req)?;
         let guarded = !req.guards.is_empty() || req.semantic.is_some();
-        let window = if guarded {
-            GUARDED_TRANSPORT_CEILING_NS
+        let expiry = if guarded {
+            match req.deadline_monotonic_ns {
+                0 => u64::MAX,
+                earlier => earlier,
+            }
         } else {
-            validity_ns(!matches!(req.act, Act::Enter { immediate: false, .. }))
-        };
-        let ceiling = observed(req)?
-            .checked_add(window)
-            .ok_or("deadline overflow")?;
-        let expiry = match req.deadline_monotonic_ns {
-            0 => ceiling,
-            earlier => earlier.min(ceiling),
+            let ceiling = obs
+                .checked_add(validity_ns(!matches!(
+                    req.act,
+                    Act::Enter {
+                        immediate: false,
+                        ..
+                    }
+                )))
+                .ok_or("deadline overflow")?;
+            match req.deadline_monotonic_ns {
+                0 => ceiling,
+                earlier => earlier.min(ceiling),
+            }
         };
         req.deadline_monotonic_ns = expiry;
         witnesses.push(desk::hot_path::Authorization::new(req, expiry)?.json());
@@ -3915,6 +3970,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut publication = intake::markets::Markets::open(&ring).map_err(|e| e.to_string())?;
     let submit = Arc::clone(&slot);
     let worker_bodies = desk::tape_bodies(blobs.clone());
+    let worker_blobs = blobs.clone();
     std::thread::Builder::new()
         .name("portfolio".into())
         .spawn(move || {
@@ -3922,7 +3978,14 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let mut compiler = Compiler::default().with_bodies(Some(worker_bodies));
             let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
             while let Ok(job) = jobs.recv() {
-                let answer = job.price(&mut economic, &mut compiler, &mut kinds, &submit, &mut publication);
+                let answer = job.price(
+                    &mut economic,
+                    &mut compiler,
+                    &mut kinds,
+                    &submit,
+                    &mut publication,
+                    &worker_blobs,
+                );
                 if send_result.send(answer).is_err() {
                     break;
                 }
@@ -4593,6 +4656,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
 /// deferred System One schedules, and the digest of its counts.
 struct Cited {
     market: Option<Value>,
+    market_blob: bool,
     at: u64,
     gaps: Vec<(u64, u64)>,
     semantic_next: u64,
@@ -4809,11 +4873,49 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
             }
             _ => return Err("conflicting interruption evidence".into()),
         };
+        let (market, market_blob) = match evidence.get("market") {
+            None => (None, false),
+            Some(raw_market) => match raw_market.get("blob") {
+                None => (Some(raw_market.clone()), false),
+                Some(blob) => {
+                    let sha_hex = blob
+                        .get("sha256")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("invalid market blob digest at {cut}"))?;
+                    let sha256 = parse_digest(sha_hex)?;
+                    let expected_bytes = blob
+                        .get("bytes")
+                        .and_then(Value::as_u64)
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| format!("invalid market blob length at {cut}"))?;
+                    let mut blob_reader = reader
+                        .blob_store()
+                        .reader(sha256, expected_bytes)
+                        .map_err(|e| format!("open market evidence blob at {cut}: {e}"))?;
+                    let mut payload_bytes = Vec::new();
+                    std::io::Read::read_to_end(&mut blob_reader, &mut payload_bytes)
+                        .map_err(|e| format!("read market evidence blob at {cut}: {e}"))?;
+                    blob_reader
+                        .finish()
+                        .map_err(|e| format!("verify market evidence blob at {cut}: {e}"))?;
+                    let loaded: Value = serde_json::from_slice(&payload_bytes)
+                        .map_err(|e| format!("decode market evidence blob at {cut}: {e}"))?;
+                    if loaded.get("run") != raw_market.get("run")
+                        || loaded.get("monotonic_ns") != raw_market.get("monotonic_ns")
+                        || loaded.get("wall_ns") != raw_market.get("wall_ns")
+                    {
+                        return Err(format!("market evidence blob header mismatch at {cut}"));
+                    }
+                    (Some(loaded), true)
+                }
+            },
+        };
         cited.insert(
             key,
             Cited {
                 at,
-                market: evidence.get("market").cloned(),
+                market,
+                market_blob,
                 gaps: stated,
                 semantic_next,
                 semantic_origin,
@@ -4998,6 +5100,7 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let Cited {
                 at,
                 market,
+                market_blob,
                 gaps: stated,
                 semantic_next,
                 semantic_origin,
@@ -5043,6 +5146,11 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             }
             priced_evidence.market = market.clone().map(serde_json::from_value)
                 .transpose().map_err(|e| format!("market evidence at {cut}: {e}"))?;
+            priced_evidence.market_blobs = if *market_blob {
+                MarketEvidenceMode::HashOnly
+            } else {
+                MarketEvidenceMode::Inline
+            };
             let mut made = decide_at(
                 folded,
                 &mut compiler,
@@ -7325,7 +7433,7 @@ mod tests {
             .expect("authorize self-guarded passive order");
         assert_eq!(
             grants[0]["expires_monotonic_ns"],
-            late + GUARDED_TRANSPORT_CEILING_NS
+            u64::MAX
         );
 
         // Positive + adversarial control for Pareto-minimal conditional replacements:
@@ -7655,7 +7763,7 @@ mod tests {
         guarded[1].deadline_monotonic_ns = 12_000_000_000;
         guarded[1].semantic = guarded[0].semantic.clone();
         let g = authorize_requests(&mut guarded, |_| Ok(1)).unwrap();
-        assert_eq!(g[0]["expires_monotonic_ns"], GUARDED_TRANSPORT_CEILING_NS + 1);
+        assert_eq!(g[0]["expires_monotonic_ns"], u64::MAX);
         assert_eq!(guarded[1].deadline_monotonic_ns, 12_000_000_000);
     }
 

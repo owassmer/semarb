@@ -94,12 +94,18 @@ pub(super) fn clocks(exercise: &Exercise, now: u64) -> Result<(), &'static str> 
         if read.cut == 0 || read.cell_sequence == 0 || !read.cell_sequence.is_multiple_of(2) {
             return Err("invalid_market_publication");
         }
-        let valid_until = read.stamp.monotonic_ns.checked_add(read.max_age_ns)
-            .ok_or("market_age_overflow")?;
-        if now < read.stamp.monotonic_ns || now >= request.deadline_monotonic_ns
-            || request.deadline_monotonic_ns > valid_until
-        {
+        if now < read.stamp.monotonic_ns || now >= request.deadline_monotonic_ns {
             return Err("market_read_expired_or_extended");
+        }
+        // `u64::MAX` designates a guard- and source-epoch-covered dependency whose liveness is
+        // enforced directly at wire time by `Market::validate` (epoch, stream_id, flags, and
+        // QuoteGuard / SemanticGuard), with no artificial transport wall-clock cutoff.
+        if read.max_age_ns != u64::MAX {
+            let valid_until = read.stamp.monotonic_ns.checked_add(read.max_age_ns)
+                .ok_or("market_age_overflow")?;
+            if request.deadline_monotonic_ns > valid_until {
+                return Err("market_read_expired_or_extended");
+            }
         }
     }
     Ok(())
@@ -558,6 +564,116 @@ mod tests {
         };
         cells.write(slot, &retired).expect("retire");
         assert_eq!(validate(&good, &reader, 21, 11_100_000_000), Err("market_book_changed"));
+        std::fs::remove_dir_all(dir).expect("temporary cells");
+    }
+
+    #[test]
+    fn guard_and_epoch_covered_order_executes_past_60s_and_fences_immediately_on_breach_or_epoch_bump() {
+        let dir = std::env::temp_dir().join(format!(
+            "semarb-exercise-unguarded-wall-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temporary cells");
+        let path = dir.join("books.cells");
+        let cells = Cells::create(&path, 22).expect("cells");
+        cells.origin("kalshi", 4, false).expect("open origin");
+        let slot = cells.register_book("kalshi", b"kalshi market", b"KX-GUARD").expect("book");
+        let bids = [(46i64, 5i64)];
+        let asks = [(47i64, 5i64)];
+        let snapshot = CellBook {
+            book_sequence: 10,
+            receipt: 100,
+            epoch: 4,
+            wall_ns: 4_000,
+            monotonic_ns: 4_000_000_000,
+            stream_id: 3,
+            bid_scales: (2, 0),
+            ask_scales: (2, 0),
+            flags: 0,
+            bids: &bids,
+            asks: &asks,
+        };
+        cells.write(slot, &snapshot).expect("publish book");
+        let reader = Mutex::new(Sources::new(path, 22));
+        let listing = Agreement::of(Scoped::of(b"kalshi market", b"KX-GUARD"));
+        let book_source = GuardSource::Book {
+            origin: "kalshi".into(),
+            listing: listing.clone(),
+        };
+        let target = MarketRead {
+            source: book_source.clone(),
+            stream_label: None,
+            run: 22,
+            slot,
+            cell_sequence: 2,
+            epoch: Some(4),
+            stream_id: Some(3),
+            generation: 105,
+            version: [3; 32],
+            cut: 101,
+            stamp: Stamp {
+                wall_ns: 4_000,
+                monotonic_ns: 4_000_000_000,
+            },
+            valid_ns: None,
+            max_age_ns: u64::MAX,
+        };
+        let request = OrderRequest {
+            client_order_id: "guarded-long-lived".into(),
+            origin: "kalshi".into(),
+            account: None,
+            act: Act::Enter {
+                listing,
+                intent: OrderIntent::BuyLong,
+                quantity: Q::one(),
+                limit: scaled_i64_to_q(47, 2).expect("limit"),
+                immediate: false,
+                post_only: true,
+            },
+            deadline_monotonic_ns: u64::MAX,
+            decision: Some(DecisionRef {
+                menu: [3; 32],
+                alternative: 0,
+                chain: [5; 32],
+                cut: 105,
+            }),
+            guards: vec![QuoteGuard {
+                source: book_source,
+                low: Some(scaled_i64_to_q(46, 2).expect("low")),
+                high: Some(scaled_i64_to_q(47, 2).expect("high")),
+            }],
+            contingent: None,
+            semantic: None,
+        };
+        let good = Exercise {
+            request,
+            reads: vec![target],
+        };
+        // Positive: guarded order executes cleanly 5 minutes (300 s) later while guard + epoch hold.
+        assert_eq!(validate(&good, &reader, 22, 304_000_000_000), Ok(()));
+        // Adversarial: explicit economic deadline still strictly enforces expiry.
+        let mut econ = good.clone();
+        econ.request.deadline_monotonic_ns = 200_000_000_000;
+        assert_eq!(
+            validate(&econ, &reader, 22, 200_000_000_000),
+            Err("market_read_expired_or_extended")
+        );
+        // Adversarial: finite max_age_ns overflow still fails closed.
+        let mut overflow = good.clone();
+        overflow.reads[0].max_age_ns = u64::MAX - 1;
+        assert_eq!(
+            validate(&overflow, &reader, 22, 5_000_000_000),
+            Err("market_age_overflow")
+        );
+        // Adversarial: epoch bump / disconnect immediately fences the guarded order.
+        let mut bumped = snapshot;
+        bumped.epoch = 5;
+        cells.write(slot, &bumped).expect("epoch bump");
+        assert_eq!(
+            validate(&good, &reader, 22, 304_000_000_000),
+            Err("market_book_changed")
+        );
         std::fs::remove_dir_all(dir).expect("temporary cells");
     }
 }

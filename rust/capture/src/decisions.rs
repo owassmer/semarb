@@ -22,7 +22,43 @@ use crate::StopSignal;
 pub(crate) mod grants;
 use grants::Publication;
 
-fn decode_request(bytes: &[u8], next: Seq) -> Result<(Record, Vec<Seq>), String> {
+fn parse_hex_digest(hex: &str) -> Result<[u8; 32], String> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return Err("invalid_market_evidence_blob_digest".to_owned());
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
+            .map_err(|_| "invalid_market_evidence_blob_digest".to_owned())?;
+    }
+    Ok(out)
+}
+
+fn market_evidence_blob(payload: &Value) -> Result<Option<EconomicBlobRef>, String> {
+    let Some(blob) = payload
+        .get("evidence")
+        .and_then(|ev| ev.get("market"))
+        .and_then(|market| market.get("blob"))
+    else {
+        return Ok(None);
+    };
+    let Some(obj) = blob.as_object() else {
+        return Err("invalid_market_evidence_blob".to_owned());
+    };
+    let sha256 = obj
+        .get("sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "invalid_market_evidence_blob_digest".to_owned())
+        .and_then(parse_hex_digest)?;
+    let bytes = obj
+        .get("bytes")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .ok_or_else(|| "invalid_market_evidence_blob_bytes".to_owned())?;
+    Ok(Some(EconomicBlobRef { sha256, bytes }))
+}
+
+fn decode_request(bytes: &[u8], next: Seq) -> Result<(Record, Vec<Seq>, Option<EconomicBlobRef>), String> {
     let request: Value = serde_json::from_slice(bytes).map_err(|e| format!("invalid_json: {e}"))?;
     if request.get("kind").and_then(Value::as_str) != Some("economic_decision") {
         return Err("derived_record_endpoint_requires_economic_decision".to_owned());
@@ -40,6 +76,7 @@ fn decode_request(bytes: &[u8], next: Seq) -> Result<(Record, Vec<Seq>), String>
         .filter(|n| *n != 0)
         .ok_or("invalid_decision_schema")?;
     let schema = u16::try_from(schema).map_err(|_| "decision_schema_overflow")?;
+    let mut market_blob = None;
     let payload = match schema {
         ECONOMIC_INLINE_SCHEMA => {
             let payload = request
@@ -49,6 +86,7 @@ fn decode_request(bytes: &[u8], next: Seq) -> Result<(Record, Vec<Seq>), String>
             if payload.get("cut").and_then(Value::as_u64) != Some(cut) {
                 return Err("decision_cut_mismatch".to_owned());
             }
+            market_blob = market_evidence_blob(payload)?;
             serde_json::to_vec(payload).map_err(|e| format!("encode_decision: {e}"))?
         }
         ECONOMIC_BLOB_SCHEMA => {
@@ -103,6 +141,7 @@ fn decode_request(bytes: &[u8], next: Seq) -> Result<(Record, Vec<Seq>), String>
             payload,
         },
         evidence,
+        market_blob,
     ))
 }
 
@@ -241,7 +280,13 @@ fn record_request(bytes: &[u8], writer: &TapeWriter, publication: &mut Publicati
         forecast.validate(env.seq, env.stamp.wall_ns)?;
         return Ok(env.seq);
     }
-    let (record, evidence) = decode_request(bytes, writer.next_seq())?;
+    let (record, evidence, market_blob) = decode_request(bytes, writer.next_seq())?;
+    if let Some(reference) = market_blob {
+        writer
+            .blob_store()
+            .sync_verified(&reference.sha256, reference.bytes)
+            .map_err(|error| blob_failure(&reference, "market_evidence_sync", error.kind()))?;
+    }
     if let Record::EconomicDecision {
         cut,
         schema: ECONOMIC_BLOB_SCHEMA,
@@ -568,6 +613,46 @@ mod tests {
             "decision_cut_mismatch"
         );
         assert_eq!(writer.next_seq(), Seq(1));
+        drop(writer);
+        fs::remove_dir_all(root).expect("remove test archive");
+    }
+
+    #[test]
+    fn inline_decision_with_market_evidence_blob_verifies_blob_and_rejects_missing_or_corrupt() {
+        let (root, writer) = writer_with_prefix("market_blob");
+        let market_payload = br#"{"run":7,"begin":0,"end":1,"wall_ns":10,"monotonic_ns":10,"observations":"","last_receipt":null,"schedule":[],"gaps":[]}"#;
+        let reference = archive_payload(&writer, market_payload);
+        let inline_req = |sha_hex: String, bytes: u64| {
+            serde_json::to_vec(&serde_json::json!({
+                "kind": "economic_decision",
+                "cut": 1,
+                "schema": ECONOMIC_INLINE_SCHEMA,
+                "evidence_seqs": [],
+                "decision": {
+                    "cut": 1,
+                    "evidence": {
+                        "market": {
+                            "run": 7,
+                            "monotonic_ns": 10,
+                            "wall_ns": 10,
+                            "blob": { "sha256": sha_hex, "bytes": bytes }
+                        }
+                    }
+                }
+            }))
+            .expect("inline req")
+        };
+        // Adversarial: wrong length is rejected before appending to WAL.
+        let bad_len = inline_req(digest_hex(&reference.sha256), reference.bytes + 1);
+        assert!(persist_request(&bad_len, &writer).is_err());
+        assert_eq!(writer.next_seq(), Seq(1));
+        // Adversarial: missing blob digest is rejected before appending to WAL.
+        let missing = inline_req(digest_hex(&[0xAB; 32]), reference.bytes);
+        assert!(persist_request(&missing, &writer).is_err());
+        assert_eq!(writer.next_seq(), Seq(1));
+        // Positive: verified market evidence blob persists cleanly.
+        let good = inline_req(digest_hex(&reference.sha256), reference.bytes);
+        assert_eq!(persist_request(&good, &writer).expect("persist market blob ref"), Seq(1));
         drop(writer);
         fs::remove_dir_all(root).expect("remove test archive");
     }
