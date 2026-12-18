@@ -1175,7 +1175,9 @@ impl TapeWriter {
         Ok(since)
     }
 
-    fn default_durable_class(&self) -> StorageClass {
+    /// Default durable storage class: `StorageClass::Custody` once the custody lane is active,
+    /// otherwise `StorageClass::Permanent`.
+    pub fn default_durable_class(&self) -> StorageClass {
         if self.custody_lane_active.load(Ordering::Acquire) {
             StorageClass::Custody
         } else {
@@ -1324,9 +1326,10 @@ impl TapeWriter {
         guard.dir.clone()
     }
 
-    /// Append a record to the permanent unpruned ledger store (fail-closed default).
+    /// Append a durable record (routes to `StorageClass::Custody` once the custody lane is active,
+    /// otherwise `StorageClass::Permanent`).
     pub fn append(&self, record: Record) -> io::Result<Envelope> {
-        self.append_with_class(record, StorageClass::Permanent)
+        self.append_with_class(record, self.default_durable_class())
     }
 
     /// Append a record with an explicit [`StorageClass`].

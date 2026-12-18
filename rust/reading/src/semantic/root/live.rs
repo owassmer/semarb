@@ -187,7 +187,7 @@ encoded_choice!(Slot {
     1 => Word(f0),
 });
 encoded_record!(Lesson { evidence, record, choice, programs, layers, slots, bodies, construction });
-encoded_record!(Construction { pool, space, unexplained, members, settled_members, offers, literals, failures, slots, strikes, coordinates; derived form_prefix });
+encoded_record!(Construction { pool, space, unexplained, members, settled_members, offers, literals, source_owner, failures, slots, strikes, coordinates; derived form_prefix });
 encoded_record!(Binding { fixing, declared, governing, documents, evidence, combination });
 
 impl Encoded for PortLayout {

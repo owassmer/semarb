@@ -1094,6 +1094,9 @@ struct Construction {
     /// may use. A number that differs from one listing to the next (a date, a strike) is never a
     /// literal.
     literals: Option<BTreeSet<Vec<u8>>>,
+    /// Earliest determined listing `(record, claim)` supplying the canonical `Source` document
+    /// when `literals` narrows, matching cold `read_view` reconstruction identically.
+    source_owner: Option<(Record, ClaimId)>,
     /// Number of ended/settled listings purged out of `members` whose learned statistics survive
     /// in this construction (preventing deletion when all currently open contracts expire).
     settled_members: usize,
@@ -3375,6 +3378,9 @@ impl SystemOne {
             if c.members.remove(&claim) {
                 c.settled_members += 1;
             }
+            if let (Some((_, trial, _)), Some(space)) = (&previous.determined, &mut c.space) {
+                space.absorb_confirming(trial);
+            }
         }
         for key in previous.families() {
             if let Some(ids) = self.whole_text.get_mut(&key) {
@@ -4076,9 +4082,16 @@ impl SystemOne {
                         }
                     }
                 }
+                let owner_removed = c
+                    .source_owner
+                    .as_ref()
+                    .is_some_and(|(_, owner)| *owner == claim);
+                if owner_removed {
+                    c.source_owner = None;
+                }
                 let retracted = match (&previous.determined, &mut c.space) {
                     (Some((_, old_trial, _)), Some(space)) => space.retract_deferred(old_trial),
-                    _ => false,
+                    (None, Some(_)) | (Some(_), None) | (None, None) => false,
                 };
                 if c.members.is_empty() && c.settled_members == 0 {
                     let gone: Vec<Program> = c.programs().to_vec();
@@ -4087,7 +4100,7 @@ impl SystemOne {
                         set.remove(previous.construction.as_str());
                     }
                     self.pool_shift(&previous.read.pool, &gone, &[]);
-                } else if retracted {
+                } else if retracted || (owner_removed && c.space.is_some()) {
                     dirty.insert(previous.construction.as_ref().clone());
                 }
             }
@@ -4141,6 +4154,7 @@ impl SystemOne {
                     settled_members: 0,
                     offers: BTreeMap::new(),
                     literals: None,
+                    source_owner: None,
                     failures: BTreeMap::new(),
                     slots: written.len(),
                     strikes: BTreeSet::new(),
@@ -4164,18 +4178,8 @@ impl SystemOne {
             };
             if c.literals.as_ref() != Some(&shared_literals) {
                 c.literals = Some(shared_literals);
-                if let Some(space) = &mut c.space {
-                    match source_of(&read, &written, c.literals.as_ref()) {
-                        Ok(new_source) => {
-                            if space.set_source_deferred(new_source) {
-                                dirty.insert(construction.as_ref().clone());
-                            }
-                        }
-                        Err(why) => {
-                            c.unexplained = Some(format!("source: {why}"));
-                            dirty.insert(construction.as_ref().clone());
-                        }
-                    }
+                if c.space.is_some() {
+                    dirty.insert(construction.as_ref().clone());
                 }
             }
             let form = form_of(&c.form_prefix, &read);
@@ -4396,13 +4400,21 @@ impl SystemOne {
             .constructions
             .get_mut(construction.as_str())
             .ok_or("a listing's construction not held")?;
+        let rec = Record(fix.record.clone());
+        let takes_source = match &c.source_owner {
+            None => true,
+            Some((owner_rec, owner_claim)) => {
+                owner_rec
+                    .cmp(&rec)
+                    .then_with(|| self.claims.key(*owner_claim).cmp(&claim_key))
+                    == Ordering::Greater
+            }
+        };
+        if takes_source {
+            c.source_owner = Some((rec, claim));
+        }
         let mut narrowed: Option<(Vec<Program>, Vec<bool>)> = None;
-        let has_deferred = dirty.contains(construction.as_str())
-            || self
-                .dirty_spaces
-                .as_ref()
-                .is_some_and(|set| set.contains(construction.as_str()));
-        if previous.is_some() || has_deferred {
+        if previous.is_some() || dirty.contains(construction.as_str()) {
             if let Some((_, old_trial, _)) = &previous {
                 if let Some(space) = &mut c.space {
                     space.retract_deferred(old_trial);
@@ -4614,18 +4626,62 @@ impl SystemOne {
         };
         let label = Arc::clone(&label.0);
         self.changing(&label);
+        let canonical_source = {
+            let c = self.constructions.get(construction).expect("held construction");
+            let listed = c
+                .source_owner
+                .as_ref()
+                .and_then(|(_, cid)| self.listings.get(cid))
+                .or_else(|| {
+                    c.members
+                        .iter()
+                        .filter_map(|&m| {
+                            let l = self.listings.get(&m)?;
+                            let (rec, _, _) = l.determined.as_ref()?;
+                            Some((rec, m, l))
+                        })
+                        .min_by(|(ra, ca, _), (rb, cb, _)| {
+                            by_mag(ra, rb)
+                                .then_with(|| self.claims.key(*ca).cmp(self.claims.key(*cb)))
+                        })
+                        .map(|(_, _, l)| l)
+                })
+                .or_else(|| {
+                    c.members
+                        .iter()
+                        .filter_map(|&m| self.listings.get(&m).map(|l| (m, l)))
+                        .min_by(|(a, _), (b, _)| self.claims.key(*a).cmp(self.claims.key(*b)))
+                        .map(|(_, l)| l)
+                });
+            listed.map(|l| source_of(&l.read, &l.written, c.literals.as_ref()))
+        };
         let c = self.constructions.get_mut(construction).expect("held construction");
         self.construction_search.visited += 1;
         self.construction_search.recomputed += 1;
         let before: Vec<Program> = c.programs().to_vec();
         if let Some(space) = &mut c.space {
-            space.sync()?;
-            if space.trials() == 0 {
-                c.space = None;
-                c.unexplained = None;
+            let mut source_error = None;
+            if let Some(res) = canonical_source {
+                match res {
+                    Ok(new_source) => {
+                        space.set_source_deferred(new_source);
+                    }
+                    Err(why) => {
+                        source_error = Some(format!("source: {why}"));
+                    }
+                }
+            }
+            if let Some(why) = source_error {
+                c.unexplained = Some(why);
             } else {
-                c.unexplained = space.unexplained().map(str::to_owned);
-                space.share(&mut self.programs);
+                space.sync()?;
+                if space.trials() == 0 {
+                    c.space = None;
+                    c.unexplained = None;
+                } else {
+                    c.unexplained = space.unexplained().map(str::to_owned);
+                    space.share(&mut self.programs);
+                }
             }
         }
         c.strikes = strikes_of(c.programs(), c.slots);

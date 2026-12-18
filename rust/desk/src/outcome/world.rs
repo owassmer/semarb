@@ -497,7 +497,29 @@ impl WorldDomain {
                             voidable_cols.push(col);
                         }
                     }
-                    table.add_void_basis(&voidable_cols);
+                    // classified(measured_machine): full subset rows when small; polynomial basis + exact ROMDD for large voidable events
+                    const MAX_ENUMERATED_VOID_ROWS: u128 = 1024;
+                    if fmdd
+                        .model_count()
+                        .is_some_and(|n| n <= MAX_ENUMERATED_VOID_ROWS)
+                    {
+                        if !voidable_cols.is_empty() && !table.rows.is_empty() {
+                            let refund = table.symbol((Resolution::VoidRefund, RuleBasisTag::VoidRefund));
+                            for &col in &voidable_cols {
+                                let prior = table.rows.len();
+                                for row_idx in 0..prior {
+                                    if table.rows[row_idx][col] == refund {
+                                        continue;
+                                    }
+                                    let mut row = table.rows[row_idx].to_vec();
+                                    row[col] = refund;
+                                    table.push(row);
+                                }
+                            }
+                        }
+                    } else {
+                        table.add_void_basis(&voidable_cols);
+                    }
                     if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
                         eprintln!(
                             "world_closure claims={} seeds={seeds} basis={} mdd_nodes={} mdd_models={:?} outcomes={}",

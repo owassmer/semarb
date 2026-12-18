@@ -3,7 +3,6 @@
 
 use tape::clock::Stamp;
 use tape::record::{Direction, Record};
-use tape::retention::StorageClass;
 use tape::store::TapeWriter;
 
 /// The record of `origin`'s checked-in declaration (`rows/sources`, as this build compiled it
@@ -34,7 +33,7 @@ pub fn declare(writer: &TapeWriter, origins: &[&str]) {
             monotonic_ns: 0,
         };
         let written = writer
-            .append_batch_stamped(vec![(stamp, readers(origin), StorageClass::Permanent)])
+            .append_batch_stamped(vec![(stamp, readers(origin), writer.default_durable_class())])
             .expect("declaration recorded");
         assert_eq!(written, 1);
     }

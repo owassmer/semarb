@@ -427,6 +427,9 @@ pub struct VersionSpace {
     /// Distinct awards observed per history key with exact multiplicity counts, enabling exact
     /// in-place contradiction recovery when a conflicting determination is retracted.
     paid: BTreeMap<Vec<u8>, Vec<(Awards, usize)>>,
+    /// Keys (`trial_key`) of defining trials (seeded, narrowed, revised, or refuted a candidate in
+    /// `resynthesize`) that must stay in `seen` so future `sync()` reproduces identical programs.
+    defining: BTreeSet<Vec<u8>>,
     total_trials: usize,
     dirty: bool,
     graphs: Vec<Program>,
@@ -483,6 +486,7 @@ impl VersionSpace {
             working: vec![],
             seen: BTreeMap::new(),
             paid: BTreeMap::new(),
+            defining: BTreeSet::new(),
             total_trials: 0,
             dirty: false,
             graphs: vec![],
@@ -532,11 +536,14 @@ impl VersionSpace {
             };
             let mut consistent = Vec::with_capacity(found.len());
             let mut refuting: Option<Trial> = None;
+            let mut active_defining: BTreeSet<Vec<u8>> =
+                self.working.iter().map(trial_key).collect();
             for g in found {
                 let mut holds = true;
-                for (t, _) in self.seen.values() {
+                for (tkey, (t, _)) in &self.seen {
                     if !self.admits(&g, t)? {
                         holds = false;
+                        active_defining.insert(tkey.clone());
                         if refuting.is_none() && !self.working.contains(t) {
                             refuting = Some(t.clone());
                         }
@@ -548,10 +555,14 @@ impl VersionSpace {
                 }
             }
             if !consistent.is_empty() {
+                self.defining = active_defining;
                 return Ok(Ok(consistent));
             }
             match refuting {
-                Some(t) => self.working.push(t),
+                Some(t) => {
+                    self.defining.insert(trial_key(&t));
+                    self.working.push(t);
+                }
                 None => {
                     return Ok(Err(
                         "the working set's programs are refuted by trials already in it".into(),
@@ -623,10 +634,52 @@ impl VersionSpace {
             }
         }
         if removed_distinct {
+            self.defining.remove(&tkey);
             self.working.retain(|w| w != trial);
         }
         self.dirty = true;
         true
+    }
+
+    /// Under `evict_ended`, drop a purely confirming `Trial` payload once its ended listing is
+    /// purged: keeps every defining, working, or conflicting trial in `seen` and preserves exact
+    /// `total_trials` so future `sync()` reproduces identical programs while bounding memory.
+    pub fn absorb_confirming(&mut self, trial: &Trial) -> bool {
+        if self.dirty || self.unexplained.is_some() || self.graphs.is_empty() {
+            return false;
+        }
+        let tkey = trial_key(trial);
+        if self.defining.contains(&tkey) || self.working.contains(trial) {
+            return false;
+        }
+        let hkey = history_key(&trial.history);
+        if self.paid.get(&hkey).is_some_and(|entries| entries.len() > 1) {
+            return false;
+        }
+        let removed = match self.seen.get_mut(&tkey) {
+            Some((_, count)) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => {
+                self.seen.remove(&tkey);
+                true
+            }
+            None => return false,
+        };
+        if let Some(entries) = self.paid.get_mut(&hkey) {
+            if let Some(pos) = entries.iter().position(|(a, _)| a == &trial.awards) {
+                if entries[pos].1 > 1 {
+                    entries[pos].1 -= 1;
+                } else {
+                    entries.remove(pos);
+                }
+            }
+            if entries.is_empty() {
+                self.paid.remove(&hkey);
+            }
+        }
+        removed
     }
 
     /// Update the version space's literal/document [`Source`] in place; call [`Self::sync`] to
@@ -714,6 +767,7 @@ impl VersionSpace {
             return Ok(Narrowing::Unexplained(why));
         }
         if was_empty {
+            self.defining.insert(trial_key(&trial));
             self.working.push(trial);
             return Ok(match self.resynthesize()? {
                 Ok(graphs) => {
@@ -735,6 +789,7 @@ impl VersionSpace {
         }
         let before = self.graphs.clone();
         if admitted.iter().any(|&a| a) {
+            self.defining.insert(trial_key(&trial));
             self.graphs = before
                 .iter()
                 .zip(&admitted)
@@ -743,6 +798,7 @@ impl VersionSpace {
                 .collect();
             return Ok(Narrowing::Narrowed { before, admitted });
         }
+        self.defining.insert(trial_key(&trial));
         self.working.push(trial);
         Ok(match self.resynthesize()? {
             Ok(graphs) => {
