@@ -653,6 +653,9 @@ struct EvidenceRef<'a> {
     semantic_next: u64,
     /// Exclusive receipt cut from which the semantic fold booted (`0` for cut-0 folds).
     semantic_origin: u64,
+    /// Whether the semantic fold retracted ended/closed/settled clauses after absorbing their
+    /// sufficient statistics.
+    semantic_evict_ended: bool,
     /// The receipt the publication priced from is next to take, or `None` when priced from the
     /// blank publication while waiting for a catalog reply covering the floor.
     semantic_publication: Option<u64>,
@@ -685,6 +688,7 @@ impl Evidence {
             heads: self.heads,
             semantic_next: self.semantic_next,
             semantic_origin: self.semantic_origin,
+            semantic_evict_ended: self.semantic_evict_ended,
             semantic_publication: self.semantic_publication,
             seed_digest: self.seed_digest,
             lowered: &self.lowered,
@@ -1494,6 +1498,9 @@ fn prepare_at(
     if evidence.semantic_origin > 0 {
         ev_obj["semantic_origin"] = json!(evidence.semantic_origin);
     }
+    if evidence.semantic_evict_ended {
+        ev_obj["semantic_evict_ended"] = json!(true);
+    }
     if let Some(heads) = evidence.heads {
         if heads.next() != cut || heads.chain() != chain {
             return Err("decision does not name its joined ledger prefix".into());
@@ -2301,6 +2308,9 @@ struct Evidence {
     semantic_next: u64,
     /// Exclusive receipt cut from which the semantic fold booted (`0` for cut-0 folds).
     semantic_origin: u64,
+    /// Whether the semantic fold retracted ended/closed/settled clauses after absorbing their
+    /// sufficient statistics.
+    semantic_evict_ended: bool,
     /// The receipt the publication priced from is next to take, or `None` when priced from the
     /// blank publication while waiting for a catalog reply covering the floor.
     semantic_publication: Option<u64>,
@@ -2705,6 +2715,7 @@ impl Tally {
             }));
         }
         let semantic_origin = census.origin_cut;
+        let semantic_evict_ended = census.evict_ended;
         let census = Self::census(census, pin, withheld);
         let lowered = publication.snapshot();
         Ok(EvidenceRef {
@@ -2719,6 +2730,7 @@ impl Tally {
             heads: self.heads,
             semantic_next: self.semantic_next,
             semantic_origin,
+            semantic_evict_ended,
             semantic_publication: published,
             seed_digest: self.seed_digest,
             lowered,
@@ -2756,6 +2768,7 @@ impl Tally {
         let pin = self.meaning.document_pin();
         let (publication, census, published, withheld) = self.meaning.priced(self.cut, &self.changes)?;
         let semantic_origin = census.origin_cut;
+        let semantic_evict_ended = census.evict_ended;
         let census = Self::census(census, pin, withheld);
         let lowered = Arc::clone(publication.snapshot());
         let fills = match live {
@@ -2775,6 +2788,7 @@ impl Tally {
             heads: self.heads,
             semantic_next: self.semantic_next,
             semantic_origin,
+            semantic_evict_ended,
             semantic_publication: published,
             seed_digest: self.seed_digest,
             lowered,
@@ -4316,6 +4330,9 @@ struct Cited {
     semantic_next: u64,
     /// Exclusive receipt cut from which the semantic fold booted (`0` for cut-0 folds).
     semantic_origin: u64,
+    /// Whether the semantic fold retracted ended/closed/settled clauses after absorbing their
+    /// sufficient statistics.
+    semantic_evict_ended: bool,
     /// The receipt the publication it priced from was next to take, or `None` for a blank publication.
     semantic_publication: Option<u64>,
     counts: String,
@@ -4494,6 +4511,18 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
                 }
             }
         };
+        let semantic_evict_ended = match evidence.get("semantic_evict_ended") {
+            None => false,
+            Some(Value::Bool(true)) => {
+                if semantic_publication.is_none() {
+                    return Err(format!("blank publication cannot set semantic_evict_ended at {cut}"));
+                }
+                true
+            }
+            Some(_) => {
+                return Err(format!("decision at {cut} names an invalid semantic_evict_ended"));
+            }
+        };
         if stated.len() < gaps.len() || stated[..gaps.len()] != gaps[..] {
             return Err(format!(
                 "the decision at {cut} states gaps its predecessors' do not begin"
@@ -4520,6 +4549,7 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
                 gaps: stated,
                 semantic_next,
                 semantic_origin,
+                semantic_evict_ended,
                 semantic_publication,
                 counts: counts.to_owned(),
                 replay_after,
@@ -4563,30 +4593,36 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     for (&key, citation) in &cited {
         last_use.insert(citation.at, key);
     }
-    // Each `(origin_cut, pub_cut)` a recorded valuation priced from: replay boots any nonzero
-    // semantic origin from the exact catalog-plane `View` at `origin_cut`, pins each publication
-    // at `pub_cut`, and withholds what the changes after it can move. Each is let go after the
-    // last valuation that priced from it. Decisions priced from a blank publication (`None`) pin
-    // nothing and price from the blank mirror directly.
-    let mut pins: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    // Each `((origin_cut, evict_ended), pub_cut)` a recorded valuation priced from: replay boots
+    // any nonzero semantic origin from the exact catalog-plane `View` at `origin_cut`, pins each
+    // publication at `pub_cut`, and withholds what the changes after it can move. Each is let go
+    // after the last valuation that priced from it. Decisions priced from a blank publication
+    // (`None`) pin nothing and price from the blank mirror directly.
+    let mut pins: BTreeMap<u64, BTreeSet<semantics::ReaderKey>> = BTreeMap::new();
     let mut all_pin_cuts: BTreeSet<u64> = BTreeSet::new();
-    let mut origin_last_pin: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut needed: BTreeMap<u64, BTreeSet<Option<(u64, u64)>>> = BTreeMap::new();
-    let mut pin_use: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+    let mut origin_last_pin: BTreeMap<semantics::ReaderKey, u64> = BTreeMap::new();
+    let mut needed: BTreeMap<u64, BTreeSet<Option<(semantics::ReaderKey, u64)>>> = BTreeMap::new();
+    let mut pin_use: BTreeMap<(semantics::ReaderKey, u64), u64> = BTreeMap::new();
     for citation in cited.values() {
-        let key = citation.semantic_publication.map(|pub_cut| (citation.semantic_origin, pub_cut));
+        let reader_key = (citation.semantic_origin, citation.semantic_evict_ended);
+        let key = citation.semantic_publication.map(|pub_cut| (reader_key, pub_cut));
         needed.entry(citation.at).or_default().insert(key);
-        if let Some((origin, pin)) = key {
-            pins.entry(pin).or_default().insert(origin);
+        if let Some((rk, pin)) = key {
+            pins.entry(pin).or_default().insert(rk);
             all_pin_cuts.insert(pin);
-            let last_origin = origin_last_pin.entry(origin).or_default();
+            let last_origin = origin_last_pin.entry(rk).or_default();
             *last_origin = (*last_origin).max(pin);
-            let last = pin_use.entry((origin, pin)).or_default();
+            let last = pin_use.entry((rk, pin)).or_default();
             *last = (*last).max(citation.at);
         }
     }
-    let mut boot_origins: BTreeSet<u64> = origin_last_pin.keys().copied().filter(|&o| o > 0).collect();
-    let mut read: BTreeMap<(u64, Option<(u64, u64)>), Evidence> = BTreeMap::new();
+    let mut boot_origins: BTreeMap<u64, BTreeSet<bool>> = BTreeMap::new();
+    for &(origin, evict_ended) in origin_last_pin.keys() {
+        if origin > 0 {
+            boot_origins.entry(origin).or_default().insert(evict_ended);
+        }
+    }
+    let mut read: BTreeMap<(u64, Option<(semantics::ReaderKey, u64)>), Evidence> = BTreeMap::new();
     let mut reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
     let mut fold = Intake::with_blob_store(reader.blob_store());
     let mut catalog_pub = (split.is_none() && !boot_origins.is_empty()).then(|| {
@@ -4599,8 +4635,11 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     let documents = desk::catalog::Documents::at(&tape)?;
     let bodies = desk::tape_bodies(reader.blob_store());
-    let need_cut0 = origin_last_pin.contains_key(&0);
-    let mut tally = Tally::new(Meaning::reconstruct_replay(&documents, bodies.clone(), need_cut0)?)?;
+    let cut0_modes: Vec<bool> = origin_last_pin
+        .keys()
+        .filter_map(|&(origin, evict)| (origin == 0).then_some(evict))
+        .collect();
+    let mut tally = Tally::new(Meaning::reconstruct_replay(&documents, bodies.clone(), &cut0_modes)?)?;
     // No change before the first publication a recorded valuation priced from is read.
     tally.floor = match all_pin_cuts.first() {
         Some(&first) => first,
@@ -4643,18 +4682,20 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 Some(replay) => replay.folded(),
                 None => fold.folded(),
             };
-            if boot_origins.remove(&seq) {
+            if let Some(modes) = boot_origins.remove(&seq) {
                 let catalog_view = match (&split, &catalog_pub) {
                     (Some(replay), _) => replay.catalog_view(),
                     (None, Some(catalog)) => catalog.view(),
                     (None, None) => return Err("missing catalog view for nonzero semantic origin".into()),
                 };
-                tally.meaning.boot_origin(seq, catalog_view, &documents, bodies.clone())?;
+                for evict_ended in modes {
+                    tally.meaning.boot_origin(seq, evict_ended, catalog_view, &documents, bodies.clone())?;
+                }
             }
             if tally.cut == seq {
-                if let Some(origins) = pins.remove(&seq) {
-                    for origin in origins {
-                        tally.meaning.pin(origin, seq, &tally.changes)?;
+                if let Some(readers) = pins.remove(&seq) {
+                    for rk in readers {
+                        tally.meaning.pin(rk, seq, &tally.changes)?;
                     }
                     tally.meaning.retire_origins(seq, &origin_last_pin);
                 }
@@ -4692,17 +4733,19 @@ fn replay(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 gaps: stated,
                 semantic_next,
                 semantic_origin,
+                semantic_evict_ended,
                 semantic_publication,
                 counts,
                 replay_after,
             } = citation.ok_or("a decision without its evidence")?;
-            let read_key = semantic_publication.map(|pub_cut| (*semantic_origin, pub_cut));
+            let read_key = semantic_publication.map(|pub_cut| ((*semantic_origin, *semantic_evict_ended), pub_cut));
             let evidence = read.get(&(*at, read_key)).ok_or_else(|| {
                 format!("the evidence the decision at {cut} cites was never read")
             })?;
             if evidence.gaps != *stated
                 || evidence.semantic_next != *semantic_next
                 || evidence.semantic_origin != *semantic_origin
+                || evidence.semantic_evict_ended != *semantic_evict_ended
                 || evidence.semantic_publication != *semantic_publication
                 || hex(&evidence.digest) != *counts
             {
@@ -4881,12 +4924,15 @@ mod tests {
         Off,
         Live,
         CheckpointBoot,
+        CheckpointBootEvictEnded,
+        CheckpointBootEvictEndedTamperedFalse,
         CheckpointBootTamperedOrigin,
         CheckpointBootZeroOrigin,
         CheckpointBootPastPubOrigin,
         SilentBlank,
         SilentBlankMissingKey,
         SilentBlankWithOrigin,
+        SilentBlankWithEvictEnded,
     }
 
     fn write_recorded_tape_and_decision(
@@ -5249,11 +5295,18 @@ mod tests {
             | CatalogMode::CheckpointBootTamperedOrigin
             | CatalogMode::CheckpointBootZeroOrigin
             | CatalogMode::CheckpointBootPastPubOrigin => {
-                checkpoint_origin = semantics::verify_checkpoint_boot_catalog(dir, &ring, &mut tally)?;
+                checkpoint_origin =
+                    semantics::verify_checkpoint_boot_catalog(dir, &ring, &mut tally, false)?;
+            }
+            CatalogMode::CheckpointBootEvictEnded
+            | CatalogMode::CheckpointBootEvictEndedTamperedFalse => {
+                checkpoint_origin =
+                    semantics::verify_checkpoint_boot_catalog(dir, &ring, &mut tally, true)?;
             }
             CatalogMode::SilentBlank
             | CatalogMode::SilentBlankMissingKey
-            | CatalogMode::SilentBlankWithOrigin => {
+            | CatalogMode::SilentBlankWithOrigin
+            | CatalogMode::SilentBlankWithEvictEnded => {
                 // Bind a real catalog socket that completes the Forms handshake, reads requests,
                 // and NEVER sends a CatalogReply. Pricing MUST proceed immediately (both initially
                 // and after raising `tally.floor` as `jump::land` does) from the blank publication
@@ -5612,9 +5665,27 @@ mod tests {
                 broken["evidence"]["semantic_origin"] = json!(1u64);
                 serde_json::to_vec(&broken).map_err(|e| e.to_string())?
             }
+            CatalogMode::SilentBlankWithEvictEnded => {
+                assert_eq!(made.record["evidence"]["semantic_publication"], Value::Null);
+                let mut broken = made.record.clone();
+                broken["evidence"]["semantic_evict_ended"] = json!(true);
+                serde_json::to_vec(&broken).map_err(|e| e.to_string())?
+            }
             CatalogMode::CheckpointBoot => {
                 assert_eq!(made.record["evidence"]["semantic_origin"], json!(checkpoint_origin));
+                assert!(made.record["evidence"].get("semantic_evict_ended").is_none());
                 serde_json::to_vec(&made.record).map_err(|e| e.to_string())?
+            }
+            CatalogMode::CheckpointBootEvictEnded => {
+                assert_eq!(made.record["evidence"]["semantic_origin"], json!(checkpoint_origin));
+                assert_eq!(made.record["evidence"]["semantic_evict_ended"], json!(true));
+                serde_json::to_vec(&made.record).map_err(|e| e.to_string())?
+            }
+            CatalogMode::CheckpointBootEvictEndedTamperedFalse => {
+                assert_eq!(made.record["evidence"]["semantic_evict_ended"], json!(true));
+                let mut broken = made.record.clone();
+                broken["evidence"]["semantic_evict_ended"] = json!(false);
+                serde_json::to_vec(&broken).map_err(|e| e.to_string())?
             }
             CatalogMode::CheckpointBootTamperedOrigin => {
                 assert_eq!(made.record["evidence"]["semantic_origin"], json!(checkpoint_origin));
@@ -5866,6 +5937,52 @@ mod tests {
         args.insert("--tape".into(), d_boot.display().to_string());
         replay(args).expect("checkpoint-booted decision must replay byte-identically");
         let _ = std::fs::remove_dir_all(&d_boot);
+
+        // Positive: checkpoint-booted catalog with `evict_ended = true` emits
+        // `"semantic_evict_ended": true` and cold replay reproduces byte-for-byte identically.
+        let d_evict = scratch("checkpoint-boot-evict");
+        write_recorded_tape_and_decision(&d_evict, None, false, CatalogMode::CheckpointBootEvictEnded)
+            .expect("write checkpoint boot evict_ended");
+        let mut args = BTreeMap::new();
+        args.insert("--tape".into(), d_evict.display().to_string());
+        replay(args).expect("evict_ended checkpoint-booted decision must replay byte-identically");
+        let _ = std::fs::remove_dir_all(&d_evict);
+
+        // Adversarial: explicit `"semantic_evict_ended": false` MUST fail replay closed.
+        let d_evict_false = scratch("checkpoint-boot-evict-false");
+        let evict_cut = write_recorded_tape_and_decision(
+            &d_evict_false,
+            None,
+            false,
+            CatalogMode::CheckpointBootEvictEndedTamperedFalse,
+        )
+        .expect("write tampered evict_ended false");
+        let mut args = BTreeMap::new();
+        args.insert("--tape".into(), d_evict_false.display().to_string());
+        let err_evict_false = replay(args).expect_err("explicit false semantic_evict_ended must fail closed");
+        assert_eq!(
+            err_evict_false,
+            format!("decision at {evict_cut} names an invalid semantic_evict_ended")
+        );
+        let _ = std::fs::remove_dir_all(&d_evict_false);
+
+        // Adversarial: `"semantic_evict_ended": true` paired with blank publication MUST fail closed.
+        let d_blank_evict = scratch("blank-evict-ended");
+        let blank_evict_cut = write_recorded_tape_and_decision(
+            &d_blank_evict,
+            None,
+            false,
+            CatalogMode::SilentBlankWithEvictEnded,
+        )
+        .expect("write blank evict_ended");
+        let mut args = BTreeMap::new();
+        args.insert("--tape".into(), d_blank_evict.display().to_string());
+        let err_blank_evict = replay(args).expect_err("blank publication with semantic_evict_ended must fail closed");
+        assert_eq!(
+            err_blank_evict,
+            format!("blank publication cannot set semantic_evict_ended at {blank_evict_cut}")
+        );
+        let _ = std::fs::remove_dir_all(&d_blank_evict);
 
         // Adversarial 1: tampering `"semantic_origin"` to a non-catalog cut MUST fail replay closed.
         let d_shift = scratch("checkpoint-boot-tamper");

@@ -218,9 +218,9 @@ pub struct Delta {
     pub changed_claims: BTreeSet<ClaimKey>,
     pub lowered_claims: usize,
     relation: Arc<LoweredJointRelation>,
-    claims: Rows<Owner>,
-    factors: Rows<Owner>,
-    credal_factors: Rows<Owner>,
+    claims: Arc<Rows<Owner>>,
+    factors: Arc<Rows<Owner>>,
+    credal_factors: Arc<Rows<Owner>>,
 }
 
 fn incident<'a>(
@@ -270,12 +270,12 @@ pub struct Publication {
     through: u64,
     totals: Totals,
     delta: Arc<Delta>,
-    clauses: BTreeMap<ClaimKey, ClauseId>,
-    walls: Rows<ClauseId>,
-    credal_walls: Rows<ClauseId>,
-    programs: Rows<ClauseId>,
-    unlowered: Rows<String>,
-    classes: BTreeMap<String, BTreeSet<CoordSpan>>,
+    clauses: Arc<BTreeMap<ClaimKey, ClauseId>>,
+    walls: Arc<Rows<ClauseId>>,
+    credal_walls: Arc<Rows<ClauseId>>,
+    programs: Arc<Rows<ClauseId>>,
+    unlowered: Arc<Rows<String>>,
+    classes: Arc<BTreeMap<String, BTreeSet<CoordSpan>>>,
 }
 
 struct Production {
@@ -442,6 +442,113 @@ impl Publication {
         &self.delta.relation
     }
 
+    /// Share this publication's immutable relation and row indexes at `(through, revision)` with
+    /// zero deep cloning of `LoweredJointRelation` or incidence maps. Later edits copy-on-write.
+    pub fn share_at(&self, through: u64, revision: u64) -> Result<Self, String> {
+        if revision > through {
+            return Err("semantic revision beyond its source prefix".into());
+        }
+        let delta = Arc::new(Delta {
+            parent: None,
+            revision,
+            changed_claims: BTreeSet::new(),
+            lowered_claims: self.delta.relation.claims.len(),
+            relation: Arc::clone(&self.delta.relation),
+            claims: Arc::clone(&self.delta.claims),
+            factors: Arc::clone(&self.delta.factors),
+            credal_factors: Arc::clone(&self.delta.credal_factors),
+        });
+        Ok(Self {
+            producer: None,
+            rows: Work::default(),
+            through,
+            totals: self.totals.clone(),
+            delta,
+            clauses: Arc::clone(&self.clauses),
+            walls: Arc::clone(&self.walls),
+            credal_walls: Arc::clone(&self.credal_walls),
+            programs: Arc::clone(&self.programs),
+            unlowered: Arc::clone(&self.unlowered),
+            classes: Arc::clone(&self.classes),
+        })
+    }
+
+    /// Share this publication's immutable relation and row indexes as an incremental successor
+    /// to `parent` at `(through, revision)` carrying `changed_claims` and `lowered_claims`,
+    /// avoiding any deep clone of `LoweredJointRelation` or incidence maps even while concurrent
+    /// workers hold `parent`.
+    pub fn share_rebased(
+        &self,
+        through: u64,
+        parent: u64,
+        revision: u64,
+        changed_claims: BTreeSet<ClaimKey>,
+        lowered_claims: usize,
+    ) -> Result<Self, String> {
+        if revision > through {
+            return Err("semantic revision beyond its source prefix".into());
+        }
+        let delta = Arc::new(Delta {
+            parent: Some(parent),
+            revision,
+            changed_claims,
+            lowered_claims,
+            relation: Arc::clone(&self.delta.relation),
+            claims: Arc::clone(&self.delta.claims),
+            factors: Arc::clone(&self.delta.factors),
+            credal_factors: Arc::clone(&self.delta.credal_factors),
+        });
+        Ok(Self {
+            producer: None,
+            rows: Work::default(),
+            through,
+            totals: self.totals.clone(),
+            delta,
+            clauses: Arc::clone(&self.clauses),
+            walls: Arc::clone(&self.walls),
+            credal_walls: Arc::clone(&self.credal_walls),
+            programs: Arc::clone(&self.programs),
+            unlowered: Arc::clone(&self.unlowered),
+            classes: Arc::clone(&self.classes),
+        })
+    }
+
+    /// Collect every claim touched by `scope` (directly via its clauses or via factors owned by
+    /// those clauses/claims) into `out` without cloning the relation, returning how many claim
+    /// rows belong directly to `scope`.
+    pub fn claims_for_scope(&self, scope: &BTreeSet<ClauseId>, out: &mut BTreeSet<ClaimKey>) -> usize {
+        if scope.is_empty() {
+            return 0;
+        }
+        let kept = self.snapshot();
+        let mut owners: BTreeSet<Owner> = scope.iter().cloned().map(Owner::Declaration).collect();
+        let mut claim_slots = BTreeSet::new();
+        for clause in scope {
+            for &slot in self
+                .delta
+                .claims
+                .get(&Owner::Declaration(clause.clone()))
+                .into_iter()
+                .flatten()
+            {
+                if claim_slots.insert(slot) {
+                    let claim = &kept.claims[slot].claim;
+                    out.insert(claim.clone());
+                    owners.insert(Owner::Claim(listing_key(claim)));
+                }
+            }
+        }
+        for owner in &owners {
+            for &slot in self.delta.factors.get(owner).into_iter().flatten() {
+                out.extend(kept.factors[slot].claims.iter().cloned());
+            }
+            for &slot in self.delta.credal_factors.get(owner).into_iter().flatten() {
+                out.extend(kept.credal_factors[slot].claims.iter().cloned());
+            }
+        }
+        claim_slots.len()
+    }
+
     /// Project a closed component directly from the publication. A joint row
     /// can be indexed by several members and must be emitted exactly once.
     pub fn project(&self, scope: &BTreeSet<ClauseId>) -> LoweredJointRelation {
@@ -550,11 +657,19 @@ impl Publication {
     fn replace(&mut self, scope: &BTreeSet<ClauseId>, incoming: LoweredJointRelation) {
         let delta = Arc::make_mut(&mut self.delta);
         let kept = Arc::make_mut(&mut delta.relation);
+        let claims_index = Arc::make_mut(&mut delta.claims);
+        let factors_index = Arc::make_mut(&mut delta.factors);
+        let credal_factors_index = Arc::make_mut(&mut delta.credal_factors);
+        let clauses_map = Arc::make_mut(&mut self.clauses);
+        let walls_index = Arc::make_mut(&mut self.walls);
+        let credal_walls_index = Arc::make_mut(&mut self.credal_walls);
+        let programs_index = Arc::make_mut(&mut self.programs);
+        let unlowered_index = Arc::make_mut(&mut self.unlowered);
+        let classes_map = Arc::make_mut(&mut self.classes);
         let changed = &mut delta.changed_claims;
         let mut owners: BTreeSet<_> = scope.iter().cloned().map(Owner::Declaration).collect();
         for clause in scope {
-            for slot in delta
-                .claims
+            for slot in claims_index
                 .get(&Owner::Declaration(clause.clone()))
                 .into_iter()
                 .flatten()
@@ -569,7 +684,7 @@ impl Publication {
                 .map(|c| Owner::Claim(listing_key(&c.claim))),
         );
         patch(
-            &mut delta.claims,
+            claims_index,
             &mut kept.claims,
             &owners,
             incoming.claims,
@@ -585,10 +700,9 @@ impl Publication {
             },
             |claim, add| {
                 if add {
-                    self.clauses
-                        .insert(claim.claim.clone(), claim.clause.clone());
+                    clauses_map.insert(claim.claim.clone(), claim.clause.clone());
                 } else {
-                    self.clauses.remove(&claim.claim);
+                    clauses_map.remove(&claim.claim);
                 }
                 changed.insert(claim.claim.clone());
                 if matches!(claim.reading, LoweredReading::Competing { .. }) {
@@ -600,14 +714,14 @@ impl Publication {
         // Removing one reading can leave another for the same claim in
         // its original slot, with no insertion to refresh this lookup.
         for key in changed.iter() {
-            if !self.clauses.contains_key(key) {
-                if let Some(slot) = delta.claims.get(&Owner::Listing(listing_key(key))).and_then(|slots| slots.iter().find(|slot| &kept.claims[**slot].claim == key)) {
-                    self.clauses.insert(key.clone(), kept.claims[*slot].clause.clone());
+            if !clauses_map.contains_key(key) {
+                if let Some(slot) = claims_index.get(&Owner::Listing(listing_key(key))).and_then(|slots| slots.iter().find(|slot| &kept.claims[**slot].claim == key)) {
+                    clauses_map.insert(key.clone(), kept.claims[*slot].clause.clone());
                 }
             }
         }
         patch(
-            &mut delta.factors,
+            factors_index,
             &mut kept.factors,
             &owners,
             incoming.factors,
@@ -619,7 +733,7 @@ impl Publication {
             &mut self.rows,
         );
         patch(
-            &mut delta.credal_factors,
+            credal_factors_index,
             &mut kept.credal_factors,
             &owners,
             incoming.credal_factors,
@@ -631,7 +745,7 @@ impl Publication {
             &mut self.rows,
         );
         patch(
-            &mut self.walls,
+            walls_index,
             &mut kept.walls,
             scope,
             incoming.walls,
@@ -640,7 +754,7 @@ impl Publication {
             &mut self.rows,
         );
         patch(
-            &mut self.credal_walls,
+            credal_walls_index,
             &mut kept.credal_walls,
             scope,
             incoming.credal_walls,
@@ -649,7 +763,7 @@ impl Publication {
             &mut self.rows,
         );
         patch(
-            &mut self.programs,
+            programs_index,
             &mut kept.normative_programs,
             scope,
             incoming.normative_programs,
@@ -659,7 +773,7 @@ impl Publication {
         );
         let layers = scope.iter().map(|c| String::from(&c.layer)).collect();
         patch(
-            &mut self.unlowered,
+            unlowered_index,
             &mut kept.unlowered,
             &layers,
             incoming.unlowered,
@@ -675,17 +789,17 @@ impl Publication {
             &mut self.rows,
         );
         for layer in layers {
-            for root in self.classes.remove(&layer).into_iter().flatten() {
+            for root in classes_map.remove(&layer).into_iter().flatten() {
                 if let Some(members) = kept.coordinate_classes.remove(&root) {
                     for member in members {
-                        remove(&mut self.classes, &String::from(&member.layer), &root);
+                        remove(classes_map, &String::from(&member.layer), &root);
                     }
                 }
             }
         }
         for (root, members) in incoming.coordinate_classes {
             for member in &members {
-                self.classes
+                classes_map
                     .entry(String::from(&member.layer))
                     .or_default()
                     .insert(root.clone());
@@ -740,5 +854,63 @@ mod tests {
         assert_eq!(rows.len(), 3_001);
         assert_eq!(rows.iter().filter(|&&v| v == 0).count(), 1, "multiplicity must drop from 2 to 1");
         assert_eq!(index[&1].len(), 3_001);
+    }
+
+    #[test]
+    fn share_at_and_share_rebased_avoid_cloning_and_copy_on_write_on_advance() {
+        let layer = crate::semantic::egraph::Layer::new("pub-share-layer");
+        let clause = ClauseId::new(layer.clone(), crate::semantic::graph::ByteSpan::new(0, 4).unwrap()).unwrap();
+        let obs = CoordSpan::new(layer, crate::semantic::graph::ByteSpan::new(0, 4).unwrap()).unwrap();
+        let claim_key = ClaimKey { registry: "kalshi/market".into(), code: "SHARE-1".into() };
+        let prog = crate::formula::Program::new(crate::formula::Graph {
+            requirements: Vec::new(),
+            flows: Vec::new(),
+        });
+        let initial = LoweredJointRelation {
+            claims: vec![LoweredClaim {
+                claim: claim_key.clone(),
+                clause: clause.clone(),
+                edge: "e".into(),
+                construction: None,
+                basis: None,
+                observation: obs,
+                fixed: crate::formula::Bindings::new(),
+                slots: 0,
+                programs: vec![prog.clone()],
+                reading: LoweredReading::Collapsed { program: prog },
+                observation_term: None,
+                depends: crate::semantic::depends::Depends::default(),
+            }],
+            ..LoweredJointRelation::default()
+        };
+        let base = Publication::attach(10, 10, initial).unwrap();
+        let mut shared = base.share_at(20, 20).unwrap();
+        assert!(Arc::ptr_eq(base.snapshot(), shared.snapshot()));
+        assert!(Arc::ptr_eq(&base.delta().claims, &shared.delta().claims));
+        assert!(Arc::ptr_eq(&base.delta().factors, &shared.delta().factors));
+        assert!(Arc::ptr_eq(&base.delta().credal_factors, &shared.delta().credal_factors));
+        assert_eq!(shared.delta().parent, None);
+        assert_eq!(shared.delta().revision, 20);
+        assert_eq!(shared.delta().lowered_claims, 1);
+
+        let mut scope = BTreeSet::new();
+        scope.insert(clause.clone());
+        let mut touched = BTreeSet::new();
+        let counted = base.claims_for_scope(&scope, &mut touched);
+        assert_eq!(counted, 1);
+        assert!(touched.contains(&claim_key));
+        let rebased = base.share_rebased(21, 20, 21, touched, counted).unwrap();
+        assert!(Arc::ptr_eq(base.snapshot(), rebased.snapshot()));
+        assert_eq!(rebased.delta().parent, Some(20));
+        assert_eq!(rebased.delta().revision, 21);
+        assert_eq!(rebased.delta().lowered_claims, 1);
+
+        // Mutating `shared` via `advance` copy-on-writes cleanly without mutating `base`.
+        shared
+            .advance(20, 22, 22, &scope, LoweredJointRelation::default())
+            .unwrap();
+        assert!(shared.snapshot().claims.is_empty());
+        assert_eq!(base.snapshot().claims.len(), 1);
+        assert!(!Arc::ptr_eq(base.snapshot(), shared.snapshot()));
     }
 }

@@ -4709,6 +4709,19 @@ impl View {
         self.listings.values().map(|raw| self.resolved_listing(raw))
     }
 
+    /// Each held listing's agreement and earliest establishing record, without cloning or
+    /// resolving inherited parameters unless the raw listing itself holds no direct record.
+    pub fn listing_first_records(&self) -> impl ExactSizeIterator<Item = (Agreement, Option<Mag>)> + '_ {
+        self.listings.values().map(|raw| {
+            let agreement = Agreement::of(self.names.scoped(raw.agreement));
+            let first = match raw.records.first() {
+                Some(first) => Some(first.clone()),
+                None => self.resolved_listing(raw).records.into_iter().next(),
+            };
+            (agreement, first)
+        })
+    }
+
     pub fn listings(&self) -> Vec<Listing> {
         self.resolved_listings().collect()
     }

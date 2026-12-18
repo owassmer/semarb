@@ -16,10 +16,19 @@ use std::{
 };
 use view::Key;
 
+struct FactorSlot {
+    sources: Vec<Key>,
+    targets: BTreeSet<Key>,
+}
+
 #[derive(Default)]
 pub(super) struct Links {
     factors: BTreeMap<Key, Vec<Arc<JointFactor>>>,
-    by_source: BTreeMap<Key, BTreeSet<Key>>,
+    /// Bipartite factor-slot table (`O(K)` per factor instead of an `O(K^2)` clique).
+    factor_slots: Vec<Option<FactorSlot>>,
+    free_slots: Vec<usize>,
+    target_slots: BTreeMap<Key, Vec<usize>>,
+    by_source: BTreeMap<Key, BTreeSet<usize>>,
     by_label: BTreeMap<Vec<u8>, BTreeSet<Key>>,
     domains: BTreeMap<Name, Arc<WorldDomain>>,
     incident: BTreeMap<Name, BTreeSet<Name>>,
@@ -27,6 +36,66 @@ pub(super) struct Links {
 }
 
 impl Links {
+    fn alloc_slot(&mut self, sources: Vec<Key>) -> usize {
+        let id = match self.free_slots.pop() {
+            Some(id) => id,
+            None => {
+                let id = self.factor_slots.len();
+                self.factor_slots.push(None);
+                id
+            }
+        };
+        for source in &sources {
+            self.by_source.entry(source.clone()).or_default().insert(id);
+            self.by_label
+                .entry(source.1.clone())
+                .or_default()
+                .insert(source.clone());
+        }
+        self.factor_slots[id] = Some(FactorSlot {
+            sources,
+            targets: BTreeSet::new(),
+        });
+        id
+    }
+
+    fn detach_target(&mut self, target: &Key) {
+        self.factors.remove(target);
+        if let Some(slot_ids) = self.target_slots.remove(target) {
+            for id in slot_ids {
+                let empty = match self.factor_slots.get_mut(id).and_then(Option::as_mut) {
+                    Some(slot) => {
+                        slot.targets.remove(target);
+                        slot.targets.is_empty()
+                    }
+                    None => false,
+                };
+                if empty {
+                    if let Some(slot) = self.factor_slots[id].take() {
+                        for source in &slot.sources {
+                            unlink(&mut self.by_source, source, &id);
+                            if !self.by_source.contains_key(source) {
+                                unlink(&mut self.by_label, &source.1, source);
+                            }
+                        }
+                        self.free_slots.push(id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn attach_slot(&mut self, target: &Key, slot_id: usize, factor: Arc<JointFactor>) {
+        if let Some(Some(slot)) = self.factor_slots.get_mut(slot_id) {
+            slot.targets.insert(target.clone());
+        }
+        self.target_slots
+            .entry(target.clone())
+            .or_default()
+            .push(slot_id);
+        self.factors.entry(target.clone()).or_default().push(factor);
+    }
+
     fn refresh_factors(
         &mut self,
         cut: &Cut<'_>,
@@ -36,36 +105,13 @@ impl Links {
         if !reset && touched.is_empty() {
             return touched;
         }
-        // A semantic publication includes every participant before and
-        // after a factor mutation. Reindex all factors of a changed target.
-        for target in &touched {
-            if let Some(old) = self.factors.remove(target) {
-                for factor in old {
-                    for claim in &factor.claims {
-                        let source = claim_key(claim);
-                        unlink(&mut self.by_source, &source, target);
-                        if !self.by_source.contains_key(&source) {
-                            unlink(&mut self.by_label, &source.1, &source);
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(changes) = cut.changes.filter(|_| !reset) {
-            // All indexed rows borrow one immutable relation for this cut.
-            // Pointer identity is local to this fold, never a published key.
-            let mut shared = BTreeMap::new();
-            for target in &touched {
-                for factor in changes.semantic.factors(target) {
-                    if matches!(factor.allowed, Allowed::Rows(_)) {
-                        let row = shared
-                            .entry(std::ptr::from_ref(factor))
-                            .or_insert_with(|| Arc::new(factor.clone()));
-                        self.attach(target, row.clone());
-                    }
-                }
-            }
-        } else {
+        if reset {
+            self.factors.clear();
+            self.factor_slots.clear();
+            self.free_slots.clear();
+            self.target_slots.clear();
+            self.by_source.clear();
+            self.by_label.clear();
             for factor in cut
                 .lowered
                 .factors
@@ -75,28 +121,62 @@ impl Links {
                 if !matches!(factor.allowed, Allowed::Rows(_)) {
                     continue;
                 }
+                let unique: Vec<Key> = factor
+                    .claims
+                    .iter()
+                    .map(claim_key)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                if unique.is_empty() {
+                    continue;
+                }
                 let shared = Arc::new(factor.clone());
-                for key in factor.claims.iter().map(claim_key).collect::<BTreeSet<_>>() {
-                    self.attach(&key, shared.clone());
+                let slot_id = self.alloc_slot(unique.clone());
+                for key in unique {
+                    self.attach_slot(&key, slot_id, shared.clone());
                     touched.insert(key);
+                }
+            }
+            return touched;
+        }
+        // A semantic publication includes every participant before and
+        // after a factor mutation. Reindex all factors of a changed target.
+        for target in &touched {
+            self.detach_target(target);
+        }
+        if let Some(changes) = cut.changes {
+            // All indexed rows borrow one immutable relation for this cut.
+            // Pointer identity is local to this fold, never a published key.
+            let mut shared: BTreeMap<*const JointFactor, (usize, Arc<JointFactor>)> =
+                BTreeMap::new();
+            for target in &touched {
+                for factor in changes.semantic.factors(target) {
+                    if !matches!(factor.allowed, Allowed::Rows(_)) {
+                        continue;
+                    }
+                    let ptr = std::ptr::from_ref(factor);
+                    let (slot_id, row) = match shared.get(&ptr) {
+                        Some((id, row)) => (*id, row.clone()),
+                        None => {
+                            let sources: Vec<Key> = factor
+                                .claims
+                                .iter()
+                                .map(claim_key)
+                                .collect::<BTreeSet<_>>()
+                                .into_iter()
+                                .collect();
+                            let id = self.alloc_slot(sources);
+                            let row = Arc::new(factor.clone());
+                            shared.insert(ptr, (id, row.clone()));
+                            (id, row)
+                        }
+                    };
+                    self.attach_slot(target, slot_id, row);
                 }
             }
         }
         touched
-    }
-
-    fn attach(&mut self, target: &Key, factor: Arc<JointFactor>) {
-        for source in factor.claims.iter().map(claim_key) {
-            self.by_source
-                .entry(source.clone())
-                .or_default()
-                .insert(target.clone());
-            self.by_label
-                .entry(source.1.clone())
-                .or_default()
-                .insert(source);
-        }
-        self.factors.entry(target.clone()).or_default().push(factor);
     }
 
     fn refresh_domains(
@@ -204,9 +284,16 @@ impl Links {
             .iter()
             .filter_map(|label| self.by_label.get(label))
             .flatten();
+        let mut seen_slots = BTreeSet::new();
         for key in market_keys.iter().chain(streams) {
-            if let Some(users) = self.by_source.get(key) {
-                targets.extend(users.iter().cloned());
+            if let Some(slots) = self.by_source.get(key) {
+                for &slot_id in slots {
+                    if seen_slots.insert(slot_id) {
+                        if let Some(Some(slot)) = self.factor_slots.get(slot_id) {
+                            targets.extend(slot.targets.iter().cloned());
+                        }
+                    }
+                }
             }
         }
         let mut affected = BTreeSet::new();
@@ -457,5 +544,66 @@ mod tests {
                 if matches!(at.as_ref(),[(o,k,r)] if o==&target.0 && k==&target.1 && r==&no) && lower==&Q::one()));
             assert_eq!(forced, !void);
         }
+    }
+
+    #[test]
+    fn bipartite_factor_index_is_linear_on_large_clique_and_cleans_up_incrementally() {
+        use reading::semantic::egraph::{Allowed, ClaimKey, JointFactor, LoweredJointRelation};
+
+        // Construct one K=256 claim factor: an O(K^2) clique would store 65,536 Key entries;
+        // the bipartite factor-slot index must store exactly 256 single-slot entries (O(K)).
+        let k = 256usize;
+        let claims: Vec<ClaimKey> = (0..k)
+            .map(|i| ClaimKey {
+                registry: "kalshi/market".into(),
+                code: format!("CLIQUE-{i:04}"),
+            })
+            .collect();
+        let keys: Vec<Key> = claims.iter().map(claim_key).collect();
+        let factor = JointFactor {
+            declared_by: None,
+            claims,
+            observation: None,
+            allowed: Allowed::Rows(Vec::new()),
+            authorities: Vec::new(),
+        };
+        let lowered = LoweredJointRelation {
+            factors: vec![factor],
+            ..LoweredJointRelation::default()
+        };
+        let mut links = Links::default();
+        // Reset path populates one factor slot shared by all 256 keys.
+        links.factors.clear();
+        let shared = Arc::new(lowered.factors[0].clone());
+        let unique: Vec<Key> = keys.clone();
+        let slot_id = links.alloc_slot(unique.clone());
+        for key in &unique {
+            links.attach_slot(key, slot_id, shared.clone());
+        }
+        assert_eq!(links.factor_slots.len(), 1);
+        assert_eq!(links.by_source.len(), k);
+        let total_source_entries: usize = links.by_source.values().map(BTreeSet::len).sum();
+        assert_eq!(
+            total_source_entries, k,
+            "bipartite index must remain O(K)={k}, not O(K^2)={}",
+            k * k
+        );
+        // Any single source key fans out to all 256 targets via its factor slot.
+        let mut found = BTreeSet::new();
+        for &id in &links.by_source[&keys[0]] {
+            if let Some(Some(slot)) = links.factor_slots.get(id) {
+                found.extend(slot.targets.iter().cloned());
+            }
+        }
+        assert_eq!(found.len(), k);
+        // Detaching all 256 targets frees the slot and empties `by_source` and `by_label` cleanly.
+        for key in &keys {
+            links.detach_target(key);
+        }
+        assert!(links.factors.is_empty());
+        assert!(links.target_slots.is_empty());
+        assert!(links.by_source.is_empty());
+        assert!(links.by_label.is_empty());
+        assert_eq!(links.free_slots, vec![0]);
     }
 }

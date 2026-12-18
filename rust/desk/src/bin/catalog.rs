@@ -214,13 +214,24 @@ impl IdentityArgs {
     }
 }
 
+/// Open a live catalog `SystemOne` fold configured to retract ended/closed/settled clauses
+/// from the live hypergraph after absorbing their sufficient statistics.
+fn live_reader(
+    documents: &factors::Documents,
+    bodies: reading::corpus::Bodies,
+) -> Result<reading::semantic::live::SystemOne, String> {
+    let mut one = documents.reader(bodies)?;
+    one.set_evict_ended(true)?;
+    Ok(one)
+}
+
 fn identity_json(tape: &Path, blob_dir: Option<&PathBuf>) -> Result<serde_json::Value, String> {
     let dir = ops::plane_dir(tape, &ops::identity(), intake::Plane::Catalog);
     let blobs = blob_store(tape, blob_dir)?;
     let bodies = desk::tape_bodies(blobs);
     let documents = factors::Documents::at(tape)?;
     let epoch = documents.epoch(tape)?;
-    let fresh = documents.reader(bodies)?;
+    let fresh = live_reader(&documents, bodies)?;
     let id = factors::root::Identity::of(epoch, &fresh);
     let compatible = factors::root::find_compatible(&dir, id)?;
     let compatible_root = compatible.map(|found| {
@@ -325,11 +336,11 @@ fn serve(options: &Serve) -> Result<(), String> {
     let mut checked = identity;
     let documents = factors::Documents::at(tape)?;
     let epoch = documents.epoch(tape)?;
-    let fresh = documents.reader(bodies.clone())?;
+    let fresh = live_reader(&documents, bodies.clone())?;
     let root_id = factors::root::Identity::of(epoch, &fresh);
     let (mut follower, mut semantics, initial_anchor, warm_chain, mut last_root_cut) =
         match factors::root::restore_latest(&dir, &blobs, root_id, fresh, &mut || {
-            documents.reader(bodies.clone())
+            live_reader(&documents, bodies.clone())
         })? {
             factors::root::Restored::Warm {
                 replica,
@@ -2244,7 +2255,7 @@ mod tests {
         store.flush()?;
         let documents = factors::Documents::at(&tape)?;
         let epoch = documents.epoch(&tape)?;
-        let fresh = documents.reader(bodies)?;
+        let fresh = super::live_reader(&documents, bodies)?;
         let id = factors::root::Identity::of(epoch, &fresh);
         let raw = reading::semantic::root::write(&fresh);
         let cut = publisher.taken();

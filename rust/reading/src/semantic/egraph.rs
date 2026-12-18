@@ -2208,6 +2208,11 @@ impl CredalEGraph {
             .collect()
     }
 
+    /// Number of active clauses currently held in the hypergraph.
+    pub fn clause_count(&self) -> usize {
+        self.clauses.len()
+    }
+
     /// Apply an exact DBSP clause delta: retract any previous hyperedges emitted by `clause`
     /// and insert `edges` (empty `edges` cleanly retracts the clause). Only the classes of the
     /// spans the old and new edges touch are read and changed. Fails closed, leaving the graph

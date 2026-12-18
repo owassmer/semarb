@@ -3854,3 +3854,185 @@ fn semgen_content_digest_matches_projected_scope_and_flips_only_on_rival_publish
     }
     Ok(())
 }
+
+#[test]
+fn evict_ended_absorbs_sufficient_statistics_retracts_dead_clauses_and_matches_chunked_boot(
+) -> Result<(), String> {
+    use reading::semantic::root;
+    use view::Event;
+
+    // 1. Fold real Kalshi KXHIGHNY settled markets (120 ended listings) plus two LIVE open
+    //    siblings on the exact same construction & parent event (by cloning a settled listing
+    //    declaration under two new codes without any determination).
+    let (mut view, mut full_ref) = folded(REPLY.as_bytes());
+    let sample = view
+        .resolved_listings()
+        .next()
+        .ok_or("expected settled Kalshi listing in fixture")?;
+    let live_a = exact::name::Agreement::of(exact::name::Scoped::of(
+        sample.agreement.id().registry(),
+        b"KXHIGHNY-LIVE-A",
+    ));
+    let live_b = exact::name::Agreement::of(exact::name::Scoped::of(
+        sample.agreement.id().registry(),
+        b"KXHIGHNY-LIVE-B",
+    ));
+    let stamp = Stamp {
+        monotonic_ns: view.cut_u64() + 1,
+        wall_ns: 1_797_438_000_000_000_000,
+    };
+    let live_events = vec![
+        Event::ListingDeclared {
+            listing: live_a.clone(),
+            constituting_source: sample.constituting_source.clone(),
+            params: sample.params.clone(),
+            legs: Vec::new(),
+        },
+        Event::ListingDeclared {
+            listing: live_b.clone(),
+            constituting_source: sample.constituting_source.clone(),
+            params: sample.params.clone(),
+            legs: Vec::new(),
+        },
+    ];
+    let live_seq = view.cut_u64();
+    for ev in &live_events {
+        view.apply(live_seq, stamp, ev);
+    }
+    full_ref.apply_transition(&view, &live_events)?;
+
+    let origin = view.cut_u64();
+    assert!(origin > 0);
+
+    // 2. Boot with `evict_ended = true` via chunked `boot_from_view` AND via `read_view`:
+    //    both MUST produce byte-identical lowered relations and decision censuses, with ALL 120
+    //    settled claims evicted from `LoweredJointRelation` while BOTH live siblings retain the
+    //    exact induced payout program and authority counts learned from all 120 settled trials.
+    let mut booted = SystemOne::new("system-one test")?;
+    booted.set_evict_ended(true)?;
+    booted.boot_from_view(&view, origin)?;
+    assert!(booted.evict_ended());
+    assert_eq!(booted.evicted_ended_count(), 120);
+    assert!(
+        booted.set_evict_ended(false).is_err(),
+        "set_evict_ended on non-fresh fold must fail closed"
+    );
+
+    let mut via_read = SystemOne::new("system-one test")?;
+    via_read.set_evict_ended(true)?;
+    via_read.read_view(&view)?;
+    assert_eq!(via_read.evicted_ended_count(), 120);
+
+    let booted_lowered = booted.lowered()?;
+    let read_lowered = via_read.lowered()?;
+    same_relation(&booted_lowered, &read_lowered)?;
+
+    assert_eq!(
+        booted_lowered.claims.len(),
+        2,
+        "only the 2 live siblings may remain in LoweredJointRelation; all 120 settled claims must be retracted"
+    );
+    let live_codes: BTreeSet<&str> = booted_lowered
+        .claims
+        .iter()
+        .map(|row| row.claim.code.as_str())
+        .collect();
+    assert_eq!(live_codes, BTreeSet::from(["KXHIGHNY-LIVE-A", "KXHIGHNY-LIVE-B"]));
+
+    // Sufficient statistics from all 120 settled trials are preserved identically!
+    assert_eq!(booted.decision_census().trials, full_ref.decision_census().trials);
+    assert_eq!(
+        booted.decision_census().explained_constructions,
+        full_ref.decision_census().explained_constructions
+    );
+    assert!(booted.decision_census().evict_ended);
+    assert!(!full_ref.decision_census().evict_ended);
+    // Live sibling programs match the full non-evicting fold identically.
+    let ref_lowered = full_ref.lowered()?;
+    for code in ["KXHIGHNY-LIVE-A", "KXHIGHNY-LIVE-B"] {
+        let ev_row = booted_lowered
+            .claims
+            .iter()
+            .find(|c| c.claim.code == code)
+            .ok_or("missing live claim in evicted relation")?;
+        let ref_row = ref_lowered
+            .claims
+            .iter()
+            .find(|c| c.claim.code == code)
+            .ok_or("missing live claim in reference relation")?;
+        assert!(
+            ev_row.programs == ref_row.programs,
+            "live sibling programs must match non-evicting fold identically"
+        );
+        assert!(
+            ev_row.basis == ref_row.basis,
+            "live sibling authority basis must match non-evicting fold identically"
+        );
+    }
+
+    // 3. Adversarial root compatibility check: restoring an `evict_ended = true` root into an
+    //    `evict_ended = false` fold MUST fail closed, while restoring into `evict_ended = true`
+    //    succeeds with identical lowered relation.
+    let root_bytes = root::write(&booted);
+    let wrong_fresh = SystemOne::new("system-one test")?;
+    assert!(
+        root::read(wrong_fresh, &root_bytes).is_err(),
+        "restoring evict_ended=true root into evict_ended=false fold must fail closed"
+    );
+    let mut right_fresh = SystemOne::new("system-one test")?;
+    right_fresh.set_evict_ended(true)?;
+    let restored = root::read(right_fresh, &root_bytes)?;
+    same_relation(&restored.lowered()?, &booted_lowered)?;
+
+    // 4. Live settlement transition: ending `live_a` with a final determination absorbs its
+    //    trial FIRST, retracts `live_a` from CredalEGraph & LoweredJointRelation, and leaves
+    //    `live_b` intact with the incremented trial count (zero dangling anchors).
+    let sample_fix = view
+        .payout_fix(&sample.agreement)
+        .ok_or("expected payout fix on settled fixture")?
+        .clone();
+    let end_a = Event::Determination {
+        listing: live_a.clone(),
+        value: sample_fix.value.clone(),
+        unit: sample_fix.unit.clone(),
+        basis: sample_fix.basis,
+        label: sample_fix.label.clone(),
+        stated_underlying: sample_fix.stated_underlying.clone(),
+        preliminary: false,
+    };
+    let end_seq = view.cut_u64();
+    view.apply(end_seq, stamp, &end_a);
+    let trials_before = booted.decision_census().trials;
+    booted.apply_transition(&view, [&end_a])?;
+    assert_eq!(booted.evicted_ended_count(), 121);
+    assert_eq!(
+        booted.decision_census().trials,
+        trials_before + 1,
+        "newly settled live listing must absorb its trial before retracting its live clause"
+    );
+    let after_end = booted.lowered()?;
+    assert_eq!(after_end.claims.len(), 1);
+    assert_eq!(after_end.claims[0].claim.code, "KXHIGHNY-LIVE-B");
+    assert_eq!(
+        booted.graph().clause_count(),
+        1,
+        "dead clause for live_a must be completely deleted from CredalEGraph"
+    );
+
+    // 5. Finalized lifecycle on `live_b` retracts the last live clause cleanly to 0 claims.
+    let fin_b = Event::LifecycleSignal {
+        origin: "kalshi".into(),
+        target: live_b.clone(),
+        kind: view::LifecycleKind::Finalized,
+        detail: "settled".into(),
+        effective_at: None,
+    };
+    let fin_seq = view.cut_u64();
+    view.apply(fin_seq, stamp, &fin_b);
+    booted.apply_transition(&view, [&fin_b])?;
+    assert_eq!(booted.evicted_ended_count(), 122);
+    let empty_after = booted.lowered()?;
+    assert!(empty_after.claims.is_empty());
+    assert_eq!(booted.graph().clause_count(), 0);
+    Ok(())
+}

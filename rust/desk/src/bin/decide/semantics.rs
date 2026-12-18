@@ -114,7 +114,11 @@ impl Held {
         let after = changes.iter().filter(|(cut, _)| *cut > next);
         let (claims, withheld) = index.moved(&keys_after(&census, after));
         let applied = changes.back().map(|(cut, _)| *cut).filter(|cut| *cut > next).into_iter().fold(next, u64::max);
-        let mirror = Publication::attach(revision, revision, depends::without(base.snapshot(), &withheld))?;
+        let mirror = if withheld.is_empty() {
+            base.share_at(revision, revision)?
+        } else {
+            Publication::attach(revision, revision, depends::without(base.snapshot(), &withheld))?
+        };
         Ok(Held { next, census, index, mirror, withheld, claims, applied, revision })
     }
 
@@ -134,27 +138,38 @@ impl Held {
             *self = Held::new(base, next, census, changes, rev)?;
             return Ok(());
         };
-        let index = Index::of(base.snapshot());
+        let relation_changed = !scope.is_empty();
+        if relation_changed {
+            self.index = Index::of(base.snapshot());
+        }
         let after = changes.iter().filter(|(cut, _)| *cut > next);
-        let (claims, withheld) = index.moved(&keys_after(&census, after));
+        let (claims, withheld) = self.index.moved(&keys_after(&census, after));
+        let clean_share = self.withheld.is_empty() && withheld.is_empty();
         scope.extend(self.withheld.iter().cloned());
         scope.extend(withheld.iter().cloned());
         if !scope.is_empty() {
-            let replaced = depends::without(&base.project(&scope), &withheld);
             let to = next_revision(rev_counter)?;
-            if let Err(why) = self.mirror.advance(self.revision, to, to, &scope, replaced) {
-                // A mirror that cannot take the change exactly is built again whole.
-                eprintln!("decide: held publication rebuilt whole: {why}");
-                let rev = next_revision(rev_counter)?;
-                *self = Held::new(base, next, census, changes, rev)?;
-                return Ok(());
+            if clean_share {
+                let mut changed_claims = BTreeSet::new();
+                self.mirror.claims_for_scope(&scope, &mut changed_claims);
+                let lowered_claims = base.claims_for_scope(&scope, &mut changed_claims);
+                self.mirror = base.share_rebased(to, self.revision, to, changed_claims, lowered_claims)?;
+                self.revision = to;
+            } else {
+                let replaced = depends::without(&base.project(&scope), &withheld);
+                if let Err(why) = self.mirror.advance(self.revision, to, to, &scope, replaced) {
+                    // A mirror that cannot take the change exactly is built again whole.
+                    eprintln!("decide: held publication rebuilt whole: {why}");
+                    let rev = next_revision(rev_counter)?;
+                    *self = Held::new(base, next, census, changes, rev)?;
+                    return Ok(());
+                }
+                self.revision = to;
             }
-            self.revision = to;
         }
         self.applied = changes.back().map(|(cut, _)| *cut).filter(|cut| *cut > next).into_iter().fold(next, u64::max);
         self.next = next;
         self.census = census;
-        self.index = index;
         self.withheld = withheld;
         self.claims = claims;
         Ok(())
@@ -206,14 +221,17 @@ impl Held {
     }
 }
 
+/// Identifies one semantic fold stream in replay: `(origin_cut, evict_ended)`.
+pub(super) type ReaderKey = (u64, bool);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Selection {
     /// Offline shadow / unpinned test: price from the reader's own publication at the valuation cut.
     Live,
     /// Replay of a live decision priced while no catalog publication covered the floor (`null`).
     Blank,
-    /// Replay of a live decision priced from the verified publication at `(origin_cut, next)`.
-    Pinned(u64, u64),
+    /// Replay of a live decision priced from the verified publication at `(origin_cut, evict_ended, next)`.
+    Pinned(ReaderKey, u64),
 }
 
 pub(super) struct ReconstructReader {
@@ -223,18 +241,18 @@ pub(super) struct ReconstructReader {
 
 pub(super) enum Meaning {
     Reconstruct {
-        /// Active `SystemOne` readers keyed by `origin_cut` (`0` for cut-0 folds; `C > 0` for
-        /// checkpoint-booted folds). Offline/shadow holds `0`; replay boots and retires each
-        /// cited origin across the exact receipts that need it.
-        readers: BTreeMap<u64, ReconstructReader>,
+        /// Active `SystemOne` readers keyed by `(origin_cut, evict_ended)` (`0` for cut-0 folds;
+        /// `C > 0` for checkpoint-booted folds). Offline/shadow holds `(0, false)`; replay boots
+        /// and retires each cited `(origin, evict_ended)` across the exact receipts that need it.
+        readers: BTreeMap<ReaderKey, ReconstructReader>,
         document_pin: Option<[u8; 32]>,
         /// Unpinned, a valuation prices from the reader's own publication at its cut.
         held: Option<Box<Held>>,
         /// Blank publication used when replaying a decision recorded with `semantic_publication: null`.
         blank: Box<Held>,
-        /// Replay: the reader's publication at each `(origin_cut, next)` a recorded valuation
-        /// priced from, and the one the next valuation reads.
-        pinned: BTreeMap<(u64, u64), Box<Held>>,
+        /// Replay: the reader's publication at each `(origin_cut, evict_ended, next)` a recorded
+        /// valuation priced from, and the one the next valuation reads.
+        pinned: BTreeMap<(ReaderKey, u64), Box<Held>>,
         selected: Selection,
         next_rev: u64,
     },
@@ -255,9 +273,9 @@ impl Meaning {
     pub(super) fn from_reader(reader: SystemOne) -> Result<Self, String> {
         let blank = Box::new(Held::blank(1)?);
         let document_pin = reader.document_pin();
-        let origin = reader.origin_cut();
+        let key = (reader.origin_cut(), reader.evict_ended());
         let mut readers = BTreeMap::new();
-        readers.insert(origin, ReconstructReader { reader: Box::new(reader), projection: None });
+        readers.insert(key, ReconstructReader { reader: Box::new(reader), projection: None });
         Ok(Self::Reconstruct {
             readers,
             document_pin,
@@ -273,19 +291,28 @@ impl Meaning {
         Self::from_reader(documents.reader(bodies)?)
     }
 
-    /// Replay reconstruction: open a cut-0 reader only when at least one cited publication has
-    /// `semantic_origin == 0`, while preserving the tape's `document_pin` for count digests.
+    /// Replay reconstruction: open cut-0 readers only for the `evict_ended` modes actually cited
+    /// with `semantic_origin == 0`, while preserving the tape's `document_pin` for count digests.
     pub(super) fn reconstruct_replay(
         documents: &Documents,
         bodies: reading::corpus::Bodies,
-        need_cut0: bool,
+        cut0_modes: &[bool],
     ) -> Result<Self, String> {
-        if need_cut0 {
-            return Self::reconstruct(documents, bodies);
-        }
         let blank = Box::new(Held::blank(1)?);
+        let mut readers = BTreeMap::new();
+        for &evict_ended in cut0_modes {
+            let mut reader = documents.reader(bodies.clone())?;
+            reader.set_evict_ended(evict_ended)?;
+            readers.insert(
+                (0, evict_ended),
+                ReconstructReader {
+                    reader: Box::new(reader),
+                    projection: None,
+                },
+            );
+        }
         Ok(Self::Reconstruct {
-            readers: BTreeMap::new(),
+            readers,
             document_pin: documents.digest(),
             held: None,
             blank,
@@ -296,10 +323,11 @@ impl Meaning {
     }
 
     /// Replay: boot a fresh post-witness `SystemOne` from the exact catalog-plane `view` at
-    /// `origin_cut` (`origin_cut > 0`). Idempotent if already booted at `origin_cut`.
+    /// `(origin_cut, evict_ended)` (`origin_cut > 0`). Idempotent if already booted.
     pub(super) fn boot_origin(
         &mut self,
         origin_cut: u64,
+        evict_ended: bool,
         view: &view::View,
         documents: &Documents,
         bodies: reading::corpus::Bodies,
@@ -307,19 +335,21 @@ impl Meaning {
         let Self::Reconstruct { readers, .. } = self else {
             return Err("only replay boots a semantic origin".into());
         };
-        if readers.contains_key(&origin_cut) {
+        let key = (origin_cut, evict_ended);
+        if readers.contains_key(&key) {
             return Ok(());
         }
         let mut reader = documents.reader(bodies)?;
+        reader.set_evict_ended(evict_ended)?;
         reader.boot_from_view(view, origin_cut)?;
-        readers.insert(origin_cut, ReconstructReader { reader: Box::new(reader), projection: None });
+        readers.insert(key, ReconstructReader { reader: Box::new(reader), projection: None });
         Ok(())
     }
 
     /// Replay: retire any reader whose last cited publication cut has been pinned.
-    pub(super) fn retire_origins(&mut self, through: u64, origin_last_pin: &BTreeMap<u64, u64>) {
+    pub(super) fn retire_origins(&mut self, through: u64, origin_last_pin: &BTreeMap<ReaderKey, u64>) {
         let Self::Reconstruct { readers, .. } = self else { return };
-        readers.retain(|origin, _| origin_last_pin.get(origin).is_some_and(|&last| last > through));
+        readers.retain(|key, _| origin_last_pin.get(key).is_some_and(|&last| last > through));
     }
 
     /// Advance every active reconstruction reader whose `origin_cut` satisfies `filter`.
@@ -334,7 +364,7 @@ impl Meaning {
         };
         let matching = readers
             .keys()
-            .filter(|&&origin| match only_origin_zero {
+            .filter(|&&(origin, _)| match only_origin_zero {
                 None => true,
                 Some(true) => origin == 0,
                 Some(false) => origin > 0,
@@ -344,7 +374,7 @@ impl Meaning {
             return Ok(());
         }
         if matching == 1 {
-            if let Some((_, entry)) = readers.iter_mut().find(|(&origin, _)| match only_origin_zero {
+            if let Some((_, entry)) = readers.iter_mut().find(|(&(origin, _), _)| match only_origin_zero {
                 None => true,
                 Some(true) => origin == 0,
                 Some(false) => origin > 0,
@@ -354,7 +384,7 @@ impl Meaning {
             return Ok(());
         }
         let collected: Vec<&view::Event> = events.into_iter().collect();
-        for (&origin, entry) in readers.iter_mut() {
+        for (&(origin, _), entry) in readers.iter_mut() {
             let take = match only_origin_zero {
                 None => true,
                 Some(true) => origin == 0,
@@ -367,15 +397,15 @@ impl Meaning {
         Ok(())
     }
 
-    /// Replay: hold the reader's publication for `origin` at `next`, a receipt a recorded
+    /// Replay: hold the reader's publication for `reader_key` at `next`, a receipt a recorded
     /// valuation priced from.
-    pub(super) fn pin(&mut self, origin: u64, next: u64, changes: &Changes) -> Result<(), String> {
+    pub(super) fn pin(&mut self, reader_key: ReaderKey, next: u64, changes: &Changes) -> Result<(), String> {
         let Self::Reconstruct { readers, pinned, next_rev, .. } = self else {
             return Err("only replay pins a publication".into());
         };
         let entry = readers
-            .get_mut(&origin)
-            .ok_or_else(|| format!("no semantic reader booted at origin {origin} for publication {next}"))?;
+            .get_mut(&reader_key)
+            .ok_or_else(|| format!("no semantic reader booted at {reader_key:?} for publication {next}"))?;
         let publication = match &mut entry.projection {
             Some(publication) => {
                 publication.update(&mut entry.reader)?;
@@ -385,22 +415,22 @@ impl Meaning {
         };
         let rev = next_revision(next_rev)?;
         let held = Held::new(publication, next, entry.reader.decision_census().clone(), changes, rev)?;
-        pinned.insert((origin, next), Box::new(held));
+        pinned.insert((reader_key, next), Box::new(held));
         Ok(())
     }
 
-    /// Replay: the next valuation prices from the publication pinned at `(origin, cut)`, or from
-    /// the blank publication when `next` is `None`.
-    pub(super) fn select(&mut self, next: Option<(u64, u64)>) -> Result<(), String> {
+    /// Replay: the next valuation prices from the publication pinned at `(reader_key, cut)`, or
+    /// from the blank publication when `next` is `None`.
+    pub(super) fn select(&mut self, next: Option<(ReaderKey, u64)>) -> Result<(), String> {
         let Self::Reconstruct { pinned, selected, blank, next_rev, .. } = self else {
             return Err("only replay selects a pinned publication".into());
         };
         match next {
-            Some((origin, cut)) => {
-                if !pinned.contains_key(&(origin, cut)) {
-                    return Err(format!("no publication pinned at ({origin}, {cut})"));
+            Some((reader_key, cut)) => {
+                if !pinned.contains_key(&(reader_key, cut)) {
+                    return Err(format!("no publication pinned at ({reader_key:?}, {cut})"));
                 }
-                *selected = Selection::Pinned(origin, cut);
+                *selected = Selection::Pinned(reader_key, cut);
             }
             None => {
                 if *selected != Selection::Blank {
@@ -415,7 +445,7 @@ impl Meaning {
 
     /// Replay: let go of every pinned publication no valuation reads after `through`
     /// (`last_use` names each one's last), and say the oldest still held.
-    pub(super) fn release(&mut self, through: u64, last_use: &BTreeMap<(u64, u64), u64>) -> Option<u64> {
+    pub(super) fn release(&mut self, through: u64, last_use: &BTreeMap<(ReaderKey, u64), u64>) -> Option<u64> {
         let Self::Reconstruct { pinned, .. } = self else { return None };
         pinned.retain(|key, _| last_use.get(key).is_some_and(|at| *at > through));
         pinned.keys().map(|&(_, next)| next).min()
@@ -429,9 +459,9 @@ impl Meaning {
             Self::Reconstruct { blank, selected: Selection::Blank, .. } => {
                 Ok((&blank.mirror, &blank.census, None, 0))
             }
-            Self::Reconstruct { pinned, selected: Selection::Pinned(origin, next), next_rev, .. } => {
+            Self::Reconstruct { pinned, selected: Selection::Pinned(reader_key, next), next_rev, .. } => {
                 let held = pinned
-                    .get_mut(&(*origin, *next))
+                    .get_mut(&(*reader_key, *next))
                     .map(Box::as_mut)
                     .ok_or("the publication a recorded valuation priced from is not pinned")?;
                 held.withhold(changes, next_rev)?;
@@ -1082,6 +1112,7 @@ pub(super) fn verify_checkpoint_boot_catalog(
     tape: &Path,
     ring: &Path,
     tally: &mut super::Tally,
+    evict_ended: bool,
 ) -> Result<u64, String> {
     use desk::catalog::{Book, Documents};
     use intake::bus::{Followed, Follower, Replica};
@@ -1119,6 +1150,7 @@ pub(super) fn verify_checkpoint_boot_catalog(
         return Err(format!("expected mid-tape catalog origin in (0, {final_cut}), got {origin_cut}"));
     }
     let mut one = documents.reader(bodies)?;
+    one.set_evict_ended(evict_ended)?;
     one.boot_from_view(prefix.view(), origin_cut)?;
     let mut book = Book::from_restored(epoch, one)?;
 
@@ -1158,6 +1190,7 @@ pub(super) fn verify_checkpoint_boot_catalog(
     }
     let ev = tally.borrow_evidence(None)?;
     assert_eq!(ev.semantic_origin, origin_cut);
+    assert_eq!(ev.semantic_evict_ended, evict_ended);
     assert_eq!(ev.semantic_publication, Some(final_cut));
     Ok(origin_cut)
 }
@@ -1568,5 +1601,95 @@ mod tests {
         let (crossed_after_restore, scopes_after_restore) = restored.receipt_scopes(boundary_ns, &[]);
         assert!(crossed_after_restore);
         assert_eq!(scopes_after_restore.len(), 1);
+    }
+
+    #[test]
+    fn held_shares_base_arc_when_unwithheld_and_copy_on_writes_on_withholding() {
+        use reading::semantic::egraph::{CoordSpan, Layer, LoweredClaim, LoweredReading};
+        use reading::semantic::graph::ByteSpan;
+        use std::sync::Arc;
+
+        let layer_a = Layer::new("held-share-a");
+        let layer_b = Layer::new("held-share-b");
+        let clause_a = ClauseId::new(layer_a.clone(), ByteSpan::new(0, 4).unwrap()).unwrap();
+        let clause_b = ClauseId::new(layer_b.clone(), ByteSpan::new(0, 4).unwrap()).unwrap();
+        let obs_a = CoordSpan::new(layer_a, ByteSpan::new(0, 4).unwrap()).unwrap();
+        let obs_b = CoordSpan::new(layer_b, ByteSpan::new(0, 4).unwrap()).unwrap();
+        let claim_a = ClaimKey { registry: "kalshi/market".into(), code: "HELD-A".into() };
+        let claim_b = ClaimKey { registry: "kalshi/market".into(), code: "HELD-B".into() };
+        let prog = reading::formula::Program::new(reading::formula::Graph {
+            requirements: Vec::new(),
+            flows: Vec::new(),
+        });
+        let make_claim = |claim: ClaimKey, clause: ClauseId, observation: CoordSpan, tag: u8| LoweredClaim {
+            claim,
+            clause,
+            edge: "e".into(),
+            construction: Some(format!("c-{tag}")),
+            basis: None,
+            observation,
+            fixed: reading::formula::Bindings::new(),
+            slots: 0,
+            programs: vec![prog.clone()],
+            reading: LoweredReading::Collapsed { program: prog.clone() },
+            observation_term: None,
+            depends: reading::semantic::depends::Depends {
+                family: [tag; 32],
+                pool: format!("pool-{tag}"),
+                construction: format!("c-{tag}"),
+                ancestors: Vec::new(),
+                sources: Vec::new(),
+                tick_zero: false,
+                ambiguous: false,
+            },
+        };
+        let mut base = Publication::attach(
+            10,
+            10,
+            LoweredJointRelation {
+                claims: vec![make_claim(claim_a.clone(), clause_a.clone(), obs_a.clone(), 1)],
+                ..LoweredJointRelation::default()
+            },
+        )
+        .unwrap();
+        let empty = Changes::new();
+        let mut rev = 1u64;
+        let mut held = Held::new(&base, 10, DecisionCensus::default(), &empty, rev).unwrap();
+        assert!(
+            Arc::ptr_eq(held.mirror.snapshot(), base.snapshot()),
+            "Held::new with empty withheld set must share base Arc without deep-cloning"
+        );
+
+        // Rebase onto an incremental base advance while withheld remains empty: still shares Arc!
+        let scope_b = BTreeSet::from([clause_b.clone()]);
+        base.advance(
+            10,
+            11,
+            11,
+            &scope_b,
+            LoweredJointRelation {
+                claims: vec![make_claim(claim_b.clone(), clause_b.clone(), obs_b, 2)],
+                ..LoweredJointRelation::default()
+            },
+        )
+        .unwrap();
+        held.rebase(&base, Some(scope_b), 11, DecisionCensus::default(), &empty, &mut rev)
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(held.mirror.snapshot(), base.snapshot()),
+            "Held::rebase with empty withheld must share base Arc without deep-cloning"
+        );
+        assert_eq!(held.mirror.delta().parent, Some(1));
+        assert_eq!(held.mirror.delta().revision, 2);
+        assert!(held.mirror.delta().changed_claims.contains(&claim_b));
+
+        // Now withhold `claim_a` via a post-cut change: Held copy-on-writes cleanly while base stays intact.
+        let mut changes = Changes::new();
+        changes.push_back((12, Change::Keys(vec![Key::Listing(claim_a.clone())])));
+        held.withhold(&changes, &mut rev).unwrap();
+        assert_eq!(held.withheld_claims(), 1);
+        assert_eq!(held.mirror.snapshot().claims.len(), 1);
+        assert_eq!(held.mirror.snapshot().claims[0].claim, claim_b);
+        assert_eq!(base.snapshot().claims.len(), 2, "base publication must remain unmodified");
     }
 }

@@ -1364,6 +1364,9 @@ struct Taught {
 pub struct DecisionCensus {
     /// Exclusive receipt cut from which this fold booted (`0` for cut-0 folds).
     pub origin_cut: u64,
+    /// Whether ended/closed/settled listings are evicted from the live hypergraph after their
+    /// sufficient statistics are absorbed.
+    pub evict_ended: bool,
     pub listings: usize,
     pub unread: BTreeMap<String, usize>,
     pub determinations: usize,
@@ -1743,6 +1746,13 @@ type FixingCache = HashMap<ClaimId, Option<FixingAnchor>>;
 pub struct SystemOne {
     /// Exclusive receipt cut from which this fold booted via [`Self::boot_from_view`] (`0` for cut-0 folds).
     origin_cut: u64,
+    /// When true, ended/closed/settled listings absorb their sufficient statistics (trials,
+    /// fixing observations, sibling counts, family witnesses) and retract their live clauses
+    /// from `CredalEGraph` and `LoweredJointRelation`.
+    evict_ended: bool,
+    /// Claims whose listings have ended (`Event::ends` / `View::is_ended`) and whose live
+    /// clauses are retracted when `evict_ended` is enabled.
+    ended: BTreeSet<ClaimId>,
     pub(super) receipts: usize,
     /// The cut after the last transition whose tick moved the search: what follows it, up to
     /// any other change, publishes the same.
@@ -2090,6 +2100,8 @@ impl SystemOne {
             claims: ClaimTable::default(),
             strings: StringInterner::default(),
             origin_cut: 0,
+            evict_ended: false,
+            ended: BTreeSet::new(),
             receipts: 0,
             tick_frontier: 0,
             declarations: Default::default(),
@@ -2478,6 +2490,9 @@ impl SystemOne {
         for name in std::mem::take(&mut self.changed_trials) {
             if let Some(c) = self.constructions.get(name.as_str()) {
                 for member in &c.members {
+                    if self.evict_ended && self.ended.contains(member) {
+                        continue;
+                    }
                     if let Some(listed) = self.listings.get(member) {
                         scope.insert(listed.read.clause()?);
                     }
@@ -2489,6 +2504,9 @@ impl SystemOne {
         }
         for kind in &self.changed_parents {
             for member in self.kinds.get(kind).into_iter().flatten() {
+                if self.evict_ended && self.ended.contains(member) {
+                    continue;
+                }
                 if let Some(listed) = self.listings.get(member) {
                     scope.insert(listed.read.clause()?);
                 }
@@ -2870,7 +2888,16 @@ impl SystemOne {
             return Ok(());
         }
         if let Event::Determination { listing, .. } | Event::SettlementFinalized { listing } = event {
-            return self.determined(view, listing);
+            self.determined(view, listing)?;
+            if self.evict_ended && event.ends().is_some() {
+                self.mark_ended_agreement(listing)?;
+            }
+            return Ok(());
+        }
+        if self.evict_ended {
+            if let Some(target) = event.ends() {
+                self.mark_ended_agreement(target)?;
+            }
         }
         Ok(())
     }
@@ -3022,6 +3049,9 @@ impl SystemOne {
                 continue;
             }
             for m in &c.members {
+                if self.evict_ended && self.ended.contains(m) {
+                    continue;
+                }
                 if let Some(l) = self.listings.get(m) {
                     if l.binding.combination.is_some()
                         || (declared_valid && l.binding.declared.is_some())
@@ -3050,6 +3080,9 @@ impl SystemOne {
             }
             let declared_valid = c.failures.is_empty();
             for m in &c.members {
+                if self.evict_ended && self.ended.contains(m) {
+                    continue;
+                }
                 if let Some(l) = self.listings.get(m) {
                     if l.binding.combination.is_some()
                         || (declared_valid && l.binding.declared.is_some())
@@ -3107,11 +3140,93 @@ impl SystemOne {
         self.origin_cut
     }
 
+    pub fn evict_ended(&self) -> bool {
+        self.evict_ended
+    }
+
+    pub fn evicted_ended_count(&self) -> usize {
+        self.ended.len()
+    }
+
+    /// Configure whether ended/closed/settled listings retract their live hypergraph clauses
+    /// after absorbing their sufficient statistics. Must be set on a fresh fold before listings
+    /// are folded so live and replay folds remain identical.
+    pub fn set_evict_ended(&mut self, evict: bool) -> Result<(), String> {
+        if self.evict_ended == evict {
+            return Ok(());
+        }
+        if self.origin_cut != 0 || self.receipts != 0 || !self.listings.is_empty() {
+            return Err("set_evict_ended requires a fresh fold before listings are folded".into());
+        }
+        self.evict_ended = evict;
+        self.decision.evict_ended = evict;
+        Ok(())
+    }
+
+    fn mark_ended_agreement(&mut self, agreement: &exact::name::Agreement) -> Result<(), String> {
+        let (registry, code) = scoped(agreement.id())
+            .map_err(|why| format!("a listing whose name is not UTF-8: {why:?}"))?;
+        let claim = self.claims.intern(&ClaimKey { registry, code });
+        self.mark_ended_id(claim)
+    }
+
+    fn mark_ended_id(&mut self, claim: ClaimId) -> Result<(), String> {
+        if !self.evict_ended || !self.ended.insert(claim) {
+            return Ok(());
+        }
+        self.verbatim_signed.remove(&claim);
+        self.at_tick_zero.remove(&claim);
+        self.reading_kind.remove(&claim);
+        self.without_candidates.remove(&claim);
+        self.fixing_dirty.remove(&claim);
+        let Some(listed) = self.listings.get_mut(&claim) else {
+            return Ok(());
+        };
+        listed.binding.governing.clear();
+        listed.binding.governing.shrink_to_fit();
+        listed.binding.documents.clear();
+        listed.binding.documents.shrink_to_fit();
+        let clause = listed.read.clause()?;
+        let pool = Arc::clone(&listed.read.pool);
+        let parents = listed.read.parents.clone();
+        let mut touched = BTreeSet::from([clause.clone()]);
+        if self.detach_anchor(claim) {
+            if let Some(later) = &mut self.deferred {
+                later.anchors.insert(clause);
+            } else {
+                let mut incident = BTreeSet::from([clause]);
+                self.graph.connected(&mut incident);
+                touched.extend(incident);
+            }
+        }
+        for p in &parents {
+            let anchor = (Arc::clone(&pool), p.clone());
+            if self.anchors.get(&anchor) == Some(&claim) {
+                self.anchors.remove(&anchor);
+                for other in self.under.get(p).into_iter().flatten() {
+                    if self.ended.contains(other) {
+                        continue;
+                    }
+                    if let Some(sibling) = self.listings.get(other) {
+                        if sibling.read.pool == pool {
+                            touched.insert(sibling.read.clause()?);
+                        }
+                    }
+                }
+            }
+        }
+        self.restate(&touched)
+    }
+
     /// Boot System One from a complete catalog-plane `View` checkpoint at exclusive cut
     /// `origin_cut` (`origin_cut > 0`, `view.cut_u64() == origin_cut`), preserving any witness
     /// fixing families already loaded at cut 0 and folding every listing and determination in
-    /// two deterministic batches so live and replay produce byte-identical state.
+    /// bounded chunks so live and replay produce byte-identical state without a single-batch
+    /// peak RAM spike.
     pub fn boot_from_view(&mut self, view: &View, origin_cut: u64) -> Result<(), String> {
+        // classified(measured_machine): bound peak touched/deltas working set during checkpoint boot
+        const BOOT_BATCH_CHUNK: usize = 4_096;
+
         if origin_cut == 0 {
             return Err("boot_from_view requires nonzero origin_cut".into());
         }
@@ -3130,26 +3245,33 @@ impl SystemOne {
         }
         self.term_clock.at = view.last_stamp().map(|stamp| stamp.wall_ns);
         let mut listings: Vec<(Mag, exact::name::Agreement)> = Vec::new();
-        for l in view.resolved_listings() {
-            let Some(first) = l.records.first().cloned() else {
+        for (agreement, first) in view.listing_first_records() {
+            let Some(first) = first else {
                 return Err("a listing the view holds by no record".into());
             };
-            listings.push((first, l.agreement));
+            if self.evict_ended && view.is_ended(&agreement) {
+                if let Ok((registry, code)) = scoped(agreement.id()) {
+                    let claim = self.claims.intern(&ClaimKey { registry, code });
+                    self.ended.insert(claim);
+                }
+            }
+            listings.push((first, agreement));
         }
         listings.sort_by(|a, b| {
             by_mag(&a.0, &b.0)
                 .then_with(|| a.1.id().registry().cmp(b.1.id().registry()))
                 .then_with(|| a.1.id().code().cmp(b.1.id().code()))
         });
-        if !listings.is_empty() {
+        for chunk in listings.chunks(BOOT_BATCH_CHUNK) {
             self.batch(|one| {
                 let mut resolver = view.listing_resolver();
-                for (_, agreement) in &listings {
+                for (_, agreement) in chunk {
                     one.declared(&mut resolver, agreement, false)?;
                 }
                 Ok(())
             })?;
         }
+        drop(listings);
         let mut fixes: Vec<(Mag, exact::name::Agreement)> = view
             .payout_fixes()
             .values()
@@ -3160,13 +3282,23 @@ impl SystemOne {
                 .then_with(|| a.1.id().registry().cmp(b.1.id().registry()))
                 .then_with(|| a.1.id().code().cmp(b.1.id().code()))
         });
-        if !fixes.is_empty() {
+        for chunk in fixes.chunks(BOOT_BATCH_CHUNK) {
             self.batch(|one| {
-                for (_, agreement) in &fixes {
+                for (_, agreement) in chunk {
                     one.determined(view, agreement)?;
                 }
                 Ok(())
             })?;
+        }
+        if self.evict_ended {
+            for &claim in &self.ended {
+                if let Some(listed) = self.listings.get_mut(&claim) {
+                    listed.binding.governing.clear();
+                    listed.binding.governing.shrink_to_fit();
+                    listed.binding.documents.clear();
+                    listed.binding.documents.shrink_to_fit();
+                }
+            }
         }
         Ok(())
     }
@@ -3179,14 +3311,20 @@ impl SystemOne {
         }
         self.term_clock.at = view.last_stamp().map(|stamp| stamp.wall_ns);
         let mut order: Vec<(Mag, u8, exact::name::Agreement)> = Vec::new();
-        for l in view.resolved_listings() {
+        for (agreement, first) in view.listing_first_records() {
             // View preserves the native declaration first and appends
             // inherited support. An older parent cannot establish a child
             // before it was listed, even if every sibling cites that parent.
-            let Some(first) = l.records.first().cloned() else {
+            let Some(first) = first else {
                 return Err("a listing the view holds by no record".into());
             };
-            order.push((first, 0, l.agreement));
+            if self.evict_ended && view.is_ended(&agreement) {
+                if let Ok((registry, code)) = scoped(agreement.id()) {
+                    let claim = self.claims.intern(&ClaimKey { registry, code });
+                    self.ended.insert(claim);
+                }
+            }
+            order.push((first, 0, agreement));
         }
         for fix in view.payout_fixes().values() {
             order.push((fix.record.clone(), 1, fix.listing.clone()));
@@ -3209,6 +3347,16 @@ impl SystemOne {
                 }
                 Ok(())
             })?;
+        }
+        if self.evict_ended {
+            for &claim in &self.ended {
+                if let Some(listed) = self.listings.get_mut(&claim) {
+                    listed.binding.governing.clear();
+                    listed.binding.governing.shrink_to_fit();
+                    listed.binding.documents.clear();
+                    listed.binding.documents.shrink_to_fit();
+                }
+            }
         }
         Ok(())
     }
@@ -3277,6 +3425,9 @@ impl SystemOne {
             }
         };
         let claim = self.claims.intern(&claim_key);
+        if self.evict_ended && view.is_ended(agreement) {
+            self.ended.insert(claim);
+        }
         self.declarations.visited += 1;
         // The listing as the view holds it, made once: read here, and restated with it below.
         let (held, lineage) = match CurrentListing::from_batch(resolver, agreement) {
@@ -3308,6 +3459,9 @@ impl SystemOne {
                 // declaring it, changes nothing the view holds, and nothing the fold read of it:
                 // its read, its trials and its determination stand as they were.
                 if view.is_retired(agreement) {
+                    if self.evict_ended {
+                        self.mark_ended_id(claim)?;
+                    }
                     return Ok(());
                 }
                 None
@@ -3417,11 +3571,15 @@ impl SystemOne {
         let listing = current.listing();
         let claim = read.claim;
         let mut documents = Vec::new();
-        let governing = self.governing_pages(view, read, &mut documents)?;
+        let mut governing = self.governing_pages(view, read, &mut documents)?;
         if let Some(inline) = self.documents.verify_inline(&read.text)? {
             if !documents.iter().any(|p| Arc::ptr_eq(p, &inline)) {
                 documents.push(inline);
             }
+        }
+        if self.evict_ended && self.ended.contains(&claim) && self.reader.is_none() && !self.keeping {
+            governing.clear();
+            governing.shrink_to_fit();
         }
         if self.documents.pin.is_some() {
             let previous = self.listings.get(&claim).map(|l| &l.binding.documents);
@@ -3623,6 +3781,9 @@ impl SystemOne {
                 if self.anchors.get(&anchor) == Some(&claim) {
                     self.anchors.remove(&anchor);
                     for other in self.under.get(p).into_iter().flatten() {
+                        if self.evict_ended && self.ended.contains(other) {
+                            continue;
+                        }
                         if let Some(sibling) = self.listings.get(other) {
                             if sibling.read.pool == previous.read.pool {
                                 touched.insert(sibling.read.clause()?);
@@ -3651,6 +3812,9 @@ impl SystemOne {
                 count(&mut c.offers, PortLayout::of(&previous.written), false);
                 if c.failures.remove(&claim).is_some() {
                     for m in &c.members {
+                        if self.evict_ended && self.ended.contains(m) {
+                            continue;
+                        }
                         if let Some(l) = self.listings.get(m) {
                             touched.insert(l.read.clause()?);
                         }
@@ -3848,6 +4012,9 @@ impl SystemOne {
         }
         if certified != c.failures.is_empty() {
             for member in &c.members {
+                if self.evict_ended && self.ended.contains(member) {
+                    continue;
+                }
                 touched.insert(self.listings[member].read.clause()?);
             }
         }
@@ -3937,6 +4104,9 @@ impl SystemOne {
                     // construction is stated again, with the observation that fixing names.
                     if let Some(c) = self.constructions.get(construction.as_str()) {
                         for &member in &c.members {
+                            if self.evict_ended && self.ended.contains(&member) {
+                                continue;
+                            }
                             if let Some(l) = self.listings.get(&member) {
                                 touched.insert(l.read.clause()?);
                                 self.fixing_dirty.insert(member);
@@ -4009,7 +4179,9 @@ impl SystemOne {
                 let mut families = BTreeSet::new();
                 for member in c.members.clone() {
                     if let Some(l) = self.listings.get(&member) {
-                        touched.insert(l.read.clause()?);
+                        if !(self.evict_ended && self.ended.contains(&member)) {
+                            touched.insert(l.read.clause()?);
+                        }
                         families.extend(l.families());
                     }
                 }
@@ -4102,6 +4274,9 @@ impl SystemOne {
             }
             if supported(before) != supported(*counts) {
                 for member in self.kinds.get(&kind).into_iter().flatten() {
+                    if self.evict_ended && self.ended.contains(member) {
+                        continue;
+                    }
                     if let Some(listed) = self.listings.get(member) {
                         touched.insert(listed.read.clause()?);
                     }
@@ -4184,7 +4359,9 @@ impl SystemOne {
         let mut families = BTreeSet::new();
         for member in &c.members {
             if let Some(l) = self.listings.get(member) {
-                touched.insert(l.read.clause()?);
+                if !(self.evict_ended && self.ended.contains(member)) {
+                    touched.insert(l.read.clause()?);
+                }
                 families.extend(l.families());
             }
         }
@@ -4246,6 +4423,10 @@ impl SystemOne {
             &Bindings::new(),
         )?;
         if let Some(choice) = supervision.choice {
+            if !self.keeping {
+                *self.taught.entry(choice.task).or_default() += 1;
+                return Ok(());
+            }
             let taught = Taught {
                 programs: candidates.into_iter().map(|c| c.program).collect(),
                 layers: listed.layers(),
@@ -4287,6 +4468,10 @@ impl SystemOne {
             compatible,
         }
         .distinguishing()?;
+        if !self.keeping {
+            *self.taught.entry(choice.task).or_default() += 1;
+            return Ok(());
+        }
         let taught = Taught {
             programs: programs.to_vec(),
             layers: listed.layers(),
@@ -4575,6 +4760,9 @@ impl SystemOne {
         // fixing changed are stated again with the rest.
         let mut settled = clauses.clone();
         for claim in self.observed.settle() {
+            if self.evict_ended && self.ended.contains(&claim) {
+                continue;
+            }
             self.fixing_dirty.insert(claim);
             if let Some(l) = self.listings.get(&claim) {
                 settled.insert(l.read.clause()?);
@@ -4599,6 +4787,10 @@ impl SystemOne {
                 .copied()
                 .collect();
             for claim in clause_members {
+                if self.evict_ended && self.ended.contains(&claim) {
+                    self.fixing_dirty.remove(&claim);
+                    continue;
+                }
                 let Some(listed) = self.listings.get(&claim) else { continue };
                 let changed = self.verbatim_signed.get(&claim).is_some_and(|s| s.dirty)
                     && self.verbatim_of.get(&claim).is_some_and(|old| {
@@ -4688,6 +4880,10 @@ impl SystemOne {
     ) -> Result<(), String> {
         self.reading_kind.remove(&claim);
         self.without_candidates.remove(&claim);
+        if self.evict_ended && self.ended.contains(&claim) {
+            self.at_tick_zero.remove(&claim);
+            return Ok(());
+        }
         let Some(listed) = self.listings.get(&claim) else {
             return Ok(());
         };
@@ -5013,9 +5209,10 @@ impl SystemOne {
                         .into_iter()
                         .flatten()
                         .filter(|member| {
-                            self.listings.get(*member).is_some_and(|l| {
-                                l.read.pool == listed.read.pool && l.binding.combination.is_none()
-                            })
+                            !(self.evict_ended && self.ended.contains(*member))
+                                && self.listings.get(*member).is_some_and(|l| {
+                                    l.read.pool == listed.read.pool && l.binding.combination.is_none()
+                                })
                         })
                         .min_by(|&&a, &&b| self.claims.key(a).cmp(self.claims.key(b)))
                     else {
@@ -5066,6 +5263,7 @@ impl SystemOne {
     /// Read the aggregate maintained by each completed transition.
     pub fn decision_census(&mut self) -> &DecisionCensus {
         self.decision.origin_cut = self.origin_cut;
+        self.decision.evict_ended = self.evict_ended;
         self.decision.listings = self.listings.len();
         self.decision.constructions = self.constructions.len();
         self.decision.readings = self.reading_kind.len();

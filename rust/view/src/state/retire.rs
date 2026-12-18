@@ -246,6 +246,14 @@ impl View {
         self.retirement.retired.contains(&scoped_key(listing.id()))
     }
 
+    /// Whether `listing` has ended (final determination, settlement finality, or finalized
+    /// lifecycle), whether already retired or still held while pinned or awaiting retention proof.
+    /// Matches membership in [`Self::ended_listings`].
+    pub fn is_ended(&self, listing: &Agreement) -> bool {
+        let key = scoped_key(listing.id());
+        self.retirement.retired.contains(&key) || self.retirement.ended_held.contains(&key)
+    }
+
     /// Whether `listing` is pinned: a record of our accounts or orders named it.
     pub fn is_pinned(&self, listing: &Agreement) -> bool {
         self.retirement.pinned.contains(&scoped_key(listing.id()))
