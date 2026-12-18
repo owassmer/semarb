@@ -1209,7 +1209,8 @@ fn solve_fresh_mode(
         }
         let t_incumbent = t_inc_start.elapsed().as_secs_f64();
         let t_chain_start = std::time::Instant::now();
-        if low == high
+        if goal == Goal::CloseGap
+            && low == high
             && d.scopes
                 .iter()
                 .all(|s| s.continuation.iter().all(Q::is_zero))

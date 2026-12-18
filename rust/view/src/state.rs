@@ -12256,6 +12256,727 @@ mod tests {
                 .contains(&scoped_key(listing.id()))
         );
     }
+
+    #[test]
+    fn bind_entry_promotes_provisional_held_and_unassigned_ws_orders_and_rejects_forgeries() {
+        let origin = "polymarket-us";
+        let account = "acct-pmus";
+        let listing = Agreement::of(Scoped::of(b"polymarket-us market", b"asc-cfb-uconn"));
+        let limit = ratio(555, 1000);
+        let qty = Q::from_u64(10);
+        let debit = ratio(45, 10);
+        let st = |c: u64| Stamp {
+            wall_ns: 1_797_600_000_000_000_000 + c * 1_000_000,
+            monotonic_ns: c * 1_000_000,
+        };
+        let src = |name: &str, bytes: &[u8]| SourceVersion {
+            source: Source::of(Scoped::of(b"polymarket-us source", name.as_bytes())),
+            digest: crate::source::sha256_digest(bytes),
+        };
+        let attest_clean = |folded: &mut crate::Folded, cut: u64, cash: u64, src_name: &str| {
+            let bal_src = src(src_name, src_name.as_bytes());
+            folded.apply(
+                cut,
+                st(cut),
+                &Event::AccountSourceServed {
+                    origin: origin.to_owned(),
+                    account: account.to_owned(),
+                    source: bal_src.source.clone(),
+                    digest: bal_src.digest.clone(),
+                    body: Some(src_name.as_bytes().to_vec()),
+                    body_len: Some(u64::try_from(src_name.len()).expect("len")),
+                    body_stored: false,
+                },
+            );
+            folded.apply(
+                cut,
+                st(cut),
+                &Event::AccountEvidence {
+                    origin: origin.to_owned(),
+                    account: account.to_owned(),
+                    asset: usd(),
+                    fact: AccountFact::AttestationSource { source: bal_src },
+                },
+            );
+            folded.apply(
+                cut,
+                st(cut),
+                &Event::BalanceAttested {
+                    origin: origin.to_owned(),
+                    account: account.to_owned(),
+                    asset: usd(),
+                    total_cash: Some(Q::from_u64(cash)),
+                    available: Some(Q::from_u64(cash)),
+                    hold: Some(Q::zero()),
+                    net_liquidation: None,
+                    as_of: None,
+                    includes: None,
+                    params: Vec::new(),
+                },
+            );
+            folded.apply(
+                cut,
+                st(cut),
+                &Event::PositionEvidence {
+                    origin: origin.to_owned(),
+                    account: account.to_owned(),
+                    fact: PositionFact::Inventory {
+                        attestations: Vec::new(),
+                    },
+                },
+            );
+        };
+        let submit_order = |folded: &mut crate::Folded,
+                            cut_sub: u64,
+                            cut_disp: u64,
+                            cid: &str,
+                            req: &SourceVersion|
+         -> ReserveKey {
+            let key = (origin.to_owned(), account.to_owned(), cid.to_owned());
+            folded.apply(
+                cut_sub,
+                st(cut_sub),
+                &Event::OrderSubmitted {
+                    origin: key.0.clone(),
+                    account: key.1.clone(),
+                    client_order_id: key.2.clone(),
+                    asset: usd(),
+                    worst_debit: debit.clone(),
+                    worst_loss: debit.clone(),
+                    order_intent: Some(OrderIntent::BuyShort),
+                    listing: Some(listing.clone()),
+                    body_sha256: Some(req.digest.clone()),
+                    body_bytes: 16,
+                    governing_term_sources: Vec::new(),
+                },
+            );
+            folded
+                .view
+                .record_order_limit(key.clone(), cut_sub, qty.clone(), limit.clone())
+                .expect("record limit");
+            folded.apply(
+                cut_disp,
+                st(cut_disp),
+                &Event::OrderDispatched {
+                    origin: key.0.clone(),
+                    account: key.1.clone(),
+                    client_order_id: key.2.clone(),
+                    outcome: DispatchOutcome::Accepted,
+                },
+            );
+            key
+        };
+        let ws_order = |folded: &mut crate::Folded,
+                        cut: u64,
+                        order_id: &str,
+                        filled: Option<Q>,
+                        terminal: bool,
+                        status: &str| {
+            folded.apply(
+                cut,
+                st(cut),
+                &Event::OrderState {
+                    origin: origin.to_owned(),
+                    account: account.to_owned(),
+                    asset: usd(),
+                    listing: listing.clone(),
+                    order_id: order_id.to_owned(),
+                    client_order_id: String::new(),
+                    side: OrderIntent::BuyShort.yes_side(),
+                    intent: OrderIntent::BuyShort,
+                    limit: limit.clone(),
+                    qty: qty.clone(),
+                    filled,
+                    terminal,
+                    status: status.to_owned(),
+                },
+            );
+        };
+        let hold_ws = |folded: &mut crate::Folded,
+                       cut: u64,
+                       order_id: &str,
+                       adopted_filled: Q,
+                       held_qty: Q,
+                       held_limit: Q,
+                       held_intent: OrderIntent,
+                       held_listing: Agreement| {
+            folded.apply(
+                cut,
+                st(cut),
+                &Event::AccountEvidence {
+                    origin: origin.to_owned(),
+                    account: account.to_owned(),
+                    asset: usd(),
+                    fact: AccountFact::HeldOrder {
+                        client_order_id: held_order_client_key(order_id, ""),
+                        order_id: order_id.to_owned(),
+                        order_intent: held_intent,
+                        listing: held_listing,
+                        qty: held_qty,
+                        adopted_filled,
+                        limit: held_limit,
+                        worst_debit: debit.clone(),
+                        worst_loss: debit.clone(),
+                    },
+                },
+            );
+        };
+        let open_base = || {
+            let mut folded = crate::Folded::default();
+            folded.apply(
+                1,
+                st(1),
+                &Event::WordStated {
+                    acting: vec![origin.to_owned()],
+                },
+            );
+            attest_clean(&mut folded, 1, 100, "opening");
+            folded
+        };
+
+        // 1. Positive: passive resting WS ORDER_STATE_NEW + HeldOrder arrives before HTTP bind_entry,
+        //    then guard-cancels and releases cleanly with zero double-reserve and zero contradiction.
+        {
+            let mut f = open_base();
+            let req = src("req-1", b"req-1");
+            let rep = src("rep-1", b"rep-1");
+            let key = submit_order(&mut f, 2, 3, "cid-passive", &req);
+            ws_order(&mut f, 4, "EDC-1", Some(Q::zero()), false, "ORDER_STATE_NEW");
+            hold_ws(
+                &mut f,
+                4,
+                "EDC-1",
+                Q::zero(),
+                qty.clone(),
+                limit.clone(),
+                OrderIntent::BuyShort,
+                listing.clone(),
+            );
+            let held_key = (origin.to_owned(), account.to_owned(), "held:EDC-1".to_owned());
+            assert!(f.view.held_order(&held_key));
+            assert!(f.view.encumbrance(origin, account, &scoped_key(usd().id())) == debit.add(&debit));
+            f.view
+                .bind_entry(key.clone(), "EDC-1", req, rep, 5)
+                .expect("promote passive held order");
+            assert!(!f.view.held_order(&held_key));
+            assert!(!f.view.open_reserves().contains_key(&held_key));
+            assert!(f.view.open_reserves().contains_key(&key));
+            assert!(f.view.encumbrance(origin, account, &scoped_key(usd().id())) == debit);
+            assert_eq!(f.view.client_order_id_for(origin, account, "EDC-1"), Some("cid-passive"));
+            assert_eq!(f.view.exchange_order_id_for(origin, account, "cid-passive").as_deref(), Some("EDC-1"));
+            assert_eq!(f.view.unreserved_orders().count(), 0);
+            let ledger = f.view.account(origin, account, &usd()).expect("ledger");
+            assert_eq!(ledger.orders["EDC-1"].client_order_id, "cid-passive");
+            assert!(f.view.check_own_fills().is_ok());
+
+            let mut bytes = Vec::new();
+            crate::encoding::Encoded::encode(&f.view, &mut bytes);
+            let restored: View = crate::encoding::decode_all(&bytes).expect("round-trip promoted");
+            assert_eq!(restored.client_order_id_for(origin, account, "EDC-1"), Some("cid-passive"));
+            assert!(restored.check_own_fills().is_ok());
+
+            ws_order(&mut f, 6, "EDC-1", Some(Q::zero()), true, "ORDER_STATE_CANCELED");
+            attest_clean(&mut f, 7, 100, "after-cancel");
+            assert!(f.view.open_reserves().is_empty());
+            assert!(f.view.capital_release(&key).is_some());
+            assert!(f.view.check_own_fills().is_ok());
+        }
+
+        // 2. Positive: passive order adopted, canceled AND provisionally released BEFORE HTTP bind_entry.
+        {
+            let mut f = open_base();
+            let req = src("req-2", b"req-2");
+            let rep = src("rep-2", b"rep-2");
+            let key = submit_order(&mut f, 2, 3, "cid-canceled-early", &req);
+            ws_order(&mut f, 4, "EDC-2", Some(Q::zero()), false, "ORDER_STATE_NEW");
+            hold_ws(
+                &mut f,
+                4,
+                "EDC-2",
+                Q::zero(),
+                qty.clone(),
+                limit.clone(),
+                OrderIntent::BuyShort,
+                listing.clone(),
+            );
+            ws_order(&mut f, 5, "EDC-2", Some(Q::zero()), true, "ORDER_STATE_CANCELED");
+            attest_clean(&mut f, 6, 100, "early-cancel-attest");
+            let held_key = (origin.to_owned(), account.to_owned(), "held:EDC-2".to_owned());
+            assert!(f.view.capital_release(&held_key).is_some());
+            assert!(f.view.open_reserves().contains_key(&key));
+
+            f.view
+                .bind_entry(key.clone(), "EDC-2", req, rep, 7)
+                .expect("promote already-released held order");
+            assert!(f.view.capital_release(&held_key).is_none());
+            assert!(f.view.capital_release(&key).is_some());
+            assert!(f.view.open_reserves().is_empty());
+            assert!(f.view.check_own_fills().is_ok());
+
+            // A subsequent refresh must not resurrect held:EDC-2.
+            attest_clean(&mut f, 8, 100, "post-promote-attest");
+            assert!(f.view.open_reserves().is_empty());
+            assert!(f.view.capital_release(&key).is_some());
+            assert!(f.view.check_own_fills().is_ok());
+        }
+
+        // 3. Positive (external review #2): aggressive crossing order with PARTIAL FILL (0 < filled < qty)
+        //    arriving on WS before HTTP bind_entry promotes cleanly and transfers fill state.
+        {
+            let mut f = open_base();
+            let req = src("req-3", b"req-3");
+            let rep = src("rep-3", b"rep-3");
+            let key = submit_order(&mut f, 2, 3, "cid-partial", &req);
+            ws_order(&mut f, 4, "EDC-3", Some(Q::from_u64(4)), false, "ORDER_STATE_PARTIALLY_FILLED");
+            f.apply(
+                4,
+                st(4),
+                &Event::Fill {
+                    origin: origin.to_owned(),
+                    account: account.to_owned(),
+                    asset: usd(),
+                    listing: listing.clone(),
+                    order_id: "EDC-3".to_owned(),
+                    trade_id: "tr-3a".to_owned(),
+                    side: OrderIntent::BuyShort.yes_side(),
+                    intent: OrderIntent::BuyShort,
+                    price: ratio(56, 100),
+                    qty: Q::from_u64(4),
+                    fee: Q::zero(),
+                },
+            );
+            hold_ws(
+                &mut f,
+                4,
+                "EDC-3",
+                Q::from_u64(4),
+                qty.clone(),
+                limit.clone(),
+                OrderIntent::BuyShort,
+                listing.clone(),
+            );
+            f.view
+                .bind_entry(key.clone(), "EDC-3", req, rep, 5)
+                .expect("promote crossing partially-filled held order");
+            let held_key = (origin.to_owned(), account.to_owned(), "held:EDC-3".to_owned());
+            assert!(!f.view.held_order(&held_key));
+            assert!(!f.view.open_reserves().contains_key(&held_key));
+            assert!(f.view.open_reserves().contains_key(&key));
+            assert!(f.view.open_reserves()[&key].terminal_filled_cut.is_none());
+            assert_eq!(f.view.unreserved_orders().count(), 0);
+            assert!(f.view.check_own_fills().is_ok());
+
+            // Remaining 6 fill cleanly after promotion with zero client conflict.
+            f.apply(
+                6,
+                st(6),
+                &Event::Fill {
+                    origin: origin.to_owned(),
+                    account: account.to_owned(),
+                    asset: usd(),
+                    listing: listing.clone(),
+                    order_id: "EDC-3".to_owned(),
+                    trade_id: "tr-3b".to_owned(),
+                    side: OrderIntent::BuyShort.yes_side(),
+                    intent: OrderIntent::BuyShort,
+                    price: ratio(56, 100),
+                    qty: Q::from_u64(6),
+                    fee: Q::zero(),
+                },
+            );
+            ws_order(&mut f, 6, "EDC-3", Some(qty.clone()), true, "ORDER_STATE_FILLED");
+            assert_eq!(f.view.open_reserves()[&key].terminal_filled_cut, Some(6));
+            let ledger = f.view.account(origin, account, &usd()).expect("ledger");
+            assert!(ledger.conflicts.is_empty());
+            assert!(f.view.check_own_fills().is_ok());
+        }
+
+        // 4. Positive (external review #2): aggressive crossing order with INSTANT FULL FILL
+        //    (terminal = true, so HeldOrder never runs) arriving before HTTP bind_entry.
+        {
+            let mut f = open_base();
+            let req = src("req-4", b"req-4");
+            let rep = src("rep-4", b"rep-4");
+            let key = submit_order(&mut f, 2, 3, "cid-full-instant", &req);
+            ws_order(&mut f, 4, "EDC-4", Some(qty.clone()), true, "ORDER_STATE_FILLED");
+            f.apply(
+                4,
+                st(4),
+                &Event::Fill {
+                    origin: origin.to_owned(),
+                    account: account.to_owned(),
+                    asset: usd(),
+                    listing: listing.clone(),
+                    order_id: "EDC-4".to_owned(),
+                    trade_id: "tr-4".to_owned(),
+                    side: OrderIntent::BuyShort.yes_side(),
+                    intent: OrderIntent::BuyShort,
+                    price: ratio(56, 100),
+                    qty: qty.clone(),
+                    fee: Q::zero(),
+                },
+            );
+            f.view
+                .bind_entry(key.clone(), "EDC-4", req, rep, 5)
+                .expect("backfill instant full-fill order");
+            assert_eq!(f.view.client_order_id_for(origin, account, "EDC-4"), Some("cid-full-instant"));
+            let ledger = f.view.account(origin, account, &usd()).expect("ledger");
+            assert_eq!(ledger.orders["EDC-4"].client_order_id, "cid-full-instant");
+            assert_eq!(f.view.open_reserves()[&key].terminal_filled_cut, Some(4));
+            assert!(f.view.check_own_fills().is_ok());
+        }
+
+        // 5. Adversarial A: pre-existing manual order (held_cut <= submitted_cut) MUST NOT be stolen.
+        {
+            let mut f = open_base();
+            ws_order(&mut f, 2, "MANUAL-1", Some(Q::zero()), false, "ORDER_STATE_NEW");
+            hold_ws(
+                &mut f,
+                2,
+                "MANUAL-1",
+                Q::zero(),
+                qty.clone(),
+                limit.clone(),
+                OrderIntent::BuyShort,
+                listing.clone(),
+            );
+            let req = src("req-5a", b"req-5a");
+            let rep = src("rep-5a", b"rep-5a");
+            let key = submit_order(&mut f, 3, 4, "cid-steal-open", &req);
+            assert!(f.view.bind_entry(key, "MANUAL-1", req, rep, 5).is_err());
+            assert!(f.view.check_own_fills().is_err());
+        }
+
+        // 6. Adversarial B: pre-existing terminal manual order (order.cut <= submitted_cut) MUST fail closed.
+        {
+            let mut f = open_base();
+            ws_order(&mut f, 2, "MANUAL-TERM", Some(qty.clone()), true, "ORDER_STATE_FILLED");
+            let req = src("req-5b", b"req-5b");
+            let rep = src("rep-5b", b"rep-5b");
+            let key = submit_order(&mut f, 3, 4, "cid-steal-term", &req);
+            assert!(f.view.bind_entry(key, "MANUAL-TERM", req, rep, 5).is_err());
+            assert!(f.view.check_own_fills().is_err());
+        }
+
+        // 7. Adversarial C: post-submission held order with mismatched qty/limit/listing MUST fail closed.
+        {
+            let mut f = open_base();
+            let req = src("req-5c", b"req-5c");
+            let rep = src("rep-5c", b"rep-5c");
+            let key = submit_order(&mut f, 2, 3, "cid-mismatch", &req);
+            let wrong_qty = Q::from_u64(11);
+            f.apply(
+                4,
+                st(4),
+                &Event::OrderState {
+                    origin: origin.to_owned(),
+                    account: account.to_owned(),
+                    asset: usd(),
+                    listing: listing.clone(),
+                    order_id: "EDC-BAD".to_owned(),
+                    client_order_id: String::new(),
+                    side: OrderIntent::BuyShort.yes_side(),
+                    intent: OrderIntent::BuyShort,
+                    limit: limit.clone(),
+                    qty: wrong_qty.clone(),
+                    filled: Some(Q::zero()),
+                    terminal: false,
+                    status: "ORDER_STATE_NEW".to_owned(),
+                },
+            );
+            hold_ws(
+                &mut f,
+                4,
+                "EDC-BAD",
+                Q::zero(),
+                wrong_qty,
+                limit.clone(),
+                OrderIntent::BuyShort,
+                listing.clone(),
+            );
+            assert!(f.view.bind_entry(key, "EDC-BAD", req, rep, 5).is_err());
+            assert!(f.view.check_own_fills().is_err());
+        }
+
+        // 8. Adversarial D: real two-client collision MUST fail closed.
+        {
+            let mut f = open_base();
+            let req_a = src("req-a", b"req-a");
+            let rep_a = src("rep-a", b"rep-a");
+            let req_b = src("req-b", b"req-b");
+            let rep_b = src("rep-b", b"rep-b");
+            let key_a = submit_order(&mut f, 2, 3, "cid-a", &req_a);
+            let key_b = submit_order(&mut f, 4, 5, "cid-b", &req_b);
+            f.view.bind_entry(key_a, "EDC-COLL", req_a, rep_a, 6).expect("bind first");
+            assert!(f.view.bind_entry(key_b, "EDC-COLL", req_b, rep_b, 7).is_err());
+            assert!(f.view.check_own_fills().is_err());
+        }
+
+        // 9. Adversarial E: crossing fill outside limit price (Sell YES filled below YES limit) MUST fail closed.
+        {
+            let mut f = open_base();
+            let req = src("req-5e", b"req-5e");
+            let rep = src("rep-5e", b"rep-5e");
+            let key = submit_order(&mut f, 2, 3, "cid-bad-fill", &req);
+            ws_order(&mut f, 4, "EDC-BADFILL", Some(Q::from_u64(4)), false, "ORDER_STATE_PARTIALLY_FILLED");
+            f.apply(
+                4,
+                st(4),
+                &Event::Fill {
+                    origin: origin.to_owned(),
+                    account: account.to_owned(),
+                    asset: usd(),
+                    listing: listing.clone(),
+                    order_id: "EDC-BADFILL".to_owned(),
+                    trade_id: "tr-bad".to_owned(),
+                    side: OrderIntent::BuyShort.yes_side(),
+                    intent: OrderIntent::BuyShort,
+                    price: ratio(50, 100), // below 0.555 YES limit for BuyShort (Side::Sell)
+                    qty: Q::from_u64(4),
+                    fee: Q::zero(),
+                },
+            );
+            hold_ws(
+                &mut f,
+                4,
+                "EDC-BADFILL",
+                Q::from_u64(4),
+                qty,
+                limit,
+                OrderIntent::BuyShort,
+                listing,
+            );
+            assert!(f.view.bind_entry(key, "EDC-BADFILL", req, rep, 5).is_err());
+            assert!(f.view.check_own_fills().is_err());
+        }
+
+        // 10. Multi-venue positive: IBKR count-only OrderStatus (empty listing, empty client_order_id,
+        //     avgFillPrice != limit) arriving BEFORE OpenOrder and BEFORE bind_entry backfills cleanly.
+        {
+            let mut f = crate::Folded::default();
+            let ib_origin = "ibkr";
+            let ib_acct = "U12345";
+            let ib_listing = Agreement::of(Scoped::of(b"ibkr contract", b"CONID-999"));
+            let ib_limit = ratio(62, 100);
+            let ib_qty = Q::from_u64(5);
+            let ib_req = src("ib-req", b"ib-req");
+            let ib_rep = src("ib-rep", b"ib-rep");
+            let ib_key = (ib_origin.to_owned(), ib_acct.to_owned(), "ib-cid-1".to_owned());
+            f.apply(1, st(1), &Event::WordStated { acting: vec![ib_origin.to_owned()] });
+            f.apply(
+                2,
+                st(2),
+                &Event::OrderSubmitted {
+                    origin: ib_key.0.clone(),
+                    account: ib_key.1.clone(),
+                    client_order_id: ib_key.2.clone(),
+                    asset: usd(),
+                    worst_debit: Q::from_u64(3),
+                    worst_loss: Q::from_u64(3),
+                    order_intent: Some(OrderIntent::SellLong),
+                    listing: Some(ib_listing.clone()),
+                    body_sha256: Some(ib_req.digest.clone()),
+                    body_bytes: 12,
+                    governing_term_sources: Vec::new(),
+                },
+            );
+            f.view
+                .record_order_limit(ib_key.clone(), 2, ib_qty.clone(), ib_limit.clone())
+                .expect("ibkr limit");
+            f.apply(
+                3,
+                st(3),
+                &Event::OrderDispatched {
+                    origin: ib_key.0.clone(),
+                    account: ib_key.1.clone(),
+                    client_order_id: ib_key.2.clone(),
+                    outcome: DispatchOutcome::Accepted,
+                },
+            );
+            // IBKR TWS OrderStatus arrives before OpenOrder and before bind_entry: empty listing,
+            // empty client_order_id, placeholder Side::Buy / BuyLong, avgFillPrice = 0.65.
+            f.apply(
+                4,
+                st(4),
+                &Event::OrderState {
+                    origin: ib_origin.to_owned(),
+                    account: ib_acct.to_owned(),
+                    asset: usd(),
+                    listing: Agreement::of(Scoped::of(b"ibkr contract", b"")),
+                    order_id: "perm-77".to_owned(),
+                    client_order_id: String::new(),
+                    side: Side::Buy,
+                    intent: OrderIntent::BuyLong,
+                    limit: ratio(65, 100),
+                    qty: ib_qty.clone(),
+                    filled: Some(Q::from_u64(2)),
+                    terminal: false,
+                    status: "Submitted".to_owned(),
+                },
+            );
+            f.view
+                .bind_entry(ib_key.clone(), "perm-77", ib_req, ib_rep, 5)
+                .expect("backfill IBKR count-only OrderStatus");
+            let ledger = f.view.account(ib_origin, ib_acct, &usd()).expect("ib ledger");
+            let ord = &ledger.orders["perm-77"];
+            assert_eq!(ord.client_order_id, "ib-cid-1");
+            assert!(ord.listing == ib_listing);
+            assert_eq!(ord.intent, OrderIntent::SellLong);
+            assert!(ord.side == Side::Sell);
+            assert!(ord.limit == ib_limit);
+            assert_eq!(f.view.unreserved_orders().count(), 0);
+            assert!(f.view.check_own_fills().is_ok());
+            // Subsequent full OpenOrder / Fill arrives cleanly with zero conflict.
+            f.apply(
+                6,
+                st(6),
+                &Event::Fill {
+                    origin: ib_origin.to_owned(),
+                    account: ib_acct.to_owned(),
+                    asset: usd(),
+                    listing: ib_listing.clone(),
+                    order_id: "perm-77".to_owned(),
+                    trade_id: "ib-exec-1".to_owned(),
+                    side: Side::Sell,
+                    intent: OrderIntent::SellLong,
+                    price: ratio(65, 100),
+                    qty: ib_qty.clone(),
+                    fee: Q::zero(),
+                },
+            );
+            f.apply(
+                6,
+                st(6),
+                &Event::OrderState {
+                    origin: ib_origin.to_owned(),
+                    account: ib_acct.to_owned(),
+                    asset: usd(),
+                    listing: ib_listing,
+                    order_id: "perm-77".to_owned(),
+                    client_order_id: "ib-cid-1".to_owned(),
+                    side: Side::Sell,
+                    intent: OrderIntent::SellLong,
+                    limit: ib_limit,
+                    qty: ib_qty,
+                    filled: Some(Q::from_u64(5)),
+                    terminal: true,
+                    status: "Filled".to_owned(),
+                },
+            );
+            assert_eq!(f.view.open_reserves()[&ib_key].terminal_filled_cut, Some(6));
+            let ledger = f.view.account(ib_origin, ib_acct, &usd()).expect("ib ledger");
+            assert!(ledger.conflicts.is_empty());
+            assert!(f.view.check_own_fills().is_ok());
+        }
+
+        // 11. Multi-venue positive: Kalshi and Coinbase CDE (`acct:fcm`) WS-before-HTTP without
+        //     echoed client_order_id both promote cleanly via the exact same general mechanism.
+        for (v_origin, v_acct, v_reg, v_code, v_oid) in [
+            ("kalshi", "kalshi-acct", b"kalshi market".as_slice(), b"KX-MULTI".as_slice(), "k-ord-1"),
+            ("coinbase", "cb-acct:fcm", b"coinbase product".as_slice(), b"BIT-29DEC26-CDE".as_slice(), "cb-ord-1"),
+        ] {
+            let mut f = crate::Folded::default();
+            let v_listing = Agreement::of(Scoped::of(v_reg, v_code));
+            let v_limit = ratio(42, 100);
+            let v_qty = Q::from_u64(4);
+            let v_req = src(v_oid, v_oid.as_bytes());
+            let v_rep = src("v-rep", b"v-rep");
+            let v_key = (v_origin.to_owned(), v_acct.to_owned(), format!("cid-{v_oid}"));
+            f.apply(1, st(1), &Event::WordStated { acting: vec![v_origin.to_owned()] });
+            f.apply(
+                2,
+                st(2),
+                &Event::OrderSubmitted {
+                    origin: v_key.0.clone(),
+                    account: v_key.1.clone(),
+                    client_order_id: v_key.2.clone(),
+                    asset: usd(),
+                    worst_debit: Q::from_u64(2),
+                    worst_loss: Q::from_u64(2),
+                    order_intent: Some(OrderIntent::BuyLong),
+                    listing: Some(v_listing.clone()),
+                    body_sha256: Some(v_req.digest.clone()),
+                    body_bytes: 10,
+                    governing_term_sources: Vec::new(),
+                },
+            );
+            f.view
+                .record_order_limit(v_key.clone(), 2, v_qty.clone(), v_limit.clone())
+                .expect("venue limit");
+            f.apply(
+                3,
+                st(3),
+                &Event::OrderDispatched {
+                    origin: v_key.0.clone(),
+                    account: v_key.1.clone(),
+                    client_order_id: v_key.2.clone(),
+                    outcome: DispatchOutcome::Accepted,
+                },
+            );
+            f.apply(
+                4,
+                st(4),
+                &Event::OrderState {
+                    origin: v_origin.to_owned(),
+                    account: v_acct.to_owned(),
+                    asset: usd(),
+                    listing: v_listing.clone(),
+                    order_id: v_oid.to_owned(),
+                    client_order_id: String::new(),
+                    side: Side::Buy,
+                    intent: OrderIntent::BuyLong,
+                    limit: v_limit.clone(),
+                    qty: v_qty.clone(),
+                    filled: Some(Q::one()),
+                    terminal: false,
+                    status: "resting".to_owned(),
+                },
+            );
+            f.apply(
+                4,
+                st(4),
+                &Event::Fill {
+                    origin: v_origin.to_owned(),
+                    account: v_acct.to_owned(),
+                    asset: usd(),
+                    listing: v_listing.clone(),
+                    order_id: v_oid.to_owned(),
+                    trade_id: format!("tr-{v_oid}"),
+                    side: Side::Buy,
+                    intent: OrderIntent::BuyLong,
+                    price: ratio(40, 100),
+                    qty: Q::one(),
+                    fee: Q::zero(),
+                },
+            );
+            f.apply(
+                4,
+                st(4),
+                &Event::AccountEvidence {
+                    origin: v_origin.to_owned(),
+                    account: v_acct.to_owned(),
+                    asset: usd(),
+                    fact: AccountFact::HeldOrder {
+                        client_order_id: held_order_client_key(v_oid, ""),
+                        order_id: v_oid.to_owned(),
+                        order_intent: OrderIntent::BuyLong,
+                        listing: v_listing,
+                        qty: v_qty,
+                        adopted_filled: Q::one(),
+                        limit: v_limit,
+                        worst_debit: Q::from_u64(2),
+                        worst_loss: Q::from_u64(2),
+                    },
+                },
+            );
+            f.view
+                .bind_entry(v_key.clone(), v_oid, v_req, v_rep, 5)
+                .expect("promote multi-venue WS-before-HTTP order");
+            assert_eq!(f.view.client_order_id_for(v_origin, v_acct, v_oid), Some(v_key.2.as_str()));
+            assert_eq!(f.view.unreserved_orders().count(), 0);
+            assert!(f.view.check_own_fills().is_ok());
+        }
+    }
 }
 
 // ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is

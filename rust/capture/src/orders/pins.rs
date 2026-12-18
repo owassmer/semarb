@@ -41,6 +41,7 @@ struct Lookup {
 struct Answer {
     key: Key,
     through: u64,
+    decl_epoch: u64,
     result: Result<(), String>,
 }
 
@@ -49,9 +50,25 @@ pub(super) struct Lane {
     done: mpsc::Receiver<Answer>,
     waiting: BTreeSet<Key>,
     watched: BTreeMap<Key, u64>,
+    refused: BTreeMap<Key, (u64, String)>,
+    local_catalog: Option<Ledger>,
     scan: Option<mpsc::Receiver<Scan>>,
-    last_scan: Option<u64>,
+    last_scan: Option<(u64, u64)>,
     remote_path: Option<PathBuf>,
+}
+
+/// Strip volatile `@<cut>` suffix from `catalog_unknown@<cut>:<detail>` so repeated checks of
+/// an undeclared listing log once per distinct failure class rather than flooding `capture.err`.
+fn refusal_signature(reason: &str) -> String {
+    if let Some((head, rest)) = reason.split_once('@') {
+        if head == "catalog_unknown" {
+            if let Some((_, detail)) = rest.split_once(':') {
+                return format!("catalog_unknown:{detail}");
+            }
+            return "catalog_unknown".to_owned();
+        }
+    }
+    reason.to_owned()
 }
 
 fn fetch(
@@ -207,6 +224,10 @@ impl Lane {
             LaneSource::Local(_) => None,
             LaneSource::Remote(path) => Some(path.clone()),
         };
+        let local_catalog = match &source_cfg {
+            LaneSource::Local(catalog) => Some(catalog.clone()),
+            LaneSource::Remote(_) => None,
+        };
         // Sequence every watch independently of the catalog's progress.
         // While it catches up to one watch, the next listings already have
         // a fixed lower bound and custody is taking their lifecycle changes.
@@ -247,8 +268,15 @@ impl Lane {
                     break;
                 }
                 let key = (request.origin.clone(), view::scoped_key(request.listing.id()));
+                let decl_epoch = match &source {
+                    PinSource::Local(catalog) => catalog.declaration_epoch(),
+                    PinSource::Remote(_) => 0,
+                };
                 let result = fetch(&mut source, &request, &writer, &stop, &ledger, &key);
-                if reply.send(Answer { key, through: request.through, result }).is_err() {
+                if reply
+                    .send(Answer { key, through: request.through, decl_epoch, result })
+                    .is_err()
+                {
                     break;
                 }
                 if wake.wake().is_err() && !stop.is_stopped() {
@@ -258,8 +286,15 @@ impl Lane {
             }
         })?;
         Ok(Self {
-            send, done, waiting: BTreeSet::new(), watched: BTreeMap::new(),
-            scan: None, last_scan: None, remote_path,
+            send,
+            done,
+            waiting: BTreeSet::new(),
+            watched: BTreeMap::new(),
+            refused: BTreeMap::new(),
+            local_catalog,
+            scan: None,
+            last_scan: None,
+            remote_path,
         })
     }
 
@@ -275,6 +310,15 @@ impl Lane {
         if self.waiting.contains(&key) {
             return true;
         }
+        // For local in-process catalog extraction, re-query a previously refused listing only
+        // after a new catalog declaration arrives (zero microsecond tight-loop / log flood).
+        if let (Some(catalog), Some((refused_epoch, _))) =
+            (&self.local_catalog, self.refused.get(&key))
+        {
+            if catalog.declaration_epoch() == *refused_epoch {
+                return true;
+            }
+        }
         let job = Lookup { origin: origin.into(), listing: listing.clone(), through };
         if self.send.try_send((job, self.watched.get(&key).copied())).is_err() {
             return false;
@@ -285,7 +329,7 @@ impl Lane {
 
     pub(super) fn collect(&mut self) -> Result<(), &'static str> {
         loop {
-            let Answer { key, through, result } = match self.done.try_recv() {
+            let Answer { key, through, decl_epoch, result } = match self.done.try_recv() {
                 Ok(completion) => completion,
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),
                 Err(mpsc::TryRecvError::Disconnected) => return Err("catalog_worker_lost"),
@@ -294,10 +338,19 @@ impl Lane {
                 return Err("catalog_unknown_completion");
             }
             if let Err(reason) = result {
-                self.watched.insert(key, through);
-                eprintln!("capture: adopted listing pin refused: {reason}");
+                self.watched.insert(key.clone(), through);
+                let signature = refusal_signature(&reason);
+                let changed = self
+                    .refused
+                    .get(&key)
+                    .is_none_or(|(_, prev)| *prev != signature);
+                self.refused.insert(key, (decl_epoch, signature));
+                if changed {
+                    eprintln!("capture: adopted listing pin refused: {reason}");
+                }
             } else {
                 self.watched.remove(&key);
+                self.refused.remove(&key);
             }
         }
     }
@@ -308,6 +361,10 @@ impl Lane {
         if !self.available() {
             return Ok(());
         }
+        let decl_epoch = match &self.local_catalog {
+            Some(catalog) => catalog.declaration_epoch(),
+            None => 0,
+        };
         if let Some(scan) = &self.scan {
             let (cut, missing) = match scan.try_recv() {
                 Ok(answer) => answer,
@@ -315,8 +372,9 @@ impl Lane {
                 Err(mpsc::TryRecvError::Disconnected) => return Err("custody_scan_lost"),
             };
             self.scan = None;
-            if self.last_scan != Some(cut) {
-                self.last_scan = Some(cut);
+            let mark = (cut, decl_epoch);
+            if self.last_scan != Some(mark) {
+                self.last_scan = Some(mark);
                 for (origin, listing) in missing {
                     if !self.request(&origin, &listing, cut) {
                         self.last_scan = None;
@@ -325,12 +383,13 @@ impl Lane {
                 }
             }
         }
-        let previous = self.last_scan;
+        let previous_cut = self.last_scan.map(|(cut, _)| cut);
+        let decl_changed = self.last_scan.is_some_and(|(_, prev_decl)| prev_decl != decl_epoch);
         let (tx, rx) = mpsc::channel();
         ledger.ask_view(Seq(0), move |v| {
             let cut = v.cut_u64();
             let mut missing = Vec::new();
-            if previous != Some(cut) {
+            if previous_cut != Some(cut) || decl_changed {
                 missing.extend(v.unpinned_account_listings());
             }
             let _ = tx.send((cut, missing));

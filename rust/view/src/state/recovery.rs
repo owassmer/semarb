@@ -1017,6 +1017,145 @@ impl View {
         Some((row, self.exercise_right(&key, row)?))
     }
 
+    fn order_ledgers_for(&self, origin: &str, account: &str, id: &str) -> Vec<&AccountLedger> {
+        let first = (origin.to_owned(), account.to_owned(), Key::default());
+        self.accounts
+            .range(first..)
+            .take_while(|((o, a, _), _)| o == origin && a == account)
+            .filter_map(|(_, ledger)| ledger.orders.contains_key(id).then_some(ledger))
+            .collect()
+    }
+
+    fn preexisting_fill_conflicts(
+        &self,
+        key: &ReserveKey,
+        submitted_cut: u64,
+        intent: &Reserve,
+        id: &str,
+    ) -> bool {
+        let first = (key.0.clone(), key.1.clone(), Key::default());
+        self.accounts
+            .range(first..)
+            .take_while(|((o, a, _), _)| o == &key.0 && a == &key.1)
+            .any(|(_, ledger)| {
+                ledger.fills.prefix(id).is_some_and(|fills| {
+                    ledger.asset != intent.asset || fills.earliest <= submitted_cut
+                })
+            })
+    }
+
+    fn validate_preexisting_order(
+        &self,
+        key: &ReserveKey,
+        submitted_cut: u64,
+        intent: &Reserve,
+        id: &str,
+        allowed_client: Option<&str>,
+    ) -> bool {
+        let Some((qty, limit)) = self.recoveries.limits.get(key) else {
+            return false;
+        };
+        let ledgers = self.order_ledgers_for(&key.0, &key.1, id);
+        if ledgers.len() != 1 {
+            return false;
+        }
+        let ledger = ledgers[0];
+        let Some(order) = ledger.orders.get(id) else {
+            return false;
+        };
+        let count_only = allowed_client.is_none() && order.listing.id().code().is_empty();
+        if ledger.asset != intent.asset
+            || order.cut <= submitted_cut
+            || !(order.client_order_id.is_empty()
+                || allowed_client.is_some_and(|c| order.client_order_id == c))
+            || order.qty != *qty
+        {
+            return false;
+        }
+        if count_only {
+            if intent.listing.is_none() || intent.order_intent.is_none() {
+                return false;
+            }
+        } else if intent.listing.as_ref() != Some(&order.listing)
+            || intent.order_intent != Some(order.intent)
+            || order.limit != *limit
+        {
+            return false;
+        }
+        if self.preexisting_fill_conflicts(key, submitted_cut, intent, id) {
+            return false;
+        }
+        if let Some(fills) = ledger.fills.prefix(id) {
+            let expected_order = if count_only {
+                let mut filled_in = order.clone();
+                if let (Some(listed), Some(direction)) = (&intent.listing, intent.order_intent) {
+                    filled_in.listing = listed.clone();
+                    filled_in.intent = direction;
+                    filled_in.side = direction.yes_side();
+                    filled_in.limit = limit.clone();
+                }
+                std::borrow::Cow::Owned(filled_in)
+            } else {
+                std::borrow::Cow::Borrowed(order)
+            };
+            if fills.earliest <= submitted_cut
+                || !fills.within(&expected_order)
+                || !conservation_admits(&remaining_commitment(qty, &fills.quantity))
+            {
+                return false;
+            }
+        }
+        !ledger.order_cancellations.get(id).is_some_and(|records| {
+            records.iter().any(|record| {
+                record.client_order_id.as_deref().is_some_and(|c| {
+                    c != key.2 && allowed_client.is_none_or(|held| c != held)
+                })
+            })
+        })
+    }
+
+    fn can_promote_held_entry(
+        &self,
+        key: &ReserveKey,
+        held_key: &ReserveKey,
+        id: &str,
+        submitted_cut: u64,
+        intent: &Reserve,
+    ) -> bool {
+        if !self.recoveries.held.contains(held_key)
+            || self.recoveries.contradicted.contains(held_key)
+            || self.order_posting_closures.contains_key(held_key)
+            || !self.order_id_to_client.ids(held_key).all(|existing| existing == id)
+        {
+            return false;
+        }
+        let Some((held_cut, held_reserve)) = self.recoveries.submitted.get(held_key) else {
+            return false;
+        };
+        if *held_cut <= submitted_cut
+            || held_reserve.listing != intent.listing
+            || held_reserve.asset != intent.asset
+            || held_reserve.order_intent != intent.order_intent
+        {
+            return false;
+        }
+        let Some((qty, limit)) = self.recoveries.limits.get(key) else {
+            return false;
+        };
+        if self.recoveries.limits.get(held_key) != Some(&(qty.clone(), limit.clone())) {
+            return false;
+        }
+        let Some(adopted_filled) = self.recoveries.held_filled.get(held_key) else {
+            return false;
+        };
+        if adopted_filled.is_negative()
+            || !conservation_admits(&remaining_commitment(qty, adopted_filled))
+        {
+            return false;
+        }
+        self.validate_preexisting_order(key, submitted_cut, intent, id, Some(&held_key.2))
+    }
+
     /// A native acknowledgement names a ticket, not an execution. Bind
     /// each id in both directions once, even across terminal releases.
     pub fn bind_entry(
@@ -1028,22 +1167,61 @@ impl View {
         cut: u64,
     ) -> Result<(), &'static str> {
         self.funding_index.account_changed(&key.0, &key.1);
-        let (_, intent) = self.entry_intent(&key).ok_or("entry without submission")?;
-        let solicitation = self.liquidity_reservations.get(&key).and_then(|r| r.solicitation.as_ref());
+        let (submitted_cut, intent) = {
+            let (at, r) = self.entry_intent(&key).ok_or("entry without submission")?;
+            (at, r.clone())
+        };
+        let solicitation = self
+            .liquidity_reservations
+            .get(&key)
+            .and_then(|r| r.solicitation.as_ref());
         let quote = solicitation.is_some();
-        let namespace = match solicitation { Some(rfq) => rfq, None => &key.1 };
+        let namespace = match solicitation {
+            Some(rfq) => rfq,
+            None => &key.1,
+        };
         let native = (key.0.clone(), namespace.clone(), id.to_owned());
-        let entries = if quote { &self.recoveries.quote_entries } else { &self.recoveries.entries };
+        let entries = if quote {
+            &self.recoveries.quote_entries
+        } else {
+            &self.recoveries.entries
+        };
         if let Some((existing, sources)) = entries.get(&native) {
             if existing == &key && sources[0] == request && sources[1].digest == reply.digest {
                 return Ok(());
             }
         }
+        let expected_held_client =
+            (!quote && !id.is_empty()).then(|| held_order_client_key(id, ""));
+        let existing_client = (!quote)
+            .then(|| self.order_id_to_client.get(&native).cloned())
+            .flatten();
+        let promoting_held = match (&expected_held_client, &existing_client) {
+            (Some(held_client), Some(current)) if current == held_client && current != &key.2 => {
+                let held_key = (key.0.clone(), key.1.clone(), held_client.clone());
+                self.can_promote_held_entry(&key, &held_key, id, submitted_cut, &intent)
+            }
+            _ => false,
+        };
+        let preexisting_unassigned = !quote
+            && existing_client.is_none()
+            && !id.is_empty()
+            && !self.order_ledgers_for(&key.0, &key.1, id).is_empty();
         let collision = if quote {
             self.recoveries.disputed_tickets.contains(&native)
-                || intent.order_intent.is_some() || entries.values().any(|(old, _)| *old == key)
+                || intent.order_intent.is_some()
+                || entries.values().any(|(old, _)| *old == key)
         } else {
-            self.order_id_to_client.get(&native).is_some_and(|c| c != &key.2)
+            let client_conflict =
+                existing_client.as_ref().is_some_and(|c| c != &key.2) && !promoting_held;
+            let unassigned_conflict = preexisting_unassigned
+                && !self.validate_preexisting_order(&key, submitted_cut, &intent, id, None);
+            let fill_conflict = existing_client.is_none()
+                && !preexisting_unassigned
+                && self.preexisting_fill_conflicts(&key, submitted_cut, &intent, id);
+            client_conflict
+                || unassigned_conflict
+                || fill_conflict
                 || self.order_id_to_client.ids(&key).any(|native| native != id)
         };
         if id.is_empty()
@@ -1062,16 +1240,122 @@ impl View {
             return Err("conflicting native order association");
         }
         if quote {
-            self.recoveries.quote_entries.insert(native.clone(), (key, [request, reply]));
+            self.recoveries
+                .quote_entries
+                .insert(native.clone(), (key, [request, reply]));
             self.apply_exercise(&native, cut);
             return Ok(());
         }
         self.bindings.resting_changed(&key);
-        self.funding_index.order_coverage_changed();
-        self.order_id_to_client.bind(native.clone(), key.2.clone());
+        let mut terminal_cut: Option<u64> = None;
+        if promoting_held {
+            let held_client = expected_held_client
+                .as_ref()
+                .expect("promoting_held requires non-empty id")
+                .clone();
+            let held_key = (key.0.clone(), key.1.clone(), held_client);
+            if let Some(held_res) = self.open_reserves.get(&held_key) {
+                terminal_cut = held_res.terminal_filled_cut;
+            }
+            if let Some(idx) = self.recoveries.active.remove(&held_key) {
+                let release_at = self.recoveries.history[idx].at;
+                terminal_cut = terminal_cut.or(Some(release_at));
+                if let Some(changes) = self.recoveries.changed.get_mut() {
+                    changes.remove(&(release_at, idx));
+                    changes.insert((cut, idx));
+                }
+                self.recoveries.history[idx].retracted_at = Some(cut);
+                self.recoveries.last_change = Some(cut);
+                let reserves = self.recoveries.history[idx].reserves.clone();
+                for (other_key, mut other_reserve) in reserves {
+                    if other_key != held_key {
+                        self.recoveries.active.remove(&other_key);
+                        self.reserve_notices.changed(&other_key);
+                        other_reserve.terminal_filled_cut = Some(release_at);
+                        if let Some((_, submission)) = self.recoveries.submitted.get(&other_key) {
+                            other_reserve.dispatch_status = submission.dispatch_status;
+                        }
+                        self.put_reserve(other_key, other_reserve);
+                    }
+                }
+            }
+            // Clear reserves and committed losses BEFORE deleting recoveries.submitted so
+            // close_changed(&held_key, false) clears the close index entry accurately.
+            self.remove_reserve(&held_key);
+            if self.committed_filled_loss.remove(&held_key).is_some() {
+                self.recoveries.close_changed(&held_key, false);
+            }
+            self.released_zero_fill_reserves.remove(&held_key);
+            self.recoveries.held.remove(&held_key);
+            self.recoveries.held_filled.remove(&held_key);
+            self.recoveries.limits.remove(&held_key);
+            self.recoveries.submitted.remove(&held_key);
+            self.bindings.resting_changed(&held_key);
+            self.order_id_to_client
+                .rebind(native.clone(), &held_key.2, key.2.clone());
+        } else {
+            self.order_id_to_client.bind(native.clone(), key.2.clone());
+        }
         self.recoveries
             .entries
-            .insert(native, (key, [request, reply]));
+            .insert(native, (key.clone(), [request, reply]));
+        if promoting_held || preexisting_unassigned {
+            let pool = (key.0.clone(), key.1.clone(), scoped_key(intent.asset.id()));
+            let mut order_terminal_cut = None;
+            let mut backfilled_listing: Option<(Agreement, Agreement)> = None;
+            let submitted_limit = self.recoveries.limits.get(&key).map(|(_, l)| l.clone());
+            if let Some(ledger) = self.accounts.get_mut(&pool) {
+                if let Some(order) = ledger.orders.get_mut(id) {
+                    if order.client_order_id.is_empty()
+                        || expected_held_client
+                            .as_ref()
+                            .is_some_and(|held_c| order.client_order_id == *held_c)
+                    {
+                        order.client_order_id = key.2.clone();
+                    }
+                    if preexisting_unassigned && order.listing.id().code().is_empty() {
+                        if let (Some(listed), Some(direction), Some(limit)) = (
+                            &intent.listing,
+                            intent.order_intent,
+                            submitted_limit.as_ref(),
+                        ) {
+                            let old_listing = order.listing.clone();
+                            order.listing = listed.clone();
+                            order.intent = direction;
+                            order.side = direction.yes_side();
+                            order.limit = limit.clone();
+                            backfilled_listing = Some((old_listing, listed.clone()));
+                        }
+                    }
+                    if order.terminal {
+                        order_terminal_cut = Some(order.cut);
+                    }
+                }
+                if let Some(records) = ledger.order_cancellations.get_mut(id) {
+                    for record in records {
+                        if expected_held_client.as_ref().is_some_and(|held_c| {
+                            record.client_order_id.as_deref() == Some(held_c.as_str())
+                        }) {
+                            record.client_order_id = Some(key.2.clone());
+                        }
+                    }
+                }
+            }
+            if let Some((old_listing, new_listing)) = backfilled_listing {
+                self.adoption.add(&self.pinned, &key.0, &new_listing);
+                self.adoption.remove(&key.0, &old_listing);
+            }
+            if let Some(t_cut) = terminal_cut.or(order_terminal_cut) {
+                if let Some(res) = self.open_reserves.get_mut(&key) {
+                    res.terminal_filled_cut.get_or_insert(t_cut);
+                    self.reserve_notices.changed(&key);
+                }
+            }
+            self.funding_index.order_coverage_changed();
+            self.refresh_recovery(&key.0, &key.1, cut);
+        } else {
+            self.funding_index.order_coverage_changed();
+        }
         Ok(())
     }
 

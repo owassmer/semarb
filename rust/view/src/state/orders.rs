@@ -42,6 +42,25 @@ impl NativeOrders {
             entry.insert(client);
         }
     }
+
+    pub(super) fn rebind(&mut self, native: ReserveKey, from_client: &str, to_client: String) {
+        if self.clients.get(&native).map(String::as_str) != Some(from_client) {
+            return;
+        }
+        let (origin, account, id) = &native;
+        let old_key = (origin.clone(), account.clone(), from_client.to_owned());
+        if let Some(ids) = self.orders.get_mut(&old_key) {
+            ids.remove(id);
+            if ids.is_empty() {
+                self.orders.remove(&old_key);
+            }
+        }
+        self.orders
+            .entry((origin.clone(), account.clone(), to_client.clone()))
+            .or_default()
+            .insert(id.clone());
+        self.clients.insert(native, to_client);
+    }
 }
 
 impl Encoded for NativeOrders {

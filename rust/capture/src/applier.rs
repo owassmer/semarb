@@ -512,6 +512,9 @@ pub struct Ledger {
     contingent: Arc<ContingentBook>,
     /// Terminal parent outcomes emitted by custody fold; taken once by the order boundary.
     parent_outcomes: Arc<Mutex<Option<mpsc::Receiver<ParentNotification>>>>,
+    /// Monotonic count of listing/agreement/source declarations applied by this fold.
+    /// Used by `pins::Lane` so local adoption retries only when a new declaration arrives.
+    declarations: Arc<AtomicU64>,
     /// The books' cells in shared memory, which each socket that holds a book writes; none
     /// where the fold publishes no ring.
     cells: Option<Arc<Cells>>,
@@ -583,6 +586,12 @@ impl Ledger {
     /// The books' cells, for the sockets that hold the books.
     pub fn cells(&self) -> Option<&Arc<Cells>> {
         self.cells.as_ref()
+    }
+
+    /// Monotonic declaration epoch incremented whenever this fold applies a listing,
+    /// agreement-term, or source declaration.
+    pub fn declaration_epoch(&self) -> u64 {
+        self.declarations.load(Ordering::Acquire)
     }
 
     pub fn guards(&self) -> &Arc<GuardBook> {
@@ -1197,6 +1206,7 @@ fn launch(
         breaches,
         contingent,
         parent_outcomes,
+        declarations: Arc::new(AtomicU64::new(0)),
         cells,
     };
     let ops = ops.cloned();
@@ -1267,7 +1277,7 @@ fn apply(
     let outcome = match plane {
         Applier::Exact { separate_custody, cells, .. } => follow(
             &mut publisher, writer, tap, &asked, lag, &ledger.undecoded, steps, marks,
-            ledger.guards, cells, !separate_custody, stop,
+            ledger.guards, cells, !separate_custody, &ledger.declarations, stop,
         ),
         Applier::Custody { .. } => follow_custody(
             &mut publisher, writer, tap, &asked, lag, &ledger.undecoded, steps, marks,
@@ -1700,6 +1710,7 @@ fn follow(
     guards: Arc<GuardBook>,
     cells: Arc<Cells>,
     origins: bool,
+    declarations: &AtomicU64,
     stop: &StopSignal,
 ) -> Result<(), String> {
     let note = |env: &Envelope, refused: Option<&codec::DecodeError>| {
@@ -1824,6 +1835,19 @@ fn follow(
                         Ok(taken) => taken,
                         Err(err) => break Err(format!("fold {:?}: {err}", env.seq)),
                     };
+                    if outcome.transition.ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            view::Op::Apply {
+                                event: view::Event::ListingDeclared { .. }
+                                    | view::Event::AgreementTerms { .. }
+                                    | view::Event::SourceServed { .. },
+                                ..
+                            }
+                        )
+                    }) {
+                        declarations.fetch_add(1, Ordering::Release);
+                    }
                     let counted = storing.then(|| Counted::of(publisher.fold().count(), &receipt));
                     let handed = match session {
                         Some(session) if storing => {
