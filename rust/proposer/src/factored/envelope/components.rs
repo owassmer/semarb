@@ -431,6 +431,163 @@ fn fast_dual_upper(p: &FactoredProblem, c: &[Q], upper: &[Q]) -> Result<Q> {
     Ok(bound)
 }
 
+/// `floor(v * 2^bits)` in a machine word, or none where it does not fit one.
+fn fixed_floor(v: &Q, grid: &exact::num::PosMag) -> Option<i128> {
+    use exact::num::{Int, PosQ, Sign};
+    let scaled = v.scaled(Sign::Pos, &PosQ::whole(grid.clone()));
+    match scaled.floored().floor {
+        Int::Zero => Some(0),
+        Int::Of { sign, mag } => {
+            let mag = mag.as_mag();
+            let words = mag.limb_len();
+            // classified(wire_fact): an i128 holds two 64-bit limbs
+            if words > 2 {
+                return None;
+            }
+            let low = u128::from(mag.limb_at(0));
+            let high = if words > 1 { u128::from(mag.limb_at(1)) } else { 0 };
+            // classified(wire_fact): the second limb is the upper 64 bits
+            let Ok(size) = i128::try_from((high << 64) | low) else {
+                return None;
+            };
+            match sign {
+                Sign::Pos => Some(size),
+                Sign::Neg => size.checked_neg(),
+            }
+        }
+    }
+}
+
+fn fixed_ceil(v: &Q, grid: &exact::num::PosMag) -> Option<i128> {
+    fixed_floor(&v.neg(), grid)?.checked_neg()
+}
+
+fn fixed_to_q(v: i128, grid: &exact::num::PosMag) -> Q {
+    use exact::num::{Mag, Sign};
+    let sign = if v < 0 { Sign::Neg } else { Sign::Pos };
+    Q::from_ratio(sign, Mag::from_u128(v.unsigned_abs()), grid.clone())
+}
+
+/// The general branch of [`component_linear_upper`] in fixed-width words on the gradient grid:
+/// every product is rounded outward after it is taken (up on the bound's side, down on the
+/// holding floor's), exactly as the rational form rounds. A value outside a machine word at any
+/// step returns none, and the caller takes the rational form.
+fn general_upper_fixed(
+    part: &Part,
+    worst: &WorstCase,
+    full_low: &Q,
+    full_high: &Q,
+    bits: u32,
+    grid: &exact::num::PosMag,
+) -> Result<Option<(Vec<Q>, Q)>> {
+    let up = |x: i128| -> Option<i128> { x.checked_neg()?.checked_shr(bits)?.checked_neg() };
+    let down = |x: i128| -> Option<i128> { x.checked_shr(bits) };
+    let sub_d = &part.sub.domain;
+    let n = sub_d.columns;
+    let (Some(inverse_low_up), Some(inverse_high_down)) = (
+        fixed_ceil(&q_div(&Q::one(), full_low)?, grid),
+        fixed_floor(&q_div(&Q::one(), full_high)?, grid),
+    ) else {
+        return Ok(None);
+    };
+    if inverse_low_up < 0 || inverse_high_down < 0 {
+        return Ok(None);
+    }
+    let mut hold_up = Vec::with_capacity(n);
+    let mut hold_down = Vec::with_capacity(n);
+    for h in &part.hold {
+        let (Some(high), Some(low)) = (fixed_ceil(h, grid), fixed_floor(h, grid)) else {
+            return Ok(None);
+        };
+        if low < 0 {
+            return Ok(None);
+        }
+        hold_up.push(high);
+        hold_down.push(low);
+    }
+    // Each leg's cash in each world, rounded both ways once.
+    let mut cash: Vec<Vec<Vec<(i128, i128)>>> = Vec::with_capacity(sub_d.scopes.len());
+    for scope in &sub_d.scopes {
+        let mut legs = Vec::with_capacity(scope.legs.len());
+        for leg in &scope.legs {
+            let mut worlds = Vec::with_capacity(leg.cash.len());
+            for value in &leg.cash {
+                let (Some(high), Some(low)) = (fixed_ceil(value, grid), fixed_floor(value, grid)) else {
+                    return Ok(None);
+                };
+                worlds.push((high, low));
+            }
+            legs.push(worlds);
+        }
+        cash.push(legs);
+    }
+    let mut grad_high = vec![0i128; n];
+    let mut hold_floor = 0i128;
+    let mut net = vec![(0i128, 0i128); n];
+    let mut touched = Vec::new();
+    for (atom, mass) in worst.support.iter().zip(&worst.law) {
+        if mass.is_zero() {
+            continue;
+        }
+        check_deadline()?;
+        let (Some(mass_high), Some(mass_low)) = (fixed_ceil(mass, grid), fixed_floor(mass, grid)) else {
+            return Ok(None);
+        };
+        if mass_low < 0 {
+            return Ok(None);
+        }
+        for (s, scope) in sub_d.scopes.iter().enumerate() {
+            let world = atom.worlds[s];
+            for (i, leg) in scope.legs.iter().enumerate() {
+                if atom.fills[s][i] {
+                    let (high, low) = cash[s][i][world];
+                    let slot = &mut net[leg.column];
+                    if *slot == (0, 0) {
+                        touched.push(leg.column);
+                    }
+                    let (Some(a), Some(b)) = (slot.0.checked_add(high), slot.1.checked_add(low)) else {
+                        return Ok(None);
+                    };
+                    *slot = (a, b);
+                }
+            }
+        }
+        for j in touched.drain(..) {
+            let (high, low) = std::mem::take(&mut net[j]);
+            // A positive value is divided by the low wealth end and weighted by the larger
+            // mass; a nonpositive one by the high end and the smaller mass.
+            let (scale, weight) = if high > 0 { (inverse_low_up, mass_high) } else { (inverse_high_down, mass_low) };
+            let term = high.checked_mul(scale).and_then(up).and_then(|t| t.checked_mul(weight)).and_then(up);
+            let Some(sum) = term.and_then(|t| grad_high[j].checked_add(t)) else {
+                return Ok(None);
+            };
+            grad_high[j] = sum;
+            if hold_up[j] != 0 {
+                let (scale, weight, held) = if low >= 0 {
+                    (inverse_high_down, mass_low, hold_down[j])
+                } else {
+                    (inverse_low_up, mass_high, hold_up[j])
+                };
+                let term = low
+                    .checked_mul(scale)
+                    .and_then(down)
+                    .and_then(|t| t.checked_mul(weight))
+                    .and_then(down)
+                    .and_then(|t| t.checked_mul(held))
+                    .and_then(down);
+                let Some(sum) = term.and_then(|t| hold_floor.checked_add(t)) else {
+                    return Ok(None);
+                };
+                hold_floor = sum;
+            }
+        }
+    }
+    Ok(Some((
+        grad_high.into_iter().map(|v| fixed_to_q(v, grid)).collect(),
+        fixed_to_q(hold_floor, grid),
+    )))
+}
+
 /// Sound linear upper bound on component `k`'s contribution to full-problem log growth under its
 /// own feasible law `P_k = (worst.support, worst.law)`:
 ///   `E_{P_k}[Δ_k(x_k) / W(h)] <= sum_j x_j E_{P_k}[pos(c_j)/h_low + neg(c_j)/h_high]`
@@ -519,6 +676,15 @@ fn component_linear_upper(
         let hold_cash = q_dot(&grad_low, &part.hold)?;
         let bound_cash = max_cash.sub(&hold_cash).max(&Q::zero());
         return q_div(&bound_cash, full_low);
+    }
+    if let Some((fixed_gradient, fixed_hold_floor)) =
+        general_upper_fixed(part, worst, full_low, full_high, GRADIENT_GRID_BITS, &grid)?
+    {
+        let max_x = match goal {
+            Goal::Publish => fast_dual_upper(&part.sub, &fixed_gradient, &part.upper)?,
+            Goal::CloseGap => maximize(&part.sub, &fixed_gradient, &part.upper)?.2,
+        };
+        return Ok(max_x.sub(&fixed_hold_floor).max(&Q::zero()));
     }
     let mut hold_floor = Q::zero();
     let mut net = vec![Q::zero(); n];
