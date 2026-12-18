@@ -5216,6 +5216,36 @@ mod tests {
         tamper_digest: bool,
         catalog_mode: CatalogMode,
     ) -> Result<u64, String> {
+        write_recorded_tape_and_decisions(dir, gap_mode, tamper_digest, catalog_mode, &[])
+    }
+
+    /// The tape's regular files and directories. A socket bound in it belongs to the process that
+    /// bound it and is no part of what replay reads.
+    fn copy_tape_dir(from: &Path, to: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(to).map_err(|e| format!("create {}: {e}", to.display()))?;
+        for entry in std::fs::read_dir(from).map_err(|e| format!("read {}: {e}", from.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            let target = to.join(entry.file_name());
+            if kind.is_dir() {
+                copy_tape_dir(&entry.path(), &target)?;
+            } else if kind.is_file() {
+                std::fs::copy(entry.path(), &target)
+                    .map_err(|e| format!("copy {}: {e}", entry.path().display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the recorded tape and its decision under `catalog_mode`, and beside it each
+    /// `variants` tape: the same tape with the decision as that adversarial mode alters it.
+    fn write_recorded_tape_and_decisions(
+        dir: &Path,
+        gap_mode: Option<bool>,
+        tamper_digest: bool,
+        catalog_mode: CatalogMode,
+        variants: &[(&Path, CatalogMode)],
+    ) -> Result<u64, String> {
         let use_catalog = catalog_mode != CatalogMode::Off;
         let _ = std::fs::remove_dir_all(dir);
         let ring = dir.with_extension("ring");
@@ -5399,7 +5429,9 @@ mod tests {
             );
             chain = applied.chain;
         }
-        if use_catalog && gap_before.is_none() {
+        // The seed evidence and its restarts do not depend on how the catalog answers, so they are
+        // checked once, on the straight subscribed tape, and not again under every catalog mode.
+        if catalog_mode == CatalogMode::Live && gap_before.is_none() {
             let rebuild = |seed: Option<SeedEvidence>, full_observations| -> Result<SeedEvidence, String> {
                 let mut restored = Tally::for_tape(dir, desk::tape_bodies(blobs.clone()))?;
                 restored.checkpoint = seed.map(|seed| Checkpoint {
@@ -5919,72 +5951,96 @@ mod tests {
                 assert_eq!(encode(&warm), encode(&cold));
             }
         }
-        let payload = match catalog_mode {
-            CatalogMode::SilentBlank => {
-                assert_eq!(made.record["evidence"]["semantic_publication"], Value::Null);
-                assert!(made.record["evidence"].get("semantic_origin").is_none());
-                serde_json::to_vec(&made.record).map_err(|e| e.to_string())?
-            }
-            CatalogMode::SilentBlankMissingKey => {
-                assert_eq!(made.record["evidence"]["semantic_publication"], Value::Null);
-                let mut broken = made.record.clone();
-                broken["evidence"]
-                    .as_object_mut()
-                    .expect("evidence obj")
-                    .remove("semantic_publication");
-                serde_json::to_vec(&broken).map_err(|e| e.to_string())?
-            }
-            CatalogMode::SilentBlankWithOrigin => {
-                assert_eq!(made.record["evidence"]["semantic_publication"], Value::Null);
-                let mut broken = made.record.clone();
-                broken["evidence"]["semantic_origin"] = json!(1u64);
-                serde_json::to_vec(&broken).map_err(|e| e.to_string())?
-            }
-            CatalogMode::SilentBlankWithEvictEnded => {
-                assert_eq!(made.record["evidence"]["semantic_publication"], Value::Null);
-                let mut broken = made.record.clone();
-                broken["evidence"]["semantic_evict_ended"] = json!(true);
-                serde_json::to_vec(&broken).map_err(|e| e.to_string())?
-            }
-            CatalogMode::CheckpointBoot => {
-                assert_eq!(made.record["evidence"]["semantic_origin"], json!(checkpoint_origin));
-                assert!(made.record["evidence"].get("semantic_evict_ended").is_none());
-                serde_json::to_vec(&made.record).map_err(|e| e.to_string())?
-            }
-            CatalogMode::CheckpointBootEvictEnded => {
-                assert_eq!(made.record["evidence"]["semantic_origin"], json!(checkpoint_origin));
-                assert_eq!(made.record["evidence"]["semantic_evict_ended"], json!(true));
-                serde_json::to_vec(&made.record).map_err(|e| e.to_string())?
-            }
-            CatalogMode::CheckpointBootEvictEndedTamperedFalse => {
-                assert_eq!(made.record["evidence"]["semantic_evict_ended"], json!(true));
-                let mut broken = made.record.clone();
-                broken["evidence"]["semantic_evict_ended"] = json!(false);
-                serde_json::to_vec(&broken).map_err(|e| e.to_string())?
-            }
-            CatalogMode::CheckpointBootTamperedOrigin => {
-                assert_eq!(made.record["evidence"]["semantic_origin"], json!(checkpoint_origin));
-                // `inc_seq` sits right after a custody-only `rest/activities` receipt, so the
-                // catalog-plane `View` has `cut_u64() < inc_seq`: replay MUST fail closed on mismatch.
-                let mut broken = made.record.clone();
-                broken["evidence"]["semantic_origin"] = json!(inc_seq);
-                serde_json::to_vec(&broken).map_err(|e| e.to_string())?
-            }
-            CatalogMode::CheckpointBootZeroOrigin => {
-                let mut broken = made.record.clone();
-                broken["evidence"]["semantic_origin"] = json!(0u64);
-                serde_json::to_vec(&broken).map_err(|e| e.to_string())?
-            }
-            CatalogMode::CheckpointBootPastPubOrigin => {
-                let mut broken = made.record.clone();
-                broken["evidence"]["semantic_origin"] = json!(cut + 1);
-                serde_json::to_vec(&broken).map_err(|e| e.to_string())?
-            }
-            CatalogMode::Off | CatalogMode::Live => {
-                assert!(made.record["evidence"].get("semantic_origin").is_none());
-                serde_json::to_vec(&made.record).map_err(|e| e.to_string())?
-            }
+        // The decision as each catalog mode records it: the base mode's own, and each adversarial
+        // mode's alteration of that same record.
+        let recorded_payload = |mode: CatalogMode| -> Result<Vec<u8>, String> {
+            Ok(match mode {
+                CatalogMode::SilentBlank => {
+                    assert_eq!(made.record["evidence"]["semantic_publication"], Value::Null);
+                    assert!(made.record["evidence"].get("semantic_origin").is_none());
+                    serde_json::to_vec(&made.record).map_err(|e| e.to_string())?
+                }
+                CatalogMode::SilentBlankMissingKey => {
+                    assert_eq!(made.record["evidence"]["semantic_publication"], Value::Null);
+                    let mut broken = made.record.clone();
+                    broken["evidence"]
+                        .as_object_mut()
+                        .expect("evidence obj")
+                        .remove("semantic_publication");
+                    serde_json::to_vec(&broken).map_err(|e| e.to_string())?
+                }
+                CatalogMode::SilentBlankWithOrigin => {
+                    assert_eq!(made.record["evidence"]["semantic_publication"], Value::Null);
+                    let mut broken = made.record.clone();
+                    broken["evidence"]["semantic_origin"] = json!(1u64);
+                    serde_json::to_vec(&broken).map_err(|e| e.to_string())?
+                }
+                CatalogMode::SilentBlankWithEvictEnded => {
+                    assert_eq!(made.record["evidence"]["semantic_publication"], Value::Null);
+                    let mut broken = made.record.clone();
+                    broken["evidence"]["semantic_evict_ended"] = json!(true);
+                    serde_json::to_vec(&broken).map_err(|e| e.to_string())?
+                }
+                CatalogMode::CheckpointBoot => {
+                    assert_eq!(made.record["evidence"]["semantic_origin"], json!(checkpoint_origin));
+                    assert!(made.record["evidence"].get("semantic_evict_ended").is_none());
+                    serde_json::to_vec(&made.record).map_err(|e| e.to_string())?
+                }
+                CatalogMode::CheckpointBootEvictEnded => {
+                    assert_eq!(made.record["evidence"]["semantic_origin"], json!(checkpoint_origin));
+                    assert_eq!(made.record["evidence"]["semantic_evict_ended"], json!(true));
+                    serde_json::to_vec(&made.record).map_err(|e| e.to_string())?
+                }
+                CatalogMode::CheckpointBootEvictEndedTamperedFalse => {
+                    assert_eq!(made.record["evidence"]["semantic_evict_ended"], json!(true));
+                    let mut broken = made.record.clone();
+                    broken["evidence"]["semantic_evict_ended"] = json!(false);
+                    serde_json::to_vec(&broken).map_err(|e| e.to_string())?
+                }
+                CatalogMode::CheckpointBootTamperedOrigin => {
+                    assert_eq!(made.record["evidence"]["semantic_origin"], json!(checkpoint_origin));
+                    // `inc_seq` sits right after a custody-only `rest/activities` receipt, so the
+                    // catalog-plane `View` has `cut_u64() < inc_seq`: replay MUST fail closed on mismatch.
+                    let mut broken = made.record.clone();
+                    broken["evidence"]["semantic_origin"] = json!(inc_seq);
+                    serde_json::to_vec(&broken).map_err(|e| e.to_string())?
+                }
+                CatalogMode::CheckpointBootZeroOrigin => {
+                    let mut broken = made.record.clone();
+                    broken["evidence"]["semantic_origin"] = json!(0u64);
+                    serde_json::to_vec(&broken).map_err(|e| e.to_string())?
+                }
+                CatalogMode::CheckpointBootPastPubOrigin => {
+                    let mut broken = made.record.clone();
+                    broken["evidence"]["semantic_origin"] = json!(cut + 1);
+                    serde_json::to_vec(&broken).map_err(|e| e.to_string())?
+                }
+                CatalogMode::Off | CatalogMode::Live => {
+                    assert!(made.record["evidence"].get("semantic_origin").is_none());
+                    serde_json::to_vec(&made.record).map_err(|e| e.to_string())?
+                }
+                    })
         };
+        // Each adversarial tape is this tape through the receipt before its decision, followed by
+        // the decision as its mode alters it: the pipeline that made the decision runs once.
+        if !variants.is_empty() {
+            writer.flush().map_err(|e| format!("flush before variants: {e}"))?;
+            for &(variant_dir, mode) in variants {
+                let _ = std::fs::remove_dir_all(variant_dir);
+                copy_tape_dir(dir, variant_dir)?;
+                let variant = TapeWriter::open(variant_dir, TapeConfig::unbounded())
+                    .map_err(|e| format!("open variant tape: {e}"))?;
+                variant
+                    .append(Record::EconomicDecision {
+                        cut: tape::record::Seq(cut),
+                        schema: ECONOMIC_INLINE_SCHEMA,
+                        payload: recorded_payload(mode)?,
+                    })
+                    .map_err(|e| format!("append variant decision: {e}"))?;
+                variant.flush().map_err(|e| format!("flush variant decision: {e}"))?;
+            }
+        }
+        let payload = recorded_payload(catalog_mode)?;
         let digest = tape::blob::sha256_bytes(&payload);
         let published = writer
             .append(Record::EconomicDecision {
@@ -6111,69 +6167,24 @@ mod tests {
         Ok(cut)
     }
 
+    fn replay_tape(dir: &Path) -> Result<(), String> {
+        let mut args = BTreeMap::new();
+        args.insert("--tape".into(), dir.display().to_string());
+        replay(args)
+    }
+
     #[test]
     fn live_tally_evidence_and_gap_rebuilds_replay_byte_identical_and_reject_tampering() {
         let d_straight = scratch("straight");
         write_recorded_tape_and_decision(&d_straight, None, false, CatalogMode::Off).expect("write straight");
-        let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_straight.display().to_string());
-        replay(args).expect("straight replay must pass");
+        replay_tape(&d_straight).expect("straight replay must pass");
         let _ = std::fs::remove_dir_all(&d_straight);
-
-        // Straight and recovered prefixes publish the same receipt-paired
-        // semantic state without retaining the decoded event payloads.
-        let d_catalog = scratch("catalog-straight");
-        write_recorded_tape_and_decision(&d_catalog, None, false, CatalogMode::Live)
-            .expect("write subscribed straight");
-        let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_catalog.display().to_string());
-        replay(args).expect("subscribed straight replay must pass");
-        let _ = std::fs::remove_dir_all(&d_catalog);
-
-        let d_catalog_gap = scratch("catalog-gap");
-        write_recorded_tape_and_decision(&d_catalog_gap, Some(true), false, CatalogMode::Live)
-            .expect("write subscribed gap");
-        let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_catalog_gap.display().to_string());
-        replay(args).expect("subscribed gap replay must pass");
-        let _ = std::fs::remove_dir_all(&d_catalog_gap);
-
-        // Silent catalog socket (never replies) + post-jump raised floor: prices venue-enforced
-        // scopes immediately from blank publication (`semantic_publication: null`) and replays
-        // byte-for-byte identically!
-        let d_silent = scratch("catalog-silent-blank");
-        write_recorded_tape_and_decision(&d_silent, None, false, CatalogMode::SilentBlank)
-            .expect("write silent blank");
-        let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_silent.display().to_string());
-        replay(args).expect("silent blank-publication replay must pass byte-identically");
-        let _ = std::fs::remove_dir_all(&d_silent);
-
-        // Adversarial: omitting `semantic_publication` key entirely MUST still fail replay closed.
-        let d_missing_pub = scratch("catalog-missing-pub");
-        let missing_cut = write_recorded_tape_and_decision(
-            &d_missing_pub,
-            None,
-            false,
-            CatalogMode::SilentBlankMissingKey,
-        )
-        .expect("write missing semantic_publication");
-        let mut args_bad = BTreeMap::new();
-        args_bad.insert("--tape".into(), d_missing_pub.display().to_string());
-        let err_missing = replay(args_bad).expect_err("missing semantic_publication must fail closed");
-        assert_eq!(
-            err_missing,
-            format!("decision at {missing_cut} names no publication it priced from")
-        );
-        let _ = std::fs::remove_dir_all(&d_missing_pub);
 
         // Mid-tape gap through the declarations: the same ordered receipt fold recovers
         // RestingReward rules and step reads the PMUS fixture, matching the exact decision & digest.
         let d_gap = scratch("gap");
         write_recorded_tape_and_decision(&d_gap, Some(false), false, CatalogMode::Off).expect("write gap");
-        let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_gap.display().to_string());
-        replay(args).expect("gap replay must pass");
+        replay_tape(&d_gap).expect("gap replay must pass");
         let _ = std::fs::remove_dir_all(&d_gap);
 
         // Mid-tape gap skipping BOTH declarations AND the incentive record itself:
@@ -6181,18 +6192,14 @@ mod tests {
         let d_gap_all = scratch("gap-all");
         write_recorded_tape_and_decision(&d_gap_all, Some(true), false, CatalogMode::Off)
             .expect("write gap all");
-        let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_gap_all.display().to_string());
-        replay(args).expect("gap-all replay must pass");
+        replay_tape(&d_gap_all).expect("gap-all replay must pass");
         let _ = std::fs::remove_dir_all(&d_gap_all);
 
         // Adversarial control: tampering with the evidence count digest must fail replay.
         let d_tamper = scratch("tamper");
         let cut = write_recorded_tape_and_decision(&d_tamper, Some(false), true, CatalogMode::Live)
             .expect("write tamper");
-        let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_tamper.display().to_string());
-        let err = replay(args).expect_err("tampered evidence digest must fail replay");
+        let err = replay_tape(&d_tamper).expect_err("tampered evidence digest must fail replay");
         assert_eq!(
             err,
             format!("the evidence the decision at {cut} cites is not the tape's count"),
@@ -6201,107 +6208,129 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d_tamper);
     }
 
+    // Straight and recovered prefixes publish the same receipt-paired semantic state without
+    // retaining the decoded event payloads. The straight tape also carries the seed evidence
+    // checks across restarts, a pruned prefix and a gap.
+    #[test]
+    fn subscribed_catalog_decisions_replay_byte_identical_straight_and_across_a_gap() {
+        let d_catalog = scratch("catalog-straight");
+        write_recorded_tape_and_decision(&d_catalog, None, false, CatalogMode::Live)
+            .expect("write subscribed straight");
+        replay_tape(&d_catalog).expect("subscribed straight replay must pass");
+        let _ = std::fs::remove_dir_all(&d_catalog);
+
+        let d_catalog_gap = scratch("catalog-gap");
+        write_recorded_tape_and_decision(&d_catalog_gap, Some(true), false, CatalogMode::Live)
+            .expect("write subscribed gap");
+        replay_tape(&d_catalog_gap).expect("subscribed gap replay must pass");
+        let _ = std::fs::remove_dir_all(&d_catalog_gap);
+    }
+
+    // Silent catalog socket (never replies) + post-jump raised floor: prices venue-enforced
+    // scopes immediately from blank publication (`semantic_publication: null`) and replays
+    // byte-for-byte identically. The same decision recorded with what a blank publication cannot
+    // state fails replay closed.
+    #[test]
+    fn silent_catalog_prices_from_the_blank_publication_and_replay_refuses_what_it_cannot_state() {
+        let d_silent = scratch("catalog-silent-blank");
+        let d_missing_pub = scratch("catalog-missing-pub");
+        let d_blank_origin = scratch("blank-with-origin");
+        let d_blank_evict = scratch("blank-evict-ended");
+        let cut = write_recorded_tape_and_decisions(
+            &d_silent,
+            None,
+            false,
+            CatalogMode::SilentBlank,
+            &[
+                (&d_missing_pub, CatalogMode::SilentBlankMissingKey),
+                (&d_blank_origin, CatalogMode::SilentBlankWithOrigin),
+                (&d_blank_evict, CatalogMode::SilentBlankWithEvictEnded),
+            ],
+        )
+        .expect("write silent blank");
+        replay_tape(&d_silent).expect("silent blank-publication replay must pass byte-identically");
+
+        // Adversarial: omitting `semantic_publication` key entirely MUST still fail replay closed.
+        let err_missing = replay_tape(&d_missing_pub).expect_err("missing semantic_publication must fail closed");
+        assert_eq!(err_missing, format!("decision at {cut} names no publication it priced from"));
+
+        // Adversarial: `"semantic_origin"` paired with `semantic_publication: null` MUST fail closed.
+        let err_blank = replay_tape(&d_blank_origin).expect_err("blank publication with semantic_origin must fail closed");
+        assert_eq!(err_blank, format!("blank publication cannot name a semantic origin at {cut}"));
+
+        // Adversarial: `"semantic_evict_ended": true` paired with blank publication MUST fail closed.
+        let err_blank_evict = replay_tape(&d_blank_evict).expect_err("blank publication with semantic_evict_ended must fail closed");
+        assert_eq!(err_blank_evict, format!("blank publication cannot set semantic_evict_ended at {cut}"));
+
+        for dir in [&d_silent, &d_missing_pub, &d_blank_origin, &d_blank_evict] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     #[test]
     fn checkpoint_boot_decision_replays_byte_identical_and_rejects_tampered_origin() {
         // Positive: checkpoint-booted catalog emits `"semantic_origin": C > 0`, and cold replay
         // reproduces the entire recorded decision byte-for-byte identically.
         let d_boot = scratch("checkpoint-boot");
-        write_recorded_tape_and_decision(&d_boot, None, false, CatalogMode::CheckpointBoot)
-            .expect("write checkpoint boot");
-        let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_boot.display().to_string());
-        replay(args).expect("checkpoint-booted decision must replay byte-identically");
-        let _ = std::fs::remove_dir_all(&d_boot);
-
-        // Positive: checkpoint-booted catalog with `evict_ended = true` emits
-        // `"semantic_evict_ended": true` and cold replay reproduces byte-for-byte identically.
-        let d_evict = scratch("checkpoint-boot-evict");
-        write_recorded_tape_and_decision(&d_evict, None, false, CatalogMode::CheckpointBootEvictEnded)
-            .expect("write checkpoint boot evict_ended");
-        let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_evict.display().to_string());
-        replay(args).expect("evict_ended checkpoint-booted decision must replay byte-identically");
-        let _ = std::fs::remove_dir_all(&d_evict);
-
-        // Adversarial: explicit `"semantic_evict_ended": false` MUST fail replay closed.
-        let d_evict_false = scratch("checkpoint-boot-evict-false");
-        let evict_cut = write_recorded_tape_and_decision(
-            &d_evict_false,
+        let d_shift = scratch("checkpoint-boot-tamper");
+        let d_zero = scratch("checkpoint-boot-zero");
+        let d_past = scratch("checkpoint-boot-past");
+        let cut = write_recorded_tape_and_decisions(
+            &d_boot,
             None,
             false,
-            CatalogMode::CheckpointBootEvictEndedTamperedFalse,
+            CatalogMode::CheckpointBoot,
+            &[
+                (&d_shift, CatalogMode::CheckpointBootTamperedOrigin),
+                (&d_zero, CatalogMode::CheckpointBootZeroOrigin),
+                (&d_past, CatalogMode::CheckpointBootPastPubOrigin),
+            ],
         )
-        .expect("write tampered evict_ended false");
-        let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_evict_false.display().to_string());
-        let err_evict_false = replay(args).expect_err("explicit false semantic_evict_ended must fail closed");
-        assert_eq!(
-            err_evict_false,
-            format!("decision at {evict_cut} names an invalid semantic_evict_ended")
-        );
-        let _ = std::fs::remove_dir_all(&d_evict_false);
-
-        // Adversarial: `"semantic_evict_ended": true` paired with blank publication MUST fail closed.
-        let d_blank_evict = scratch("blank-evict-ended");
-        let blank_evict_cut = write_recorded_tape_and_decision(
-            &d_blank_evict,
-            None,
-            false,
-            CatalogMode::SilentBlankWithEvictEnded,
-        )
-        .expect("write blank evict_ended");
-        let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_blank_evict.display().to_string());
-        let err_blank_evict = replay(args).expect_err("blank publication with semantic_evict_ended must fail closed");
-        assert_eq!(
-            err_blank_evict,
-            format!("blank publication cannot set semantic_evict_ended at {blank_evict_cut}")
-        );
-        let _ = std::fs::remove_dir_all(&d_blank_evict);
+        .expect("write checkpoint boot");
+        replay_tape(&d_boot).expect("checkpoint-booted decision must replay byte-identically");
 
         // Adversarial 1: tampering `"semantic_origin"` to a non-catalog cut MUST fail replay closed.
-        let d_shift = scratch("checkpoint-boot-tamper");
-        write_recorded_tape_and_decision(&d_shift, None, false, CatalogMode::CheckpointBootTamperedOrigin)
-            .expect("write tampered origin");
-        let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_shift.display().to_string());
-        let err_shift = replay(args).expect_err("tampered semantic_origin must fail replay closed");
+        let err_shift = replay_tape(&d_shift).expect_err("tampered semantic_origin must fail replay closed");
         assert_eq!(
             err_shift.split_once(':').map(|(head, _)| head),
             Some("boot_from_view cut mismatch"),
             "unexpected tampered origin error: {err_shift}"
         );
-        let _ = std::fs::remove_dir_all(&d_shift);
 
         // Adversarial 2: explicit `"semantic_origin": 0` MUST fail closed.
-        let d_zero = scratch("checkpoint-boot-zero");
-        let cut_zero = write_recorded_tape_and_decision(&d_zero, None, false, CatalogMode::CheckpointBootZeroOrigin)
-            .expect("write zero origin");
-        let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_zero.display().to_string());
-        let err_zero = replay(args).expect_err("zero semantic_origin must fail closed");
-        assert_eq!(err_zero, format!("decision at {cut_zero} names an invalid semantic origin"));
-        let _ = std::fs::remove_dir_all(&d_zero);
+        let err_zero = replay_tape(&d_zero).expect_err("zero semantic_origin must fail closed");
+        assert_eq!(err_zero, format!("decision at {cut} names an invalid semantic origin"));
 
         // Adversarial 3: `"semantic_origin"` past `semantic_publication` MUST fail closed.
-        let d_past = scratch("checkpoint-boot-past");
-        let cut_past = write_recorded_tape_and_decision(&d_past, None, false, CatalogMode::CheckpointBootPastPubOrigin)
-            .expect("write past origin");
-        let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_past.display().to_string());
-        let err_past = replay(args).expect_err("origin past publication must fail closed");
-        assert_eq!(err_past, format!("semantic origin past publication at {cut_past}"));
-        let _ = std::fs::remove_dir_all(&d_past);
+        let err_past = replay_tape(&d_past).expect_err("origin past publication must fail closed");
+        assert_eq!(err_past, format!("semantic origin past publication at {cut}"));
 
-        // Adversarial 4: `"semantic_origin"` paired with `semantic_publication: null` MUST fail closed.
-        let d_blank = scratch("blank-with-origin");
-        let cut_blank = write_recorded_tape_and_decision(&d_blank, None, false, CatalogMode::SilentBlankWithOrigin)
-            .expect("write blank with origin");
-        let mut args = BTreeMap::new();
-        args.insert("--tape".into(), d_blank.display().to_string());
-        let err_blank = replay(args).expect_err("blank publication with semantic_origin must fail closed");
-        assert_eq!(err_blank, format!("blank publication cannot name a semantic origin at {cut_blank}"));
-        let _ = std::fs::remove_dir_all(&d_blank);
+        for dir in [&d_boot, &d_shift, &d_zero, &d_past] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    // Positive: checkpoint-booted catalog with `evict_ended = true` emits
+    // `"semantic_evict_ended": true` and cold replay reproduces byte-for-byte identically.
+    // Adversarial: the same decision recorded with an explicit `false` MUST fail replay closed.
+    #[test]
+    fn evict_ended_checkpoint_boot_replays_byte_identical_and_rejects_a_false_flag() {
+        let d_evict = scratch("checkpoint-boot-evict");
+        let d_evict_false = scratch("checkpoint-boot-evict-false");
+        let cut = write_recorded_tape_and_decisions(
+            &d_evict,
+            None,
+            false,
+            CatalogMode::CheckpointBootEvictEnded,
+            &[(&d_evict_false, CatalogMode::CheckpointBootEvictEndedTamperedFalse)],
+        )
+        .expect("write checkpoint boot evict_ended");
+        replay_tape(&d_evict).expect("evict_ended checkpoint-booted decision must replay byte-identically");
+        let err_evict_false = replay_tape(&d_evict_false).expect_err("explicit false semantic_evict_ended must fail closed");
+        assert_eq!(err_evict_false, format!("decision at {cut} names an invalid semantic_evict_ended"));
+        for dir in [&d_evict, &d_evict_false] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
