@@ -9,12 +9,17 @@
 //! released with the breach, so it is sent once; a fill, a cancel or a close releases them too.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 
 use exact::name::{Party, Quantity, Scoped};
 use exact::num::{Cmp, Q};
+use tape::shm::semgen::SemGenReader;
 use view::{Event, GuardSource, LifecycleKind, Market, Op, QuoteGuard, SemanticGuard, Transition};
+
+// classified(measured_machine): 100 ms inode stat cadence for detecting catalog.semgen restart/growth without hot-path syscalls
+const SEMGEN_STAT_INTERVAL_NS: u64 = 100_000_000;
 
 /// A guard on a resting order, as the boundary that admitted the order registers it.
 #[derive(Clone)]
@@ -310,9 +315,19 @@ pub struct GuardBook {
     index: Mutex<Index>,
     /// How many order guards are active (quote + semantic). A market-only step is skipped when 0.
     guarded: AtomicUsize,
+    /// How many resting semantic guards carry relational `SemGen` expectations.
+    semgen_guarded: AtomicUsize,
     /// Earliest `valid_until_ns` among active semantic guards (`u64::MAX` when none) for O(1)
     /// lock-free wall-clock checks in `capture::orders`.
     min_valid_until: AtomicU64,
+    /// Optional path to `catalog.semgen` SHM table for relational System One $\Gamma$ guards.
+    semgen_path: OnceLock<PathBuf>,
+    /// Lazily opened read-only `SemGenReader` (consistent lock order: `semgen` before `index`).
+    semgen: Mutex<Option<SemGenReader>>,
+    /// Last `SemGen` header revision checked against resting orders.
+    last_semgen_rev: AtomicU64,
+    /// Last wall-clock ns we checked `catalog.semgen` inode metadata for restart/growth.
+    last_semgen_stat_ns: AtomicU64,
     breaches: mpsc::Sender<GuardBreach>,
     /// Called after a step's breaches are sent, so the boundary takes them at once.
     wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -325,11 +340,53 @@ impl GuardBook {
         let book = GuardBook {
             index: Mutex::new(Index::default()),
             guarded: AtomicUsize::new(0),
+            semgen_guarded: AtomicUsize::new(0),
             min_valid_until: AtomicU64::new(u64::MAX),
+            semgen_path: OnceLock::new(),
+            semgen: Mutex::new(None),
+            last_semgen_rev: AtomicU64::new(0),
+            last_semgen_stat_ns: AtomicU64::new(0),
             breaches,
             wake: OnceLock::new(),
         };
         (Arc::new(book), received)
+    }
+
+    /// Attach the tape's `catalog.semgen` path for lock-free relational semantic-generation checks.
+    pub fn attach_semgen(&self, path: PathBuf) {
+        let _ = self.semgen_path.set(path);
+    }
+
+    fn ensure_semgen(
+        &self,
+        wall_ns: u64,
+        force_refresh: bool,
+    ) -> (MutexGuard<'_, Option<SemGenReader>>, bool) {
+        let mut guard = self.semgen.lock().expect("semgen reader poisoned");
+        let Some(path) = self.semgen_path.get() else {
+            return (guard, false);
+        };
+        let last_stat = self.last_semgen_stat_ns.load(Ordering::Acquire);
+        let due = force_refresh
+            || last_stat == 0
+            || wall_ns.checked_sub(last_stat).is_none_or(|dt| dt >= SEMGEN_STAT_INTERVAL_NS);
+        if !due {
+            return (guard, false);
+        }
+        self.last_semgen_stat_ns.store(wall_ns, Ordering::Release);
+        match guard.as_mut() {
+            Some(reader) => match reader.refresh() {
+                Ok(changed) => (guard, changed),
+                Err(_) => (guard, false),
+            },
+            None => match SemGenReader::open(path) {
+                Ok(reader) => {
+                    *guard = Some(reader);
+                    (guard, true)
+                }
+                Err(_) => (guard, false),
+            },
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Index> {
@@ -338,7 +395,13 @@ impl GuardBook {
 
     fn sync_atomics(&self, index: &Index) {
         self.guarded.store(index.active_count(), Ordering::Release);
+        self.semgen_guarded.store(index.by_semgen.len(), Ordering::Release);
         self.min_valid_until.store(index.next_valid_until(), Ordering::Release);
+    }
+
+    /// Whether any resting order currently holds a relational `SemGen` guard (~1 ns atomic load).
+    pub fn has_semgen_guards(&self) -> bool {
+        self.semgen_guarded.load(Ordering::Acquire) > 0
     }
 
     fn emit_breaches(&self, index: &mut Index, breached: Vec<Order>, cut: u64) -> bool {
@@ -375,7 +438,7 @@ impl GuardBook {
     }
 
     /// Register a wire-speed [`SemanticGuard`] for a resting order. Atomically checks against
-    /// live catalog-lane state under the same lock so any mutation arriving between pre-send and
+    /// live catalog-lane state and `catalog.semgen` so any mutation arriving between pre-send and
     /// registration fires an immediate [`GuardBreach`] with zero TOCTOU gap.
     pub fn register_semantic(
         &self,
@@ -388,9 +451,19 @@ impl GuardBook {
             return;
         }
         let order = (origin, client_order_id);
+        // Lock order: `semgen` before `index` (matching `check_semgen`).
+        let semgen_breached = if !guard.sem_gens.is_empty() {
+            let (semgen_guard, _) = self.ensure_semgen(0, true);
+            semgen_guard.as_ref().is_some_and(|reader| {
+                reader.header().is_some_and(|h| h.published_cut > 0)
+                    && !reader.verify(&guard.sem_gens)
+            })
+        } else {
+            false
+        };
         let mut index = self.lock();
         let wall_ns = index.last_wall_ns;
-        if index.check_semantic_against_live(&guard, wall_ns).is_err() {
+        if semgen_breached || index.check_semantic_against_live(&guard, wall_ns).is_err() {
             let cut = index.last_cut;
             let _ = index.remove_any(&order);
             self.sync_atomics(&index);
@@ -406,7 +479,8 @@ impl GuardBook {
         self.sync_atomics(&index);
     }
 
-    /// Check a [`SemanticGuard`] pre-send against live catalog-lane mutations and `wall_ns`.
+    /// Check a [`SemanticGuard`] pre-send against live catalog-lane mutations, `catalog.semgen`,
+    /// and `wall_ns`.
     pub fn check_semantic_pre_send(
         &self,
         guard: &SemanticGuard,
@@ -415,14 +489,69 @@ impl GuardBook {
         if guard.valid_until_ns.is_some_and(|until| wall_ns >= until) {
             return Err("semantic_guard_expired");
         }
-        if guard.declarations.is_empty()
-            && guard.open_listings.is_empty()
-            && guard.sources.is_empty()
+        if !guard.declarations.is_empty()
+            || !guard.open_listings.is_empty()
+            || !guard.sources.is_empty()
         {
-            return Ok(());
+            let index = self.lock();
+            index.check_semantic_against_live(guard, wall_ns)?;
         }
-        let index = self.lock();
-        index.check_semantic_against_live(guard, wall_ns)
+        if !guard.sem_gens.is_empty() {
+            let (semgen_guard, _) = self.ensure_semgen(wall_ns, true);
+            if let Some(reader) = semgen_guard.as_ref() {
+                if reader.header().is_some_and(|h| h.published_cut > 0)
+                    && !reader.verify(&guard.sem_gens)
+                {
+                    return Err("semantic_guard_semgen_changed");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check resting orders bound to relational `SemGen` expectations against `catalog.semgen`.
+    /// Costs one atomic load (~2 ns) when `catalog.semgen` has not bumped its revision.
+    pub fn check_semgen(&self, wall_ns: u64, cut: u64) {
+        if self.guarded.load(Ordering::Acquire) == 0 || self.semgen_path.get().is_none() {
+            return;
+        }
+        let (semgen_guard, refreshed) = self.ensure_semgen(wall_ns, false);
+        let Some(reader) = semgen_guard.as_ref() else {
+            return;
+        };
+        let rev = reader.revision();
+        if !refreshed && rev == self.last_semgen_rev.load(Ordering::Acquire) {
+            return;
+        }
+        self.last_semgen_rev.store(rev, Ordering::Release);
+        let Some(header) = reader.header() else {
+            return;
+        };
+        if header.published_cut == 0 {
+            return;
+        }
+        let mut index = self.lock();
+        if index.by_semgen.is_empty() {
+            return;
+        }
+        let breached: Vec<Order> = index
+            .semantic_orders
+            .iter()
+            .filter(|(_, (_, guard))| !guard.sem_gens.is_empty() && !reader.verify(&guard.sem_gens))
+            .map(|(order, _)| order.clone())
+            .collect();
+        drop(semgen_guard);
+        if breached.is_empty() {
+            return;
+        }
+        let breach_cut = cut.max(header.published_cut);
+        let sent = self.emit_breaches(&mut index, breached, breach_cut);
+        drop(index);
+        if sent {
+            if let Some(wake) = self.wake.get() {
+                wake();
+            }
+        }
     }
 
     /// Check whether any active resting semantic guard's `valid_until_ns` has elapsed at `wall_ns`.

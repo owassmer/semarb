@@ -17,6 +17,7 @@
 
 pub mod cells;
 pub mod changes;
+pub mod semgen;
 
 use std::fs::{File, OpenOptions};
 use std::io;

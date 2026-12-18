@@ -379,6 +379,15 @@ fn serve(options: &Serve) -> Result<(), String> {
     };
     let root_writer =
         factors::root::RootWriter::spawn(dir, root_id, factors::root::MAX_KEPT_ROOTS)?;
+    let semgen_path = tape::shm::semgen::path_for_tape(tape);
+    let mut semgen = tape::shm::semgen::SemGenWriter::create(
+        &semgen_path,
+        epoch,
+        semantics.one.origin_cut(),
+        tape::shm::semgen::DEFAULT_CAPACITY,
+    )
+    .map_err(|e| format!("create {}: {e}", semgen_path.display()))?;
+    let mut semgen_sync = factors::SemGenSync::default();
     let socket_path = tape.join(&options.socket);
     let listener = bind(tape, &options.socket)?;
     let (asks, asked) = mpsc::channel::<Asked>();
@@ -461,6 +470,7 @@ fn serve(options: &Serve) -> Result<(), String> {
             if let Some(chain) = follower.chain() {
                 let cut = follower.covered();
                 let view_cut = follower.view().cut_u64();
+                semantics.sync_semgen(&mut semgen, cut, chain, &mut semgen_sync)?;
                 if !ready_written {
                     if let Some(ready_path) = &options.ready_file {
                         let claims = follower.view().resolved_listings().count();

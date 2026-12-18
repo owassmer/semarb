@@ -765,11 +765,13 @@ struct SemanticLedgerSnap {
     future_structural: Vec<view::VenueTermRecord>,
 }
 
+type ClaimSemanticMeta = (Vec<Vec<u8>>, Vec<Key>, Option<(u64, u64)>);
+
 #[derive(Default)]
 struct SemanticSupportCache {
-    /// Cached `(claim_key -> (ancestors, bound governing source keys))` indexed by `semantic_delta.revision`.
+    /// Cached `(claim_key -> (ancestors, bound governing source keys, semgen))` indexed by `semantic_delta.revision`.
     revision: u64,
-    claim_meta: std::collections::HashMap<Key, (Vec<Vec<u8>>, Vec<Key>)>,
+    claim_meta: std::collections::HashMap<Key, ClaimSemanticMeta>,
 }
 
 fn instant_u64_ns(instant: &exact::instant::UtcInstant) -> Option<u64> {
@@ -915,14 +917,16 @@ impl SemanticSupportCache {
     ) -> BTreeMap<(String, Key), view::SemanticGuard> {
         if self.revision != revision || (self.claim_meta.is_empty() && !lowered.claims.is_empty()) {
             self.claim_meta.clear();
+            let semgens = reading::semantic::depends::semgen_for_claims(lowered, None);
             for row in &lowered.claims {
-                if row.depends.sources.is_empty() && row.depends.ancestors.is_empty() {
-                    continue;
-                }
                 let claim_key = (
                     row.claim.registry.as_bytes().to_vec(),
                     row.claim.code.as_bytes().to_vec(),
                 );
+                let semgen = semgens.get(&row.claim).copied();
+                if row.depends.sources.is_empty() && row.depends.ancestors.is_empty() && semgen.is_none() {
+                    continue;
+                }
                 let entry = self.claim_meta.entry(claim_key).or_default();
                 for anc in &row.depends.ancestors {
                     let anc_ag = Agreement::of(Name::of(&anc.0, &anc.1));
@@ -931,8 +935,11 @@ impl SemanticSupportCache {
                 for (reg, code) in &row.depends.sources {
                     entry.1.push((reg.as_bytes().to_vec(), code.as_bytes().to_vec()));
                 }
+                if semgen.is_some() {
+                    entry.2 = semgen;
+                }
             }
-            for (ancs, srcs) in self.claim_meta.values_mut() {
+            for (ancs, srcs, _) in self.claim_meta.values_mut() {
                 ancs.sort();
                 ancs.dedup();
                 srcs.sort();
@@ -965,7 +972,8 @@ impl SemanticSupportCache {
                 }
             }
             let mut sources = Vec::new();
-            if let Some((ancs, bound)) = self.claim_meta.get(listing_key) {
+            let mut sem_gens = Vec::new();
+            if let Some((ancs, bound, semgen)) = self.claim_meta.get(listing_key) {
                 for ak in ancs {
                     if let Some(&ad) = ledger_snap.declared.get(ak) {
                         declarations.push((ak.clone(), ad));
@@ -975,6 +983,9 @@ impl SemanticSupportCache {
                     if let Some(&sha) = ledger_snap.sources.get(skey) {
                         sources.push((skey.clone(), sha));
                     }
+                }
+                if let Some(pair) = semgen {
+                    sem_gens.push(*pair);
                 }
             }
             declarations.sort();
@@ -1005,7 +1016,7 @@ impl SemanticSupportCache {
                 open_listings: vec![listing_key.clone()],
                 sources,
                 valid_until_ns,
-                sem_gens: Vec::new(),
+                sem_gens,
             };
             out.insert(map_key, guard);
         }
@@ -2573,12 +2584,19 @@ impl Tally {
         subscription.prune_changes(&mut self.changes);
         if subscription.idle() {
             let after = subscription.held.as_ref().map(|held| held.next()).into_iter().fold(self.floor, u64::max);
-            let wanted = match &subscription.held {
+            let mut wanted = match &subscription.held {
                 Some(held) => self.changes.iter()
                     .find(|(cut, change)| *cut > after && change.moves(held.watch()))
                     .map(|(cut, _)| *cut),
                 None => Some(after.max(1)),
             };
+            if wanted.is_none() && subscription.held.is_some() {
+                if let Some(shm_cut) = subscription.shm_published_cut() {
+                    if shm_cut > after && shm_cut <= covered {
+                        wanted = Some(shm_cut);
+                    }
+                }
+            }
             if let Some(at_least) = wanted {
                 subscription.request(at_least)?;
             }

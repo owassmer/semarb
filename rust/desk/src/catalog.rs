@@ -59,6 +59,14 @@ pub struct Book {
     by_cut: BTreeMap<u64, BTreeSet<ClauseId>>,
 }
 
+/// Incremental state tracking which claims were last published to `catalog.semgen` by clause
+/// so withdrawn or refuted claims are immediately zeroed in SHM.
+#[derive(Default)]
+pub struct SemGenSync {
+    seeded: bool,
+    by_clause: BTreeMap<ClauseId, Vec<(reading::semantic::egraph::ClaimKey, u64)>>,
+}
+
 impl Book {
     pub fn open(tape: &std::path::Path, bodies: reading::corpus::Bodies) -> Result<Self, String> {
         let documents = Documents::at(tape)?;
@@ -129,6 +137,98 @@ impl Book {
         Ok(self.prepare(request, cut, chain)?())
     }
 
+    fn advance_to(&mut self, cut: u64, chain: [u8; 32]) -> Result<BTreeSet<ClauseId>, String> {
+        if self.published >= cut {
+            return Ok(BTreeSet::new());
+        }
+        let changed = self.kept.update(&mut self.one)?;
+        if !changed.is_empty() {
+            self.revision = cut;
+        }
+        // Before the first publication there is no earlier cursor to
+        // repair. The root already owns every initial clause.
+        if self.published != 0 {
+            self.index_changes(cut, changed.clone());
+        }
+        self.published = cut;
+        self.chain = Some(chain);
+        Ok(changed)
+    }
+
+    /// Publish initial or incremental per-claim `SemGen` digests to shared memory (`catalog.semgen`),
+    /// zeroing any withdrawn or refuted claims immediately and bumping the SHM header revision.
+    pub fn sync_semgen(
+        &mut self,
+        writer: &mut tape::shm::semgen::SemGenWriter,
+        cut: u64,
+        chain: [u8; 32],
+        state: &mut SemGenSync,
+    ) -> Result<(), String> {
+        if cut == 0 || (cut == self.published && self.chain != Some(chain)) || cut < self.published {
+            return Ok(());
+        }
+        let changed = self.advance_to(cut, chain)?;
+        if !state.seeded {
+            let snapshot = self.kept.snapshot();
+            let all = reading::semantic::depends::semgen_for_claims(snapshot, None);
+            state.by_clause.clear();
+            for row in &snapshot.claims {
+                if let Some(&(key_hash, _)) = all.get(&row.claim) {
+                    state
+                        .by_clause
+                        .entry(row.clause.clone())
+                        .or_default()
+                        .push((row.claim.clone(), key_hash));
+                }
+            }
+            for &(key_hash, state_digest) in all.values() {
+                writer
+                    .set(key_hash, state_digest)
+                    .map_err(|e| format!("write initial catalog.semgen: {e}"))?;
+            }
+            writer.commit(cut, self.one.origin_cut(), chain);
+            state.seeded = true;
+            return Ok(());
+        }
+        if !changed.is_empty() {
+            let mut scope = changed;
+            self.one.expand_scope(&mut scope);
+            let mut previous: BTreeMap<reading::semantic::egraph::ClaimKey, u64> = BTreeMap::new();
+            for clause in &scope {
+                if let Some(entries) = state.by_clause.remove(clause) {
+                    for (claim, key_hash) in entries {
+                        previous.insert(claim, key_hash);
+                    }
+                }
+            }
+            let projected = self.kept.project(&scope);
+            let fresh = reading::semantic::depends::semgen_for_claims(&projected, None);
+            for &(key_hash, state_digest) in fresh.values() {
+                writer
+                    .set(key_hash, state_digest)
+                    .map_err(|e| format!("update catalog.semgen: {e}"))?;
+            }
+            for (old_claim, old_key) in previous {
+                if !fresh.contains_key(&old_claim) {
+                    writer
+                        .set(old_key, 0)
+                        .map_err(|e| format!("withdraw catalog.semgen: {e}"))?;
+                }
+            }
+            for row in &projected.claims {
+                if let Some(&(key_hash, _)) = fresh.get(&row.claim) {
+                    state
+                        .by_clause
+                        .entry(row.clause.clone())
+                        .or_default()
+                        .push((row.claim.clone(), key_hash));
+                }
+            }
+            writer.commit(cut, self.one.origin_cut(), chain);
+        }
+        Ok(())
+    }
+
     pub fn prepare(&mut self, request: &CatalogRequest, cut: u64, chain: [u8; 32]) -> Result<Reply, String> {
         if cut < request.at_least() {
             return Err("semantic prefix short of requested coverage".into());
@@ -144,19 +244,7 @@ impl Book {
         if cut < self.published {
             return Err("semantic frontier regressed".into());
         }
-        if self.published < cut {
-            let changed = self.kept.update(&mut self.one)?;
-            if !changed.is_empty() {
-                self.revision = cut;
-            }
-            // Before the first publication there is no earlier cursor to
-            // repair. The root already owns every initial clause.
-            if self.published != 0 {
-                self.index_changes(cut, changed);
-            }
-            self.published = cut;
-            self.chain = Some(chain);
-        }
+        let _ = self.advance_to(cut, chain)?;
         let cursor = self.cursor(cut, chain, self.revision);
         let form = wire::form();
         let census = wire::census_bytes(self.one.decision_census());
@@ -370,6 +458,24 @@ mod tests {
         assert_eq!(cursor.next, cut);
         let component = relation_of(&relation, &form)?;
         assert_eq!(component.claims.len(), 6);
+        // Publish Book's lowered claims into SHM `catalog.semgen` and verify exact parity with
+        // `semgen_for_claims(&book.one.lowered()?, None)` across every lowered claim.
+        let semgen_path = tape::shm::semgen::path_for_tape(&tape);
+        let mut semgen_writer = tape::shm::semgen::SemGenWriter::create(
+            &semgen_path,
+            epoch,
+            book.one.origin_cut(),
+            1024,
+        )?;
+        let mut semgen_sync = SemGenSync::default();
+        book.sync_semgen(&mut semgen_writer, cut, chain, &mut semgen_sync)?;
+        let semgen_reader = tape::shm::semgen::SemGenReader::open(&semgen_path)?;
+        let hdr = semgen_reader.header().ok_or("missing semgen header")?;
+        assert_eq!((hdr.epoch, hdr.published_cut, hdr.chain), (epoch, cut, chain));
+        let expected_semgen = reading::semantic::depends::semgen_for_claims(&book.one.lowered()?, None);
+        assert_eq!(expected_semgen.len(), 120);
+        let pairs: Vec<(u64, u64)> = expected_semgen.values().copied().collect();
+        assert!(semgen_reader.verify(&pairs), "all 120 SHM SemGen entries must verify");
         // The exact same receipt chain must not accept a projection
         // generated with a different native document edition.
         let root = tape.join("system-one");

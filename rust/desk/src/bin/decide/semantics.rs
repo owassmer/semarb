@@ -520,6 +520,10 @@ pub(super) struct Subscription {
     blank: Box<Held>,
     /// Strictly increasing semantic mirror revision across every `blank` and `held` transition.
     next_rev: u64,
+    /// Optional path to `catalog.semgen` SHM header for instant non-polling update wakeups.
+    semgen_path: Option<std::path::PathBuf>,
+    /// Lazily opened `SemGenReader` mapping `catalog.semgen` read-only.
+    semgen: Option<tape::shm::semgen::SemGenReader>,
 }
 
 impl Subscription {
@@ -573,7 +577,30 @@ impl Subscription {
             held: None,
             blank: Box::new(Held::blank(1)?),
             next_rev: 1,
+            semgen_path: Some(tape::shm::semgen::path_for_tape(tape)),
+            semgen: None,
         })
+    }
+
+    /// Read the catalog's latest published cut from `catalog.semgen` in nanoseconds without
+    /// socket polling, returning `Some(published_cut)` when matching this tape's epoch.
+    pub(super) fn shm_published_cut(&mut self) -> Option<u64> {
+        let path = self.semgen_path.as_ref()?;
+        match self.semgen.as_mut() {
+            Some(reader) => {
+                let _ = reader.refresh();
+            }
+            None => {
+                if let Ok(reader) = tape::shm::semgen::SemGenReader::open(path) {
+                    self.semgen = Some(reader);
+                }
+            }
+        }
+        self.semgen
+            .as_ref()?
+            .header()
+            .filter(|h| h.epoch == self.epoch && h.published_cut > 0)
+            .map(|h| h.published_cut)
     }
 
     /// Drop any held publication predating the current floor and allocate a fresh blank revision so
@@ -1181,6 +1208,8 @@ mod tests {
             held: None,
             blank: Box::new(Held::blank(1).expect("blank held")),
             next_rev: 1,
+            semgen_path: None,
+            semgen: None,
         };
 
         // 1. Before jump: observe 100 and start an in-flight catalog request at 100.
@@ -1239,6 +1268,8 @@ mod tests {
             held: None,
             blank: Box::new(Held::blank(1).expect("blank")),
             next_rev: 1,
+            semgen_path: None,
+            semgen: None,
         };
         let mut meaning = Meaning::Catalog(Box::new(sub));
         let mut changes = Changes::new();
@@ -1314,6 +1345,8 @@ mod tests {
             held: None,
             blank: Box::new(Held::blank(1).expect("blank")),
             next_rev: 1,
+            semgen_path: None,
+            semgen: None,
         };
         let mut changes = Changes::new();
         let sample = Key::Listing(ClaimKey {
@@ -1369,6 +1402,8 @@ mod tests {
             held: None,
             blank: Box::new(Held::blank(1).expect("blank")),
             next_rev: 1,
+            semgen_path: None,
+            semgen: None,
         };
 
         sub.observe(100, [0x01; 32]);

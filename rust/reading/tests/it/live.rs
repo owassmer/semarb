@@ -3761,3 +3761,96 @@ fn depends_scoped_withholding_eliminates_global_kill_switches_and_boot_from_view
     assert_eq!(via_read.decision_census().origin_cut, 0);
     same_relation(&booted.lowered()?, &via_read.lowered()?)
 }
+
+#[test]
+fn semgen_content_digest_matches_projected_scope_and_flips_only_on_rival_publisher_refutation(
+) -> Result<(), String> {
+    use exact::name::{Party, Quantity, Scoped};
+    use reading::semantic::depends::semgen_for_claims;
+    use reading::semantic::publication::Publication;
+
+    let rel1: Vec<(String, u64, String)> = serde_json::from_str(include_str!(
+        "../../../../rows/evidence/fixtures/witness/relayed_20261214T0600Z.json"
+    ))
+    .map_err(|e| e.to_string())?;
+    let brti_ticks: Vec<view::Event> = rel1
+        .iter()
+        .filter(|(id, _, _)| id == "BRTI")
+        .map(|(id, ms, val)| relayed(id, *ms, val))
+        .collect();
+
+    let (mut view, mut one) = folded(REPLY.as_bytes());
+    let seed_stamp = Stamp { monotonic_ns: view.cut_u64(), wall_ns: 1_797_437_000_000_000_000 };
+    let tick_seq = view.cut_u64();
+    for ev in &brti_ticks {
+        view.apply(tick_seq, seed_stamp, ev);
+    }
+    one.apply_transition(&view, &brti_ticks)?;
+    frame(&mut view, &mut one, "kalshi", "rest/series", include_bytes!("../../../../rows/evidence/fixtures/witness/series_KXBTC15M.json"));
+    frame(&mut view, &mut one, "kalshi", "rest/events_settled", include_bytes!("../../../../rows/evidence/fixtures/witness/events_settled_KXBTC15M-26DEC140100.json"));
+
+    let mut kept = Publication::start(&mut one)?;
+    let before_map = semgen_for_claims(kept.snapshot(), None);
+    let btc_claims: BTreeSet<ClaimKey> = before_map
+        .keys()
+        .filter(|c| c.code.split_once('-').map(|(p, _)| p) == Some("KXBTC15M"))
+        .cloned()
+        .collect();
+    let ny_claims: BTreeSet<ClaimKey> = before_map
+        .keys()
+        .filter(|c| c.code.split_once('-').map(|(p, _)| p) == Some("KXHIGHNY"))
+        .cloned()
+        .collect();
+    assert!(!btc_claims.is_empty() && !ny_claims.is_empty());
+
+    // 1. Projected connected scope produces bit-for-bit identical SemGen digests to full relation.
+    let sample_btc = btc_claims.iter().next().ok_or("one btc claim")?;
+    let mut scope: BTreeSet<_> = kept
+        .snapshot()
+        .claims
+        .iter()
+        .filter(|row| row.claim == *sample_btc)
+        .map(|row| row.clause.clone())
+        .collect();
+    one.expand_scope(&mut scope);
+    let projected = kept.project(&scope);
+    let proj_map = semgen_for_claims(&projected, None);
+    assert_eq!(proj_map.get(sample_btc), before_map.get(sample_btc));
+
+    // 2. Rival publisher emits "BRTI" with ZERO listing rule changes: every KXBTC15M SemGen
+    //    state_digest flips immediately, while every KXHIGHNY state_digest stays identical.
+    let rival_ticks: Vec<view::Event> = brti_ticks
+        .iter()
+        .cloned()
+        .map(|mut ev| {
+            if let view::Event::StreamTick { party, quantity, .. } = &mut ev {
+                *party = Party::of(Scoped::of(b"publisher", b"other publisher"));
+                *quantity = Quantity::of(Scoped::of(b"other publisher", b"BRTI"));
+            }
+            ev
+        })
+        .collect();
+    let rival_seq = view.cut_u64();
+    for ev in &rival_ticks {
+        view.apply(rival_seq, seed_stamp, ev);
+    }
+    one.apply_transition(&view, &rival_ticks)?;
+    let changed = kept.update(&mut one)?;
+    assert!(!changed.is_empty());
+    let after_map = semgen_for_claims(kept.snapshot(), None);
+    for claim in &btc_claims {
+        assert_ne!(
+            before_map.get(claim),
+            after_map.get(claim),
+            "rival BRTI publisher must flip KXBTC15M SemGen digest for {claim:?}"
+        );
+    }
+    for claim in &ny_claims {
+        assert_eq!(
+            before_map.get(claim),
+            after_map.get(claim),
+            "rival BRTI publisher must leave unrelated KXHIGHNY SemGen digest intact for {claim:?}"
+        );
+    }
+    Ok(())
+}

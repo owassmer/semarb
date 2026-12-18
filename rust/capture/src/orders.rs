@@ -814,7 +814,7 @@ pub(crate) fn serve_records(
         if let Some(request) = inbox.complete.pop_front() {
             process(request);
         } else {
-            inbox.wait(&listener, &poll)?;
+            inbox.wait(&listener, &poll, false)?;
         }
     }
     Ok(())
@@ -978,11 +978,17 @@ impl OrderInbox {
         }
     }
 
-    fn wait(&mut self, listener: &Submissions, poll: &WakeablePoll) -> io::Result<()> {
+    fn wait(&mut self, listener: &Submissions, poll: &WakeablePoll, fast_semgen: bool) -> io::Result<()> {
         self.drain_local();
         let now = Instant::now();
-        // classified(measured_machine): fallback poll cadence when waking on timer deadlines
-        let mut idle = Duration::from_millis(20).min(self.broker.idle(now));
+        let base_idle = if fast_semgen {
+            // classified(measured_machine): 1 ms SHM SemGen poll ceiling while resting orders carry relational guards
+            Duration::from_millis(1)
+        } else {
+            // classified(measured_machine): fallback poll cadence when waking on timer deadlines
+            Duration::from_millis(20)
+        };
+        let mut idle = base_idle.min(self.broker.idle(now));
         for t in self.connecting.iter().map(|v| v.0) {
             idle = match t.checked_duration_since(now) {
                 Some(rem) => idle.min(rem),
@@ -1279,6 +1285,7 @@ pub fn serve_order_boundary_with_planes(
         let _ = contingent_wake.wake();
     }));
     let lane_guard_rx = ledger.take_guard_breaches();
+    ledger.guards().attach_semgen(tape::shm::semgen::path_for_tape(&writer.dir()));
     let parent_outcomes_rx = ledger.take_parent_outcomes();
     // The origins the standing word acts on, each with the order endpoint its venue declares
     // now, read once the fold holds everything sequenced before this thread started.
@@ -1412,7 +1419,9 @@ pub fn serve_order_boundary_with_planes(
             }
         }
         inbox.expire_contingent(ledger.contingent());
-        ledger.guards().check_wall_clock(clock::now().wall_ns, inbox.last_custody_cut);
+        let now_wall = clock::now().wall_ns;
+        ledger.guards().check_wall_clock(now_wall, inbox.last_custody_cut);
+        ledger.guards().check_semgen(now_wall, inbox.last_custody_cut);
         if let Some(rx) = lane_guard_rx.as_ref() {
             while let Ok(breach) = rx.try_recv() {
                 inbox.on_guard_breach(breach);
@@ -1466,7 +1475,7 @@ pub fn serve_order_boundary_with_planes(
                     break;
                 }
             }
-            if let Err(err) = inbox.wait(&submissions, &poll) {
+            if let Err(err) = inbox.wait(&submissions, &poll, ledger.guards().has_semgen_guards()) {
                 eprintln!("capture: order-boundary poll: {err}");
                 stop.trigger("order_boundary_poll_failed");
                 break;
