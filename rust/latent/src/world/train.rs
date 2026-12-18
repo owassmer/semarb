@@ -30,6 +30,10 @@ const SURV_PROB_EPS: f32 = 1e-7;
 const MIN_INTERVAL_S: f32 = 1e-4;
 // classified(measured_machine): ensemble loss weight (1 / ENSEMBLE_HEADS = 0.2) over detached hidden state
 const ENSEMBLE_LOSS_WEIGHT: f32 = 0.2;
+// classified(measured_machine): CUDA unique-observation batch bucket multiple eliminating CubeCL JIT shape churn
+const CUDA_BATCH_BUCKET: usize = 32;
+// classified(measured_machine): sentinel horizon key grouping bursty change:true fill intervals into 1 trial family per order
+const INTERVAL_FAMILY_KEY: u64 = u64::MAX;
 
 struct Differentiated {
     stats: TrainingStats,
@@ -50,6 +54,12 @@ pub struct Rates {
     pub heads: f64,
     pub warmup: u64,
     pub clip: Option<f32>,
+    /// Decoupled AdamW weight decay applied strictly to trainable 2D weight matrices (`0.0` disables).
+    pub weight_decay: f64,
+    /// Minimum head learning rate at the end of cosine annealing (equals `heads` when constant).
+    pub min_heads: f64,
+    /// Total planned steps for cosine annealing (`None` keeps constant LR after warmup).
+    pub total_steps: Option<u64>,
 }
 
 impl Rates {
@@ -59,7 +69,34 @@ impl Rates {
             heads: rate,
             warmup: 0,
             clip: None,
+            weight_decay: 0.0,
+            min_heads: rate,
+            total_steps: None,
         }
+    }
+
+    /// Effective `(reader_lr, heads_lr)` at 1-indexed `step_num = lineage.steps + 1`, combining
+    /// linear warmup over `1..=warmup` with cosine decay from `1.0` to `min_heads / heads`
+    /// over `warmup..total_steps`.
+    pub fn step_lrs(&self, step_num: u64) -> (f64, f64) {
+        let ramp = if self.warmup == 0 || step_num >= self.warmup {
+            1.0
+        } else {
+            f64::from(float_of(step_num) / float_of(self.warmup)).min(1.0)
+        };
+        let decay = match self.total_steps {
+            Some(total) if total > self.warmup && step_num > self.warmup && self.heads > 0.0 => {
+                let min_ratio = (self.min_heads / self.heads).clamp(0.0, 1.0);
+                let span = total - self.warmup;
+                let progressed = (step_num - self.warmup).min(span);
+                let frac = f64::from(float_of(progressed) / float_of(span)).clamp(0.0, 1.0);
+                let cos = 0.5 * (1.0 + (std::f64::consts::PI * frac).cos());
+                min_ratio + (1.0 - min_ratio) * cos
+            }
+            Some(_) | None => 1.0,
+        };
+        let mult = ramp * decay;
+        (self.reader * mult, self.heads * mult)
     }
 }
 
@@ -187,6 +224,17 @@ impl Trainer {
         inv_std: Vec<f32>,
     ) -> Result<(), String> {
         self.net.set_reading_moments(mean, inv_std)
+    }
+
+    /// Cast the `Reader` encoder to `dtype` (`F32` or `F16`). Must be called before `fix_reader`
+    /// caches a `Coder`; `F16` is intended for fixed-reader sweeps, example generation, and
+    /// `--rate 0` training/evaluation while `World` heads stay in `F32`.
+    pub fn set_reader_dtype(&mut self, dtype: reading::governance::FloatDType) -> Result<(), String> {
+        if self.fixed.is_some() {
+            return Err("cannot change reader dtype after fix_reader has materialized a Coder".into());
+        }
+        self.net.set_reader_dtype(dtype);
+        Ok(())
     }
 
     pub fn fix_reader(&mut self) -> Result<(), String> {
@@ -443,6 +491,137 @@ impl Trainer {
         Ok((probs, epistemic))
     }
 
+    /// Independent-marginal (`psi_theta = 0`) ablation distribution for graduation evaluation,
+    /// isolating the exact Brier / log-loss contribution of the adverse-selection interaction term.
+    pub fn distribution_marginal_ablation(
+        &self,
+        domain: &Native,
+        enforce_causal: bool,
+    ) -> Result<Vec<f32>, String> {
+        domain.cut()?;
+        if enforce_causal {
+            for obs in &domain.scope {
+                self.validate_observation(obs)?;
+            }
+        }
+        let model = self.net.valid();
+        let z = match domain.scope.as_slice() {
+            [observation] => self.inference_state(&model, observation)?.0,
+            scope => {
+                let refs: Vec<&Observation> = scope.iter().map(Arc::as_ref).collect();
+                model.state_with(&refs, self.fixed.as_deref())?
+            }
+        };
+        let scores = model.scores_marginal_only(domain, z)?;
+        floats(softmax(scores, 1))
+    }
+
+    /// Exact survival NLL evaluation over a batch of `(Query, FillObservation)` pairs, supporting
+    /// right-censored empty (`-log S_any(t_c)`), right-censored partial, and exact fill-time
+    /// intervals (`interval_nll`) for graduation evaluation.
+    pub fn evaluate_survival_nll(
+        &self,
+        items: &[(Query, FillObservation)],
+        enforce_causal: bool,
+    ) -> Result<Vec<f32>, String> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if enforce_causal {
+            for (q, _) in items {
+                self.validate_observation(&q.observation)?;
+            }
+        }
+        let model = self.net.valid();
+        let fixed = self.fixed.as_deref();
+        let q_refs: Vec<&Query> = items.iter().map(|(q, _)| q).collect();
+        let z = model.encode_queries(&q_refs, None, fixed)?;
+        let heads = model.forward_heads(&q_refs, z)?;
+        let n = items.len();
+        let mut eval_s = vec![0.0f32; n];
+        let mut interval_idx: Vec<usize> = Vec::new();
+        let mut interval_lo_s: Vec<f32> = Vec::new();
+        let mut interval_hi_s: Vec<f32> = Vec::new();
+        let mut interval_whole: Vec<f32> = Vec::new();
+        for (i, (q, outcome)) in items.iter().enumerate() {
+            match outcome {
+                FillObservation::Observed { .. } => {
+                    eval_s[i] = survival::ns_to_s_f32(q.horizon_ns);
+                }
+                FillObservation::RightCensoredEmpty { elapsed_ns }
+                | FillObservation::RightCensoredPartial { elapsed_ns, .. } => {
+                    eval_s[i] = survival::ns_to_s_f32(*elapsed_ns);
+                }
+                FillObservation::Interval {
+                    lo_ns,
+                    hi_ns,
+                    whole,
+                } => {
+                    let lo_s = survival::ns_to_s_f32(*lo_ns);
+                    let hi_s = survival::ns_to_s_f32(*hi_ns).max(lo_s + MIN_INTERVAL_S);
+                    eval_s[i] = hi_s;
+                    interval_idx.push(i);
+                    interval_lo_s.push(lo_s);
+                    interval_hi_s.push(hi_s);
+                    interval_whole.push(f32::from(*whole));
+                }
+            }
+        }
+        let t_col = Tensor::<2>::from_data(TensorData::new(eval_s, [n, 1]), &self.device);
+        let surv = survival::evaluate(&heads.survival_raw, &heads.survival_anchors, t_col);
+        let pe = floats(surv.p_empty)?;
+        let pp = floats(surv.p_partial)?;
+        let pw = floats(surv.p_whole)?;
+        let mut out = vec![0.0f32; n];
+        for (i, (q, outcome)) in items.iter().enumerate() {
+            match outcome {
+                FillObservation::Observed { filled } => {
+                    let size = &q.action.as_ref().ok_or("fill without action")?.quantity;
+                    let prob = if filled.is_zero() {
+                        pe[i]
+                    } else if filled == size {
+                        pw[i]
+                    } else {
+                        pp[i]
+                    };
+                    out[i] = -prob.max(SURV_PROB_EPS).ln();
+                }
+                FillObservation::RightCensoredEmpty { .. } => {
+                    out[i] = -pe[i].max(SURV_PROB_EPS).ln();
+                }
+                FillObservation::RightCensoredPartial { .. } => {
+                    out[i] = -pp[i].max(SURV_PROB_EPS).ln();
+                }
+                FillObservation::Interval { .. } => {}
+            }
+        }
+        if !interval_idx.is_empty() {
+            let k = interval_idx.len();
+            let sel = Tensor::<1, Int>::from_data(
+                TensorData::new(interval_idx.iter().map(|&i| index_of(i)).collect(), [k]),
+                &self.device,
+            );
+            let sub_raw = heads.survival_raw.select(0, sel);
+            let sub_anchors: Vec<_> = interval_idx
+                .iter()
+                .map(|&i| heads.survival_anchors[i])
+                .collect();
+            let col = |v: Vec<f32>| Tensor::<2>::from_data(TensorData::new(v, [k, 1]), &self.device);
+            let int_nll = survival::interval_nll(
+                &sub_raw,
+                &sub_anchors,
+                col(interval_lo_s),
+                col(interval_hi_s),
+                col(interval_whole),
+            );
+            let vals = floats(int_nll)?;
+            for (&slot, nll) in interval_idx.iter().zip(vals) {
+                out[slot] = nll;
+            }
+        }
+        Ok(out)
+    }
+
     pub fn similarity(&self, scope: &[Arc<Observation>]) -> Result<Vec<f32>, String> {
         let cut = scope.first().ok_or("empty scope")?.cut;
         for obs in scope {
@@ -485,11 +664,19 @@ impl Trainer {
             || !rates.reader.is_finite()
             || rates.heads <= 0.
             || !rates.heads.is_finite()
+            || rates.weight_decay < 0.
+            || !rates.weight_decay.is_finite()
+            || rates.min_heads < 0.
+            || !rates.min_heads.is_finite()
+            || rates.min_heads > rates.heads
             || rates.clip.is_some_and(|c| c <= 0. || !c.is_finite())
         {
             return Err("invalid training step".into());
         }
         let fixing = rates.reader == 0.;
+        if !fixing && self.net.reader.dtype()? != reading::governance::FloatDType::F32 {
+            return Err("f16 reader is only supported in fixed-reader (--rate 0) mode".into());
+        }
         if fixing {
             if semantics.is_some()
                 || examples
@@ -541,11 +728,7 @@ impl Trainer {
         if !gradients.is_empty() {
             return Err("a gradient of no parameter of the network".into());
         }
-        let ramp = if rates.warmup == 0 {
-            1.
-        } else {
-            f64::from((float_of(self.lineage.steps + 1) / float_of(rates.warmup)).min(1.))
-        };
+        let (reader_lr, heads_lr) = rates.step_lrs(self.lineage.steps + 1);
         match self.cached.get_mut() {
             Ok(slot) => {
                 slot.take();
@@ -554,10 +737,16 @@ impl Trainer {
                 poisoned.into_inner().take();
             }
         }
-        if !fixing {
-            self.net = self.opt.step(rates.reader * ramp, self.net.clone(), reader);
+        if rates.weight_decay > 0.0 {
+            use burn::tensor::ElementConversion;
+            let decay_factor = (1.0 - heads_lr * rates.weight_decay).clamp(0.0, 1.0);
+            self.net
+                .apply_decoupled_weight_decay(decay_factor.elem::<f32>(), !fixing);
         }
-        self.net = self.opt.step(rates.heads * ramp, self.net.clone(), rest);
+        if !fixing {
+            self.net = self.opt.step(reader_lr, self.net.clone(), reader);
+        }
+        self.net = self.opt.step(heads_lr, self.net.clone(), rest);
         if let Some(zs) = latent_batch {
             self.manifold.update_batch(&zs)?;
         }
@@ -832,8 +1021,19 @@ impl Trainer {
                     .collect()
             })
             .collect();
+        let real_unique_len = unique.len();
         let all_states = if unique.is_empty() {
             None
+        } else if super::is_cuda_device(&self.device) {
+            // Bucket unique-observation count to multiples of 32 on CUDA to prevent CubeCL JIT churn.
+            // Padded copies are never selected by any query/native/decision gather index and are
+            // trimmed off before LatentManifold updates, guaranteeing exact mathematical equivalence.
+            let target_len = real_unique_len.next_multiple_of(CUDA_BATCH_BUCKET);
+            let mut padded = unique;
+            let fill = padded[0];
+            padded.resize(target_len, fill);
+            let full = self.net.state_with(&padded, self.fixed.as_deref())?;
+            Some(full.narrow(0, 0, real_unique_len))
         } else {
             Some(self.net.state_with(&unique, self.fixed.as_deref())?)
         };
@@ -858,17 +1058,28 @@ impl Trainer {
             let z_queries = gather(query_indices)?;
             let heads = self.net.forward_heads(&queries, z_queries)?;
             let mut task = Vec::new();
-            for q in &queries {
+            for (q, fill_kind) in queries.iter().zip(&fills) {
                 let t = std::mem::discriminant(&q.measure);
                 let one_in = match &q.action {
                     Some(a) => a.one_in,
                     None => 1,
                 };
+                // Group all `change: true` fill-time intervals for one order into 1 trial family
+                // so a bursty partial-fill order never receives N× weight over resting orders.
+                let horizon_key = match fill_kind {
+                    Some(FillKind::Interval { .. }) => INTERVAL_FAMILY_KEY,
+                    Some(
+                        FillKind::Observed { .. }
+                        | FillKind::RightCensoredEmpty { .. }
+                        | FillKind::RightCensoredPartial { .. },
+                    )
+                    | None => q.horizon_ns,
+                };
                 let scope = (
                     q.observation.cut,
                     &q.observation.origin,
                     &q.observation.listing,
-                    q.horizon_ns,
+                    horizon_key,
                     q.action.as_ref().map(|a| a.basis),
                 );
                 task.push((t, scope, one_in));
@@ -1074,9 +1285,82 @@ impl Trainer {
         let mut observed = queries.len() + native.len();
         let mut count = groups.len() + usize::from(!native.is_empty());
         let weights = native_weights(native.iter().map(|(domain, _)| *domain))?;
+        let mut batched_4cell: Vec<(&Native, &[bool], i64, f32)> = Vec::new();
+        let mut general_native: Vec<(&Native, &[bool], Vec<i64>, f32)> = Vec::new();
         for (((domain, mask), indices), weight) in
             native.into_iter().zip(native_indices).zip(weights)
         {
+            if World::is_batchable_4cell_order_payoff(domain) && indices.len() == 1 {
+                batched_4cell.push((domain, mask.as_slice(), indices[0], weight));
+            } else {
+                general_native.push((domain, mask.as_slice(), indices, weight));
+            }
+        }
+        // Fast vectorized GPU path for all fixed-shape 4-cell (whole, paid) order-payoff domains.
+        if !batched_4cell.is_empty() {
+            // classified(wire_fact): 4-cell (whole, paid) order-payoff joint outcome width
+            const FOUR_CELLS: usize = 4;
+            let k = batched_4cell.len();
+            let b_domains: Vec<&Native> = batched_4cell.iter().map(|(d, _, _, _)| *d).collect();
+            let b_indices: Vec<i64> = batched_4cell.iter().map(|(_, _, idx, _)| *idx).collect();
+            let z_batch = gather(b_indices)?;
+            let (scores, joint_hidden) = self
+                .net
+                .scores_and_hidden_4cell_batch(&b_domains, z_batch)?;
+            let mut neg_inf_mask = Vec::with_capacity(k * FOUR_CELLS);
+            let mut zero_one_mask = Vec::with_capacity(k * FOUR_CELLS);
+            let mut row_weights = Vec::with_capacity(k);
+            for (_, mask, _, weight) in &batched_4cell {
+                for &flag in mask.iter() {
+                    neg_inf_mask.push(if flag { 0.0f32 } else { f32::NEG_INFINITY });
+                    zero_one_mask.push(f32::from(flag));
+                }
+                row_weights.push(*weight);
+            }
+            let neg_inf_t = Tensor::<2>::from_data(
+                TensorData::new(neg_inf_mask, [k, FOUR_CELLS]),
+                &self.device,
+            );
+            let zo_t = Tensor::<2>::from_data(
+                TensorData::new(zero_one_mask, [k, FOUR_CELLS]),
+                &self.device,
+            );
+            let w_t = Tensor::<2>::from_data(TensorData::new(row_weights, [k, 1]), &self.device);
+            // Exact NaN-free batched set-valued log-loss: peak is detached so -inf never enters
+            // the autodiff backward pass, while 0/1 mask zeroes out incompatible cells cleanly.
+            let batch_event_nll = |logits: Tensor<2>| -> Tensor<2> {
+                let lp = log_softmax(logits, 1);
+                let peak = (lp.clone().detach() + neg_inf_t.clone()).max_dim(1);
+                let mass = ((lp - peak.clone()).exp() * zo_t.clone())
+                    .sum_dim(1)
+                    .clamp_min(SURV_PROB_EPS);
+                (mass.log() + peak).neg()
+            };
+            let main_loss = (batch_event_nll(scores.clone()) * w_t.clone()).sum();
+            let mut total_4cell = main_loss;
+            let ens_list = self
+                .net
+                .joint_ensemble_batch_logits(&scores.detach(), &joint_hidden);
+            for (member, e_scores) in ens_list.into_iter().enumerate() {
+                let mut boot_w = Vec::with_capacity(k);
+                let mut any_nz = false;
+                for (domain, _, _, weight) in &batched_4cell {
+                    let bw = bootstrap_weight(domain.cut()?, member);
+                    if bw > 0.0 {
+                        any_nz = true;
+                    }
+                    boot_w.push(*weight * bw * ENSEMBLE_LOSS_WEIGHT);
+                }
+                if !any_nz {
+                    continue;
+                }
+                let bw_t = Tensor::<2>::from_data(TensorData::new(boot_w, [k, 1]), &self.device);
+                total_4cell = total_4cell + (batch_event_nll(e_scores) * bw_t).sum();
+            }
+            terms.push(total_4cell);
+        }
+        // General variable-arity path (System One multi-claim scopes, etc.).
+        for (domain, mask, indices, weight) in general_native {
             let z_scope = gather(indices)?;
             let (scores, joint_hidden) = self.net.scores_and_hidden(domain, z_scope)?;
             let flat_scores = scores.clone().reshape([mask.len()]);

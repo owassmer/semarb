@@ -28,8 +28,10 @@ pub use history::{inline_tokens, value, History, Learned, Observation, SeriesDes
 pub use memory::{Recall, RecallCensus};
 pub use network::{Architecture, Coder, Kept, SWEEP_TOKENS};
 pub use physical::q_to_f64;
+pub use reading::governance::FloatDType;
 pub use reading::processor::Processor;
 pub use reading::semantic::live::Lesson;
+pub use readings::{compute_store_whitening, CorpusWhitening};
 use std::sync::Arc;
 pub use train::{Example, LessonScore, Rates, Trainer, TrainingStats};
 
@@ -706,6 +708,21 @@ impl Native {
         }
         Ok(cut)
     }
+}
+
+/// Parse CLI `--reader-dtype` value (`f32` or `f16`).
+pub fn parse_reader_dtype(name: &str) -> Result<FloatDType, String> {
+    match name {
+        "f32" => Ok(FloatDType::F32),
+        "f16" => Ok(FloatDType::F16),
+        other => Err(format!("unsupported --reader-dtype {other}; expected f32 or f16")),
+    }
+}
+
+/// Whether `device` is a non-CPU accelerator (CUDA), where bucketing variable batch dimensions
+/// avoids CubeCL shape-recompilation churn.
+pub(super) fn is_cuda_device(d: &Device) -> bool {
+    *d != Device::flex().autodiff() && *d != Device::flex()
 }
 
 /// Never silently switch to CPU if a CUDA deployment is missing its feature.

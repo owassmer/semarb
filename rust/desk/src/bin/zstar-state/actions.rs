@@ -329,14 +329,16 @@ impl Run {
         }
         let examples = self.joint_orders.observe(&row, |item| publish(&mut self.writer, &mut self.report, item))?;
         if self.previous.is_none_or(|from| seq > from) {
-            for example in examples {
+            for (example, table_ref) in examples {
                 let Kind::Settled { outcome, .. } = &row.kind else {
                     return Err("joint example without an award".into());
                 };
                 self.award(
                     std::slice::from_ref(outcome),
                     Series::Target("joint fill and payment".to_owned()),
-                    example, None, None,
+                    example,
+                    table_ref,
+                    None,
                 )?;
             }
         }

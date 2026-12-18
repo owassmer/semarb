@@ -435,11 +435,12 @@ fn held_out_orders(dispute: Option<Conflict>) -> Test<()> {
     let checkpoint = root.join("trained.pack");
     let report = root.join("score.json");
     fit::run(FitOptions {
-        rows,
+        rows: vec![rows],
         reader: reader.clone(),
         checkpoint: checkpoint.clone(),
         report: report.clone(),
         device: "flex".into(),
+        reader_dtype: latent::world::FloatDType::F32,
         train: Split::Segments(split.ok_or("no training boundary")?),
         readings: None,
         epochs: 1,

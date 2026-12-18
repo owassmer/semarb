@@ -50,6 +50,7 @@ fn withdrawing_a_large_loss_preserves_every_bit_of_the_surviving_score(
                                 baseline: Some([0.25; 4]),
                             }),
                             training: None,
+                            table_ref: None,
                         };
                         assert!(book.open.insert((subject.action_id, horizon), q).is_none());
                     };

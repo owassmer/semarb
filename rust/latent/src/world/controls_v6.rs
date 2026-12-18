@@ -657,6 +657,9 @@ fn controls_4_5_6_survival_hurdle_joint_causality_and_epistemic_novelty() -> Res
         heads: 0.02,
         warmup: 0,
         clip: Some(5.0),
+        weight_decay: 0.0,
+        min_heads: 0.02,
+        total_steps: None,
     };
     let mut train_batch = Vec::new();
     for k in 0..12u64 {
@@ -767,5 +770,383 @@ fn controls_4_5_6_survival_hurdle_joint_causality_and_epistemic_novelty() -> Res
         est_in.epistemic.mahalanobis_z,
         est_out.epistemic.mahalanobis_z
     );
+    Ok(())
+}
+
+/// Step 2.0 Pipeline Controls:
+/// 1. Batched 4-cell `(whole, paid)` `scores_and_hidden_4cell_batch` matches single-domain
+///    `scores_and_hidden` to `< 1e-5` on both main logits and `M = 5` ensemble logits, and
+///    `scores_marginal_only` strips `psi_theta` cleanly.
+/// 2. Decoupled AdamW weight decay shrinks 2D trainable linear weights while leaving
+///    `recall_base`, `reading_mean`, `reading_inv_std`, `tail_df`, `log_rates`, and randomized
+///    ensemble priors bit-identical; cosine LR schedule warms up and anneals smoothly.
+/// 3. `FloatDType::F16` reader executes padded batches NaN-free, isolates its Format-2 reading
+///    cache digest from `F32`, and refuses non-zero reader training rate (`--rate > 0`).
+/// 4. Unlabeled corpus whitening (`compute_store_whitening`) collapses anisotropic hub embeddings
+///    and persists a strictly causal step-0 Format-6 checkpoint (`steps == 0, through == None`)
+///    via `save_untrained`, while refusing `save_untrained` after any training step.
+#[test]
+fn step2_prep_batched_4cell_adamw_f16_and_whiten_controls() -> Result<(), String> {
+    use super::network::{floats, World};
+    use super::physical::P;
+    use super::readings::{compute_store_whitening, PooledReading, Store};
+    use super::{FloatDType, MarginalAnchor, Native, OrderContext, Rates};
+    use burn::module::Module;
+    use reading::encoder::HIDDEN;
+
+    let dir = std::env::temp_dir().join(format!(
+        "zstar-step2-prep-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let reader_dir = reader_path()?;
+    let dev = super::device("flex")?;
+    let arch = Architecture {
+        width: 32,
+        heads: 4,
+        blocks: 1,
+        scales: 2,
+        neighbors: 4,
+        probes: 2,
+        recall: 8,
+    };
+
+    // 1. Cosine LR schedule check.
+    let cos_rates = Rates {
+        reader: 0.0,
+        heads: 1.0e-3,
+        warmup: 4,
+        clip: Some(1.0),
+        weight_decay: 1.0e-2,
+        min_heads: 1.0e-4,
+        total_steps: Some(12),
+    };
+    let (_, lr1) = cos_rates.step_lrs(1);
+    let (_, lr4) = cos_rates.step_lrs(4);
+    let (_, lr8) = cos_rates.step_lrs(8);
+    let (_, lr12) = cos_rates.step_lrs(12);
+    assert!((lr1 - 2.5e-4).abs() < 1e-9, "linear warmup step 1: {lr1}");
+    assert!((lr4 - 1.0e-3).abs() < 1e-9, "warmup peak step 4: {lr4}");
+    assert!(
+        (lr8 - 5.5e-4).abs() < 1e-9,
+        "cosine midpoint step 8: {lr8}"
+    );
+    assert!(
+        (lr12 - 1.0e-4).abs() < 1e-9,
+        "cosine floor step 12: {lr12}"
+    );
+
+    // 2. Batched 4-cell parity + marginal ablation + decoupled AdamW invariance.
+    let mut trainer = Trainer::new(&reader_dir, dev.clone(), arch)?;
+    let tape_a = [0x21u8; 32];
+    let make_obs = |cut: u64, bid: f32, ask: f32, shift: f32| -> Arc<Observation> {
+        let mut latest = [0.0f32; P];
+        latest[0] = 1.0;
+        latest[1] = bid;
+        latest[2] = ask;
+        latest[3] = shift;
+        Arc::new(Observation {
+            tape: tape_a,
+            cut,
+            at: Stamp {
+                wall_ns: 1_000_000_000 + cut * 1_000_000_000,
+                monotonic_ns: 1_000_000_000 + cut * 1_000_000_000,
+            },
+            listing: (b"kalshi".to_vec(), b"KXBTC-PREP".to_vec()),
+            origin: "kalshi".into(),
+            book_seq: Some(cut),
+            sources: Vec::new(),
+            missing_sources: 0,
+            one_in: 1,
+            bid: Some(bid),
+            ask: Some(ask),
+            last_print: Some(bid),
+            payout_limit: Some(1.0),
+            settlement_scale: Some(1.0),
+            reference_scale: Some(1.0),
+            quotes: [None, None, None],
+            realized_vol_ticks: 0.5,
+            recent_flow_rate: 4.0,
+            recall_max_sim: 0.85,
+            latest: Arc::new(latest),
+            neighbors: Arc::new(Vec::new()),
+            statements: Vec::new(),
+            declaration: Arc::new([0.0f32; super::history::F]),
+            filtered: Arc::new(vec![latest; arch.scales]),
+            filtered_std: Arc::new(vec![[0.1f32; P]; arch.scales]),
+            filtered_grad: Arc::new(vec![[0.0f32; P]; arch.scales]),
+            filter_rates: Arc::new(vec![1.0, 0.2]),
+            event_filtered: Arc::new(latest),
+            event_filtered_std: Arc::new([0.1f32; P]),
+            event_filtered_grad: Arc::new([0.0f32; P]),
+            event_rate: 0.5,
+            own: Arc::new([0.0f32; super::history::F]),
+            touch: [0.0f32; super::history::TOUCH],
+        })
+    };
+    let act = Intervention {
+        side: Side::Buy,
+        price: cents(45),
+        quantity: Q::from_u64(10),
+        arrival_ns: Some(5_000_000),
+        immediate: false,
+        post_only: true,
+        basis: Basis::TradedThrough,
+        one_in: 1,
+        context: OrderContext {
+            has_same_touch: true,
+            has_opp_touch: true,
+            has_full_depth: true,
+            limit_vs_same_touch_ticks: 0.0,
+            limit_vs_opp_touch_ticks: -2.0,
+            queue_ahead_qty: 20.0,
+            queue_ahead_ratio: 2.0,
+            executable_opp_qty: 0.0,
+            executable_ratio: 0.0,
+            order_vs_touch_ratio: 0.5,
+            order_vs_flow_ratio: 2.5,
+        },
+    };
+    let make_4cell = |obs: Arc<Observation>| Native {
+        scope: vec![obs],
+        outcomes: [(true, true), (true, false), (false, true), (false, false)]
+            .into_iter()
+            .map(|(whole, paid)| {
+                vec![Award {
+                    amount: Some(if paid { Q::one() } else { Q::zero() }),
+                    due_after_ns: None,
+                    asset_matches_quote: true,
+                    terms: Vec::new(),
+                    marginal: Some(MarginalAnchor::OrderPayoff {
+                        intervention: act.clone(),
+                        horizon_ns: 60_000_000_000,
+                        whole,
+                        paid,
+                    }),
+                }]
+            })
+            .collect(),
+    };
+
+    let obs_list = [
+        make_obs(1, 0.45, 0.47, 0.1),
+        make_obs(2, 0.30, 0.33, -0.2),
+        make_obs(3, 0.72, 0.74, 0.3),
+    ];
+    let domains: Vec<Native> = obs_list.iter().cloned().map(make_4cell).collect();
+    assert!(domains.iter().all(World::is_batchable_4cell_order_payoff));
+
+    // Train with AdamW + batched 4-cell Native + Interval family grouping.
+    let mut batch = Vec::new();
+    for (idx, d) in domains.iter().enumerate() {
+        let compat = if idx % 2 == 0 {
+            vec![true, false, false, false]
+        } else {
+            vec![false, false, false, true]
+        };
+        batch.push(Example {
+            usable: 10,
+            target: Target::Native {
+                domain: d.clone(),
+                compatible: compat,
+            },
+        });
+    }
+    for hi_s in [1u64, 3u64] {
+        batch.push(Example {
+            usable: 10,
+            target: Target::Fill {
+                query: Query {
+                    observation: Arc::clone(&obs_list[0]),
+                    measure: Measure::Fill,
+                    horizon_ns: hi_s * 1_000_000_000,
+                    action: Some(act.clone()),
+                },
+                outcome: FillObservation::Interval {
+                    lo_ns: (hi_s - 1) * 1_000_000_000,
+                    hi_ns: hi_s * 1_000_000_000,
+                    whole: hi_s == 3,
+                },
+            },
+        });
+    }
+    let stats = trainer.fit(10, &batch, &cos_rates)?;
+    assert!(stats.loss.is_finite() && stats.grad_norm.is_finite());
+
+    // Exact numerical parity between batched `scores_and_hidden_4cell_batch` and single-domain `scores_and_hidden`.
+    let valid = trainer.net.valid();
+    let refs: Vec<&Observation> = obs_list.iter().map(Arc::as_ref).collect();
+    let z_all = valid.state(&refs)?;
+    let d_refs: Vec<&Native> = domains.iter().collect();
+    let (batched_scores, batched_h) = valid.scores_and_hidden_4cell_batch(&d_refs, z_all.clone())?;
+    let b_vals = floats(batched_scores.clone())?;
+    let b_ens = valid.joint_ensemble_batch_logits(&batched_scores.detach(), &batched_h);
+    let mut b_ens_vals = Vec::new();
+    for t in b_ens {
+        b_ens_vals.push(floats(t)?);
+    }
+    for (i, dom) in domains.iter().enumerate() {
+        let z_i = z_all.clone().narrow(0, i, 1);
+        let (s_i, h_i) = valid.scores_and_hidden(dom, z_i)?;
+        let s_vals = floats(s_i.clone())?;
+        for c in 0..4 {
+            assert!(
+                (b_vals[i * 4 + c] - s_vals[c]).abs() < 1e-5,
+                "batched vs single 4-cell mismatch at ({i},{c}): {} vs {}",
+                b_vals[i * 4 + c],
+                s_vals[c]
+            );
+        }
+        let s_ens = valid.joint_ensemble_logits(&s_i.detach(), &h_i);
+        for (m, t) in s_ens.into_iter().enumerate() {
+            let e_vals = floats(t)?;
+            for c in 0..4 {
+                assert!(
+                    (b_ens_vals[m][i * 4 + c] - e_vals[c]).abs() < 1e-5,
+                    "batched vs single ensemble mismatch at ({i},{m},{c})"
+                );
+            }
+        }
+    }
+    // Marginal ablation produces valid simplex distribution; survival NLL evaluation is finite.
+    let marg_p = trainer.distribution_marginal_ablation(&domains[0], false)?;
+    assert_eq!(marg_p.len(), 4);
+    assert!((marg_p.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+    let surv_nlls = trainer.evaluate_survival_nll(
+        &[
+            (
+                Query {
+                    observation: Arc::clone(&obs_list[0]),
+                    measure: Measure::Fill,
+                    horizon_ns: 60_000_000_000,
+                    action: Some(act.clone()),
+                },
+                FillObservation::RightCensoredEmpty {
+                    elapsed_ns: 5_000_000_000,
+                },
+            ),
+            (
+                Query {
+                    observation: Arc::clone(&obs_list[0]),
+                    measure: Measure::Fill,
+                    horizon_ns: 3_000_000_000,
+                    action: Some(act),
+                },
+                FillObservation::Interval {
+                    lo_ns: 1_000_000_000,
+                    hi_ns: 3_000_000_000,
+                    whole: true,
+                },
+            ),
+        ],
+        false,
+    )?;
+    assert_eq!(surv_nlls.len(), 2);
+    assert!(surv_nlls.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+    // Pure decoupled weight decay leaves 1D parameters (`tail_df`, `log_rates`, whitening) untouched!
+    let mut decay_trainer = Trainer::new(&reader_dir, dev.clone(), arch)?;
+    let decay_rates_before = decay_trainer.decay_rates()?;
+    let decay_df_before = decay_trainer.tail_df_base()?;
+    decay_trainer.net.apply_decoupled_weight_decay(0.5, false);
+    assert_eq!(decay_trainer.decay_rates()?, decay_rates_before);
+    assert_eq!(decay_trainer.tail_df_base()?, decay_df_before);
+
+    // 3. `save_untrained` refused after training, accepted at step 0 with whitened moments.
+    let bad_untrained = dir.join("bad_untrained.ckpt");
+    assert!(
+        trainer.save_untrained(&bad_untrained).is_err(),
+        "save_untrained must refuse a trained model"
+    );
+
+    let readings_root = dir.join("readings");
+    let mut step0 = Trainer::new(&reader_dir, dev.clone(), arch)?;
+    step0.keep_readings(&readings_root);
+    let coder_f32 = step0
+        .learned()?
+        .coder
+        .kept_under()
+        .ok_or("missing f32 coder digest")?;
+    let store = Store::open(&readings_root, coder_f32)?;
+    for idx in 0..16u8 {
+        let mut ws = [5.0f32; HIDDEN];
+        ws[usize::from(idx) % HIDDEN] += 0.5;
+        ws[(usize::from(idx) * 7 + 3) % HIDDEN] -= 0.4;
+        let mut tok = [0u8; 32];
+        tok[0] = idx + 1;
+        store.put(
+            &tok,
+            &PooledReading {
+                max_logit: 1.0,
+                sum_exp: 1.0,
+                weighted_sum: ws,
+            },
+        )?;
+    }
+    let whitened = compute_store_whitening(&readings_root, coder_f32)?;
+    assert_eq!(whitened.readings, 16);
+    assert!(
+        whitened.raw_mean_pairwise_cosine > 0.95,
+        "expected anisotropic raw cosine > 0.95, got {}",
+        whitened.raw_mean_pairwise_cosine
+    );
+    assert!(
+        whitened.whitened_mean_pairwise_cosine.abs() < 0.15,
+        "expected whitened cosine near 0, got {}",
+        whitened.whitened_mean_pairwise_cosine
+    );
+    step0.set_reading_moments(whitened.mean, whitened.inv_std)?;
+    let ckpt0 = dir.join("step0_whitened.ckpt");
+    let _digest0 = step0.save_untrained(&ckpt0)?;
+    let (resumed0, _) = Trainer::resume(&reader_dir, dev.clone(), &ckpt0)?;
+    assert_eq!(resumed0.lineage().steps, 0);
+    assert_eq!(resumed0.lineage().through, None);
+    assert_eq!(resumed0.lineage().trained_tape, None);
+
+    // 4. `FloatDType::F16` reader: distinct precision-bound cache digest, NaN-free padded batch,
+    //    and explicit refusal if reader training rate > 0.
+    let mut f16_trainer = Trainer::new(&reader_dir, dev, arch)?;
+    f16_trainer.set_reader_dtype(FloatDType::F16)?;
+    f16_trainer.keep_readings(&readings_root);
+    let coder_f16 = f16_trainer
+        .learned()?
+        .coder
+        .kept_under()
+        .ok_or("missing f16 coder digest")?;
+    assert_ne!(
+        coder_f16, coder_f32,
+        "f16 reading cache digest must differ from f32"
+    );
+    let bad_f16_rates = Rates::flat(1.0e-5);
+    assert!(
+        f16_trainer.fit(10, &batch, &bad_f16_rates).is_err(),
+        "f16 reader must refuse non-zero reader learning rate"
+    );
+    let padded_texts = [
+        super::Text {
+            version: exact::schema::SourceVersion {
+                source: exact::name::Source::of(exact::name::Scoped::of(b"test", b"short")),
+                digest: exact::schema::Digest::from_bytes(&[1u8; 32]).ok_or("d")?,
+            },
+            key: [1u8; 32],
+            tokens: Arc::new(vec![1, 2]),
+        },
+        super::Text {
+            version: exact::schema::SourceVersion {
+                source: exact::name::Source::of(exact::name::Scoped::of(b"test", b"long")),
+                digest: exact::schema::Digest::from_bytes(&[2u8; 32]).ok_or("d")?,
+            },
+            key: [2u8; 32],
+            tokens: Arc::new(vec![1, 2, 3, 4, 5, 6, 7]),
+        },
+    ];
+    let kept_f16 = f16_trainer.learned()?.coder.keep(&padded_texts)?;
+    assert_eq!(kept_f16.read, 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

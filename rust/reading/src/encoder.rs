@@ -275,6 +275,9 @@ fn head_chunk_size(b: usize, n: usize) -> usize {
 /// Additive logit mask for padded key positions (`exp(-1e9) == 0.0` in `f32` without `Inf`/`NaN`
 /// hazards in softmax backward).
 const PAD_ATTENTION_BIAS: f32 = -1.0e9;
+// classified(measured_machine): IEEE 754 f16 softmax mask where exp(-1e4) == 0.0 without overflowing f16 max 65504
+/// Additive logit mask for padded key positions when the encoder runs in `FloatDType::F16`.
+const PAD_ATTENTION_BIAS_F16: f32 = -1.0e4;
 
 /// A linear map as `torch.nn.Linear` computes it, `x · Wᵀ + b`, with `Wᵀ` held as `[in, out]`.
 #[derive(Module, Debug)]
@@ -311,16 +314,31 @@ impl Norm {
     }
 
     pub(crate) fn with_epsilon<const D: usize>(&self, x: Tensor<D>, epsilon: f32) -> Tensor<D> {
+        use burn::tensor::{DType, FloatDType};
+        let orig = x.dtype();
+        let upcast = matches!(orig, DType::F16 | DType::BF16);
+        let xf = if upcast { x.cast(FloatDType::F32) } else { x };
         let last = D - 1;
-        let mean = x.clone().mean_dim(last);
-        let centered = x.clone().sub(mean.clone());
+        let mean = xf.clone().mean_dim(last);
+        let centered = xf.clone().sub(mean.clone());
         let variance = centered.clone().mul(centered).mean_dim(last);
         let rstd = variance.add_scalar(epsilon).sqrt().recip();
         let shift = rstd.clone().mul(mean).neg();
-        x.mul(rstd)
-            .add(shift)
-            .mul(self.gamma.val().unsqueeze::<D>())
-            .add(self.beta.val().unsqueeze::<D>())
+        let gamma = self.gamma.val().unsqueeze::<D>();
+        let beta = self.beta.val().unsqueeze::<D>();
+        let (gamma, beta) = if upcast {
+            (gamma.cast(FloatDType::F32), beta.cast(FloatDType::F32))
+        } else {
+            (gamma, beta)
+        };
+        let normed = xf.mul(rstd).add(shift).mul(gamma).add(beta);
+        if orig == DType::F16 {
+            normed.cast(FloatDType::F16)
+        } else if orig == DType::BF16 {
+            normed.cast(FloatDType::BF16)
+        } else {
+            normed
+        }
     }
 }
 
@@ -829,6 +847,9 @@ impl Deberta {
             return Err(EncoderError::Length { length: 0 });
         }
         let embeddings = self.word_embeddings.val();
+        let embed_dtype = self
+            .dtype()
+            .map_err(EncoderError::ReadBack)?;
         let device = embeddings.device();
         let vocabulary = embeddings.dims()[0];
         let mut ids = Vec::with_capacity(b * padded_len);
@@ -855,6 +876,11 @@ impl Deberta {
         let embedded = embeddings.select(0, ids).reshape([b, padded_len, HIDDEN]);
         let mut h = self.embedding_norm.forward(embedded);
         let attention_bias = if has_padding {
+            let pad_bias = if embed_dtype == burn::tensor::FloatDType::F16 {
+                PAD_ATTENTION_BIAS_F16
+            } else {
+                PAD_ATTENTION_BIAS
+            };
             let mut token_mask = Vec::with_capacity(b * padded_len);
             let mut bias = Vec::with_capacity(b * padded_len);
             for sequence in sequences {
@@ -862,15 +888,15 @@ impl Deberta {
                 token_mask.resize(token_mask.len() + real, 1.0f32);
                 token_mask.resize(token_mask.len() + (padded_len - real), 0.0f32);
                 bias.resize(bias.len() + real, 0.0f32);
-                bias.resize(bias.len() + (padded_len - real), PAD_ATTENTION_BIAS);
+                bias.resize(bias.len() + (padded_len - real), pad_bias);
             }
-            let mask =
-                Tensor::<3>::from_data(TensorData::new(token_mask, [b, padded_len, 1]), &device);
+            let mask = Tensor::<3>::from_data(TensorData::new(token_mask, [b, padded_len, 1]), &device)
+                .cast(embed_dtype);
             h = h.mul(mask);
-            Some(Tensor::<4>::from_data(
-                TensorData::new(bias, [b, 1, 1, padded_len]),
-                &device,
-            ))
+            Some(
+                Tensor::<4>::from_data(TensorData::new(bias, [b, 1, 1, padded_len]), &device)
+                    .cast(embed_dtype),
+            )
         } else {
             None
         };

@@ -209,7 +209,9 @@ impl FillScores {
                     Some(count(whole) / count(labels)),
                 )
             }
-            Some(Reference::Price { .. }) => return Err("price benchmark for a fill".into()),
+            Some(Reference::Price { .. } | Reference::Joint { .. }) => {
+                return Err("non-fill benchmark for a fill".into())
+            }
         };
         self.classes[class] += 1;
         self.any
@@ -531,8 +533,8 @@ impl Report {
                         Some(Reference::Price { steps, .. }) => {
                             price.table.add(value, pred_shift, steps, one_in);
                         }
-                        Some(Reference::Fraction(_) | Reference::Fill { .. }) => {
-                            return Err("fill benchmark for a price".into());
+                        Some(Reference::Fraction(_) | Reference::Fill { .. } | Reference::Joint { .. }) => {
+                            return Err("non-price benchmark for a price".into());
                         }
                         None => {}
                     }

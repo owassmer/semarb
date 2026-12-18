@@ -180,11 +180,12 @@ fn claim_withdrawal_preserves_the_other_lessons_of_the_same_receipt() -> Test<()
     let fit_segment = |name: &str, segments, resume| -> Test<Value> {
         let report = root.join(format!("{name}.json"));
         fit::run(FitOptions {
-            rows: set_path.clone(),
+            rows: vec![set_path.clone()],
             reader: reader.clone(),
             checkpoint: root.join(format!("{name}.pack")),
             report: report.clone(),
             device: "flex".into(),
+            reader_dtype: latent::world::FloatDType::F32,
             train: Split::Segments(segments),
             readings: None,
             epochs: 1,

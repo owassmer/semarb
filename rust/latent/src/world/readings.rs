@@ -49,12 +49,149 @@ pub struct PooledReading {
     pub weighted_sum: [f32; HIDDEN],
 }
 
-#[cfg(test)]
 impl PooledReading {
     /// Exact pooled hidden vector for this single passage alone (`weighted_sum / sum_exp`).
     pub fn pooled_vector(&self) -> [f32; HIDDEN] {
         combine_readings(&[self])
     }
+}
+
+/// Summary statistics from an unlabeled corpus whitening pass over a Format-2 reading store.
+#[derive(Clone, Debug)]
+pub struct CorpusWhitening {
+    pub mean: Vec<f32>,
+    pub inv_std: Vec<f32>,
+    pub readings: u64,
+    pub sample_size: usize,
+    pub raw_mean_pairwise_cosine: f64,
+    pub whitened_mean_pairwise_cosine: f64,
+}
+
+// classified(measured_machine): variance stabilization floor matching LayerNorm/whitening conditioning
+const CORPUS_WHITEN_VAR_EPS: f64 = 1e-4;
+// classified(measured_machine): maximum inverse standard deviation bounding degenerate dimensions
+const CORPUS_WHITEN_MAX_INV_STD: f64 = 10.0;
+// classified(objective_output): deterministic reservoir size for before/after pairwise cosine diagnostic
+const WHITEN_COSINE_SAMPLE: usize = 256;
+// classified(measured_machine): L2 norm stabilization floor for cosine similarity calculation
+const COSINE_NORM_EPS: f64 = 1e-12;
+
+fn mean_pairwise_cosine(vecs: &[[f64; HIDDEN]]) -> f64 {
+    // classified(wire_fact): pairwise cosine requires at least 2 distinct vectors
+    if vecs.len() < 2 {
+        return 0.0;
+    }
+    let mut unit: Vec<[f64; HIDDEN]> = Vec::with_capacity(vecs.len());
+    for v in vecs {
+        let norm = v
+            .iter()
+            .map(|x| x * x)
+            .sum::<f64>()
+            .add_eps_sqrt();
+        let mut u = [0.0f64; HIDDEN];
+        for (dst, &src) in u.iter_mut().zip(v.iter()) {
+            *dst = src / norm;
+        }
+        unit.push(u);
+    }
+    let mut sum = 0.0f64;
+    let mut pairs: u64 = 0;
+    for i in 0..unit.len() {
+        for j in (i + 1)..unit.len() {
+            let dot: f64 = unit[i].iter().zip(unit[j].iter()).map(|(a, b)| a * b).sum();
+            sum += dot;
+            pairs += 1;
+        }
+    }
+    if pairs == 0 {
+        0.0
+    } else if let Ok(p) = u32::try_from(pairs) {
+        sum / f64::from(p)
+    } else {
+        0.0
+    }
+}
+
+trait AddEpsSqrt {
+    fn add_eps_sqrt(self) -> f64;
+}
+impl AddEpsSqrt for f64 {
+    fn add_eps_sqrt(self) -> f64 {
+        (self + COSINE_NORM_EPS).sqrt()
+    }
+}
+
+/// Compute exact online `f64` Welford `(mean, inv_std)` over all unique unlabeled Format-2
+/// readings stored under `(root, coder)` (strictly deterministic sorted traversal).
+pub fn compute_store_whitening(root: &Path, coder: [u8; 32]) -> Result<CorpusWhitening, String> {
+    let store = Store::open(root, coder)?;
+    let mut mean = [0.0f64; HIDDEN];
+    let mut m2 = [0.0f64; HIDDEN];
+    let mut count: u64 = 0;
+    let mut sample: Vec<[f64; HIDDEN]> = Vec::with_capacity(WHITEN_COSINE_SAMPLE);
+    store.for_each_reading(|reading| {
+        let pooled = reading.pooled_vector();
+        count = count.checked_add(1).ok_or("reading count overflow")?;
+        let n_f = f64::from(u32::try_from(count.min(u64::from(u32::MAX))).map_err(|_| "count")?);
+        let mut v64 = [0.0f64; HIDDEN];
+        for d in 0..HIDDEN {
+            let x = f64::from(pooled[d]);
+            v64[d] = x;
+            let delta = x - mean[d];
+            mean[d] += delta / n_f;
+            let delta2 = x - mean[d];
+            m2[d] += delta * delta2;
+        }
+        if sample.len() < WHITEN_COSINE_SAMPLE {
+            sample.push(v64);
+        }
+        Ok(())
+    })?;
+    if count == 0 {
+        return Err(format!(
+            "no Format-2 readings found in store {} for coder {}",
+            root.display(),
+            hex(&coder)
+        ));
+    }
+    let denom = if count > 1 {
+        f64::from(u32::try_from((count - 1).min(u64::from(u32::MAX))).map_err(|_| "count")?)
+    } else {
+        1.0
+    };
+    let mut mean_f32 = Vec::with_capacity(HIDDEN);
+    let mut inv_std_f32 = Vec::with_capacity(HIDDEN);
+    let mut inv_std_f64 = [0.0f64; HIDDEN];
+    for d in 0..HIDDEN {
+        let var = (m2[d] / denom).max(0.0);
+        let inv = (var + CORPUS_WHITEN_VAR_EPS)
+            .sqrt()
+            .recip()
+            .min(CORPUS_WHITEN_MAX_INV_STD);
+        inv_std_f64[d] = inv;
+        mean_f32.push(mean[d].elem::<f32>());
+        inv_std_f32.push(inv.elem::<f32>());
+    }
+    let raw_cos = mean_pairwise_cosine(&sample);
+    let whitened_sample: Vec<[f64; HIDDEN]> = sample
+        .iter()
+        .map(|v| {
+            let mut out = [0.0f64; HIDDEN];
+            for d in 0..HIDDEN {
+                out[d] = (v[d] - mean[d]) * inv_std_f64[d];
+            }
+            out
+        })
+        .collect();
+    let whitened_cos = mean_pairwise_cosine(&whitened_sample);
+    Ok(CorpusWhitening {
+        mean: mean_f32,
+        inv_std: inv_std_f32,
+        readings: count,
+        sample_size: sample.len(),
+        raw_mean_pairwise_cosine: raw_cos,
+        whitened_mean_pairwise_cosine: whitened_cos,
+    })
 }
 
 /// Exact associative global-softmax pooling across any unordered set of passages.
@@ -124,6 +261,70 @@ impl Store {
 
     pub fn coder(&self) -> &[u8; 32] {
         &self.coder
+    }
+
+    /// Deterministically traverse and verify every stored Format-2 reading in this store
+    /// (sorted by hex token digest, skipping staging temp files beginning with `.`).
+    pub fn for_each_reading(
+        &self,
+        mut visit: impl FnMut(&PooledReading) -> Result<(), String>,
+    ) -> Result<u64, String> {
+        let mut shards: Vec<(String, PathBuf)> = Vec::new();
+        for entry in
+            std::fs::read_dir(&self.dir).map_err(|e| format!("readings {}: {e}", self.dir.display()))?
+        {
+            let entry = entry.map_err(|e| format!("readings {}: {e}", self.dir.display()))?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.len() == 2 {
+                shards.push((name, path));
+            }
+        }
+        shards.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut count: u64 = 0;
+        for (prefix, shard_dir) in shards {
+            let mut files: Vec<(String, PathBuf)> = Vec::new();
+            for entry in std::fs::read_dir(&shard_dir)
+                .map_err(|e| format!("readings {}: {e}", shard_dir.display()))?
+            {
+                let entry =
+                    entry.map_err(|e| format!("readings {}: {e}", shard_dir.display()))?;
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if name.as_bytes().first() == Some(&b'.') || name.len() != 62 {
+                    continue;
+                }
+                files.push((name, path));
+            }
+            files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for (suffix, path) in files {
+                let full_hex = format!("{prefix}{suffix}");
+                let digest = exact::schema::Digest::from_lower_hex(full_hex.as_bytes())
+                    .ok_or_else(|| format!("reading {}: non-hex filename", path.display()))?;
+                let tokens: [u8; 32] = digest
+                    .bytes()
+                    .try_into()
+                    .map_err(|_| "token digest length".to_owned())?;
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| format!("reading {}: {e}", path.display()))?;
+                let parsed = self
+                    .parse(&tokens, &bytes)
+                    .map_err(|fault| format!("reading {}: {fault}", path.display()))?;
+                visit(&parsed)?;
+                count = count.checked_add(1).ok_or("reading count overflow")?;
+            }
+        }
+        Ok(count)
     }
 
     fn path(&self, tokens: &[u8; 32]) -> PathBuf {

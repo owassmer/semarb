@@ -92,6 +92,9 @@ pub enum Reference {
     /// Mean change in the bid or ask given the specified fill outcome, in ticks
     /// of that side's initial quote, and the number of labels behind it.
     Price { steps: f64, labels: u64 },
+    /// Empirical 4-cell `(whole, paid)` joint probabilities from the count table at issue,
+    /// in `CELLS` order (`[(T,T), (T,F), (F,T), (F,F)]`), together with determinations behind them.
+    Joint { probs: [f32; 4], determinations: u64 },
 }
 impl Reference {
     fn check(self, target: &Target) -> Result<(), String> {
@@ -135,6 +138,23 @@ impl Reference {
                 }
                 if !steps.is_finite() || labels == 0 {
                     return Err("invalid reference price change or count".into());
+                }
+            }
+            Self::Joint { probs, determinations } => {
+                let Target::Native { domain, .. } = target else {
+                    return Err("a joint reference on a non-native target".into());
+                };
+                // classified(wire_fact): 4-cell (whole, paid) order-payoff domain has 4 joint outcomes
+                const JOINT_CELLS: usize = 4;
+                // classified(measured_machine): binary32 normalization tolerance across 4 simplex entries
+                const SIMPLEX_TOL: f32 = 1e-4;
+                let sum: f32 = probs.iter().sum();
+                if domain.outcomes.len() != JOINT_CELLS
+                    || determinations == 0
+                    || probs.iter().any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
+                    || (sum - 1.0).abs() > SIMPLEX_TOL
+                {
+                    return Err("invalid 4-cell joint reference".into());
                 }
             }
         }
@@ -247,6 +267,11 @@ fn put_reference(out: &mut Vec<u8>, table: Option<Reference>) {
             out.push(3);
             out.extend_from_slice(&steps.to_le_bytes());
             put_u64(out, labels);
+        }
+        Some(Reference::Joint { probs, determinations }) => {
+            out.push(4);
+            put_floats(out, &probs);
+            put_u64(out, determinations);
         }
     }
 }
@@ -494,6 +519,10 @@ impl<'a> Cursor<'a> {
             3 => Ok(Some(Reference::Price {
                 steps: f64::from_le_bytes(self.array()?),
                 labels: self.u64()?,
+            })),
+            4 => Ok(Some(Reference::Joint {
+                probs: self.floats::<4>()?,
+                determinations: self.u64()?,
             })),
             other => Err(format!("{other} where a table reference stands")),
         }
@@ -1669,6 +1698,37 @@ impl Reader {
     /// Where one segment ends in the recording.
     pub fn boundary(&self, segment: u64) -> Result<&Boundary, String> {
         self.stated(segment).map(|s| &s.end)
+    }
+    /// Number of physical rows in `segment`.
+    pub fn segment_rows(&self, segment: u64) -> Result<u64, String> {
+        self.stated(segment).map(|s| s.rows)
+    }
+    /// Inspect the tape identity and earliest observation wall-clock timestamp across the set
+    /// (for strict cross-tape chronological transition validation in multi-tape `fit`).
+    pub fn tape_and_min_wall_ns(&self, segment_count: u64) -> Result<Option<([u8; 32], u64)>, String> {
+        let mut tape: Option<[u8; 32]> = None;
+        let mut min_wall: Option<u64> = None;
+        for seg in 0..segment_count.min(self.extent.segments) {
+            for row in self.segment(seg)? {
+                if let Some(obs_tape) = row.example.target.tape() {
+                    match tape {
+                        None => tape = Some(obs_tape),
+                        Some(prev) if prev == obs_tape => {}
+                        Some(_) => return Err("example set mixes observations from distinct tapes".into()),
+                    }
+                }
+                if let Some(wall) = row.example.target.observation_wall_ns() {
+                    min_wall = Some(match min_wall {
+                        Some(prev) => prev.min(wall),
+                        None => wall,
+                    });
+                }
+            }
+        }
+        match (tape, min_wall) {
+            (Some(t), Some(w)) => Ok(Some((t, w))),
+            (None, None) | (Some(_), None) | (None, Some(_)) => Ok(None),
+        }
     }
     /// Two recordings can reach the same receipt number. Match the publisher's
     /// chain there. Between sealed boundaries the only checkpoint the writer

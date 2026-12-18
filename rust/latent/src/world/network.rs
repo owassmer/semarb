@@ -360,22 +360,27 @@ fn pool_unique_triples(
     let (mut maxima, mut sums, mut weighted) = (Vec::new(), Vec::new(), Vec::new());
     let mut made = 0;
     let mut take = |pool: &Linear, batch: reading::governance::Padded, of: &[usize]| {
-        let [rows, padded, _] = batch.states.dims();
+        let states = if batch.states.dtype() != burn::tensor::DType::F32 {
+            batch.states.cast(reading::governance::FloatDType::F32)
+        } else {
+            batch.states
+        };
+        let [rows, padded, _] = states.dims();
         let mut unread = vec![0f32; rows * padded];
         for (row, (window, len)) in batch.rows.iter().enumerate() {
             unread[row * padded + len..(row + 1) * padded].fill(f32::NEG_INFINITY);
             place[of[*window]] = Some(made + row);
         }
         made += rows;
-        let on = batch.states.device();
+        let on = states.device();
         let unread = Tensor::<3>::from_data(TensorData::new(unread, [rows, padded, 1]), &on);
-        let logits = pool.forward(batch.states.clone()) + unread;
+        let logits = pool.forward(states.clone()) + unread;
         let largest = logits.clone().max_dim(1);
         let weights = (logits - largest.clone()).exp();
         [
             largest.reshape([rows, 1]),
             weights.clone().sum_dim(1).reshape([rows, 1]),
-            (weights * batch.states).sum_dim(1).reshape([rows, HIDDEN]),
+            (weights * states).sum_dim(1).reshape([rows, HIDDEN]),
         ]
     };
     let (taught, forward): (Vec<usize>, Vec<usize>) = (0..windows.len())
@@ -1133,6 +1138,58 @@ impl World {
         self.reading_inv_std =
             Param::from_tensor(Tensor::from_data(TensorData::new(inv_std, [HIDDEN]), &d));
         Ok(())
+    }
+
+    /// Cast the frozen/inference `Reader` encoder to `dtype` (`F32` or `F16`) while keeping
+    /// pooling, whitening, Transformer, survival, and Adam heads in `F32`.
+    pub fn set_reader_dtype(&mut self, dtype: reading::governance::FloatDType) {
+        self.reader = self.reader.clone().at(dtype);
+    }
+
+    /// Apply Loshchilov & Hutter decoupled weight decay (`theta *= factor`) strictly to trainable
+    /// 2D weight matrices (`D == 2`), never decaying 1D biases, LayerNorm scales, whitening moments,
+    /// RTRL decay rates, tail_df, orthonormal `recall_base`, embedding/bias tables, or fixed
+    /// randomized ensemble priors (and never decaying `reader` when `decay_reader == false`).
+    pub fn apply_decoupled_weight_decay(&mut self, factor: f32, decay_reader: bool) {
+        use burn::module::{ModuleMapper, ModuleVisitor, ParamId};
+        struct CollectIds(BTreeSet<ParamId>);
+        impl ModuleVisitor for CollectIds {
+            fn visit_float<const D: usize>(&mut self, p: &Param<Tensor<D>>) {
+                self.0.insert(p.id);
+            }
+        }
+        let mut skip = BTreeSet::new();
+        skip.insert(self.recall_base.id);
+        skip.insert(self.neighbor_kind.id);
+        skip.insert(self.null_neighbor.id);
+        skip.insert(self.cross.edge_bias.id);
+        for head in &self.ensemble_scalar {
+            skip.insert(head.prior.id);
+        }
+        for head in &self.ensemble_joint {
+            skip.insert(head.prior.id);
+        }
+        if !decay_reader {
+            let mut reader_ids = CollectIds(BTreeSet::new());
+            self.reader.visit(&mut reader_ids);
+            skip.extend(reader_ids.0);
+        }
+        struct DecayMatrices {
+            factor: f32,
+            skip: BTreeSet<ParamId>,
+        }
+        impl ModuleMapper for DecayMatrices {
+            fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+                if D == 2 && !self.skip.contains(&param.id) {
+                    let f = self.factor;
+                    param.map(|t| t.mul_scalar(f))
+                } else {
+                    param
+                }
+            }
+        }
+        let mut mapper = DecayMatrices { factor, skip };
+        *self = self.clone().map(&mut mapper);
     }
 
     /// Differentiable in-checkpoint whitening + L2 normalization (`[n, HIDDEN] -> [n, HIDDEN]`),
@@ -2100,6 +2157,177 @@ impl World {
         }
         let base_logits = Tensor::cat(base_cols, 1); // [1, m]
         Ok((base_logits + psi, joint_hidden.detach()))
+    }
+
+    /// Whether a `Native` domain is a fixed-shape 4-cell `(whole, paid)` order-payoff domain
+    /// eligible for the vectorized batched `scores_and_hidden_4cell_batch` fast path.
+    pub(super) fn is_batchable_4cell_order_payoff(domain: &Native) -> bool {
+        // classified(wire_fact): 4-cell (whole, paid) order-payoff domain has 1 scope claim and 4 outcomes
+        const FOUR_CELLS: usize = 4;
+        if domain.scope.len() != 1 || domain.outcomes.len() != FOUR_CELLS {
+            return false;
+        }
+        let mut first_key: Option<(&Intervention, u64)> = None;
+        for row in &domain.outcomes {
+            if row.len() != 1 {
+                return false;
+            }
+            let Some(MarginalAnchor::OrderPayoff {
+                intervention,
+                horizon_ns,
+                ..
+            }) = &row[0].marginal
+            else {
+                return false;
+            };
+            match first_key {
+                None => first_key = Some((intervention, *horizon_ns)),
+                Some((i0, h0)) if i0 == intervention && h0 == *horizon_ns => {}
+                Some(_) => return false,
+            }
+        }
+        first_key.is_some()
+    }
+
+    /// Vectorized batched forward pass for `K` 4-cell `(whole, paid)` order-payoff `Native` domains
+    /// (`z_batch: [K, width]`), computing the exact same unified decomposition as `scores_and_hidden`
+    /// in a single GPU batch (`20-50x` fewer CUDA kernel launches).
+    /// Returns `(logits [K, 4], joint_hidden_detached [K, 4, width])`.
+    pub(super) fn scores_and_hidden_4cell_batch(
+        &self,
+        domains: &[&Native],
+        z_batch: Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<3>), String> {
+        // classified(wire_fact): 4-cell (whole, paid) joint order-payoff domain width
+        const FOUR_CELLS: usize = 4;
+        let k = domains.len();
+        if k == 0 {
+            return Err("empty 4-cell batch".into());
+        }
+        let d = self.device();
+        let width = z_batch.dims()[1];
+        let z_raw = z_batch.clone();
+        let z_ctx = self.blocks[0]
+            .forward(z_batch.reshape([k, 1, width]))
+            .reshape([k, 1, width]);
+
+        let mut flat_awards: Vec<&Award> = Vec::with_capacity(k * FOUR_CELLS);
+        let mut settle_queries: Vec<Query> = Vec::with_capacity(k);
+        let mut fill_queries: Vec<Query> = Vec::with_capacity(k);
+        let mut paid_mask = Vec::with_capacity(k * FOUR_CELLS);
+        let mut whole_mask = Vec::with_capacity(k * FOUR_CELLS);
+
+        for domain in domains {
+            domain.cut()?;
+            let obs = Arc::clone(&domain.scope[0]);
+            settle_queries.push(Query {
+                observation: Arc::clone(&obs),
+                measure: Measure::Settlement,
+                horizon_ns: 0,
+                action: None,
+            });
+            let mut fill_pushed = false;
+            for row in &domain.outcomes {
+                let award = &row[0];
+                flat_awards.push(award);
+                let Some(MarginalAnchor::OrderPayoff {
+                    intervention,
+                    horizon_ns,
+                    whole,
+                    paid,
+                }) = &award.marginal
+                else {
+                    return Err("non-order-payoff award in 4-cell batch".into());
+                };
+                if !fill_pushed {
+                    fill_queries.push(Query {
+                        observation: Arc::clone(&obs),
+                        measure: Measure::Fill,
+                        horizon_ns: *horizon_ns,
+                        action: Some(intervention.clone()),
+                    });
+                    fill_pushed = true;
+                }
+                paid_mask.push(f32::from(*paid));
+                whole_mask.push(f32::from(*whole));
+            }
+        }
+
+        let award_emb = self.awards(&flat_awards).reshape([k, FOUR_CELLS, width]);
+        let z_rep = z_ctx.repeat_dim(1, FOUR_CELLS);
+        let bound = Tensor::cat(vec![z_rep, award_emb], 2).reshape([k * FOUR_CELLS, 2 * width]);
+        let rows = self.member.forward(bound).tanh();
+        let joint_hidden_flat = gelu(self.joint.forward(rows));
+        let psi = self
+            .energy
+            .forward(joint_hidden_flat.clone())
+            .reshape([k, FOUR_CELLS]);
+
+        let settle_refs: Vec<&Query> = settle_queries.iter().collect();
+        let settle_heads = self.forward_heads(&settle_refs, z_raw.clone())?;
+        let settle_odds = settle_heads.scalar.narrow(1, 2, 1); // [k, 1]
+
+        let fill_refs: Vec<&Query> = fill_queries.iter().collect();
+        let fill_heads = self.forward_heads(&fill_refs, z_raw)?;
+        let horizons_s: Vec<f32> = fill_queries
+            .iter()
+            .map(|q| survival::ns_to_s_f32(q.horizon_ns))
+            .collect();
+        let t_s = Tensor::<2>::from_data(TensorData::new(horizons_s, [k, 1]), &d);
+        let surv = survival::evaluate(&fill_heads.survival_raw, &fill_heads.survival_anchors, t_s);
+        let fill_pw = surv.p_whole; // [k, 1]
+
+        let lp_paid_t = softplus(settle_odds.clone().neg()).neg();
+        let lp_paid_f = softplus(settle_odds).neg();
+        let lp_whole_t = fill_pw.clone().clamp_min(JOINT_PROB_EPS).log();
+        let lp_whole_f = fill_pw
+            .neg()
+            .add_scalar(1.0)
+            .clamp_min(JOINT_PROB_EPS)
+            .log();
+
+        let p_mask = Tensor::<2>::from_data(TensorData::new(paid_mask, [k, FOUR_CELLS]), &d);
+        let w_mask = Tensor::<2>::from_data(TensorData::new(whole_mask, [k, FOUR_CELLS]), &d);
+        let base_settle = lp_paid_t.repeat_dim(1, FOUR_CELLS) * p_mask.clone()
+            + lp_paid_f.repeat_dim(1, FOUR_CELLS) * p_mask.neg().add_scalar(1.0);
+        let base_fill = lp_whole_t.repeat_dim(1, FOUR_CELLS) * w_mask.clone()
+            + lp_whole_f.repeat_dim(1, FOUR_CELLS) * w_mask.neg().add_scalar(1.0);
+        let base_logits = base_settle + base_fill;
+        Ok((
+            base_logits + psi,
+            joint_hidden_flat.detach().reshape([k, FOUR_CELLS, width]),
+        ))
+    }
+
+    /// Batched evaluation of the `M = 5` randomized-prior joint ensemble heads over `[K, 4]`
+    /// domains (`base_detached: [K, 4]`, `joint_hidden_detached: [K, 4, width]`).
+    pub(super) fn joint_ensemble_batch_logits(
+        &self,
+        base_detached: &Tensor<2>,
+        joint_hidden_detached: &Tensor<3>,
+    ) -> Vec<Tensor<2>> {
+        let [k, m, width] = joint_hidden_detached.dims();
+        let flat = joint_hidden_detached.clone().reshape([k * m, width]);
+        self.ensemble_joint
+            .iter()
+            .map(|head| {
+                let res = head.forward(flat.clone()).reshape([k, m]);
+                base_detached.clone() + res
+            })
+            .collect()
+    }
+
+    /// Independent-marginal (`psi_theta = 0`) ablation logits `[1, m]` for a `Native` domain,
+    /// isolating the exact log-loss / Brier contribution of the adverse-selection interaction term.
+    pub(super) fn scores_marginal_only(
+        &self,
+        domain: &Native,
+        z: Tensor<2>,
+    ) -> Result<Tensor<2>, String> {
+        domain.cut()?;
+        let (full_scores, joint_hidden) = self.scores_and_hidden(domain, z)?;
+        let psi = self.energy.forward(joint_hidden).transpose();
+        Ok(full_scores - psi)
     }
 
     /// Evaluate the `M = 5` randomized-prior joint ensemble heads on `(base_scores, joint_hidden_detached)`

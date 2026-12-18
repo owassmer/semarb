@@ -5,8 +5,9 @@ use super::{
     score::{label, Filled, Outcome, Report},
     Options,
 };
-use intake::bus::{Receipt, Replica};
-use latent::world::{Basis, Intervention};
+use super::stream::StepSource;
+use intake::bus::Receipt;
+use latent::world::{Basis, FloatDType, Intervention};
 #[path = "actions.rs"]
 mod actions;
 #[path = "origin.rs"]
@@ -36,7 +37,6 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
-use tape::store::TapeReader;
 use view::{scoped_key, Event, Key, Transition};
 
 // Label arrival and read origin are distinct. The latter fixes all features,
@@ -559,6 +559,9 @@ impl Run {
                     json!({"fraction":fraction,"labels":labels,"filled":filled,"whole":whole})
                 }
                 Reference::Price { steps, labels } => json!({"steps":steps,"labels":labels}),
+                Reference::Joint { probs, determinations } => {
+                    json!({"joint":probs,"determinations":determinations})
+                }
             });
             let body = json!({"mean":p.mean,"deviation":p.deviation,"df":p.df,"fill":p.fill,"market":query.anchors(),"table":table,"horizon_ns":query.horizon_ns,"action":order,"action_id":id,"conditional_fraction":conditional});
             // This is a spool, never a receipt. Only a sequencer acknowledgment
@@ -700,17 +703,22 @@ impl Run {
     /// Fold the transition's events into System One, then every lesson it taught that may train
     /// by this cut: queued while it is inside the training prefix, scored prospectively by the
     /// trained reader after it.
-    fn fold_system_one(&mut self, view: &view::View, t: &Transition) -> Result<(), String> {
+    fn fold_system_one(&mut self, view: &view::View, t: &Transition, emit: bool) -> Result<(), String> {
         let Some(one) = &mut self.one else {
             return Ok(());
         };
         let started = std::time::Instant::now();
         one.apply_transition(view, t.events())?;
         for (claim, lesson) in one.take_scoped_lessons() {
-            let usable = lesson_usable(&lesson)?;
-            self.waiting.push((usable, claim, Arc::new(lesson)));
+            if emit {
+                let usable = lesson_usable(&lesson)?;
+                self.waiting.push((usable, claim, Arc::new(lesson)));
+            }
         }
         self.report.system_one_ns += started.elapsed().as_nanos();
+        if !emit {
+            return Ok(());
+        }
         let cut = t.cut;
         let mut ready = Vec::new();
         self.waiting.retain(|(usable, claim, lesson)| {
@@ -1055,7 +1063,7 @@ impl Run {
     /// Draw this transition's observations at each horizon's due tick: each drawn book's
     /// counterfactual orders, issued by the panel at the drawn horizon and chance, and Z*'s own reads
     /// of the drawn observation.
-    fn sample(&mut self, folded: &view::Folded, t: &Transition) -> Result<(), String> {
+    fn sample(&mut self, folded: &view::Folded, t: &Transition, emit: bool) -> Result<(), String> {
         let started = std::time::Instant::now();
         let panel = &mut self.panel;
         let draws = match &mut self.sampler {
@@ -1066,6 +1074,9 @@ impl Run {
             None => return Ok(()),
         };
         self.report.sample_ns += started.elapsed().as_nanos();
+        if !emit {
+            return Ok(());
+        }
         for draw in draws {
             let started = std::time::Instant::now();
             let issued = self.panel.request(
@@ -1155,6 +1166,7 @@ impl Run {
         t: &Transition,
         origin: Option<&str>,
         stream: Option<u64>,
+        emit: bool,
     ) -> Result<(), String> {
         let view = &folded.view;
         let started = std::time::Instant::now();
@@ -1163,18 +1175,31 @@ impl Run {
         self.history.advance(folded, t)?;
         self.report.history_ns += started.elapsed().as_nanos();
         self.revise(view, t)?;
-        self.actions(folded, t)?;
+        if emit {
+            self.actions(folded, t)?;
+        }
         let mut books = BTreeMap::new();
         let mut fixes = BTreeMap::new();
         let mut prints = BTreeMap::new();
         self.retire(t)?;
-        self.fold_system_one(view, t)?;
+        self.fold_system_one(view, t, emit)?;
         if let Some(origin) = origin {
             for e in t.events() {
                 if let Event::ListingDeclared { listing, .. } = e {
                     self.declared_by.insert(scoped_key(listing.id()), origin.to_owned());
                 }
             }
+        }
+        if !emit {
+            // Warmup phase before `--from-cut` / `--start-wall-ns`: maintain `View`, `History`,
+            // `SystemOne`, `grids`, and `declared_by` without emitting pre-window observations.
+            for e in t.events() {
+                if let Event::TradePrint { listing, price, .. } = e {
+                    let observed = value(price)?;
+                    self.history.record_print_scale(listing, observed);
+                }
+            }
+            return Ok(());
         }
         self.joint_rows(folded, t)?;
         for e in t.events() {
@@ -1414,22 +1439,19 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
         prior_sha256: prior_digest,
         ..Report::default()
     };
-    // The tape is read as its published steps, from a store of it whose records this build reads
-    // (`intake::ops::Steps`): one decode, made by the process that held the bytes, for every
-    // reader of history. A tape with none is refused, with why each store it holds was passed over.
-    let found = intake::ops::Steps::open(&options.tape).map_err(|e| e.to_string())?;
-    let Some(mut steps) = found.steps else {
-        let passed: Vec<String> = found
-            .passed
-            .iter()
-            .map(|(dir, why)| format!("{}: {why}", dir.display()))
-            .collect();
-        return Err(format!(
-            "{} has no ops store whose records this build reads ({}); write one at this build with ops_archive",
-            options.tape.display(),
-            passed.join("; ")
-        ));
-    };
+    // Open the tape either from an existing compatible ops store (using `ops::resume_at` when
+    // `--from-cut` matches a store checkpoint) OR directly via predecoded `TapeReader` streaming
+    // (zero 500 GB duplicate ops copy on disk, bit-identical publisher chain).
+    let mut opened = StepSource::open(
+        &options.tape,
+        options.blobs.as_deref(),
+        options.source,
+        options.from_cut,
+    )?;
+    eprintln!(
+        "zstar-state: stream mode={} start_cut={}",
+        opened.mode_label, opened.start_cut
+    );
     let mut support = None;
     let resume = if options.through.is_some() || options.rows.is_some() {
         options.resume.as_ref()
@@ -1439,34 +1461,48 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
     let mut resumed = None;
     let mut model = if let Some(checkpoint) = resume {
         let (trainer, digest) = Trainer::resume(&options.reader, device.clone(), checkpoint)?;
-        let c = trainer.lineage().through.ok_or("checkpoint without cut")?;
-        if options.end.is_some_and(|end| c >= end) || options.through.is_some_and(|t| t <= c) {
-            return Err("checkpoint is not before requested cut".into());
-        }
-        if trainer.lineage().prior != prior_digest {
-            return Err("checkpoint prior archive differs from requested --prior".into());
-        }
-        resumed = Some(digest);
-        if options.through.is_none() && options.rows.is_none() {
-            report.checkpoint_sha256 = Some(digest);
-            report.trained_through = Some(c);
-            report.prefix_sha256 = Some(trainer.lineage().prefix);
-            report.steps = trainer.lineage().steps;
-        }
-        if options.rows.is_some() {
-            let checked = origin::Support::read(steps.dir(), trainer.lineage(), options.end)?;
-            options.end = Some(checked.through);
-            report.recoded_after_withdrawal_at = checked.revised_at;
-            support = Some(checked);
-        }
-        if report.recoded_after_withdrawal_at.is_some()
-            || refit.as_ref().is_some_and(|changes| changes.inherited(c))
-        {
-            resumed = None;
-            let mut fresh = Trainer::new(&options.reader, device, trainer.lineage().architecture)?;
-            fresh.set_prior(prior_digest);
-            fresh
+        if let Some(c) = trainer.lineage().through {
+            if options.end.is_some_and(|end| c >= end)
+                || options.through.is_some_and(|t| t <= c)
+            {
+                return Err("checkpoint is not before requested cut".into());
+            }
+            if trainer.lineage().prior != prior_digest {
+                return Err("checkpoint prior archive differs from requested --prior".into());
+            }
+            resumed = Some(digest);
+            if options.through.is_none() && options.rows.is_none() {
+                report.checkpoint_sha256 = Some(digest);
+                report.trained_through = Some(c);
+                report.prefix_sha256 = Some(trainer.lineage().prefix);
+                report.steps = trainer.lineage().steps;
+            }
+            if options.rows.is_some() {
+                if let Some(ops_dir) = &opened.ops_dir {
+                    let checked = origin::Support::read(ops_dir, trainer.lineage(), options.end)?;
+                    options.end = Some(checked.through);
+                    report.recoded_after_withdrawal_at = checked.revised_at;
+                    support = Some(checked);
+                }
+            }
+            if report.recoded_after_withdrawal_at.is_some()
+                || refit.as_ref().is_some_and(|changes| changes.inherited(c))
+            {
+                resumed = None;
+                let mut fresh =
+                    Trainer::new(&options.reader, device, trainer.lineage().architecture)?;
+                fresh.set_prior(prior_digest);
+                fresh
+            } else {
+                trainer
+            }
         } else {
+            // Step-0 untrained whitened checkpoint (`steps == 0, through == None`): 100% causal
+            // on every tape with zero prior label dependency.
+            if trainer.lineage().prior != prior_digest {
+                return Err("checkpoint prior archive differs from requested --prior".into());
+            }
+            resumed = Some(digest);
             trainer
         }
     } else {
@@ -1474,6 +1510,9 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
         trainer.set_prior(prior_digest);
         trainer
     };
+    if options.reader_dtype != FloatDType::F32 {
+        model.set_reader_dtype(options.reader_dtype)?;
+    }
     if let Some(root) = &options.readings {
         model.keep_readings(root);
     }
@@ -1525,10 +1564,7 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
     } else {
         Engine::Direct(Box::new(model))
     };
-    let blobs = TapeReader::open(&options.tape)
-        .map_err(|e| e.to_string())?
-        .blob_store();
-    let mut replica = Replica::new(Some(blobs.clone()));
+    let blobs = opened.blobs;
     // The governing bodies the view retains by digest are read from this tape's blob store.
     let bodies = desk::tape_bodies(blobs.clone());
     // Venue terms are themselves recorded publications. Never inject the
@@ -1592,8 +1628,9 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
     }
     let one = if options.system_one {
         // Its factors become joint labels as they change, and its lessons rows, from the first
-        // transition on.
+        // transition on. Enable ended-contract eviction so 32-hour tapes stay O(|live|) in RAM.
         let mut one = SystemOne::new("system one fold")?.with_bodies(Arc::clone(&bodies));
+        one.set_evict_ended(true)?;
         if let Some(p) = &one_prior {
             one = one.with_prior(Arc::clone(p));
         }
@@ -1643,18 +1680,18 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
     };
     // The evidence a training prefix rests on, named by the publisher's chain through the last
     // step of it: the input every step stands for, as the one process that read it named it.
-    let mut prefix = [0u8; 32];
-    let mut next = 0u64;
+    let mut prefix = opened.initial_chain;
+    let mut next = opened.start_cut;
+    if opened.start_cut > 0 {
+        run.history.reset(opened.start_cut)?;
+    }
     let start = std::time::Instant::now();
     let mut first = None;
     let mut prev_cut: Option<(u64, [u8; 32])> = None;
     loop {
         let read = std::time::Instant::now();
-        let Some(applied) = steps
-            .next_applied(&mut replica)
-            .map_err(|e| e.to_string())?
-        else {
-            if let Some(why) = steps.ended() {
+        let Some(applied) = opened.source.next_applied()? else {
+            if let Some(why) = opened.source.ended_reason() {
                 return Err(format!("the tape's store stops before its end: {why}"));
             }
             match run.options.end {
@@ -1672,7 +1709,7 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
         if previous == Some(seq) && prefix != previous_prefix {
             return Err("checkpoint belongs to another evidence prefix".into());
         }
-        if seq != next {
+        if seq < next {
             return Err("noncontiguous training prefix".into());
         }
         next = seq + 1;
@@ -1713,8 +1750,14 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
         };
         run.chain = applied.chain;
         run.panel.routes_mut().observe(&applied.receipt, out)?;
-        run.transition(replica.folded(), &out.transition, origin, stream)?;
-        run.sample(replica.folded(), &out.transition)?;
+        let emit = run.options.from_cut.is_none_or(|from| seq >= from)
+            && run
+                .options
+                .start_wall_ns
+                .is_none_or(|start_ns| out.stamp.wall_ns >= start_ns);
+        let folded = opened.source.folded();
+        run.transition(folded, &out.transition, origin, stream, emit)?;
+        run.sample(folded, &out.transition, emit)?;
         prev_cut = Some((seq, prefix));
         if run.queue.len() >= run.options.batch {
             run.flush(seq)?;

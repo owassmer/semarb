@@ -19,8 +19,12 @@ mod replay;
 mod sample;
 #[path = "zstar-state/score.rs"]
 mod score;
+#[path = "zstar-state/stream.rs"]
+mod stream;
 #[path = "zstar-state/texts.rs"]
 mod texts;
+#[path = "zstar-state/whiten.rs"]
+mod whiten;
 #[cfg(test)]
 #[path = "zstar-state/tests.rs"]
 mod tests;
@@ -108,6 +112,18 @@ struct Options {
     /// joint label, and the lessons settlements teach (`--system-one false` labels each claim
     /// alone and teaches nothing, and runs at the cost of the panel and the history alone).
     system_one: bool,
+    /// Reader precision (`f32` or `f16` for fixed-reader sweeps / examples / serve).
+    reader_dtype: latent::world::FloatDType,
+    /// Input source mode (`auto`, `ops`, `whole`, `retained`, `ledger`).
+    source: stream::SourceMode,
+    /// Optional shared blob directory overriding `tape/blobs`.
+    blobs: Option<PathBuf>,
+    /// Optional starting cut for sharded example generation (warms View/History/SystemOne before
+    /// emitting draws/rows from `from_cut` onward, or fast-starts from `ops::resume_at`).
+    from_cut: Option<u64>,
+    /// Optional starting wall-clock timestamp (ns) before which draws/rows are suppressed while
+    /// View/History/SystemOne warm cleanly.
+    start_wall_ns: Option<u64>,
 }
 #[derive(Clone, Copy)]
 struct SampleOptions {
@@ -195,6 +211,32 @@ impl Options {
             );
         }
         let device = optional(&mut fields, "--device", "flex");
+        let reader_dtype = match fields.remove("--reader-dtype") {
+            Some(s) => latent::world::parse_reader_dtype(&s)?,
+            None => latent::world::FloatDType::F32,
+        };
+        if reader_dtype != latent::world::FloatDType::F32
+            && through.is_some()
+            && rates.reader > 0.0
+        {
+            return Err(
+                "--reader-dtype f16 is only supported in fixed-reader (--rate 0), examples, or serve mode"
+                    .into(),
+            );
+        }
+        let source = match fields.remove("--source") {
+            Some(s) => stream::SourceMode::parse(&s)?,
+            None => stream::SourceMode::Auto,
+        };
+        let blobs = fields.remove("--blobs").map(PathBuf::from);
+        let from_cut = match fields.remove("--from-cut") {
+            Some(s) => Some(s.parse::<u64>().map_err(|_| "invalid --from-cut")?),
+            None => None,
+        };
+        let start_wall_ns = match fields.remove("--start-wall-ns") {
+            Some(s) => Some(s.parse::<u64>().map_err(|_| "invalid --start-wall-ns")?),
+            None => None,
+        };
         let system_one = match optional(&mut fields, "--system-one", "true").as_str() {
             "true" => true,
             "false" => false,
@@ -237,6 +279,11 @@ impl Options {
             sample,
             readings,
             system_one,
+            reader_dtype,
+            source,
+            blobs,
+            from_cut,
+            start_wall_ns,
         };
         options.architecture = parse_architecture(
             &mut fields,
@@ -300,14 +347,30 @@ fn parse_rates(fields: &mut BTreeMap<String, String>) -> Result<latent::world::R
     let warmup: u64 = number("--warmup", "256")
         .parse()
         .map_err(|_| "invalid --warmup")?;
+    let weight_decay: f64 = number("--weight-decay", "0.0001")
+        .parse()
+        .map_err(|_| "invalid --weight-decay")?;
     let clip = match fields.remove("--clip") {
         Some(clip) => Some(clip.parse::<f32>().map_err(|_| "invalid --clip")?),
+        None => None,
+    };
+    let min_heads: f64 = match fields.remove("--min-head-rate") {
+        Some(v) => v.parse().map_err(|_| "invalid --min-head-rate")?,
+        None => heads,
+    };
+    let total_steps = match fields.remove("--total-steps") {
+        Some(v) => Some(v.parse::<u64>().map_err(|_| "invalid --total-steps")?),
         None => None,
     };
     if reader < 0.
         || !reader.is_finite()
         || heads <= 0.
         || !heads.is_finite()
+        || weight_decay < 0.
+        || !weight_decay.is_finite()
+        || min_heads < 0.
+        || !min_heads.is_finite()
+        || min_heads > heads
         || clip.is_some_and(|c| c <= 0. || !c.is_finite())
     {
         return Err("invalid optimizer settings".into());
@@ -317,6 +380,9 @@ fn parse_rates(fields: &mut BTreeMap<String, String>) -> Result<latent::world::R
         heads,
         warmup,
         clip,
+        weight_decay,
+        min_heads,
+        total_steps,
     })
 }
 /// Declarative `SeriesDescriptor` table populated directly from `intake::series_meanings()`
@@ -352,6 +418,9 @@ fn execute() -> Result<(), String> {
         }
         if cmd == "texts" {
             return texts::TextsOptions::parse(rest.iter().cloned()).and_then(texts::run);
+        }
+        if cmd == "whiten" {
+            return whiten::WhitenOptions::parse(rest.iter().cloned()).and_then(whiten::run);
         }
     }
     if let [cmd, tape, through] = words.as_slice() {

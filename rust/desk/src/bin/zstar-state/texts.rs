@@ -15,16 +15,25 @@
 //! The recordings are read from their ops stores' ledger streams, where declarations are: the
 //! market stream, every book change, is not read. `--through` stops each at a receipt, the last
 //! the passes it reads ahead of reach.
+use super::stream::{open_tape_reader, SourceMode};
 use exact::schema::{Digest, ParamValue, SourceVersion};
-use intake::ops::{LedgerReader, Steps};
-use latent::world::{device, inline_tokens, Architecture, Kept, Processor, Text, Trainer};
+use intake::{
+    ops::{LedgerReader, Steps},
+    predecode::{Pending, Pool},
+    Fold,
+};
+use latent::world::{
+    device, inline_tokens, parse_reader_dtype, Architecture, FloatDType, Kept, Processor, Text,
+    Trainer,
+};
 use sha2::{Digest as _, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::Instant,
 };
+use tape::record::Envelope;
 use view::{Event, Op};
 
 // classified(measured_machine): passages held in memory between reads of a sweep
@@ -39,6 +48,9 @@ pub(super) struct TextsOptions {
     pub readings: PathBuf,
     pub report: PathBuf,
     pub device: String,
+    pub reader_dtype: FloatDType,
+    pub source: SourceMode,
+    pub blobs: Option<PathBuf>,
     pub architecture: Architecture,
 }
 impl TextsOptions {
@@ -71,6 +83,15 @@ impl TextsOptions {
             Some(cut) => Some(cut.parse().map_err(|_| "invalid --through")?),
             None => None,
         };
+        let reader_dtype = match fields.remove("--reader-dtype") {
+            Some(s) => parse_reader_dtype(&s)?,
+            None => FloatDType::F32,
+        };
+        let source = match fields.remove("--source") {
+            Some(s) => SourceMode::parse(&s)?,
+            None => SourceMode::Auto,
+        };
+        let blobs = fields.remove("--blobs").map(PathBuf::from);
         let architecture = super::parse_architecture(&mut fields, false)?;
         if !fields.is_empty() {
             return Err(format!("unknown arguments: {:?}", fields.keys()));
@@ -82,6 +103,9 @@ impl TextsOptions {
             readings,
             report,
             device,
+            reader_dtype,
+            source,
+            blobs,
             architecture,
         })
     }
@@ -127,6 +151,9 @@ fn hex(bytes: &[u8]) -> String {
 pub(super) fn run(options: TextsOptions) -> Result<(), String> {
     let started = Instant::now();
     let mut trainer = Trainer::new(&options.reader, device(&options.device)?, options.architecture)?;
+    if options.reader_dtype != FloatDType::F32 {
+        trainer.set_reader_dtype(options.reader_dtype)?;
+    }
     trainer.keep_readings(&options.readings);
     let coder = trainer.learned()?.coder;
     let processor = Processor::load(&options.reader).map_err(|e| e.to_string())?;
@@ -137,6 +164,9 @@ pub(super) fn run(options: TextsOptions) -> Result<(), String> {
     let mut met: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut waiting: Vec<Text> = Vec::new();
     let keep = |waiting: &mut Vec<Text>, report: &mut Report| -> Result<(), String> {
+        if waiting.is_empty() {
+            return Ok(());
+        }
         let reading = Instant::now();
         let Kept { found, read, tokens } = coder.keep(waiting)?;
         report.found += found;
@@ -148,44 +178,80 @@ pub(super) fn run(options: TextsOptions) -> Result<(), String> {
         eprintln!("{}", serde_json::to_string(report).map_err(|e| e.to_string())?);
         Ok(())
     };
-    for tape in &options.tapes {
-        let found = Steps::open(tape).map_err(|e| e.to_string())?;
-        let Some(steps) = found.steps else {
-            let passed: Vec<String> = found
-                .passed
-                .iter()
-                .map(|(dir, why)| format!("{}: {why}", dir.display()))
-                .collect();
-            return Err(format!(
-                "{} has no ops store whose records this build reads ({})",
-                tape.display(),
-                passed.join("; ")
-            ));
-        };
-        let store = steps.dir().to_path_buf();
-        drop(steps);
-        let mut ledger = LedgerReader::open(&store).map_err(|e| e.to_string())?;
-        report.recordings.push(Read {
-            tape: tape.display().to_string(),
-            store: store.display().to_string(),
-            records: 0,
-            last_cut: None,
-            ended: None,
-            passages: 0,
-        });
-        loop {
-            let at = Instant::now();
-            let next = ledger.next_entry().map_err(|e| e.to_string())?;
-            report.ledger_ns += at.elapsed().as_nanos();
-            let Some((entry, _)) = next else { break };
-            let cut = entry.step.transition.cut;
-            if options.through.is_some_and(|through| cut > through) {
-                break;
+    // Also sweep canonical declarative texts for Subject::Reported series descriptors so upstream
+    // reported feeds (CF Benchmarks, Pyth, Deribit, etc.) enter the Format-2 cache upfront.
+    for desc in super::series_descriptors() {
+        let mut parts = Vec::new();
+        if !desc.publisher.is_empty() {
+            parts.push(format!("publisher: {}", desc.publisher));
+        }
+        if !desc.measure.is_empty() {
+            parts.push(format!("measure: {}", desc.measure));
+        }
+        for (k, v) in &desc.roles {
+            parts.push(format!("{k}: {v}"));
+        }
+        if !desc.unit.is_empty() {
+            parts.push(format!("unit: {}", desc.unit));
+        }
+        if let Some(reg) = &desc.subject_registry {
+            parts.push(format!("subject_registry: {reg}"));
+        }
+        if !parts.is_empty() {
+            let text = parts.join(" | ");
+            let bytes = text.as_bytes();
+            let key: [u8; 32] = Sha256::digest(bytes).into();
+            if met.insert(key) {
+                let at = Instant::now();
+                let tokens = inline_tokens(bytes, &processor)?;
+                report.tokenize_ns += at.elapsed().as_nanos();
+                report.passages += 1;
+                report.tokens += u64::try_from(tokens.len()).map_err(|_| "a count of tokens")?;
+                waiting.push(Text {
+                    version: SourceVersion {
+                        source: exact::name::Source::of(exact::name::Scoped::of(
+                            desc.publisher.as_bytes(),
+                            desc.measure.as_bytes(),
+                        )),
+                        digest: Digest::from_bytes(&key).ok_or("series digest")?,
+                    },
+                    key,
+                    tokens: Arc::new(tokens),
+                });
             }
-            let read = report.recordings.last_mut().ok_or("a recording being read")?;
-            read.records += 1;
-            read.last_cut = Some(cut);
-            for op in &entry.step.transition.ops {
+        }
+    }
+    for tape in &options.tapes {
+        let try_ops = matches!(options.source, SourceMode::Auto | SourceMode::Ops);
+        let ops_store = if try_ops {
+            let found = Steps::open(tape).map_err(|e| e.to_string())?;
+            if let Some(steps) = found.steps {
+                let dir = steps.dir().to_path_buf();
+                drop(steps);
+                Some(dir)
+            } else if options.source == SourceMode::Ops {
+                let passed: Vec<String> = found
+                    .passed
+                    .iter()
+                    .map(|(dir, why)| format!("{}: {why}", dir.display()))
+                    .collect();
+                return Err(format!(
+                    "{} has no ops store whose records this build reads ({})",
+                    tape.display(),
+                    passed.join("; ")
+                ));
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let collect_ops = |ops_slice: &[Op],
+                               report: &mut Report,
+                               met: &mut BTreeSet<[u8; 32]>,
+                               waiting: &mut Vec<Text>|
+         -> Result<(), String> {
+            for op in ops_slice {
                 let Op::Apply { event, .. } = op else { continue };
                 let (Event::ListingDeclared { params, .. } | Event::AgreementTerms { params, .. }) =
                     event
@@ -205,7 +271,8 @@ pub(super) fn run(options: TextsOptions) -> Result<(), String> {
                     let tokens = inline_tokens(bytes, &processor)?;
                     report.tokenize_ns += at.elapsed().as_nanos();
                     report.passages += 1;
-                    report.tokens += u64::try_from(tokens.len()).map_err(|_| "a count of tokens")?;
+                    report.tokens +=
+                        u64::try_from(tokens.len()).map_err(|_| "a count of tokens")?;
                     if let Some(read) = report.recordings.last_mut() {
                         read.passages += 1;
                     }
@@ -220,11 +287,85 @@ pub(super) fn run(options: TextsOptions) -> Result<(), String> {
                 }
             }
             if waiting.len() >= SWEEP_TEXTS {
-                keep(&mut waiting, &mut report)?;
+                keep(waiting, report)?;
             }
-        }
-        if let Some(read) = report.recordings.last_mut() {
-            read.ended = ledger.ended().map(str::to_owned);
+            Ok(())
+        };
+        if let Some(store) = ops_store {
+            let mut ledger = LedgerReader::open(&store).map_err(|e| e.to_string())?;
+            report.recordings.push(Read {
+                tape: tape.display().to_string(),
+                store: store.display().to_string(),
+                records: 0,
+                last_cut: None,
+                ended: None,
+                passages: 0,
+            });
+            loop {
+                let at = Instant::now();
+                let next = ledger.next_entry().map_err(|e| e.to_string())?;
+                report.ledger_ns += at.elapsed().as_nanos();
+                let Some((entry, _)) = next else { break };
+                let cut = entry.step.transition.cut;
+                if options.through.is_some_and(|through| cut > through) {
+                    break;
+                }
+                let read = report.recordings.last_mut().ok_or("a recording being read")?;
+                read.records += 1;
+                read.last_cut = Some(cut);
+                collect_ops(&entry.step.transition.ops, &mut report, &mut met, &mut waiting)?;
+            }
+            if let Some(read) = report.recordings.last_mut() {
+                read.ended = ledger.ended().map(str::to_owned);
+            }
+        } else {
+            // Direct predecoded TapeReader ledger-only sweep: skips all market book segments
+            // and reads only permanent ledger declarations at full multi-core speed.
+            let direct_mode = match options.source {
+                SourceMode::Auto | SourceMode::Ledger | SourceMode::Ops => SourceMode::Ledger,
+                SourceMode::Whole => SourceMode::Whole,
+                SourceMode::Retained => SourceMode::Retained,
+            };
+            let mut reader = open_tape_reader(tape, options.blobs.as_deref(), direct_mode)?;
+            let mut fold = Fold::with_blob_store(reader.blob_store());
+            let pool = Pool::new().map_err(|e| format!("predecode pool: {e}"))?;
+            let width = pool.width().max(1);
+            let mut window: VecDeque<(Arc<Envelope>, Pending)> = VecDeque::new();
+            let mut ended = false;
+            report.recordings.push(Read {
+                tape: tape.display().to_string(),
+                store: format!("direct:{direct_mode:?}"),
+                records: 0,
+                last_cut: None,
+                ended: None,
+                passages: 0,
+            });
+            loop {
+                let at = Instant::now();
+                while window.len() < width && !ended {
+                    match reader.read_next().map_err(|e| e.to_string())? {
+                        Some(env) => {
+                            let env = Arc::new(env);
+                            let pending = pool.submit(Arc::clone(&env), fold.codecs());
+                            window.push_back((env, pending));
+                        }
+                        None => ended = true,
+                    }
+                }
+                let Some((env, pending)) = window.pop_front() else {
+                    break;
+                };
+                let cut = env.seq.0;
+                if options.through.is_some_and(|through| cut > through) {
+                    break;
+                }
+                let outcome = fold.take_predecoded(&env, pending.wait());
+                report.ledger_ns += at.elapsed().as_nanos();
+                let read = report.recordings.last_mut().ok_or("a recording being read")?;
+                read.records += 1;
+                read.last_cut = Some(cut);
+                collect_ops(&outcome.transition.ops, &mut report, &mut met, &mut waiting)?;
+            }
         }
     }
     keep(&mut waiting, &mut report)?;

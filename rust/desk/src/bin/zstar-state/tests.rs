@@ -141,6 +141,11 @@ fn options(root: &Path, reader: &Path, run: &str, offset: u64) -> Options {
         sample: None,
         readings: None,
         system_one: true,
+        reader_dtype: latent::world::FloatDType::F32,
+        source: super::stream::SourceMode::Auto,
+        blobs: None,
+        from_cut: None,
+        start_wall_ns: None,
     }
 }
 
@@ -149,7 +154,36 @@ fn options(root: &Path, reader: &Path, run: &str, offset: u64) -> Options {
 /// times. First the bid ticks down, then the offer ticks up, then only bid size changes.
 /// These are counterfactual depth labels, never venue reports of execution.
 fn repeated_buy(path: &Path) -> Result<u64, Box<dyn std::error::Error>> {
+    let first = repeated_buy_raw(path, 1_796_961_327_842_983_467, false)?;
+    stored(path)?;
+    Ok(first)
+}
+
+fn repeated_buy_raw(
+    path: &Path,
+    wall_base_ns: u64,
+    with_began: bool,
+) -> Result<u64, Box<dyn std::error::Error>> {
     let w = TapeWriter::open(path, TapeConfig::unbounded())?;
+    let mut seq_offset: u64 = 0;
+    if with_began {
+        let began_ns = wall_base_ns
+            .checked_sub(10_000_000_000)
+            .ok_or("began timestamp underflow")?;
+        w.append_batch_stamped(vec![(
+            Stamp {
+                wall_ns: began_ns,
+                monotonic_ns: began_ns,
+            },
+            Record::Began {
+                run_id: wall_base_ns,
+                monotonic_clock: "step2-test".into(),
+                binary_sha256: [0u8; 32],
+            },
+            StorageClass::Permanent,
+        )])?;
+        seq_offset = 1;
+    }
     intake::declarations::declare(&w, &["coinbase"]);
     let rows = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows");
     let bundle =
@@ -176,7 +210,7 @@ fn repeated_buy(path: &Path) -> Result<u64, Box<dyn std::error::Error>> {
             serde_json::to_vec(&frame["payload"])?,
         ));
     }
-    let first = 1 + u64::try_from(frames.len())?;
+    let first = seq_offset + 1 + u64::try_from(frames.len())?;
     let snapshot = fs::read(base.join("ws_l2_snapshot_spot.json"))?;
     let open: Value = serde_json::from_slice(&snapshot)?;
     let levels = &open["events"][0]["updates"];
@@ -212,9 +246,9 @@ fn repeated_buy(path: &Path) -> Result<u64, Box<dyn std::error::Error>> {
             .map(|body| ("coinbase".into(), "ws/advanced".into(), String::new(), body)),
     );
     for (i, (origin, channel, account, payload)) in frames.into_iter().enumerate() {
-        let seq = u64::try_from(i)? + 1;
+        let seq = seq_offset + u64::try_from(i)? + 1;
         let book = seq >= first;
-        let wall_ns = 1_796_961_327_842_983_467 + seq * 1_000_000_000 - first * 1_000_000_000;
+        let wall_ns = wall_base_ns + seq * 1_000_000_000 - first * 1_000_000_000;
         w.append_batch_stamped(vec![(
             Stamp {
                 wall_ns,
@@ -237,7 +271,6 @@ fn repeated_buy(path: &Path) -> Result<u64, Box<dyn std::error::Error>> {
         )])?;
     }
     w.close("completed")?;
-    stored(path)?;
     Ok(first)
 }
 
@@ -501,6 +534,9 @@ fn a_pass_after_a_sweep_reads_none_of_the_declarations_texts() -> Result<(), Box
         readings: root.join("readings-swept"),
         report: root.join("texts.json"),
         device: "flex".into(),
+        reader_dtype: latent::world::FloatDType::F32,
+        source: super::stream::SourceMode::Auto,
+        blobs: None,
         architecture: latent::world::Architecture::default(),
     })?;
     let swept = kept(&root.join("readings-swept"))?;
@@ -789,11 +825,12 @@ fn examples_writes_every_matured_label_as_a_row_a_step_takes(
     replay::run(learn)?;
     let learned: Value = serde_json::from_slice(&fs::read(root.join("learn.json"))?)?;
     super::fit::run(super::fit::FitOptions {
-        rows: root.join("set"),
+        rows: vec![root.join("set")],
         reader: reader.clone(),
         checkpoint: root.join("fit.pack"),
         report: root.join("fit.json"),
         device: "flex".into(),
+        reader_dtype: latent::world::FloatDType::F32,
         train: super::fit::Split::Segments(segments),
         readings: None,
         epochs: 1,
@@ -824,11 +861,12 @@ fn examples_writes_every_matured_label_as_a_row_a_step_takes(
     let readings = root.join("readings");
     let fit_fixed = |name: &str| -> Result<Value, Box<dyn std::error::Error>> {
         super::fit::run(super::fit::FitOptions {
-            rows: root.join("set"),
+            rows: vec![root.join("set")],
             reader: reader.clone(),
             checkpoint: root.join(format!("{name}.pack")),
             report: root.join(format!("{name}.json")),
             device: "flex".into(),
+            reader_dtype: latent::world::FloatDType::F32,
             train: super::fit::Split::Segments(segments),
             readings: Some(readings.clone()),
             epochs: 1,
@@ -838,6 +876,9 @@ fn examples_writes_every_matured_label_as_a_row_a_step_takes(
                 heads: 0.0003,
                 warmup: 0,
                 clip: Some(1.),
+                weight_decay: 0.0,
+                min_heads: 0.0003,
+                total_steps: None,
             },
             resume: None,
             architecture,
@@ -858,11 +899,12 @@ fn examples_writes_every_matured_label_as_a_row_a_step_takes(
     assert_eq!(second["readings"], first["readings"], "under the same coder");
     // Training on more segments than the set holds is refused.
     assert!(super::fit::run(super::fit::FitOptions {
-        rows: root.join("set"),
+        rows: vec![root.join("set")],
         reader: reader.clone(),
         checkpoint: root.join("past.pack"),
         report: root.join("past.json"),
         device: "flex".into(),
+        reader_dtype: latent::world::FloatDType::F32,
         train: super::fit::Split::Segments(segments + 1),
         readings: None,
         epochs: 1,
@@ -1441,5 +1483,198 @@ fn a_fit_holds_out_tape_by_time_and_keeps_readings_only_with_its_reader_fixed() 
     let taught = parse(&["--train-segments", "2"])?;
     assert!(matches!(taught.train, Split::Segments(2)));
     assert!(taught.readings.is_none());
+    let all = parse(&["--train-all", "true", "--rate", "0", "--reader-dtype", "f16"])?;
+    assert!(matches!(all.train, Split::All));
+    assert_eq!(all.reader_dtype, latent::world::FloatDType::F16);
+    assert!(
+        parse(&["--train-all", "true", "--rate", "0.0001", "--reader-dtype", "f16"]).is_err(),
+        "f16 reader must be refused when training reader weights"
+    );
+    Ok(())
+}
+
+/// Step 2.0 end-to-end pipeline control:
+/// 1. Direct predecoded `TapeReader` streaming (`--source auto`, zero `ops` store on disk!) works
+///    for both `zstar-state texts` (ledger-only) and `zstar-state examples` (full tape).
+/// 2. `zstar-state whiten` computes unlabeled domain moments and saves a step-0 whitened Format-6
+///    checkpoint (`steps == 0, through == None`) that `examples --resume` and `fit --resume`
+///    accept cleanly.
+/// 3. Multi-tape chronological `fit` advances across two strictly ordered tapes via `begin_tape`
+///    and refuses overlapping tapes.
+/// 4. `zstar-state evaluate` produces graduation telemetry (`survival`, `joint_by_stratum`,
+///    `epistemic`) with zero causality refusals on a strictly future tape.
+#[test]
+fn step2_direct_streaming_whiten_multitape_fit_and_evaluate() -> Result<(), Box<dyn std::error::Error>> {
+    let reader = PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+    let root = std::env::temp_dir().join(format!(
+        "zstar-step2-e2e-{}",
+        tape::clock::now().monotonic_ns
+    ));
+    fs::create_dir(&root)?;
+    let arch = latent::world::Architecture {
+        width: 32,
+        heads: 4,
+        blocks: 1,
+        scales: 2,
+        neighbors: 0,
+        probes: 1,
+        recall: 8,
+    };
+
+    // Build Tape 1 (NO ops store — forces direct predecoded TapeReader streaming! Distinct Began
+    // genesis frame mirrors live `capture` tapes so `source_epoch` uniquely identifies each tape).
+    let base_wall_ns = 1_796_961_327_842_983_467u64;
+    let tape1 = root.join("tape1");
+    let offset1 = repeated_buy_raw(&tape1, base_wall_ns, true)?;
+
+    // 1. Direct ledger-only `texts` sweep (zero ops store!) + `whiten`.
+    let readings = root.join("readings");
+    super::texts::run(super::texts::TextsOptions {
+        tapes: vec![tape1.clone()],
+        through: None,
+        reader: reader.clone(),
+        readings: readings.clone(),
+        report: root.join("texts.json"),
+        device: "flex".into(),
+        reader_dtype: latent::world::FloatDType::F32,
+        source: super::stream::SourceMode::Auto,
+        blobs: None,
+        architecture: arch,
+    })?;
+    let whiten_ckpt = root.join("step0_whitened.ckpt");
+    super::whiten::run(super::whiten::WhitenOptions {
+        reader: reader.clone(),
+        readings: readings.clone(),
+        checkpoint: whiten_ckpt.clone(),
+        report: root.join("whiten.json"),
+        device: "flex".into(),
+        reader_dtype: latent::world::FloatDType::F32,
+        architecture: arch,
+    })?;
+    let whiten_rep: Value = serde_json::from_slice(&fs::read(root.join("whiten.json"))?)?;
+    assert_eq!(whiten_rep["steps"], 0);
+    assert!(whiten_rep["readings"].as_u64().ok_or("missing readings count")? > 0);
+
+    // 2. Direct predecoded `examples` streaming resuming the step-0 whitened checkpoint.
+    let set1 = root.join("set1");
+    let mut ex1 = options(&root, &reader, "ex1", offset1);
+    ex1.architecture = arch;
+    ex1.tape = tape1.clone();
+    ex1.through = None;
+    ex1.reads = None;
+    ex1.checkpoint = PathBuf::new();
+    ex1.resume = Some(whiten_ckpt.clone());
+    ex1.readings = Some(readings.clone());
+    ex1.rows = Some((set1.clone(), 4));
+    ex1.source = super::stream::SourceMode::Auto;
+    replay::run(ex1)?;
+
+    // 3. Build a strictly later Tape 2 (+1 hour wall clock, zero ops store, real Coinbase fixture).
+    let tape2 = root.join("tape2");
+    let offset2 = repeated_buy_raw(&tape2, base_wall_ns + 3_600_000_000_000, true)?;
+    let set2 = root.join("set2");
+    let mut ex2 = options(&root, &reader, "ex2", offset2);
+    ex2.architecture = arch;
+    ex2.tape = tape2.clone();
+    ex2.through = None;
+    ex2.reads = None;
+    ex2.checkpoint = PathBuf::new();
+    ex2.resume = Some(whiten_ckpt.clone());
+    ex2.readings = Some(readings.clone());
+    ex2.rows = Some((set2.clone(), 4));
+    ex2.source = super::stream::SourceMode::Auto;
+    replay::run(ex2)?;
+
+    // 4. Train on Tape 1 resuming step-0 whitened checkpoint (fixed reader + AdamW + cosine).
+    let ckpt1 = root.join("fit1.ckpt");
+    super::fit::run(super::fit::FitOptions {
+        rows: vec![set1.clone()],
+        reader: reader.clone(),
+        checkpoint: ckpt1.clone(),
+        report: root.join("fit1.json"),
+        device: "flex".into(),
+        reader_dtype: latent::world::FloatDType::F32,
+        train: super::fit::Split::All,
+        readings: Some(readings.clone()),
+        epochs: 1,
+        batch: 8,
+        rates: latent::world::Rates {
+            reader: 0.0,
+            heads: 0.0003,
+            warmup: 1,
+            clip: Some(1.0),
+            weight_decay: 0.0001,
+            min_heads: 0.0001,
+            total_steps: None,
+        },
+        resume: Some(whiten_ckpt.clone()),
+        architecture: arch,
+    })?;
+
+    // 5. Evaluate Tape 1 checkpoint strictly prospectively on Tape 2 (`zstar-state evaluate`).
+    super::evaluate::run(super::evaluate::EvaluateOptions {
+        checkpoint: ckpt1.clone(),
+        rows: set2.clone(),
+        reader: reader.clone(),
+        report: root.join("eval2.json"),
+        device: "flex".into(),
+        reader_dtype: latent::world::FloatDType::F32,
+        batch: 8,
+        readings: Some(readings.clone()),
+        diagnostic: false,
+    })?;
+    let eval_rep: Value = serde_json::from_slice(&fs::read(root.join("eval2.json"))?)?;
+    assert_eq!(eval_rep["refused_causal_rows"], 0);
+    assert_eq!(eval_rep["survival"]["monotonicity_violations"], 0);
+    assert!(eval_rep["epistemic"]["count"].as_u64().ok_or("missing epistemic count")? > 0);
+
+    // 6. Multi-tape chronological `fit` across `[set1, set2]` succeeds; reversed `[set2, set1]`
+    //    is strictly refused by wall-clock causality (`begin_tape`).
+    super::fit::run(super::fit::FitOptions {
+        rows: vec![set1.clone(), set2.clone()],
+        reader: reader.clone(),
+        checkpoint: root.join("fit_multi.ckpt"),
+        report: root.join("fit_multi.json"),
+        device: "flex".into(),
+        reader_dtype: latent::world::FloatDType::F32,
+        train: super::fit::Split::All,
+        readings: Some(readings.clone()),
+        epochs: 1,
+        batch: 8,
+        rates: latent::world::Rates {
+            reader: 0.0,
+            heads: 0.0003,
+            warmup: 1,
+            clip: Some(1.0),
+            weight_decay: 0.0001,
+            min_heads: 0.0001,
+            total_steps: None,
+        },
+        resume: Some(whiten_ckpt),
+        architecture: arch,
+    })?;
+    let multi_rep: Value = serde_json::from_slice(&fs::read(root.join("fit_multi.json"))?)?;
+    assert_eq!(multi_rep["fit"]["tapes_trained"], 2);
+    assert!(
+        super::fit::run(super::fit::FitOptions {
+            rows: vec![set2, set1],
+            reader,
+            checkpoint: root.join("fit_bad_order.ckpt"),
+            report: root.join("fit_bad_order.json"),
+            device: "flex".into(),
+            reader_dtype: latent::world::FloatDType::F32,
+            train: super::fit::Split::All,
+            readings: Some(readings),
+            epochs: 1,
+            batch: 8,
+            rates: latent::world::Rates::flat(0.0003),
+            resume: None,
+            architecture: arch,
+        })
+        .is_err(),
+        "out-of-order multi-tape fit must be refused by begin_tape"
+    );
+
+    fs::remove_dir_all(&root)?;
     Ok(())
 }
