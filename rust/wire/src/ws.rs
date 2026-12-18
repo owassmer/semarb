@@ -79,6 +79,7 @@ pub struct WsConnection {
     assembled: Vec<u8>,
     pending_read_err: Option<io::Error>,
     read_again: bool,
+    saw_peer_frame: bool,
 }
 
 fn check_no_crlf(label: &str, value: &str) -> io::Result<()> {
@@ -314,6 +315,7 @@ impl WsConnection {
             // Upgrade may already have read WS bytes, including plaintext
             // buffered inside rustls that will not wake the kernel poller.
             read_again: true,
+            saw_peer_frame: false,
         })
     }
 
@@ -538,6 +540,12 @@ impl WsConnection {
         self.read_again || self.pending_read_err.is_some()
     }
 
+    /// Whether the most recent [`Self::read_turn`] parsed at least one valid RFC 6455 frame
+    /// from the peer, including control frames (`Ping` / `Pong`) that do not emit a data message.
+    pub fn received_peer_frame(&self) -> bool {
+        self.saw_peer_frame
+    }
+
     /// One nonblocking TLS plaintext read per reactor turn. Stamp at the
     /// return from Read, before copying, parsing, replying or enqueueing.
     /// A fragmented message belongs to the turn that completes it. This is
@@ -554,6 +562,7 @@ impl WsConnection {
         let result = self.tls.read(&mut tmp);
         let stamp = clock();
         self.read_again = false;
+        self.saw_peer_frame = false;
         let error = match result {
             Ok(0) => Some(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -684,6 +693,7 @@ impl WsConnection {
                 }
             }
             *offset += total;
+            self.saw_peer_frame = true;
 
             match opcode {
                 0x9 => {
@@ -1054,5 +1064,13 @@ mod tests {
             assert!(ws.wants_read_turn());
             assert_eq!(ws.read_turn(&mut all, || ()).unwrap_err().kind(), kind);
         }
+        // RFC 6455 Pong control frame (opcode 0xA) yields no data message in `all`, yet MUST
+        // mark `received_peer_frame() == true` so quiet sockets are not killed as idle.
+        ws.saw_peer_frame = false;
+        ws.buf = ws_server_frame(0xA, b"alive");
+        all.clear();
+        ws.pop_all_buffered(&mut all, None).unwrap();
+        assert!(all.is_empty());
+        assert!(ws.received_peer_frame());
     }
 }

@@ -148,12 +148,17 @@ impl Read {
         streams: &[SeriesKey],
         now: u64,
     ) -> Self {
-        let (span, triggered) = activity.span_and_triggered(name, streams, books, now);
+        let (span, triggered, active_end) = activity.span_and_triggered(name, streams, books, now);
+        let confirmed_ns = match (books.observed(name), active_end) {
+            (Some(obs), Some(end)) if obs >= end => Some(obs),
+            (Some(_) | None, Some(end)) => Some(end),
+            (obs, None) => obs,
+        };
         Self::of(
             books.displayed(name).cloned(),
             span,
             triggered,
-            books.observed(name),
+            confirmed_ns,
             routes.measured(&name.0),
             now,
         )

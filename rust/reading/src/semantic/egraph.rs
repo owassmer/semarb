@@ -1435,6 +1435,293 @@ fn joint_rows_on(
             }
         }
     }
+    let width = groups.iter().map(|group| group.members.len()).sum();
+    let mut found = BTreeSet::new();
+    let mut rows = Vec::new();
+    let mut row = Vec::with_capacity(width);
+    // Fast exact path for piecewise-constant (step/binary/bracket) programs: evaluate each
+    // `(group, program, member)` once on its own cells, simplify redundant knots, and deduplicate
+    // functionally identical candidate programs per group before sweeping the sorted world axis.
+    let all_step = !stated.is_empty()
+        && bound
+            .iter()
+            .all(|programs| programs.iter().all(|members| members.iter().all(|(_, pieces)| pieces.all_constant())));
+    if all_step {
+        use std::cmp::Ordering;
+        #[derive(Clone, PartialEq, Eq)]
+        struct StepFunc {
+            knots: Vec<Q>,
+            knot_out: Vec<usize>,
+            int_out: Vec<usize>,
+        }
+        impl PartialOrd for StepFunc {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for StepFunc {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.knot_out
+                    .cmp(&other.knot_out)
+                    .then_with(|| self.int_out.cmp(&other.int_out))
+                    .then_with(|| self.knots.len().cmp(&other.knots.len()))
+                    .then_with(|| {
+                        for (a, b) in self.knots.iter().zip(other.knots.iter()) {
+                            let c = order_q(a, b);
+                            if c != Ordering::Equal {
+                                return c;
+                            }
+                        }
+                        Ordering::Equal
+                    })
+            }
+        }
+        impl StepFunc {
+            fn eval_at(&self, x: &Q) -> usize {
+                match self.knots.binary_search_by(|k| order_q(k, x)) {
+                    Ok(i) => self.knot_out[i],
+                    Err(i) => self.int_out[i],
+                }
+            }
+            fn eval_monotone(&self, x: &Q, cursor: &mut usize) -> usize {
+                while *cursor < self.knots.len() {
+                    match order_q(&self.knots[*cursor], x) {
+                        Ordering::Less => *cursor += 1,
+                        Ordering::Equal => return self.knot_out[*cursor],
+                        Ordering::Greater => return self.int_out[*cursor],
+                    }
+                }
+                self.int_out[self.knots.len()]
+            }
+        }
+        // classified(wire_fact): midpoint arithmetic divisor 2
+        const TWO: u64 = 2;
+        let two_pos = exact::num::PosQ::whole(
+            exact::num::PosMag::from_u64(TWO).expect("two is positive"),
+        );
+        let mut deduped: Vec<Vec<Vec<StepFunc>>> = Vec::with_capacity(bound.len());
+        for programs in &bound {
+            let mut unique_programs: Vec<Vec<StepFunc>> = Vec::new();
+            let mut seen_funcs: BTreeSet<Vec<StepFunc>> = BTreeSet::new();
+            for members in programs {
+                let mut funcs = Vec::with_capacity(members.len());
+                for (b, pieces) in members {
+                    let ks = pieces.knots();
+                    let mut knot_out = Vec::with_capacity(ks.len());
+                    for k in ks {
+                        match pay(b, k)? {
+                            Ok(o) => knot_out.push(place(&mut outcomes, o)),
+                            Err(why) => return Ok(Err(why)),
+                        }
+                    }
+                    let mut int_out = Vec::with_capacity(ks.len() + 1);
+                    if ks.is_empty() {
+                        match pay(b, &Q::zero())? {
+                            Ok(o) => int_out.push(place(&mut outcomes, o)),
+                            Err(why) => return Ok(Err(why)),
+                        }
+                    } else {
+                        let lo = ks[0].sub(&Q::one());
+                        match pay(b, &lo)? {
+                            Ok(o) => int_out.push(place(&mut outcomes, o)),
+                            Err(why) => return Ok(Err(why)),
+                        }
+                        for pair in ks.windows(2) {
+                            let mid = pair[0].add(&pair[1]).over(
+                                exact::num::Sign::Pos,
+                                &two_pos,
+                            );
+                            match pay(b, &mid)? {
+                                Ok(o) => int_out.push(place(&mut outcomes, o)),
+                                Err(why) => return Ok(Err(why)),
+                            }
+                        }
+                        let hi = ks[ks.len() - 1].add(&Q::one());
+                        match pay(b, &hi)? {
+                            Ok(o) => int_out.push(place(&mut outcomes, o)),
+                            Err(why) => return Ok(Err(why)),
+                        }
+                    }
+                    // Drop knots where left interval, knot, and right interval all pay identically.
+                    let mut clean_knots = Vec::with_capacity(ks.len());
+                    let mut clean_kout = Vec::with_capacity(ks.len());
+                    let mut clean_iout = Vec::with_capacity(ks.len() + 1);
+                    clean_iout.push(int_out[0]);
+                    for i in 0..ks.len() {
+                        let left = clean_iout[clean_iout.len() - 1];
+                        if left == knot_out[i] && knot_out[i] == int_out[i + 1] {
+                            continue;
+                        }
+                        clean_knots.push(ks[i].clone());
+                        clean_kout.push(knot_out[i]);
+                        clean_iout.push(int_out[i + 1]);
+                    }
+                    funcs.push(StepFunc {
+                        knots: clean_knots,
+                        knot_out: clean_kout,
+                        int_out: clean_iout,
+                    });
+                }
+                if seen_funcs.insert(funcs.clone()) {
+                    unique_programs.push(funcs);
+                }
+            }
+            deduped.push(unique_programs);
+        }
+
+        let mut push_step_world = |eval_member: &mut dyn FnMut(usize, usize, usize, &StepFunc) -> usize| {
+            row.clear();
+            let mut choices = Vec::new();
+            for (g, programs) in deduped.iter().enumerate() {
+                if programs.is_empty() {
+                    return;
+                }
+                let start = row.len();
+                if programs.len() == 1 {
+                    for (m, func) in programs[0].iter().enumerate() {
+                        row.push(eval_member(g, 0, m, func));
+                    }
+                    continue;
+                }
+                let mut options: Vec<Vec<usize>> = Vec::new();
+                let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
+                for (p, members) in programs.iter().enumerate() {
+                    for (m, func) in members.iter().enumerate() {
+                        row.push(eval_member(g, p, m, func));
+                    }
+                    let paid = row.split_off(start);
+                    if seen.insert(paid.clone()) {
+                        options.push(paid);
+                    }
+                }
+                let Some(first) = options.first() else { return };
+                row.extend_from_slice(first);
+                if options.len() > 1 {
+                    choices.push((start..row.len(), options, 0));
+                }
+            }
+            'product: loop {
+                if !found.contains(&row) {
+                    found.insert(row.clone());
+                    let mut offset = 0;
+                    let mut realized = Vec::with_capacity(groups.len());
+                    for group in groups {
+                        let end = offset + group.members.len();
+                        realized.push(row[offset..end].iter().map(|&i| outcomes[i].clone()).collect());
+                        offset = end;
+                    }
+                    rows.push(realized);
+                }
+                for (span, options, index) in choices.iter_mut().rev() {
+                    *index += 1;
+                    if *index == options.len() {
+                        *index = 0;
+                    }
+                    row[span.clone()].copy_from_slice(&options[*index]);
+                    if *index != 0 {
+                        continue 'product;
+                    }
+                }
+                break;
+            }
+        };
+
+        match roundings {
+            None => {
+                let mut all_knots: Vec<Q> = Vec::new();
+                for programs in &deduped {
+                    for members in programs {
+                        for func in members {
+                            all_knots.extend(func.knots.iter().cloned());
+                        }
+                    }
+                }
+                all_knots.sort_by(order_q);
+                all_knots.dedup();
+                let sweep_worlds = raw_worlds_for(&all_knots, true);
+                let mut cursors: Vec<Vec<Vec<usize>>> = deduped
+                    .iter()
+                    .map(|ps| ps.iter().map(|ms| vec![0usize; ms.len()]).collect())
+                    .collect();
+                for x in &sweep_worlds {
+                    push_step_world(&mut |g, p, m, func| func.eval_monotone(x, &mut cursors[g][p][m]));
+                }
+            }
+            Some(per_group) => {
+                let mut raw_knots = Vec::new();
+                for (g, programs) in deduped.iter().enumerate() {
+                    for members in programs {
+                        for (m, func) in members.iter().enumerate() {
+                            let round = per_group[g][m].1;
+                            for k in &func.knots {
+                                match round {
+                                    Some(r) => {
+                                        let (first, second) = r.pullback_knots(k);
+                                        raw_knots.push(first);
+                                        if let Some(s) = second {
+                                            raw_knots.push(s);
+                                        }
+                                    }
+                                    None => raw_knots.push(k.clone()),
+                                }
+                            }
+                        }
+                    }
+                }
+                raw_knots.sort_by(order_q);
+                raw_knots.dedup();
+                let raw_worlds = raw_worlds_for(&raw_knots, true);
+                for x in &raw_worlds {
+                    let mut ties: Vec<(&str, u32)> = Vec::new();
+                    let applied: Vec<Vec<RoundedChoice>> = per_group
+                        .iter()
+                        .map(|gm| {
+                            gm.iter()
+                                .map(|(origin, round)| match round {
+                                    None => (x.clone(), None),
+                                    Some(r) => {
+                                        let (low, high) = r.apply(x);
+                                        match high {
+                                            None => (low, None),
+                                            Some(hi) => {
+                                                let key = (origin.as_str(), r.places);
+                                                let bit = match ties.iter().position(|t| *t == key) {
+                                                    Some(idx) => idx,
+                                                    None => {
+                                                        ties.push(key);
+                                                        ties.len() - 1
+                                                    }
+                                                };
+                                                (low, Some((bit, hi)))
+                                            }
+                                        }
+                                    }
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    // classified(measured_machine): bound simultaneous distinct Nearest tie keys.
+                    if ties.len() > 16 {
+                        return Err("too many simultaneous rounding ties at one raw world".into());
+                    }
+                    let masks = 1usize << ties.len();
+                    for mask in 0..masks {
+                        push_step_world(&mut |g, _p, m, func| {
+                            let val = match &applied[g][m] {
+                                (low, None) => low,
+                                (low, Some((bit, high))) => {
+                                    if (mask & (1usize << bit)) != 0 { high } else { low }
+                                }
+                            };
+                            func.eval_at(val)
+                        });
+                    }
+                }
+            }
+        }
+        return Ok(Ok(rows));
+    }
+
     // What a member's program paid inside each interval of its own cells where every expression
     // it reads is constant: found once, and the same at every world inside that interval.
     let mut paid_inside: Vec<Vec<Vec<Vec<Option<usize>>>>> = bound
@@ -1451,10 +1738,6 @@ fn joint_rows_on(
                 .collect()
         })
         .collect();
-    let width = groups.iter().map(|group| group.members.len()).sum();
-    let mut found = BTreeSet::new();
-    let mut rows = Vec::new();
-    let mut row = Vec::with_capacity(width);
 
     enum WorldValues<'w> {
         Shared(&'w Q),

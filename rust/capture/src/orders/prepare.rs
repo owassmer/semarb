@@ -240,8 +240,6 @@ struct Member {
     loss: Q,
     listing: Agreement,
     intent: view::OrderIntent,
-    quantity: Q,
-    limit: Q,
 }
 
 struct Pool {
@@ -263,7 +261,9 @@ impl Pool {
         let mut components = BTreeMap::<Owner, Vec<usize>>::new();
         for (i, slot) in slots.iter().enumerate() {
             if let Some(slot) = slot {
-                components.entry((slot.wire.origin.clone(), slot.account.clone())).or_default().push(i);
+                if !slot.cancel {
+                    components.entry((slot.wire.origin.clone(), slot.account.clone())).or_default().push(i);
+                }
             }
         }
         for (owner, indices) in components {
@@ -283,11 +283,11 @@ impl Pool {
                     return None;
                 }
                 let template = slot.template.lock().expect("unpublished template");
-                let Act::Enter { listing, intent, quantity, limit, .. } = &template.request.act else { return None };
+                let Act::Enter { listing, intent, .. } = &template.request.act else { return None };
                 remaining = remaining.add(&wire.prepared.debit);
                 Some((wire.client_order_id.clone(), Member {
                     index, debit: wire.prepared.debit.clone(), loss: wire.prepared.loss.clone(),
-                    listing: listing.clone(), intent: *intent, quantity: quantity.clone(), limit: limit.clone(),
+                    listing: listing.clone(), intent: *intent,
                 }))
             }).collect::<Option<BTreeMap<_, _>>>();
             let Some(members) = members else { continue };
@@ -314,111 +314,124 @@ impl Pool {
     fn advance(&self, view: &View, delta: &view::Transition) -> bool {
         use view::{Event, Op};
         let (origin, account) = &self.owner;
-        let mut key = None;
-        let mut submitted = false;
+        let mut submitted_members: Vec<&String> = Vec::new();
         for op in &delta.ops {
-            let next = match op {
+            match op {
                 Op::Apply { event, .. } => match event {
-                    Event::OrderSubmitted { origin, account, client_order_id, .. } => {
-                        submitted = true;
-                        (origin, account, client_order_id)
+                    Event::OrderSubmitted {
+                        origin: ev_origin,
+                        account: ev_account,
+                        client_order_id,
+                        ..
+                    } => {
+                        if ev_origin == origin && ev_account == account {
+                            if let Some(member) = self.members.get(client_order_id) {
+                                let k = (origin.clone(), account.clone(), client_order_id.clone());
+                                let Some(held) = view.open_reserves().get(&k) else {
+                                    return false;
+                                };
+                                if held.asset != self.asset
+                                    || held.worst_debit != member.debit
+                                    || held.original_debit != member.debit
+                                    || held.worst_loss != member.loss
+                                    || held.listing.as_ref() != Some(&member.listing)
+                                    || held.order_intent != Some(member.intent)
+                                    || held.terminal_filled_cut.is_some()
+                                    || !view.liquidity_reservations().contains_key(&k)
+                                    || view.submission_cut(&k) != Some(delta.cut)
+                                {
+                                    return false;
+                                }
+                                if submitted_members.contains(&client_order_id) {
+                                    return false;
+                                }
+                                submitted_members.push(client_order_id);
+                            }
+                        }
                     }
-                    Event::OrderDispatched { origin, account, client_order_id,
-                        outcome: view::event::DispatchOutcome::Accepted, .. } =>
-                        (origin, account, client_order_id),
-                    Event::OrderState { origin, account, client_order_id, order_id, asset,
-                        terminal: false, filled: Some(filled), .. } if filled.is_zero() && asset == &self.asset => {
-                        let Some(member) = self.members.get(client_order_id) else { return false };
-                        let Some(order) = view.account(origin, account, asset).and_then(|a| a.orders.get(order_id))
-                            else { return false };
-                        if order.client_order_id != *client_order_id || order.listing != member.listing
-                            || order.intent != member.intent || order.qty != member.quantity || order.limit != member.limit
-                            || order.terminal || !order.filled.as_ref().is_some_and(Q::is_zero) { return false }
-                        (origin, account, client_order_id)
-                    }
+                    // Sibling dispatch outcomes (including rejections/cancels that free cash),
+                    // order states (including post-only terminal rejects), fills, and balance or
+                    // position attestations can all advance the pool's funding proof in O(1) as
+                    // long as the exact kernel confirms remaining unsubmitted debits stay funded.
+                    Event::OrderDispatched { .. }
+                    | Event::OrderState { .. }
+                    | Event::BalanceAttested { .. }
+                    | Event::PositionAttested { .. }
+                    | Event::Fill { .. }
+                    | Event::CashPosting { .. }
+                    | Event::AccountEvidence { .. }
+                    | Event::PositionEvidence { .. }
+                    | Event::BookSnapshot { .. }
+                    | Event::BookUpdates { .. }
+                    | Event::TradePrint { .. }
+                    | Event::StreamTick { .. }
+                    | Event::ClockReading { .. }
+                    | Event::OfficialRelease { .. }
+                    | Event::ForecastIssued { .. } => {}
                     Event::ListingDeclared { .. }
                     | Event::AgreementTerms { .. }
                     | Event::AccountTerms { .. }
                     | Event::AccountLifecycle { .. }
                     | Event::VenueTermDeclared(_)
-                    | Event::BookSnapshot { .. }
-                    | Event::BookUpdates { .. }
-                    | Event::TradePrint { .. }
                     | Event::RfqSignal { .. }
                     | Event::Determination { .. }
                     | Event::SettlementFinalized { .. }
-                    | Event::StreamTick { .. }
-                    | Event::OfficialRelease { .. }
                     | Event::LifecycleSignal { .. }
-                    | Event::ClockReading { .. }
-                    | Event::BalanceAttested { .. }
-                    | Event::PositionAttested { .. }
-                    | Event::CashPosting { .. }
-                    | Event::AccountEvidence { .. }
-                    | Event::PositionEvidence { .. }
-                    | Event::Fill { .. }
-                    | Event::OrderState { .. }
                     | Event::SourceServed { .. }
                     | Event::AccountSourceServed { .. }
                     | Event::SourceUnavailable { .. }
                     | Event::Maintenance { .. }
-                    | Event::WordStated { .. }
-                    | Event::OrderDispatched { .. }
-                    | Event::ForecastIssued { .. } => return false,
+                    | Event::WordStated { .. } => return false,
                 },
-                Op::OrderEntered { key, listing, quantity, limit, intent, .. } => {
-                    let Some(member) = self.members.get(&key.2) else { return false };
-                    if listing.as_ref() != Some(&member.listing) || *quantity != member.quantity
-                        || *limit != member.limit || *intent != member.intent { return false }
-                    (&key.0, &key.1, &key.2)
-                }
-                Op::LiquidityReservation { key, reservation, .. } if reservation.solicitation.is_none() =>
-                    (&key.0, &key.1, &key.2),
-                Op::Advance | Op::Observation(_) => continue,
+                Op::OrderEntered { .. }
+                | Op::LiquidityReservation { .. }
+                | Op::BindEntry { .. }
+                | Op::OpenSet { .. }
+                | Op::KeeperDelivery(_)
+                | Op::Advance
+                | Op::Observation(_) => {}
                 Op::RetireSubscription { .. }
-                    | Op::RetireStreamBooks { .. }
-                    | Op::RetireSessionBooks
-                    | Op::DesignateAccount { .. }
-                    | Op::DecisionReceipt { .. }
-                    | Op::LiquidityReservation { .. }
-                    | Op::BindEntry { .. }
-                    | Op::RetireKeeperStream { .. }
-                    | Op::KeeperDelivery(_)
-                    | Op::HistoryRevision { .. }
-                    | Op::HistoryCoverage { .. }
-                    | Op::CatalogRetention { .. }
-                    | Op::PinListing { .. }
-                    | Op::OpenSet { .. } => return false,
-            };
-            if next.0 != origin || next.1 != account || key.is_some_and(|old| old != next.2) {
-                return false;
+                | Op::RetireStreamBooks { .. }
+                | Op::RetireSessionBooks
+                | Op::DesignateAccount { .. }
+                | Op::DecisionReceipt { .. }
+                | Op::RetireKeeperStream { .. }
+                | Op::HistoryRevision { .. }
+                | Op::HistoryCoverage { .. }
+                | Op::CatalogRetention { .. }
+                | Op::PinListing { .. } => return false,
             }
-            key = Some(next.2);
         }
-        let Some(id) = key else { return false };
-        let Some(member) = self.members.get(id) else { return false };
-        let k = (origin.clone(), account.clone(), id.clone());
-        let Some(held) = view.open_reserves().get(&k) else { return false };
-        if held.asset != self.asset || held.worst_debit != member.debit || held.original_debit != member.debit
-            || held.worst_loss != member.loss || held.listing.as_ref() != Some(&member.listing)
-            || held.order_intent != Some(member.intent) || held.terminal_filled_cut.is_some()
-            || !view.liquidity_reservations().contains_key(&k) { return false }
-        let (remaining, already) = {
+        let mut remaining = {
             let state = self.state.lock().expect("coverage");
-            (state.remaining.clone(), state.folded.contains(id))
+            for id in &submitted_members {
+                if state.folded.contains(*id) {
+                    return false;
+                }
+            }
+            state.remaining.clone()
         };
-        if submitted == already || submitted && view.submission_cut(&k) != Some(delta.cut) {
+        for id in &submitted_members {
+            let Some(member) = self.members.get(*id) else {
+                return false;
+            };
+            remaining = remaining.sub(&member.debit);
+        }
+        if !matches!(
+            view.check_funded(origin, account, &self.asset, &remaining),
+            Funded::Admits { .. }
+        ) || view.check_account_fills(origin, account).is_err()
+        {
             return false;
         }
-        let remaining = if submitted { remaining.sub(&member.debit) } else { remaining };
-        if !matches!(view.check_funded(origin, account, &self.asset, &remaining), Funded::Admits { .. })
-            || view.check_account_fills(origin, account).is_err() { return false }
-        let Some(proof) = view.funding_revision(origin, account) else { return false };
+        let Some(proof) = view.funding_revision(origin, account) else {
+            return false;
+        };
         proof.notify(&self.notify);
         let mut state = self.state.lock().expect("coverage");
         state.proof = proof;
         state.remaining = remaining;
-        if submitted {
+        for id in submitted_members {
             state.folded.insert(id.clone());
         }
         true

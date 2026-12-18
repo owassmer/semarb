@@ -57,14 +57,15 @@ impl BookWindow {
         &self,
         origin: &str,
         continuity: Option<(u64, u64)>,
-        observed_ns: Option<u64>,
         sockets: &SocketWindows,
     ) -> Option<(Option<Exposure>, (u64, u64))> {
         let (socket, through) = match continuity {
             None if self.stream == 0 => (None, self.last),
             Some((stream, epoch)) if (stream, epoch) == (self.stream, self.epoch) => {
                 let sock = sockets.get(origin)?.get(&(stream, epoch))?;
-                (Some(sock), sock.through.min(observed_ns?))
+                // An unbroken TCP/TLS stream `(stream, epoch)` proves zero changes arrived on this
+                // book through `sock.through`, even for venues that omit per-book sequence numbers.
+                (Some(sock), sock.through)
             }
             Some(_) | None => return None,
         };
@@ -1135,7 +1136,7 @@ impl Activity {
                 if socket.epoch != epoch {
                     return None;
                 }
-                socket.through.min(books.observed(name)?)
+                socket.through
             }
             Some(_) | None => return None,
         };
@@ -1188,24 +1189,24 @@ impl Activity {
         })
     }
 
-    /// Unconditional span and worst-case active post-jump conditional span across `streams`
-    /// at `now_ns`, reusing one book-window lookup.
+    /// Unconditional span, worst-case active post-jump conditional span across `streams`
+    /// at `now_ns`, and the resolved continuous observation endpoint `through`, reusing one lookup.
     pub(super) fn span_and_triggered(
         &self,
         name: &(String, Key),
         streams: &[SeriesKey],
         books: &BookIndex,
         now_ns: u64,
-    ) -> (Option<Exposure>, Option<Exposure>) {
+    ) -> (Option<Exposure>, Option<Exposure>, Option<u64>) {
         let Some((window, start, end)) = self.resolved_window(name, books) else {
-            return (None, None);
+            return (None, None, None);
         };
         let current = (window.events, end - start);
         let uncond = self.banked.get(name).into_iter().try_fold(current, |(events, duration), (e, d)| {
             Some((events.checked_add(*e)?, duration.checked_add(*d)?))
         });
         if streams.is_empty() || self.series_trackers.is_empty() {
-            return (uncond, None);
+            return (uncond, None, Some(end));
         }
         let triggered = depth::worst_triggered(streams.iter().filter_map(|series_key| {
             let sid = self.lookup_series_id(series_key)?;
@@ -1219,7 +1220,7 @@ impl Activity {
             }
             self.pooled_cond(name, sid, tracker, window, start, end)
         }));
-        (uncond, triggered)
+        (uncond, triggered, Some(end))
     }
 
     /// Trigger intervals for every series that has experienced a jump in the current epoch.

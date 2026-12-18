@@ -2985,14 +2985,64 @@ impl View {
         if self.custody_only && !self.keeps_in_custody(event) {
             return;
         }
-        self.bindings.observe(event);
+        // Recorded for a retired listing too, so a crawl restating it is told apart from news.
+        // Identical re-sightings of a standing declaration (`ListingDeclared`, `AgreementTerms`,
+        // `Determination`, `LifecycleSignal`) — and repeated `LifecycleSignal` status frames whose
+        // `(kind, detail)` did not change (e.g. PMUS `MARKET_STATE_OPEN -> MARKET_STATE_OPEN` with
+        // a newer `transactTime`) — leave custody bindings intact so routine market refreshes never
+        // spuriously invalidate live grants with `custody_evidence_changed`.
+        let unchanged_declaration = match event.declares() {
+            Some((entity, digest)) => self.declared.insert(entity, digest) == Some(digest),
+            None => false,
+        };
+        let unchanged_lifecycle = match event {
+            Event::LifecycleSignal {
+                origin,
+                target,
+                kind,
+                detail,
+                ..
+            } => self
+                .lifecycle_signals
+                .get(&scoped_key(target.id()))
+                .and_then(|records| records.iter().rev().find(|r| r.origin == *origin))
+                .is_some_and(|prev| prev.kind == *kind && prev.detail == *detail),
+            Event::ListingDeclared { .. }
+            | Event::AgreementTerms { .. }
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
+            | Event::VenueTermDeclared(_)
+            | Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. }
+            | Event::RfqSignal { .. }
+            | Event::Determination { .. }
+            | Event::SettlementFinalized { .. }
+            | Event::StreamTick { .. }
+            | Event::OfficialRelease { .. }
+            | Event::ClockReading { .. }
+            | Event::BalanceAttested { .. }
+            | Event::PositionAttested { .. }
+            | Event::CashPosting { .. }
+            | Event::AccountEvidence { .. }
+            | Event::PositionEvidence { .. }
+            | Event::Fill { .. }
+            | Event::OrderState { .. }
+            | Event::SourceServed { .. }
+            | Event::AccountSourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::Maintenance { .. }
+            | Event::WordStated { .. }
+            | Event::OrderSubmitted { .. }
+            | Event::OrderDispatched { .. }
+            | Event::ForecastIssued { .. } => false,
+        };
+        if !unchanged_declaration && !unchanged_lifecycle {
+            self.bindings.observe(event);
+        }
         self.funding_index.observe(event);
         self.depth_events.observe(cut, event);
         self.retire_ended(cut);
-        // Recorded for a retired listing too, so a crawl restating it is told apart from news.
-        if let Some((entity, digest)) = event.declares() {
-            self.declared.insert(entity, digest);
-        }
         if self.restates_retired(event) {
             return;
         }
@@ -12976,6 +13026,74 @@ mod tests {
             assert_eq!(f.view.unreserved_orders().count(), 0);
             assert!(f.view.check_own_fills().is_ok());
         }
+    }
+
+    #[test]
+    fn repeated_unchanged_lifecycle_signal_preserves_custody_binding_while_status_change_invalidates() {
+        let mut f = crate::Folded::default();
+        let origin = "polymarket-us";
+        let account = "acct-1";
+        let listing = Agreement::of(Scoped::of(b"polymarket-us market", b"mkt-1"));
+        let at = |n: u64| Stamp { monotonic_ns: n, wall_ns: n };
+        let clock = exact::name::Clock::of(Scoped::of(b"clock", b"polymarket-us"));
+        let nanos = exact::instant::Precision::of(PosMag::from_u64(1).expect("nonzero"));
+        let utc = |ns: u64| {
+            UtcInstant::on(
+                clock.clone(),
+                exact::num::Int::Of {
+                    sign: Sign::Pos,
+                    mag: PosMag::from_u64(ns).expect("nonzero"),
+                },
+                nanos.clone(),
+            )
+        };
+        f.apply(
+            1,
+            at(1),
+            &Event::LifecycleSignal {
+                origin: origin.to_owned(),
+                target: listing.clone(),
+                kind: LifecycleKind::Activated,
+                detail: "MARKET_STATE_OPEN".to_owned(),
+                effective_at: Some(utc(1_700_000_000_000_000_000)),
+            },
+        );
+        let binding = f.view.bind_custody(origin, account, std::slice::from_ref(&listing), None);
+        let validity = CustodyBinding::subscribe(std::iter::once(&binding));
+        assert!(validity.current());
+        // A repeated Activated signal with only a fresh `effective_at` (e.g. PMUS ws/markets
+        // `transactTime` on every book tick) must NOT invalidate the listing's custody binding.
+        f.apply(
+            2,
+            at(2),
+            &Event::LifecycleSignal {
+                origin: origin.to_owned(),
+                target: listing.clone(),
+                kind: LifecycleKind::Activated,
+                detail: "MARKET_STATE_OPEN".to_owned(),
+                effective_at: Some(utc(1_700_000_005_000_000_000)),
+            },
+        );
+        assert!(
+            validity.current(),
+            "unchanged lifecycle state with fresh timestamp must keep custody binding valid"
+        );
+        // An actual lifecycle transition (Activated -> Halted) MUST invalidate immediately.
+        f.apply(
+            3,
+            at(3),
+            &Event::LifecycleSignal {
+                origin: origin.to_owned(),
+                target: listing,
+                kind: LifecycleKind::Halted,
+                detail: "MARKET_STATE_HALTED".to_owned(),
+                effective_at: Some(utc(1_700_000_006_000_000_000)),
+            },
+        );
+        assert!(
+            !validity.current(),
+            "lifecycle state change must invalidate custody binding immediately"
+        );
     }
 }
 

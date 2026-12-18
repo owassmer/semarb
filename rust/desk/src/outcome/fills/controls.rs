@@ -649,41 +649,77 @@ mod coverage {
     }
 
     #[test]
-    fn an_unsequenced_quiet_book_gains_no_coverage_from_its_socket_neighbour() {
+    fn an_unsequenced_quiet_book_on_an_unbroken_push_socket_resolves_continuous_coverage_and_fails_closed_on_gap() {
         let mut socket = Socket::new();
         let id = socket.btc_listing.id();
         let unseq_listing = exact::name::Agreement::of(exact::name::Scoped::of(id.registry(), b"UNSEQ-USD"));
+        let rest_listing = exact::name::Agreement::of(exact::name::Scoped::of(id.registry(), b"REST-USD"));
         let book = socket.fold.folded().market.book("coinbase", &socket.btc_listing).unwrap();
         let (ask, bid) = (book.asks.first().unwrap(), book.bids.first().unwrap());
         let unseq_open = Transition {
             cut: socket.first.cut + 2,
             stamp: socket.first.stamp,
-            ops: vec![Op::Apply {
-                event: Event::BookSnapshot {
-                    origin: "coinbase".into(),
-                    stream_id: socket.stream_id,
-                    listing: unseq_listing.clone(),
-                    extent: BookExtent::Full,
-                    bids: vec![bid],
-                    asks: vec![ask],
-                    sequence: None,
+            ops: vec![
+                Op::Apply {
+                    event: Event::BookSnapshot {
+                        origin: "coinbase".into(),
+                        stream_id: socket.stream_id,
+                        listing: unseq_listing.clone(),
+                        extent: BookExtent::Full,
+                        bids: vec![bid.clone()],
+                        asks: vec![ask.clone()],
+                        sequence: None,
+                    },
+                    sequenced: false,
+                    sending_wall_ns: None,
                 },
-                sequenced: false,
-                sending_wall_ns: None,
-            }],
+                Op::Apply {
+                    event: Event::BookSnapshot {
+                        origin: "coinbase".into(),
+                        stream_id: 0,
+                        listing: rest_listing.clone(),
+                        extent: BookExtent::Full,
+                        bids: vec![bid],
+                        asks: vec![ask],
+                        sequence: None,
+                    },
+                    sequenced: false,
+                    sending_wall_ns: None,
+                },
+            ],
         };
         socket.fold.folded_mut().apply_transition(&unseq_open);
         let unseq_name = ("coinbase".to_owned(), scoped_key(unseq_listing.id()));
+        let rest_name = ("coinbase".to_owned(), scoped_key(rest_listing.id()));
         let mut fills = Fills::default();
+        fills.market_change(&Socket::gap(2, 0, 0));
         fills.market_change(&socket.change(&socket.btc_listing, socket.first.cut, 0));
         fills.market_change(&socket.change(&socket.quiet_listing, socket.first.cut + 1, 0));
         fills.market_change(&socket.change(&unseq_listing, socket.first.cut + 2, 0));
-        // The active neighbour updates 3 s later on the same socket.
+        fills.market_change(&Observed::Book {
+            origin: "coinbase".into(),
+            slot: 99,
+            listing: Arc::new(rest_listing),
+            made: tape::shm::changes::Made {
+                receipt: socket.first.cut + 2,
+                stream_id: 0,
+                monotonic_ns: socket.first.stamp.monotonic_ns,
+                wall_ns: socket.first.stamp.wall_ns,
+            },
+            top: tape::shm::changes::Top { epoch: 0, held: true, bid: None, ask: None },
+            depth: &tape::shm::cells::CellRead::default(),
+        });
+        // The active neighbour updates 3 s later on the same unbroken push socket.
         let books = socket.update(socket.first.cut + 3, 3, 25);
         fills.market_change(&socket.change(&socket.btc_listing, socket.first.cut + 3, 3));
-        // The sequenced quiet book borrows its socket's continuous clock; the unsequenced one
-        // (matching PMUS marketData) never borrows neighbour updates and gains zero coverage.
+        // Both sequenced and unsequenced books on an unbroken live TCP/TLS push socket
+        // (matching PMUS ws/markets and IBKR TWS) observe `(0, 3s)` of unbroken silence,
+        // while a non-stream REST snapshot (`stream_id == 0`) still gains zero coverage.
         assert_eq!(fills.activity.span(&socket.quiet, &books), Some((0, 3 * SECOND)));
+        assert_eq!(fills.activity.span(&unseq_name, &books), Some((0, 3 * SECOND)));
+        assert_eq!(fills.activity.span(&rest_name, &books), None);
+        // Adversarial: once the push stream suffers a gap, the unsequenced book fails closed.
+        fills.market_change(&Socket::gap(2, 10, 12));
         assert_eq!(fills.activity.span(&unseq_name, &books), None);
     }
 
@@ -1192,7 +1228,7 @@ mod coverage {
             });
         }
         let gbooks = BookIndex::at(&gview);
-        let (_, cond) = gapped.activity.span_and_triggered(
+        let (_, cond, _) = gapped.activity.span_and_triggered(
             &name,
             std::slice::from_ref(&series_key),
             &gbooks,

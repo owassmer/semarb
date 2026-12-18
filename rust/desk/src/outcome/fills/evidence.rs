@@ -155,11 +155,17 @@ impl Reads for LiveReads<'_> {
         let Some(rtt) = self.routes.measured(origin) else {
             return Some(None);
         };
-        let (span, triggered) = self.fills.activity.span_and_triggered(&name, streams, self.books, now);
+        let (span, triggered, active_end) =
+            self.fills.activity.span_and_triggered(&name, streams, self.books, now);
+        let confirmed_ns = match (self.books.observed(&name), active_end) {
+            (Some(obs), Some(end)) if obs >= end => Some(obs),
+            (Some(_) | None, Some(end)) => Some(end),
+            (obs, None) => obs,
+        };
         Some(depth::floors_of(
             span,
             triggered,
-            self.books.observed(&name),
+            confirmed_ns,
             Some(rtt),
             now,
             priced,
@@ -535,9 +541,13 @@ impl FillEvidence {
             return (None, None, observed_ns);
         };
         let Some((span, active_bounds)) =
-            window.resolve(origin, clock.continuity, observed_ns, &self.sockets)
+            window.resolve(origin, clock.continuity, &self.sockets)
         else {
             return (None, None, observed_ns);
+        };
+        let confirmed_ns = match observed_ns {
+            Some(obs) if obs >= active_bounds.1 => Some(obs),
+            Some(_) | None => Some(active_bounds.1),
         };
         let triggered = self.triggers.worst_triggered_raw(
             Some(active_bounds),
@@ -546,7 +556,7 @@ impl FillEvidence {
             streams,
             now,
         );
-        (span, triggered, observed_ns)
+        (span, triggered, confirmed_ns)
     }
 }
 

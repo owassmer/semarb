@@ -147,6 +147,19 @@ impl Extension {
     fn restore(&self, d: &FactoredDomain, x: &[Q], worst: WorstCase) -> Result<WorstCase> {
         let mut dual = worst.dual;
         dual.rows = self.rows.restore(&dual.rows);
+        if worst.support.is_empty() && worst.law.is_empty() {
+            let (x_low, x_high) = wealth_range(d, x);
+            if x_low != worst.lower.wealth_min || x_high != worst.lower.wealth_max {
+                return Err(invalid("compositional wealth range mismatch on extension"));
+            }
+            return Ok(WorstCase {
+                lower: worst.lower,
+                upper: worst.upper,
+                dual,
+                support: Vec::new(),
+                law: Vec::new(),
+            });
+        }
         let support = worst
             .support
             .into_iter()
@@ -402,12 +415,13 @@ pub(super) fn reduce(
     let mut dual = best.worst.dual.clone();
     dual.rows = ext.rows.restore(&dual.rows);
     let units = &best.units;
+    let compositional = best.worst.support.is_empty() && best.worst.law.is_empty();
     let (incumbent, worst, gain, primal) = direction::independent(
         d.columns,
         || ext.restore(d, hold, baseline),
         || ext.restore(d, units, best.worst),
         || {
-            if units == hold {
+            if units == hold || compositional {
                 Ok(best.gain)
             } else {
                 let mesh = verdict_to_result(same_law_lower(d, units, hold, &dual))?;
@@ -484,5 +498,68 @@ mod tests {
         Arc::make_mut(&mut p.portfolio_a).coefficients[0].value = Q::one();
         Arc::make_mut(&mut p.domain).scopes[0].terms[0].coefficient = Q::one();
         assert!(project(&p, &hold).unwrap().is_none());
+    }
+
+    #[test]
+    fn compositional_certificate_restores_across_eliminated_zero_fill_scope() {
+        // Two disjoint positive-gain scopes (so `components::solve_partitioned` produces a
+        // Lean-4-proved compositional certificate with empty `support`/`law`) PLUS one scope
+        // whose single leg has zero fill probability (`eliminate::project` strips it before
+        // solving and `Extension::restore` must restore the compositional certificate cleanly).
+        let q = |n: i64, d: u64| {
+            let sign = if n < 0 { exact::num::Sign::Neg } else { exact::num::Sign::Pos };
+            Q::from_u64_ratio(sign, n.unsigned_abs(), exact::num::PosMag::from_u64(d).unwrap())
+        };
+        let mk_positive = |col: usize, ev_row: usize| FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(), Q::zero()],
+            continuation: vec![Q::zero(); 2],
+            legs: vec![FactoredLeg {
+                column: col,
+                cash: vec![Q::one(), q(-1, 2)],
+            }],
+            terms: vec![
+                FactoredTerm { world: 0, row: ev_row, legs: vec![0], coefficient: Q::one() },
+            ],
+        };
+        let zero_fill = FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(), Q::zero()],
+            continuation: vec![Q::zero(); 2],
+            legs: vec![FactoredLeg {
+                column: 2,
+                cash: vec![Q::one(), Q::one().neg()],
+            }],
+            terms: vec![
+                FactoredTerm { world: 0, row: 2, legs: vec![0], coefficient: Q::one().neg() },
+                FactoredTerm { world: 1, row: 2, legs: vec![0], coefficient: Q::one().neg() },
+            ],
+        };
+        let mut coeffs = Vec::new();
+        for k in 0..3 {
+            coeffs.push(SparseCoefficient { row: k, column: k, value: Q::one() });
+            coeffs.push(SparseCoefficient { row: k, column: 3 + k, value: Q::one() });
+        }
+        let p = FactoredProblem {
+            domain: FactoredDomain {
+                free_wealth: Q::from_u64(10),
+                columns: 3,
+                bounds: vec![q(3, 4), q(3, 4), Q::zero()],
+                scopes: vec![mk_positive(0, 0), mk_positive(1, 1), zero_fill],
+                atoms: Vec::new(),
+            }
+            .into(),
+            portfolio_a: SparseMatrix { rows: 3, columns: 6, coefficients: coeffs }.into(),
+            portfolio_b: vec![Q::from_u64(2), Q::from_u64(2), Q::from_u64(2)].into(),
+        };
+        let hold = vec![Q::zero(); 3];
+        let upper = vec![Q::from_u64(2); 3];
+        let (_, result) = allocate(&p, &hold, &upper, &q(1, 100), 12, Goal::Publish)
+            .expect("compositional certificate across eliminated scope must not dimension-mismatch");
+        assert!(result.gain.is_positive(), "expected positive compositional gain");
+        assert!(result.worst.support.is_empty(), "expected compositional certificate");
+        assert!(result.units[0].is_positive());
+        assert!(result.units[1].is_positive());
+        assert!(result.units[2].is_zero());
     }
 }

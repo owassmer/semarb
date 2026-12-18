@@ -3003,6 +3003,9 @@ pub fn run_dynamic_ws_pool(
                         let batch_stamp = sink.arrived(
                             &origin, batch_stamp, c.ws.arrived_wall_ns(), &mut c.arrivals,
                         );
+                        if c.ws.received_peer_frame() {
+                            c.last_activity = Instant::now();
+                        }
                         if !msg_buf.is_empty() {
                             c.last_activity = Instant::now();
                             for msg in msg_buf.drain(..) {
@@ -3269,6 +3272,9 @@ pub fn run_sharded_ws_worker(
                             &origin, batch_stamp, conn.ws.arrived_wall_ns(), &mut conn.arrivals,
                         );
                         let mut closed = false;
+                        if conn.ws.received_peer_frame() {
+                            conn.last_activity = Instant::now();
+                        }
                         if !msg_buf.is_empty() {
                             conn.last_activity = Instant::now();
                             for msg in msg_buf.drain(..) {
