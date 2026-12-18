@@ -11,7 +11,7 @@ use view::encoding::{Encoded, Form, Input, Malformed};
 use view::{encoded_choice, encoded_record};
 
 encoded_record!(SystemOne {
-    origin_cut, evict_ended, ended, purged, receipts, tick_frontier, declarations, construction_search, text_keys, version, claims, graph, term_clock, scope_index, listings, unread, hidden, cohorts, inheritors, constructions, decision, recount, authority_counts, by_clause, combinations_by_leg, aligned, whole_text, names, values, scalar_run, observing, under, verbatim, fixed_on, fixing_of, fixing_basis, fixing_dirty, verbatim_of, verbatim_signed, anchors, counts, changed_trials, changed_terms, changed_parents, changed_pools, stated_under, kinds, untried, families, undeclared, weighed, pools, pool_programs, prior_pools, applicable, pages, documents, unreadable_governing, naming, at_tick_zero, tick_zero, reading_kind, without_candidates, lessons, keeping, taught, taught_records, deferred, rebuilds, observed;
+    origin_cut, evict_ended, ended, purged, receipts, tick_frontier, declarations, construction_search, text_keys, version, claims, graph, term_clock, scope_index, listings, unread, hidden, cohorts, inheritors, constructions, decision, recount, authority_counts, by_clause, combinations_by_leg, aligned, whole_text, names, values, scalar_run, observing, under, verbatim, fixed_on, fixing_of, fixing_basis, fixing_dirty, verbatim_of, verbatim_signed, anchors, counts, changed_trials, changed_terms, changed_parents, changed_pools, stated_under, kinds, untried, families, undeclared, weighed, pools, pool_programs, prior_pools, applicable, pages, documents, unreadable_governing, naming, at_tick_zero, tick_zero, reading_kind, without_candidates, lessons, keeping, taught, taught_records, deferred, dirty_spaces, observed;
     derived strings, compiler, reader, bodies, programs
 });
 
@@ -90,7 +90,7 @@ impl SystemOne {
         out.put_btree_map(&self.taught)?;
         out.put_btree_set(&self.taught_records)?;
         out.put(&self.deferred)?;
-        out.put(&self.rebuilds)?;
+        out.put(&self.dirty_spaces)?;
         self.observed.encode_stream(out)
     }
 }
@@ -187,7 +187,7 @@ encoded_choice!(Slot {
     1 => Word(f0),
 });
 encoded_record!(Lesson { evidence, record, choice, programs, layers, slots, bodies, construction });
-encoded_record!(Construction { pool, space, unexplained, members, settled_members, offers, literals, trials, absorbed_trials, failures, slots, strikes, coordinates; derived form_prefix });
+encoded_record!(Construction { pool, space, unexplained, members, settled_members, offers, literals, failures, slots, strikes, coordinates; derived form_prefix });
 encoded_record!(Binding { fixing, declared, governing, documents, evidence, combination });
 
 impl Encoded for PortLayout {

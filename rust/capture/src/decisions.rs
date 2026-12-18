@@ -419,7 +419,7 @@ mod tests {
         let valid = json!({"kind":"economic_decision","schema":1,"cut":7,
             "evidence_seqs":[2,6,2],"decision":{"cut":7,"lower":"1/3","upper":"2/3"}});
         let bytes = serde_json::to_vec(&valid).expect("request");
-        let (_, dependencies) = decode_request(&bytes, Seq(9)).expect("record");
+        let (_, dependencies, _) = decode_request(&bytes, Seq(9)).expect("record");
         assert_eq!(dependencies, vec![Seq(2), Seq(6)]);
         for mutation in [
             json!({"kind":"order","schema":1,"cut":7,"evidence_seqs":[],"decision":{"cut":7}}),
@@ -441,7 +441,7 @@ mod tests {
         };
         let mut request = blob_request(reference, 7);
         request["evidence_seqs"] = json!([2, 2]);
-        let (record, dependencies) = decode_request(
+        let (record, dependencies, _) = decode_request(
             &serde_json::to_vec(&request).expect("reference request"),
             Seq(9),
         )

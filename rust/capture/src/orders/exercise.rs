@@ -578,7 +578,7 @@ mod tests {
         let path = dir.join("books.cells");
         let cells = Cells::create(&path, 22).expect("cells");
         cells.origin("kalshi", 4, false).expect("open origin");
-        let slot = cells.register_book("kalshi", b"kalshi market", b"KX-GUARD").expect("book");
+        let slot = cells.slot("kalshi", b"kalshi market", b"KX-GUARD").expect("book");
         let bids = [(46i64, 5i64)];
         let asks = [(47i64, 5i64)];
         let snapshot = CellBook {

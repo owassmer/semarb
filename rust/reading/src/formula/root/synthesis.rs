@@ -5,7 +5,7 @@ use super::*;
 use view::encoding::{Encoded, Form, Input, Malformed};
 use view::encoded_record;
 
-encoded_record!(VersionSpace { source, keys, working, seen, paid, graphs, unexplained });
+encoded_record!(VersionSpace { source, keys, working, seen, paid, total_trials, dirty, graphs, unexplained });
 encoded_record!(Trial { history, awards });
 encoded_record!(Source { fields, evidence, identity });
 /// A literal's unit is one of the three the source reading writes (`Source::read_outside`).

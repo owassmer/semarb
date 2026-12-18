@@ -39,13 +39,13 @@ impl PartialOrd for Num {
 
 /// Equal-valued literals share a numerical search cell only. Keep all
 /// occurrence addresses; a successful fit does not establish coreference.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Field {
     value: Q,
     unit: &'static str,
     sites: Vec<PassageText>,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Source {
     fields: Vec<Field>,
     evidence: Vec<PassageText>,
@@ -420,12 +420,37 @@ pub struct VersionSpace {
     source: Source,
     keys: Vec<FlowKey>,
     working: Vec<Trial>,
-    seen: Vec<Trial>,
-    /// What each history seen paid, by the history's bytes: a trial with a history already seen
-    /// is known in the time of a lookup.
-    paid: BTreeMap<Vec<u8>, Awards>,
+    /// Distinct `(history, awards)` trials seen, with exact signed multiplicity counts
+    /// (`CONSTITUTION.md` §III.4) so confirming duplicates share one `Trial` allocation and
+    /// retractions/revisions update in place with zero rebuilds and zero arbitrary trial caps.
+    seen: BTreeMap<Vec<u8>, (Trial, usize)>,
+    /// Distinct awards observed per history key with exact multiplicity counts, enabling exact
+    /// in-place contradiction recovery when a conflicting determination is retracted.
+    paid: BTreeMap<Vec<u8>, Vec<(Awards, usize)>>,
+    total_trials: usize,
+    dirty: bool,
     graphs: Vec<Program>,
     unexplained: Option<String>,
+}
+
+fn push_q_bytes(out: &mut Vec<u8>, value: &Q) {
+    let count = |n: usize| u64::try_from(n).expect("a length fits 64 bits").to_le_bytes();
+    match value {
+        Q::Zero => out.push(0),
+        Q::Of { sign, size } => {
+            out.push(match sign {
+                Sign::Pos => 1,
+                // classified(wire_fact): the third of a sign's three tags
+                Sign::Neg => 2,
+            });
+            for mag in [size.numer().as_mag(), size.denom().as_mag()] {
+                out.extend(count(mag.limb_len()));
+                for i in 0..mag.limb_len() {
+                    out.extend(mag.limb_at(i).to_le_bytes());
+                }
+            }
+        }
+    }
 }
 
 /// A history as bytes that are equal exactly where the histories are: each name with its length,
@@ -436,23 +461,14 @@ fn history_key(history: &Bindings) -> Vec<u8> {
     for (name, value) in history {
         out.extend(count(name.len()));
         out.extend(name.as_bytes());
-        match value {
-            Q::Zero => out.push(0),
-            Q::Of { sign, size } => {
-                out.push(match sign {
-                    Sign::Pos => 1,
-                    // classified(wire_fact): the third of a sign's three tags
-                    Sign::Neg => 2,
-                });
-                for mag in [size.numer().as_mag(), size.denom().as_mag()] {
-                    out.extend(count(mag.limb_len()));
-                    for i in 0..mag.limb_len() {
-                        out.extend(mag.limb_at(i).to_le_bytes());
-                    }
-                }
-            }
-        }
+        push_q_bytes(&mut out, value);
     }
+    out
+}
+
+fn trial_key(trial: &Trial) -> Vec<u8> {
+    let mut out = Vec::new();
+    view::encoding::Encoded::encode(trial, &mut out);
     out
 }
 
@@ -465,8 +481,10 @@ impl VersionSpace {
             source,
             keys,
             working: vec![],
-            seen: vec![],
+            seen: BTreeMap::new(),
             paid: BTreeMap::new(),
+            total_trials: 0,
+            dirty: false,
             graphs: vec![],
             unexplained: None,
         })
@@ -483,7 +501,12 @@ impl VersionSpace {
             *g = programs.share(g);
         }
     }
+    /// Total determinations absorbed (counting multiplicities identically to full replay).
     pub fn trials(&self) -> usize {
+        self.total_trials
+    }
+    /// Number of distinct `(history, awards)` payloads retained in memory.
+    pub fn distinct_trials(&self) -> usize {
         self.seen.len()
     }
     pub fn working(&self) -> usize {
@@ -511,7 +534,7 @@ impl VersionSpace {
             let mut refuting: Option<Trial> = None;
             for g in found {
                 let mut holds = true;
-                for t in &self.seen {
+                for (t, _) in self.seen.values() {
                     if !self.admits(&g, t)? {
                         holds = false;
                         if refuting.is_none() && !self.working.contains(t) {
@@ -537,23 +560,161 @@ impl VersionSpace {
             }
         }
     }
-    pub fn observe(&mut self, trial: Trial) -> Result<Narrowing, String> {
-        if let Some(why) = &self.unexplained {
-            return Ok(Narrowing::Unexplained(why.clone()));
+
+    fn record_multiplicity(&mut self, trial: &Trial) -> (Vec<u8>, bool) {
+        let hkey = history_key(&trial.history);
+        let tkey = trial_key(trial);
+        self.total_trials += 1;
+        match self.seen.get_mut(&tkey) {
+            Some((_, count)) => *count += 1,
+            None => {
+                self.seen.insert(tkey, (trial.clone(), 1));
+            }
         }
+        let entries = self.paid.entry(hkey.clone()).or_default();
+        if let Some((_, count)) = entries.iter_mut().find(|(a, _)| a == &trial.awards) {
+            *count += 1;
+        } else {
+            entries.push((trial.awards.clone(), 1));
+        }
+        let conflict = entries.len() > 1;
+        (hkey, conflict)
+    }
+
+    /// Record a trial when the space has deferred edits pending (`sync` will resynthesize once).
+    pub fn observe_deferred(&mut self, trial: Trial) -> Result<(), String> {
         if trial.awards.keys().any(|k| !self.keys.contains(k)) {
             return Err("foreign execution label".into());
         }
-        let key = history_key(&trial.history);
-        if self.paid.get(&key).is_some_and(|awards| *awards != trial.awards) {
+        self.record_multiplicity(&trial);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Retract one occurrence of `trial` in place without resynthesizing yet; call [`Self::sync`]
+    /// at the batch boundary.
+    pub fn retract_deferred(&mut self, trial: &Trial) -> bool {
+        let tkey = trial_key(trial);
+        let removed_distinct = match self.seen.get_mut(&tkey) {
+            Some((_, count)) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => {
+                self.seen.remove(&tkey);
+                true
+            }
+            None => return false,
+        };
+        if self.total_trials > 0 {
+            self.total_trials -= 1;
+        }
+        let hkey = history_key(&trial.history);
+        if let Some(entries) = self.paid.get_mut(&hkey) {
+            if let Some(pos) = entries.iter().position(|(a, _)| a == &trial.awards) {
+                if entries[pos].1 > 1 {
+                    entries[pos].1 -= 1;
+                } else {
+                    entries.remove(pos);
+                }
+            }
+            if entries.is_empty() {
+                self.paid.remove(&hkey);
+            }
+        }
+        if removed_distinct {
+            self.working.retain(|w| w != trial);
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Update the version space's literal/document [`Source`] in place; call [`Self::sync`] to
+    /// re-evaluate existing trials against the new source without needing `Construction.trials`.
+    pub fn set_source_deferred(&mut self, source: Source) -> bool {
+        if self.source == source {
+            return false;
+        }
+        self.source = source;
+        self.dirty = true;
+        true
+    }
+
+    /// Reconcile any deferred retractions, observations, or source updates in one in-place pass.
+    /// Returns `true` if `graphs` or `unexplained` changed.
+    pub fn sync(&mut self) -> Result<bool, String> {
+        if !self.dirty {
+            return Ok(false);
+        }
+        self.dirty = false;
+        let before_graphs = self.graphs.clone();
+        let before_unexplained = self.unexplained.clone();
+        if self.total_trials == 0 {
+            self.working.clear();
+            self.graphs.clear();
+            self.unexplained = None;
+            return Ok(self.graphs != before_graphs || self.unexplained != before_unexplained);
+        }
+        if self.paid.values().any(|entries| entries.len() > 1) {
+            self.graphs.clear();
+            self.unexplained = Some("two trials with one history paid differently".to_owned());
+            return Ok(self.graphs != before_graphs || self.unexplained != before_unexplained);
+        }
+        self.unexplained = None;
+        self.working.retain(|t| self.seen.contains_key(&trial_key(t)));
+        if self.working.is_empty() {
+            if let Some((first, _)) = self.seen.values().next() {
+                self.working.push(first.clone());
+            }
+        }
+        match self.resynthesize()? {
+            Ok(graphs) => {
+                self.graphs = graphs.into_iter().map(Program::new).collect();
+            }
+            Err(why) => {
+                self.graphs.clear();
+                self.unexplained = Some(why);
+            }
+        }
+        Ok(self.graphs != before_graphs || self.unexplained != before_unexplained)
+    }
+
+    /// Retract one occurrence of `trial` in place and immediately resynchronize.
+    pub fn retract(&mut self, trial: &Trial) -> Result<bool, String> {
+        if !self.retract_deferred(trial) {
+            return Ok(false);
+        }
+        self.sync()
+    }
+
+    /// Replace the source in place and immediately resynchronize against all held trials.
+    pub fn resource(&mut self, source: Source) -> Result<bool, String> {
+        if !self.set_source_deferred(source) {
+            return Ok(false);
+        }
+        self.sync()
+    }
+
+    pub fn observe(&mut self, trial: Trial) -> Result<Narrowing, String> {
+        if trial.awards.keys().any(|k| !self.keys.contains(k)) {
+            return Err("foreign execution label".into());
+        }
+        if self.dirty {
+            let _ = self.sync()?;
+        }
+        let was_empty = self.total_trials == 0;
+        let (_, conflict) = self.record_multiplicity(&trial);
+        if let Some(why) = &self.unexplained {
+            return Ok(Narrowing::Unexplained(why.clone()));
+        }
+        if conflict {
             let why = "two trials with one history paid differently".to_owned();
+            self.graphs.clear();
             self.unexplained = Some(why.clone());
             return Ok(Narrowing::Unexplained(why));
         }
-        self.paid.insert(key, trial.awards.clone());
-        if self.seen.is_empty() {
-            self.working.push(trial.clone());
-            self.seen.push(trial);
+        if was_empty {
+            self.working.push(trial);
             return Ok(match self.resynthesize()? {
                 Ok(graphs) => {
                     self.graphs = graphs.into_iter().map(Program::new).collect();
@@ -569,7 +730,6 @@ impl VersionSpace {
         for g in &self.graphs {
             admitted.push(self.admits(g, &trial)?);
         }
-        self.seen.push(trial.clone());
         if admitted.iter().all(|&a| a) {
             return Ok(Narrowing::Confirmed);
         }
@@ -728,4 +888,78 @@ pub fn rank_questions(
 
 #[path = "root/synthesis.rs"]
 mod root;
+
+#[cfg(test)]
+mod in_place_tests {
+    use super::*;
+    use crate::corpus::Document;
+    use crate::source_text::SourceText;
+    use exact::name::{Scoped, Source as NameSource};
+    use exact::schema::SourceVersion;
+    use view::source::sha256_digest;
+
+    fn make_source(name: &str, text: &str) -> Source {
+        let bytes = text.as_bytes().to_vec();
+        let version = SourceVersion {
+            source: NameSource::of(Scoped::of(b"test source", name.as_bytes())),
+            digest: sha256_digest(&bytes),
+        };
+        let doc = Document::of(version, bytes.into()).expect("document");
+        let st = SourceText::read(&doc).expect("source text");
+        Source::read(&[&st]).expect("read source")
+    }
+
+    #[test]
+    fn in_place_version_space_deduplicates_multiplicities_retracts_conflicts_and_resources() {
+        let key = FlowKey {
+            obligation: "winner".to_owned(),
+            asset: (b"asset".to_vec(), b"USD".to_vec()),
+            observation: super::super::Clock::Event("obs".to_owned()),
+            due: super::super::Clock::Event("settle".to_owned()),
+        };
+        let src_wide = make_source("rules-v1", "Pay $1 if value >= 100 else $0.");
+        let mut space = VersionSpace::new(src_wide, vec![key.clone()]).expect("space");
+
+        let mk_trial = |x: u64, pay: u64| Trial {
+            history: BTreeMap::from([("x".to_owned(), Q::from_u64(x))]),
+            awards: BTreeMap::from([(key.clone(), Q::from_u64(pay))]),
+        };
+
+        let t_win = mk_trial(150, 1);
+        let t_lose = mk_trial(50, 0);
+        assert!(matches!(space.observe(t_win.clone()).unwrap(), Narrowing::Seeded));
+        assert!(space.unexplained().is_none());
+        assert!(!space.graphs().is_empty());
+        let _ = space.observe(t_lose.clone()).unwrap();
+        assert!(space.unexplained().is_none());
+        assert!(!space.graphs().is_empty());
+
+        // 50 repeated confirming trials share 2 distinct payloads (zero unbounded growth, zero 4-trial cap).
+        for _ in 0..50 {
+            assert!(matches!(space.observe(t_win.clone()).unwrap(), Narrowing::Confirmed));
+        }
+        assert_eq!(space.trials(), 52);
+        assert_eq!(space.distinct_trials(), 2);
+
+        // Adversarial: observing a contradictory award for the same history marks Unexplained.
+        let t_bad = mk_trial(150, 0);
+        assert!(matches!(space.observe(t_bad.clone()).unwrap(), Narrowing::Unexplained(_)));
+        assert!(space.unexplained().is_some());
+        assert!(space.graphs().is_empty());
+
+        // In-place retraction of the conflicting trial restores consistency cleanly without rebuild().
+        assert!(space.retract(&t_bad).unwrap());
+        assert!(space.unexplained().is_none());
+        assert!(!space.graphs().is_empty());
+        assert_eq!(space.trials(), 52);
+
+        // In-place resource() narrows literals without dropping absorbed trial multiplicities.
+        let src_narrow = make_source("rules-v2", "Pay $1 when threshold 100 is met.");
+        let _ = space.resource(src_narrow).unwrap();
+        assert_eq!(space.trials(), 52);
+        assert!(space.unexplained().is_none());
+        assert!(!space.graphs().is_empty());
+    }
+}
+
 

@@ -2082,8 +2082,8 @@ mod tests {
         // 2. Positive: stochastic non-zero held wealth (`hold != 0` with base swings) still
         //    certifies cleanly via world-dependent bracketed domains.
         let mut p_stoch = p.clone();
-        Arc::make_mut(&mut p_stoch.domain).scopes[0].base = vec![Q::from_u64(2), Q::zero()];
-        Arc::make_mut(&mut p_stoch.domain).scopes[1].base = vec![Q::from_u64(1), Q::zero()];
+        std::sync::Arc::make_mut(&mut p_stoch.domain).scopes[0].base = vec![Q::from_u64(2), Q::zero()];
+        std::sync::Arc::make_mut(&mut p_stoch.domain).scopes[1].base = vec![Q::from_u64(1), Q::zero()];
         let hold_stoch = vec![q(1, 2), Q::zero(), Q::zero()];
         let (_, alloc_stoch) =
             solve_partitioned(&p_stoch, &hold_stoch, &upper, &q(1, 100), 12, Goal::Publish).unwrap();

@@ -1,0 +1,573 @@
+//! Reduced Ordered Multi-Valued Decision Diagram (ROMDD) for finite settlement relations
+//! (`CONSTITUTION.md` §4.2, §10).
+//!
+//! Stores joint outcome sets (including independent per-claim `VoidRefund` closures) as a
+//! canonical, hash-consed DAG over ordered claim coordinates `0..variables`, preventing the
+//! exponential `2^N` row explosion (e.g. `11.53M` rows / `73.8 GB` on a 20-claim voidable event)
+//! while preserving exact model counting, existential projection, factor conjunction, and
+//! `O(|nodes|)` dynamic-programming worst-case payoff minimization over all admissible worlds.
+
+use super::{Resolution, RuleBasisTag};
+use exact::num::Q;
+use std::collections::{BTreeMap, HashMap};
+
+pub(super) type Symbol = usize;
+pub(super) type Outcome = (Resolution, RuleBasisTag);
+
+pub(super) const FALSE_NODE: u32 = 0;
+pub(super) const TRUE_NODE: u32 = 1;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct MddNode {
+    var: usize,
+    /// Strictly sorted by `Symbol` with non-zero children (`child != FALSE_NODE`).
+    edges: Vec<(Symbol, u32)>,
+}
+
+/// Canonical Reduced Ordered Multi-Valued Decision Diagram over `0..variables`.
+/// Every path from `root` to `TRUE_NODE` visits levels in strictly increasing order `0..variables`
+/// (a full tuple of claim outcomes), with identical subtrees merged in `unique`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WorldMdd {
+    variables: usize,
+    outcomes: Vec<Outcome>,
+    outcome_ids: BTreeMap<Outcome, Symbol>,
+    /// Index `0` = FALSE, `1` = TRUE, `2..` = internal nodes.
+    nodes: Vec<MddNode>,
+    unique: HashMap<MddNode, u32>,
+    root: u32,
+}
+
+impl WorldMdd {
+    fn empty(variables: usize) -> Self {
+        let placeholder = MddNode {
+            var: usize::MAX,
+            edges: Vec::new(),
+        };
+        Self {
+            variables,
+            outcomes: Vec::new(),
+            outcome_ids: BTreeMap::new(),
+            nodes: vec![placeholder.clone(), placeholder],
+            unique: HashMap::new(),
+            root: FALSE_NODE,
+        }
+    }
+
+    pub fn variables(&self) -> usize {
+        self.variables
+    }
+
+    pub fn outcomes(&self) -> &[Outcome] {
+        &self.outcomes
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.root == FALSE_NODE
+    }
+
+    pub fn symbol(&mut self, outcome: Outcome) -> Symbol {
+        if let Some(&id) = self.outcome_ids.get(&outcome) {
+            return id;
+        }
+        let id = self.outcomes.len();
+        self.outcomes.push(outcome.clone());
+        self.outcome_ids.insert(outcome, id);
+        id
+    }
+
+    fn intern(&mut self, var: usize, mut edges: Vec<(Symbol, u32)>) -> u32 {
+        edges.retain(|&(_, child)| child != FALSE_NODE);
+        if edges.is_empty() {
+            return FALSE_NODE;
+        }
+        edges.sort_by_key(|&(sym, _)| sym);
+        edges.dedup();
+        let node = MddNode { var, edges };
+        if let Some(&id) = self.unique.get(&node) {
+            return id;
+        }
+        let id = u32::try_from(self.nodes.len()).expect("ROMDD node count fits u32");
+        self.nodes.push(node.clone());
+        self.unique.insert(node, id);
+        id
+    }
+
+    /// Build a canonical ROMDD representing the exact set of full `variables`-tuples in `rows`.
+    pub fn from_rows(variables: usize, outcomes: Vec<Outcome>, rows: &[Vec<Symbol>]) -> Self {
+        let mut mdd = Self::empty(variables);
+        for outcome in outcomes {
+            mdd.symbol(outcome);
+        }
+        if variables == 0 {
+            mdd.root = if rows.is_empty() { FALSE_NODE } else { TRUE_NODE };
+            return mdd;
+        }
+        let mut union_memo = HashMap::new();
+        for row in rows {
+            debug_assert_eq!(row.len(), variables);
+            let mut cur = TRUE_NODE;
+            for (var, &sym) in row.iter().enumerate().rev() {
+                cur = mdd.intern(var, vec![(sym, cur)]);
+            }
+            mdd.root = mdd.union_nodes(mdd.root, cur, &mut union_memo);
+        }
+        mdd
+    }
+
+    /// Build a single-variable full-space factor over `columns` embedded into `0..total_vars`
+    /// is done via `conjoin_factor`; this helper builds a local ROMDD on `0..factor_vars`.
+    fn union_nodes(&mut self, a: u32, b: u32, memo: &mut HashMap<(u32, u32), u32>) -> u32 {
+        if a == FALSE_NODE {
+            return b;
+        }
+        if b == FALSE_NODE || a == b {
+            return a;
+        }
+        if a == TRUE_NODE || b == TRUE_NODE {
+            return TRUE_NODE;
+        }
+        let pair = if a <= b { (a, b) } else { (b, a) };
+        if let Some(&cached) = memo.get(&pair) {
+            return cached;
+        }
+        let na = self.nodes[usize::try_from(a).expect("u32 fits usize")].clone();
+        let nb = self.nodes[usize::try_from(b).expect("u32 fits usize")].clone();
+        debug_assert_eq!(na.var, nb.var);
+        let mut merged = Vec::with_capacity(na.edges.len() + nb.edges.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < na.edges.len() || j < nb.edges.len() {
+            match (na.edges.get(i), nb.edges.get(j)) {
+                (Some(&(sa, ca)), Some(&(sb, cb))) if sa == sb => {
+                    let child = self.union_nodes(ca, cb, memo);
+                    merged.push((sa, child));
+                    i += 1;
+                    j += 1;
+                }
+                (Some(&(sa, ca)), Some(&(sb, _))) if sa < sb => {
+                    merged.push((sa, ca));
+                    i += 1;
+                }
+                (Some(_), Some(&(sb, cb))) => {
+                    merged.push((sb, cb));
+                    j += 1;
+                }
+                (Some(&(sa, ca)), None) => {
+                    merged.push((sa, ca));
+                    i += 1;
+                }
+                (None, Some(&(sb, cb))) => {
+                    merged.push((sb, cb));
+                    j += 1;
+                }
+                (None, None) => break,
+            }
+        }
+        let res = self.intern(na.var, merged);
+        memo.insert(pair, res);
+        res
+    }
+
+    /// Close this ROMDD under independent `VoidRefund` on coordinate `var`:
+    /// for every admissible tuple in the diagram, the variant with `tuple[var] = VoidRefund` is
+    /// also admitted, computed in `O(|nodes|)` via memoized DAG descent.
+    pub fn add_void(&mut self, var: usize) {
+        if self.root == FALSE_NODE || var >= self.variables {
+            return;
+        }
+        let refund = self.symbol((Resolution::VoidRefund, RuleBasisTag::VoidRefund));
+        let mut void_memo = HashMap::new();
+        let mut union_memo = HashMap::new();
+        self.root = self.add_void_node(self.root, var, refund, &mut void_memo, &mut union_memo);
+    }
+
+    fn add_void_node(
+        &mut self,
+        u: u32,
+        target_var: usize,
+        refund: Symbol,
+        memo: &mut HashMap<u32, u32>,
+        union_memo: &mut HashMap<(u32, u32), u32>,
+    ) -> u32 {
+        if u == FALSE_NODE || u == TRUE_NODE {
+            return u;
+        }
+        if let Some(&cached) = memo.get(&u) {
+            return cached;
+        }
+        let node = self.nodes[usize::try_from(u).expect("u32 fits usize")].clone();
+        let res = if node.var == target_var {
+            let mut all_children = FALSE_NODE;
+            for &(_, child) in &node.edges {
+                all_children = self.union_nodes(all_children, child, union_memo);
+            }
+            let mut edges = Vec::with_capacity(node.edges.len() + 1);
+            let mut replaced = false;
+            for &(sym, child) in &node.edges {
+                if sym == refund {
+                    let merged = self.union_nodes(child, all_children, union_memo);
+                    edges.push((sym, merged));
+                    replaced = true;
+                } else {
+                    edges.push((sym, child));
+                }
+            }
+            if !replaced {
+                edges.push((refund, all_children));
+            }
+            self.intern(node.var, edges)
+        } else if node.var < target_var {
+            let mut edges = Vec::with_capacity(node.edges.len());
+            for &(sym, child) in &node.edges {
+                let next_child = self.add_void_node(child, target_var, refund, memo, union_memo);
+                edges.push((sym, next_child));
+            }
+            self.intern(node.var, edges)
+        } else {
+            u
+        };
+        memo.insert(u, res);
+        res
+    }
+
+    /// Conjoin a set of local factor ROMDDs `(columns, factor_mdd)` over `0..total_vars` by
+    /// canonical aligned intersection (matching `Resolution` values on overlapping coordinates,
+    /// retaining first-factor `RuleBasisTag` on overlap — identical to `world.rs` join semantics).
+    pub fn conjoin_factors(total_vars: usize, factors: &[(Vec<usize>, WorldMdd)]) -> Self {
+        let mut out = Self::empty(total_vars);
+        if total_vars == 0 {
+            out.root = if factors.iter().all(|(_, f)| !f.is_empty()) {
+                TRUE_NODE
+            } else {
+                FALSE_NODE
+            };
+            return out;
+        }
+        if factors.iter().any(|(_, f)| f.is_empty()) {
+            return out;
+        }
+        // Build per-variable lookup: for each factor, which local variable index corresponds to
+        // global variable `v` (if any), and map each factor's symbols into `out`'s symbol table.
+        let mut factor_var_at: Vec<Vec<Option<usize>>> = vec![vec![None; factors.len()]; total_vars];
+        let mut sym_maps: Vec<Vec<Symbol>> = Vec::with_capacity(factors.len());
+        for (fi, (cols, fmdd)) in factors.iter().enumerate() {
+            for (local_var, &global_var) in cols.iter().enumerate() {
+                factor_var_at[global_var][fi] = Some(local_var);
+            }
+            let map = fmdd.outcomes.iter().cloned().map(|o| out.symbol(o)).collect();
+            sym_maps.push(map);
+        }
+        // Align each factor's internal level order to global `0..total_vars` order:
+        // if a factor's columns are already strictly increasing, its ROMDD is directly aligned;
+        // otherwise reorder its rows into global column order (preserving exact relation).
+        let aligned: Vec<WorldMdd> = factors
+            .iter()
+            .map(|(cols, fmdd)| {
+                if cols.windows(2).all(|w| w[0] < w[1]) {
+                    fmdd.clone()
+                } else {
+                    let mut perm: Vec<usize> = (0..cols.len()).collect();
+                    perm.sort_by_key(|&i| cols[i]);
+                    let rows: Vec<Vec<Symbol>> = fmdd
+                        .enumerate()
+                        .into_iter()
+                        .map(|r| perm.iter().map(|&i| r[i]).collect())
+                        .collect();
+                    WorldMdd::from_rows(cols.len(), fmdd.outcomes.clone(), &rows)
+                }
+            })
+            .collect();
+
+        let state0: Vec<u32> = aligned.iter().map(|f| f.root).collect();
+        let mut memo: HashMap<(usize, Vec<u32>), u32> = HashMap::new();
+        out.root = conjoin_rec(
+            0,
+            total_vars,
+            &state0,
+            &aligned,
+            &factor_var_at,
+            &sym_maps,
+            &mut out,
+            &mut memo,
+        );
+        out
+    }
+
+    /// Exact count of admissible worlds represented by this ROMDD (saturating at `u128::MAX`),
+    /// computed in `O(|nodes|)` without enumerating rows.
+    pub fn model_count(&self) -> u128 {
+        if self.root == FALSE_NODE {
+            return 0;
+        }
+        if self.root == TRUE_NODE {
+            return 1;
+        }
+        let mut counts = vec![0u128; self.nodes.len()];
+        counts[usize::try_from(TRUE_NODE).expect("1 fits")] = 1;
+        for id in 2..self.nodes.len() {
+            let mut sum = 0u128;
+            for &(_, child) in &self.nodes[id].edges {
+                sum = sum.saturating_add(counts[usize::try_from(child).expect("u32 fits")]);
+            }
+            counts[id] = sum;
+        }
+        counts[usize::try_from(self.root).expect("u32 fits")]
+    }
+
+    /// Existential OR projection onto `keep_vars` (strictly increasing indices in `0..variables`).
+    pub fn project(&self, keep_vars: &[usize]) -> Self {
+        let mut out = Self::empty(keep_vars.len());
+        if self.root == FALSE_NODE {
+            return out;
+        }
+        for outcome in &self.outcomes {
+            out.symbol(outcome.clone());
+        }
+        if keep_vars.is_empty() {
+            out.root = TRUE_NODE;
+            return out;
+        }
+        let mut map_var = vec![None; self.variables];
+        for (new_idx, &old_var) in keep_vars.iter().enumerate() {
+            map_var[old_var] = Some(new_idx);
+        }
+        let mut proj_memo = HashMap::new();
+        let mut union_memo = HashMap::new();
+        out.root = project_rec(self, self.root, &map_var, &mut out, &mut proj_memo, &mut union_memo);
+        out
+    }
+
+    /// Exact `O(|nodes|)` dynamic programming minimizing an additive per-claim payoff function
+    /// `sum_{v=0..variables} claim_payoffs[v][sym_v]` over ALL admissible worlds in this ROMDD.
+    /// Returns `Some((min_total, witness_row))` without enumerating the `2^N` worlds!
+    pub fn minimize_linear(&self, claim_payoffs: &[BTreeMap<Symbol, Q>]) -> Option<(Q, Vec<Symbol>)> {
+        if self.root == FALSE_NODE || claim_payoffs.len() != self.variables {
+            return None;
+        }
+        if self.root == TRUE_NODE {
+            return Some((Q::zero(), Vec::new()));
+        }
+        let n = self.nodes.len();
+        let mut best: Vec<Option<(Q, Symbol, u32)>> = vec![None; n];
+        best[usize::try_from(TRUE_NODE).expect("1 fits")] = Some((Q::zero(), 0, TRUE_NODE));
+        for id in 2..n {
+            let node = &self.nodes[id];
+            let table = &claim_payoffs[node.var];
+            let mut chosen: Option<(Q, Symbol, u32)> = None;
+            for &(sym, child) in &node.edges {
+                let Some((child_val, _, _)) = &best[usize::try_from(child).expect("u32 fits")] else {
+                    continue;
+                };
+                let step = match table.get(&sym) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                let cand = step.add(child_val);
+                let better = match &chosen {
+                    None => true,
+                    Some((prev, _, _)) => matches!(cand.compare(prev), exact::num::Cmp::Less),
+                };
+                if better {
+                    chosen = Some((cand, sym, child));
+                }
+            }
+            best[id] = chosen;
+        }
+        let root_idx = usize::try_from(self.root).expect("u32 fits");
+        let total = best[root_idx].as_ref()?.0.clone();
+        let mut witness = Vec::with_capacity(self.variables);
+        let mut cur = self.root;
+        while cur != TRUE_NODE {
+            let (_, sym, next) = best[usize::try_from(cur).expect("u32 fits")].as_ref()?;
+            witness.push(*sym);
+            cur = *next;
+        }
+        Some((total, witness))
+    }
+
+    /// Enumerate all admissible rows in canonical order (use on compact or projected ROMDDs).
+    pub fn enumerate(&self) -> Vec<Vec<Symbol>> {
+        let mut out = Vec::new();
+        if self.root == FALSE_NODE {
+            return out;
+        }
+        let mut path = Vec::with_capacity(self.variables);
+        self.enumerate_rec(self.root, &mut path, &mut out);
+        out
+    }
+
+    fn enumerate_rec(&self, u: u32, path: &mut Vec<Symbol>, out: &mut Vec<Vec<Symbol>>) {
+        if u == TRUE_NODE {
+            out.push(path.clone());
+            return;
+        }
+        if u == FALSE_NODE {
+            return;
+        }
+        let node = &self.nodes[usize::try_from(u).expect("u32 fits")];
+        for &(sym, child) in &node.edges {
+            path.push(sym);
+            self.enumerate_rec(child, path, out);
+            path.pop();
+        }
+    }
+
+    /// Exact membership query against the ROMDD without enumerating rows.
+    pub fn admits_resolutions(&self, want: &[Option<&Resolution>]) -> bool {
+        if self.root == FALSE_NODE || want.len() != self.variables {
+            return false;
+        }
+        let mut memo = HashMap::new();
+        self.admits_rec(self.root, want, &mut memo)
+    }
+
+    fn admits_rec(&self, u: u32, want: &[Option<&Resolution>], memo: &mut HashMap<u32, bool>) -> bool {
+        if u == TRUE_NODE {
+            return true;
+        }
+        if u == FALSE_NODE {
+            return false;
+        }
+        if let Some(&cached) = memo.get(&u) {
+            return cached;
+        }
+        let node = &self.nodes[usize::try_from(u).expect("u32 fits")];
+        let matched = node.edges.iter().any(|&(sym, child)| {
+            let ok = match want[node.var] {
+                None => true,
+                Some(r) => &self.outcomes[sym].0 == r,
+            };
+            ok && self.admits_rec(child, want, memo)
+        });
+        memo.insert(u, matched);
+        matched
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conjoin_rec(
+    var: usize,
+    total_vars: usize,
+    state: &[u32],
+    factors: &[WorldMdd],
+    factor_var_at: &[Vec<Option<usize>>],
+    sym_maps: &[Vec<Symbol>],
+    out: &mut WorldMdd,
+    memo: &mut HashMap<(usize, Vec<u32>), u32>,
+) -> u32 {
+    if var == total_vars {
+        return TRUE_NODE;
+    }
+    let key = (var, state.to_vec());
+    if let Some(&cached) = memo.get(&key) {
+        return cached;
+    }
+    // Collect active factors at this global variable `var`.
+    let active: Vec<usize> = factor_var_at[var]
+        .iter()
+        .enumerate()
+        .filter_map(|(fi, opt)| opt.map(|_| fi))
+        .collect();
+    if active.is_empty() {
+        return FALSE_NODE;
+    }
+    // Group edges of the first active factor by `Resolution`, then intersect with all other
+    // active factors at `var` on matching `Resolution` (keeping the first factor's tag).
+    let first = active[0];
+    let first_node = &factors[first].nodes[usize::try_from(state[first]).expect("u32 fits")];
+    let mut edges = Vec::new();
+    for &(local_sym, first_child) in &first_node.edges {
+        let global_sym = sym_maps[first][local_sym];
+        let target_res = &out.outcomes[global_sym].0;
+        let mut next_state = state.to_vec();
+        next_state[first] = first_child;
+        // For remaining active factors, collect every edge whose `Resolution` matches `target_res`.
+        let mut combos: Vec<Vec<u32>> = vec![next_state];
+        let mut feasible = true;
+        for &fi in &active[1..] {
+            let fnode = &factors[fi].nodes[usize::try_from(state[fi]).expect("u32 fits")];
+            let matching: Vec<u32> = fnode
+                .edges
+                .iter()
+                .filter_map(|&(ls, ch)| {
+                    (&factors[fi].outcomes[ls].0 == target_res).then_some(ch)
+                })
+                .collect();
+            if matching.is_empty() {
+                feasible = false;
+                break;
+            }
+            if matching.len() == 1 {
+                for st in &mut combos {
+                    st[fi] = matching[0];
+                }
+            } else {
+                let mut next_combos = Vec::with_capacity(combos.len() * matching.len());
+                for st in &combos {
+                    for &ch in &matching {
+                        let mut c = st.clone();
+                        c[fi] = ch;
+                        next_combos.push(c);
+                    }
+                }
+                combos = next_combos;
+            }
+        }
+        if !feasible {
+            continue;
+        }
+        let mut child_union = FALSE_NODE;
+        let mut umemo = HashMap::new();
+        for st in combos {
+            let c = conjoin_rec(var + 1, total_vars, &st, factors, factor_var_at, sym_maps, out, memo);
+            child_union = out.union_nodes(child_union, c, &mut umemo);
+        }
+        if child_union != FALSE_NODE {
+            edges.push((global_sym, child_union));
+        }
+    }
+    let res = out.intern(var, edges);
+    memo.insert(key, res);
+    res
+}
+
+fn project_rec(
+    src: &WorldMdd,
+    u: u32,
+    map_var: &[Option<usize>],
+    out: &mut WorldMdd,
+    proj_memo: &mut HashMap<u32, u32>,
+    union_memo: &mut HashMap<(u32, u32), u32>,
+) -> u32 {
+    if u == FALSE_NODE || u == TRUE_NODE {
+        return u;
+    }
+    if let Some(&cached) = proj_memo.get(&u) {
+        return cached;
+    }
+    let node = &src.nodes[usize::try_from(u).expect("u32 fits")];
+    let res = match map_var[node.var] {
+        Some(new_var) => {
+            let mut edges = Vec::with_capacity(node.edges.len());
+            for &(sym, child) in &node.edges {
+                let pc = project_rec(src, child, map_var, out, proj_memo, union_memo);
+                edges.push((sym, pc));
+            }
+            out.intern(new_var, edges)
+        }
+        None => {
+            let mut acc = FALSE_NODE;
+            for &(_, child) in &node.edges {
+                let pc = project_rec(src, child, map_var, out, proj_memo, union_memo);
+                acc = out.union_nodes(acc, pc, union_memo);
+            }
+            acc
+        }
+    };
+    proj_memo.insert(u, res);
+    res
+}

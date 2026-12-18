@@ -2,7 +2,7 @@
 //! It never links wire or capture or holds a venue connection. Both sources use the identical
 //! `intake::Fold` transition record by record.
 
-pub use catalog::{catalog, source_epoch, startup, tape_bodies, tapes_bodies};
+pub use ::catalog::{catalog, source_epoch, startup, tape_bodies, tapes_bodies};
 pub mod history;
 pub use intake::hot_path;
 pub mod markout;
@@ -835,6 +835,7 @@ pub fn export_public_tape(
             "origin": origin,
             "channel": channel,
             "storage_class": match class {
+                StorageClass::Custody => "custody",
                 StorageClass::Permanent => "permanent",
                 StorageClass::Rolling => "rolling",
             },

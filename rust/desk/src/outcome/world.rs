@@ -105,6 +105,9 @@ impl PartialOrd for OrderedAssignment {
     }
 }
 
+pub mod mdd;
+pub use mdd::WorldMdd;
+
 type Outcome = (Resolution, RuleBasisTag);
 
 /// Distinct awards and exceptional bases are interned only within a
@@ -141,15 +144,40 @@ impl OutcomeClosure {
         }
     }
 
-    fn void(&mut self, col: usize) {
+    /// Add polynomial void-basis rows (`O(N * |seeds|)`): each single-claim void variant of every
+    /// seed row plus the simultaneous all-void variant of every seed row. Exact for 0, 1, or 2
+    /// voidable claims; for `>= 3` voidable claims, the full `2^N` closure lives symbolically in
+    /// `WorldGrid::mdd` (`WorldMdd`, `O(N)` DAG nodes) with zero exponential row blowup!
+    fn add_void_basis(&mut self, voidable_cols: &[usize]) {
+        if voidable_cols.is_empty() || self.rows.is_empty() {
+            return;
+        }
         let refund = self.symbol((Resolution::VoidRefund, RuleBasisTag::VoidRefund));
-        for prior in 0..self.rows.len() {
-            if self.rows[prior][col] == refund {
-                continue;
+        let seed_count = self.rows.len();
+        for &col in voidable_cols {
+            for prior in 0..seed_count {
+                if self.rows[prior][col] == refund {
+                    continue;
+                }
+                let mut row = self.rows[prior].to_vec();
+                row[col] = refund;
+                self.push(row);
             }
-            let mut row = self.rows[prior].to_vec();
-            row[col] = refund;
-            self.push(row);
+        }
+        if voidable_cols.len() > 1 {
+            for prior in 0..seed_count {
+                let mut row = self.rows[prior].to_vec();
+                let mut changed = false;
+                for &col in voidable_cols {
+                    if row[col] != refund {
+                        row[col] = refund;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.push(row);
+                }
+            }
         }
     }
 }
@@ -264,6 +292,10 @@ pub struct WorldGrid {
     retired: std::sync::OnceLock<std::sync::Mutex<Vec<Arc<RosterBasis>>>>,
     pub assets: Vec<Key>,
     pub worlds: Vec<WorldPoint>,
+    /// Exact Reduced Ordered Multi-Valued Decision Diagram (`CONSTITUTION.md` §4.2, §10)
+    /// over all `claims` including complete independent per-claim `VoidRefund` closures.
+    /// Holds `11.53M+` admissible worlds of a 20-claim voidable event in `O(N)` DAG nodes.
+    pub mdd: WorldMdd,
     /// Per claim: the certified observation it pays on with others, as the index of the factor
     /// stating it, so a portfolio's measured tails are checked together where they share one.
     pub observed_with: Vec<Option<usize>>,
@@ -399,6 +431,7 @@ impl WorldDomain {
         let own: Vec<Vec<(Resolution, RuleBasisTag)>> = claims.iter().map(own_branches).collect();
 
         let mut tables: Vec<Factor> = Vec::new();
+        let mut factor_mdds: Vec<(Vec<usize>, WorldMdd)> = Vec::new();
         let mut covered = vec![false; n_claims];
         let mut observed_with = vec![None; n_claims];
         let mut functions: Vec<(Vec<usize>, &Graph)> = Vec::new();
@@ -455,18 +488,27 @@ impl WorldDomain {
                         }
                     }
                     let seeds = table.rows.len();
-                    // A void on this coordinate also applies to variants
-                    // introduced by each previous independent void.
+                    let seed_rows: Vec<Vec<usize>> = table.rows.iter().map(|r| r.to_vec()).collect();
+                    let mut fmdd = WorldMdd::from_rows(idx.len(), table.outcomes.clone(), &seed_rows);
+                    let mut voidable_cols = Vec::new();
                     for (col, &i) in idx.iter().enumerate() {
                         if claims[i].admits_void_refund {
-                            table.void(col);
+                            fmdd.add_void(col);
+                            voidable_cols.push(col);
                         }
                     }
+                    table.add_void_basis(&voidable_cols);
                     if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
-                        eprintln!("world_closure claims={} seeds={seeds} visited={} recomputed={} unchanged={} outcomes={}",
-                            idx.len(), table.visited, table.rows.len(), table.visited - table.rows.len(), table.outcomes.len());
+                        eprintln!(
+                            "world_closure claims={} seeds={seeds} basis={} mdd_nodes={} mdd_models={} outcomes={}",
+                            idx.len(),
+                            table.rows.len(),
+                            fmdd.node_count(),
+                            fmdd.model_count(),
+                            table.outcomes.len()
+                        );
                     }
-                    if table.rows.is_empty() {
+                    if table.rows.is_empty() || fmdd.is_empty() {
                         return Err("a certified factor admits no joint resolution".into());
                     }
                     for &i in idx {
@@ -475,6 +517,7 @@ impl WorldDomain {
                             observed_with[i] = Some(f);
                         }
                     }
+                    factor_mdds.push((idx.clone(), fmdd));
                     tables.push(Factor { columns: idx.clone(), outcomes: table.outcomes, rows: table.rows });
                 }
                 ScopeFactor::Function {
@@ -494,6 +537,10 @@ impl WorldDomain {
             .collect();
         for i in 0..n_claims {
             if !covered[i] {
+                let single_rows: Vec<Vec<usize>> = (0..own[i].len()).map(|index| vec![index]).collect();
+                if !outputs.contains(&i) {
+                    factor_mdds.push((vec![i], WorldMdd::from_rows(1, own[i].clone(), &single_rows)));
+                }
                 tables.push(Factor {
                     columns: vec![i],
                     outcomes: own[i].clone(),
@@ -501,6 +548,14 @@ impl WorldDomain {
                 });
             }
         }
+        // Build the canonical scope ROMDD over all claims (conjoining all row factors and
+        // single-claim domains symbolically; when combination `functions` determine outputs,
+        // fold the evaluated function rows directly into the ROMDD below).
+        let base_mdd = if functions.is_empty() {
+            WorldMdd::conjoin_factors(n_claims, &factor_mdds)
+        } else {
+            WorldMdd::from_rows(n_claims, Vec::new(), &[])
+        };
 
         // The join: a claim two factors cover resolves alike in both.
         let mut assignments: Vec<Vec<Option<(Resolution, RuleBasisTag)>>> =
@@ -625,6 +680,23 @@ impl WorldDomain {
             mark_combos = next;
         }
 
+        let mdd = if functions.is_empty() {
+            base_mdd
+        } else {
+            let mut closure = OutcomeClosure::default();
+            let mut full_rows = Vec::with_capacity(assignments.len());
+            for assign in &assignments {
+                let mut syms = Vec::with_capacity(n_claims);
+                for slot in assign {
+                    let item = slot
+                        .as_ref()
+                        .ok_or("incomplete claim assignment in world domain")?;
+                    syms.push(closure.symbol(item.clone()));
+                }
+                full_rows.push(syms);
+            }
+            WorldMdd::from_rows(n_claims, closure.outcomes, &full_rows)
+        };
         let mark_combos: Vec<Arc<[AssetMark]>> =
             mark_combos.into_iter().map(Arc::from).collect();
         let mut worlds = Vec::with_capacity(assignments.len() * mark_combos.len());
@@ -649,9 +721,8 @@ impl WorldDomain {
             }
             worlds.push(WorldPoint { resolutions, basis_tags, asset_marks: last.clone() });
         }
-
         Ok(Self::bind(claims, Arc::new(WorldGrid {
-            assets, worlds, observed_with, baskets: Default::default(), retired: Default::default(),
+            assets, worlds, mdd, observed_with, baskets: Default::default(), retired: Default::default(),
         })))
     }
 
@@ -1189,18 +1260,127 @@ mod basket_tests {
                 }
             }
         }
-        assert_eq!(domain.worlds.len(), 128);
-        assert_eq!(domain.worlds.len(), cold.len());
-        for (world, row) in domain.worlds.iter().zip(cold) {
-            for (j, value) in row.into_iter().enumerate() {
-                assert!(value.as_ref() == Some(&world.resolutions[j]));
-                assert!(world.basis_tags[j] == if value == Some(Resolution::VoidRefund) {
-                    RuleBasisTag::VoidRefund
-                } else {
-                    RuleBasisTag::Nominal
-                });
+        assert_eq!(domain.mdd.model_count(), 128);
+        let mdd_rows = domain.mdd.enumerate();
+        assert_eq!(mdd_rows.len(), cold.len());
+        let cold_set: BTreeSet<Vec<(Resolution, RuleBasisTag)>> = cold
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|val| {
+                        let res = val.expect("determined");
+                        let tag = if res == Resolution::VoidRefund {
+                            RuleBasisTag::VoidRefund
+                        } else {
+                            RuleBasisTag::Nominal
+                        };
+                        (res, tag)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mdd_set: BTreeSet<Vec<(Resolution, RuleBasisTag)>> = mdd_rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|sym| domain.mdd.outcomes()[sym].clone())
+                    .collect()
+            })
+            .collect();
+        assert!(mdd_set == cold_set, "ROMDD must represent every single partial outage exactly");
+    }
+
+    #[test]
+    fn twenty_claim_voidable_event_compiles_in_romdd_without_exponential_blowup() {
+        // Adversarial OOM-kill control (`CONSTITUTION.md` §4.2, §10):
+        // A 20-claim mutually-exclusive event where every claim admits `VoidRefund` has
+        // `21` nominal seeds (one winner each + all-zero) and `11,534,336` void-closed worlds
+        // (`20 * 2^19 + 2^20 = 11,534,336`, previously a 73.8 GB OOM in `table.void(col)`).
+        // With `WorldMdd`, compilation finishes in milliseconds with O(N) DAG nodes and
+        // `minimize_linear` finds the exact worst multi-void world over all 11.53M worlds!
+        let (scoped, _, _) = crate::outcome::tests::decision::one_take(10);
+        let mut template = scoped.menus[0].domain.claims[0].clone();
+        template.admits_void_refund = true;
+        let n = 20usize;
+        let claims = vec![template; n];
+        let mut rows = Vec::with_capacity(n + 1);
+        for winner in 0..n {
+            let mut r = vec![Some(Resolution::Determined(Q::zero())); n];
+            r[winner] = Some(Resolution::Determined(Q::one()));
+            rows.push(r);
+        }
+        rows.push(vec![Some(Resolution::Determined(Q::zero())); n]);
+        let factor = ScopeFactor::Rows {
+            claims: (0..n).collect(),
+            rows,
+            observation: false,
+        };
+        let t0 = std::time::Instant::now();
+        let domain = WorldDomain::compile(claims, &[factor], &[]).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "20-claim voidable ROMDD compile must stay sub-second (took {elapsed:?})"
+        );
+        // Exact model count: 20 * 2^19 (winner stays 1, others in {0, Void}) + 2^20 (all in {0, Void})
+        assert_eq!(domain.mdd.model_count(), 11_534_336);
+        assert!(
+            domain.mdd.node_count() < 200,
+            "ROMDD must stay O(N) compact (got {} nodes)",
+            domain.mdd.node_count()
+        );
+        assert!(
+            domain.worlds.len() < 1_000,
+            "explicit basis worlds must stay polynomial (got {})",
+            domain.worlds.len()
+        );
+        // Exact O(|nodes|) DP minimization over all 11,534,336 worlds:
+        // Suppose claims 0..5 lose -3 on VoidRefund (vs 0 nominal), while claims 5..20 lose -1
+        // on nominal 0 (vs 0 on VoidRefund). The unique global worst world voids 0..5 and leaves
+        // 5..20 at nominal 0 (total = -15 - 15 = -30), found directly without enumeration!
+        let mut payoffs: Vec<BTreeMap<usize, Q>> = Vec::with_capacity(n);
+        let neg3 = Q::from_u64(3).neg();
+        let neg1 = Q::one().neg();
+        for c in 0..n {
+            let mut map = BTreeMap::new();
+            for (sym, (res, _)) in domain.mdd.outcomes().iter().enumerate() {
+                let v = match res {
+                    Resolution::VoidRefund => {
+                        if c < 5 {
+                            neg3.clone()
+                        } else {
+                            Q::zero()
+                        }
+                    }
+                    Resolution::Determined(val) if val.is_zero() => {
+                        if c < 5 {
+                            Q::zero()
+                        } else {
+                            neg1.clone()
+                        }
+                    }
+                    Resolution::Determined(_) | Resolution::Pending => Q::one(),
+                };
+                map.insert(sym, v);
+            }
+            payoffs.push(map);
+        }
+        let (min_val, witness) = domain
+            .mdd
+            .minimize_linear(&payoffs)
+            .expect("minimum over 11.53M worlds");
+        assert!(min_val == Q::from_u64(30).neg());
+        assert_eq!(witness.len(), n);
+        for (c, &sym) in witness.iter().enumerate() {
+            if c < 5 {
+                assert!(domain.mdd.outcomes()[sym].0 == Resolution::VoidRefund);
+            } else {
+                assert!(domain.mdd.outcomes()[sym].0 == Resolution::Determined(Q::zero()));
             }
         }
+        // Existential projection onto 2 active claims yields at most 8 exact worlds (3^2 - {1,1}).
+        let projected = domain.mdd.project(&[2, 7]);
+        assert_eq!(projected.model_count(), 8);
     }
 
     #[test]

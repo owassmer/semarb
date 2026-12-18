@@ -1094,11 +1094,6 @@ struct Construction {
     /// may use. A number that differs from one listing to the next (a date, a strike) is never a
     /// literal.
     literals: Option<BTreeSet<Vec<u8>>>,
-    /// Its determinations, by record, for a rebuild when one is revised.
-    trials: BTreeMap<(Record, ClaimId), Trial>,
-    /// Count of confirming determinations absorbed into `space` whose redundant `Trial` payloads
-    /// were dropped under `evict_ended` (keeping `total_trials()` exact for credal authority).
-    absorbed_trials: usize,
     /// Number of ended/settled listings purged out of `members` whose learned statistics survive
     /// in this construction (preventing deletion when all currently open contracts expire).
     settled_members: usize,
@@ -1141,7 +1136,10 @@ impl Construction {
     }
 
     fn total_trials(&self) -> usize {
-        self.trials.len() + self.absorbed_trials
+        match &self.space {
+            Some(space) => space.trials(),
+            None => 0,
+        }
     }
 }
 
@@ -1923,12 +1921,9 @@ pub struct SystemOne {
     taught_records: BTreeSet<(ClaimId, Record)>,
     /// While a transition's events fold together: the clauses to restate once at its end.
     deferred: Option<PendingRestatement>,
-    /// While a transition's events fold together: the constructions whose programs are searched
-    /// again from all their determinations, once, at its end. A family that gains a coordinate
-    /// moves every listing of a construction out of it, one by one; searching it again after
-    /// each costs the square of its size. Until the end a determination of one of them narrows
-    /// the programs it has, which the search then replaces.
-    rebuilds: Option<BTreeSet<String>>,
+    /// While a transition's events fold together: the constructions whose `VersionSpace` received
+    /// in-place retractions or literal/source updates and need one `sync()` pass at batch end.
+    dirty_spaces: Option<BTreeSet<String>>,
     /// The published series the tape carries, and the fixing each listing's recorded values
     /// reproduce.
     pub(super) observed: Observed,
@@ -2210,7 +2205,7 @@ impl SystemOne {
             taught: BTreeMap::new(),
             taught_records: BTreeSet::new(),
             deferred: None,
-            rebuilds: None,
+            dirty_spaces: None,
             observed: Observed::default(),
         })
     }
@@ -2755,18 +2750,18 @@ impl SystemOne {
             return Err("a transition folded inside another".into());
         }
         self.deferred = Some(PendingRestatement::default());
-        self.rebuilds = Some(BTreeSet::new());
+        self.dirty_spaces = Some(BTreeSet::new());
         let outcome = fold(self);
         let PendingRestatement { mut touched, mut anchors, purge } =
             self.deferred.take().ok_or("a transition's clauses")?;
-        let rebuilds = self.rebuilds.take().ok_or("a transition's constructions")?;
+        let dirty_spaces = self.dirty_spaces.take().ok_or("a transition's constructions")?;
         outcome?;
         // No clause deltas have been applied yet. Walk the union of all
         // displaced anchors once against the same pre-receipt graph.
         self.graph.connected(&mut anchors);
         touched.extend(anchors);
-        for construction in rebuilds {
-            touched.extend(self.rebuild(&construction)?);
+        for construction in dirty_spaces {
+            touched.extend(self.sync_space(&construction)?);
         }
         for (pool, before) in std::mem::take(&mut self.prior_pools) {
             self.changed_readings(&pool, &before, &mut touched)?;
@@ -3225,11 +3220,14 @@ impl SystemOne {
         self.observed.listing_count()
     }
 
-    /// Maximum number of retained `Trial` payloads across all constructions (for purge controls).
+    /// Maximum number of distinct retained `Trial` payloads across all constructions.
     pub fn max_retained_construction_trials(&self) -> usize {
         self.constructions
             .values()
-            .map(|c| c.trials.len())
+            .map(|c| match &c.space {
+                Some(space) => space.distinct_trials(),
+                None => 0,
+            })
             .fold(0, usize::max)
     }
 
@@ -3995,7 +3993,7 @@ impl SystemOne {
             }
         };
         let mut touched: BTreeSet<ClauseId> = BTreeSet::new();
-        let mut rebuild: BTreeSet<String> = BTreeSet::new();
+        let mut dirty: BTreeSet<String> = BTreeSet::new();
         self.fixing_dirty.insert(claim);
         if let Some(previous) = self.listings.remove(&claim) {
             // A new edition can add or withdraw a duration while leaving
@@ -4078,10 +4076,10 @@ impl SystemOne {
                         }
                     }
                 }
-                let before = c.trials.len();
-                if let Some((record, _, _)) = previous.determined {
-                    c.trials.remove(&(Record(record), claim));
-                }
+                let retracted = match (&previous.determined, &mut c.space) {
+                    (Some((_, old_trial, _)), Some(space)) => space.retract_deferred(old_trial),
+                    _ => false,
+                };
                 if c.members.is_empty() && c.settled_members == 0 {
                     let gone: Vec<Program> = c.programs().to_vec();
                     self.constructions.remove(previous.construction.as_str());
@@ -4089,8 +4087,8 @@ impl SystemOne {
                         set.remove(previous.construction.as_str());
                     }
                     self.pool_shift(&previous.read.pool, &gone, &[]);
-                } else if c.trials.len() != before {
-                    rebuild.insert(previous.construction.as_ref().clone());
+                } else if retracted {
+                    dirty.insert(previous.construction.as_ref().clone());
                 }
             }
         }
@@ -4143,8 +4141,6 @@ impl SystemOne {
                     settled_members: 0,
                     offers: BTreeMap::new(),
                     literals: None,
-                    trials: BTreeMap::new(),
-                    absorbed_trials: 0,
                     failures: BTreeMap::new(),
                     slots: written.len(),
                     strikes: BTreeSet::new(),
@@ -4167,13 +4163,20 @@ impl SystemOne {
                 None => numerals,
             };
             if c.literals.as_ref() != Some(&shared_literals) {
-                if c.space.is_some() {
-                    rebuild.insert(construction.as_ref().clone());
-                }
                 c.literals = Some(shared_literals);
-            }
-            if c.space.is_none() && c.unexplained.is_none() && !c.trials.is_empty() {
-                rebuild.insert(construction.as_ref().clone());
+                if let Some(space) = &mut c.space {
+                    match source_of(&read, &written, c.literals.as_ref()) {
+                        Ok(new_source) => {
+                            if space.set_source_deferred(new_source) {
+                                dirty.insert(construction.as_ref().clone());
+                            }
+                        }
+                        Err(why) => {
+                            c.unexplained = Some(format!("source: {why}"));
+                            dirty.insert(construction.as_ref().clone());
+                        }
+                    }
+                }
             }
             let form = form_of(&c.form_prefix, &read);
             let no_strike = c.strikes.is_empty();
@@ -4219,10 +4222,10 @@ impl SystemOne {
             // A determination already folded for it is tried again under what it now declares.
             if view.payout_fix(agreement).is_some() {
                 set_reason(&mut self.untried, &mut self.decision.untried, claim, None);
-                return self.determined_then(view, agreement, touched, rebuild);
+                return self.determined_then(view, agreement, touched, dirty);
             }
         }
-        self.rebuild_all(rebuild, &mut touched)?;
+        self.sync_all_spaces(dirty, &mut touched)?;
         self.restate(&touched)
     }
 
@@ -4296,7 +4299,7 @@ impl SystemOne {
         view: &View,
         agreement: &exact::name::Agreement,
         mut touched: BTreeSet<ClauseId>,
-        mut rebuild: BTreeSet<String>,
+        mut dirty: BTreeSet<String>,
     ) -> Result<(), String> {
         let claim_key = match scoped(agreement.id()) {
             Ok((registry, code)) => ClaimKey { registry, code },
@@ -4304,7 +4307,7 @@ impl SystemOne {
         };
         let claim = self.claims.intern(&claim_key);
         let Some(fix) = view.payout_fix(agreement) else {
-            self.rebuild_all(rebuild, &mut touched)?;
+            self.sync_all_spaces(dirty, &mut touched)?;
             return self.restate(&touched);
         };
         let listed = self.listings.get(&claim).ok_or("a determined listing not read")?;
@@ -4315,7 +4318,7 @@ impl SystemOne {
             if let Some(l) = self.listings.get(&claim) {
                 touched.insert(l.read.clause()?);
             }
-            self.rebuild_all(rebuild, &mut touched)?;
+            self.sync_all_spaces(dirty, &mut touched)?;
             return self.restate(&touched);
         }
         let made = trial(&listed.written, fix)?;
@@ -4327,7 +4330,7 @@ impl SystemOne {
             Ok(t) => t,
             Err(why) => {
                 set_reason(&mut self.untried, &mut self.decision.untried, claim, Some(why));
-                if let Some((record, _, stated)) = previous {
+                if let Some((_, old_trial, stated)) = previous {
                     self.pair_evidence(&read, &stated, false, &mut touched)?;
                     self.observed.retract(claim);
                     touched.insert(read.clause()?);
@@ -4336,19 +4339,22 @@ impl SystemOne {
                     }
                     self.changing(&construction);
                     if let Some(c) = self.constructions.get_mut(construction.as_str()) {
-                        c.trials.remove(&(Record(record), claim));
                         c.failures.remove(&claim);
+                        if let Some(space) = &mut c.space {
+                            if space.retract_deferred(&old_trial) {
+                                dirty.insert(construction.as_ref().clone());
+                            }
+                        }
                     }
-                    rebuild.insert(construction.as_ref().clone());
                 }
-                self.rebuild_all(rebuild, &mut touched)?;
+                self.sync_all_spaces(dirty, &mut touched)?;
                 return self.restate(&touched);
             }
         };
         set_reason(&mut self.untried, &mut self.decision.untried, claim, None);
         if let Some((_, old, old_stated)) = &previous {
             if *old == new_trial && *old_stated == stated {
-                self.rebuild_all(rebuild, &mut touched)?;
+                self.sync_all_spaces(dirty, &mut touched)?;
                 return self.restate(&touched);
             }
         }
@@ -4386,20 +4392,37 @@ impl SystemOne {
         }
         self.changing(&construction);
         self.validate_declaration(claim, &mut touched)?;
-        // classified(measured_machine): cap retained confirming Trial structs per construction under evict_ended
-        const RETAINED_CONFIRMING_TRIALS: usize = 4;
         let c = self
             .constructions
             .get_mut(construction.as_str())
             .ok_or("a listing's construction not held")?;
-        if let Some((record, _, _)) = &previous {
-            c.trials.remove(&(Record(record.clone()), claim));
-        }
         let mut narrowed: Option<(Vec<Program>, Vec<bool>)> = None;
-        if previous.is_some() || rebuild.contains(construction.as_str()) {
-            c.trials
-                .insert((Record(fix.record.clone()), claim), new_trial.clone());
-            rebuild.insert(construction.as_ref().clone());
+        let has_deferred = dirty.contains(construction.as_str())
+            || self
+                .dirty_spaces
+                .as_ref()
+                .is_some_and(|set| set.contains(construction.as_str()));
+        if previous.is_some() || has_deferred {
+            if let Some((_, old_trial, _)) = &previous {
+                if let Some(space) = &mut c.space {
+                    space.retract_deferred(old_trial);
+                }
+            }
+            match &mut c.space {
+                Some(space) => space.observe_deferred(new_trial.clone())?,
+                None => {
+                    let keys: Vec<FlowKey> = new_trial.awards.keys().cloned().collect();
+                    match source_of(&read, &written, c.literals.as_ref()) {
+                        Ok(source) => {
+                            let mut space = VersionSpace::new(source, keys)?;
+                            space.observe_deferred(new_trial.clone())?;
+                            c.space = Some(space);
+                        }
+                        Err(why) => c.unexplained = Some(format!("source: {why}")),
+                    }
+                }
+            }
+            dirty.insert(construction.as_ref().clone());
         } else {
             let before: Vec<Program> = c.programs().to_vec();
             let narrowing = match &mut c.space {
@@ -4407,6 +4430,7 @@ impl SystemOne {
                     if c.unexplained.is_none() {
                         Some(space.observe(new_trial.clone())?)
                     } else {
+                        space.observe_deferred(new_trial.clone())?;
                         None
                     }
                 }
@@ -4426,15 +4450,6 @@ impl SystemOne {
                     }
                 }
             };
-            if self.evict_ended
-                && matches!(narrowing, Some(Narrowing::Confirmed))
-                && c.trials.len() >= RETAINED_CONFIRMING_TRIALS
-            {
-                c.absorbed_trials += 1;
-            } else {
-                c.trials
-                    .insert((Record(fix.record.clone()), claim), new_trial.clone());
-            }
             match narrowing {
                 Some(Narrowing::Unexplained(why)) => c.unexplained = Some(why),
                 Some(Narrowing::Narrowed { before, admitted }) => narrowed = Some((before, admitted)),
@@ -4467,8 +4482,6 @@ impl SystemOne {
                 for key in families {
                     touched.extend(self.reobserve(&key)?);
                 }
-                // Its issuer's tick-zero readings are among its programs: restated where this
-                // changed which programs those are.
                 let now: Vec<Program> = match self.constructions.get(construction.as_str()) {
                     Some(c) => c.programs().to_vec(),
                     None => Vec::new(),
@@ -4509,7 +4522,7 @@ impl SystemOne {
                 }
             }
         }
-        self.rebuild_all(rebuild, &mut touched)?;
+        self.sync_all_spaces(dirty, &mut touched)?;
         self.pair_evidence(&read, &stated, true, &mut touched)?;
         touched.insert(read.clause()?);
         self.restate(&touched)?;
@@ -4574,27 +4587,27 @@ impl SystemOne {
         Ok(())
     }
 
-    /// Search each of these constructions' programs again: now, or once at the end of the
-    /// transition being folded, where the clauses of its listings are restated with the rest.
-    fn rebuild_all(
+    /// Reconcile each dirty construction's `VersionSpace` in place: now, or once at the end of
+    /// the transition being folded, with zero `Construction.trials` replay and zero member lookups.
+    fn sync_all_spaces(
         &mut self,
-        rebuild: BTreeSet<String>,
+        dirty: BTreeSet<String>,
         touched: &mut BTreeSet<ClauseId>,
     ) -> Result<(), String> {
-        match &mut self.rebuilds {
-            Some(later) => later.extend(rebuild),
+        match &mut self.dirty_spaces {
+            Some(later) => later.extend(dirty),
             None => {
-                for c in rebuild {
-                    touched.extend(self.rebuild(&c)?);
+                for c in dirty {
+                    touched.extend(self.sync_space(&c)?);
                 }
             }
         }
         Ok(())
     }
 
-    /// Search a construction's programs again from all its determinations, in record order, after
-    /// one was revised or withdrawn; the clauses of its listings to restate.
-    fn rebuild(&mut self, construction: &str) -> Result<BTreeSet<ClauseId>, String> {
+    /// Reconcile one construction's `VersionSpace` in place after retractions, revisions, or
+    /// literal/source updates, and return the clauses of its live listings to restate.
+    fn sync_space(&mut self, construction: &str) -> Result<BTreeSet<ClauseId>, String> {
         let mut touched = BTreeSet::new();
         let Some((label, _)) = self.constructions.get_key_value(construction) else {
             return Ok(touched);
@@ -4605,56 +4618,15 @@ impl SystemOne {
         self.construction_search.visited += 1;
         self.construction_search.recomputed += 1;
         let before: Vec<Program> = c.programs().to_vec();
-        let prior_source = c.space.as_ref().map(|s| s.source().clone());
-        c.space = None;
-        c.unexplained = None;
-        let mut ordered: Vec<(&Record, ClaimId, &Trial)> = c
-            .trials
-            .iter()
-            .map(|((record, claim), t)| (record, *claim, t))
-            .collect();
-        ordered.sort_by(|(ra, ca, _), (rb, cb, _)| {
-            ra.cmp(rb).then_with(|| self.claims.key(*ca).cmp(self.claims.key(*cb)))
-        });
-        let mut first = true;
-        for (_, claim, t) in ordered {
-            if first {
-                let listed = match self.listings.get(&claim) {
-                    Some(listed) => Some(listed),
-                    None => c
-                        .members
-                        .iter()
-                        .filter_map(|&m| self.listings.get(&m).map(|l| (m, l)))
-                        .min_by(|(a, _), (b, _)| self.claims.key(*a).cmp(self.claims.key(*b)))
-                        .map(|(_, l)| l),
-                };
-                let keys: Vec<FlowKey> = t.awards.keys().cloned().collect();
-                let source = match listed {
-                    Some(listed) => source_of(&listed.read, &listed.written, c.literals.as_ref()),
-                    None if self.evict_ended && c.settled_members > 0 => match prior_source.clone() {
-                        Some(source) => Ok(source),
-                        None => break,
-                    },
-                    None => return Err("a trial of a listing not read".into()),
-                };
-                match source {
-                    Ok(source) => c.space = Some(VersionSpace::new(source, keys)?),
-                    Err(why) => {
-                        c.unexplained = Some(format!("source: {why}"));
-                        break;
-                    }
-                }
-                first = false;
-            }
-            if let Some(space) = &mut c.space {
-                if let Narrowing::Unexplained(why) = space.observe(t.clone())? {
-                    c.unexplained = Some(why);
-                    break;
-                }
-            }
-        }
         if let Some(space) = &mut c.space {
-            space.share(&mut self.programs);
+            space.sync()?;
+            if space.trials() == 0 {
+                c.space = None;
+                c.unexplained = None;
+            } else {
+                c.unexplained = space.unexplained().map(str::to_owned);
+                space.share(&mut self.programs);
+            }
         }
         c.strikes = strikes_of(c.programs(), c.slots);
         let pool = c.pool.clone();
