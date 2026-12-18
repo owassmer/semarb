@@ -11,8 +11,8 @@ Wants=semarb-capture.service
 CPUWeight=100
 Nice=5
 # Between capture (-900) and decide (900): the kernel takes decide, then the catalog, before
-# capture.
-MemoryMax=25%
+# capture. Sized for full-universe System One ops-checkpoint boot (~41 GiB peak on 530k listings).
+MemoryMax=35%
 OOMScoreAdjust=500
 UMask=0077
 EnvironmentFile=/data/operating/config/capture.env

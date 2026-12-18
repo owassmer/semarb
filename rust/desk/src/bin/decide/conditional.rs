@@ -1163,11 +1163,12 @@ fn run(
         });
     }
 
-    // On a live timed cut, solve the active decision first uncontended so speculative
-    // future conditional branches never starve or discard a live executable decision.
-    // Spend remaining budget before `branch_expiry` on speculative branches, recording
-    // unfinished branches in `interrupted_branches` for exact deterministic replay.
-    let (active, results, repriced) = if input.expiry.is_some() {
+    // On a live cut (`expiry.is_some() || change.is_some()`), solve the active decision first
+    // uncontended so speculative future conditional branches never starve or discard a live
+    // executable decision. Spend remaining budget before `branch_expiry` (and before a newer cut
+    // supersedes this one) on speculative branches, recording unfinished branches in
+    // `interrupted_branches` for exact deterministic replay.
+    let (active, results, repriced) = if input.expiry.is_some() || input.change.is_some() {
         let active_stop = Arc::clone(&auction.stop);
         let active_priced = input.solve(input.credal, None, active_expiry, &auction, |priced| {
             if let Some(change) = &input.change {

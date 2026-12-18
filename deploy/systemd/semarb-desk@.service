@@ -26,10 +26,10 @@ Requires=semarb-capture.service
 CPUWeight=100
 Nice=5
 # Capture holds custody and decide follows it, so memory goes the same way: decide's cgroup is
-# bounded, and when the machine runs out the kernel takes decide first. A decide that grows past
-# its bound is killed and restarted on the ring; it never takes the memory capture needs (on
-# 1855Z, decide at 54 GB beside capture's 68 GB got capture OOM-killed instead).
-MemoryMax=30%
+# bounded, and when the machine runs out the kernel takes decide first. Sized to hold live
+# System One claims alongside the 8 GiB market-change SHM mapping on 160 GiB hosts while still
+# protecting capture (OOMScoreAdjust=900 vs capture -900).
+MemoryMax=45%
 OOMScoreAdjust=900
 UMask=0077
 EnvironmentFile=/data/operating/config/capture.env

@@ -137,7 +137,7 @@ def test_the_kernel_takes_decide_before_capture_when_memory_runs_out():
     repo = Path(__file__).resolve().parent.parent
     desk = (repo / "deploy/systemd/semarb-desk@.service").read_text().splitlines()
     capture = (repo / "deploy/systemd/semarb-capture.service").read_text().splitlines()
-    assert "MemoryMax=30%" in desk and "OOMScoreAdjust=900" in desk
+    assert "MemoryMax=45%" in desk and "OOMScoreAdjust=900" in desk
     assert "MemoryMax=90%" in capture and "OOMScoreAdjust=-900" in capture
 
 

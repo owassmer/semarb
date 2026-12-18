@@ -337,7 +337,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     delta.revision = 1;
     let mut touches = {
         let names = names(&market);
-        economic.inputs.begin(|slot| names.get(slot)?.as_ref(), &delta)
+        economic.inputs.begin(|slot| names.get(slot)?.as_ref(), &delta, 0)
     };
     let Event::BookSnapshot { listing: sibling_id, .. } = &sibling else { panic!() };
     let peer_key = (origin.to_owned(), view::scoped_key(sibling_id.id()));
@@ -878,7 +878,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     delta.changed_slots.clone_from(&changed);
     let previous_touches = {
         let names = names(&market);
-        economic.inputs.begin(|slot| names.get(slot)?.as_ref(), &delta)
+        economic.inputs.begin(|slot| names.get(slot)?.as_ref(), &delta, 0)
     };
     assert!(previous_touches.get(&book_key.0).is_some_and(|m| m.contains_key(&book_key.1)));
     economic.inputs.check((&book_key.0, &book_key.1), &next, false, true, false, |observed| {
@@ -921,7 +921,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     delta.changed_slots.clone_from(&changed);
     let retired = {
         let names = names(&market);
-        economic.inputs.begin(|slot| names.get(slot)?.as_ref(), &delta)
+        economic.inputs.begin(|slot| names.get(slot)?.as_ref(), &delta, 0)
     };
     assert!(previous_touches.get(&book_key.0).is_some_and(|m| m.contains_key(&book_key.1)));
     assert!(!retired.get(&book_key.0).is_some_and(|m| m.contains_key(&book_key.1)));

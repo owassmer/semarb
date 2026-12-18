@@ -31,8 +31,8 @@ use pages::Writer;
 use pages::{ChannelWriter, Digest, Reader};
 
 const FORM: &str = "semarb/decision-attachment/4";
-// classified(measured_machine): minimum wall-clock spacing between periodic background checkpoints so fsync bursts never starve hot-path pricing
-const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(300);
+// classified(measured_machine): minimum wall-clock spacing (30 min) between periodic background checkpoints so ext4 fsync bursts never starve hot-path pricing; shutdown/handoff always checkpoints immediately
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1800);
 // classified(measured_machine): bounded channel depth for pipelined 64 MiB checkpoint pages (<= 320 MiB peak in-flight memory)
 const PIPELINE_DEPTH: usize = 4;
 

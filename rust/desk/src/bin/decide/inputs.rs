@@ -17,16 +17,52 @@ struct Modes {
     ask: Check,
 }
 
+#[derive(Default)]
+struct AloneCached {
+    immediate: Option<Result<(), String>>,
+    bid: Option<Result<(), String>>,
+    ask: Option<Result<(), String>>,
+}
+
+impl AloneCached {
+    fn get(&self, immediate: bool, bid: bool) -> Option<&Result<(), String>> {
+        if immediate {
+            self.immediate.as_ref()
+        } else if bid {
+            self.bid.as_ref()
+        } else {
+            self.ask.as_ref()
+        }
+    }
+
+    fn set(&mut self, immediate: bool, bid: bool, val: Result<(), String>) {
+        if immediate {
+            self.immediate = Some(val);
+        } else if bid {
+            self.bid = Some(val);
+        } else {
+            self.ask = Some(val);
+        }
+    }
+}
+
 struct Native {
     key: Book,
     socket: Option<usize>,
     revision: u64,
+    observed_revision: u64,
     observed: Option<u64>,
     is_obs: bool,
     dirty: bool,
     maker_sides: Option<(bool, bool)>,
     alone: Modes,
     joint: Modes,
+    // Monotonic cut timestamp at which `alone_cached` was verified for a clean, non-obs book.
+    // Whenever `!dirty && !is_obs && issued_ns >= alone_valid_at` and the book's observed clock
+    // remains `<= issued_ns`, lone-leg admission depends solely on `start == at` and the unchanged
+    // touch, skipping per-book `books.observed` lookups on unsequenced books and `require_current_inner`.
+    alone_valid_at: u64,
+    alone_cached: AloneCached,
 }
 
 #[derive(Default)]
@@ -36,6 +72,9 @@ pub(super) struct Index {
     last: Option<usize>,
     touches: Touches,
     revision: u64,
+    issued_ns: u64,
+    next_slot: usize,
+    seen_alone_modes: [bool; 2],
     socket_ids: HashMap<(String, Socket), usize>,
     socket_obs: Vec<Option<Option<u64>>>,
     pub(super) changed: usize,
@@ -51,6 +90,7 @@ impl Index {
         &mut self,
         name: impl Fn(usize) -> Option<&'a Book>,
         delta: &desk::outcome::menu::MenuDelta,
+        issued_ns: u64,
     ) -> Touches {
         if delta.parent.is_none() || self.revision.checked_add(1) != Some(delta.revision) {
             self.rows.clear();
@@ -67,6 +107,8 @@ impl Index {
             touches = Arc::default();
             for row in &mut self.rows {
                 row.maker_sides = None;
+                row.alone_valid_at = 0;
+                row.alone_cached = AloneCached::default();
             }
         }
         let rows = Arc::get_mut(&mut touches).expect("exclusive touches");
@@ -91,10 +133,23 @@ impl Index {
         }
         self.socket_obs.fill(None);
         self.revision = delta.revision;
+        self.issued_ns = issued_ns;
+        self.next_slot = 0;
+        self.seen_alone_modes = [false; 2];
         self.reads = 0;
         self.visited = 0;
         self.checked = 0;
         touches
+    }
+
+    pub(super) fn alloc_slot(&mut self) -> usize {
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        slot
+    }
+
+    pub(super) fn seen_alone(&self, immediate: bool) -> bool {
+        self.seen_alone_modes[usize::from(immediate)]
     }
 
     pub(super) fn finish(&mut self, touches: &Touches) {
@@ -118,7 +173,7 @@ impl Index {
             bid,
             joint,
             || false,
-            |observed, _, _| evaluate(observed).map(|slot| (slot, None)),
+            |observed, _, _, _| evaluate(observed).map(|slot| (slot, None)),
         )
     }
 
@@ -131,7 +186,7 @@ impl Index {
         bid: bool,
         joint: bool,
         is_obs: impl FnOnce() -> bool,
-        evaluate: impl FnOnce(Option<u64>, bool, Option<(bool, bool)>) -> Result<(usize, Option<(bool, bool)>), String>,
+        evaluate: impl FnOnce(Option<u64>, bool, Option<(bool, bool)>, usize) -> Result<(usize, Option<(bool, bool)>), String>,
     ) -> Result<usize, String> {
         self.visited += 1;
         let hit_last = match self.last {
@@ -155,12 +210,15 @@ impl Index {
                             key: (origin.to_owned(), listing.clone()),
                             socket: None,
                             revision: 0,
+                            observed_revision: 0,
                             observed: None,
                             is_obs: false,
                             dirty: true,
                             maker_sides: None,
                             alone: Modes::default(),
                             joint: Modes::default(),
+                            alone_valid_at: 0,
+                            alone_cached: AloneCached::default(),
                         });
                         by_listing.insert(listing.clone(), idx);
                         idx
@@ -188,15 +246,112 @@ impl Index {
             let row = &mut self.rows[row_idx];
             row.socket = socket;
             row.revision = 0;
+            row.observed_revision = 0;
             row.observed = None;
             row.is_obs = false;
             row.maker_sides = None;
             row.alone = Modes::default();
             row.joint = Modes::default();
+            row.alone_valid_at = 0;
+            row.alone_cached = AloneCached::default();
             row.dirty = false;
         }
+        let mut obs_computed: Option<bool> = None;
+        let mut is_obs = Some(is_obs);
         let row = &mut self.rows[row_idx];
-        if row.revision != self.revision {
+        // Fast path across cuts for unchanged, non-observation lone legs: `start == at`,
+        // `observed <= issued_ns`, and `maker_sides` did not change, so skip both per-book
+        // `books.observed` lookups (on unsequenced books) and `require_current_inner` across the
+        // ~200k quiet tail. Sequenced shared-socket books still check their O(1) per-socket clock.
+        if !joint
+            && self.issued_ns > 0
+            && row.alone_valid_at > 0
+            && self.issued_ns >= row.alone_valid_at
+            && !row.is_obs
+        {
+            let socket_ok = match row.socket {
+                Some(sid) => {
+                    let obs = match self.socket_obs[sid] {
+                        Some(obs) => obs,
+                        None => {
+                            self.reads += 1;
+                            let obs = books.observed(&row.key);
+                            self.socket_obs[sid] = Some(obs);
+                            obs
+                        }
+                    };
+                    row.observed = obs;
+                    row.observed_revision = self.revision;
+                    obs.is_some_and(|o| o <= self.issued_ns)
+                }
+                None => true,
+            };
+            if socket_ok {
+                if row.revision != self.revision {
+                    let obs_now = is_obs.take().expect("is_obs once")();
+                    obs_computed = Some(obs_now);
+                    if !obs_now {
+                        row.alone = Modes::default();
+                        row.joint = Modes::default();
+                        row.revision = self.revision;
+                        if let Some(cached) = row.alone_cached.get(immediate, bid) {
+                            let out = match cached {
+                                Ok(()) => {
+                                    self.seen_alone_modes[usize::from(immediate)] = true;
+                                    let s = self.next_slot;
+                                    self.next_slot += 1;
+                                    Ok(s)
+                                }
+                                Err(why) => Err(why.clone()),
+                            };
+                            let slot = if immediate {
+                                &mut row.alone.immediate
+                            } else if bid {
+                                &mut row.alone.bid
+                            } else {
+                                &mut row.alone.ask
+                            };
+                            *slot = Some(out.clone());
+                            return out;
+                        }
+                    } else {
+                        row.alone_valid_at = 0;
+                        row.alone_cached = AloneCached::default();
+                    }
+                } else if let Some(cached) = if immediate {
+                    &row.alone.immediate
+                } else if bid {
+                    &row.alone.bid
+                } else {
+                    &row.alone.ask
+                } {
+                    return cached.clone();
+                } else if let Some(cached) = row.alone_cached.get(immediate, bid) {
+                    let out = match cached {
+                        Ok(()) => {
+                            self.seen_alone_modes[usize::from(immediate)] = true;
+                            let s = self.next_slot;
+                            self.next_slot += 1;
+                            Ok(s)
+                        }
+                        Err(why) => Err(why.clone()),
+                    };
+                    let slot = if immediate {
+                        &mut row.alone.immediate
+                    } else if bid {
+                        &mut row.alone.bid
+                    } else {
+                        &mut row.alone.ask
+                    };
+                    *slot = Some(out.clone());
+                    return out;
+                }
+            } else {
+                row.alone_valid_at = 0;
+                row.alone_cached = AloneCached::default();
+            }
+        }
+        if row.observed_revision != self.revision {
             row.observed = match row.socket {
                 Some(sid) => match self.socket_obs[sid] {
                     Some(obs) => obs,
@@ -212,10 +367,20 @@ impl Index {
                     books.observed(&row.key)
                 }
             };
-            row.is_obs = is_obs();
+            row.observed_revision = self.revision;
+        }
+        if row.revision != self.revision {
+            row.is_obs = match obs_computed {
+                Some(v) => v,
+                None => is_obs.take().expect("is_obs once")(),
+            };
             row.alone = Modes::default();
             row.joint = Modes::default();
             row.revision = self.revision;
+            if row.is_obs {
+                row.alone_valid_at = 0;
+                row.alone_cached = AloneCached::default();
+            }
         }
         let observed = row.observed;
         let row_obs = row.is_obs;
@@ -232,11 +397,28 @@ impl Index {
             return cached.clone();
         }
         self.checked += 1;
-        let (out, learned_sides) = match evaluate(observed, row_obs, maker_sides) {
-            Ok((slot, sides)) => (Ok(slot), sides),
+        let proposed_slot = self.next_slot;
+        let (out, learned_sides) = match evaluate(observed, row_obs, maker_sides, proposed_slot) {
+            Ok((slot, sides)) => {
+                if slot == proposed_slot {
+                    self.next_slot += 1;
+                }
+                (Ok(slot), sides)
+            }
             Err(why) => (Err(why), None),
         };
         *result = Some(out.clone());
+        if !joint && !row_obs && self.issued_ns > 0 && observed.is_some_and(|obs| obs <= self.issued_ns) {
+            row.alone_valid_at = self.issued_ns;
+            row.alone_cached.set(
+                immediate,
+                bid,
+                match &out {
+                    Ok(_) => Ok(()),
+                    Err(why) => Err(why.clone()),
+                },
+            );
+        }
         if let Some(sides) = learned_sides {
             row.maker_sides = Some(sides);
         }

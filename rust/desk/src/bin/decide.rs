@@ -1353,12 +1353,13 @@ fn prepare_at(
         books: &books, fixings: &fixings, dependencies: &dependencies, issued,
         replacements: &replacements, obs_keys,
     };
-    times.makers = state.inputs.begin(|slot| state.menus.name(slot), state.menus.delta());
-    let mut next_slot = 0;
+    times.makers = state
+        .inputs
+        .begin(|slot| state.menus.name(slot), state.menus.delta(), issued.monotonic_ns);
     state.menus.require_inputs(
         &mut scoped,
         |leg, joint| {
-            let mut eval = |observed: Option<u64>, known_obs: Option<bool>, maker_sides: Option<(bool, bool)>| {
+            let mut eval = |observed: Option<u64>, known_obs: Option<bool>, maker_sides: Option<(bool, bool)>, slot: usize| {
                 let learned_sides = times
                     .require_current_inner(&context, &leg.origin, &leg.listing, observed, leg, joint, known_obs, maker_sides)
                     .map_err(|why| {
@@ -1374,12 +1375,11 @@ fn prepare_at(
                         };
                         input_refusal(why, &leg.origin, carrier, quiet)
                     })?;
-                let slot = next_slot;
-                next_slot += 1;
                 Ok((slot, learned_sides))
             };
             if leg.quote.is_some() {
-                return eval(None, None, None).map(|(slot, _)| slot);
+                let slot = state.inputs.alloc_slot();
+                return eval(None, None, None, slot).map(|(slot, _)| slot);
             }
             state.inputs.check_with(
                 (&leg.origin, &leg.listing),
@@ -1391,7 +1391,7 @@ fn prepare_at(
                     obs_origins.contains(leg.origin.as_str())
                         && context.obs_keys.contains(&(leg.origin.as_str(), &leg.listing))
                 },
-                |observed, is_obs, maker_sides| eval(observed, Some(is_obs), maker_sides),
+                |observed, is_obs, maker_sides, slot| eval(observed, Some(is_obs), maker_sides, slot),
             )
         },
         |leg| {
@@ -1400,6 +1400,20 @@ fn prepare_at(
             }
         },
     );
+    for (idx, immediate) in [(0usize, false), (1usize, true)] {
+        if state.inputs.seen_alone(immediate) {
+            let until = issued
+                .monotonic_ns
+                .checked_add(validity_ns(immediate))
+                .ok_or("input expiry overflow")?;
+            times.latest = times.latest.max(Some(until));
+            let slot = &mut times.horizons[idx];
+            *slot = Some(match *slot {
+                Some((low, high)) => (low.min(until), high.max(until)),
+                None => (until, until),
+            });
+        }
+    }
     state.inputs.finish(&times.makers);
     times.dispatch = state.menus.dispatch_order_counts(&scoped, fills.kinds());
     let menu = menu_digest(&scoped);
@@ -1549,7 +1563,7 @@ fn prepare_at(
                 "withdrawn":forecast_delta.removed.len()},
         }));
     }
-    let concurrent = change.is_some() && (!conditional.is_empty() || expiry.is_some());
+    let concurrent = change.is_some();
     Ok(Some(conditional::valuation(concurrent, move |ready| {
         let valid = desk::outcome::credal::OrderRef::validity(zstar.iter().map(|b| (&b.order, b.until)));
         let forecast_until = |col: &Column| col.unit.iter().filter_map(&valid).min();
@@ -3390,28 +3404,27 @@ impl InputTimes {
         self.oldest(first, &req.guards, at)
     }
 
-    // Stop only when no new order can still carry authority. Individual
-    // orders still have to pass the narrower guard and custody checks.
+    // Stop a live search only on an explicit economic/caller deadline (`cap > 0`).
+    // Never abort Round 1 on the unguarded `validity_ns` fallback (`5.0 s`): newer market
+    // cuts preempt cleanly once Round 1 completes, and per-order `QuoteGuard` + `SemanticGuard`
+    // enforce real book/rule validity locally at microsecond wire time inside `capture::orders`.
     fn search_expiry(
         &self,
         read_at: Option<Instant>,
         issued: u64,
-        cancel: bool,
+        _cancel: bool,
         cap: u64,
     ) -> Result<Option<Instant>, String> {
         let Some(read) = read_at else { return Ok(None) };
-        let mut last = self.latest;
-        if cancel {
-            last = last.max(Some(issued.checked_add(validity_ns(true)).ok_or("cancel expiry overflow")?));
+        if cap == 0 {
+            return Ok(None);
         }
-        last.map(|until| {
-            let until = if cap == 0 { until } else { until.min(cap) };
-            if until <= issued {
-                return Ok(read);
-            }
-            read.checked_add(Duration::from_nanos(until - issued))
-                .ok_or_else(|| "search expiry overflow".to_owned())
-        }).transpose()
+        if cap <= issued {
+            return Ok(Some(read));
+        }
+        read.checked_add(Duration::from_nanos(cap - issued))
+            .map(Some)
+            .ok_or_else(|| "search expiry overflow".to_owned())
     }
 
     #[cfg(test)]
@@ -3612,6 +3625,9 @@ fn issue(
     Ok(issuance)
 }
 
+// classified(measured_machine): 60s transport liveness ceiling for orders guarded by live QuoteGuard/SemanticGuard at capture::orders
+const GUARDED_TRANSPORT_CEILING_NS: u64 = 60_000_000_000;
+
 /// Bind the canonical bytes and a separate, nonrenewable expiry to the action.
 fn authorize_requests(
     requests: &mut [OrderRequest],
@@ -3619,7 +3635,12 @@ fn authorize_requests(
 ) -> Result<Vec<Value>, String> {
     let mut witnesses = Vec::with_capacity(requests.len());
     for req in requests {
-        let window = validity_ns(!matches!(req.act, Act::Enter { immediate: false, .. }));
+        let guarded = !req.guards.is_empty() || req.semantic.is_some();
+        let window = if guarded {
+            GUARDED_TRANSPORT_CEILING_NS
+        } else {
+            validity_ns(!matches!(req.act, Act::Enter { immediate: false, .. }))
+        };
         let ceiling = observed(req)?
             .checked_add(window)
             .ok_or("deadline overflow")?;
@@ -7007,7 +7028,7 @@ mod tests {
 
         // Order 1 (liveness): stale PMUS book visited FIRST must NOT expire fresh PMUS sibling.
         let mut idx_sf = inputs::Index::default();
-        idx_sf.begin(|_| None, &delta);
+        idx_sf.begin(|_| None, &delta, at);
         let mut seen_stale = None;
         let stale_res = idx_sf.check(("polymarket-us", &stale_key), &books, true, true, true, |obs| {
             seen_stale = obs;
@@ -7026,7 +7047,7 @@ mod tests {
 
         // Order 2 (soundness): fresh PMUS book visited FIRST must NOT admit stale PMUS sibling.
         let mut idx_fs = inputs::Index::default();
-        idx_fs.begin(|_| None, &delta);
+        idx_fs.begin(|_| None, &delta, at);
         let mut seen_fresh_2 = None;
         assert_eq!(
             idx_fs.check(("polymarket-us", &fresh_key), &books, true, true, true, |obs| {
@@ -7046,7 +7067,7 @@ mod tests {
 
         // Sequenced socket: quiet and busy Kalshi siblings DO share one cached socket clock (1 read).
         let mut idx_seq = inputs::Index::default();
-        idx_seq.begin(|_| None, &delta);
+        idx_seq.begin(|_| None, &delta, at);
         assert_eq!(
             idx_seq.check(("kalshi", &quiet_key), &books, true, true, true, |obs| {
                 assert_eq!(obs, Some(fresh_ns));
@@ -7069,13 +7090,18 @@ mod tests {
         let mut times = InputTimes::at(&Folded::default());
         let read = Instant::now();
         let issued = validity_ns(true);
+        // Without an explicit economic/caller cap (`cap == 0`), never impose the arbitrary 5 s
+        // wall-clock kill-switch on Round 1, even when `times.latest` or `cancel` is set.
         assert_eq!(times.search_expiry(Some(read), issued, false, 0).unwrap(), None);
-        let cancel = read + Duration::from_nanos(validity_ns(true));
-        assert_eq!(times.search_expiry(Some(read), issued, true, 0).unwrap(), Some(cancel));
+        assert_eq!(times.search_expiry(Some(read), issued, true, 0).unwrap(), None);
         times.latest = Some(issued + 1);
-        assert_eq!(times.search_expiry(Some(read), issued, false, 0).unwrap(),
-            Some(read + Duration::from_nanos(1)));
-        assert_eq!(times.search_expiry(Some(read), issued, true, 0).unwrap(), Some(cancel));
+        assert_eq!(times.search_expiry(Some(read), issued, false, 0).unwrap(), None);
+        assert_eq!(times.search_expiry(Some(read), issued, true, 0).unwrap(), None);
+        // An explicit economic/caller cap (`cap > 0`) still bounds search lifetime exactly.
+        assert_eq!(
+            times.search_expiry(Some(read), issued, false, issued + 1).unwrap(),
+            Some(read + Duration::from_nanos(1))
+        );
         assert_eq!(times.search_expiry(Some(read), issued, true, issued).unwrap(), Some(read));
         assert_eq!(times.search_expiry(None, issued, true, issued).unwrap(), None);
     }
@@ -7140,6 +7166,23 @@ mod tests {
         assert_eq!(reqs[1].deadline_monotonic_ns, 5_000_000_001);
         let later = authorize_requests(&mut reqs, |_| Ok(2)).unwrap();
         assert_eq!(later, a);
+
+        // Guarded orders (carrying live `SemanticGuard` or `QuoteGuard` checked in capture) are
+        // not artificially truncated to 2s/5s, while still honoring any tighter economic deadline.
+        let mut guarded = reqs.clone();
+        guarded[0].deadline_monotonic_ns = 0;
+        guarded[0].semantic = Some(view::SemanticGuard {
+            declarations: Vec::new(),
+            open_listings: Vec::new(),
+            sources: Vec::new(),
+            valid_until_ns: Some(9_000_000_000),
+            sem_gens: Vec::new(),
+        });
+        guarded[1].deadline_monotonic_ns = 12_000_000_000;
+        guarded[1].semantic = guarded[0].semantic.clone();
+        let g = authorize_requests(&mut guarded, |_| Ok(1)).unwrap();
+        assert_eq!(g[0]["expires_monotonic_ns"], GUARDED_TRANSPORT_CEILING_NS + 1);
+        assert_eq!(guarded[1].deadline_monotonic_ns, 12_000_000_000);
     }
 
     #[test]
