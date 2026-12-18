@@ -118,12 +118,8 @@ fn restart(dir: &Path, run: u64, restored: bool, states: [(u64, bool); 2]) {
     let first = writer.append_durable(began(run)).unwrap().seq;
     declarations(&writer);
     let wait = Instant::now();
-    assert!(ledger.recovery.is_some());
-    while !ledger.market_ready() {
-        assert!(!stop.is_stopped(), "{:?}", stop.reason());
-        assert!(wait.elapsed() < std::time::Duration::from_secs(60));
-        std::thread::yield_now();
-    }
+    ledger.now(|_| ()).unwrap();
+    assert!(!stop.is_stopped(), "{:?}", stop.reason());
     eprintln!(
         "origin_seed restored={restored} first={} elapsed={:?} wait={:?}",
         first.0,

@@ -476,7 +476,6 @@ impl ContingentBook {
 /// The world state the fold holds, for a reader on another thread of this process.
 #[derive(Clone)]
 pub struct Ledger {
-    pub(crate) recovery: Option<Arc<crate::recovery::Recovery>>,
     pub(crate) reservations: Arc<OnceLock<crate::decisions::grants::Shared>>,
     pub(crate) changes: Arc<crate::orders::prepare::Changes>,
     pub(crate) demand: Arc<OnceLock<crate::feeds::DemandFeed>>,
@@ -564,10 +563,6 @@ impl Ledger {
     /// The books' cells, for the sockets that hold the books.
     pub fn cells(&self) -> Option<&Arc<Cells>> {
         self.cells.as_ref()
-    }
-
-    pub(crate) fn market_ready(&self) -> bool {
-        self.recovery.as_ref().is_none_or(|run| run.ready())
     }
 
     pub fn guards(&self) -> &Arc<GuardBook> {
@@ -941,16 +936,11 @@ pub(crate) fn spawn_run(
     // Each plane of the exact state is folded on its own, each publishing its own steps on its
     // own ring and storing them in its own store ([`ops::plane_ring`], [`ops::plane_dir`]): no
     // fold of the two together runs, so neither waits on the other's receipts.
-    let mut shared = Shared::create(&writer.dir(), bus, run_id)?;
+    let shared = Shared::create(&writer.dir(), bus, run_id)?;
     let recording = stop.clone();
     let cells = shared.cells.clone().ok_or_else(|| "capture requires market cells".to_owned())?;
     cells.changes().record(&writer.dir(), move |failure| recording.trigger(&failure))
         .map_err(|err| format!("record market publications: {err}"))?;
-    if writer.next_seq().0 != 0 {
-        shared.recovery = Some(crate::recovery::Recovery::new(
-            writer, Arc::clone(&cells), Arc::clone(&shared.guards), stop,
-        )?);
-    }
     let catalog = Applier::Exact {
         bus: bus.cloned(),
         run_id,
@@ -966,7 +956,6 @@ pub(crate) fn spawn_run(
 
 /// What a run's folds share without either owning it.
 pub(crate) struct Shared {
-    recovery: Option<Arc<crate::recovery::Recovery>>,
     cells: Option<Arc<Cells>>,
     guards: Arc<GuardBook>,
     breaches: Arc<Mutex<Option<mpsc::Receiver<GuardBreach>>>>,
@@ -1015,7 +1004,6 @@ impl Shared {
         let (guards, breaches) = GuardBook::new();
         let (contingent, parent_outcomes) = ContingentBook::new();
         Ok(Shared {
-            recovery: None,
             cells: Some(Arc::new(cells)),
             guards,
             breaches: Arc::new(Mutex::new(Some(breaches))),
@@ -1030,7 +1018,6 @@ impl Shared {
         let (guards, breaches) = GuardBook::new();
         let (contingent, parent_outcomes) = ContingentBook::new();
         Shared {
-            recovery: None,
             cells: None,
             guards,
             breaches: Arc::new(Mutex::new(Some(breaches))),
@@ -1132,7 +1119,6 @@ fn launch(
         Applier::Custody { .. } => "custody-applier",
     };
     let ledger = Ledger {
-        recovery: shared.recovery.clone(),
         reservations: Arc::default(),
         changes: Arc::default(),
         demand: Arc::new(OnceLock::new()),
@@ -1215,7 +1201,7 @@ fn apply(
     let outcome = match plane {
         Applier::Exact { separate_custody, cells, .. } => follow(
             &mut publisher, writer, tap, &asked, lag, &ledger.undecoded, steps, marks,
-            ledger.guards, cells, !separate_custody, ledger.recovery.as_ref(), stop,
+            ledger.guards, cells, !separate_custody, stop,
         ),
         Applier::Custody { .. } => follow_custody(
             &mut publisher, writer, tap, &asked, lag, &ledger.undecoded, steps, marks,
@@ -1320,9 +1306,7 @@ fn follow_custody(
             }
             return Ok(());
         };
-        if live && !ledger.recovery.as_ref().is_some_and(|run| {
-            run.defer_marks(&published.step.transition, Some(publisher.view()))
-        }) {
+        if live {
             if let Some(origins) = &mut origins {
                 origins.apply_custody(publisher.view(), &published.step.transition);
             }
@@ -1416,8 +1400,12 @@ fn follow_custody(
     // ordered prefix once, before any live receipt, without publishing a
     // historical change or allocating slots in historical encounter order.
     if !abandoned {
-        if let Some(run) = &ledger.recovery {
-            run.custody(publisher.view())?;
+        if let Some(cells) = ledger.cells() {
+            for (name, state) in publisher.view().origin_states() {
+                cells
+                    .origin(&name, state.epoch, state.in_maintenance)
+                    .map_err(|e| format!("seed custody origins: {e}"))?;
+            }
         }
     }
     waiting.extend(asked.try_iter());
@@ -1608,7 +1596,6 @@ fn follow(
     guards: Arc<GuardBook>,
     cells: Arc<Cells>,
     origins: bool,
-    recovery: Option<&Arc<crate::recovery::Recovery>>,
     stop: &StopSignal,
 ) -> Result<(), String> {
     let note = |env: &Envelope, refused: Option<&codec::DecodeError>| {
@@ -1649,6 +1636,7 @@ fn follow(
             })
             .map_err(|err| format!("start the session stage: {err}"))?;
         let applying = &lane;
+        let cells_seed = Arc::clone(&cells);
         let laning = thread::Builder::new()
             .name("market-lane".to_owned())
             .spawn_scoped(scope, move || {
@@ -1658,12 +1646,12 @@ fn follow(
                     let step = &published.step.transition;
                     // Historical steps still build the market used by the
                     // exact fold. Only current deliveries reach the new cells.
-                    if recovery.is_none() || step.cut >= first {
+                    if step.cut >= first {
                         if let Some(book) = guard.take() {
                             applying.guard_with(book);
                         }
-                        if marks.is_some() && !recovery.is_some_and(|r| r.defer_marks(step, None)) {
-                            applying.publish_market_marks(marks.take().expect("first live marks"), origins);
+                        if let Some(c) = marks.take() {
+                            applying.publish_market_marks(c, origins);
                         }
                     }
                     applying.apply(step);
@@ -1715,10 +1703,8 @@ fn follow(
                     session,
                 }) => {
                     if live && env.seq.0 == first {
-                        if let Some(run) = recovery {
-                            if let Err(err) = run.catalog(publisher.view()) {
-                                break Err(err);
-                            }
+                        for (registry, code) in publisher.view().ended_listings() {
+                            cells_seed.end_listing(registry, code);
                         }
                     }
                     let (receipt, outcome) = match publisher.take_sessioned_unpublished(&env, *sessioned) {

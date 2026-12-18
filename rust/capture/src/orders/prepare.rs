@@ -984,9 +984,6 @@ impl Context {
             }
             templates.push(exercise);
         }
-        if !self.ledger.market_ready() && templates.iter().any(|e| !matches!(e.request.act, Act::Cancel { .. })) {
-            return Err("market_recovery".into());
-        }
         // Hash the canonical templates off the publication/WAL lock.
         let (bindings, receipt) = grants.lock().map_err(|_| "decision_publication_lost")?.preparation(seq)?;
         let expires = bindings.verify(&templates)?;

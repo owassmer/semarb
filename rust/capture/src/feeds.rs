@@ -1911,7 +1911,7 @@ fn sign_ws_jwt(creds: &Credentials, origin: &str) -> Result<Option<String>, Stri
 #[allow(clippy::too_many_arguments)]
 fn record_ws_out(
     sink: &AsyncTapeSink,
-    cells: &mut Option<crate::recovery::Socket>,
+    cells: &mut Option<crate::MarketSocket>,
     stream_id: u64,
     origin: &str,
     channel: &str,
@@ -1938,7 +1938,7 @@ fn record_ws_out(
 #[allow(clippy::too_many_arguments)]
 fn send_ws_init(
     ws: &mut WsConnection,
-    cells: &mut Option<crate::recovery::Socket>,
+    cells: &mut Option<crate::MarketSocket>,
     spec: &WsStreamSpec,
     origin: &str,
     account: &str,
@@ -2123,7 +2123,7 @@ fn sync_ws_symbol_diff(
     account: &str,
     stream_id: u64,
     sink: &AsyncTapeSink,
-    cells: &mut Option<crate::recovery::Socket>,
+    cells: &mut Option<crate::MarketSocket>,
     creds: &Credentials,
     authed: bool,
     shard_idx: usize,
@@ -2257,7 +2257,7 @@ struct LiveWsConn {
     window_due_at: Option<u64>,
     /// The books this socket holds, written to their cells in shared memory as each frame is
     /// read; `None` where the socket's channel states no book or the run publishes no cells.
-    cells: Option<crate::recovery::Socket>,
+    cells: Option<crate::MarketSocket>,
 }
 
 impl LiveWsConn {

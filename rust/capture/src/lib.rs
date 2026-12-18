@@ -32,7 +32,6 @@ pub mod orders;
 pub mod pinning;
 pub mod pins;
 pub mod pools;
-mod recovery;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -437,8 +436,48 @@ fn receipt_stamp(drained: clock::Stamp, arrived_wall_ns: Option<u64>) -> (clock:
 
 /// Publish directly into the one sequence shared by the hot stream and
 /// archive. No disk-worker dequeue or compression precedes live publication.
+/// Each socket applies its own market frames directly to shared-memory book cells
+/// from frame 1 — no global recovery queue, spool, or ready gate.
+pub(crate) struct MarketSocket(intake::book_cells::SocketCells);
+
+impl MarketSocket {
+    fn open(
+        sink: &AsyncTapeSink,
+        origin: &str,
+        channel: &str,
+        account: &str,
+        stream_id: u64,
+    ) -> Option<Self> {
+        let cells = sink.cells()?;
+        let socket = intake::book_cells::SocketCells::of(
+            Arc::clone(cells),
+            Arc::clone(sink.codecs()),
+            Arc::clone(sink.guards()),
+            origin,
+            channel,
+            account,
+            stream_id,
+        )?;
+        Some(Self(socket))
+    }
+
+    pub(crate) fn deliver(&mut self, env: &tape::record::Envelope) -> Vec<(u64, view::Event)> {
+        let Record::Frame { direction, payload, .. } = &env.record else {
+            unreachable!("socket delivery must be a frame")
+        };
+        match direction {
+            Direction::In => self.0.frame(payload, env.seq.0, env.stamp),
+            Direction::Out => self.0.outbound(payload, env.seq.0, env.stamp),
+        }
+        self.0.take_stated()
+    }
+
+    pub(crate) fn unsubscribed(&mut self, symbols: &std::collections::BTreeSet<String>) {
+        self.0.unsubscribed(symbols);
+    }
+}
+
 pub struct AsyncTapeSink {
-    recovery: Option<Arc<recovery::Recovery>>,
     writer: Arc<TapeWriter>,
     latency: Arc<latency::LatencyRegistry>,
     /// The market's cells, which the sockets write, where this run publishes them.
@@ -510,7 +549,7 @@ impl Recorded {
 }
 type MarketWriters = std::collections::HashMap<
     (String, u64, String),
-    Arc<Mutex<recovery::Socket>>,
+    Arc<Mutex<MarketSocket>>,
 >;
 
 impl AsyncTapeSink {
@@ -526,7 +565,6 @@ impl AsyncTapeSink {
         writer.on_live_failure(move || stopping.trigger("tape_write_error"))
             .map_err(|error| format!("archive stop signal: {error}"))?;
         Ok(Arc::new(Self {
-            recovery: None,
             writer,
             latency,
             cells,
@@ -593,8 +631,8 @@ impl AsyncTapeSink {
     }
     fn socket_cells(
         &self, origin: &str, channel: &str, account: &str, stream_id: u64,
-    ) -> Option<recovery::Socket> {
-        recovery::Socket::open(self, origin, channel, account, stream_id)
+    ) -> Option<MarketSocket> {
+        MarketSocket::open(self, origin, channel, account, stream_id)
     }
 
     /// The market's cells of a frame this sink sequenced: its stream's writer reads it
@@ -711,9 +749,7 @@ fn cleanup_on_startup_error(
     for h in handles {
         let _ = h.join();
     }
-    let recovery = tape_sink.recovery.clone();
     drop(tape_sink);
-    if let Some(run) = recovery { let _ = run.finish(); }
     let _ = writer.close("startup_error");
     err
 }
@@ -836,7 +872,7 @@ fn run_with(
         None => Arc::new(codec::Codecs::default()),
     };
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
-    let mut tape_sink = AsyncTapeSink::attach(
+    let tape_sink = AsyncTapeSink::attach(
         Arc::clone(&writer),
         Arc::clone(&latency_registry),
         catalog_ledger.cells().cloned(),
@@ -844,7 +880,6 @@ fn run_with(
         codecs,
         stop.clone(),
     )?;
-    Arc::get_mut(&mut tape_sink).expect("new tape sink").recovery = custody_ledger.recovery.clone();
     if began.seq.0 != 0 && config.enable_feeds {
         // Register before any feed can start. No live socket waits on restoration.
         // The ledger calls the read even after we drop its reply receiver.
@@ -1947,7 +1982,6 @@ fn run_with(
     );
     // With acquisition stopped, the writer's close orders the archive drain.
     drop(tape_sink);
-    if let Some(recovery) = &custody_ledger.recovery { recovery.finish()?; }
     if let Some(payload) = latency_registry.drain_report_json() {
         let _ = writer.append_with_class(
             Record::Frame {

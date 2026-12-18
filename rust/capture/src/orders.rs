@@ -3319,12 +3319,6 @@ fn handle_order(
             return;
         }
     };
-    if !ledger.market_ready() && !matches!(&source,
-        Asked::Request(exercise) if matches!(exercise.request.act, Act::Cancel { .. })
-    ) {
-        let _ = pending.reply(false, "market_recovery");
-        return;
-    }
     // Contingent sequential child handling: park until parent IOC reaches a confirmed
     // terminal outcome on custody, then scale strictly downward to the parent's filled qty.
     let mut contingent_scaled_qty: Option<Q> = None;
