@@ -362,9 +362,17 @@ fn couple_parts(
 /// Exact $O(\text{nnz})$ weak-duality upper bound on $\max \{ c^\top x : A x \le b,\, 0 \le x \le u \}$.
 /// For any $y \ge 0$ and any primal-feasible $x$:
 ///   $c^\top x = y^\top A x + (c - A^\top y)^\top x \le y^\top b + \sum_j \max(0, c_j - (A^\top y)_j)\, u_j$.
-/// Holds identically even when `A` contains negative sell-credit entries, avoiding a multi-second
-/// big-integer simplex solve when `Goal::Publish` only needs a sound global upper certificate.
+/// Every summand is outwardly rounded onto a shared $2^{-24}$ dyadic grid (`floor` on $A^\top y$,
+/// `ceil` on $y$, $y^\top b$, and positive residuals) so every addition stays at bounded 24-bit
+/// denominators with zero big-integer GCD blowup while preserving exact mathematical soundness,
+/// including when `A` contains negative sell-credit entries.
 fn fast_dual_upper(p: &FactoredProblem, c: &[Q], upper: &[Q]) -> Result<Q> {
+    // classified(measured_machine): 2^-24 shared dyadic grid prevents rational denominator blowup across thousands of terms
+    const GRID_BITS: u32 = 24;
+    let grid = super::super::two_to(GRID_BITS);
+    let floor_grid = |v: &Q| crate::qmath::q_floor_on_grid(v, &grid);
+    let ceil_grid = |v: &Q| crate::qmath::q_floor_on_grid(&v.neg(), &grid).neg();
+
     let n = p.domain.columns;
     let m = p.portfolio_b.len();
     let mut best_row: Vec<Option<(usize, Q, Q)>> = vec![None; n];
@@ -380,7 +388,7 @@ fn fast_dual_upper(p: &FactoredProblem, c: &[Q], upper: &[Q]) -> Result<Q> {
         if p.portfolio_b[r].is_negative() {
             continue;
         }
-        let ratio = q_div(&c[j], &e.value)?;
+        let ratio = ceil_grid(&q_div(&c[j], &e.value)?);
         let cap = ratio.mul(&p.portfolio_b[r]);
         let box_cap = c[j].mul(&upper[j]);
         if !q_lt(&cap, &box_cap) {
@@ -401,22 +409,23 @@ fn fast_dual_upper(p: &FactoredProblem, c: &[Q], upper: &[Q]) -> Result<Q> {
             y[r] = ratio;
         }
     }
-    let mut aty = vec![Q::zero(); n];
+    let mut aty_low = vec![Q::zero(); n];
     for e in &p.portfolio_a.coefficients {
         if e.column < n && !y[e.row].is_zero() {
-            aty[e.column] = aty[e.column].add(&e.value.mul(&y[e.row]));
+            let term_low = floor_grid(&e.value.mul(&y[e.row]));
+            aty_low[e.column] = aty_low[e.column].add(&term_low);
         }
     }
     let mut bound = Q::zero();
     for r in 0..m {
         if !y[r].is_zero() && !p.portfolio_b[r].is_zero() {
-            bound = bound.add(&y[r].mul(&p.portfolio_b[r]));
+            bound = bound.add(&ceil_grid(&y[r].mul(&p.portfolio_b[r])));
         }
     }
     for j in 0..n {
-        let residual = c[j].sub(&aty[j]);
+        let residual = c[j].sub(&aty_low[j]);
         if residual.is_positive() && !upper[j].is_zero() {
-            bound = bound.add(&residual.mul(&upper[j]));
+            bound = bound.add(&ceil_grid(&residual.mul(&upper[j])));
         }
     }
     Ok(bound)
@@ -1168,5 +1177,63 @@ mod tests {
         );
         assert!(alloc.gain.is_positive());
         assert!(!q_lt(&alloc.upper, &alloc.gain));
+    }
+
+    #[test]
+    fn fast_dual_upper_avoids_bigint_gcd_blowup_across_distinct_prime_denominators() {
+        // Adversarial control: 200 columns whose gradients carry distinct coprime denominators
+        // (simulating rational worst-case laws) must finish in milliseconds with a sound bound.
+        let n = 200usize;
+        let mut coefficients = Vec::with_capacity(n + 1);
+        let mut grad = Vec::with_capacity(n);
+        let mut upper = Vec::with_capacity(n);
+        for j in 0..n {
+            coefficients.push(SparseCoefficient {
+                row: 0,
+                column: j,
+                value: Q::from_u64(10),
+            });
+            let den = 1_000_003u64 + u64::try_from(j).unwrap() * 2;
+            grad.push(q(1, den));
+            upper.push(Q::from_u64(1));
+        }
+        coefficients.push(SparseCoefficient {
+            row: 0,
+            column: n,
+            value: Q::one(),
+        });
+        let p = FactoredProblem {
+            domain: FactoredDomain {
+                free_wealth: Q::from_u64(100),
+                columns: n,
+                bounds: Vec::new(),
+                scopes: Vec::new(),
+                atoms: Vec::new(),
+            }
+            .into(),
+            portfolio_a: SparseMatrix {
+                rows: 1,
+                columns: n + 1,
+                coefficients,
+            }
+            .into(),
+            portfolio_b: vec![Q::from_u64(10_000)].into(),
+        };
+        let t0 = std::time::Instant::now();
+        let bound = fast_dual_upper(&p, &grad, &upper).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "dyadic weak-duality bound must avoid big-int GCD blowup (took {elapsed:?})"
+        );
+        // Trivial primal point x_j = 1 is feasible (sum 10*1 = 2000 <= 10000); bound must cover it.
+        let mut primal_val = Q::zero();
+        for g in &grad {
+            primal_val = primal_val.add(g);
+        }
+        assert!(
+            !q_lt(&bound, &primal_val),
+            "dyadic rounded upper bound must stay strictly >= any feasible primal objective"
+        );
     }
 }
