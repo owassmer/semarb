@@ -691,7 +691,7 @@ env = dict(line.split('=', 1) for line in (root / 'config/capture.env').read_tex
 tape = Path(env['SEMARB_TAPE'])
 health = runpy.run_path(str(release / 'desk_health.py'))
 inspect_desk = health['inspect_desk']
-previous = inspect_desk(root, tape, 120_000_000_000, False)
+previous = inspect_desk(root, tape)
 
 def point(target):
     staged = link.with_name(link.name + '.next')
@@ -714,7 +714,7 @@ def switch_and_check(target, warm):
     deadline = time.monotonic() + 240
     pid = None
     while True:
-        status = inspect_desk(root, tape, 120_000_000_000, False)
+        status = inspect_desk(root, tape)
         current = status['desk']['MainPID']
         if current == '0' or (pid is not None and pid != current):
             raise RuntimeError('decision process exited or restarted')

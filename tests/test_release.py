@@ -432,10 +432,10 @@ def test_recorded_holds_must_advance_and_belong_to_this_process(tmp_path):
     assert partial and rows == [first, second]
     started = 2459962558000
     now = 2482594225505
-    limit = 120_000_000_000
+    day = 86_400_000_000_000
 
     def judged(at=now):
-        verdict, last = health.assess(rows, started, at, limit)
+        verdict, last = health.assess(rows, started, at)
         return verdict, last["outcome"]
 
     # Every row of a continuous chain keeps the writer healthy; its worth is the outcome.
@@ -460,12 +460,14 @@ def test_recorded_holds_must_advance_and_belong_to_this_process(tmp_path):
     assert judged(now + 999_999_999) == ("advancing", "late_comparison")
     # A publication before its own read is a fault in the record.
     rows[-1]["published_ns"] = rows[-1]["decision"]["evidence"]["market"]["monotonic_ns"] - 1
-    assert health.assess(rows, started, now, limit)[0] == "clock_error"
+    assert health.assess(rows, started, now)[0] == "clock_error"
     rows[-1]["published_ns"] = now
-    assert health.assess(rows, started, now + limit, limit)[0] == "stalled"
-    assert health.assess(rows, now, now, limit)[0] == "starting"
-    assert health.assess(rows, now, now + limit + 1, limit)[0] == "stalled"
-    assert health.assess([second, first], started, now, limit)[0] == "discontinuous"
+    # Time since the last decision is no verdict: an intact chain stays advancing however long
+    # the next decision takes, and a process with no decision of its own yet is starting.
+    assert health.assess(rows, started, now + day)[0] == "advancing"
+    assert health.assess(rows, now, now)[0] == "starting"
+    assert health.assess(rows, now, now + day)[0] == "starting"
+    assert health.assess([second, first], started, now)[0] == "discontinuous"
     # A market-only decision and a subsequent clock crossing both have
     # new durable identities at the same underlying ledger frontier.
     rows[-1]["decision"]["cut"] = rows[0]["decision"]["cut"]
@@ -473,15 +475,15 @@ def test_recorded_holds_must_advance_and_belong_to_this_process(tmp_path):
     later = rows[1]["decision"]["evidence"]["market"]
     earlier.update(begin=0, end=79445)
     later.update(begin=79445, end=85075)
-    assert health.assess(rows, started, now, limit)[0] == "advancing"
+    assert health.assess(rows, started, now)[0] == "advancing"
     later.update(end=79445)
-    assert health.assess(rows, started, now, limit)[0] == "advancing"
+    assert health.assess(rows, started, now)[0] == "advancing"
     later.update(begin=79446)
-    assert health.assess(rows, started, now, limit)[0] == "discontinuous"
+    assert health.assess(rows, started, now)[0] == "discontinuous"
     later.update(begin=79445, monotonic_ns=earlier["monotonic_ns"])
-    assert health.assess(rows, started, now, limit)[0] == "discontinuous"
+    assert health.assess(rows, started, now)[0] == "discontinuous"
     rows[-1]["recorded"] = {"Err": "closed"}
-    assert health.assess(rows, started, now, limit)[0] == "recording_failed"
+    assert health.assess(rows, started, now)[0] == "recording_failed"
 
 
 HOST = json.loads((ROOT / "deploy/hosts/ashburn.json").read_text())
