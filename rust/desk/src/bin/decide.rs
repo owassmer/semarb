@@ -3954,49 +3954,79 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         let mut deliver = |state: &mut Tally, _| -> Result<(), String> {
             portfolio.ready(state, until == Some(state.cut))
         };
-        loop {
-            deliver(&mut tally, chain)?;
-            if !needs_ledger_poll(through, published, follower.covered()) {
-                break;
-            }
-            match follower
-                .poll_through(through)
-                .map_err(|s| format!("ring stopped: {s:?}"))?
-            {
-                Followed::Step(applied) => {
-                    let prior_cut = tally.cut;
-                    tally.step_published(&applied, follower.folded(), follower.heads())?;
-                    if let Some(emp) = &empirical {
-                        emp.apply_step(prior_cut, &applied.receipt, &mut follower, &applied.outcome)?;
+        {
+            let mut emp_batch: Option<(empirical::DecisionGuard<'_>, bool)> = None;
+            loop {
+                if until == Some(tally.cut) {
+                    if let Some((mut guard, dirty)) = emp_batch.take() {
+                        if dirty {
+                            guard.refresh_grids(follower.view());
+                        }
                     }
-                    chain = applied.chain;
-                    wake.pending = true;
                 }
-                Followed::Gap { .. } => {
-                    // The rings overwrote steps decide had not taken. Stand at the stores'
-                    // newest frontier instead of reading the history between.
-                    pulse.stage(pulse::Stage::Repairing);
-                    let landing = Instant::now();
-                    let carried = jump::Carried::taken(&mut follower)?;
-                    let (next_follower, crossed) =
-                        jump::land(&tape, &ring, &blobs, &mut tally, carried, &owner, true)?;
-                    follower = next_follower;
-                    if crossed.is_some() {
+                deliver(&mut tally, chain)?;
+                if !needs_ledger_poll(through, published, follower.covered()) {
+                    break;
+                }
+                match follower
+                    .poll_through(through)
+                    .map_err(|s| format!("ring stopped: {s:?}"))?
+                {
+                    Followed::Step(applied) => {
+                        let prior_cut = tally.cut;
+                        tally.step_published(&applied, follower.folded(), follower.heads())?;
                         if let Some(emp) = &empirical {
-                            emp.jump(tally.cut, follower.folded())?;
+                            let (guard, dirty) = match emp_batch.as_mut() {
+                                Some(batch) => batch,
+                                None => emp_batch.insert((emp.pause_for_decision()?, false)),
+                            };
+                            *dirty |= guard.apply_step(
+                                prior_cut,
+                                &applied.receipt,
+                                &mut follower,
+                                &applied.outcome,
+                            )?;
                         }
-                        if let Some(cells) = &mut live_cells {
-                            cells.reset();
-                        }
+                        chain = applied.chain;
+                        wake.pending = true;
                     }
-                    landed = jump::Landed { took: landing.elapsed(), at: Instant::now(), cut: tally.cut };
-                    chain = follower.chain().ok_or("a landed follower without its chain")?;
-                    through = through.max(tally.cut);
-                    pulse.progress(tally.cut, follower.published());
-                    pulse.stage(pulse::Stage::Following);
-                    wake.pending = true;
+                    Followed::Gap { .. } => {
+                        // Flush any dirty grids and drop the batched guard before `emp.jump` reacquires.
+                        if let Some((mut guard, dirty)) = emp_batch.take() {
+                            if dirty {
+                                guard.refresh_grids(follower.view());
+                            }
+                        }
+                        // The rings overwrote steps decide had not taken. Stand at the stores'
+                        // newest frontier instead of reading the history between.
+                        pulse.stage(pulse::Stage::Repairing);
+                        let landing = Instant::now();
+                        let carried = jump::Carried::taken(&mut follower)?;
+                        let (next_follower, crossed) =
+                            jump::land(&tape, &ring, &blobs, &mut tally, carried, &owner, true)?;
+                        follower = next_follower;
+                        if crossed.is_some() {
+                            if let Some(emp) = &empirical {
+                                emp.jump(tally.cut, follower.folded())?;
+                            }
+                            if let Some(cells) = &mut live_cells {
+                                cells.reset();
+                            }
+                        }
+                        landed = jump::Landed { took: landing.elapsed(), at: Instant::now(), cut: tally.cut };
+                        chain = follower.chain().ok_or("a landed follower without its chain")?;
+                        through = through.max(tally.cut);
+                        pulse.progress(tally.cut, follower.published());
+                        pulse.stage(pulse::Stage::Following);
+                        wake.pending = true;
+                    }
+                    Followed::Level => break,
                 }
-                Followed::Level => break,
+            }
+            if let Some((mut guard, dirty)) = emp_batch.take() {
+                if dirty {
+                    guard.refresh_grids(follower.view());
+                }
             }
         }
         let terminal = until == Some(tally.cut);

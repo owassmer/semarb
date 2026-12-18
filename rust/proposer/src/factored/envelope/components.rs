@@ -359,6 +359,69 @@ fn couple_parts(
     Ok((out_points, out_masses))
 }
 
+/// Exact $O(\text{nnz})$ weak-duality upper bound on $\max \{ c^\top x : A x \le b,\, 0 \le x \le u \}$.
+/// For any $y \ge 0$ and any primal-feasible $x$:
+///   $c^\top x = y^\top A x + (c - A^\top y)^\top x \le y^\top b + \sum_j \max(0, c_j - (A^\top y)_j)\, u_j$.
+/// Holds identically even when `A` contains negative sell-credit entries, avoiding a multi-second
+/// big-integer simplex solve when `Goal::Publish` only needs a sound global upper certificate.
+fn fast_dual_upper(p: &FactoredProblem, c: &[Q], upper: &[Q]) -> Result<Q> {
+    let n = p.domain.columns;
+    let m = p.portfolio_b.len();
+    let mut best_row: Vec<Option<(usize, Q, Q)>> = vec![None; n];
+    for e in &p.portfolio_a.coefficients {
+        if e.column >= n || !e.value.is_positive() {
+            continue;
+        }
+        let j = e.column;
+        if !c[j].is_positive() {
+            continue;
+        }
+        let r = e.row;
+        if p.portfolio_b[r].is_negative() {
+            continue;
+        }
+        let ratio = q_div(&c[j], &e.value)?;
+        let cap = ratio.mul(&p.portfolio_b[r]);
+        let box_cap = c[j].mul(&upper[j]);
+        if !q_lt(&cap, &box_cap) {
+            continue;
+        }
+        let replace = match &best_row[j] {
+            None => true,
+            Some((_, _, best_cap)) => q_lt(&cap, best_cap),
+        };
+        if replace {
+            best_row[j] = Some((r, ratio, cap));
+        }
+    }
+    let mut y = vec![Q::zero(); m];
+    for choice in best_row.into_iter().flatten() {
+        let (r, ratio, _) = choice;
+        if q_lt(&y[r], &ratio) {
+            y[r] = ratio;
+        }
+    }
+    let mut aty = vec![Q::zero(); n];
+    for e in &p.portfolio_a.coefficients {
+        if e.column < n && !y[e.row].is_zero() {
+            aty[e.column] = aty[e.column].add(&e.value.mul(&y[e.row]));
+        }
+    }
+    let mut bound = Q::zero();
+    for r in 0..m {
+        if !y[r].is_zero() && !p.portfolio_b[r].is_zero() {
+            bound = bound.add(&y[r].mul(&p.portfolio_b[r]));
+        }
+    }
+    for j in 0..n {
+        let residual = c[j].sub(&aty[j]);
+        if residual.is_positive() && !upper[j].is_zero() {
+            bound = bound.add(&residual.mul(&upper[j]));
+        }
+    }
+    Ok(bound)
+}
+
 /// Sound linear upper bound on component `k`'s contribution to full-problem log growth under its
 /// own feasible law `P_k = (worst.support, worst.law)`:
 ///   `E_{P_k}[Δ_k(x_k) / W(h)] <= sum_j x_j E_{P_k}[pos(c_j)/h_low + neg(c_j)/h_high]`
@@ -371,6 +434,7 @@ fn component_linear_upper(
     worst: &WorstCase,
     full_low: &Q,
     full_high: &Q,
+    goal: Goal,
 ) -> Result<Q> {
     let sub_d = &part.sub.domain;
     let n = sub_d.columns;
@@ -422,7 +486,10 @@ fn component_linear_upper(
         {
             return Ok(Q::zero());
         }
-        let (_, _, max_cash) = maximize(&part.sub, &cash_grad, &part.upper)?;
+        let max_cash = match goal {
+            Goal::Publish => fast_dual_upper(&part.sub, &cash_grad, &part.upper)?,
+            Goal::CloseGap => maximize(&part.sub, &cash_grad, &part.upper)?.2,
+        };
         let hold_cash = q_dot(&cash_grad, &part.hold)?;
         let bound_cash = max_cash.sub(&hold_cash).max(&Q::zero());
         return q_div(&bound_cash, full_low);
@@ -456,7 +523,10 @@ fn component_linear_upper(
             }
         }
     }
-    let (_, _, max_x) = maximize(&part.sub, &grad_x, &part.upper)?;
+    let max_x = match goal {
+        Goal::Publish => fast_dual_upper(&part.sub, &grad_x, &part.upper)?,
+        Goal::CloseGap => maximize(&part.sub, &grad_x, &part.upper)?.2,
+    };
     Ok(max_x.sub(&hold_floor).max(&Q::zero()))
 }
 
@@ -550,14 +620,79 @@ fn certify_lifted(
     }
     knots.sort_by(crate::qmath::q_cmp);
     knots.dedup();
-    let dual = FactoredDual {
+    let eval_dual = |dual: &FactoredDual| -> Result<Q> {
+        let mesh = verdict_to_result(same_law_lower(d, &units, hold, dual))?;
+        if mesh.is_positive() {
+            Ok(mesh)
+        } else {
+            let ep = direction::endpoint_floor(d, &units, hold, &dual.rows)?;
+            Ok(mesh.max(&ep))
+        }
+    };
+    let mut dual = FactoredDual {
         normalization: Q::zero(),
         rows: dual_rows,
         breakpoints: knots,
         log_terms: terms,
     };
-    let worst = absolute(d, &units, dual, worst_support, worst_law)?;
+    let mut gain = eval_dual(&dual)?;
+    // When lifting multiple winning components together, concave log utility makes each
+    // component's marginal win worth less at the higher combined wealth `hi > part_hi`.
+    // Try per-component `part_hi / hi` attenuation and uniform halvings (`3/4`, `1/2`, `1/4`)
+    // and verify every candidate strictly through the `#![no_std]` exact kernel.
+    if !gain.is_positive() && active_parts.iter().filter(|&&b| b).count() > 1 {
+        let mut candidates: Vec<Vec<Q>> = Vec::with_capacity(4);
+        let mut by_hi = vec![Q::zero(); d.bounds.len()];
+        for (k, (part, (_, alloc))) in parts.iter().zip(solved).enumerate() {
+            if !active_parts[k] {
+                continue;
+            }
+            let Some(part_hi) = alloc.worst.dual.breakpoints.last() else {
+                continue;
+            };
+            if !part_hi.is_positive() {
+                continue;
+            }
+            for (&orig, row_price) in part.rows.old.iter().zip(&alloc.worst.dual.rows) {
+                if !row_price.is_zero() {
+                    by_hi[orig] = q_div(&row_price.mul(part_hi), &hi)?;
+                }
+            }
+        }
+        candidates.push(by_hi);
+        for (num, den) in [(3u64, 4u64), (1, 2), (1, 4)] {
+            let num_q = Q::from_u64(num);
+            let den_q = Q::from_u64(den);
+            let mut scaled = vec![Q::zero(); d.bounds.len()];
+            for (orig, row_price) in dual.rows.iter().enumerate() {
+                if !row_price.is_zero() {
+                    scaled[orig] = q_div(&row_price.mul(&num_q), &den_q)?;
+                }
+            }
+            candidates.push(scaled);
+        }
+        for rows in candidates {
+            let trial = FactoredDual {
+                normalization: Q::zero(),
+                rows,
+                breakpoints: dual.breakpoints.clone(),
+                log_terms: terms,
+            };
+            let trial_gain = eval_dual(&trial)?;
+            if q_lt(&gain, &trial_gain) {
+                dual = trial;
+                gain = trial_gain;
+                if gain.is_positive() {
+                    break;
+                }
+            }
+        }
+    }
+    if !gain.is_positive() || q_lt(full_upper, &gain) {
+        return Ok(None);
+    }
 
+    let worst = absolute(d, &units, dual, worst_support, worst_law)?;
     let h_end = if h_low == h_high { h_low.add(&h_low) } else { h_high };
     let inc_dual = FactoredDual {
         normalization: Q::zero(),
@@ -566,17 +701,6 @@ fn certify_lifted(
         log_terms: terms,
     };
     let incumbent = absolute(d, hold, inc_dual, inc_support, inc_law)?;
-
-    let mesh = verdict_to_result(same_law_lower(d, &units, hold, &worst.dual))?;
-    let gain = if mesh.is_positive() {
-        mesh
-    } else {
-        let ep = direction::endpoint_floor(d, &units, hold, &worst.dual.rows)?;
-        mesh.max(&ep)
-    };
-    if !gain.is_positive() || q_lt(full_upper, &gain) {
-        return Ok(None);
-    }
 
     Ok(Some((
         incumbent,
@@ -720,7 +844,7 @@ pub(super) fn solve_partitioned(
         let t_upper_start = std::time::Instant::now();
         let mut full_upper = Q::zero();
         for (part, (_, alloc)) in parts.iter().zip(&solved) {
-            let bound = component_linear_upper(part, &alloc.worst, &full_low, &full_high)?;
+            let bound = component_linear_upper(part, &alloc.worst, &full_low, &full_high, goal)?;
             full_upper = full_upper.add(&bound);
         }
         let t_upper = t_upper_start.elapsed().as_secs_f64();
@@ -951,5 +1075,98 @@ mod tests {
             solve_partitioned(&p, &hold, &upper, &q(1, 100), 12, Goal::Publish).unwrap();
         assert!(alloc.units == hold);
         assert!(alloc.gain.is_zero() && alloc.upper.is_zero());
+    }
+
+    #[test]
+    fn fast_dual_upper_bounds_exact_maximize_with_negative_credits_and_box_caps() {
+        // Three columns: col 0 constrained by cash pool (row 0), col 1 with negative sell-credit
+        // entry in row 0 plus tight box bound, col 2 negative gradient (zero at optimum).
+        let p = FactoredProblem {
+            domain: FactoredDomain {
+                free_wealth: Q::from_u64(10),
+                columns: 3,
+                bounds: Vec::new(),
+                scopes: Vec::new(),
+                atoms: Vec::new(),
+            }
+            .into(),
+            portfolio_a: SparseMatrix {
+                rows: 2,
+                columns: 5,
+                coefficients: vec![
+                    SparseCoefficient { row: 0, column: 0, value: Q::from_u64(2) },
+                    SparseCoefficient { row: 0, column: 1, value: q(-1, 1) },
+                    SparseCoefficient { row: 0, column: 2, value: Q::one() },
+                    SparseCoefficient { row: 0, column: 3, value: Q::one() },
+                    SparseCoefficient { row: 1, column: 1, value: Q::one() },
+                    SparseCoefficient { row: 1, column: 4, value: Q::one() },
+                ],
+            }
+            .into(),
+            portfolio_b: vec![Q::from_u64(4), Q::from_u64(2)].into(),
+        };
+        let grad = vec![q(3, 1), q(1, 2), q(-2, 1)];
+        let upper = vec![Q::from_u64(10), Q::from_u64(2), Q::from_u64(5)];
+        let (_, _, exact_opt) = maximize(&p, &grad, &upper).unwrap();
+        let fast = fast_dual_upper(&p, &grad, &upper).unwrap();
+        assert!(
+            !q_lt(&fast, &exact_opt),
+            "weak-duality bound must never fall below exact LP optimum"
+        );
+        // Tight check: exact optimum is x1=2, x0=3 => 9 + 1 = 10; y0=3/2 => 3/2*4 + (1/2 - (-3/2))*2 = 6 + 4 = 10.
+        assert!(fast == exact_opt, "fast_dual_upper must equal exact optimum on tight pool+box case");
+    }
+
+    #[test]
+    fn multi_component_lift_rescales_dual_rows_when_combined_wealth_widens() {
+        // Two disjoint winning bets with large upside/downside swings so combining both
+        // widens [x_low, x_high] significantly beyond either standalone component.
+        let mk_scope = |col: usize, row: usize| FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(); 2],
+            continuation: vec![Q::zero(); 2],
+            legs: vec![FactoredLeg {
+                column: col,
+                cash: vec![q(9, 1), q(-1, 1)],
+            }],
+            terms: vec![FactoredTerm {
+                world: 0,
+                row,
+                legs: vec![0],
+                coefficient: Q::one(),
+            }],
+        };
+        let p = FactoredProblem {
+            domain: FactoredDomain {
+                free_wealth: Q::from_u64(10),
+                columns: 2,
+                bounds: vec![q(3, 5), q(3, 5)],
+                scopes: vec![mk_scope(0, 0), mk_scope(1, 1)],
+                atoms: Vec::new(),
+            }
+            .into(),
+            portfolio_a: SparseMatrix {
+                rows: 2,
+                columns: 4,
+                coefficients: vec![
+                    SparseCoefficient { row: 0, column: 0, value: Q::one() },
+                    SparseCoefficient { row: 0, column: 2, value: Q::one() },
+                    SparseCoefficient { row: 1, column: 1, value: Q::one() },
+                    SparseCoefficient { row: 1, column: 3, value: Q::one() },
+                ],
+            }
+            .into(),
+            portfolio_b: vec![Q::from_u64(3), Q::from_u64(3)].into(),
+        };
+        let hold = vec![Q::zero(), Q::zero()];
+        let upper = vec![Q::from_u64(3), Q::from_u64(3)];
+        let (_, alloc) =
+            solve_partitioned(&p, &hold, &upper, &q(1, 100), 12, Goal::Publish).unwrap();
+        assert!(
+            alloc.units[0].is_positive() && alloc.units[1].is_positive(),
+            "both winning disjoint components must lift simultaneously"
+        );
+        assert!(alloc.gain.is_positive());
+        assert!(!q_lt(&alloc.upper, &alloc.gain));
     }
 }

@@ -133,6 +133,36 @@ impl DecisionGuard<'_> {
         }
     }
 
+    /// Apply one verified catalog/custody ledger step to `prediction` against the exact
+    /// empirical lane market while the background worker stays parked across a contiguous
+    /// `poll_through` batch. Returns `true` when the step may affect resolved reward grids so
+    /// the caller can rebuild `core.grids` once at the end of the batch.
+    pub(super) fn apply_step(
+        &mut self,
+        prior_cut: u64,
+        receipt: &Receipt,
+        follower: &mut Follower,
+        step: &FoldOutcome,
+    ) -> Result<bool, String> {
+        let core = self.core_mut();
+        core.lane.apply_transition(&step.transition);
+        core.prediction.cover(prior_cut, step.cut)?;
+        std::mem::swap(follower.market_mut(), &mut core.lane.market);
+        let applied = core.prediction.apply(receipt, follower.folded(), step);
+        std::mem::swap(follower.market_mut(), &mut core.lane.market);
+        applied?;
+        core.cut = core.prediction.next();
+        Ok(step_moves_reward_grids(step))
+    }
+
+    /// Refresh the resolved reward tick-grid snapshot once after a contiguous batch of
+    /// catalog/custody steps before resuming the background empirical worker.
+    pub(super) fn refresh_grids(&mut self, view: &View) {
+        let core = self.core_mut();
+        let now = current_utc(view);
+        core.grids = Arc::new(core.prediction.rewards.snapshot_grids(view, &now));
+    }
+
     /// Seal immutable empirical evidence and the decision-boundary [`market::Read`] (including
     /// any live SHM cell delta ahead of the background empirical cursor), then unpause the worker.
     pub(super) fn seal_decision(
@@ -313,32 +343,6 @@ impl Handle {
         }
         let guard = self.pause_for_decision()?;
         drop(guard);
-        Ok(())
-    }
-
-    /// Apply one verified catalog/custody ledger step to `prediction` against the exact
-    /// empirical lane market (temporarily swapping `emp_market` into `follower` for zero-clone
-    /// bit-for-bit parity with cold replay).
-    pub(super) fn apply_step(
-        &self,
-        prior_cut: u64,
-        receipt: &Receipt,
-        follower: &mut Follower,
-        step: &FoldOutcome,
-    ) -> Result<(), String> {
-        let mut paused = self.pause_for_decision()?;
-        let core = paused.core_mut();
-        core.lane.apply_transition(&step.transition);
-        core.prediction.cover(prior_cut, step.cut)?;
-        std::mem::swap(follower.market_mut(), &mut core.lane.market);
-        let applied = core.prediction.apply(receipt, follower.folded(), step);
-        std::mem::swap(follower.market_mut(), &mut core.lane.market);
-        applied?;
-        core.cut = core.prediction.next();
-        if step_moves_reward_grids(step) {
-            let now = current_utc(follower.view());
-            core.grids = Arc::new(core.prediction.rewards.snapshot_grids(follower.view(), &now));
-        }
         Ok(())
     }
 
