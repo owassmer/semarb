@@ -1131,7 +1131,9 @@ impl Context {
             Rights::bind(folded, prepared, result, &changes)
         }).map_err(|_| "custody_ledger_ended")?;
         if result.ready.is_empty() {
-            return Err("no_executable_grant".into());
+            // Every order of the decision was refused. State each one's own reason.
+            let reasons = serde_json::to_string(&result.failed).map_err(|e| e.to_string())?;
+            return Err(format!("no_executable_grant:{reasons}"));
         }
         if let Some(policy) = exec_policy.as_mut() {
             policy.withdraw_failed(&templates, &result.failed)?;

@@ -4172,6 +4172,9 @@ impl SystemOne {
                 }
                 c.literals = Some(shared_literals);
             }
+            if c.space.is_none() && c.unexplained.is_none() && !c.trials.is_empty() {
+                rebuild.insert(construction.as_ref().clone());
+            }
             let form = form_of(&c.form_prefix, &read);
             let no_strike = c.strikes.is_empty();
             // A combination read by its legs' function names no observation in its own texts.
@@ -4602,6 +4605,7 @@ impl SystemOne {
         self.construction_search.visited += 1;
         self.construction_search.recomputed += 1;
         let before: Vec<Program> = c.programs().to_vec();
+        let prior_source = c.space.as_ref().map(|s| s.source().clone());
         c.space = None;
         c.unexplained = None;
         let mut ordered: Vec<(&Record, ClaimId, &Trial)> = c
@@ -4616,17 +4620,24 @@ impl SystemOne {
         for (_, claim, t) in ordered {
             if first {
                 let listed = match self.listings.get(&claim) {
-                    Some(listed) => listed,
+                    Some(listed) => Some(listed),
                     None => c
                         .members
                         .iter()
                         .filter_map(|&m| self.listings.get(&m).map(|l| (m, l)))
                         .min_by(|(a, _), (b, _)| self.claims.key(*a).cmp(self.claims.key(*b)))
-                        .map(|(_, l)| l)
-                        .ok_or("a trial of a listing not read")?,
+                        .map(|(_, l)| l),
                 };
                 let keys: Vec<FlowKey> = t.awards.keys().cloned().collect();
-                match source_of(&listed.read, &listed.written, c.literals.as_ref()) {
+                let source = match listed {
+                    Some(listed) => source_of(&listed.read, &listed.written, c.literals.as_ref()),
+                    None if self.evict_ended && c.settled_members > 0 => match prior_source.clone() {
+                        Some(source) => Ok(source),
+                        None => break,
+                    },
+                    None => return Err("a trial of a listing not read".into()),
+                };
+                match source {
                     Ok(source) => c.space = Some(VersionSpace::new(source, keys)?),
                     Err(why) => {
                         c.unexplained = Some(format!("source: {why}"));
