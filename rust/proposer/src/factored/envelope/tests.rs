@@ -1059,3 +1059,126 @@ fn screen_cache_survives_scope_index_shifts_and_adverse_law_precheck_matches_exa
         .expect("uniform rotation satisfies 1/3 >= 1/4");
     assert_eq!(cert.support.len(), 3);
 }
+
+#[test]
+fn large_coupled_atoms_component_resolves_fast_and_separates_non_comonotonic_atoms() {
+    use crate::qmath::q_ratio_u64;
+    use exact::factored::joint::{JointAtom, WorldTest};
+    let n = 280usize;
+    let mut scopes = Vec::with_capacity(n);
+    let mut bounds = Vec::new();
+    let mut atoms = Vec::new();
+    // Build a 280-scope strike ladder: scope i has world 0 = NO, world 1 = YES,
+    // with loose individual bounds (P(YES) >= 1/10) but cross-scope atoms forcing
+    // P(S_i = YES & S_{i+1} = YES) >= (n - i) / (n + 2) so disconnected coupled_witness
+    // misses the joint atoms and linear_relaxed solves all 280 scopes in one LP.
+    for i in 0..n {
+        let row_min = bounds.len();
+        bounds.push(q_ratio_u64(1, 10).unwrap());
+        scopes.push(FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(); 2],
+            continuation: vec![Q::zero(); 2],
+            legs: vec![FactoredLeg {
+                column: i,
+                cash: vec![Q::one().neg(), Q::from_u64(2)],
+            }],
+            terms: vec![FactoredTerm {
+                row: row_min,
+                world: 1,
+                legs: vec![],
+                coefficient: Q::one(),
+            }],
+        });
+    }
+    for i in 0..(n - 1) {
+        let row = bounds.len();
+        let req = q_ratio_u64(u64::try_from(n - 1 - i).unwrap(), u64::try_from(n + 2).unwrap())
+            .unwrap();
+        bounds.push(req);
+        atoms.push(JointAtom {
+            row,
+            coefficient: Q::one(),
+            tests: vec![
+                WorldTest { scope: i, worlds: vec![1] },
+                WorldTest { scope: i + 1, worlds: vec![1] },
+            ],
+        });
+    }
+    let domain = FactoredDomain {
+        columns: n,
+        free_wealth: Q::from_u64(10),
+        scopes,
+        bounds,
+        atoms,
+    };
+    let law = with_deadline(
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
+        || support::feasible(&domain),
+    )
+    .expect("280-scope coupled atoms component must certify feasible fast");
+    let zero = vec![Q::zero(); n];
+    assert!(matches!(
+        check_factored_upper(&domain, &zero, &law.points, &law.masses, 1),
+        exact::certificate::Verdict::Established { .. }
+    ));
+
+    // Adversarial: adding P(S_0 = YES) <= 1/4 contradicts P(S_0 = YES & S_1 = YES) >= 279/282.
+    let mut bad = domain.clone();
+    let cap_row = bad.bounds.len();
+    bad.bounds.push(q_ratio_u64(1, 4).unwrap().neg());
+    bad.scopes[0].terms.push(FactoredTerm {
+        row: cap_row,
+        world: 1,
+        legs: vec![],
+        coefficient: Q::one().neg(),
+    });
+    bad.scopes[0].terms.sort_by_key(|t| (t.world, t.row));
+    let refuted = with_deadline(
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
+        || support::feasible(&bad),
+    );
+    assert!(refuted.is_err(), "contradictory 280-scope atoms must be proved infeasible fast");
+
+    // Non-comonotonic separation control: P(A=YES) >= 1/2, P(B=YES) >= 1/2, P(A=YES & B=YES) <= 0.
+    // Common-uniform coupling fails, so phase_one must fall through linear_relaxed to cutting-plane
+    // separation and produce an exact anti-correlated witness.
+    let mut_excl = FactoredDomain {
+        columns: 2,
+        free_wealth: Q::from_u64(10),
+        scopes: vec![
+            FactoredScope {
+                worlds: 2,
+                base: vec![Q::zero(); 2],
+                continuation: vec![Q::zero(); 2],
+                legs: vec![FactoredLeg { column: 0, cash: vec![Q::zero(), Q::zero()] }],
+                terms: vec![FactoredTerm { row: 0, world: 1, legs: vec![], coefficient: Q::one() }],
+            },
+            FactoredScope {
+                worlds: 2,
+                base: vec![Q::zero(); 2],
+                continuation: vec![Q::zero(); 2],
+                legs: vec![FactoredLeg { column: 1, cash: vec![Q::zero(), Q::zero()] }],
+                terms: vec![FactoredTerm { row: 1, world: 1, legs: vec![], coefficient: Q::one() }],
+            },
+        ],
+        bounds: vec![
+            q_ratio_u64(1, 2).unwrap(),
+            q_ratio_u64(1, 2).unwrap(),
+            Q::zero(),
+        ],
+        atoms: vec![JointAtom {
+            row: 2,
+            coefficient: Q::one().neg(),
+            tests: vec![
+                WorldTest { scope: 0, worlds: vec![1] },
+                WorldTest { scope: 1, worlds: vec![1] },
+            ],
+        }],
+    };
+    let anti = support::feasible(&mut_excl).expect("anti-correlated atoms feasible via separation");
+    assert!(matches!(
+        check_factored_upper(&mut_excl, &[Q::zero(), Q::zero()], &anti.points, &anti.masses, 1),
+        exact::certificate::Verdict::Established { .. }
+    ));
+}

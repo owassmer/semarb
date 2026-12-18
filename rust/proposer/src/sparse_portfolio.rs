@@ -180,6 +180,13 @@ impl GrowingMaster {
             if let Some(solution) = self.face.solve(matrix, b, c, native)? {
                 return Ok(solution);
             }
+            // Incremental Bland f64 updates can drift or cycle on degenerate rhs=0 cutting-plane
+            // LPs; try one fresh steepest-edge exact-input numerical solve (exact-kernel verified)
+            // before permanently falling back to arbitrary-precision bigint Tableau pivoting.
+            if let Some(solution) = numerical::checked_face(matrix, b, c, native, false)? {
+                self.face = numerical::Dictionary::default();
+                return Ok(solution);
+            }
             self.repair = Some(Tableau::new(matrix, b, c, native)?);
             self.initializing = true;
         }

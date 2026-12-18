@@ -1070,7 +1070,7 @@ fn linear(d: &FactoredDomain, suffix: &[Vec<bool>], screen: bool) -> Result<Opti
     let candidate = if screen {
         crate::sparse_portfolio::numerical::screen_candidate(&a, &b, &c, native)?
     } else {
-        crate::sparse_portfolio::numerical::checked_face(&a, &b, &c, native, true)?
+        crate::sparse_portfolio::numerical::checked_face(&a, &b, &c, native, false)?
     };
     let lp = match candidate {
         Some(face) => face,
@@ -1145,7 +1145,50 @@ pub(super) fn reconstruct(
 enum Coupling {
     Infeasible,
     Witness(Support),
-    Separate,
+    Separate(Vec<FactoredPoint>),
+}
+
+enum Relaxed {
+    Infeasible,
+    Witness(Support),
+    Seed(Vec<FactoredPoint>),
+    Unknown,
+}
+
+/// Exact outer-relaxation LP including `d.atoms` (Fréchet upper / Boole lower bounds in
+/// `direction::price_worlds`), solved numerically with `PivotRule::Direction` and verified
+/// in exact rational arithmetic.
+/// - Nonzero optimum proves true joint infeasibility (outer relaxation is empty).
+/// - Zero optimum whose reconstructed common-uniform coupling passes `meets_rows` is an
+///   exact kernel-certified feasible law.
+/// - Otherwise returns reconstructed support points to warm-seed cutting-plane separation.
+fn linear_relaxed(d: &FactoredDomain) -> Result<Relaxed> {
+    let suffix = match fill_orientations(d) {
+        Some(ends) => ends,
+        None => d.scopes.iter().map(|s| vec![false; s.legs.len()]).collect(),
+    };
+    let mut matrix = Rows::default();
+    for r in 0..d.bounds.len() {
+        let i = matrix.push(Q::one());
+        matrix.add(i, r, Q::one());
+    }
+    let mut cost = Vec::new();
+    let events = direction::price_worlds(&mut matrix, &mut cost, d, None)?;
+    let native = cost.len();
+    let (a, b, c) = matrix.standard(cost);
+    let Some(lp) = crate::sparse_portfolio::numerical::checked_face(&a, &b, &c, native, false)?
+    else {
+        return Ok(Relaxed::Unknown);
+    };
+    if !lp.objective.is_zero() {
+        return Ok(Relaxed::Infeasible);
+    }
+    let law = reconstruct(d, &events, &lp.dual, &suffix)?;
+    if meets_rows(d, &law)? {
+        Ok(Relaxed::Witness(law))
+    } else {
+        Ok(Relaxed::Seed(law.points))
+    }
 }
 
 /// Try the common-uniform coupling of the local marginals before
@@ -1171,7 +1214,7 @@ fn coupled_witness(d: &FactoredDomain) -> Result<Coupling> {
     if meets_rows(d, &candidate)? {
         Ok(Coupling::Witness(candidate))
     } else {
-        Ok(Coupling::Separate)
+        Ok(Coupling::Separate(candidate.points))
     }
 }
 
@@ -1190,6 +1233,8 @@ fn meets_rows(d: &FactoredDomain, candidate: &Support) -> Result<bool> {
 /// point in the current hull has optimal price zero; add it on violation.
 /// Separation always runs on the original joint domain.
 fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
+    let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
+    let began = std::time::Instant::now();
     if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
         eprintln!(
             "law: rows={} scopes={} worlds={} legs={} atoms={} products={}",
@@ -1205,24 +1250,69 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
                 .count()
         );
     }
+    let mut seeds = Vec::new();
     if !d.atoms.is_empty() {
         match coupled_witness(d)? {
             Coupling::Infeasible => return Ok(None),
             Coupling::Witness(witness) => return Ok(Some(witness)),
-            Coupling::Separate => {}
+            Coupling::Separate(pts) => seeds = pts,
         }
     }
     if let Some(suffix) = orientations(d) {
         return linear(d, &suffix, false);
     }
+    match linear_relaxed(d)? {
+        Relaxed::Infeasible => {
+            if profile {
+                eprintln!(
+                    "phase_one scopes={} rows={} atoms={} path=linear_relaxed_infeasible seconds={:.3}",
+                    d.scopes.len(),
+                    d.bounds.len(),
+                    d.atoms.len(),
+                    began.elapsed().as_secs_f64()
+                );
+            }
+            return Ok(None);
+        }
+        Relaxed::Witness(witness) => {
+            if profile {
+                eprintln!(
+                    "phase_one scopes={} rows={} atoms={} path=linear_relaxed_witness seconds={:.3}",
+                    d.scopes.len(),
+                    d.bounds.len(),
+                    d.atoms.len(),
+                    began.elapsed().as_secs_f64()
+                );
+            }
+            return Ok(Some(witness));
+        }
+        Relaxed::Seed(pts) => seeds = pts,
+        Relaxed::Unknown => {}
+    }
     let contact = direction::contact(d);
     let zero = [Q::zero()];
     let mut points = vec![contact.clone()];
     let mut values = vec![evaluate(d, &zero, &contact)?.2];
+    for pt in seeds {
+        if !points.contains(&pt) {
+            values.push(evaluate(d, &zero, &pt)?.2);
+            points.push(pt);
+        }
+    }
     let mut active = Vec::new();
     let mut included = vec![false; d.bounds.len()];
+    for activity in &values {
+        for (r, (a, b)) in activity.iter().zip(&d.bounds).enumerate() {
+            if !included[r] && q_lt(a, b) {
+                active.push(r);
+                included[r] = true;
+            }
+        }
+    }
     let mut master = GrowingMaster::default();
+    let mut iter = 0usize;
     loop {
+        iter += 1;
         check_deadline()?;
         let last = values.last().ok_or_else(|| invalid("empty phase one"))?;
         for (r, (a, b)) in last.iter().zip(&d.bounds).enumerate() {
@@ -1270,6 +1360,16 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
                     support.masses.push(price.neg());
                 }
             }
+            if profile {
+                eprintln!(
+                    "phase_one scopes={} rows={} atoms={} path=cutting_plane_witness iters={iter} active={t} cuts={} seconds={:.3}",
+                    d.scopes.len(),
+                    d.bounds.len(),
+                    d.atoms.len(),
+                    values.len(),
+                    began.elapsed().as_secs_f64()
+                );
+            }
             return Ok(Some(support));
         }
         let mut y = vec![Q::zero(); d.bounds.len()];
@@ -1297,6 +1397,16 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
             }
         }
         if !q_lt(&least.add(&q_dot(&y, &d.bounds)?), &shortfall) {
+            if profile {
+                eprintln!(
+                    "phase_one scopes={} rows={} atoms={} path=cutting_plane_infeasible iters={iter} active={t} cuts={} seconds={:.3}",
+                    d.scopes.len(),
+                    d.bounds.len(),
+                    d.atoms.len(),
+                    values.len(),
+                    began.elapsed().as_secs_f64()
+                );
+            }
             return Ok(None);
         }
         values.push(evaluate(d, &zero, &p)?.2);

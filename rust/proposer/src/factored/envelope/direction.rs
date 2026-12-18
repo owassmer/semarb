@@ -232,6 +232,9 @@ pub(super) fn incumbent(
     let native = cost.len();
     let (matrix, rhs, cost) = matrix.standard(cost);
     let Some(solution) = funding::solve(&matrix, &rhs, &cost, native, resources.old.len())? else {
+        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            eprintln!("direction_incumbent columns={n} solution=none");
+        }
         let Some(witness) = support::residual(
             parts, scopes.old, local, &cols.select(hold), &cols.select(upper),
         )? else {
@@ -239,7 +242,9 @@ pub(super) fn incumbent(
         };
         return stationary(p, hold, upper, terms, witness);
     };
-    if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
+    if std::env::var_os("SEMARB_JOINT_PROFILE").is_some()
+        || std::env::var_os("SEMARB_DESK_PROFILE").is_some()
+    {
         eprintln!(
             "direction: {} columns, {} total local and master pivots, favorable={}",
             n,
