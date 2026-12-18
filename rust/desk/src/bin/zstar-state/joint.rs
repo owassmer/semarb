@@ -9,7 +9,7 @@ use desk::outcome::{
     observation::q_f64,
 };
 use exact::num::{Cmp, Q};
-use latent::world::{Example, Observation, Target, Trainer};
+use latent::world::{Example, Observation, OrderContext, Target, Trainer};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -121,6 +121,7 @@ pub(super) struct AtIssue<'a> {
     pub model: Option<(&'a Trainer, Model)>,
     pub chain: Digest,
     pub training: bool,
+    pub context: Option<OrderContext>,
 }
 
 impl Panel {
@@ -173,6 +174,7 @@ impl Panel {
             model,
             chain,
             training,
+            context,
         } = at;
         // An exchange of assets has no binary claim on an issuer.
         if (observation.payout_limit.is_none() && observation.settlement_scale.is_none())
@@ -185,7 +187,7 @@ impl Panel {
         }
         let id = action.id();
         for &h in action.horizons.iter() {
-            let subject = Subject::of(action, h)?;
+            let subject = Subject::of_with_context(action, h, context)?;
             let point = if let Some((trainer, lineage)) = &model {
                 let issue = Issue::predict(
                     trainer,

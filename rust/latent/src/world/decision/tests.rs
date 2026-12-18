@@ -9,6 +9,7 @@ use std::sync::Arc;
 // value zero. These are test values, never forecasts or venue observations.
 fn domain() -> Native {
     let o = Observation {
+        tape: [0u8; 32],
         cut: 8,
         at: view::Stamp {
             wall_ns: 20,
@@ -27,14 +28,21 @@ fn domain() -> Native {
         settlement_scale: None,
         reference_scale: None,
         quotes: [None, None, None],
-        latest: Arc::new([0.; super::super::history::F]),
+        realized_vol_ticks: 0.0,
+        recent_flow_rate: 0.0,
+        recall_max_sim: 0.0,
+        latest: Arc::new([0.; super::super::physical::P]),
         neighbors: Arc::new(Vec::new()),
         statements: Vec::new(),
         declaration: Arc::new([0.; super::super::history::F]),
-        variance: Arc::new([0.; super::super::history::F]),
-        filtered: Arc::new(vec![[0.; super::super::history::F]; 3]),
-        filtered_grad: Arc::new(vec![[0.; super::super::history::F]; 3]),
+        filtered: Arc::new(vec![[0.; super::super::physical::P]; 3]),
+        filtered_std: Arc::new(vec![[0.; super::super::physical::P]; 3]),
+        filtered_grad: Arc::new(vec![[0.; super::super::physical::P]; 3]),
         filter_rates: Arc::new(vec![1.0; 3]),
+        event_filtered: Arc::new([0.; super::super::physical::P]),
+        event_filtered_std: Arc::new([0.; super::super::physical::P]),
+        event_filtered_grad: Arc::new([0.; super::super::physical::P]),
+        event_rate: 0.5,
         own: Arc::new([0.; super::super::history::F]),
         touch: [0.; super::super::history::TOUCH],
     };
@@ -48,6 +56,7 @@ fn domain() -> Native {
                     asset_matches_quote: true,
                     due_after_ns: None,
                     terms: vec![],
+                    marginal: None,
                 }]
             })
             .collect(),

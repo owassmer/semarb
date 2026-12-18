@@ -1674,3 +1674,118 @@ fn term_boundaries_pass_exactly_as_a_full_rescan_would() {
     let restored = super::Boundaries::load(&mut bytes.as_slice()).expect("load");
     assert!(restored.0.keys().eq(boundaries.0.keys()));
 }
+
+/// Pillar 4 Control: `CensorCause` distinguishes terminal world states (`MarketEnded` on
+/// `LifecycleKind::Finalized` / `SettlementFinalized`) from exogenous disconnects
+/// (`ExogenousGap` on `RetireStreamBooks` / `LifecycleKind::Halted`) and carries exact
+/// `elapsed_ns` for right-censored survival likelihood `-log S_any(t_c)`.
+#[test]
+fn control_4_censor_cause_distinguishes_market_ended_from_exogenous_gap_and_carries_elapsed_ns() {
+    use super::CensorCause;
+    let run_case = |terminal: bool| -> Vec<super::Label> {
+        let (mut f, book_tr) = coinbase_book();
+        let listing = book_tr
+            .events()
+            .find_map(|e| {
+                if let Event::BookSnapshot { listing, .. } = e {
+                    Some(listing.clone())
+                } else {
+                    None
+                }
+            })
+            .expect("coinbase listing");
+        let mut panel = Fold::new(vec![100], Routes::default()).unwrap();
+        // Establish print coverage on coinbase before opening trials.
+        let print_cut = f.view().cut_u64();
+        let print_tr = Transition {
+            cut: print_cut,
+            stamp: view::Stamp {
+                wall_ns: 1_796_961_337_917_580_000 + print_cut,
+                monotonic_ns: print_cut,
+            },
+            ops: vec![Op::Apply {
+                event: Event::TradePrint {
+                    origin: "coinbase".into(),
+                    listing: listing.clone(),
+                    price: Q::from_u64(100_000),
+                    qty: Q::one(),
+                    side: Some(Side::Buy),
+                    trade_id: "seed-print".into(),
+                    event_ts: None,
+                    sending_ts: None,
+                },
+                sequenced: true,
+                sending_wall_ns: None,
+            }],
+        };
+        f.folded_mut().apply_transition(&print_tr);
+        let _ = panel.step(f.folded(), &print_tr).unwrap();
+
+        // Issue book snapshot trials at monotonic_ns = book_cut.
+        let book_cut = f.view().cut_u64();
+        let mut issue_tr = book_tr.clone();
+        issue_tr.cut = book_cut;
+        issue_tr.stamp.monotonic_ns = book_cut;
+        issue_tr.stamp.wall_ns = 1_796_961_337_917_580_000 + book_cut;
+        f.folded_mut().apply_transition(&issue_tr);
+        let emitted = panel.step(f.folded(), &issue_tr).unwrap();
+        assert!(
+            emitted.iter().any(|e| matches!(e, Emitted::Action(_, _))),
+            "expected counterfactual actions"
+        );
+
+        // Close 25 ns later (< 100 ns horizon) via either MarketEnded or ExogenousGap.
+        let close_cut = f.view().cut_u64();
+        let close_ops = if terminal {
+            vec![Op::Apply {
+                event: Event::LifecycleSignal {
+                    origin: "coinbase".into(),
+                    target: listing.clone(),
+                    kind: LifecycleKind::Finalized,
+                    detail: String::new(),
+                    effective_at: None,
+                },
+                sequenced: true,
+                sending_wall_ns: None,
+            }]
+        } else {
+            vec![
+                Op::RetireStreamBooks {
+                    origin: "coinbase".into(),
+                    stream_id: 1,
+                },
+                Op::Advance,
+            ]
+        };
+        let close_tr = Transition {
+            cut: close_cut,
+            stamp: view::Stamp {
+                wall_ns: 1_796_961_337_917_580_000 + close_cut,
+                monotonic_ns: book_cut + 25,
+            },
+            ops: close_ops,
+        };
+        f.folded_mut().apply_transition(&close_tr);
+        panel
+            .step(f.folded(), &close_tr)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e {
+                Emitted::Label(l) if matches!(l.kind, Kind::Fill { .. }) => Some(*l),
+                Emitted::Action(_, _) | Emitted::Label(_) => None,
+            })
+            .collect()
+    };
+
+    let ended = run_case(true);
+    assert!(!ended.is_empty());
+    assert!(ended
+        .iter()
+        .all(|l| l.censor_cause == CensorCause::MarketEnded && l.elapsed_ns == Some(25)));
+
+    let gap = run_case(false);
+    assert!(!gap.is_empty());
+    assert!(gap
+        .iter()
+        .all(|l| l.censor_cause == CensorCause::ExogenousGap && l.elapsed_ns == Some(25)));
+}

@@ -56,7 +56,97 @@ pub fn precision_digest(weights: [u8; 32], dtype: FloatDType) -> [u8; 32] {
     h.finalize().into()
 }
 
+// classified(measured_machine): 16 deterministic 4-token probe sequences (64 contextual tokens) initialize whitening in DeBERTa final hidden space without external corpus files
+/// Number of deterministic probe sequences for step-0 hidden-space whitening initialization.
+const PROBE_SEQUENCES: usize = 16;
+// classified(measured_machine): 4 tokens per probe sequence runs contextual self-attention in minimal compute
+/// Tokens per deterministic probe sequence.
+const PROBE_TOKENS: usize = 4;
+// classified(measured_machine): skip initial special/control token IDs when sampling vocabulary probes
+/// First non-special token ID offset when vocabulary is large enough.
+const PROBE_START_ID: usize = 128;
+// classified(measured_machine): variance stabilization floor matching LayerNorm/whitening conditioning
+/// Variance floor for inverse standard deviation during whitening initialization.
+const WHITEN_VAR_EPS: f64 = 1e-4;
+// classified(measured_machine): cap per-dimension whitening scale so degenerate/unused channels stay bounded
+/// Maximum inverse standard deviation allowed during step-0 whitening initialization.
+const WHITEN_MAX_INV_STD: f64 = 10.0;
+
 impl Reader {
+    /// Floating-point precision of this reader's weights (`F32`, `F16`, `BF16`, `Flex32`, `F64`).
+    pub fn dtype(&self) -> Result<FloatDType, String> {
+        self.encoder.dtype()
+    }
+
+    /// Deterministic per-dimension `(mean, inv_std)` of this reader's final hidden states over
+    /// evenly spaced non-special vocabulary tokens, used to initialize in-checkpoint whitening
+    /// directly in DeBERTa's output geometry without external files.
+    pub fn probe_hidden_moments(&self) -> Result<(Vec<f32>, Vec<f32>), String> {
+        use burn::tensor::ElementConversion;
+        let vocab = self.encoder.vocabulary();
+        if vocab <= 1 {
+            return Ok((vec![0.0; HIDDEN], vec![1.0; HIDDEN]));
+        }
+        let start = if vocab > PROBE_START_ID * 2 {
+            PROBE_START_ID
+        } else {
+            1
+        };
+        let span = vocab - start;
+        let total = PROBE_SEQUENCES * PROBE_TOKENS;
+        let mut seqs: Vec<Vec<u32>> = Vec::with_capacity(PROBE_SEQUENCES);
+        for s in 0..PROBE_SEQUENCES {
+            let mut row = Vec::with_capacity(PROBE_TOKENS);
+            for t in 0..PROBE_TOKENS {
+                let idx = s * PROBE_TOKENS + t;
+                let id_usize = start + (idx * span) / total.max(1);
+                let id = u32::try_from(id_usize.min(vocab - 1))
+                    .map_err(|_| "vocabulary token id overflow")?;
+                row.push(id);
+            }
+            seqs.push(row);
+        }
+        let slices: Vec<&[u32]> = seqs.iter().map(Vec::as_slice).collect();
+        let valid = self.valid();
+        let states = valid.states_batch(&slices)?;
+        let mut sum = vec![0.0f64; HIDDEN];
+        let mut sum_sq = vec![0.0f64; HIDDEN];
+        let mut count: u64 = 0;
+        for tensor in states {
+            let vals = tensor
+                .try_into_vec_as::<f32>()
+                .map_err(|e| format!("probe hidden readback: {e:?}"))?;
+            let (rows, rest) = vals.as_chunks::<HIDDEN>();
+            if !rest.is_empty() {
+                return Err("probe hidden width mismatch".into());
+            }
+            for row in rows {
+                count += 1;
+                for ((s, sq), &x) in sum.iter_mut().zip(&mut sum_sq).zip(row) {
+                    let xf = f64::from(x);
+                    if xf.is_finite() {
+                        *s += xf;
+                        *sq += xf * xf;
+                    }
+                }
+            }
+        }
+        if count == 0 {
+            return Ok((vec![0.0; HIDDEN], vec![1.0; HIDDEN]));
+        }
+        let n = f64::from(u32::try_from(count).map_err(|_| "probe count overflow")?);
+        let mut mean = Vec::with_capacity(HIDDEN);
+        let mut inv_std = Vec::with_capacity(HIDDEN);
+        for d in 0..HIDDEN {
+            let m = sum[d] / n;
+            let var = (sum_sq[d] / n - m * m).max(0.0);
+            let inv = (var + WHITEN_VAR_EPS).sqrt().recip().min(WHITEN_MAX_INV_STD);
+            mean.push(m.elem::<f32>());
+            inv_std.push(inv.elem::<f32>());
+        }
+        Ok((mean, inv_std))
+    }
+
     /// The reader with every float weight cast to `dtype`. Its passes run at that precision on a
     /// device whose default float dtype is the same (`Device::configure`), which also holds the
     /// tensors a pass makes along the way.

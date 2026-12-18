@@ -3,6 +3,8 @@
 use desk::markout as observed;
 #[path = "zstar-state/benchmark.rs"]
 mod benchmark;
+#[path = "zstar-state/evaluate.rs"]
+mod evaluate;
 #[path = "zstar-state/fit.rs"]
 mod fit;
 #[path = "zstar-state/frame.rs"]
@@ -317,6 +319,25 @@ fn parse_rates(fields: &mut BTreeMap<String, String>) -> Result<latent::world::R
         clip,
     })
 }
+/// Declarative `SeriesDescriptor` table populated directly from `intake::series_meanings()`
+/// (`codec::message::SeriesMeaning`), keeping `rust/latent` strictly free of `codec`/`intake` edges.
+fn series_descriptors() -> Vec<latent::world::SeriesDescriptor> {
+    intake::series_meanings()
+        .iter()
+        .map(|m| latent::world::SeriesDescriptor {
+            publisher: m.publisher.to_owned(),
+            measure: m.measure.to_owned(),
+            roles: m
+                .role
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            unit: format!("{:?}", m.unit),
+            subject_registry: m.subject.map(str::to_owned),
+        })
+        .collect()
+}
+
 fn execute() -> Result<(), String> {
     let words = std::env::args().skip(1).collect::<Vec<_>>();
     if let Some((cmd, rest)) = words.split_first() {
@@ -325,6 +346,9 @@ fn execute() -> Result<(), String> {
         }
         if cmd == "fit" {
             return fit::FitOptions::parse(rest.iter().cloned()).and_then(fit::run);
+        }
+        if cmd == "evaluate" {
+            return evaluate::EvaluateOptions::parse(rest.iter().cloned()).and_then(evaluate::run);
         }
         if cmd == "texts" {
             return texts::TextsOptions::parse(rest.iter().cloned()).and_then(texts::run);
@@ -399,16 +423,23 @@ fn census_report(dir: &std::path::Path) -> Result<serde_json::Value, String> {
                     }
                     kind.on_grid += u64::from(cell.is_some());
                 }
-                Target::Fill { query, filled } => {
+                Target::Fill { query, outcome } => {
                     let order = &query.action.as_ref().ok_or("a fill without its order")?.quantity;
-                    let class = if filled.is_zero() {
-                        0
-                    } else if filled == order {
-                        2
-                    } else {
-                        1
-                    };
-                    kind.filled[class] += 1;
+                    match outcome {
+                        latent::world::FillObservation::Observed { filled } => {
+                            let class = if filled.is_zero() {
+                                0
+                            } else if filled == order {
+                                2
+                            } else {
+                                1
+                            };
+                            kind.filled[class] += 1;
+                        }
+                        latent::world::FillObservation::RightCensoredEmpty { .. }
+                        | latent::world::FillObservation::RightCensoredPartial { .. }
+                        | latent::world::FillObservation::Interval { .. } => {}
+                    }
                 }
                 Target::Reading(_) | Target::Native { .. } | Target::Decision(_) => {}
             }

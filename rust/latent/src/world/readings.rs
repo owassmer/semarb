@@ -1,18 +1,23 @@
 //! Readings that outlive a run (`NEIGHBORHOOD.md`, "Readings").
 //!
-//! A text's reading, its tokens read by the reader and pooled by learned attention, is a function
-//! of the reader's weights, the pooling's weights and the tokens alone. So a reading is kept on
-//! disk under the digest of those weights (the coder's) and the digest of the token ids: a text is
-//! read once per coder, whichever run, tape or device meets it next, and a pass whose texts were
-//! read before runs without reading them again.
+//! A text's reading — its tokens read by the reader and scored by the learned pooling head — is
+//! stored as the associative log-sum-exp triple `(max_logit, sum_exp, weighted_sum)` where:
+//! - `max_logit = max_t l_t`,
+//! - `sum_exp = sum_t exp(l_t - max_logit)`,
+//! - `weighted_sum = sum_t exp(l_t - max_logit) * h_t`.
 //!
-//! The first reading stored is the reading. A writer links its file into place only where none is
-//! there, and one that finds a reading already stored uses that one. So runs reading one text at
-//! once, on any device, use the same numbers, and a run repeated later reads exactly what the
-//! first one did. Each file states what it is (its coder and its tokens) and the digest of its
-//! contents; a file that does not is refused, never read as a reading.
+//! Combining any unordered set of passages for a subject (`[title, subtitle, disclaimer,
+//! cited_clauses]`) merges their triples under the global maximum logit, yielding exact global
+//! softmax attention across every token of every passage: permutation-invariant, associative,
+//! zero extra encoder forward passes, and boilerplate disclaimers automatically receive negligible
+//! weight instead of `1/N` document averaging.
+//!
+//! A reading is keyed under the digest of the coder's precision-bound reader and pooling weights
+//! and the digest of the token IDs. The first reading stored is canonical; corrupt, truncated, or
+//! format-mismatched files are refused explicitly.
 
 use super::history::Text;
+use burn::tensor::ElementConversion;
 use reading::encoder::HIDDEN;
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,17 +26,71 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-/// What a stored reading's file begins with.
-const MAGIC: &[u8; 16] = b"zstar-reading-1\0";
-// classified(wire_fact): SHA-256 digests are 32 bytes, and an f32 is 4
-/// A stored reading's file: the magic, the coder's digest, the tokens' digest, the reading, and the
-/// digest of everything before it.
-const LEN: usize = MAGIC.len() + 32 + 32 + 4 * HIDDEN + 32;
+/// What a stored reading's file begins with (Format 2: associative `(max_logit, sum_exp, weighted_sum)`).
+const MAGIC: &[u8; 16] = b"zstar-reading-2\0";
+/// Legacy v1 magic refused explicitly by name.
+const LEGACY_V1_MAGIC: &[u8; 16] = b"zstar-reading-1\0";
+// classified(wire_fact): SHA-256 digests are 32 bytes, an f32 is 4 bytes, plus max_logit and sum_exp (2 f32s)
+/// A stored reading's file: the magic, the coder's digest, the tokens' digest,
+/// `(max_logit, sum_exp, weighted_sum)`, and the SHA-256 seal of everything before it.
+const LEN: usize = MAGIC.len() + 32 + 32 + 4 + 4 + 4 * HIDDEN + 32;
 
 /// Writes of this process, so two of its writers never share a staging file.
 static WRITES: AtomicU64 = AtomicU64::new(0);
 
-/// The digest a text's reading is kept under: of its token ids, in order, as the reader reads
+/// Associative attention-pooling sufficient statistics for one passage's tokens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PooledReading {
+    /// Maximum pooling logit across all tokens of this passage.
+    pub max_logit: f32,
+    /// `sum_t exp(logit_t - max_logit)` (strictly positive and finite).
+    pub sum_exp: f32,
+    /// `sum_t exp(logit_t - max_logit) * h_t`.
+    pub weighted_sum: [f32; HIDDEN],
+}
+
+#[cfg(test)]
+impl PooledReading {
+    /// Exact pooled hidden vector for this single passage alone (`weighted_sum / sum_exp`).
+    pub fn pooled_vector(&self) -> [f32; HIDDEN] {
+        combine_readings(&[self])
+    }
+}
+
+/// Exact associative global-softmax pooling across any unordered set of passages.
+///
+/// Mathematically identical to concatenating all tokens across all passages and computing a single
+/// softmax attention pool over all tokens. Returns all-zero for an empty slice.
+pub fn combine_readings(readings: &[&PooledReading]) -> [f32; HIDDEN] {
+    if readings.is_empty() {
+        return [0.0f32; HIDDEN];
+    }
+    let mut max_logit = f64::NEG_INFINITY;
+    for r in readings {
+        let m = f64::from(r.max_logit);
+        if m > max_logit {
+            max_logit = m;
+        }
+    }
+    let mut total_z = 0.0f64;
+    let mut acc = [0.0f64; HIDDEN];
+    for r in readings {
+        let scale = (f64::from(r.max_logit) - max_logit).exp();
+        total_z += scale * f64::from(r.sum_exp);
+        for (slot, &w) in acc.iter_mut().zip(&r.weighted_sum) {
+            *slot += scale * f64::from(w);
+        }
+    }
+    let mut out = [0.0f32; HIDDEN];
+    if total_z > 0.0 && total_z.is_finite() {
+        for (slot, &v) in out.iter_mut().zip(&acc) {
+            *slot = (v / total_z).elem::<f32>();
+        }
+    }
+    out
+}
+
+/// The digest a text's reading is kept under: of its token IDs, in order, as the reader reads
 /// them. Two texts of one key read alike only where their tokens agree, so the tokens, not the
 /// key, name what was read.
 pub fn tokens_digest(text: &Text) -> [u8; 32] {
@@ -72,15 +131,13 @@ impl Store {
         self.dir.join(&name[..2]).join(&name[2..])
     }
 
-    /// Whether a reading is kept for tokens of digest `tokens`: its file is there. A sweep that
-    /// reads ahead of a pass passes over what is there without reading it; a file that is not a
-    /// reading is refused where a pass reads it ([`Self::get`]).
+    /// Whether a reading is kept for tokens of digest `tokens`: its file is there.
     pub fn holds(&self, tokens: &[u8; 32]) -> bool {
         self.path(tokens).exists()
     }
 
     /// The reading kept for tokens of digest `tokens`, where one is.
-    pub fn get(&self, tokens: &[u8; 32]) -> Result<Option<[f32; HIDDEN]>, String> {
+    pub fn get(&self, tokens: &[u8; 32]) -> Result<Option<PooledReading>, String> {
         let path = self.path(tokens);
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
@@ -94,7 +151,18 @@ impl Store {
 
     /// Keep `reading` for tokens of digest `tokens`, and give the reading kept: this one, or the
     /// one another writer kept first.
-    pub fn put(&self, tokens: &[u8; 32], reading: &[f32; HIDDEN]) -> Result<[f32; HIDDEN], String> {
+    pub fn put(
+        &self,
+        tokens: &[u8; 32],
+        reading: &PooledReading,
+    ) -> Result<PooledReading, String> {
+        if !reading.max_logit.is_finite()
+            || !reading.sum_exp.is_finite()
+            || reading.sum_exp <= 0.0
+            || reading.weighted_sum.iter().any(|x| !x.is_finite())
+        {
+            return Err("refusing to store nonfinite or empty pooled reading".into());
+        }
         let path = self.path(tokens);
         let shard = path.parent().ok_or("a reading with no directory")?;
         std::fs::create_dir_all(shard).map_err(|e| format!("readings {}: {e}", shard.display()))?;
@@ -117,12 +185,14 @@ impl Store {
         }
     }
 
-    fn encode(&self, tokens: &[u8; 32], reading: &[f32; HIDDEN]) -> Vec<u8> {
+    fn encode(&self, tokens: &[u8; 32], reading: &PooledReading) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(LEN);
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&self.coder);
         bytes.extend_from_slice(tokens);
-        for x in reading {
+        bytes.extend_from_slice(&reading.max_logit.to_le_bytes());
+        bytes.extend_from_slice(&reading.sum_exp.to_le_bytes());
+        for x in &reading.weighted_sum {
             bytes.extend_from_slice(&x.to_le_bytes());
         }
         let sealed: [u8; 32] = Sha256::digest(&bytes).into();
@@ -130,7 +200,14 @@ impl Store {
         bytes
     }
 
-    fn parse(&self, tokens: &[u8; 32], bytes: &[u8]) -> Result<[f32; HIDDEN], String> {
+    fn parse(&self, tokens: &[u8; 32], bytes: &[u8]) -> Result<PooledReading, String> {
+        if bytes.len() >= LEGACY_V1_MAGIC.len() && &bytes[..LEGACY_V1_MAGIC.len()] == LEGACY_V1_MAGIC
+        {
+            return Err(
+                "legacy zstar-reading-1 format refused; Format 2 associative pooling required"
+                    .into(),
+            );
+        }
         if bytes.len() != LEN {
             return Err(format!("{} bytes, not {LEN}", bytes.len()));
         }
@@ -140,25 +217,39 @@ impl Store {
         }
         let (magic, rest) = body.split_at(MAGIC.len());
         let (coder, rest) = rest.split_at(32);
-        let (stated, values) = rest.split_at(32);
+        let (stated, rest) = rest.split_at(32);
+        let (meta, values) = rest.split_at(8);
         if magic != MAGIC {
             return Err("not a reading".into());
         }
         if coder != self.coder || stated != tokens {
             return Err("a reading of another coder or other tokens".into());
         }
+        let (meta_floats, meta_left) = meta.as_chunks::<4>();
+        if !meta_left.is_empty() || meta_floats.len() != 2 {
+            return Err("invalid reading metadata".into());
+        }
+        let max_logit = f32::from_le_bytes(meta_floats[0]);
+        let sum_exp = f32::from_le_bytes(meta_floats[1]);
+        if !max_logit.is_finite() || !sum_exp.is_finite() || sum_exp <= 0.0 {
+            return Err("nonfinite or nonpositive pooling statistics".into());
+        }
         let (floats, left) = values.as_chunks::<4>();
         if !left.is_empty() || floats.len() != HIDDEN {
             return Err("a reading of the wrong width".into());
         }
-        let mut reading = [0f32; HIDDEN];
-        for (slot, x) in reading.iter_mut().zip(floats) {
+        let mut weighted_sum = [0f32; HIDDEN];
+        for (slot, x) in weighted_sum.iter_mut().zip(floats) {
             *slot = f32::from_le_bytes(*x);
             if !slot.is_finite() {
                 return Err("a reading that is not finite".into());
             }
         }
-        Ok(reading)
+        Ok(PooledReading {
+            max_logit,
+            sum_exp,
+            weighted_sum,
+        })
     }
 }
 
@@ -183,28 +274,34 @@ mod tests {
         }
     }
 
-    fn reading(seed: f32) -> [f32; HIDDEN] {
-        let mut r = [0f32; HIDDEN];
-        for (i, x) in r.iter_mut().enumerate() {
+    fn reading(max_logit: f32, sum_exp: f32, seed: f32) -> PooledReading {
+        let mut weighted_sum = [0f32; HIDDEN];
+        for (i, x) in weighted_sum.iter_mut().enumerate() {
             *x = seed + f32::from(u16::try_from(i).expect("a small index"));
         }
-        r
+        PooledReading {
+            max_logit,
+            sum_exp,
+            weighted_sum,
+        }
     }
 
     /// A reading kept is the reading read back, the first kept is the one every later writer
     /// gets, and a reading is kept by its tokens, not its key.
     #[test]
     fn the_first_reading_kept_is_the_reading() -> Result<(), String> {
-        let root = std::env::temp_dir().join(format!("zstar-readings-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("zstar-readings-v2-{}", std::process::id()));
         let store = Store::open(&root, [1u8; 32])?;
         let a = tokens_digest(&text(vec![1, 2, 3]));
         let b = tokens_digest(&text(vec![1, 2, 4]));
         assert_ne!(a, b, "texts of one key and other tokens are other readings");
         assert_eq!(store.get(&a)?, None);
-        assert_eq!(store.put(&a, &reading(0.5))?, reading(0.5));
-        assert_eq!(store.get(&a)?, Some(reading(0.5)));
+        let r1 = reading(2.5, 3.0, 0.5);
+        let r2 = reading(-1.0, 1.5, 9.0);
+        assert_eq!(store.put(&a, &r1)?, r1);
+        assert_eq!(store.get(&a)?, Some(r1));
         // A second writer of the same tokens gets the first one's reading.
-        assert_eq!(store.put(&a, &reading(9.))?, reading(0.5));
+        assert_eq!(store.put(&a, &r2)?, r1);
         assert_eq!(store.get(&b)?, None);
         // Another coder's readings are its own.
         let other = Store::open(&root, [2u8; 32])?;
@@ -213,13 +310,61 @@ mod tests {
         Ok(())
     }
 
-    /// A file altered, cut short, or stated for other tokens is refused, never read as a reading.
+    /// Combining multiple passages is permutation-invariant, matches exact single-pass global
+    /// token softmax, and downweights low-logit boilerplate passages automatically.
+    #[test]
+    fn associative_combine_matches_global_softmax_and_suppresses_boilerplate() {
+        // Passage 1: informative title (2 tokens with logits 4.0 and 3.0).
+        // Passage 2: boilerplate disclaimer (2 tokens with logits -6.0 and -7.0).
+        let make_from_tokens = |tokens: &[(f32, f32)]| -> PooledReading {
+            let max_l = tokens
+                .iter()
+                .map(|(l, _)| *l)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mut sum_exp = 0.0f32;
+            let mut ws = [0.0f32; HIDDEN];
+            for &(l, val) in tokens {
+                let w = (l - max_l).exp();
+                sum_exp += w;
+                for (i, slot) in ws.iter_mut().enumerate() {
+                    *slot += w * (val + 0.001 * f32::from(u16::try_from(i).expect("idx")));
+                }
+            }
+            PooledReading {
+                max_logit: max_l,
+                sum_exp,
+                weighted_sum: ws,
+            }
+        };
+        let p1_tokens = [(4.0f32, 10.0f32), (3.0, 8.0)];
+        let p2_tokens = [(-6.0f32, -50.0f32), (-7.0, -60.0)];
+        let p1 = make_from_tokens(&p1_tokens);
+        let p2 = make_from_tokens(&p2_tokens);
+        let all_tokens = [p1_tokens[0], p1_tokens[1], p2_tokens[0], p2_tokens[1]];
+        let single_pass = make_from_tokens(&all_tokens).pooled_vector();
+        let ab = combine_readings(&[&p1, &p2]);
+        let ba = combine_readings(&[&p2, &p1]);
+        for d in 0..HIDDEN {
+            assert!((ab[d] - ba[d]).abs() < 1e-6, "permutation invariance at {d}");
+            assert!(
+                (ab[d] - single_pass[d]).abs() < 1e-5,
+                "global softmax equivalence at {d}: {} vs {}",
+                ab[d],
+                single_pass[d]
+            );
+        }
+        // Informative title dominates despite boilerplate having large opposite values.
+        assert!(ab[0] > 9.0, "boilerplate suppressed, got {}", ab[0]);
+    }
+
+    /// A file altered, cut short, legacy v1, or stated for other tokens is refused.
     #[test]
     fn a_reading_that_is_not_what_it_states_is_refused() -> Result<(), String> {
-        let root = std::env::temp_dir().join(format!("zstar-readings-bad-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("zstar-readings-v2-bad-{}", std::process::id()));
         let store = Store::open(&root, [3u8; 32])?;
         let a = tokens_digest(&text(vec![5, 6]));
-        store.put(&a, &reading(1.))?;
+        store.put(&a, &reading(0.0, 1.0, 1.0))?;
         let path = store.path(&a);
         let good = std::fs::read(&path).map_err(|e| e.to_string())?;
         let mut altered = good.clone();
@@ -228,6 +373,18 @@ mod tests {
         assert!(store.get(&a).is_err());
         std::fs::write(&path, &good[..good.len() - 1]).map_err(|e| e.to_string())?;
         assert!(store.get(&a).is_err());
+        // Legacy v1 file refused explicitly by name.
+        let mut legacy = vec![0u8; 128];
+        legacy[..LEGACY_V1_MAGIC.len()].copy_from_slice(LEGACY_V1_MAGIC);
+        std::fs::write(&path, &legacy).map_err(|e| e.to_string())?;
+        let err = store.get(&a).expect_err("legacy v1 must be refused");
+        assert_eq!(
+            err,
+            format!(
+                "reading {}: legacy zstar-reading-1 format refused; Format 2 associative pooling required",
+                path.display()
+            )
+        );
         // The same bytes under another tokens' name.
         let b = tokens_digest(&text(vec![5, 7]));
         let moved = store.path(&b);

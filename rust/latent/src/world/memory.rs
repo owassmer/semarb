@@ -1,38 +1,82 @@
-//! The memory an observation's neighbours are recalled from (`NEIGHBORHOOD.md`): every subject the
-//! history tracks, one row each, in the order subjects were first tracked.
+//! The memory an observation's neighbours are recalled from (`NEIGHBORHOOD.md`, Pillar 2):
+//! every subject the history tracks, one row each, in the order subjects were first tracked.
 //!
-//! A subject's recall key is a learned map of its **content**, its latest features and, where the
-//! tape states text about it, its text code: key = A_kind · latest + T_kind · code + b_kind. The
-//! score q · key of a row's query q is linear in the content, so it equals w_kind · content + β_kind,
-//! with w_kind = [A_kindᵀ q; T_kindᵀ q] and β_kind = q · b_kind pulled back once per row. The memory
-//! therefore indexes content, which no learned map changes: the maps an optimizer step hands over
-//! replace the maps and touch no subject.
+//! A subject's recall key is a learned linear map of its **content** — its orthogonal physical
+//! state `Physical` (`P = 71`) and, where the tape states text about it, its whitened text code
+//! (`CODE = 64`):
+//!   `key = A_kind * physical + T_kind * code + b_kind`.
+//! The score `q . key` of a row's query `q` is linear in content, so it equals
+//! `w_kind . content + beta_kind` with `w_kind = [A_kind^T q; T_kind^T q]` pulled back once per
+//! row. Optimizer steps replace the maps with zero rekeying cost.
 //!
-//! Each kind's subjects are partitioned into inverted-file lists: by text code where the subject has
-//! one (codes are fixed once computed), and by latest features where it has none (such a subject
-//! moves to its nearest list as it moves). Every list keeps the sum of its members' content as they
-//! stand, so its score under any query is exactly its members' mean score. Recall ranks the lists by
-//! that score, rescores the members of the best `probes` lists exactly, and keeps the best
-//! `neighbors`. A partition is rebuilt (deterministic k-means, about √n lists) once as many subjects
-//! have arrived in it since its last build as that build placed, so its builds cost O(n^1.5) per
-//! doubling of its subjects, and a recall reads about `probes` · √n subjects.
-use super::history::{Features, F};
+//! Subjects are partitioned by `(kind, ended)` strata — separating live `Agreement`, live
+//! `Reported`, live `Source`, and settled/ended `Agreement` exemplars — so hundreds of thousands
+//! of settled or parlay contracts can never crowd out live price-discovery feeds (`Reported`,
+//! live `Agreement`, `Source`). Each stratum's IVF lists track exact content sums for Stage-1
+//! ranking, followed by exact Stage-2 rescoring with per-stratum reserved quotas plus global
+//! top-scoring overflow.
+
+use super::physical::{Physical, P};
 use crate::number::float_of_usize;
 use crate::subject::SUBJECT_KINDS;
 use burn::tensor::ElementConversion;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 
-// classified(measured_machine): width of the text code each tracked subject keeps
-/// Width of a subject's text code: its statements pooled by the reader, mapped by `text_code`.
+// classified(measured_machine): width of the whitened text code each tracked subject keeps
+/// Width of a subject's text code: its statements pooled by global attention, whitened and
+/// projected by orthonormal-initialized `text_code`.
 pub(super) const CODE: usize = 64;
 pub(super) type Code = [f32; CODE];
-/// What a subject's key is a map of: its latest features, then its text code (zero where none).
-const CONTENT: usize = F + CODE;
+/// What a subject's key is a map of: its physical state, then its text code (zero where none).
+const CONTENT: usize = P + CODE;
 type Content = [f32; CONTENT];
 
-/// The learned recall maps, copied from the network: per subject kind a state key map and a text
-/// key map, and the row's state and text query maps.
+// classified(measured_machine): 2 lifecycle states (live, ended) per subject kind
+/// Number of `(kind, ended)` lifecycle strata (`live` and `ended` per subject kind).
+const STRATA: usize = SUBJECT_KINDS * 2;
+
+#[inline]
+const fn stratum_of(kind: usize, ended: bool) -> usize {
+    kind * 2 + if ended { 1 } else { 0 }
+}
+
+#[inline]
+const fn kind_of_stratum(stratum: usize) -> usize {
+    stratum / 2
+}
+
+/// Live `Agreement` stratum index (`kind = 0, ended = false`).
+const STRATUM_LIVE_AGREEMENT: usize = stratum_of(0, false);
+// classified(wire_fact): Subject::Source::kind() == 2
+/// Live `Source` stratum index (`kind = 2, ended = false`).
+const STRATUM_LIVE_SOURCE: usize = stratum_of(2, false);
+// classified(wire_fact): Subject::Reported::kind() == 3
+/// Live `Reported` stratum index (`kind = 3, ended = false`).
+const STRATUM_LIVE_REPORTED: usize = stratum_of(3, false);
+
+// classified(measured_machine): reserved recall denominator (1/4 of neighbors) guaranteeing live Reported & live Agreement slots
+const LIVE_PRIMARY_QUOTA_DIV: usize = 4;
+// classified(measured_machine): reserved recall denominator (1/8 of neighbors) guaranteeing live Source slots
+const LIVE_SOURCE_QUOTA_DIV: usize = 8;
+
+/// Reserved minimum neighbor quota for `stratum` given total `neighbors` budget.
+/// Returns `0` for non-reserved strata (including ended/settled strata, which still compete freely
+/// for all remaining global slots).
+fn reserved_quota(stratum: usize, neighbors: usize) -> usize {
+    if neighbors < LIVE_PRIMARY_QUOTA_DIV {
+        return 0;
+    }
+    match stratum {
+        STRATUM_LIVE_REPORTED | STRATUM_LIVE_AGREEMENT => (neighbors / LIVE_PRIMARY_QUOTA_DIV).max(1),
+        STRATUM_LIVE_SOURCE => (neighbors / LIVE_SOURCE_QUOTA_DIV).max(1),
+        _ => 0,
+    }
+}
+
+/// The learned recall maps, copied from the network: per subject kind a physical-state key map and
+/// a fused text key map (`P_0 + Delta_W_{k,j}`), plus the row's physical-state and fused text query
+/// maps (`P_0 + Delta_W_q`).
 #[derive(Clone)]
 pub struct Recall {
     /// How many subjects recall returns for one row.
@@ -56,11 +100,20 @@ struct Map {
 }
 
 impl Map {
-    fn new(input: usize, dims: usize, weight: Vec<f32>, bias: Option<Vec<f32>>) -> Result<Self, String> {
+    fn new(
+        input: usize,
+        dims: usize,
+        weight: Vec<f32>,
+        bias: Option<Vec<f32>>,
+    ) -> Result<Self, String> {
         if weight.len() != input * dims || bias.as_ref().is_some_and(|b| b.len() != dims) {
             return Err("recall map of the wrong shape".into());
         }
-        Ok(Self { input, weight, bias })
+        Ok(Self {
+            input,
+            weight,
+            bias,
+        })
     }
     /// `out` = W x + b.
     fn apply(&self, x: &[f32], out: &mut [f32]) {
@@ -78,7 +131,7 @@ impl Map {
             }
         }
     }
-    /// `out` = Wᵀ q, so that out · x = q · (W x) for every x; returns q · b, the offset's part.
+    /// `out` = W^T q, so that out . x = q . (W x) for every x; returns q . b, the offset's part.
     fn pullback(&self, q: &[f32], out: &mut [f32]) -> f32 {
         for (o, row) in out.iter_mut().zip(self.weight.chunks_exact(q.len())) {
             *o = dot(row, q);
@@ -94,7 +147,7 @@ impl Map {
 pub(super) type Weights = (Vec<f32>, Option<Vec<f32>>);
 
 /// One row's query pulled back onto each kind's content: a subject of kind `k` scores
-/// `weights[k] · content + offsets[k]`, which is the query times its key.
+/// `weights[k] . content + offsets[k]`, which is the query times its key.
 struct Pulled {
     weights: Vec<Content>,
     offsets: Vec<f32>,
@@ -110,7 +163,11 @@ impl Recall {
         query: Weights,
         text_query: Weights,
     ) -> Result<Self, String> {
-        if dims == 0 || probes == 0 || keys.len() != SUBJECT_KINDS || text_keys.len() != SUBJECT_KINDS {
+        if dims == 0
+            || probes == 0
+            || keys.len() != SUBJECT_KINDS
+            || text_keys.len() != SUBJECT_KINDS
+        {
             return Err("recall maps do not cover every subject kind".into());
         }
         let maps = |input: usize, all: Vec<Weights>| {
@@ -122,14 +179,14 @@ impl Recall {
             neighbors,
             probes,
             dims,
-            keys: maps(F, keys)?,
+            keys: maps(P, keys)?,
             text_keys: maps(CODE, text_keys)?,
-            query: Map::new(F, dims, query.0, query.1)?,
+            query: Map::new(P, dims, query.0, query.1)?,
             text_query: Map::new(CODE, dims, text_query.0, text_query.1)?,
         })
     }
-    /// The query of a row with features `latest` and the asking listing's code `own`.
-    fn query_of(&self, latest: &Features, own: Option<&Code>) -> Vec<f32> {
+    /// The query of a row with physical state `latest` and the asking listing's code `own`.
+    fn query_of(&self, latest: &Physical, own: Option<&Code>) -> Vec<f32> {
         let mut q = vec![0.; self.dims];
         self.query.apply(latest, &mut q);
         if let Some(own) = own {
@@ -150,25 +207,26 @@ impl Recall {
             .zip(&self.keys)
             .zip(&self.text_keys)
         {
-            let (state, text) = w.split_at_mut(F);
+            let (state, text) = w.split_at_mut(P);
             *offset = key.pullback(q, state) + text_key.pullback(q, text);
         }
         Pulled { weights, offsets }
     }
 }
 
-/// What places a subject among its kind's lists.
+/// What places a subject among its stratum's lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Basis {
     /// Its text code, fixed once computed.
     Text,
-    /// Its latest features, for a subject the tape states no text about; it moves as they do.
+    /// Its latest physical state, for a subject the tape states no text about; it moves as it does.
     State,
 }
 
-/// Where a placed subject is: its partition, its list, and its position among the list's members.
+/// Where a placed subject is: its stratum, partition basis, list, and position in that list.
 #[derive(Clone, Copy)]
 struct Place {
+    stratum: usize,
     basis: Basis,
     list: usize,
     position: usize,
@@ -181,7 +239,7 @@ struct List {
     sum: Vec<f64>,
 }
 
-/// One kind's subjects of one basis, in lists around centroids of that basis.
+/// One stratum's subjects of one basis, in lists around centroids of that basis.
 #[derive(Default)]
 struct Partition {
     /// Each list's centroid, `width` values each.
@@ -193,11 +251,11 @@ struct Partition {
 }
 
 #[derive(Default)]
-struct Kind {
+struct Stratum {
     text: Partition,
     state: Partition,
 }
-impl Kind {
+impl Stratum {
     fn part(&self, basis: Basis) -> &Partition {
         match basis {
             Basis::Text => &self.text,
@@ -215,12 +273,12 @@ impl Kind {
 fn width(basis: Basis) -> usize {
     match basis {
         Basis::Text => CODE,
-        Basis::State => F,
+        Basis::State => P,
     }
 }
 
-/// A row's latest features, read where the history keeps them.
-pub(super) type Latest<'a> = &'a (dyn Fn(usize) -> &'a Features + Sync);
+/// A row's latest physical state, read where the history keeps it.
+pub(super) type Latest<'a> = &'a (dyn Fn(usize) -> &'a Physical + Sync);
 
 /// What recall has cost and how near the exhaustive ranking it came, counted as it happened
 /// (`NEIGHBORHOOD.md`, "Recall at the universe's scale").
@@ -269,12 +327,14 @@ pub struct RecallCensus {
 pub(super) struct Memory {
     recall: Option<Recall>,
     kinds: Vec<usize>,
+    /// Whether each tracked subject has reached an ended/settled/closed lifecycle state.
+    ended: Vec<bool>,
     /// Per row, where its text code is in `codes`.
     coded: Vec<Option<usize>>,
     codes: Vec<Code>,
     places: Vec<Option<Place>>,
-    partitions: Vec<Kind>,
-    /// Rows first tracked, or newly coded, since the last settle, in that order.
+    partitions: Vec<Stratum>,
+    /// Rows first tracked, newly coded, or transitioning lifecycle stratum since the last settle.
     pending: Vec<usize>,
     census: RecallCensus,
 }
@@ -284,10 +344,11 @@ impl Default for Memory {
         Self {
             recall: None,
             kinds: Vec::new(),
+            ended: Vec::new(),
             coded: Vec::new(),
             codes: Vec::new(),
             places: Vec::new(),
-            partitions: (0..SUBJECT_KINDS).map(|_| Kind::default()).collect(),
+            partitions: (0..STRATA).map(|_| Stratum::default()).collect(),
             pending: Vec::new(),
             census: RecallCensus::default(),
         }
@@ -314,12 +375,13 @@ impl Memory {
             ..Memory::default()
         };
     }
-    /// Take `row`, a subject first tracked, of `kind`; it is placed at the next settle.
+    /// Take `row`, a subject first tracked, of `kind`; it starts live and is placed at settle.
     pub(super) fn track(&mut self, row: usize, kind: usize) -> Result<(), String> {
         if row != self.kinds.len() || kind >= SUBJECT_KINDS {
             return Err("memory rows out of step with the history".into());
         }
         self.kinds.push(kind);
+        self.ended.push(false);
         self.coded.push(None);
         self.places.push(None);
         self.pending.push(row);
@@ -332,41 +394,75 @@ impl Memory {
             .flatten()
             .and_then(|at| self.codes.get(at))
     }
-    fn content(&self, row: usize, latest: &Features) -> Content {
+    fn stratum(&self, row: usize) -> usize {
+        stratum_of(self.kinds[row], self.ended[row])
+    }
+    fn content(&self, row: usize, latest: &Physical) -> Content {
         let mut content = [0.; CONTENT];
-        let (state, text) = content.split_at_mut(F);
+        let (state, text) = content.split_at_mut(P);
         state.copy_from_slice(latest);
         if let Some(code) = self.code(row) {
             text.copy_from_slice(code);
         }
         content
     }
-    /// `row`'s latest features moved from `old` to `new`. Its list's sum follows; a subject placed
-    /// by its state moves to the list nearest its new state.
-    pub(super) fn moved(&mut self, row: usize, old: &Features, new: &Features) -> Result<(), String> {
+    /// Move `row` between live and ended/settled lifecycle strata when its world status changes.
+    pub(super) fn set_ended(
+        &mut self,
+        row: usize,
+        ended: bool,
+        latest: &Physical,
+    ) -> Result<(), String> {
+        if row >= self.ended.len() {
+            return Err("lifecycle update for an untracked subject".into());
+        }
+        if self.ended[row] == ended {
+            return Ok(());
+        }
+        if self.places[row].is_some() {
+            let content = self.content(row, latest);
+            self.remove(row, &content)?;
+            self.pending.push(row);
+        }
+        self.ended[row] = ended;
+        Ok(())
+    }
+    /// `row`'s latest physical state moved from `old` to `new`. Its list's sum follows; a subject
+    /// placed by its state moves to the list nearest its new state.
+    pub(super) fn moved(
+        &mut self,
+        row: usize,
+        old: &Physical,
+        new: &Physical,
+    ) -> Result<(), String> {
         let Some(place) = self.places.get(row).copied().flatten() else {
-            // Not placed yet: the next settle places it with its features as they are then.
             return Ok(());
         };
-        let kind = self.kinds[row];
-        let part = self.partitions[kind].part_mut(place.basis);
+        let stratum = place.stratum;
+        let part = self.partitions[stratum].part_mut(place.basis);
         let list = part.lists.get_mut(place.list).ok_or("a place in no list")?;
         for ((s, n), o) in list.sum.iter_mut().zip(new).zip(old) {
             *s += f64::from(*n) - f64::from(*o);
         }
         if place.basis == Basis::State {
-            let target = nearest(new, &part.centroids, F).ok_or("a placed subject in an unbuilt partition")?;
+            let target = nearest(new, &part.centroids, P)
+                .ok_or("a placed subject in an unbuilt partition")?;
             if target != place.list {
                 let content = self.content(row, new);
                 self.remove(row, &content)?;
-                self.insert(row, Basis::State, target, &content);
+                self.insert(row, stratum, Basis::State, target, &content);
             }
         }
         Ok(())
     }
     /// Give `row` its text code, from its own statements. A subject already placed by its state is
     /// taken out and placed by its text at the next settle.
-    pub(super) fn set_code(&mut self, row: usize, code: Code, latest: &Features) -> Result<(), String> {
+    pub(super) fn set_code(
+        &mut self,
+        row: usize,
+        code: Code,
+        latest: &Physical,
+    ) -> Result<(), String> {
         if row >= self.kinds.len() {
             return Err("code for an untracked subject".into());
         }
@@ -385,8 +481,10 @@ impl Memory {
         Ok(())
     }
     fn remove(&mut self, row: usize, content: &Content) -> Result<(), String> {
-        let place = self.places[row].take().ok_or("removing a subject not placed")?;
-        let part = self.partitions[self.kinds[row]].part_mut(place.basis);
+        let place = self.places[row]
+            .take()
+            .ok_or("removing a subject not placed")?;
+        let part = self.partitions[place.stratum].part_mut(place.basis);
         let list = part.lists.get_mut(place.list).ok_or("a place in no list")?;
         if list.members.get(place.position) != Some(&row) {
             return Err("a place that does not hold its subject".into());
@@ -402,10 +500,11 @@ impl Memory {
         }
         Ok(())
     }
-    fn insert(&mut self, row: usize, basis: Basis, list: usize, content: &Content) {
-        let part = self.partitions[self.kinds[row]].part_mut(basis);
+    fn insert(&mut self, row: usize, stratum: usize, basis: Basis, list: usize, content: &Content) {
+        let part = self.partitions[stratum].part_mut(basis);
         let target = &mut part.lists[list];
         self.places[row] = Some(Place {
+            stratum,
             basis,
             list,
             position: target.members.len(),
@@ -416,15 +515,21 @@ impl Memory {
         }
     }
     /// The vector `row` is placed by under `basis`.
-    fn basis_vector<'s, 'l: 's>(&'s self, row: usize, basis: Basis, latest: Latest<'l>) -> Result<&'s [f32], String> {
+    fn basis_vector<'s, 'l: 's>(
+        &'s self,
+        row: usize,
+        basis: Basis,
+        latest: Latest<'l>,
+    ) -> Result<&'s [f32], String> {
         match basis {
-            Basis::Text => Ok(self.code(row).ok_or("placing by text a subject with no code")?),
+            Basis::Text => Ok(self
+                .code(row)
+                .ok_or("placing by text a subject with no code")?),
             Basis::State => Ok(latest(row)),
         }
     }
-    /// Place every row first tracked or newly coded since the last settle: by its text code where it
-    /// has one, else by its latest features. A partition is rebuilt instead once as many subjects
-    /// have arrived in it since its last build as that build placed.
+    /// Place every row first tracked, newly coded, or moved across lifecycle strata since the last
+    /// settle: by its text code where it has one, else by its latest physical state.
     pub(super) fn settle(&mut self, latest: Latest) -> Result<(), String> {
         let mut arriving: BTreeMap<(usize, Basis), Vec<usize>> = BTreeMap::new();
         for row in std::mem::take(&mut self.pending) {
@@ -435,34 +540,41 @@ impl Memory {
                 Some(_) => Basis::Text,
                 None => Basis::State,
             };
-            arriving.entry((self.kinds[row], basis)).or_default().push(row);
+            arriving
+                .entry((self.stratum(row), basis))
+                .or_default()
+                .push(row);
         }
-        for ((kind, basis), rows) in arriving {
-            let part = self.partitions[kind].part(basis);
+        for ((stratum, basis), rows) in arriving {
+            let part = self.partitions[stratum].part(basis);
             if part.arrived + rows.len() >= part.built {
-                self.rebuild(kind, basis, rows, latest)?;
+                self.rebuild(stratum, basis, rows, latest)?;
                 continue;
             }
             for row in rows {
                 let list = nearest(
                     self.basis_vector(row, basis, latest)?,
-                    &self.partitions[kind].part(basis).centroids,
+                    &self.partitions[stratum].part(basis).centroids,
                     width(basis),
                 )
                 .ok_or("placing into an unbuilt partition")?;
                 let content = self.content(row, latest(row));
-                self.insert(row, basis, list, &content);
-                self.partitions[kind].part_mut(basis).arrived += 1;
+                self.insert(row, stratum, basis, list, &content);
+                self.partitions[stratum].part_mut(basis).arrived += 1;
             }
         }
         Ok(())
     }
-    /// Rebuild one partition over its members and `arriving`: about √n centroids, started from
-    /// members evenly spaced in first-tracked order, refined by Lloyd iterations; every member is
-    /// then in the list of its nearest centroid.
-    fn rebuild(&mut self, kind: usize, basis: Basis, arriving: Vec<usize>, latest: Latest) -> Result<(), String> {
+    /// Rebuild one stratum's partition over its members and `arriving`.
+    fn rebuild(
+        &mut self,
+        stratum: usize,
+        basis: Basis,
+        arriving: Vec<usize>,
+        latest: Latest,
+    ) -> Result<(), String> {
         let started = std::time::Instant::now();
-        let old = std::mem::take(self.partitions[kind].part_mut(basis));
+        let old = std::mem::take(self.partitions[stratum].part_mut(basis));
         let mut rows: Vec<usize> = old
             .lists
             .iter()
@@ -470,6 +582,7 @@ impl Memory {
             .chain(arriving)
             .collect();
         rows.sort_unstable();
+        rows.dedup();
         let w = width(basis);
         let count = rows.len().isqrt().max(1);
         let (centroids, assigned) = {
@@ -490,7 +603,11 @@ impl Memory {
                         *s += f64::from(*x);
                     }
                 }
-                for ((centroid, sum), size) in centroids.chunks_exact_mut(w).zip(sums.chunks_exact(w)).zip(&sizes) {
+                for ((centroid, sum), size) in centroids
+                    .chunks_exact_mut(w)
+                    .zip(sums.chunks_exact(w))
+                    .zip(&sizes)
+                {
                     if *size == 0 {
                         continue;
                     }
@@ -503,7 +620,7 @@ impl Memory {
             }
             (centroids, assigned)
         };
-        let part = self.partitions[kind].part_mut(basis);
+        let part = self.partitions[stratum].part_mut(basis);
         part.centroids = centroids;
         part.lists = (0..count)
             .map(|_| List {
@@ -516,7 +633,7 @@ impl Memory {
         let members = rows.len();
         for (row, list) in rows.into_iter().zip(assigned) {
             let content = self.content(row, latest(row));
-            self.insert(row, basis, list, &content);
+            self.insert(row, stratum, basis, list, &content);
         }
         let ns = started.elapsed().as_nanos();
         let census = &mut self.census;
@@ -527,48 +644,49 @@ impl Memory {
         census.largest_build = census.largest_build.max(members);
         Ok(())
     }
-    /// The census as it stands, with each partition's subjects and lists as they are now.
+    /// The census as it stands, aggregated by subject kind across live & ended strata.
     pub(super) fn census(&self) -> RecallCensus {
         let mut census = self.census.clone();
         let count = |basis: Basis| -> (Vec<usize>, Vec<usize>) {
-            self.partitions
-                .iter()
-                .map(|k| {
-                    let part = k.part(basis);
-                    (part.lists.iter().map(|l| l.members.len()).sum::<usize>(), part.lists.len())
-                })
-                .unzip()
+            let mut placed = vec![0usize; SUBJECT_KINDS];
+            let mut lists = vec![0usize; SUBJECT_KINDS];
+            for (stratum, s) in self.partitions.iter().enumerate() {
+                let kind = kind_of_stratum(stratum);
+                let part = s.part(basis);
+                placed[kind] += part.lists.iter().map(|l| l.members.len()).sum::<usize>();
+                lists[kind] += part.lists.len();
+            }
+            (placed, lists)
         };
         (census.placed_by_text, census.text_lists) = count(Basis::Text);
         (census.placed_by_state, census.state_lists) = count(Basis::State);
         census
     }
-    /// The subjects whose keys score highest against the query of a row with features `latest` and
-    /// the asking listing's code `own`, best first, at most `neighbors`, none of `exclude`. Equal
-    /// scores go to the subject tracked first. Only placed subjects are recalled: settle first.
-    /// With `audit`, every placed subject is also ranked exhaustively and the census counts how many
-    /// of the exhaustive ranking's subjects recall returned.
+    /// Recall up to `neighbors` subjects with per-stratum live quotas (guaranteeing live
+    /// `Reported`, live `Agreement`, and live `Source` visibility even amidst 500k settled
+    /// contracts), returning `(rows, max_similarity_score)`.
     pub(super) fn recall(
         &mut self,
-        latest: &Features,
+        latest: &Physical,
         own: Option<&Code>,
         exclude: &[usize],
         latest_of: Latest,
         audit: bool,
-    ) -> Result<Vec<usize>, String> {
+    ) -> Result<(Vec<usize>, f32), String> {
         let started = std::time::Instant::now();
         let Some(recall) = &self.recall else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0.0));
         };
         if recall.neighbors == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0.0));
         }
         let pulled = recall.pull(&recall.query_of(latest, own));
-        // Stage one: every list by its members' mean score under this query.
+        // Stage one: score every non-empty list by its members' mean score under this query.
         let mut lists: Vec<(Score, usize, Basis, usize)> = Vec::new();
-        for (kind, partitions) in self.partitions.iter().enumerate() {
+        for (stratum, part_pair) in self.partitions.iter().enumerate() {
+            let kind = kind_of_stratum(stratum);
             for basis in [Basis::Text, Basis::State] {
-                for (i, list) in partitions.part(basis).lists.iter().enumerate() {
+                for (i, list) in part_pair.part(basis).lists.iter().enumerate() {
                     if list.members.is_empty() {
                         continue;
                     }
@@ -578,57 +696,110 @@ impl Memory {
                         .map(|(w, s)| f64::from(*w) * s)
                         .sum();
                     let mean = total.elem::<f32>() / float_of_usize(list.members.len());
-                    lists.push((Score(mean + pulled.offsets[kind]), kind, basis, i));
+                    lists.push((Score(mean + pulled.offsets[kind]), stratum, basis, i));
                 }
             }
         }
-        lists.sort_by(|a, b| b.0.cmp(&a.0).then((a.1, a.2, a.3).cmp(&(b.1, b.2, b.3))));
-        // Stage two: each member of the best lists by its own score.
-        let probed = lists
-            .iter()
-            .take(recall.probes)
-            .map(|&(_, kind, basis, i)| (kind, basis, i));
-        let (recalled, scored) = self.best(&pulled, probed, exclude, latest_of, recall.neighbors);
+        lists.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then((a.1, a.2, a.3).cmp(&(b.1, b.2, b.3)))
+        });
+        // Guarantee probe coverage across live reserved strata when probe budget permits so
+        // settled/ended lists cannot monopolize Stage-1 probes.
+        let mut probed: Vec<(usize, Basis, usize)> = Vec::new();
+        if recall.probes >= lists.len() {
+            probed.extend(lists.iter().map(|&(_, s, b, i)| (s, b, i)));
+        } else {
+            let mut chosen = vec![false; lists.len()];
+            let mut used = 0usize;
+            if recall.probes > 1 && recall.neighbors >= LIVE_PRIMARY_QUOTA_DIV {
+                for target_stratum in [
+                    STRATUM_LIVE_REPORTED,
+                    STRATUM_LIVE_AGREEMENT,
+                    STRATUM_LIVE_SOURCE,
+                ] {
+                    if used >= recall.probes {
+                        break;
+                    }
+                    if let Some((idx, &(_, s, b, i))) = lists
+                        .iter()
+                        .enumerate()
+                        .find(|(idx, &(_, s, _, _))| !chosen[*idx] && s == target_stratum)
+                    {
+                        chosen[idx] = true;
+                        probed.push((s, b, i));
+                        used += 1;
+                    }
+                }
+            }
+            for (idx, &(_, s, b, i)) in lists.iter().enumerate() {
+                if used >= recall.probes {
+                    break;
+                }
+                if !chosen[idx] {
+                    chosen[idx] = true;
+                    probed.push((s, b, i));
+                    used += 1;
+                }
+            }
+        }
+        let (recalled, max_sim, scored) = self.best_stratified(
+            &pulled,
+            probed.into_iter(),
+            exclude,
+            latest_of,
+            recall.neighbors,
+        );
         let census = &mut self.census;
         census.recalls += 1;
         census.scored += scored;
         census.most_scored = census.most_scored.max(scored);
         census.recall_ns += started.elapsed().as_nanos();
         if audit {
-            let every = self.partitions.iter().enumerate().flat_map(|(kind, k)| {
+            let every = self.partitions.iter().enumerate().flat_map(|(stratum, s)| {
                 [Basis::Text, Basis::State]
                     .into_iter()
-                    .flat_map(move |basis| (0..k.part(basis).lists.len()).map(move |i| (kind, basis, i)))
+                    .flat_map(move |basis| {
+                        (0..s.part(basis).lists.len()).map(move |i| (stratum, basis, i))
+                    })
             });
             let neighbors = match &self.recall {
                 Some(recall) => recall.neighbors,
                 None => return Err("recall maps went away".into()),
             };
-            let (exhaustive, _) = self.best(&pulled, every, exclude, latest_of, neighbors);
+            let (exhaustive, _, _) =
+                self.best_stratified(&pulled, every, exclude, latest_of, neighbors);
             let census = &mut self.census;
             census.audits += 1;
             census.audited += u64::try_from(exhaustive.len()).map_err(|_| "audit size")?;
-            census.found += u64::try_from(exhaustive.iter().filter(|r| recalled.contains(r)).count())
-                .map_err(|_| "audit size")?;
+            census.found +=
+                u64::try_from(exhaustive.iter().filter(|r| recalled.contains(r)).count())
+                    .map_err(|_| "audit size")?;
         }
-        Ok(recalled)
+        Ok((recalled, max_sim))
     }
-    /// The best `neighbors` members of `lists` by their own scores under `pulled`, best first, ties
-    /// to the subject tracked first, none of `exclude`; and how many subjects were scored.
-    fn best(
+    /// Stratified Stage-2 candidate selection over `lists`: preserves per-stratum reserved quotas
+    /// for live `Reported`, live `Agreement`, and live `Source`, then fills remaining slots up to
+    /// `neighbors` with global highest-scoring candidates across all strata (including settled
+    /// exemplars), returning `(rows, max_score, scored_count)`.
+    fn best_stratified(
         &self,
         pulled: &Pulled,
         lists: impl Iterator<Item = (usize, Basis, usize)>,
         exclude: &[usize],
         latest_of: Latest,
         neighbors: usize,
-    ) -> (Vec<usize>, u64) {
-        let mut best: BinaryHeap<Reverse<(Score, Reverse<usize>)>> = BinaryHeap::new();
-        let mut scored = 0;
-        for (kind, basis, i) in lists {
+    ) -> (Vec<usize>, f32, u64) {
+        type RankedHeap = BinaryHeap<Reverse<(Score, Reverse<usize>)>>;
+        let mut per_stratum: Vec<RankedHeap> = (0..STRATA).map(|_| BinaryHeap::new()).collect();
+        let mut global: RankedHeap = BinaryHeap::new();
+        let mut scored = 0u64;
+        for (stratum, basis, i) in lists {
+            let kind = kind_of_stratum(stratum);
             let weights = &pulled.weights[kind];
-            let (state, text) = weights.split_at(F);
-            for &row in &self.partitions[kind].part(basis).lists[i].members {
+            let (state, text) = weights.split_at(P);
+            let quota = reserved_quota(stratum, neighbors);
+            for &row in &self.partitions[stratum].part(basis).lists[i].members {
                 if exclude.contains(&row) {
                     continue;
                 }
@@ -638,22 +809,61 @@ impl Memory {
                     score += dot(text, code);
                 }
                 let entry = Reverse((Score(score), Reverse(row)));
-                if best.len() < neighbors {
-                    best.push(entry);
-                } else if best.peek().is_some_and(|worst| entry < *worst) {
-                    best.pop();
-                    best.push(entry);
+                if quota > 0 {
+                    let heap = &mut per_stratum[stratum];
+                    if heap.len() < quota {
+                        heap.push(entry);
+                    } else if heap.peek().is_some_and(|worst| entry < *worst) {
+                        heap.pop();
+                        heap.push(entry);
+                    }
+                }
+                if global.len() < neighbors {
+                    global.push(entry);
+                } else if global.peek().is_some_and(|worst| entry < *worst) {
+                    global.pop();
+                    global.push(entry);
                 }
             }
         }
-        let mut ranked: Vec<(Score, Reverse<usize>)> = best.into_iter().map(|Reverse(e)| e).collect();
-        ranked.sort_by(|a, b| b.cmp(a));
-        (ranked.into_iter().map(|(_, Reverse(row))| row).collect(), scored)
+        let mut selected: Vec<(Score, Reverse<usize>)> = Vec::with_capacity(neighbors);
+        for heap in per_stratum {
+            let mut items: Vec<(Score, Reverse<usize>)> =
+                heap.into_iter().map(|Reverse(e)| e).collect();
+            items.sort_by(|a, b| b.cmp(a));
+            for item in items {
+                if selected.len() < neighbors
+                    && !selected.iter().any(|(_, Reverse(r))| *r == item.1 .0)
+                {
+                    selected.push(item);
+                }
+            }
+        }
+        let mut rest: Vec<(Score, Reverse<usize>)> =
+            global.into_iter().map(|Reverse(e)| e).collect();
+        rest.sort_by(|a, b| b.cmp(a));
+        for item in rest {
+            if selected.len() >= neighbors {
+                break;
+            }
+            if !selected.iter().any(|(_, Reverse(r))| *r == item.1 .0) {
+                selected.push(item);
+            }
+        }
+        selected.sort_by(|a, b| b.cmp(a));
+        let max_sim = match selected.first() {
+            Some((Score(s), _)) if s.is_finite() => *s,
+            Some(_) | None => 0.0,
+        };
+        let rows = selected
+            .into_iter()
+            .map(|(_, Reverse(row))| row)
+            .collect();
+        (rows, max_sim, scored)
     }
 }
 
-/// Each vector's nearest centroid, computed on every available core; each answer depends only on
-/// its own vector, so the result is the same on any number of cores.
+/// Each vector's nearest centroid, computed on every available core.
 fn assign(vectors: &[&[f32]], centroids: &[f32], width: usize) -> Result<Vec<usize>, String> {
     let mut out: Vec<Option<usize>> = vec![None; vectors.len()];
     let cores = match std::thread::available_parallelism() {
@@ -675,8 +885,7 @@ fn assign(vectors: &[&[f32]], centroids: &[f32], width: usize) -> Result<Vec<usi
         .ok_or_else(|| "assigning to no centroids".to_owned())
 }
 
-/// The list whose centroid is nearest `v` in squared distance, ties to the first; none when there
-/// are no centroids.
+/// The list whose centroid is nearest `v` in squared distance, ties to the first.
 fn nearest(v: &[f32], centroids: &[f32], width: usize) -> Option<usize> {
     let mut best: Option<(f32, usize)> = None;
     for (i, c) in centroids.chunks_exact(width).enumerate() {
@@ -690,8 +899,7 @@ fn nearest(v: &[f32], centroids: &[f32], width: usize) -> Option<usize> {
 
 // classified(measured_machine): f32 lanes of one 256-bit vector register, the width each sum accumulates in
 const LANES: usize = 8;
-/// a · b, accumulated in `LANES` independent sums, so the loop vectorizes and the result is the same
-/// on every machine.
+/// a . b, accumulated in `LANES` independent sums for deterministic cross-machine vectorization.
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let (a_lanes, a_rest) = a.as_chunks::<LANES>();
     let (b_lanes, b_rest) = b.as_chunks::<LANES>();
@@ -743,9 +951,6 @@ impl Ord for Score {
 mod tests {
     use super::*;
 
-    /// Deterministic test values in {-1, 0, 1} from a fixed integer sequence, so every product and
-    /// sum below is an integer that f32 holds exactly, and every comparison is by equality (ties
-    /// included, which both rankings break by row).
     struct Values(u64);
     impl Values {
         fn next(&mut self) -> f32 {
@@ -759,7 +964,7 @@ mod tests {
                 _ => 0.,
             }
         }
-        fn features(&mut self) -> Features {
+        fn physical(&mut self) -> Physical {
             std::array::from_fn(|_| self.next())
         }
         fn code(&mut self) -> Code {
@@ -775,17 +980,27 @@ mod tests {
                 neighbors,
                 probes,
                 dims,
-                (0..SUBJECT_KINDS).map(|_| self.weights(F, dims, true)).collect(),
-                (0..SUBJECT_KINDS).map(|_| self.weights(CODE, dims, false)).collect(),
-                self.weights(F, dims, true),
+                (0..SUBJECT_KINDS)
+                    .map(|_| self.weights(P, dims, true))
+                    .collect(),
+                (0..SUBJECT_KINDS)
+                    .map(|_| self.weights(CODE, dims, false))
+                    .collect(),
+                self.weights(P, dims, true),
                 self.weights(CODE, dims, false),
             )
             .expect("shapes")
         }
     }
 
-    /// The score the network computes: the query times the key, each by its forward map.
-    fn forward_score(recall: &Recall, latest: &Features, own: Option<&Code>, kind: usize, x: &Features, code: Option<&Code>) -> f32 {
+    fn forward_score(
+        recall: &Recall,
+        latest: &Physical,
+        own: Option<&Code>,
+        kind: usize,
+        x: &Physical,
+        code: Option<&Code>,
+    ) -> f32 {
         let q = recall.query_of(latest, own);
         let mut key = vec![0.; recall.dims];
         recall.keys[kind].apply(x, &mut key);
@@ -799,10 +1014,9 @@ mod tests {
         q.iter().zip(&key).map(|(a, b)| a * b).sum()
     }
 
-    /// A population of subjects of every kind, some coded, kept as the history would keep them.
     struct Population {
         memory: Memory,
-        latest: Vec<Features>,
+        latest: Vec<Physical>,
     }
     impl Population {
         fn new(recall: Recall, values: &mut Values, subjects: usize) -> Self {
@@ -812,7 +1026,7 @@ mod tests {
             for row in 0..subjects {
                 let kind = row % SUBJECT_KINDS;
                 memory.track(row, kind).expect("track");
-                let x = values.features();
+                let x = values.physical();
                 if kind % 2 == 0 {
                     memory.set_code(row, values.code(), &x).expect("code");
                 }
@@ -826,24 +1040,65 @@ mod tests {
             let latest = &self.latest;
             self.memory.settle(&|r| &latest[r]).expect("settle");
         }
-        fn recall(&mut self, row: &Features, own: Option<&Code>, exclude: &[usize]) -> Vec<usize> {
+        fn recall(&mut self, row: &Physical, own: Option<&Code>, exclude: &[usize]) -> Vec<usize> {
             let latest = &self.latest;
-            self.memory
+            let (rows, _) = self
+                .memory
                 .recall(row, own, exclude, &|r| &latest[r], true)
-                .expect("recall")
+                .expect("recall");
+            rows
         }
-        /// Every subject ranked by the network's own score, best first, ties to the first tracked.
-        fn exhaustive(&self, row: &Features, own: Option<&Code>, exclude: &[usize]) -> Vec<usize> {
+        fn exhaustive_stratified(
+            &self,
+            row: &Physical,
+            own: Option<&Code>,
+            exclude: &[usize],
+        ) -> Vec<usize> {
             let recall = self.memory.recall.as_ref().expect("maps");
-            let mut all: Vec<(Score, Reverse<usize>)> = (0..self.latest.len())
-                .filter(|r| !exclude.contains(r))
-                .map(|r| {
-                    let score = forward_score(recall, row, own, self.memory.kinds[r], &self.latest[r], self.memory.code(r));
-                    (Score(score), Reverse(r))
-                })
-                .collect();
+            let mut per_stratum: Vec<Vec<(Score, Reverse<usize>)>> = vec![Vec::new(); STRATA];
+            let mut all: Vec<(Score, Reverse<usize>)> = Vec::new();
+            for r in 0..self.latest.len() {
+                if exclude.contains(&r) {
+                    continue;
+                }
+                let score = forward_score(
+                    recall,
+                    row,
+                    own,
+                    self.memory.kinds[r],
+                    &self.latest[r],
+                    self.memory.code(r),
+                );
+                let item = (Score(score), Reverse(r));
+                per_stratum[self.memory.stratum(r)].push(item);
+                all.push(item);
+            }
+            let mut selected: Vec<(Score, Reverse<usize>)> = Vec::new();
+            for (s, list) in per_stratum.iter_mut().enumerate() {
+                let q = reserved_quota(s, recall.neighbors);
+                if q == 0 {
+                    continue;
+                }
+                list.sort_by(|a, b| b.cmp(a));
+                for &item in list.iter().take(q) {
+                    if selected.len() < recall.neighbors
+                        && !selected.iter().any(|(_, Reverse(r))| *r == item.1 .0)
+                    {
+                        selected.push(item);
+                    }
+                }
+            }
             all.sort_by(|a, b| b.cmp(a));
-            all.into_iter().take(recall.neighbors).map(|(_, Reverse(r))| r).collect()
+            for item in all {
+                if selected.len() >= recall.neighbors {
+                    break;
+                }
+                if !selected.iter().any(|(_, Reverse(r))| *r == item.1 .0) {
+                    selected.push(item);
+                }
+            }
+            selected.sort_by(|a, b| b.cmp(a));
+            selected.into_iter().map(|(_, Reverse(r))| r).collect()
         }
         fn lists(&self) -> usize {
             self.memory
@@ -852,14 +1107,16 @@ mod tests {
                 .map(|k| k.text.lists.len() + k.state.lists.len())
                 .sum()
         }
-        /// Every list's sum equals the sum of its members' content as they stand.
         fn sums_hold(&self) -> bool {
             self.memory.partitions.iter().all(|k| {
                 [&k.text, &k.state].iter().all(|p| {
                     p.lists.iter().all(|l| {
                         let mut sum = vec![0f64; CONTENT];
                         for &r in &l.members {
-                            for (s, c) in sum.iter_mut().zip(self.memory.content(r, &self.latest[r])) {
+                            for (s, c) in sum
+                                .iter_mut()
+                                .zip(self.memory.content(r, &self.latest[r]))
+                            {
                                 *s += f64::from(c);
                             }
                         }
@@ -870,35 +1127,37 @@ mod tests {
         }
     }
 
-    /// With every list probed, recall is the exhaustive ranking by the network's own score: the
-    /// pullback of the query onto content is the query times the key.
     #[test]
     fn recall_with_every_list_probed_is_the_exhaustive_ranking() {
         let mut values = Values(7);
         let recall = values.recall(9, usize::MAX, 4);
         let mut population = Population::new(recall, &mut values, 300);
         for _ in 0..20 {
-            let row = values.features();
+            let row = values.physical();
             let own = values.code();
             let exclude = [3, 17];
             assert_eq!(
                 population.recall(&row, Some(&own), &exclude),
-                population.exhaustive(&row, Some(&own), &exclude)
+                population.exhaustive_stratified(&row, Some(&own), &exclude)
             );
-            assert_eq!(population.recall(&row, None, &[]), population.exhaustive(&row, None, &[]));
+            assert_eq!(
+                population.recall(&row, None, &[]),
+                population.exhaustive_stratified(&row, None, &[])
+            );
         }
-        // The census agrees: every audited subject found, every subject placed and scored.
         let census = population.memory.census();
         assert_eq!((census.audits, census.recalls), (40, 40));
         assert_eq!(census.found, census.audited);
         assert_eq!(census.audited, 40 * 9);
-        let placed: usize = census.placed_by_text.iter().chain(&census.placed_by_state).sum();
+        let placed: usize = census
+            .placed_by_text
+            .iter()
+            .chain(&census.placed_by_state)
+            .sum();
         assert_eq!(placed, 300);
         assert_eq!(census.most_scored, 300);
     }
 
-    /// New maps rekey nothing: every subject stays where it was placed, and recall under the new
-    /// maps is the exhaustive ranking under them.
     #[test]
     fn new_maps_move_no_subject() {
         let mut values = Values(11);
@@ -920,16 +1179,14 @@ mod tests {
             .flat_map(|p| p.lists.iter().map(|l| l.members.clone()))
             .collect();
         assert_eq!(before, after);
-        let row = values.features();
+        let row = values.physical();
         let own = values.code();
         assert_eq!(
             population.recall(&row, Some(&own), &[]),
-            population.exhaustive(&row, Some(&own), &[])
+            population.exhaustive_stratified(&row, Some(&own), &[])
         );
     }
 
-    /// Moves keep every list's sum exact, a subject placed by its state follows its state to the
-    /// nearest list, and a coded subject stays in its text list.
     #[test]
     fn lists_follow_their_members() {
         let mut values = Values(13);
@@ -938,40 +1195,40 @@ mod tests {
         assert!(population.sums_hold());
         for step in 0..2000 {
             let row = step * 7 % 400;
-            let new = values.features();
+            let new = values.physical();
             let old = population.latest[row];
             population.memory.moved(row, &old, &new).expect("move");
             population.latest[row] = new;
             let place = population.memory.places[row].expect("placed");
-            let kind = population.memory.kinds[row];
             match place.basis {
                 Basis::State => {
-                    let centroids = &population.memory.partitions[kind].state.centroids;
-                    assert_eq!(Some(place.list), nearest(&new, centroids, F));
+                    let centroids = &population.memory.partitions[place.stratum].state.centroids;
+                    assert_eq!(Some(place.list), nearest(&new, centroids, P));
                 }
                 Basis::Text => assert!(population.memory.code(row).is_some()),
             }
         }
         assert!(population.sums_hold());
-        let row = values.features();
-        assert_eq!(population.recall(&row, None, &[]), population.exhaustive(&row, None, &[]));
+        let row = values.physical();
+        assert_eq!(
+            population.recall(&row, None, &[]),
+            population.exhaustive_stratified(&row, None, &[])
+        );
     }
 
-    /// A partition is rebuilt once as many subjects have arrived in it since its last build as that
-    /// build placed; arrivals in between go to their nearest list.
     #[test]
     fn a_partition_rebuilds_once_its_subjects_double() {
         let mut values = Values(17);
         let mut memory = Memory::default();
         memory.set_maps(values.recall(3, 2, 2));
-        let mut latest: Vec<Features> = Vec::new();
+        let mut latest: Vec<Physical> = Vec::new();
         let mut builds = Vec::new();
         for row in 0..256 {
             memory.track(row, 3).expect("track");
-            latest.push(values.features());
+            latest.push(values.physical());
             let held = &latest;
             memory.settle(&|r| &held[r]).expect("settle");
-            let part = &memory.partitions[3].state;
+            let part = &memory.partitions[stratum_of(3, false)].state;
             if part.arrived == 0 {
                 builds.push(part.built);
             }
@@ -980,8 +1237,6 @@ mod tests {
         assert_eq!(builds, vec![1, 2, 4, 8, 16, 32, 64, 128, 256]);
     }
 
-    /// Text tells apart two subjects in the same state, and the asking listing's own code decides
-    /// which it recalls; a subject coded after it was placed by its state moves to the text lists.
     #[test]
     fn text_separates_subjects_with_the_same_state() {
         let mut values = Values(19);
@@ -1000,7 +1255,7 @@ mod tests {
         recall.text_query.weight[0] = 1.;
         let mut memory = Memory::default();
         memory.set_maps(recall);
-        let same = values.features();
+        let same = values.physical();
         let latest = vec![same; 2];
         let held = &latest;
         for row in 0..2 {
@@ -1015,33 +1270,105 @@ mod tests {
         memory.set_code(1, rain, &same).expect("code");
         memory.settle(&|r| &held[r]).expect("settle");
         assert!((0..2).all(|r| memory.places[r].is_some_and(|p| p.basis == Basis::Text)));
-        let mut recall = |own: &Code| memory.recall(&same, Some(own), &[], &|r| &held[r], false).expect("recall");
+        let mut recall = |own: &Code| {
+            memory
+                .recall(&same, Some(own), &[], &|r| &held[r], false)
+                .expect("recall")
+                .0
+        };
         assert_eq!(recall(&bitcoin), vec![0]);
         assert_eq!(recall(&rain), vec![1]);
     }
 
-    /// With one list probed, recall reads only that list: the best list's best member, and nothing
-    /// from the others, even a member that would score higher alone.
+    /// Even when hundreds of settled/ended Agreements carry much higher hub scores than live
+    /// Reported feeds and live Agreements, per-stratum quotas guarantee live feeds & live listings
+    /// are always recalled alongside settled exemplars.
+    #[test]
+    fn settled_agreements_never_crowd_out_live_reported_or_live_agreements() {
+        let mut values = Values(31);
+        let mut recall = values.recall(16, 8, 1);
+        for map in &mut recall.keys {
+            map.weight.fill(0.);
+            map.bias = None;
+        }
+        for map in &mut recall.text_keys {
+            map.weight.fill(0.);
+            map.weight[0] = 1.;
+        }
+        recall.query.weight.fill(0.);
+        recall.query.bias = None;
+        recall.text_query.weight.fill(0.);
+        recall.text_query.weight[0] = 1.;
+
+        let mut memory = Memory::default();
+        memory.set_maps(recall);
+        let zero = [0.0f32; P];
+        let mut latest = Vec::new();
+        // 400 ended Agreements with huge score (10.0)
+        for row in 0..400 {
+            memory.track(row, 0).expect("track");
+            latest.push(zero);
+            let mut c = [0.0f32; CODE];
+            c[0] = 10.0;
+            memory.set_code(row, c, &zero).expect("code");
+            memory.set_ended(row, true, &zero).expect("ended");
+        }
+        // 4 live Reported feeds with moderate score (1.0)
+        for row in 400..404 {
+            memory.track(row, 3).expect("track");
+            latest.push(zero);
+            let mut c = [0.0f32; CODE];
+            c[0] = 1.0;
+            memory.set_code(row, c, &zero).expect("code");
+        }
+        // 4 live Agreements with moderate score (1.0)
+        for row in 404..408 {
+            memory.track(row, 0).expect("track");
+            latest.push(zero);
+            let mut c = [0.0f32; CODE];
+            c[0] = 1.0;
+            memory.set_code(row, c, &zero).expect("code");
+        }
+        let held = &latest;
+        memory.settle(&|r| &held[r]).expect("settle");
+        let mut q = [0.0f32; CODE];
+        q[0] = 1.0;
+        let (recalled, max_sim) = memory
+            .recall(&zero, Some(&q), &[], &|r| &held[r], false)
+            .expect("recall");
+        assert_eq!(recalled.len(), 16);
+        assert!(max_sim >= 10.0);
+        let live_rep = recalled.iter().filter(|&&r| (400..404).contains(&r)).count();
+        let live_agr = recalled.iter().filter(|&&r| (404..408).contains(&r)).count();
+        let ended_agr = recalled.iter().filter(|&&r| r < 400).count();
+        assert_eq!(live_rep, 4, "all 4 live Reported feeds reserved");
+        assert_eq!(live_agr, 4, "all 4 live Agreements reserved");
+        assert_eq!(ended_agr, 8, "remaining 8 slots take settled exemplars");
+    }
+
     #[test]
     fn one_probe_reads_one_list() {
         let mut values = Values(23);
         let recall = values.recall(1_000, 1, 4);
         let mut population = Population::new(recall, &mut values, 900);
         assert!(population.lists() > 1);
-        let row = values.features();
+        let row = values.physical();
         let recalled = population.recall(&row, None, &[]);
         let lists: Vec<(usize, Basis, usize)> = recalled
             .iter()
             .map(|&r| {
                 let p = population.memory.places[r].expect("placed");
-                (population.memory.kinds[r], p.basis, p.list)
+                (p.stratum, p.basis, p.list)
             })
             .collect();
         assert!(lists.windows(2).all(|w| w[0] == w[1]), "one list read");
-        let (kind, basis, list) = lists[0];
-        let members = population.memory.partitions[kind].part(basis).lists[list].members.len();
+        let (stratum, basis, list) = lists[0];
+        let members = population.memory.partitions[stratum]
+            .part(basis)
+            .lists[list]
+            .members
+            .len();
         assert_eq!(recalled.len(), members);
-        // It scored that list alone; the exhaustive ranking holds subjects of other lists too.
         let census = population.memory.census();
         assert_eq!(census.scored, u64::try_from(members).expect("count"));
         assert!(census.found < census.audited);

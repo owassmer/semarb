@@ -231,6 +231,20 @@ pub enum Kind {
         label: LabelId,
     },
 }
+/// Cause of censoring on a [`Label`], separating exogenous observation gaps from genuine terminal
+/// world states (market closed / settled / finalized) and unobserved print feeds (Pillar 4).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CensorCause {
+    #[default]
+    None,
+    /// Exogenous disconnect, stream retire, temporary halt, extent switch, or end-of-tape.
+    ExogenousGap,
+    /// Genuine world terminal state: market closed, determined, or settlement finalized.
+    MarketEnded,
+    /// Resting counterfactual whose origin print feed was not live/observed (`!covered`).
+    UnobservedPrints,
+}
+
 #[derive(Clone)]
 pub struct Label {
     pub id: LabelId,
@@ -239,6 +253,10 @@ pub struct Label {
     pub horizon_ns: u64,
     pub observed_through: u64,
     pub censored: bool,
+    /// Exact cause when `censored` is true (or `CensorCause::None` when uncensored).
+    pub censor_cause: CensorCause,
+    /// Exact monotonic nanoseconds elapsed from action issue to observation/censoring (`<= horizon_ns`).
+    pub elapsed_ns: Option<u64>,
     /// A fill label issued at the instant the filled quantity moved, as
     /// distinct from one issued at a delay the action carries. Both can fall
     /// on the same delay; only the latter is that delay's label.
@@ -401,6 +419,16 @@ impl Terms<'_> {
         }
     }
 }
+struct LabelTiming {
+    usable: u64,
+    horizon_ns: u64,
+    censored: bool,
+    censor_cause: CensorCause,
+    elapsed_ns: Option<u64>,
+    observed_through: u64,
+    change: bool,
+}
+
 fn label(
     action: ActionId,
     kind: Kind,
@@ -409,27 +437,35 @@ fn label(
     censored: bool,
     observed_through: u64,
 ) -> Label {
-    tagged(
+    make_label(
         action,
         kind,
+        LabelTiming {
+            usable,
+            horizon_ns,
+            censored,
+            censor_cause: if censored {
+                CensorCause::ExogenousGap
+            } else {
+                CensorCause::None
+            },
+            elapsed_ns: None,
+            observed_through,
+            change: false,
+        },
+    )
+}
+/// Build a label with full timing, censoring cause, and step-change metadata.
+fn make_label(action: ActionId, kind: Kind, timing: LabelTiming) -> Label {
+    let LabelTiming {
         usable,
         horizon_ns,
         censored,
+        censor_cause,
+        elapsed_ns,
         observed_through,
-        false,
-    )
-}
-/// `change` marks a fill label issued at the moment the fillable quantity
-/// moved, as distinct from one issued at a registered delay.
-fn tagged(
-    action: ActionId,
-    kind: Kind,
-    usable: u64,
-    horizon_ns: u64,
-    censored: bool,
-    observed_through: u64,
-    change: bool,
-) -> Label {
+        change,
+    } = timing;
     let mut h = Sha256::new();
     h.update(b"observable label v1");
     h.update(action);
@@ -462,6 +498,8 @@ fn tagged(
         usable,
         horizon_ns,
         censored,
+        censor_cause,
+        elapsed_ns,
         observed_through,
         change,
     }
@@ -527,9 +565,11 @@ impl Trial {
         terms: &mut Terms<'_>,
         at: u64,
         book: &Depth,
-        censored: bool,
+        close_cause: CensorCause,
+        close_mono_ns: Option<u64>,
         out: &mut Vec<Emitted>,
     ) {
+        let censored = close_cause != CensorCause::None;
         let Some(&h) = self.action.horizons.get(self.cursor) else {
             return;
         };
@@ -556,29 +596,44 @@ impl Trial {
         } else {
             None
         };
-        // A resting order with no trade through its limit is a zero only
-        // where the origin's prints were being observed.
         let unobserved = self.own.is_none()
             && !self.action.mode.immediate()
             && self.witness.is_none()
             && !self.covered;
+        let obs_elapsed = if censored {
+            close_mono_ns
+                .and_then(|now| now.checked_sub(self.action.at.monotonic_ns))
+                .map(|e| e.min(h))
+        } else {
+            Some(h)
+        };
         for kind in [Some(fill), markout].into_iter().flatten() {
-            // An own order terminated by PreSendRefused / VenueRejected has
-            // proven zero fill even if the market stream later closes early.
             let fill_known_zero = self.own.as_ref().is_some_and(|own| own.at_delay.terminated)
                 && matches!(kind, Kind::Fill { .. });
-            let incomplete =
-                (!fill_known_zero && censored) || (unobserved && matches!(kind, Kind::Fill { .. }));
-            out.push(Emitted::Label(Box::new(label(
+            let is_fill = matches!(kind, Kind::Fill { .. });
+            let incomplete = (!fill_known_zero && censored) || (unobserved && is_fill);
+            let cause = if !incomplete {
+                CensorCause::None
+            } else if unobserved && is_fill {
+                CensorCause::UnobservedPrints
+            } else {
+                close_cause
+            };
+            out.push(Emitted::Label(Box::new(make_label(
                 self.id,
                 kind,
-                at,
-                h,
-                incomplete,
-                if !fill_known_zero && censored {
-                    book.seq
-                } else {
-                    at
+                LabelTiming {
+                    usable: at,
+                    horizon_ns: h,
+                    censored: incomplete,
+                    censor_cause: cause,
+                    elapsed_ns: obs_elapsed,
+                    observed_through: if !fill_known_zero && censored {
+                        book.seq
+                    } else {
+                        at
+                    },
+                    change: false,
                 },
             ))));
         }
@@ -649,21 +704,25 @@ fn behind(draws: &mut Draws, levels: usize) -> Option<(usize, u64)> {
     };
     Some((place, doublings.checked_mul(places)?))
 }
-fn listing_stopped(view: &View, origin: &str, listing: &Agreement) -> bool {
-    let Some(record) = view.lifecycle(origin, listing) else {
-        return false;
+fn listing_stop_cause(view: &View, origin: &str, listing: &Agreement) -> Option<CensorCause> {
+    let record = view.lifecycle(origin, listing)?;
+    let cause = match record.kind {
+        LifecycleKind::Halted => CensorCause::ExogenousGap,
+        LifecycleKind::Closed | LifecycleKind::Finalized => CensorCause::MarketEnded,
+        LifecycleKind::Created
+        | LifecycleKind::Activated
+        | LifecycleKind::Resumed
+        | LifecycleKind::CorporateAction => return None,
     };
-    if !matches!(
-        record.kind,
-        LifecycleKind::Halted | LifecycleKind::Closed | LifecycleKind::Finalized
-    ) {
-        return false;
-    }
-    match (&record.effective_at, view.current_utc()) {
+    let active = match (&record.effective_at, view.current_utc()) {
         (Some(effective), Some(at)) => effective.ticks_ns().compare(at.ticks_ns()) != Cmp::Greater,
         (Some(_), None) => false,
         (None, _) => true,
-    }
+    };
+    active.then_some(cause)
+}
+fn listing_stopped(view: &View, origin: &str, listing: &Agreement) -> bool {
+    listing_stop_cause(view, origin, listing).is_some()
 }
 /// Resolved launch terms for one listing at one `(extent, global_epoch, origin_epoch, targets)`
 /// coordinate, avoiding repeated scans of `View::venue_terms` across unchanged book ticks while
@@ -1297,6 +1356,8 @@ impl Fold {
         unpriced: &mut BTreeMap<String, u64>,
         priced: bool,
         at: u64,
+        cause: CensorCause,
+        now_mono_ns: Option<u64>,
         out: &mut Vec<Emitted>,
     ) {
         let mut terms = Terms {
@@ -1304,15 +1365,26 @@ impl Fold {
             unpriced,
             priced,
         };
+        let close_mono = match now_mono_ns {
+            Some(ns) => Some(ns),
+            None => Some(w.stamp),
+        };
         for mut trial in w.trials.into_values() {
             while trial.cursor < trial.action.horizons.len() {
-                trial.mark(&mut terms, at, &w.depth, true, out);
+                trial.mark(&mut terms, at, &w.depth, cause, close_mono, out);
             }
         }
     }
-    fn censor(&mut self, key: &Market, at: u64, out: &mut Vec<Emitted>) {
+    fn censor(
+        &mut self,
+        key: &Market,
+        at: u64,
+        cause: CensorCause,
+        now_mono_ns: Option<u64>,
+        out: &mut Vec<Emitted>,
+    ) {
         if let Some(w) = self.windows.remove(key) {
-            Self::close(w, &mut self.unpriced, self.priced, at, out);
+            Self::close(w, &mut self.unpriced, self.priced, at, cause, now_mono_ns, out);
         }
     }
     /// Every cached term is recomputed at its next read: a reader that crossed receipts without
@@ -1324,7 +1396,15 @@ impl Fold {
     pub fn interrupt(&mut self, at: u64) -> Vec<Emitted> {
         let mut out = Vec::new();
         while let Some((_, w)) = self.windows.pop_first() {
-            Self::close(w, &mut self.unpriced, self.priced, at, &mut out);
+            Self::close(
+                w,
+                &mut self.unpriced,
+                self.priced,
+                at,
+                CensorCause::ExogenousGap,
+                None,
+                &mut out,
+            );
         }
         self.last.clear();
         self.live.clear();
@@ -2117,7 +2197,7 @@ impl Fold {
                 || w.run != run
                 || w.stamp > now
         }) {
-            self.censor(&key, t.cut, &mut out);
+            self.censor(&key, t.cut, CensorCause::ExogenousGap, Some(now), &mut out);
         }
         let w = self.windows.entry(key.clone()).or_insert_with(|| Window {
             extent,
@@ -2145,7 +2225,7 @@ impl Fold {
                 priced: self.priced,
             };
             if let Some(trial) = w.trials.get_mut(&serial) {
-                trial.mark(&mut terms, t.cut, book, false, &mut out);
+                trial.mark(&mut terms, t.cut, book, CensorCause::None, Some(now), &mut out);
             }
             w.advance(serial);
         }
@@ -2220,14 +2300,18 @@ impl Fold {
             witness: Some(t.cut),
             terminated: true,
         };
-        out.push(Emitted::Label(Box::new(tagged(
+        out.push(Emitted::Label(Box::new(make_label(
             trial.id,
             own.report(elapsed, rejected),
-            t.cut,
-            elapsed,
-            false,
-            t.cut,
-            true,
+            LabelTiming {
+                usable: t.cut,
+                horizon_ns: elapsed,
+                censored: false,
+                censor_cause: CensorCause::None,
+                elapsed_ns: Some(elapsed),
+                observed_through: t.cut,
+                change: true,
+            },
         ))));
         Ok(())
     }
@@ -2295,14 +2379,18 @@ impl Fold {
             witness: Some(t.cut),
             terminated: false,
         };
-        out.push(Emitted::Label(Box::new(tagged(
+        out.push(Emitted::Label(Box::new(make_label(
             trial.id,
             own.report(elapsed, filled),
-            t.cut,
-            elapsed,
-            false,
-            t.cut,
-            true,
+            LabelTiming {
+                usable: t.cut,
+                horizon_ns: elapsed,
+                censored: false,
+                censor_cause: CensorCause::None,
+                elapsed_ns: Some(elapsed),
+                observed_through: t.cut,
+                change: true,
+            },
         ))));
         Ok(())
     }
@@ -2331,7 +2419,7 @@ impl Fold {
                 || w.run != run
                 || w.stamp > now
         }) {
-            self.censor(key, t.cut, out);
+            self.censor(key, t.cut, CensorCause::ExogenousGap, Some(now), out);
         }
         let w = self.windows.entry(key.clone()).or_insert_with(|| Window {
             extent,
@@ -2361,7 +2449,7 @@ impl Fold {
                 priced: self.priced,
             };
             if let Some(trial) = w.trials.get_mut(&serial) {
-                trial.mark(&mut terms, t.cut, book, false, out);
+                trial.mark(&mut terms, t.cut, book, CensorCause::None, Some(now), out);
             }
             w.advance(serial);
         }
@@ -2448,7 +2536,7 @@ impl Fold {
                     .map(|(key, _)| key.clone())
                     .collect::<Vec<_>>();
                 for key in keys {
-                    self.censor(&key, t.cut, &mut out);
+                    self.censor(&key, t.cut, CensorCause::ExogenousGap, Some(now), &mut out);
                     if let Some(w) = self.windows.get_mut(&key) {
                         if w.trials.is_empty() {
                             if w.cached_terms.is_none() {
@@ -2514,7 +2602,7 @@ impl Fold {
                     .get(&key)
                     .is_some_and(|w| w.stream == *stream_id && w.extent == *extent)
                 {
-                    self.censor(&key, t.cut, &mut out);
+                    self.censor(&key, t.cut, CensorCause::ExogenousGap, Some(now), &mut out);
                     if let Some(w) = self.windows.get_mut(&key) {
                         if w.trials.is_empty() {
                             if w.cached_terms.is_none() {
@@ -2657,8 +2745,8 @@ impl Fold {
             }
         }
         for (market, listing) in lifecycles {
-            if listing_stopped(view, &market.0, listing) {
-                self.censor(&market, t.cut, &mut out);
+            if let Some(cause) = listing_stop_cause(view, &market.0, listing) {
+                self.censor(&market, t.cut, cause, Some(now), &mut out);
             }
         }
         for (key, listing) in notices {
@@ -2669,7 +2757,7 @@ impl Fold {
                 .cloned()
                 .collect::<Vec<_>>()
             {
-                self.censor(&market, t.cut, &mut out);
+                self.censor(&market, t.cut, CensorCause::MarketEnded, Some(now), &mut out);
             }
             self.grade(view, listing, t.cut, &mut out);
         }
@@ -2684,8 +2772,8 @@ impl Fold {
             {
                 continue;
             }
-            if listing_stopped(view, &key.0, listing) {
-                self.censor(&key, t.cut, &mut out);
+            if let Some(cause) = listing_stop_cause(view, &key.0, listing) {
+                self.censor(&key, t.cut, cause, Some(now), &mut out);
                 continue;
             }
             if let Some(book) = folded.market.book(&key.0, listing) {
@@ -2696,7 +2784,7 @@ impl Fold {
                     .get(&key)
                     .is_some_and(|w| w.extent != BookExtent::Full)
                 {
-                    self.censor(&key, t.cut, &mut out);
+                    self.censor(&key, t.cut, CensorCause::ExogenousGap, Some(now), &mut out);
                 }
                 // A receipt that left the standing full book as it was (a
                 // top-of-book quote, another socket's copy, a redelivered
@@ -2727,7 +2815,7 @@ impl Fold {
                     .get(&key)
                     .is_some_and(|w| w.extent == BookExtent::Full)
                 {
-                    self.censor(&key, t.cut, &mut out);
+                    self.censor(&key, t.cut, CensorCause::ExogenousGap, Some(now), &mut out);
                 }
                 if top.cut != t.cut {
                     continue;
@@ -2748,7 +2836,7 @@ impl Fold {
                     &mut out,
                 );
             } else {
-                self.censor(&key, t.cut, &mut out);
+                self.censor(&key, t.cut, CensorCause::ExogenousGap, Some(now), &mut out);
             }
         }
         Ok(out)

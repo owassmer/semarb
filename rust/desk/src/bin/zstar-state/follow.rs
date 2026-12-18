@@ -11,7 +11,8 @@ use intake::{
     Fold as Intake, Plane,
 };
 use latent::world::{
-    device, value, History, Learned, Measure, Observation, Processor, Query, Trainer,
+    device, value, History, Learned, Measure, Observation, OrderBookSnapshot, OrderContext,
+    Processor, Query, Trainer,
 };
 use reading::{
     archive::Prior,
@@ -185,11 +186,13 @@ impl BusTracker {
         let reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
         let blobs = reader.blob_store();
         let loader = blobs.clone();
-        let history = History::with_blobs(
+        let mut history = History::with_blobs(
             learned,
             move |digest| loader.get_verified(digest).map_err(|e| e.to_string()),
             prior,
         )?;
+        history.set_tape(desk::source_epoch(&tape)?);
+        history.register_series_descriptors(super::series_descriptors());
         let mut decoder = Intake::with_blob_store(blobs.clone()).for_plane(Plane::Market);
         decoder.folded_mut().market = view::Market::apart();
         let follower = Follower::attach(ring, Replica::new(blobs))
@@ -409,6 +412,7 @@ fn project(
 
 struct FollowState {
     finals: forecast::Finals,
+    live_tape: [u8; 32],
     tracker: BusTracker,
     trainer: Trainer,
     model: Model,
@@ -502,6 +506,34 @@ impl FollowState {
                     {
                         return Err("action baseline changed".into());
                     }
+                    let folded_now = self.tracker.folded();
+                    let (bids, asks, is_full) = if let Some(b) = folded_now
+                        .market
+                        .book(&action.origin, &listing)
+                        .filter(|b| b.cut == action.book_seq)
+                    {
+                        (Some(&b.bids), Some(&b.asks), true)
+                    } else if let Some(top) = folded_now
+                        .market
+                        .top(&action.origin, &listing)
+                        .filter(|t| t.cut == action.book_seq)
+                    {
+                        (Some(&top.bids), Some(&top.asks), false)
+                    } else {
+                        (None, None, false)
+                    };
+                    let order_ctx = OrderContext::from_book(
+                        action.side,
+                        &action.limit,
+                        &action.quantity,
+                        &OrderBookSnapshot {
+                            bids,
+                            asks,
+                            is_full,
+                            tick_step: self.tracker.history.tick_step_f64(&listing),
+                            recent_flow_rate: self.tracker.history.recent_flow_rate(&listing),
+                        },
+                    );
                     self.joint.register(joint::AtIssue {
                         action: &action,
                         observation: &observation,
@@ -511,6 +543,7 @@ impl FollowState {
                         // The split heads alone do not identify intervening market frames.
                         chain: self.tracker.market_chain,
                         training: false,
+                        context: Some(order_ctx),
                     }, |row| publish(&mut self.writer, &mut self.report, row))?;
                 }
                 Emitted::Label(label) => {
@@ -563,8 +596,20 @@ impl FollowState {
                 self.report.model_invalidated_at = Some(cut);
             }
         }
+        let same_tape = self
+            .trainer
+            .lineage()
+            .trained_tape
+            .is_none_or(|trained| trained == self.live_tape);
+        let prospective = if same_tape {
+            cut > self.report.trained_through
+        } else {
+            self.model
+                .max_maturity_wall_ns
+                .is_some_and(|max_wall| t.stamp.wall_ns > max_wall)
+        };
         let serving = self.tracker.current
-            && cut > self.report.trained_through
+            && prospective
             && self.report.model_invalidated_at.is_none();
         self.panel.routes_mut().observe(&applied.receipt, &applied.outcome)?;
         self.orders(t, serving)?;
@@ -822,11 +867,16 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
     if let Some(prior) = &prior {
         panel.use_prior(Arc::clone(prior));
     }
+    let live_tape = desk::source_epoch(&options.tape)?;
     let model = Model {
-        tape: desk::source_epoch(&options.tape)?,
+        tape: match trainer.lineage().trained_tape {
+            Some(t) => t,
+            None => live_tape,
+        },
         trained_through,
         weights_sha256: checkpoint_sha256,
         prior_sha256: prior_digest,
+        max_maturity_wall_ns: trainer.lineage().max_maturity_wall_ns,
     };
     let compiler = match &prior {
         Some(p) => Compiler::historical(Arc::clone(p)),
@@ -847,6 +897,7 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
     };
     let mut state = FollowState {
         finals: forecast::Finals::default(),
+        live_tape,
         tracker,
         trainer,
         model,

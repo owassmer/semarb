@@ -249,6 +249,10 @@ pub struct Score {
     weight: u128,
     #[serde(skip_serializing_if = "Option::is_none")]
     price: Option<PriceScores>,
+    /// Unbounded price reads whose learned tail index `alpha <= 1.0` yields an infinite first
+    /// moment (excluded from MSE point scoring per `CONSTITUTION.md` §5.2).
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    infinite_mean_count: u64,
     alpha_min: Option<f64>,
     alpha_max: Option<f64>,
     bounded_mean: [Pair; 2],
@@ -510,16 +514,32 @@ impl Report {
         }
         let value = f64::from(cell.value);
         if law.stays.is_some() {
-            let price = s.price.get_or_insert_default();
-            price.unchanged.add(value, location, 0., one_in);
-            match table {
-                Some(Reference::Price { steps, .. }) => {
-                    price.table.add(value, location, steps, one_in);
+            // Pillar 5 fix: score the TRUE hurdle-mixture expectation
+            // E[Delta_k] = (1 - p_stay) * E_cont[Delta_k] rather than raw continuous `location`.
+            let expected = tick::mixture_mean_f64(
+                location,
+                log_scale,
+                alpha,
+                law.stays.map(f64::from),
+                q.price_grid_bounds()?,
+            )?;
+            match expected {
+                Some(pred_shift) => {
+                    let price = s.price.get_or_insert_default();
+                    price.unchanged.add(value, pred_shift, 0., one_in);
+                    match table {
+                        Some(Reference::Price { steps, .. }) => {
+                            price.table.add(value, pred_shift, steps, one_in);
+                        }
+                        Some(Reference::Fraction(_) | Reference::Fill { .. }) => {
+                            return Err("fill benchmark for a price".into());
+                        }
+                        None => {}
+                    }
                 }
-                Some(Reference::Fraction(_) | Reference::Fill { .. }) => {
-                    return Err("fill benchmark for a price".into());
+                None => {
+                    s.infinite_mean_count += 1;
                 }
-                None => {}
             }
         } else if table.is_some() {
             return Err("price benchmark without its own initial quote".into());
@@ -534,6 +554,10 @@ impl Report {
         });
         Ok(())
     }
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// A draw in [0, 1) from a digest's first 53 bits, exactly representable, so a rerun draws alike.
@@ -608,10 +632,12 @@ mod tests {
         // equal chances of trading zero or the whole order.
         Estimate {
             mean: 0.5,
+            mean_is_finite: true,
             deviation: 0.,
             df: None,
             fill: Some([0., 1., 0.]),
             law: None,
+            epistemic: latent::world::Epistemic::default(),
         }
     }
 

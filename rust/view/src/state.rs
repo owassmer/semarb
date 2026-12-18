@@ -1607,6 +1607,40 @@ impl Listing {
         self.unique_instant(b"window_end")
     }
 
+    /// Whether the venue's declaration states `term:can_close_early` as a boolean flag.
+    pub fn can_close_early(&self) -> Option<bool> {
+        let quantity = Quantity::of(Scoped::of(b"term", b"can_close_early"));
+        let mut found: Option<bool> = None;
+        for param in &self.params {
+            if param.quantity == quantity {
+                if let ParamValue::Flag { value } = &param.value {
+                    match found {
+                        None => found = Some(*value),
+                        Some(prev) if prev == *value => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Strictly ex-ante scheduled expiry instant for predictive models: uses declared
+    /// `term:close time` only when `can_close_early != Some(true)` (on early-closing contracts,
+    /// `close_time` mutates to the realized determination instant and is hindsight), falling back
+    /// solely to an explicit ex-ante `term:window_end` when declared.
+    pub fn ex_ante_scheduled_expiry(&self) -> Option<UtcInstant> {
+        if self.can_close_early() == Some(true) {
+            return self.declared_settlement_window_end();
+        }
+        match self.scheduled_trading_close() {
+            ScheduledTradingClose::Declared(instant) => Some(instant),
+            ScheduledTradingClose::Absent | ScheduledTradingClose::Conflicting(_) => {
+                self.declared_settlement_window_end()
+            }
+        }
+    }
+
     fn unique_instant(&self, field: &[u8]) -> Option<UtcInstant> {
         let quantity = Quantity::of(Scoped::of(b"term", field));
         let mut found: Option<UtcInstant> = None;

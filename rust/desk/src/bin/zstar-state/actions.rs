@@ -18,8 +18,9 @@ pub(super) fn publish(
     }
     Ok(())
 }
-use desk::markout::Baseline;
+use desk::markout::{Baseline, CensorCause};
 use exact::name::Scoped;
+use latent::world::{FillObservation, OrderBookSnapshot, OrderContext};
 
 // Each entry is a question the desk can ask at issue. A partial fill's realized
 // fraction is not one of these questions.
@@ -50,6 +51,10 @@ pub(super) struct Experiment {
     reference: Vec<(u64, Measure, Reference)>,
     // Only evaluation retains predictions; no autodiff graphs across cuts.
     predictions: BTreeMap<u64, Vec<Estimate>>,
+    /// Exact order-relative execution coordinates frozen from the book at issue (Pillar 3).
+    context: OrderContext,
+    /// Last monotonic elapsed ns at which an own-order `change: true` fill fired (Pillar 4 interval).
+    last_change_ns: u64,
 }
 impl Experiment {
     fn query(&self, horizon_ns: u64, measure: Measure) -> Query {
@@ -84,6 +89,7 @@ impl Experiment {
                 post_only: a.mode.post_only,
                 basis,
                 one_in: a.one_in,
+                context: self.context,
             }),
         }
     }
@@ -153,6 +159,33 @@ impl Run {
                 let id = action.id();
                 let a = Agreement::of(Scoped::of(&action.listing.0, &action.listing.1));
                 let grid = self.grids.of(&folded.view, &action.origin, &a);
+                let (bids, asks, is_full) = if let Some(b) = folded
+                    .market
+                    .book(&action.origin, &a)
+                    .filter(|b| b.cut == action.book_seq)
+                {
+                    (Some(&b.bids), Some(&b.asks), true)
+                } else if let Some(top) = folded
+                    .market
+                    .top(&action.origin, &a)
+                    .filter(|t| t.cut == action.book_seq)
+                {
+                    (Some(&top.bids), Some(&top.asks), false)
+                } else {
+                    (None, None, false)
+                };
+                let order_ctx = OrderContext::from_book(
+                    action.side,
+                    &action.limit,
+                    &action.quantity,
+                    &OrderBookSnapshot {
+                        bids,
+                        asks,
+                        is_full,
+                        tick_step: self.history.tick_step_f64(&a),
+                        recent_flow_rate: self.history.recent_flow_rate(&a),
+                    },
+                );
                 let mut case = Experiment {
                     action,
                     observation: observations[&key].clone(),
@@ -162,6 +195,8 @@ impl Run {
                     baseline,
                     reference: Vec::new(),
                     predictions: BTreeMap::new(),
+                    context: order_ctx,
+                    last_change_ns: 0,
                 };
                 // The count table's read of this order at issue, before any of its own labels:
                 // what a learned read of the same order is scored against.
@@ -177,6 +212,7 @@ impl Run {
                             trained_through: self.report.trained_through.ok_or("missing training cut")?,
                             weights_sha256: self.report.checkpoint_sha256.ok_or("missing joint model")?,
                             prior_sha256: self.report.prior_sha256,
+                            max_maturity_wall_ns: trainer.lineage().max_maturity_wall_ns,
                         }))
                     } else {
                         None
@@ -185,6 +221,7 @@ impl Run {
                         action: &case.action, observation: &case.observation,
                         baseline: &case.baseline, table: &self.table, model, chain: self.chain,
                         training: self.rows.is_some() || self.options.through.is_some_and(|end| t.cut < end),
+                        context: Some(case.context),
                     }, |row| publish(&mut self.writer, &mut self.report, row))?;
                 }
                 if scored || self.rows.is_some() {
@@ -257,6 +294,37 @@ impl Run {
         }
         if row.change {
             self.report.changes += 1;
+            // Pillar 4 bonus: supervise exact fill-time intervals from `change: true` fill events.
+            if let Kind::Fill { filled, .. } = &row.kind {
+                if filled.is_positive() && self.previous.is_none_or(|c| seq > c) {
+                    if let Some(case) = self.active.get_mut(&row.action) {
+                        let lo_ns = case.last_change_ns;
+                        let hi_ns = match row.elapsed_ns {
+                            Some(e) => e.max(lo_ns),
+                            None => h.max(lo_ns),
+                        };
+                        case.last_change_ns = hi_ns;
+                        let whole = filled == &case.action.quantity;
+                        let q = case.query(hi_ns.max(1), Measure::Fill);
+                        let example = Example {
+                            usable: seq,
+                            target: Target::Fill {
+                                query: q,
+                                outcome: FillObservation::Interval {
+                                    lo_ns,
+                                    hi_ns,
+                                    whole,
+                                },
+                            },
+                        };
+                        if let Some(rows) = &mut self.rows {
+                            rows.write(&example, None)?;
+                        } else if self.options.through.is_some_and(|c| seq <= c) {
+                            self.queue.push(example);
+                        }
+                    }
+                }
+            }
             return Ok(());
         }
         let examples = self.joint_orders.observe(&row, |item| publish(&mut self.writer, &mut self.report, item))?;
@@ -272,6 +340,10 @@ impl Run {
                 )?;
             }
         }
+        let censor_cause = row.censor_cause;
+        let elapsed_ns = row.elapsed_ns;
+        let censored = row.censored;
+        let action_id = row.action;
         match row.kind {
             Kind::Settled { .. } => {
                 self.report.public_grade_labels += 1; /* The fixing is scored once at its scope, outside the order loop. */
@@ -282,11 +354,74 @@ impl Run {
             Kind::Fill { filled, .. } => {
                 let case = self
                     .active
-                    .get_mut(&row.action)
+                    .get_mut(&action_id)
                     .ok_or("unregistered fill observation")?;
-                if row.censored {
-                    case.filled = None;
+                if censored {
                     self.report.censored_paths += 1;
+                    // Pillar 4 exact right-censoring & terminal world-state handling:
+                    // - UnobservedPrints: excluded (genuinely unobserved, never faked as zero fill).
+                    // - Already completely filled before gap: uncensored Whole!
+                    // - MarketEnded with filled == 0 (covered): uncensored Empty!
+                    // - ExogenousGap at t_c > 0 with filled == 0: exact RightCensoredEmpty (-log S_any(t_c)).
+                    // - ExogenousGap at t_c > 0 with 0 < filled < qty: exact RightCensoredPartial.
+                    if censor_cause == CensorCause::UnobservedPrints
+                        || seq <= case.observation.cut
+                    {
+                        case.filled = None;
+                        return Ok(());
+                    }
+                    let resting = !case.action.mode.immediate();
+                    let outcome = if resting && filled == case.action.quantity {
+                        let of_order = Filled::of(&filled, &case.action.quantity)?;
+                        case.filled = Some(of_order);
+                        Some(FillObservation::Observed { filled })
+                    } else if censor_cause == CensorCause::MarketEnded && filled.is_zero() {
+                        case.filled = Some(Filled::Nothing);
+                        Some(FillObservation::Observed { filled })
+                    } else if resting && censor_cause == CensorCause::ExogenousGap {
+                        case.filled = None;
+                        match elapsed_ns {
+                            Some(t_c) if t_c > 0 => {
+                                if filled.is_zero() {
+                                    Some(FillObservation::RightCensoredEmpty { elapsed_ns: t_c })
+                                } else if filled.is_positive() {
+                                    Some(FillObservation::RightCensoredPartial {
+                                        elapsed_ns: t_c,
+                                        filled,
+                                    })
+                                } else {
+                                    None
+                                }
+                            }
+                            Some(_) | None => None,
+                        }
+                    } else {
+                        case.filled = None;
+                        None
+                    };
+                    if let Some(outcome) = outcome {
+                        if self.previous.is_none_or(|c| seq > c) {
+                            let p = case.pending(h, Measure::Fill);
+                            if let Some(rows) = &mut self.rows {
+                                let example = Example {
+                                    usable: seq,
+                                    target: Target::Fill {
+                                        query: p.query,
+                                        outcome,
+                                    },
+                                };
+                                rows.write(&example, None)?;
+                            } else if self.options.through.is_some_and(|c| seq <= c) {
+                                self.queue.push(Example {
+                                    usable: seq,
+                                    target: Target::Fill {
+                                        query: p.query,
+                                        outcome,
+                                    },
+                                });
+                            }
+                        }
+                    }
                     return Ok(());
                 }
                 if case.action.horizons.binary_search(&h).is_err() {
@@ -304,7 +439,7 @@ impl Run {
                         usable: seq,
                         target: Target::Fill {
                             query: p.query,
-                            filled,
+                            outcome: FillObservation::Observed { filled },
                         },
                     };
                     rows.write(&example, p.table)?;
@@ -313,7 +448,7 @@ impl Run {
                         usable: seq,
                         target: Target::Fill {
                             query: p.query,
-                            filled,
+                            outcome: FillObservation::Observed { filled },
                         },
                     });
                     // All sibling actions from this cut share one graph.

@@ -757,6 +757,33 @@ impl Encoder {
 }
 
 impl Deberta {
+    /// Vocabulary size from the loaded embedding matrix.
+    pub(crate) fn vocabulary(&self) -> usize {
+        self.word_embeddings.val().dims()[0]
+    }
+
+    /// Floating-point precision of the encoder's weights.
+    pub(crate) fn dtype(&self) -> Result<burn::tensor::FloatDType, String> {
+        use burn::tensor::{DType, FloatDType};
+        match self.word_embeddings.val().dtype() {
+            DType::F64 => Ok(FloatDType::F64),
+            DType::F32 => Ok(FloatDType::F32),
+            DType::Flex32 => Ok(FloatDType::Flex32),
+            DType::F16 => Ok(FloatDType::F16),
+            DType::BF16 => Ok(FloatDType::BF16),
+            DType::I64
+            | DType::I32
+            | DType::I16
+            | DType::I8
+            | DType::U64
+            | DType::U32
+            | DType::U16
+            | DType::U8
+            | DType::Bool(_)
+            | DType::QFloat(_) => Err("encoder weights are not a floating-point dtype".into()),
+        }
+    }
+
     /// Reuse the pretrained directional attention maps as the open-vocabulary
     /// binding head. A source mention queries a candidate, not conversely.
     /// No parameter axis indexes an issuer, predicate or corpus label.

@@ -29,7 +29,9 @@ use super::{
     decision::Comparison,
     history::{Features, Neighbor, Observation, Text, F, TOUCH},
     memory::{Code, CODE},
-    Award, Basis, Cell, Example, Intervention, Lesson, Measure, Native, Query, Quote, Target,
+    physical::{NeighborDynamics, Physical, P},
+    Award, Basis, Cell, Example, FillObservation, Intervention, Lesson, MarginalAnchor, Measure,
+    Native, OrderContext, Query, Quote, Target,
 };
 use crate::number::NUMBER;
 use exact::{
@@ -50,7 +52,7 @@ use std::{
 };
 use view::Stamp;
 
-const MAGIC: &[u8] = b"semarb examples 5\n";
+const MAGIC: &[u8] = b"semarb examples 6\n";
 const COMPLETE: &str = "complete";
 const SEALED: &str = "examples";
 const OPEN: &str = "partial";
@@ -331,6 +333,69 @@ fn put_award(out: &mut Vec<u8>, x: &Award) -> Result<(), String> {
     for term in &x.terms {
         put_q(out, term)?;
     }
+    put_opt(out, x.marginal.as_ref(), put_marginal_anchor)?;
+    Ok(())
+}
+fn put_marginal_anchor(out: &mut Vec<u8>, m: &MarginalAnchor) -> Result<(), String> {
+    match m {
+        MarginalAnchor::OrderPayoff {
+            intervention,
+            horizon_ns,
+            whole,
+            paid,
+        } => {
+            out.push(0);
+            put_intervention(out, intervention)?;
+            put_u64(out, *horizon_ns);
+            put_bool(out, *whole);
+            put_bool(out, *paid);
+        }
+        MarginalAnchor::Settlement { paid } => {
+            out.push(1);
+            put_bool(out, *paid);
+        }
+    }
+    Ok(())
+}
+fn put_order_context(out: &mut Vec<u8>, c: &OrderContext) {
+    put_bool(out, c.has_same_touch);
+    put_bool(out, c.has_opp_touch);
+    put_bool(out, c.has_full_depth);
+    put_f32(out, c.limit_vs_same_touch_ticks);
+    put_f32(out, c.limit_vs_opp_touch_ticks);
+    put_f32(out, c.queue_ahead_qty);
+    put_f32(out, c.queue_ahead_ratio);
+    put_f32(out, c.executable_opp_qty);
+    put_f32(out, c.executable_ratio);
+    put_f32(out, c.order_vs_touch_ratio);
+    put_f32(out, c.order_vs_flow_ratio);
+}
+fn put_fill_observation(out: &mut Vec<u8>, f: &FillObservation) -> Result<(), String> {
+    match f {
+        FillObservation::Observed { filled } => {
+            out.push(0);
+            put_q(out, filled)?;
+        }
+        FillObservation::RightCensoredEmpty { elapsed_ns } => {
+            out.push(1);
+            put_u64(out, *elapsed_ns);
+        }
+        FillObservation::RightCensoredPartial { elapsed_ns, filled } => {
+            out.push(2);
+            put_u64(out, *elapsed_ns);
+            put_q(out, filled)?;
+        }
+        FillObservation::Interval {
+            lo_ns,
+            hi_ns,
+            whole,
+        } => {
+            out.push(3);
+            put_u64(out, *lo_ns);
+            put_u64(out, *hi_ns);
+            put_bool(out, *whole);
+        }
+    }
     Ok(())
 }
 fn put_measure(out: &mut Vec<u8>, x: Measure) {
@@ -365,6 +430,7 @@ fn put_intervention(out: &mut Vec<u8>, x: &Intervention) -> Result<(), String> {
         Basis::Venue => 2,
     });
     put_u64(out, x.one_in);
+    put_order_context(out, &x.context);
     Ok(())
 }
 
@@ -537,7 +603,53 @@ impl<'a> Cursor<'a> {
             due_after_ns: self.opt(Self::u64)?,
             asset_matches_quote: self.bool()?,
             terms: self.list(Self::q)?,
+            marginal: self.opt(Self::marginal_anchor)?,
         })
+    }
+    fn marginal_anchor(&mut self) -> Result<MarginalAnchor, String> {
+        match self.u8()? {
+            0 => Ok(MarginalAnchor::OrderPayoff {
+                intervention: self.intervention()?,
+                horizon_ns: self.u64()?,
+                whole: self.bool()?,
+                paid: self.bool()?,
+            }),
+            1 => Ok(MarginalAnchor::Settlement { paid: self.bool()? }),
+            other => Err(format!("{other} where a marginal anchor stands")),
+        }
+    }
+    fn order_context(&mut self) -> Result<OrderContext, String> {
+        Ok(OrderContext {
+            has_same_touch: self.bool()?,
+            has_opp_touch: self.bool()?,
+            has_full_depth: self.bool()?,
+            limit_vs_same_touch_ticks: self.f32()?,
+            limit_vs_opp_touch_ticks: self.f32()?,
+            queue_ahead_qty: self.f32()?,
+            queue_ahead_ratio: self.f32()?,
+            executable_opp_qty: self.f32()?,
+            executable_ratio: self.f32()?,
+            order_vs_touch_ratio: self.f32()?,
+            order_vs_flow_ratio: self.f32()?,
+        })
+    }
+    fn fill_observation(&mut self) -> Result<FillObservation, String> {
+        match self.u8()? {
+            0 => Ok(FillObservation::Observed { filled: self.q()? }),
+            1 => Ok(FillObservation::RightCensoredEmpty {
+                elapsed_ns: self.u64()?,
+            }),
+            2 => Ok(FillObservation::RightCensoredPartial {
+                elapsed_ns: self.u64()?,
+                filled: self.q()?,
+            }),
+            3 => Ok(FillObservation::Interval {
+                lo_ns: self.u64()?,
+                hi_ns: self.u64()?,
+                whole: self.bool()?,
+            }),
+            other => Err(format!("{other} where a fill observation stands")),
+        }
     }
     fn measure(&mut self) -> Result<Measure, String> {
         match self.u8()? {
@@ -572,6 +684,7 @@ impl<'a> Cursor<'a> {
                 other => return Err(format!("{other} where a fill's basis stands")),
             },
             one_in: self.u64()?,
+            context: self.order_context()?,
         })
     }
 }
@@ -581,7 +694,7 @@ impl<'a> Cursor<'a> {
 fn put_origin(out: &mut Vec<u8>, origin: &Origin, segment: u64) -> Result<(), String> {
     out.extend_from_slice(MAGIC);
     // The widths every observation is written at: a build with other widths reads none of it.
-    for width in [F, TOUCH, NUMBER, CODE] {
+    for width in [P, F, TOUCH, NUMBER, CODE] {
         put_len(out, width)?;
     }
     out.extend_from_slice(&origin.initial);
@@ -619,7 +732,7 @@ fn take_format(c: &mut Cursor<'_>, what: &str) -> Result<(), String> {
 }
 fn take_origin(c: &mut Cursor<'_>) -> Result<(Origin, u64), String> {
     take_format(c, "a segment of examples")?;
-    for width in [F, TOUCH, NUMBER, CODE] {
+    for width in [P, F, TOUCH, NUMBER, CODE] {
         if c.usize()? != width {
             return Err("a segment written at other widths than this build's".into());
         }
@@ -747,6 +860,7 @@ impl Open {
         let place = len(self.observations.len())?;
         let out = &mut self.body;
         out.push(2);
+        out.extend_from_slice(&o.tape);
         put_u64(out, o.cut);
         put_u64(out, o.at.wall_ns);
         put_u64(out, o.at.monotonic_ns);
@@ -774,17 +888,24 @@ impl Open {
                 put_q(out, &quote.tick.to_q())
             })?;
         }
-        for features in [&o.latest, &o.declaration, &o.variance, &o.own] {
-            put_floats(out, features.as_slice());
-        }
+        put_f32(out, o.realized_vol_ticks);
+        put_f32(out, o.recent_flow_rate);
+        put_f32(out, o.recall_max_sim);
+        put_floats(out, o.latest.as_slice());
+        put_floats(out, o.declaration.as_slice());
+        put_floats(out, o.own.as_slice());
         put_floats(out, &o.touch);
-        for filter in [&o.filtered, &o.filtered_grad] {
+        for filter in [&o.filtered, &o.filtered_std, &o.filtered_grad] {
             put_len(out, filter.len())?;
-            for features in filter.iter() {
-                put_floats(out, features);
+            for phys in filter.iter() {
+                put_floats(out, phys);
             }
         }
         put_float_list(out, &o.filter_rates)?;
+        put_floats(out, o.event_filtered.as_slice());
+        put_floats(out, o.event_filtered_std.as_slice());
+        put_floats(out, o.event_filtered_grad.as_slice());
+        put_f32(out, o.event_rate);
         put_len(out, o.neighbors.len())?;
         for neighbor in o.neighbors.iter() {
             put_len(out, neighbor.kind)?;
@@ -793,8 +914,17 @@ impl Open {
                 Ok(())
             })?;
             put_bool(out, neighbor.declared);
+            put_bool(out, neighbor.ended);
+            out.push(neighbor.leg_sign.to_le_bytes()[0]);
             put_floats(out, &neighbor.latest);
+            put_floats(out, &neighbor.dynamics.innov_fast);
+            put_floats(out, &neighbor.dynamics.innov_med);
+            put_floats(out, &neighbor.dynamics.innov_slow);
+            put_floats(out, &neighbor.dynamics.vol);
+            put_floats(out, &neighbor.dynamics.flow);
             put_floats(out, &neighbor.age);
+            put_f32(out, neighbor.age_log_s);
+            put_f32(out, neighbor.age_is_neg);
         }
         self.observations.insert(address, (place, Arc::clone(o)));
         Ok(place)
@@ -852,10 +982,10 @@ impl Open {
                     put_opt_f32(out, cell.hi)
                 })?;
             }
-            Target::Fill { query, filled } => {
+            Target::Fill { query, outcome } => {
                 row.push(2);
                 row.extend(self.query(query)?);
-                put_q(&mut row, filled)?;
+                put_fill_observation(&mut row, outcome)?;
             }
             Target::Native { domain, compatible } => {
                 row.push(3);
@@ -933,6 +1063,7 @@ fn take_texts(c: &mut Cursor<'_>, held: &[Tokens]) -> Result<Vec<Text>, String> 
     })
 }
 fn take_observation(c: &mut Cursor<'_>, texts: &[Tokens]) -> Result<Observation, String> {
+    let tape: [u8; 32] = c.array()?;
     let cut = c.u64()?;
     let at = Stamp {
         wall_ns: c.u64()?,
@@ -968,24 +1099,53 @@ fn take_observation(c: &mut Cursor<'_>, texts: &[Tokens]) -> Result<Observation,
             Ok(Quote { price, tick })
         })?;
     }
-    let latest: Features = c.floats()?;
+    let realized_vol_ticks = c.f32()?;
+    let recent_flow_rate = c.f32()?;
+    let recall_max_sim = c.f32()?;
+    let latest: Physical = c.floats()?;
     let declaration: Features = c.floats()?;
-    let variance: Features = c.floats()?;
     let own: Features = c.floats()?;
     let touch = c.floats()?;
-    let filtered = take_floats_list::<F>(c)?;
-    let filtered_grad = take_floats_list::<F>(c)?;
+    let filtered = take_floats_list::<P>(c)?;
+    let filtered_std = take_floats_list::<P>(c)?;
+    let filtered_grad = take_floats_list::<P>(c)?;
     let filter_rates = c.list(Cursor::f32)?;
+    let event_filtered: Physical = c.floats()?;
+    let event_filtered_std: Physical = c.floats()?;
+    let event_filtered_grad: Physical = c.floats()?;
+    let event_rate = c.f32()?;
     let neighbors = c.list(|c| {
+        let kind = c.usize()?;
+        let code = c.opt(|c| -> Result<Code, String> { c.floats() })?;
+        let declared = c.bool()?;
+        let ended = c.bool()?;
+        let leg_sign = i8::from_le_bytes([c.u8()?]);
+        let latest: Physical = c.floats()?;
+        let dynamics = NeighborDynamics {
+            innov_fast: c.floats()?,
+            innov_med: c.floats()?,
+            innov_slow: c.floats()?,
+            vol: c.floats()?,
+            flow: c.floats()?,
+        };
+        let age = c.floats()?;
+        let age_log_s = c.f32()?;
+        let age_is_neg = c.f32()?;
         Ok(Neighbor {
-            kind: c.usize()?,
-            code: c.opt(|c| -> Result<Code, String> { c.floats() })?,
-            declared: c.bool()?,
-            latest: c.floats()?,
-            age: c.floats()?,
+            kind,
+            code,
+            declared,
+            ended,
+            leg_sign,
+            latest,
+            dynamics,
+            age,
+            age_log_s,
+            age_is_neg,
         })
     })?;
     Ok(Observation {
+        tape,
         cut,
         at,
         listing,
@@ -1001,14 +1161,21 @@ fn take_observation(c: &mut Cursor<'_>, texts: &[Tokens]) -> Result<Observation,
         settlement_scale,
         reference_scale,
         quotes,
+        realized_vol_ticks,
+        recent_flow_rate,
+        recall_max_sim,
         latest: Arc::new(latest),
         neighbors: Arc::new(neighbors),
         statements,
         declaration: Arc::new(declaration),
-        variance: Arc::new(variance),
         filtered: Arc::new(filtered),
+        filtered_std: Arc::new(filtered_std),
         filtered_grad: Arc::new(filtered_grad),
         filter_rates: Arc::new(filter_rates),
+        event_filtered: Arc::new(event_filtered),
+        event_filtered_std: Arc::new(event_filtered_std),
+        event_filtered_grad: Arc::new(event_filtered_grad),
+        event_rate,
         own: Arc::new(own),
         touch,
     })
@@ -1057,7 +1224,7 @@ fn take_row(
         },
         2 => Target::Fill {
             query: take_query(c, observations)?,
-            filled: c.q()?,
+            outcome: c.fill_observation()?,
         },
         3 => Target::Native {
             domain: take_native(c, observations)?,
@@ -1644,8 +1811,18 @@ mod tests {
         }
         x
     }
+    fn physical(seed: f32) -> Physical {
+        let mut x = [0.; P];
+        let mut value = seed;
+        for slot in &mut x {
+            *slot = value;
+            value += 0.25;
+        }
+        x
+    }
     fn observation(cut: u64, sources: Vec<Text>, statements: Vec<Text>) -> Arc<Observation> {
         Arc::new(Observation {
+            tape: [7u8; 32],
             cut,
             at: Stamp {
                 wall_ns: 10 + cut,
@@ -1663,7 +1840,6 @@ mod tests {
             payout_limit: Some(1.),
             settlement_scale: Some(1.),
             reference_scale: None,
-            // A bid of 41 cents on a cent grid, and a print past a 64-bit numerator.
             quotes: [
                 Some(Quote {
                     price: Q::from_u64_ratio(Sign::Pos, 41, PosMag::from_u64(100).expect("not zero")),
@@ -1675,29 +1851,52 @@ mod tests {
                     tick: exact::num::PosQ::unit_fraction(PosMag::from_u64(7).expect("not zero")),
                 }),
             ],
-            latest: Arc::new(features(1.)),
+            realized_vol_ticks: 0.4,
+            recent_flow_rate: 12.5,
+            recall_max_sim: 0.85,
+            latest: Arc::new(physical(1.)),
             neighbors: Arc::new(vec![
                 Neighbor {
                     kind: 3,
                     code: Some([0.5; CODE]),
                     declared: true,
-                    latest: features(2.),
+                    ended: false,
+                    leg_sign: 1,
+                    latest: physical(2.),
+                    dynamics: NeighborDynamics {
+                        innov_fast: physical(0.5),
+                        innov_med: physical(0.25),
+                        innov_slow: physical(0.125),
+                        vol: [0.1, 0.2, 0.3, 0.4],
+                        flow: [1.0, -0.5, 2.0, -1.0],
+                    },
                     age: [1., -2., f32::NAN],
+                    age_log_s: 0.5,
+                    age_is_neg: 0.0,
                 },
                 Neighbor {
                     kind: 0,
                     code: None,
                     declared: false,
-                    latest: features(3.),
+                    ended: true,
+                    leg_sign: -1,
+                    latest: physical(3.),
+                    dynamics: NeighborDynamics::default(),
                     age: [0.; NUMBER],
+                    age_log_s: 0.0,
+                    age_is_neg: 0.0,
                 },
             ]),
             statements,
             declaration: Arc::new(features(4.)),
-            variance: Arc::new(features(5.)),
-            filtered: Arc::new(vec![features(6.), features(7.)]),
-            filtered_grad: Arc::new(vec![features(8.), features(9.)]),
+            filtered: Arc::new(vec![physical(6.), physical(7.)]),
+            filtered_std: Arc::new(vec![physical(0.5), physical(0.25)]),
+            filtered_grad: Arc::new(vec![physical(8.), physical(9.)]),
             filter_rates: Arc::new(vec![0.1, 0.01]),
+            event_filtered: Arc::new(physical(1.5)),
+            event_filtered_std: Arc::new(physical(0.2)),
+            event_filtered_grad: Arc::new(physical(0.3)),
+            event_rate: 0.5,
             own: Arc::new(features(10.)),
             touch: [0.125; TOUCH],
         })
@@ -1720,6 +1919,19 @@ mod tests {
             post_only: true,
             basis,
             one_in: 6,
+            context: OrderContext {
+                has_same_touch: true,
+                has_opp_touch: true,
+                has_full_depth: true,
+                limit_vs_same_touch_ticks: 0.0,
+                limit_vs_opp_touch_ticks: -2.0,
+                queue_ahead_qty: 10.0,
+                queue_ahead_ratio: 3.333,
+                executable_opp_qty: 0.0,
+                executable_ratio: 0.0,
+                order_vs_touch_ratio: 0.3,
+                order_vs_flow_ratio: 0.24,
+            },
         }
     }
     /// Two programs that pay alike but for their amount, the one the lesson's determination
@@ -1790,12 +2002,19 @@ mod tests {
                         due_after_ns: Some(5),
                         asset_matches_quote: true,
                         terms: vec![Q::Zero, Q::from_u64(2)],
+                        marginal: Some(MarginalAnchor::OrderPayoff {
+                            intervention: order(Basis::Displayed),
+                            horizon_ns: 1_000_000_000,
+                            whole: true,
+                            paid: true,
+                        }),
                     },
                     Award {
                         amount: None,
                         due_after_ns: None,
                         asset_matches_quote: false,
                         terms: Vec::new(),
+                        marginal: Some(MarginalAnchor::Settlement { paid: false }),
                     },
                 ],
                 vec![
@@ -1804,12 +2023,14 @@ mod tests {
                         due_after_ns: None,
                         asset_matches_quote: true,
                         terms: Vec::new(),
+                        marginal: None,
                     },
                     Award {
                         amount: Some(Q::from_u64(1)),
                         due_after_ns: None,
                         asset_matches_quote: true,
                         terms: Vec::new(),
+                        marginal: None,
                     },
                 ],
             ],
@@ -1846,7 +2067,9 @@ mod tests {
             (
                 Target::Fill {
                     query: query(&second, Measure::Fill, Some(order(Basis::Displayed))),
-                    filled: Q::from_u64(2),
+                    outcome: FillObservation::Observed {
+                        filled: Q::from_u64(2),
+                    },
                 },
                 Some(Reference::Fraction(0.25)),
             ),
@@ -2267,14 +2490,14 @@ mod tests {
         let (body, _) = bytes.split_last_chunk::<32>().expect("a seal");
         let mut former = body.to_vec();
         let at = MAGIC.len() - 2;
-        former[at] = b'4';
+        former[at] = b'5';
         let digest: [u8; 32] = Sha256::digest(&former).into();
         former.extend_from_slice(&digest);
         let refused = match open_segment(&former) {
             Err(why) => why,
             Ok(_) => panic!("a segment of a former format was read"),
         };
-        assert_eq!(refused, "a segment of examples of format 4, and this build reads format 5");
+        assert_eq!(refused, "a segment of examples of format 5, and this build reads format 6");
         let mut other = body.to_vec();
         other[0] = b'X';
         let digest: [u8; 32] = Sha256::digest(&other).into();

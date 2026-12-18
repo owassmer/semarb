@@ -50,6 +50,7 @@ impl Fixture {
             trained_through: 0,
             weights_sha256: tape::blob::sha256_bytes(raw.as_bytes()),
             prior_sha256: None,
+            max_maturity_wall_ns: None,
         };
         let level = |price: &str, size: &str| exact::schema::BookLevel {
             price: number(market[price].as_str().unwrap()).unwrap(),
@@ -84,6 +85,7 @@ impl Fixture {
             horizon_ns: 1,
             basis: Basis::Displayed,
             one_in: 1,
+            context: None,
         };
         fs::write(path.join("forecast"), []).unwrap();
         Self {
@@ -109,6 +111,7 @@ impl Fixture {
         subject.action_id = action(n);
         Publication::Issue(Issue {
             monotonic_ns: n,
+            wall_ns: None,
             evidence: n,
             chain: self.chain,
             model: self.model.clone(),
@@ -116,6 +119,7 @@ impl Fixture {
             cells: CELLS.map(|b| (vec![b], "1/4".into())).into(),
             lineage: vec![vec![self.chain]],
             missing_sources: vec![0],
+            epistemic: None,
         })
     }
 }

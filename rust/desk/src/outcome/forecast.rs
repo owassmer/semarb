@@ -8,7 +8,10 @@ use exact::{
     schema::Side,
 };
 use intake::{forecast::number as parse_ratio, order_wire::format_ratio};
-use latent::world::{Award, Native, Observation, Trainer};
+use latent::world::{
+    Award, Basis as WorldBasis, Epistemic, Intervention, MarginalAnchor, Native, Observation,
+    OrderContext, Trainer,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Write, sync::Arc};
 use view::Key;
@@ -78,7 +81,81 @@ pub enum Basis {
     Venue,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Serialized exact order-relative execution coordinates attached to `Subject` (Pillar 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionContext {
+    pub has_same_touch: bool,
+    pub has_opp_touch: bool,
+    pub has_full_depth: bool,
+    pub limit_vs_same_touch_ticks: f32,
+    pub limit_vs_opp_touch_ticks: f32,
+    pub queue_ahead_qty: f32,
+    pub queue_ahead_ratio: f32,
+    pub executable_opp_qty: f32,
+    pub executable_ratio: f32,
+    pub order_vs_touch_ratio: f32,
+    pub order_vs_flow_ratio: f32,
+}
+
+impl From<OrderContext> for ExecutionContext {
+    fn from(c: OrderContext) -> Self {
+        Self {
+            has_same_touch: c.has_same_touch,
+            has_opp_touch: c.has_opp_touch,
+            has_full_depth: c.has_full_depth,
+            limit_vs_same_touch_ticks: c.limit_vs_same_touch_ticks,
+            limit_vs_opp_touch_ticks: c.limit_vs_opp_touch_ticks,
+            queue_ahead_qty: c.queue_ahead_qty,
+            queue_ahead_ratio: c.queue_ahead_ratio,
+            executable_opp_qty: c.executable_opp_qty,
+            executable_ratio: c.executable_ratio,
+            order_vs_touch_ratio: c.order_vs_touch_ratio,
+            order_vs_flow_ratio: c.order_vs_flow_ratio,
+        }
+    }
+}
+
+impl From<ExecutionContext> for OrderContext {
+    fn from(c: ExecutionContext) -> Self {
+        Self {
+            has_same_touch: c.has_same_touch,
+            has_opp_touch: c.has_opp_touch,
+            has_full_depth: c.has_full_depth,
+            limit_vs_same_touch_ticks: c.limit_vs_same_touch_ticks,
+            limit_vs_opp_touch_ticks: c.limit_vs_opp_touch_ticks,
+            queue_ahead_qty: c.queue_ahead_qty,
+            queue_ahead_ratio: c.queue_ahead_ratio,
+            executable_opp_qty: c.executable_opp_qty,
+            executable_ratio: c.executable_ratio,
+            order_vs_touch_ratio: c.order_vs_touch_ratio,
+            order_vs_flow_ratio: c.order_vs_flow_ratio,
+        }
+    }
+}
+
+/// Serialized out-of-support epistemic novelty coordinates persisted on every `Issue` (Pillar 6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpistemicRecord {
+    pub mahalanobis_z: f32,
+    pub recall_max_sim: f32,
+    pub head_tv_spread: f32,
+    pub missing_sources: u32,
+}
+
+impl From<Epistemic> for EpistemicRecord {
+    fn from(e: Epistemic) -> Self {
+        Self {
+            mahalanobis_z: e.mahalanobis_z,
+            recall_max_sim: e.recall_max_sim,
+            head_tv_spread: e.head_tv_spread,
+            missing_sources: e.missing_sources,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Subject {
     pub action_id: ActionId,
@@ -94,10 +171,20 @@ pub struct Subject {
     pub horizon_ns: u64,
     pub basis: Basis,
     pub one_in: u64,
+    #[serde(default)]
+    pub context: Option<ExecutionContext>,
 }
 
 impl Subject {
     pub fn of(action: &Action, horizon_ns: u64) -> Result<Self, String> {
+        Self::of_with_context(action, horizon_ns, None)
+    }
+
+    pub fn of_with_context(
+        action: &Action,
+        horizon_ns: u64,
+        context: Option<OrderContext>,
+    ) -> Result<Self, String> {
         if action.horizons.binary_search(&horizon_ns).is_err() {
             return Err("joint query outside registered horizons".into());
         }
@@ -121,6 +208,7 @@ impl Subject {
             horizon_ns,
             basis,
             one_in: action.one_in,
+            context: context.map(ExecutionContext::from),
         })
     }
 
@@ -159,6 +247,26 @@ impl Subject {
     fn awards(&self) -> Result<[Award; 4], String> {
         let order = self.order()?;
         let flag = |yes: bool| Q::from_u64(u64::from(yes));
+        let world_basis = match self.basis {
+            Basis::Displayed => WorldBasis::Displayed,
+            Basis::TradedThrough => WorldBasis::TradedThrough,
+            Basis::Venue => WorldBasis::Venue,
+        };
+        let ctx: OrderContext = match self.context {
+            Some(c) => c.into(),
+            None => OrderContext::default(),
+        };
+        let intervention = Intervention {
+            side: if self.buy { Side::Buy } else { Side::Sell },
+            price: order.limit.clone(),
+            quantity: order.quantity.clone(),
+            arrival_ns: self.arrival_ns,
+            immediate: self.immediate,
+            post_only: self.post_only,
+            basis: world_basis,
+            one_in: self.one_in,
+            context: ctx,
+        };
         let mut terms = vec![
             flag(self.buy),
             flag(self.immediate),
@@ -176,7 +284,8 @@ impl Subject {
             flag(self.basis == Basis::Venue),
         ];
         // A distinct joint feature allows an adverse selection interaction
-        // even with no separable effect of either marginal.
+        // even with no separable effect of either marginal, while `MarginalAnchor`
+        // decomposes log P(whole, paid) = log P_fill^surv + log P_settle^anc + psi_theta - log Z.
         Ok(CELLS.map(|(whole, paid)| {
             let n = terms.len();
             terms.extend([flag(whole), flag(paid), flag(whole && paid)]);
@@ -185,6 +294,12 @@ impl Subject {
                 due_after_ns: None,
                 asset_matches_quote: false,
                 terms: terms.clone(),
+                marginal: Some(MarginalAnchor::OrderPayoff {
+                    intervention: intervention.clone(),
+                    horizon_ns: self.horizon_ns,
+                    whole,
+                    paid,
+                }),
             };
             terms.truncate(n);
             award
@@ -269,12 +384,16 @@ pub struct Model {
     pub trained_through: u64,
     pub weights_sha256: Digest,
     pub prior_sha256: Option<Digest>,
+    #[serde(default)]
+    pub max_maturity_wall_ns: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Issue {
     pub monotonic_ns: u64,
+    #[serde(default)]
+    pub wall_ns: Option<u64>,
     pub evidence: u64,
     pub chain: Digest,
     pub model: Model,
@@ -282,6 +401,8 @@ pub struct Issue {
     pub cells: Vec<(Vec<(bool, bool)>, String)>,
     pub lineage: Vec<Vec<Digest>>,
     pub missing_sources: Vec<usize>,
+    #[serde(default)]
+    pub epistemic: Option<EpistemicRecord>,
 }
 
 impl Issue {
@@ -294,12 +415,21 @@ impl Issue {
     ) -> Result<Self, String> {
         let question = domain(scope, &orders)?;
         let evidence = question.cut()?;
-        if evidence <= model.trained_through
-            || trainer.lineage().through != Some(model.trained_through)
-        {
+        let same_tape = scope[0].tape == model.tape || scope[0].tape == [0; 32];
+        let causal_ok = if same_tape {
+            evidence > model.trained_through
+                && trainer.lineage().through == Some(model.trained_through)
+        } else {
+            model
+                .max_maturity_wall_ns
+                .is_some_and(|max_wall| scope[0].at.wall_ns > max_wall)
+                && trainer.lineage().max_maturity_wall_ns == model.max_maturity_wall_ns
+        };
+        if !causal_ok {
             return Err("joint read overlaps training or has foreign weights".into());
         }
-        let masses = normalized(&trainer.distribution(&question)?)?;
+        let (probs, epistemic) = trainer.distribution_with_epistemic(&question)?;
+        let masses = normalized(&probs)?;
         if masses.len() != question.outcomes.len() {
             return Err("native score count differs from support".into());
         }
@@ -318,6 +448,7 @@ impl Issue {
             .collect();
         Ok(Self {
             monotonic_ns: scope[0].at.monotonic_ns,
+            wall_ns: Some(scope[0].at.wall_ns),
             evidence,
             chain,
             model: model.clone(),
@@ -328,11 +459,16 @@ impl Issue {
                 .map(|o| o.sources.iter().map(|s| s.key).collect())
                 .collect(),
             missing_sources: scope.iter().map(|o| o.missing_sources).collect(),
+            epistemic: Some(EpistemicRecord::from(epistemic)),
         })
     }
 
     pub fn read(&self, radius: Q) -> Result<JointRead, String> {
-        if self.evidence <= self.model.trained_through
+        let cross_tape_future = match (self.wall_ns, self.model.max_maturity_wall_ns) {
+            (Some(w), Some(max_w)) => w > max_w,
+            (Some(_), None) | (None, Some(_)) | (None, None) => false,
+        };
+        if (self.evidence <= self.model.trained_through && !cross_tape_future)
             || self.model.weights_sha256 == [0; 32]
             || self.chain == [0; 32]
             || self.orders.iter().any(|s| s.book > self.evidence)

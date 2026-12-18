@@ -177,6 +177,10 @@ impl Run {
                         .checkpoint_sha256
                         .ok_or("missing model digest")?,
                     prior_sha256: self.report.prior_sha256,
+                    max_maturity_wall_ns: match self.trainer() {
+                        Ok(tr) => tr.lineage().max_maturity_wall_ns,
+                        Err(_) => None,
+                    },
                 };
                 let invalidation = desk::outcome::forecast::Publication::Invalidate {
                     evidence: t.cut,
@@ -501,7 +505,7 @@ impl Run {
         }
         Ok(())
     }
-    fn freeze(&mut self, seq: u64, prefix: [u8; 32]) -> Result<(), String> {
+    fn freeze(&mut self, seq: u64, prefix: [u8; 32], wall_ns: u64) -> Result<(), String> {
         self.flush(seq)?;
         self.drain_pipeline()?;
         self.record_learned_parameters()?;
@@ -513,7 +517,11 @@ impl Run {
             return Err("no eligible observations by training cut".into());
         }
         let checkpoint_path = self.options.checkpoint.clone();
-        let digest = self.trainer_mut()?.save(&checkpoint_path, seq, prefix)?;
+        let tape = self.tape;
+        let trainer = self.trainer_mut()?;
+        trainer.set_trained_tape(tape);
+        trainer.advance_maturity_wall_ns(wall_ns);
+        let digest = trainer.save(&checkpoint_path, seq, prefix)?;
         self.report.checkpoint_sha256 = Some(digest);
         self.report.trained_through = Some(seq);
         self.report.prefix_sha256 = Some(prefix);
@@ -888,16 +896,28 @@ impl Run {
                 .iter()
                 .map(|row| {
                     row.iter()
-                        .map(|outcome| Award {
-                            amount: match outcome {
-                                NormativeOutcome::Cash(q) => Some(q.clone()),
+                        .zip(&joint.scope)
+                        .map(|(outcome, obs)| {
+                            let (amount, marginal) = match outcome {
+                                NormativeOutcome::Cash(q) => {
+                                    let m = obs.payout_limit.map(|_| {
+                                        latent::world::MarginalAnchor::Settlement {
+                                            paid: q.is_positive(),
+                                        }
+                                    });
+                                    (Some(q.clone()), m)
+                                }
                                 NormativeOutcome::Void
                                 | NormativeOutcome::Review
-                                | NormativeOutcome::Undefined => None,
-                            },
-                            due_after_ns: None,
-                            asset_matches_quote: true,
-                            terms: Vec::new(),
+                                | NormativeOutcome::Undefined => (None, None),
+                            };
+                            Award {
+                                amount,
+                                due_after_ns: None,
+                                asset_matches_quote: true,
+                                terms: Vec::new(),
+                                marginal,
+                            }
                         })
                         .collect()
                 })
@@ -1559,11 +1579,14 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
     // System One compiles each listing's terms with the same pinned archive: a recording that
     // kept no copy of the documents they cite otherwise states no certified factor.
     let one_prior = prior.clone();
+    let tape_digest = desk::source_epoch(&options.tape)?;
     let mut history = History::with_blobs(
         initial,
         move |digest| blobs.get_verified(digest).map_err(|e| e.to_string()),
         prior,
     )?;
+    history.set_tape(tape_digest);
+    history.register_series_descriptors(super::series_descriptors());
     if options.audit_recall {
         history.audit_recall();
     }
@@ -1624,6 +1647,7 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
     let mut next = 0u64;
     let start = std::time::Instant::now();
     let mut first = None;
+    let mut prev_cut: Option<(u64, [u8; 32])> = None;
     loop {
         let read = std::time::Instant::now();
         let Some(applied) = steps
@@ -1652,6 +1676,11 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
             return Err("noncontiguous training prefix".into());
         }
         next = seq + 1;
+        // Seal any ready segment from the previous cut only once a strictly later cut arrives,
+        // so end-of-tape censoring at `end` lands inside the final segment sealed by `finish`.
+        if let (Some(rows), Some((prev_seq, prev_prefix))) = (&mut run.rows, prev_cut) {
+            rows.cut(prev_seq, || prev_prefix)?;
+        }
         run.report.fold_ns += read.elapsed().as_nanos();
         let begin = *first.get_or_insert(out.stamp.wall_ns);
         if out.stamp.wall_ns >= begin {
@@ -1686,9 +1715,7 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
         run.panel.routes_mut().observe(&applied.receipt, out)?;
         run.transition(replica.folded(), &out.transition, origin, stream)?;
         run.sample(replica.folded(), &out.transition)?;
-        if let Some(rows) = &mut run.rows {
-            rows.cut(seq, || prefix)?;
-        }
+        prev_cut = Some((seq, prefix));
         if run.queue.len() >= run.options.batch {
             run.flush(seq)?;
         }
@@ -1706,7 +1733,7 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
                 return Ok(Some((run.options, Refit { prefix, removed: run.removed })));
             }
             run.writer = run.options.reads.as_deref().map(create).transpose()?.map(BufWriter::new);
-            run.freeze(seq, prefix)?;
+            run.freeze(seq, prefix, out.transition.stamp.wall_ns)?;
         }
         run.report.wall_ns = start.elapsed().as_nanos();
         // Every run states its progress at each power-of-two cut: a long training run that dies

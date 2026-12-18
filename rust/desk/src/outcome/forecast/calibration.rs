@@ -2,7 +2,9 @@
 //! at most one non-overlapping determination per prospective stratum.
 //! The confidence sequence bounds past *average* conditional residuals.
 //! A separate, evidence-bound premise limits transport to the next order.
-use super::{Basis, Digest, Issue, JointRead, Model, Publication, Subject, CELLS};
+use super::{
+    Basis, Digest, EpistemicRecord, Issue, JointRead, Model, Publication, Subject, CELLS,
+};
 use crate::outcome::credal::source_risk;
 use exact::{
     logarithm::log_interval,
@@ -203,6 +205,49 @@ pub struct Calibration {
     labels: BTreeMap<Digest, Vec<(Question, usize)>>,
 }
 
+// classified(estimated_band): in-distribution Mahalanobis threshold (2.0 normalized sigma) above which K widens monotonically
+const MAHA_NOVELTY_THRESHOLD: f64 = 2.0;
+// classified(estimated_band): linear TV-margin slope per excess normalized Mahalanobis sigma
+const MAHA_NOVELTY_SLOPE: f64 = 0.05;
+// classified(estimated_band): maximum Mahalanobis TV contribution before clamping full radius to 1
+const MAHA_NOVELTY_CAP: f64 = 0.5;
+// classified(measured_machine): rational denominator 10^6 for exact monotone novelty margin quantization
+const NOVELTY_SCALE: u64 = 1_000_000;
+
+/// Exact rational monotone TV-radius widening margin from Pillar-6 out-of-support epistemic
+/// diagnostics (`ACCEPTANCE.md` §E1). Widens `K` only; never shrinks `K` and never touches `Gamma`.
+pub fn epistemic_novelty_margin(epistemic: &EpistemicRecord) -> Result<Q, String> {
+    if epistemic.missing_sources > 0 {
+        return Ok(Q::one());
+    }
+    let spread = if epistemic.head_tv_spread.is_finite() {
+        f64::from(epistemic.head_tv_spread).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let maha = if epistemic.mahalanobis_z.is_finite() {
+        let excess = (f64::from(epistemic.mahalanobis_z) - MAHA_NOVELTY_THRESHOLD).max(0.0);
+        (excess * MAHA_NOVELTY_SLOPE).min(MAHA_NOVELTY_CAP)
+    } else {
+        MAHA_NOVELTY_CAP
+    };
+    let total = (spread + maha).clamp(0.0, 1.0);
+    // Outward ceiling quantization onto 10^-6 rational grid (zero `as` casts).
+    let target = total * f64::from(u32::try_from(NOVELTY_SCALE).map_err(|_| "scale")?);
+    let mut lo = 0u64;
+    let mut hi = NOVELTY_SCALE;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if f64::from(u32::try_from(mid).map_err(|_| "mid")?) < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let denom = PosMag::from_u64(NOVELTY_SCALE).ok_or("positive novelty scale")?;
+    Ok(Q::from_u64_ratio(exact::num::Sign::Pos, lo, denom))
+}
+
 impl Calibration {
     /// Freeze the bound before enrolling the next trial. Unsupported
     /// interventions remain on the full simplex and cannot earn a sleeve.
@@ -226,7 +271,12 @@ impl Calibration {
             return Ok(read);
         }
         read.orders[0].account.clone_from(&plan.account);
-        read.radius = cell.radius(plan)?;
+        let base_radius = cell.radius(plan)?;
+        let novelty = match &issue.epistemic {
+            Some(ep) => epistemic_novelty_margin(ep)?,
+            None => Q::zero(),
+        };
+        read.radius = base_radius.add(&novelty).min(&Q::one());
         if cell.pending.is_none() && cell.seen.insert(subject.listing.clone()) {
             let id = (subject.action_id, subject.horizon_ns);
             let mut prediction = std::array::from_fn(|_| Q::zero());

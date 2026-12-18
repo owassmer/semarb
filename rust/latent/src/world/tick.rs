@@ -690,6 +690,115 @@ pub fn randomized_pit_f64(p_lo: f64, p_hi: f64, u: f64) -> Result<f64, String> {
     Ok(p_lo + u * (p_hi - p_lo))
 }
 
+// classified(measured_machine): direct discrete grid summation limit before continuous-endpoint integration
+const MAX_EXACT_GRID_TICKS: f64 = 2_048.0;
+// classified(measured_machine): 16-point Gauss-Legendre panels for wide bounded tick grids
+const WIDE_GRID_PANELS: usize = 32;
+
+/// True expected tick shift `E[Delta_k] = (1 - p_stay) * E_cont[Delta_k]` of the hurdle-mixture
+/// `asinh`-logistic law in frame coordinates (where the staying atom sits at `0.0`).
+///
+/// - When `grid_bounds = Some((lo_tick, hi_tick))` (a bounded venue grid whose floor tick `lo_tick`
+///   absorbs `(-inf, lo_tick + 0.5]` and cap tick `hi_tick` absorbs `[hi_tick - 0.5, +inf)`), the
+///   expectation is ALWAYS finite (even for `alpha <= 1.0`) and computed directly over the grid.
+/// - When `grid_bounds = None` (an unbounded grid), symmetry of the `asinh`-logistic law gives
+///   exact `E_cont[Delta_k] = mu` whenever `alpha > 1.0`, and `Ok(None)` when `alpha <= 1.0`
+///   (nonexistent first moment, per `CONSTITUTION.md` §5.2).
+pub fn mixture_mean_f64(
+    mu: f64,
+    log_sigma: f64,
+    alpha: f64,
+    stays_logit: Option<f64>,
+    grid_bounds: Option<(f64, f64)>,
+) -> Result<Option<f64>, String> {
+    check_params_f64(mu, log_sigma, alpha)?;
+    let one_minus_p0 = match stays_logit {
+        Some(logit) => {
+            if !logit.is_finite() {
+                return Err("nonfinite hurdle logit".into());
+            }
+            (-softplus_f64(logit)).exp()
+        }
+        None => 1.0,
+    };
+    let Some((lo_tick, hi_tick)) = grid_bounds else {
+        if alpha <= 1.0 {
+            return Ok(None);
+        }
+        let mean = one_minus_p0 * mu;
+        if !mean.is_finite() {
+            return Err("nonfinite mixture expectation".into());
+        }
+        return Ok(Some(mean));
+    };
+    if !lo_tick.is_finite() || !hi_tick.is_finite() || lo_tick > hi_tick {
+        return Err("invalid bounded grid endpoints".into());
+    }
+    // classified(measured_machine): degenerate zero-span tick grid threshold
+    const ZERO_SPAN_EPS: f64 = 1e-12;
+    if (hi_tick - lo_tick).abs() < ZERO_SPAN_EPS {
+        return Ok(Some(one_minus_p0 * lo_tick));
+    }
+    let span = hi_tick - lo_tick;
+    let e_cont = if span <= MAX_EXACT_GRID_TICKS {
+        let mut acc = 0.0f64;
+        let mut n_intervals = 0u32;
+        while f64::from(n_intervals) + HALF_F64 < span {
+            n_intervals += 1;
+        }
+        let mut step = 0u32;
+        while step <= n_intervals {
+            let k = if step == n_intervals {
+                hi_tick
+            } else {
+                lo_tick + f64::from(step)
+            };
+            let lo = if step == 0 { None } else { Some(k - HALF_F64) };
+            let hi = if step == n_intervals {
+                None
+            } else {
+                Some(k + HALF_F64)
+            };
+            let mass = cell_log_mass_f64(Cell { lo, hi }, mu, log_sigma, alpha)?.exp();
+            acc += k * mass;
+            step += 1;
+        }
+        acc
+    } else {
+        // Exact integration by parts on [lo_tick, hi_tick] with endpoint tail atoms:
+        // E[clamp(X, a, b)] = b - integral_a^b F(x) dx.
+        // classified(measured_machine): 8 positive abscissae of 16-point Gauss-Legendre rule on [-1, 1]
+        const GL_NODES: [f64; 8] = [
+            0.09501250983763744, 0.2816035507792589, 0.45801677765722737, 0.6178762444026438,
+            0.755404408355003, 0.8656312023878318, 0.9445750230732326, 0.9894009349916499,
+        ];
+        // classified(measured_machine): corresponding weights of 16-point Gauss-Legendre rule on [-1, 1]
+        const GL_WEIGHTS: [f64; 8] = [
+            0.1894506104550685, 0.18260341504492358, 0.16915651939500254, 0.14959598881657674,
+            0.12462897125553388, 0.09515851168249279, 0.062253523938647894, 0.027152459411754095,
+        ];
+        let panels_f = f64::from(u32::try_from(WIDE_GRID_PANELS).map_err(|_| "panels")?);
+        let h = span / panels_f;
+        let mut integral_cdf = 0.0f64;
+        for p in 0..WIDE_GRID_PANELS {
+            let p_f = f64::from(u32::try_from(p).map_err(|_| "panel")?);
+            let mid = lo_tick + (p_f + HALF_F64) * h;
+            let half = HALF_F64 * h;
+            for (&node, &weight) in GL_NODES.iter().zip(&GL_WEIGHTS) {
+                let f_l = cdf_f64(mid - half * node, mu, log_sigma, alpha)?;
+                let f_r = cdf_f64(mid + half * node, mu, log_sigma, alpha)?;
+                integral_cdf += half * weight * (f_l + f_r);
+            }
+        }
+        hi_tick - integral_cdf
+    };
+    let mean = one_minus_p0 * e_cont;
+    if !mean.is_finite() {
+        return Err("nonfinite bounded mixture expectation".into());
+    }
+    Ok(Some(mean))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

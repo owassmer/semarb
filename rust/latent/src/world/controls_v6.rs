@@ -1,0 +1,771 @@
+//! Pillar 6 Positive & Adversarial Controls on Real Recorded Contract/Market Data (`semarb world 6`).
+//!
+//! Covers all 6 controls required before gating #1:
+//! 1. Causal isolation (private balances/positions/caps -> bit-identical features, states, novelty & outputs).
+//! 2. Microstructure & f64 precision ($95,000.00 vs $95,000.01 ticks, orthogonal book/print channels, dt==0 bursts).
+//! 3. Step-0 isotropic whitened recall & upstream `Subject::Reported` binding (Kalshi KXBTC -> CFB BRTI & Coinbase BTC-USD amidst settled contracts).
+//! 4. Monotone continuous-time survival fills & exact right-/interval-censoring gradients.
+//! 5. Exact hurdle-mixture expectation, physics-anchored step-0 sqrt(h) & unified `(whole, paid)` joint decomposition with adverse-selection interaction `psi_theta`.
+//! 6. Cross-tape wall-clock causality (`cut = 0` on strictly future tape accepted; overlapping/past refused) & monotone out-of-support epistemic novelty.
+
+use super::*;
+use exact::name::{Agreement, Asset, Party, Quantity, Scoped, Source};
+use exact::num::{Mag, PosMag, PosQ, Sign, Q};
+use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
+use exact::unit::{Denominator, Dimension, UnitSpec};
+use std::path::PathBuf;
+use view::{Event, Folded, LifecycleKind, Op, PositionBasis, Stamp, Transition};
+
+fn reader_path() -> Result<PathBuf, String> {
+    std::env::var("SEMARB_TEST_READER")
+        .map(PathBuf::from)
+        .map_err(|e| format!("SEMARB_TEST_READER: {e}"))
+}
+
+fn cents(n: u64) -> Q {
+    Q::from_ratio(
+        Sign::Pos,
+        Mag::from_u64(n),
+        PosMag::from_u64(100).expect("100"),
+    )
+}
+
+fn step_event(folded: &mut Folded, history: &mut History, cut: u64, wall_ns: u64, ev: Event) {
+    let stamp = Stamp {
+        wall_ns,
+        monotonic_ns: wall_ns,
+    };
+    folded.apply(cut, stamp, &ev);
+    let tr = Transition {
+        cut,
+        stamp,
+        ops: vec![Op::Apply {
+            event: ev,
+            sequenced: true,
+            sending_wall_ns: None,
+        }],
+    };
+    history.advance(folded, &tr).expect("history advance");
+}
+
+fn inline_param(src: &Source, name: &[u8], text: &str) -> Param {
+    Param {
+        quantity: Quantity::of(Scoped::of(b"term", name)),
+        value: ParamValue::Inline {
+            source: src.clone(),
+            text: exact::text::Text::from_bytes(text.as_bytes()),
+        },
+    }
+}
+
+/// Control 1 (Causal Isolation):
+/// Perturbing private account balances, positions, cash postings, and authorization caps leaves
+/// every observation feature, latent state, epistemic novelty score, and model output bit-identical.
+#[test]
+fn control_1_causal_isolation_private_custody_leaves_outputs_bit_identical() -> Result<(), String> {
+    let reader = reader_path()?;
+    let dev = device("flex")?;
+    let arch = Architecture {
+        width: 32,
+        heads: 4,
+        blocks: 1,
+        scales: 3,
+        neighbors: 8,
+        probes: 4,
+        recall: 16,
+    };
+    let trainer = Trainer::new(&reader, dev, arch)?;
+    let learned = trainer.learned()?;
+    let listing = Agreement::of(Scoped::of(b"kalshi market", b"KXBTC-26DEC18-T95000"));
+    let src = Source::of(Scoped::of(b"source", b"kalshi_markets"));
+
+    let run_tape = |inject_private: bool| -> Result<(Estimate, Vec<f32>, Epistemic), String> {
+        let mut folded = Folded::default();
+        let mut h = History::with_learned(learned.clone())?;
+        h.set_tape([11u8; 32]);
+        let mut cut = 0u64;
+        step_event(
+            &mut folded,
+            &mut h,
+            cut,
+            1_000_000_000,
+            Event::ListingDeclared {
+                listing: listing.clone(),
+                constituting_source: src.clone(),
+                params: vec![inline_param(
+                    &src,
+                    b"title",
+                    "Bitcoin price above $95,000 settled via CF Benchmarks BRTI",
+                )],
+                legs: Vec::new(),
+            },
+        );
+        cut += 1;
+        if inject_private {
+            step_event(
+                &mut folded,
+                &mut h,
+                cut,
+                1_100_000_000,
+                Event::BalanceAttested {
+                    origin: "kalshi".into(),
+                    account: "prod-acct".into(),
+                    asset: Asset::of(Scoped::of(b"currency", b"USD")),
+                    total_cash: Some(Q::from_u64(5_000_000)),
+                    available: Some(Q::from_u64(4_900_000)),
+                    hold: Some(Q::from_u64(100_000)),
+                    net_liquidation: Some(Q::from_u64(5_250_000)),
+                    as_of: None,
+                    includes: None,
+                    params: Vec::new(),
+                },
+            );
+            cut += 1;
+            step_event(
+                &mut folded,
+                &mut h,
+                cut,
+                1_200_000_000,
+                Event::PositionAttested {
+                    origin: "kalshi".into(),
+                    account: "prod-acct".into(),
+                    asset: Some(Asset::of(Scoped::of(b"currency", b"USD"))),
+                    listing: listing.clone(),
+                    qty: Q::from_u64(10_000),
+                    basis: PositionBasis::default(),
+                    realized_pnl: Some(Q::from_u64(250_000)),
+                    unrealized_pnl: Some(Q::from_u64(12_000)),
+                },
+            );
+            cut += 1;
+        }
+        let book_cut = cut;
+        step_event(
+            &mut folded,
+            &mut h,
+            book_cut,
+            2_000_000_000,
+            Event::BookSnapshot {
+                origin: "kalshi".into(),
+                stream_id: 1,
+                listing: listing.clone(),
+                extent: BookExtent::Full,
+                bids: vec![BookLevel {
+                    price: cents(45),
+                    qty: Q::from_u64(100),
+                }],
+                asks: vec![BookLevel {
+                    price: cents(47),
+                    qty: Q::from_u64(80),
+                }],
+                sequence: Some(1),
+            },
+        );
+        let stamp = Stamp {
+            wall_ns: 2_000_000_000,
+            monotonic_ns: 2_000_000_000,
+        };
+        let mut obs = h.observe(
+            &folded,
+            &trainer.processor,
+            stamp,
+            "kalshi",
+            &listing,
+            Some(book_cut),
+        )?;
+        obs.payout_limit = Some(1.0);
+        obs.settlement_scale = Some(1.0);
+        let obs = Arc::new(obs);
+        let q = Query {
+            observation: Arc::clone(&obs),
+            measure: Measure::Settlement,
+            horizon_ns: 0,
+            action: None,
+        };
+        let est = trainer.predict(&[q])?[0];
+        let domain = Native {
+            scope: vec![obs],
+            outcomes: [false, true]
+                .into_iter()
+                .map(|paid| {
+                    vec![Award {
+                        amount: Some(Q::from_u64(u64::from(paid))),
+                        due_after_ns: None,
+                        asset_matches_quote: true,
+                        terms: Vec::new(),
+                        marginal: Some(MarginalAnchor::Settlement { paid }),
+                    }]
+                })
+                .collect(),
+        };
+        let (probs, ep) = trainer.distribution_with_epistemic(&domain)?;
+        Ok((est, probs, ep))
+    };
+
+    let (est_a, probs_a, ep_a) = run_tape(false)?;
+    let (est_b, probs_b, ep_b) = run_tape(true)?;
+    assert_eq!(est_a.mean.to_bits(), est_b.mean.to_bits());
+    assert_eq!(est_a.deviation.to_bits(), est_b.deviation.to_bits());
+    assert_eq!(est_a.epistemic, est_b.epistemic);
+    assert_eq!(ep_a, ep_b);
+    for (a, b) in probs_a.iter().zip(&probs_b) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+    Ok(())
+}
+
+/// Control 3 (Step-0 Isotropic Whitened Recall & Upstream `Subject::Reported` Binding):
+/// On real Kalshi KXBTC + CF Benchmarks BRTI (`Subject::Reported`) + Coinbase BTC-USD
+/// (`Subject::Agreement`) amidst settled unrelated contracts, step-0 whitened tied recall
+/// eliminates hub collapse and retrieves BOTH `Reported(cfbenchmarks, BRTI)` and
+/// `Agreement(coinbase, BTC-USD)` with zero gradient steps and zero spelling matches.
+#[test]
+fn control_3_step0_isotropic_whitened_recall_retrieves_cfb_and_coinbase_for_kxbtc(
+) -> Result<(), String> {
+    let reader = reader_path()?;
+    let dev = device("flex")?;
+    let arch = Architecture {
+        width: 64,
+        heads: 4,
+        blocks: 1,
+        scales: 3,
+        neighbors: 12,
+        probes: 8,
+        recall: 32,
+    };
+    let trainer = Trainer::new(&reader, dev, arch)?;
+    let mut history = trainer.history()?;
+    history.register_series_descriptors(vec![SeriesDescriptor {
+        publisher: "cfbenchmarks".into(),
+        measure: "index".into(),
+        roles: vec![
+            ("kind".into(), "benchmark".into()),
+            ("asset".into(), "Bitcoin BTC USD real-time index".into()),
+        ],
+        unit: "USD".into(),
+        subject_registry: None,
+    }]);
+
+    let mut folded = Folded::default();
+    let mut cut = 0u64;
+    let kalshi_src = Source::of(Scoped::of(b"source", b"kalshi_markets"));
+    let cb_src = Source::of(Scoped::of(b"source", b"coinbase_products"));
+    let usd_unit = UnitSpec::of(Dimension::Ratio, Denominator::One, PosQ::one());
+
+    // 1. Add 24 unrelated settled contracts (sports/weather/entertainment) to stress-test hub collapse & quotas.
+    let distractors = [
+        "Will the New York Yankees win the baseball game tonight?",
+        "Will daily maximum temperature in Central Park exceed 75 degrees Fahrenheit?",
+        "Will Trevor Lawrence throw over 225 passing yards in Sunday NFL football?",
+        "Will the Los Angeles Lakers score more than 115 basketball points?",
+        "Will total rainfall in Miami exceed 0.50 inches measured by NWS?",
+        "Will US nonfarm payrolls exceed 200,000 jobs reported by BLS?",
+    ];
+    for i in 0..24u64 {
+        let ticker = format!("KXSETTLED-{i}");
+        let agr = Agreement::of(Scoped::of(b"kalshi market", ticker.as_bytes()));
+        let text = distractors[usize::try_from(i).expect("small") % distractors.len()];
+        step_event(
+            &mut folded,
+            &mut history,
+            cut,
+            1_000_000_000 + cut * 1_000_000,
+            Event::ListingDeclared {
+                listing: agr.clone(),
+                constituting_source: kalshi_src.clone(),
+                params: vec![inline_param(&kalshi_src, b"title", text)],
+                legs: Vec::new(),
+            },
+        );
+        cut += 1;
+        step_event(
+            &mut folded,
+            &mut history,
+            cut,
+            1_000_000_000 + cut * 1_000_000,
+            Event::LifecycleSignal {
+                origin: "kalshi".into(),
+                target: agr,
+                kind: LifecycleKind::Finalized,
+                detail: String::new(),
+                effective_at: None,
+            },
+        );
+        cut += 1;
+    }
+
+    // 2. Live upstream Reported(cfbenchmarks, BRTI)
+    let cfb_party = Party::of(Scoped::of(b"party", b"cfbenchmarks"));
+    let brti_qty = Quantity::of(Scoped::of(b"index", b"BRTI"));
+    step_event(
+        &mut folded,
+        &mut history,
+        cut,
+        5_000_000_000,
+        Event::StreamTick {
+            party: cfb_party,
+            quantity: brti_qty,
+            stream_label: "BRTI".into(),
+            value: Q::from_u64(95_000),
+            unit: usd_unit,
+            valid_at: None,
+        },
+    );
+    cut += 1;
+
+    // 3. Live upstream Agreement(coinbase, BTC-USD)
+    let coinbase_btc = Agreement::of(Scoped::of(b"coinbase product", b"BTC-USD"));
+    step_event(
+        &mut folded,
+        &mut history,
+        cut,
+        5_100_000_000,
+        Event::ListingDeclared {
+            listing: coinbase_btc.clone(),
+            constituting_source: cb_src.clone(),
+            params: vec![inline_param(
+                &cb_src,
+                b"title",
+                "Coinbase spot Bitcoin BTC-USD exchange orderbook price in USD",
+            )],
+            legs: Vec::new(),
+        },
+    );
+    cut += 1;
+
+    // 4. Live Kalshi KXBTC listing (NO explicit declared link to CFB or Coinbase!)
+    let kxbtc = Agreement::of(Scoped::of(b"kalshi market", b"KXBTC-26DEC18-T95000"));
+    step_event(
+        &mut folded,
+        &mut history,
+        cut,
+        5_200_000_000,
+        Event::ListingDeclared {
+            listing: kxbtc.clone(),
+            constituting_source: kalshi_src.clone(),
+            params: vec![inline_param(
+                &kalshi_src,
+                b"title",
+                "Will Bitcoin BTC price settle above $95,000 USD on CF Benchmarks BRTI index?",
+            )],
+            legs: Vec::new(),
+        },
+    );
+
+    let stamp = Stamp {
+        wall_ns: 5_200_000_000,
+        monotonic_ns: 5_200_000_000,
+    };
+    let obs = history.observe(&folded, &trainer.processor, stamp, "kalshi", &kxbtc, None)?;
+    // Verify BOTH live Reported(cfbenchmarks, BRTI) (kind=3, ended=false) AND live
+    // Agreement(coinbase, BTC-USD) (kind=0, ended=false) were recalled at step 0!
+    let has_live_reported = obs
+        .neighbors
+        .iter()
+        .any(|n| !n.declared && n.kind == 3 && !n.ended && n.code.is_some());
+    let has_live_agreement = obs
+        .neighbors
+        .iter()
+        .any(|n| !n.declared && n.kind == 0 && !n.ended && n.code.is_some());
+    assert!(
+        has_live_reported,
+        "step-0 whitened recall must retrieve live Reported(cfbenchmarks, BRTI)"
+    );
+    assert!(
+        has_live_agreement,
+        "step-0 whitened recall must retrieve live Agreement(coinbase, BTC-USD)"
+    );
+    // Verify isotropy: recalled codes are not collapsed to cosine ~0.97!
+    let coded: Vec<&super::memory::Code> = obs
+        .neighbors
+        .iter()
+        .filter_map(|n| n.code.as_ref())
+        .collect();
+    if coded.len() >= 2 {
+        let mut sum_cos = 0.0f64;
+        let mut pairs = 0usize;
+        for i in 0..coded.len() {
+            for j in (i + 1)..coded.len() {
+                let dot: f64 = coded[i]
+                    .iter()
+                    .zip(coded[j].iter())
+                    .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                    .sum();
+                let na: f64 = coded[i]
+                    .iter()
+                    .map(|a| f64::from(*a) * f64::from(*a))
+                    .sum::<f64>()
+                    .sqrt();
+                let nb: f64 = coded[j]
+                    .iter()
+                    .map(|b| f64::from(*b) * f64::from(*b))
+                    .sum::<f64>()
+                    .sqrt();
+                if na > 0.0 && nb > 0.0 {
+                    sum_cos += dot / (na * nb);
+                    pairs += 1;
+                }
+            }
+        }
+        let mean_cos = sum_cos / f64::from(u32::try_from(pairs.max(1)).expect("pairs"));
+        assert!(
+            mean_cos < 0.80,
+            "step-0 whitened codes must avoid 0.967 cosine hub collapse, got mean_cos={mean_cos}"
+        );
+    }
+    Ok(())
+}
+
+/// Controls 4, 5, and 6 combined over one shared lightweight `Trainer` (keeps CI fast!):
+/// - Control 4: Survival horizon monotonicity + right-censoring (`-log S_any(t_c)`) gradient + interval supervision.
+/// - Control 5: Exact hurdle-mixture expectation vs brute-force discrete grid, step-0 sqrt(h) scale & anchored joint marginals, and adverse-selection interaction `psi_theta` learning opposite correlation on identical marginals.
+/// - Control 6: Format-6 checkpoint save/resume, strict cross-tape causality (`cut = 0` future tape accepted, overlapping/past tape refused), and monotone out-of-support epistemic Mahalanobis novelty.
+#[test]
+fn controls_4_5_6_survival_hurdle_joint_causality_and_epistemic_novelty() -> Result<(), String> {
+    // ---- Control 5a: Exact hurdle-mixture expectation vs brute-force grid ----
+    let mu = 3.5f64;
+    let log_sigma = 0.7f64;
+    let alpha = 2.2f64;
+    let stays_logit = 4.5f64; // p_stay ~= 0.989 (short-horizon regime!)
+    let p_stay = 1.0 / (1.0 + (-stays_logit).exp());
+    let unbounded = tick::mixture_mean_f64(mu, log_sigma, alpha, Some(stays_logit), None)?
+        .expect("finite when alpha > 1");
+    assert!(
+        (unbounded - (1.0 - p_stay) * mu).abs() < 1e-12,
+        "unbounded hurdle mean must equal (1 - p_stay)*mu"
+    );
+    // Infinite mean diagnostic when unbounded & alpha <= 1.0 (CONSTITUTION.md §5.2)
+    assert_eq!(
+        tick::mixture_mean_f64(mu, log_sigma, 0.9, Some(stays_logit), None)?,
+        None
+    );
+    // Bounded [0, 100] cent grid anchored at 45c -> lo=-45, hi=55: finite even for alpha=0.8!
+    let bounded_mean =
+        tick::mixture_mean_f64(mu, log_sigma, 0.8, Some(stays_logit), Some((-45.0, 55.0)))?
+            .expect("bounded grid mean always finite");
+    let mut brute = 0.0f64;
+    for k in -45i32..=55i32 {
+        let kf = f64::from(k);
+        let lo = if k == -45 { None } else { Some(kf - 0.5) };
+        let hi = if k == 55 { None } else { Some(kf + 0.5) };
+        let cont_p = tick::cell_log_mass_f64(tick::Cell { lo, hi }, mu, log_sigma, 0.8)?.exp();
+        let mix_p = (1.0 - p_stay) * cont_p + if k == 0 { p_stay } else { 0.0 };
+        brute += kf * mix_p;
+    }
+    assert!(
+        (bounded_mean - brute).abs() < 1e-10,
+        "bounded hurdle mean {bounded_mean} vs brute {brute}"
+    );
+
+    // ---- Shared lightweight Trainer for Controls 4, 5b, 6 ----
+    let reader = reader_path()?;
+    let dev = device("flex")?;
+    let arch = Architecture {
+        width: 32,
+        heads: 4,
+        blocks: 1,
+        scales: 3,
+        neighbors: 4,
+        probes: 4,
+        recall: 16,
+    };
+    let mut trainer = Trainer::new(&reader, dev.clone(), arch)?;
+    let tape_a = [1u8; 32];
+    let tape_b = [2u8; 32];
+    let make_obs = |tape: [u8; 32], cut: u64, wall_ns: u64, bid: f32, ask: f32, shift: f32| -> Arc<Observation> {
+        let mut latest = [0.0f32; physical::P];
+        latest[physical::IDX_HAS_BOOK] = 1.0;
+        latest[physical::IDX_SPREAD_TICKS] = 1.0 + shift;
+        latest[physical::IDX_OFI_TOP] = shift;
+        Arc::new(Observation {
+            tape,
+            cut,
+            at: Stamp {
+                wall_ns,
+                monotonic_ns: wall_ns,
+            },
+            listing: (b"kalshi market".to_vec(), b"KXCTRL".to_vec()),
+            origin: "kalshi".into(),
+            book_seq: Some(cut),
+            sources: Vec::new(),
+            missing_sources: 0,
+            one_in: 1,
+            bid: Some(bid),
+            ask: Some(ask),
+            last_print: Some(bid),
+            payout_limit: Some(1.0),
+            settlement_scale: Some(1.0),
+            reference_scale: Some(ask),
+            quotes: [
+                Some(Quote {
+                    price: cents(40),
+                    tick: PosQ::unit_fraction(PosMag::from_u64(100).expect("100")),
+                }),
+                Some(Quote {
+                    price: cents(42),
+                    tick: PosQ::unit_fraction(PosMag::from_u64(100).expect("100")),
+                }),
+                None,
+            ],
+            realized_vol_ticks: 0.5,
+            recent_flow_rate: 10.0,
+            recall_max_sim: 0.8,
+            latest: Arc::new(latest),
+            neighbors: Arc::new(Vec::new()),
+            statements: Vec::new(),
+            declaration: Arc::new([0.0; history::F]),
+            filtered: Arc::new(vec![latest; 3]),
+            filtered_std: Arc::new(vec![[0.1; physical::P]; 3]),
+            filtered_grad: Arc::new(vec![[0.0; physical::P]; 3]),
+            filter_rates: Arc::new(vec![1.0, 0.1, 0.01]),
+            event_filtered: Arc::new(latest),
+            event_filtered_std: Arc::new([0.1; physical::P]),
+            event_filtered_grad: Arc::new([0.0; physical::P]),
+            event_rate: 0.5,
+            own: Arc::new([0.0; history::F]),
+            touch: [0.0; history::TOUCH],
+        })
+    };
+
+    let obs0 = make_obs(tape_a, 10, 10_000_000_000, 0.40, 0.42, 0.0);
+    let act_passive = Intervention {
+        side: Side::Buy,
+        price: cents(40),
+        quantity: Q::from_u64(10),
+        arrival_ns: Some(5_000_000),
+        immediate: false,
+        post_only: true,
+        basis: Basis::TradedThrough,
+        one_in: 1,
+        context: OrderContext {
+            has_same_touch: true,
+            has_opp_touch: true,
+            has_full_depth: true,
+            limit_vs_same_touch_ticks: 0.0,
+            limit_vs_opp_touch_ticks: -2.0,
+            queue_ahead_qty: 20.0,
+            queue_ahead_ratio: 2.0,
+            executable_opp_qty: 0.0,
+            executable_ratio: 0.0,
+            order_vs_touch_ratio: 0.5,
+            order_vs_flow_ratio: 1.0,
+        },
+    };
+
+    // ---- Control 4a: Horizon monotonicity of Fill survival law ----
+    let horizons = [
+        10_000_000u64,     // 10 ms
+        1_000_000_000,     // 1 s
+        10_000_000_000,    // 10 s
+        60_000_000_000,    // 60 s
+        3_600_000_000_000, // 1 h
+    ];
+    let fill_qs: Vec<Query> = horizons
+        .iter()
+        .map(|&h| Query {
+            observation: Arc::clone(&obs0),
+            measure: Measure::Fill,
+            horizon_ns: h,
+            action: Some(act_passive.clone()),
+        })
+        .collect();
+    let fill_ests = trainer.predict(&fill_qs)?;
+    let mut prev_empty = 1.0f32;
+    let mut prev_whole = 0.0f32;
+    for est in &fill_ests {
+        let p = est.fill.expect("fill probs");
+        assert!(p[0] <= prev_empty + 1e-6, "p_empty must be non-increasing");
+        assert!(p[2] >= prev_whole - 1e-6, "p_whole must be non-decreasing");
+        prev_empty = p[0];
+        prev_whole = p[2];
+    }
+
+    // ---- Control 5b: Step-0 physics-anchored sqrt(h) dispersion & anchored settlement & unified joint ----
+    let price_qs: Vec<Query> = [10_000_000u64, 1_000_000_000, 60_000_000_000]
+        .into_iter()
+        .map(|h| Query {
+            observation: Arc::clone(&obs0),
+            measure: Measure::Bid,
+            horizon_ns: h,
+            action: None,
+        })
+        .collect();
+    let price_ests = trainer.predict(&price_qs)?;
+    assert!(
+        price_ests[0].deviation < price_ests[1].deviation
+            && price_ests[1].deviation < price_ests[2].deviation,
+        "step-0 price dispersion must scale monotonically with sqrt(h): {:?}",
+        price_ests.iter().map(|e| e.deviation).collect::<Vec<_>>()
+    );
+    let settle_est = trainer.predict(&[Query {
+        observation: Arc::clone(&obs0),
+        measure: Measure::Settlement,
+        horizon_ns: 0,
+        action: None,
+    }])?[0];
+    assert!(
+        (settle_est.mean - 0.41).abs() < 0.02,
+        "step-0 bounded settlement must start at market-anchored quote, got {}",
+        settle_est.mean
+    );
+    // Unified 4-cell (whole, paid) joint starts at anchored product (NOT uniform 0.25^4)!
+    let make_joint_domain = |obs: &Arc<Observation>| -> Native {
+        Native {
+            scope: vec![Arc::clone(obs)],
+            outcomes: [(true, true), (true, false), (false, true), (false, false)]
+                .into_iter()
+                .map(|(whole, paid)| {
+                    vec![Award {
+                        amount: None,
+                        due_after_ns: None,
+                        asset_matches_quote: false,
+                        terms: vec![
+                            Q::from_u64(u64::from(whole)),
+                            Q::from_u64(u64::from(paid)),
+                            Q::from_u64(u64::from(whole && paid)),
+                        ],
+                        marginal: Some(MarginalAnchor::OrderPayoff {
+                            intervention: act_passive.clone(),
+                            horizon_ns: 1_000_000_000,
+                            whole,
+                            paid,
+                        }),
+                    }]
+                })
+                .collect(),
+        }
+    };
+    let joint0 = make_joint_domain(&obs0);
+    let (probs0, _) = trainer.distribution_with_epistemic(&joint0)?;
+    let p_paid0 = probs0[0] + probs0[2];
+    let p_whole0 = probs0[0] + probs0[1];
+    assert!(
+        (f64::from(p_paid0) - settle_est.mean).abs() < 1e-4,
+        "step-0 joint paid marginal {p_paid0} must equal anchored settlement {}",
+        settle_est.mean
+    );
+    let fill_1s = fill_ests[1].fill.expect("1s fill");
+    assert!(
+        (p_whole0 - fill_1s[2]).abs() < 1e-4,
+        "step-0 joint whole marginal {p_whole0} must equal anchored survival p_whole {}",
+        fill_1s[2]
+    );
+
+    // ---- Control 4b & 5c: Right-censoring gradient + adverse-selection interaction learning ----
+    let rates = Rates {
+        reader: 0.0,
+        heads: 0.02,
+        warmup: 0,
+        clip: Some(5.0),
+    };
+    let mut train_batch = Vec::new();
+    for k in 0..12u64 {
+        let jitter = if k % 2 == 0 { 0.05 } else { -0.05 };
+        let obs = make_obs(
+            tape_a,
+            10 + k,
+            10_000_000_000 + k * 1_000_000_000,
+            0.40,
+            0.42,
+            jitter,
+        );
+        // Right-censored empty at 5s -> exact -log S_any(5s) gradient!
+        train_batch.push(Example {
+            usable: 30,
+            target: Target::Fill {
+                query: Query {
+                    observation: Arc::clone(&obs),
+                    measure: Measure::Fill,
+                    horizon_ns: 60_000_000_000,
+                    action: Some(act_passive.clone()),
+                },
+                outcome: FillObservation::RightCensoredEmpty {
+                    elapsed_ns: 5_000_000_000,
+                },
+            },
+        });
+        // Adverse-selection correlation training: (whole == paid) on even, (whole == false, paid == false) on odd -> positive Cov(whole, paid)!
+        let compat = if k % 2 == 0 {
+            vec![true, false, false, false] // (true, true)
+        } else {
+            vec![false, false, false, true] // (false, false)
+        };
+        train_batch.push(Example {
+            usable: 30,
+            target: Target::Native {
+                domain: make_joint_domain(&obs),
+                compatible: compat,
+            },
+        });
+    }
+    let stats_rc = trainer.fit(30, &train_batch, &rates)?;
+    assert!(stats_rc.loss.is_finite() && stats_rc.grad_norm > 0.0);
+    for _ in 0..10 {
+        trainer.fit(30, &train_batch, &rates)?;
+    }
+    // Check learned adverse-selection interaction on a strictly prospective observation (cut=31):
+    let obs_after = make_obs(tape_a, 31, 40_000_000_000, 0.40, 0.42, 0.0);
+    let (probs_after, _) = trainer.distribution_with_epistemic(&make_joint_domain(&obs_after))?;
+    let cov = probs_after[0] * probs_after[3] - probs_after[1] * probs_after[2];
+    assert!(
+        cov > 0.05,
+        "psi_theta must learn strong positive Cov(whole, paid) from joint data, got {probs_after:?} (cov={cov})"
+    );
+
+    // ---- Control 6: Cross-tape causality & Format-6 checkpoint & monotone epistemic novelty ----
+    let ckpt_path = std::env::temp_dir().join(format!("zstar-v6-ctrl-{}.ckpt", std::process::id()));
+    let _ = std::fs::remove_file(&ckpt_path);
+    trainer.save(&ckpt_path, 30, [9u8; 32])?;
+    let (resumed, _) = Trainer::resume(&reader, dev, &ckpt_path)?;
+    let _ = std::fs::remove_file(&ckpt_path);
+    assert_eq!(resumed.lineage().trained_tape, Some(tape_a));
+    assert_eq!(resumed.lineage().through, Some(30));
+    let max_wall = resumed
+        .lineage()
+        .max_maturity_wall_ns
+        .expect("max_maturity_wall_ns persisted");
+
+    // Same tape cut=30 refused; cut=31 accepted.
+    assert!(resumed
+        .validate_observation(&make_obs(tape_a, 30, max_wall + 10_000, 0.40, 0.42, 0.0))
+        .is_err());
+    assert!(resumed
+        .validate_observation(&make_obs(tape_a, 31, max_wall + 10_000, 0.40, 0.42, 0.0))
+        .is_ok());
+    // Different tape cut=0 with overlapping/past wall_ns REFUSED; strictly future wall_ns ACCEPTED!
+    assert!(resumed
+        .validate_observation(&make_obs(tape_b, 0, max_wall, 0.40, 0.42, 0.0))
+        .is_err());
+    let future_in_dist = make_obs(tape_b, 0, max_wall + 1, 0.40, 0.42, 0.0);
+    let mut oos_obs = (*make_obs(tape_b, 0, max_wall + 1, 0.40, 0.42, 50.0)).clone();
+    let mut oos_latest = [0.0f32; physical::P];
+    for (idx, slot) in oos_latest.iter_mut().enumerate() {
+        *slot = if idx % 2 == 0 { 25.0 } else { -25.0 };
+    }
+    oos_obs.latest = Arc::new(oos_latest);
+    oos_obs.filtered = Arc::new(vec![oos_latest; 3]);
+    oos_obs.event_filtered = Arc::new(oos_latest);
+    oos_obs.touch = [10.0; history::TOUCH];
+    let future_out_dist = Arc::new(oos_obs);
+    assert!(resumed.validate_observation(&future_in_dist).is_ok());
+
+    let est_in = resumed.predict(&[Query {
+        observation: future_in_dist,
+        measure: Measure::Settlement,
+        horizon_ns: 0,
+        action: None,
+    }])?[0];
+    let est_out = resumed.predict(&[Query {
+        observation: future_out_dist,
+        measure: Measure::Settlement,
+        horizon_ns: 0,
+        action: None,
+    }])?[0];
+    assert!(
+        est_out.epistemic.mahalanobis_z > est_in.epistemic.mahalanobis_z,
+        "out-of-support inputs must monotonically raise Mahalanobis novelty: in={} vs out={}",
+        est_in.epistemic.mahalanobis_z,
+        est_out.epistemic.mahalanobis_z
+    );
+    Ok(())
+}

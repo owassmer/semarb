@@ -409,12 +409,31 @@ fn a_run_without_system_one_writes_the_panels_labels_alike() -> Result<(), Box<d
                         query.observation.cut,
                         value.to_bits()
                     )),
-                    Target::Fill { query, filled } => labels.push(format!(
-                        "{} at {} usable {usable}: filled {}",
-                        super::score::label(query),
-                        query.observation.cut,
-                        filled.compare(&exact::num::Q::zero()) == exact::num::Cmp::Greater
-                    )),
+                    Target::Fill { query, outcome } => {
+                        let summary = match outcome {
+                            latent::world::FillObservation::Observed { filled } => format!(
+                                "filled {}",
+                                filled.compare(&exact::num::Q::zero()) == exact::num::Cmp::Greater
+                            ),
+                            latent::world::FillObservation::RightCensoredEmpty { elapsed_ns } => {
+                                format!("rc_empty {elapsed_ns}")
+                            }
+                            latent::world::FillObservation::RightCensoredPartial {
+                                elapsed_ns,
+                                ..
+                            } => format!("rc_partial {elapsed_ns}"),
+                            latent::world::FillObservation::Interval {
+                                lo_ns,
+                                hi_ns,
+                                whole,
+                            } => format!("interval {lo_ns}..{hi_ns} {whole}"),
+                        };
+                        labels.push(format!(
+                            "{} at {} usable {usable}: {summary}",
+                            super::score::label(query),
+                            query.observation.cut,
+                        ));
+                    }
                     Target::Reading(_) | Target::Native { .. } => taught += 1,
                     Target::Decision(_) => return Err("a decision this recording does not hold".into()),
                 }

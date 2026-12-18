@@ -2,15 +2,33 @@
 //! label can therefore train the *current* reader without seeing a later book,
 //! source revision or balance. The temporal filter is indexed by subject, not
 //! by the order of unrelated events in a batch.
+//!
+//! Pillar 1 & Pillar 2:
+//! - Every tracked subject maintains orthogonal persistent physical channels (`Physical`, `P = 71`)
+//!   with exact `f64` reference anchors (`Anchor64`) and dual-clock filtering (6 learned
+//!   continuous-time RTRL exponential filters with 1st + 2nd moments PLUS a learned event-index
+//!   RTRL filter so `dt == 0` bursts are never dropped).
+//! - `Subject::Reported` is queued and coded into semantic recall from declared `SeriesDescriptor`
+//!   metadata + linked `subject_of` agreement statements (zero closed venue lists, zero spelling
+//!   matches).
+//! - Each `Neighbor` carries its full `Physical` state, multi-scale innovations, realized
+//!   volatility, signed OFI/TFI, exact signed age, lifecycle flag, `leg_sign ∈ {-1, 0, +1}`, and
+//!   whitened text code.
+
+use super::memory::{Code, Recall};
+use super::network::Coder;
+use super::physical::{
+    self, Anchor64, DualFilterStep, DualFilters, NeighborDynamics, Physical, P,
+};
 use crate::{
     encode,
     number::{count_of, float_of, float_of_usize, integer, rational, since, NUMBER},
     Subject,
 };
 use exact::{
-    name::{Agreement, Scoped, Source},
-    num::{Mag, Q},
-    schema::{BookLevel, Digest, ParamValue, SourceVersion},
+    name::{Agreement, Quantity, Scoped, Source},
+    num::{Mag, Sign, Q},
+    schema::{BookLevel, Digest, Param, ParamValue, SourceVersion},
 };
 use reading::{
     archive::Prior,
@@ -18,14 +36,12 @@ use reading::{
     processor::Processor,
     source_text::{Fault, PassageText, SourceText},
 };
-use super::memory::{Code, Recall};
-use super::network::Coder;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use view::{scoped_key, Key, Stamp, Transition, View};
+use view::{scoped_key, Event, Key, Stamp, Transition, View};
 
 pub fn value(q: &Q) -> Result<f32, String> {
     let [zero, negative, log] = rational(q);
@@ -38,9 +54,11 @@ pub fn value(q: &Q) -> Result<f32, String> {
     }
     Ok(if negative == 1. { -v } else { v })
 }
+
 const CHANNELS: usize = encode::SETS; // bid, offer, terms, legs. Source bytes go through the Reader.
 pub(super) const F: usize = encode::KINDS + encode::WIDTH + CHANNELS * (1 + encode::MEMBER);
 pub(super) type Features = [f32; F];
+
 fn vector(row: encode::Encoded) -> Features {
     let mut x = [0.; F];
     x[row.kind.index()] = 1.;
@@ -80,11 +98,23 @@ fn vector(row: encode::Encoded) -> Features {
     x
 }
 
-/// What the history computes with that the model learns: the filters' decay rates and the recall
-/// maps (`NEIGHBORHOOD.md`). Both come from one checkpoint's weights, together.
+/// Declarative metadata for a published reported series (populated from `codec::message::series_meanings()`
+/// at the `desk` boundary without introducing any crate edge from `latent` to `codec`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeriesDescriptor {
+    pub publisher: String,
+    pub measure: String,
+    pub roles: Vec<(String, String)>,
+    pub unit: String,
+    pub subject_registry: Option<String>,
+}
+
+/// What the history computes with that the model learns: the continuous-time filter decay rates,
+/// the event-index filter decay rate, the recall maps, and the whitened text coder.
 #[derive(Clone)]
 pub struct Learned {
     pub rates: Vec<f32>,
+    pub event_rate: f32,
     pub recall: Recall,
     /// Codes the statements of each newly tracked subject, before any recall reads it.
     pub coder: Arc<Coder>,
@@ -96,24 +126,34 @@ struct Track {
     /// [`Subject::kind`] of the subject tracked.
     kind: usize,
     wall: u64,
-    latest: Features,
-    mean: Features,
-    variance: Features,
+    latest: Physical,
+    anchor: Anchor64,
     samples: u64,
-    filtered: Vec<Features>,
-    filtered_grad: Vec<Features>,
+    filtered: Vec<Physical>,
+    filtered_sq: Vec<Physical>,
+    filtered_grad: Vec<Physical>,
+    event_filtered: Physical,
+    event_filtered_sq: Physical,
+    event_filtered_grad: Physical,
 }
+
 type BlobLoader = Box<dyn Fn(&[u8; 32]) -> Result<Vec<u8>, String> + Send>;
+
 #[derive(Default)]
 pub struct History {
     loader: Option<BlobLoader>,
     prior: Option<Arc<Prior>>,
+    /// Identity digest of the recording tape being folded (for Pillar 6 cross-tape causality).
+    tape: [u8; 32],
     rates: Vec<f32>,
+    event_rate: f32,
     stamp: Option<Stamp>,
     next: u64,
     /// Each tracked subject's row, by its key.
     rows: BTreeMap<Vec<u8>, usize>,
     tracks: Vec<Track>,
+    /// Observable desk intervention features (`Subject::Intervention`) kept isolated from public tracks.
+    intervention_latest: BTreeMap<Vec<u8>, Features>,
     memory: super::memory::Memory,
     /// Whether recall is also ranked exhaustively, at every observation whose ordinal is a power
     /// of two, and how many observations there have been.
@@ -122,23 +162,23 @@ pub struct History {
     /// Subjects coded since the history began, and the time coding them took.
     coded: u64,
     coding_ns: u128,
-    /// Every citation the tape makes that locates no passage in the document it cites, by the key
-    /// its passage would have: what is read of that document is its whole text.
+    /// Every citation the tape makes that locates no passage in the document it cites.
     unlocated: BTreeSet<[u8; 32]>,
     /// Legs of combinations the history read whose instrument the view did not hold then.
     unstated_legs: u64,
     coder: Option<Arc<Coder>>,
-    /// Subjects first tracked since the last coding, with their rows, in that order, whose
-    /// statements the tape may state: listings and governing sources.
+    /// Newly tracked subjects awaiting text coding: listings, governing sources, and reported series.
     uncoded: Vec<(Subject, usize)>,
     last_scale: BTreeMap<Key, f32>,
     reported_by_quantity: BTreeMap<Key, BTreeSet<Vec<u8>>>,
-    /// Every text's tokens this run has read, by the text's key: a passage stated inline, a
-    /// document whole, or a passage cited from one. Tokens are a function of the text, so a text a
-    /// run meets again (a leg every combination of it states, a document every row of its venue
-    /// cites) is tokenized once, and a document is not read again to cut a passage already cut.
+    /// Verbatim stream labels seen on `Event::StreamTick` keyed by subject key.
+    stream_labels: BTreeMap<Vec<u8>, String>,
+    /// Declarative series metadata keyed by `(publisher, measure)`.
+    series_descriptors: BTreeMap<(String, String), SeriesDescriptor>,
+    /// Every text's tokens this run has read, by the text's key.
     sources: BTreeMap<[u8; 32], Arc<Vec<u32>>>,
 }
+
 #[derive(Clone)]
 pub struct Text {
     pub version: SourceVersion,
@@ -147,8 +187,11 @@ pub struct Text {
     pub key: [u8; 32],
     pub tokens: Arc<Vec<u32>>,
 }
+
 #[derive(Clone)]
 pub struct Observation {
+    /// Identity digest of the tape this observation came from (Pillar 6 cross-tape causality).
+    pub tape: [u8; 32],
     pub cut: u64,
     pub at: Stamp,
     pub listing: Key,
@@ -156,35 +199,43 @@ pub struct Observation {
     pub book_seq: Option<u64>,
     pub sources: Vec<Text>,
     pub missing_sources: usize,
-    /// The chance this observation was drawn with, one in this many: 1 where every change is
-    /// observed, the sample's stated chance where observations are drawn (`HORIZONS.md`).
+    /// The chance this observation was drawn with, one in this many (`HORIZONS.md`).
     pub one_in: u64,
     pub bid: Option<f32>,
     pub ask: Option<f32>,
     pub last_print: Option<f32>,
     /// Public complement award cap from `reading::outcome::Compiler`, never an observed grade.
     pub payout_limit: Option<f32>,
-    /// Public premium/contract award scale from `reading::outcome::Compiler`, never a spelling match.
+    /// Public premium/contract award scale from `reading::outcome::Compiler`.
     pub settlement_scale: Option<f32>,
     /// Last positive wire quote or print observed for this listing before or at this cut.
     pub reference_scale: Option<f32>,
-    /// The quotes a read of a price is stated from, exactly, each with the venue's step there:
-    /// the bid, the ask and the last print, where they stand (`HORIZONS.md`, section 3). The
-    /// replay states them; the history does not price.
+    /// The quotes a read of a price is stated from, exactly, each with the venue's step there.
     pub quotes: [Option<super::Quote>; 3],
-    pub(super) latest: Arc<Features>,
-    /// Every subject bearing on this observation, each its own token (`NEIGHBORHOOD.md`).
+    /// Realized 1-second tick standard deviation for physics-anchored horizon scale (Pillar 5).
+    pub realized_vol_ticks: f32,
+    /// Rolling trade+depletion flow rate (units / second) for physical queue-depletion anchor (Pillar 3/4/5).
+    pub recent_flow_rate: f32,
+    /// Maximum recall similarity score across recalled neighbors (Pillar 6 epistemic signal).
+    pub recall_max_sim: f32,
+    pub(super) latest: Arc<Physical>,
+    /// Every subject bearing on this observation, each its own rich token (`NEIGHBORHOOD.md`, Pillar 1).
     pub(super) neighbors: Arc<Vec<Neighbor>>,
     /// The listing's own statements (its declared texts), which code the row's recall query.
     pub(super) statements: Vec<Text>,
     pub(super) declaration: Arc<Features>,
-    pub(super) variance: Arc<Features>,
-    pub(super) filtered: Arc<Vec<Features>>,
-    pub(super) filtered_grad: Arc<Vec<Features>>,
+    pub(super) filtered: Arc<Vec<Physical>>,
+    pub(super) filtered_std: Arc<Vec<Physical>>,
+    pub(super) filtered_grad: Arc<Vec<Physical>>,
     pub(super) filter_rates: Arc<Vec<f32>>,
+    pub(super) event_filtered: Arc<Physical>,
+    pub(super) event_filtered_std: Arc<Physical>,
+    pub(super) event_filtered_grad: Arc<Physical>,
+    pub(super) event_rate: f32,
     pub(super) own: Arc<Features>,
     pub(super) touch: [f32; TOUCH],
 }
+
 /// How many subjects' statements go to the reader in one coding pass.
 // classified(measured_machine): subjects coded per reader forward
 const CODING_BATCH: usize = 256;
@@ -194,20 +245,33 @@ const CODING_BATCH: usize = 256;
 pub(super) struct Neighbor {
     /// [`Subject::kind`]: the network embeds it and projects the features through its own map.
     pub(super) kind: usize,
-    /// Its text code, when the tape states text about it.
+    /// Its whitened text code, when the tape states text about it.
     pub(super) code: Option<Code>,
     /// Whether the listing's own declaration links it, or recall found it.
     pub(super) declared: bool,
-    pub(super) latest: Features,
-    /// How long before the observation the subject last moved, by the recording's wall stamps, as a
-    /// signed interval of nanoseconds ([`integer`]). The history advances in cut order, so a
-    /// neighbour's state never comes from after the observation; a receipt's stamp need not rise
-    /// with its cut, though, so the interval is negative where the tape stamps the neighbour's last
-    /// move after the observation.
+    /// Whether this neighbor subject has reached a closed/settled/finalized world state.
+    pub(super) ended: bool,
+    /// Combination leg sign (`+1` long, `-1` short, `0` non-leg / neutral).
+    pub(super) leg_sign: i8,
+    pub(super) latest: Physical,
+    /// Fast/medium/slow innovations, realized volatility, and filtered OFI/TFI flow channels.
+    pub(super) dynamics: NeighborDynamics,
+    /// Signed age in nanoseconds (`integer`).
     pub(super) age: [f32; NUMBER],
+    /// `asinh(signed_age_s)` for elapsed-time cross-attention bias.
+    pub(super) age_log_s: f32,
+    /// `1.0` when the tape stamped the neighbor after the observation's wall clock, else `0.0`.
+    pub(super) age_is_neg: f32,
 }
+
 // classified(measured_machine): fixed book-touch feature vector width (36 slots in History::observe)
 pub(super) const TOUCH: usize = 36;
+
+// classified(wire_fact): nanoseconds in one 24-hour UTC day
+const DAY_NS: u64 = 86_400_000_000_000;
+// classified(wire_fact): nanoseconds per second
+const NS_TO_S: f64 = 1e-9;
+
 impl Observation {
     /// Positive quotation/award scale of this observation strictly from compiled settlement
     /// terms or observed wire quotes/prints, never a fabricated constant or name spelling.
@@ -229,13 +293,14 @@ impl Observation {
             .or_else(|| self.reference_scale.filter(|s| s.is_finite() && *s > 0.))
     }
 }
+
 /// The tokens of a passage a declaration states inline (`ParamValue::Inline`), as the history
-/// reads it. A sweep that keeps readings ahead of a pass (`zstar-state texts`) tokenizes the
-/// declarations' passages here too, so what it keeps is what the pass looks for.
+/// reads it.
 pub fn inline_tokens(bytes: &[u8], processor: &Processor) -> Result<Vec<u32>, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "inline passage is not UTF-8")?;
     processor.raw_ids(text)
 }
+
 fn level(out: &mut [f32], side: Option<&BookLevel>) -> Result<Option<f32>, String> {
     let Some(v) = side else { return Ok(None) };
     out[0] = 1.;
@@ -243,23 +308,53 @@ fn level(out: &mut [f32], side: Option<&BookLevel>) -> Result<Option<f32>, Strin
     out[4..7].copy_from_slice(&rational(&v.qty));
     Ok(Some(value(&v.price)?))
 }
+
 impl History {
     pub fn with_learned(learned: Learned) -> Result<Self, String> {
         let mut history = Self::default();
         history.set_learned(learned)?;
         Ok(history)
     }
-    /// A history with filter rates and no recall: for the filter's own controls, which need no model.
+
+    /// A history with filter rates and no recall: for filter and physical-channel controls.
     #[cfg(test)]
-    pub(super) fn with_rates(rates: Vec<f32>) -> Result<Self, String> {
-        Self::check_rates(&rates)?;
+    pub(super) fn with_rates(rates: Vec<f32>, event_rate: f32) -> Result<Self, String> {
+        Self::check_rates(&rates, event_rate)?;
         Ok(Self {
             rates,
+            event_rate,
             ..Self::default()
         })
     }
-    /// The blob read this history reads stored bodies through, as a retained document's reader
-    /// takes it.
+
+    /// Bind this history to the identity digest of the recording tape being folded (Pillar 6).
+    pub fn set_tape(&mut self, tape: [u8; 32]) {
+        self.tape = tape;
+    }
+
+    /// Register declarative series metadata (from `codec::message::series_meanings()`) so
+    /// `Subject::Reported` streams are coded semantically with zero spelling matches.
+    pub fn register_series_descriptors(&mut self, descriptors: impl IntoIterator<Item = SeriesDescriptor>) {
+        for desc in descriptors {
+            self.series_descriptors
+                .insert((desc.publisher.clone(), desc.measure.clone()), desc);
+        }
+    }
+
+    /// Recent trade+depletion flow rate (units / second) tracked for `listing`.
+    pub fn recent_flow_rate(&self, listing: &Agreement) -> f32 {
+        match self.track(&Subject::Agreement(listing.clone()).key()) {
+            Some(t) => t.anchor.recent_flow_rate(),
+            None => 0.0,
+        }
+    }
+
+    /// Exact `f64` tick step currently resolved for `listing`, if known.
+    pub fn tick_step_f64(&self, listing: &Agreement) -> Option<f64> {
+        self.track(&Subject::Agreement(listing.clone()).key())
+            .and_then(|t| t.anchor.tick_step)
+    }
+
     fn blob_read(&self) -> Option<view::BlobRead<'_>> {
         match &self.loader {
             Some(load) => Some(load.as_ref()),
@@ -280,45 +375,58 @@ impl History {
         history.set_learned(learned)?;
         Ok(history)
     }
-    fn check_rates(rates: &[f32]) -> Result<(), String> {
-        if rates.is_empty() || rates.iter().any(|r| !r.is_finite() || *r <= 0.0) {
+
+    fn check_rates(rates: &[f32], event_rate: f32) -> Result<(), String> {
+        if rates.is_empty()
+            || rates.iter().any(|r| !r.is_finite() || *r <= 0.0)
+            || !event_rate.is_finite()
+            || event_rate <= 0.0
+        {
             return Err("invalid learned filter decay rates".into());
         }
         Ok(())
     }
-    /// Take what the model has learned that the history computes with, after every optimizer step
-    /// and at every start: the positive continuous-time decay rates (in s^-1) from its `log_rates`,
-    /// its recall maps and its coder. The memory indexes content, so new maps rekey nothing.
+
+    /// Take what the model has learned that the history computes with.
     pub fn set_learned(&mut self, learned: Learned) -> Result<(), String> {
         let Learned {
             rates,
+            event_rate,
             recall,
             coder,
         } = learned;
         if !self.rates.is_empty() && rates.len() != self.rates.len() {
             return Err("filter scale count changed".into());
         }
-        Self::check_rates(&rates)?;
+        Self::check_rates(&rates, event_rate)?;
         self.rates = rates;
+        self.event_rate = event_rate;
         self.coder = Some(coder);
         self.memory.set_maps(recall);
         Ok(())
     }
+
     pub fn next(&self) -> u64 {
         self.next
     }
+
     pub fn reset(&mut self, next: u64) -> Result<(), String> {
         let loader = self.loader.take();
         let prior = self.prior.take();
+        let tape = self.tape;
         let rates = std::mem::take(&mut self.rates);
+        let event_rate = self.event_rate;
         let mut memory = std::mem::take(&mut self.memory);
         memory.clear();
         let coder = self.coder.take();
+        let series_descriptors = std::mem::take(&mut self.series_descriptors);
         *self = Self {
             next,
             loader,
             prior,
+            tape,
             rates,
+            event_rate,
             memory,
             audit: self.audit,
             observations: self.observations,
@@ -327,20 +435,20 @@ impl History {
             unlocated: std::mem::take(&mut self.unlocated),
             unstated_legs: self.unstated_legs,
             coder,
+            series_descriptors,
             ..Self::default()
         };
         Ok(())
     }
+
     fn track(&self, key: &[u8]) -> Option<&Track> {
         self.rows.get(key).map(|&row| &self.tracks[row])
     }
-    /// Also rank every placed subject exhaustively at observations 1, 2, 4, 8, … and count in the
-    /// census how many of that ranking's subjects recall returned: about 20 audits in a million
-    /// observations, each a scan of every subject. For replay; serving never stalls on one.
+
     pub fn audit_recall(&mut self) {
         self.audit = true;
     }
-    /// What recall has cost, and how near the exhaustive ranking it came where audited.
+
     pub fn recall_census(&self) -> super::memory::RecallCensus {
         let mut census = self.memory.census();
         census.unlocated_citations = self.unlocated.len();
@@ -352,14 +460,18 @@ impl History {
         }
         census
     }
+
     /// Code every subject first tracked since the last coding, from its own statements, before any
-    /// recall reads the memory. Subjects the tape states no text about keep no code.
-    fn code_uncoded(&mut self, view: &View, processor: &Processor, only: Option<&[usize]>) -> Result<(), String> {
+    /// recall reads the memory.
+    fn code_uncoded(
+        &mut self,
+        view: &View,
+        processor: &Processor,
+        only: Option<&[usize]>,
+    ) -> Result<(), String> {
         if self.uncoded.is_empty() {
             return Ok(());
         }
-        // A code is computed when something first reads it: every subject where recall reads the
-        // memory, else only the rows named (a row's declared links).
         let (uncoded, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.uncoded)
             .into_iter()
             .partition(|(_, row)| only.is_none_or(|rows| rows.contains(row)));
@@ -387,17 +499,21 @@ impl History {
         self.coding_ns += started.elapsed().as_nanos();
         Ok(())
     }
-    /// What the tape states about `subject` in text: the inline passages of an agreement's resolved
-    /// terms, a listing's or not; a governing
-    /// source's passages that the venue terms cite from its active version at this cut, read as
-    /// rows read a cited passage, or its whole text where no declaration cites it.
-    fn statements(&mut self, view: &View, subject: &Subject, processor: &Processor) -> Result<Vec<Text>, String> {
+
+    /// What the tape states about `subject` in text:
+    /// - `Agreement`: inline passages of resolved terms (or legs' statements for combinations).
+    /// - `Source`: cited passages from the active version (or whole doc if uncited).
+    /// - `Reported`: declarative text built from `SeriesDescriptor` (`publisher`, `measure`,
+    ///   declared `role` pairs, `unit`, linked `subject_of` agreement statements, and verbatim
+    ///   published series symbol) — 100% data-driven, zero closed lists or spelling matches.
+    fn statements(
+        &mut self,
+        view: &View,
+        subject: &Subject,
+        processor: &Processor,
+    ) -> Result<Vec<Text>, String> {
         match subject {
             Subject::Agreement(agreement) => {
-                // A listing the venue states as a combination of others says what its legs say:
-                // its own texts render them (a Kalshi combination's title is each leg's side and
-                // title), so it is read through its legs' own statements and makes no reading of
-                // its own. A leg the view does not hold yet says nothing, and is counted.
                 if let Some(listing) = view.listing(agreement) {
                     if !listing.legs.is_empty() {
                         let mut texts = Vec::new();
@@ -414,7 +530,11 @@ impl History {
                         return Ok(texts);
                     }
                 }
-                Ok(self.own_statements(view, agreement, processor)?.into_iter().flatten().collect())
+                Ok(self
+                    .own_statements(view, agreement, processor)?
+                    .into_iter()
+                    .flatten()
+                    .collect())
             }
             Subject::Source(source) => {
                 let Some(record) = view
@@ -427,7 +547,10 @@ impl History {
                 let bytes: Arc<[u8]> = if let Some(body) = &record.body {
                     Arc::from(body.bytes(self.blob_read())?.as_ref())
                 } else if record.body_stored {
-                    let load = self.loader.as_ref().ok_or("stored source requires blob reader")?;
+                    let load = self
+                        .loader
+                        .as_ref()
+                        .ok_or("stored source requires blob reader")?;
                     let digest = record
                         .version
                         .digest
@@ -448,12 +571,52 @@ impl History {
                     .collect();
                 self.governing(&cited, &doc, processor)
             }
-            Subject::Intervention(_) | Subject::Reported { .. } | Subject::Desk => Ok(Vec::new()),
+            Subject::Reported { party, quantity } => {
+                let publisher = String::from_utf8_lossy(party.id().code()).into_owned();
+                let measure = String::from_utf8_lossy(quantity.id().registry()).into_owned();
+                let series = String::from_utf8_lossy(quantity.id().code()).into_owned();
+                let key = subject.key();
+                let stream_label = self.stream_labels.get(&key).cloned();
+                let desc = self
+                    .series_descriptors
+                    .get(&(publisher.clone(), measure.clone()))
+                    .cloned();
+                let mut parts = vec![
+                    format!("publisher: {publisher}"),
+                    format!("measure: {measure}"),
+                    format!("series: {series}"),
+                ];
+                if let Some(label) = stream_label {
+                    if !label.is_empty() && label != series {
+                        parts.push(format!("label: {label}"));
+                    }
+                }
+                let mut texts = Vec::new();
+                if let Some(desc) = desc {
+                    if !desc.unit.is_empty() {
+                        parts.push(format!("unit: {}", desc.unit));
+                    }
+                    for (role_k, role_v) in &desc.roles {
+                        parts.push(format!("{role_k}: {role_v}"));
+                    }
+                    if let Some(reg) = &desc.subject_registry {
+                        let linked = Agreement::of(Scoped::of(reg.as_bytes(), quantity.id().code()));
+                        if let Some(linked_texts) = self.own_statements(view, &linked, processor)? {
+                            texts.extend(linked_texts);
+                        }
+                    }
+                }
+                let summary = parts.join("; ");
+                let source = Source::of(Scoped::of(b"reported", party.id().code()));
+                texts.push(self.inline(&source, summary.as_bytes(), processor)?);
+                texts.sort_by_key(|t| t.key);
+                texts.dedup_by(|a, b| a.key == b.key);
+                Ok(texts)
+            }
+            Subject::Intervention(_) | Subject::Desk => Ok(Vec::new()),
         }
     }
-    /// What is read of a governing document, by rows and by codes alike: the passages `citations`
-    /// name in its version that the tape locates in it, or its whole text where it locates none. A
-    /// row passes its own listing's citations; a source's code passes every venue term's.
+
     fn governing(
         &mut self,
         citations: &[view::TermCitation],
@@ -473,9 +636,7 @@ impl History {
         texts.dedup_by(|a, b| a.key == b.key);
         Ok(texts)
     }
-    /// An agreement's own inline passages, from its resolved terms: a listing's, or those of an
-    /// agreement that is not a listing (a series, an event, a collection), resolved the same way.
-    /// None where the view holds no such agreement.
+
     fn own_statements(
         &mut self,
         view: &View,
@@ -497,8 +658,13 @@ impl History {
         }
         Ok(Some(texts))
     }
-    /// A passage a writer states in a message itself, tokenized once per distinct text.
-    fn inline(&mut self, source: &Source, bytes: &[u8], processor: &Processor) -> Result<Text, String> {
+
+    fn inline(
+        &mut self,
+        source: &Source,
+        bytes: &[u8],
+        processor: &Processor,
+    ) -> Result<Text, String> {
         let key: [u8; 32] = Sha256::digest(bytes).into();
         let version = SourceVersion {
             source: source.clone(),
@@ -519,9 +685,9 @@ impl History {
             tokens,
         })
     }
+
     pub fn advance(&mut self, folded: &view::Folded, transition: &Transition) -> Result<(), String> {
         let view = &folded.view;
-        use burn::tensor::ElementConversion;
         if self.rates.is_empty() {
             return Err("history missing learned filter rates".into());
         }
@@ -540,73 +706,128 @@ impl History {
                         .entry(scoped_key(quantity.id()))
                         .or_default()
                         .insert(key.clone());
-                }
-                let row = self.rows.get(&key).copied();
-                let old = row.map(|r| &self.tracks[r]);
-                let dt = old.map(|prev| since(&now, &Mag::from_u64(prev.wall)));
-                let encoded = encode::event(event, &subject, stamp, dt.as_ref(), folded)
-                    .map_err(|e| format!("event layout {} overflow", e.kind.index()))?
-                    .ok_or("private event has no predictive coordinates")?;
-                let latest = vector(encoded);
-                // Continuous-time exponential filters parameterized by the model's learned
-                // decay rates, paired with exact closed-form RTRL sensitivities ds_k/dlambda_k
-                // so the optimizer learns the timescales directly from the recording.
-                let mut filtered = vec![latest; scales];
-                let mut filtered_grad = vec![[0.; F]; scales];
-                let mut mean = latest;
-                let mut variance = [0.; F];
-                let mut samples = 1;
-                if let Some(prev) = old {
-                    samples += prev.samples;
-                    let dt_s = if stamp.wall_ns > prev.wall {
-                        f64::from(float_of(stamp.wall_ns - prev.wall)) * 1e-9
-                    } else {
-                        0.0
-                    };
-                    let n = float_of(samples);
-                    for i in 0..F {
-                        let x = latest[i];
-                        let change = x - prev.mean[i];
-                        mean[i] = prev.mean[i] + change / n;
-                        variance[i] =
-                            prev.variance[i] + (change * (x - mean[i]) - prev.variance[i]) / n;
-                    }
-                    for k in 0..scales {
-                        let lam = f64::from(self.rates[k]);
-                        let d = (-lam * dt_s).exp();
-                        let d_f32 = d.elem::<f32>();
-                        let om_d = (1.0 - d).elem::<f32>();
-                        let dt_d = (dt_s * d).elem::<f32>();
-                        let p_val = &prev.filtered[k];
-                        let p_grad = &prev.filtered_grad[k];
-                        let out_val = &mut filtered[k];
-                        let out_grad = &mut filtered_grad[k];
-                        for i in 0..F {
-                            let diff = latest[i] - p_val[i];
-                            out_val[i] = p_val[i] + om_d * diff;
-                            out_grad[i] = d_f32 * p_grad[i] + dt_d * diff;
+                    if let Event::StreamTick { stream_label, .. } = event {
+                        if !stream_label.is_empty() {
+                            self.stream_labels
+                                .entry(key.clone())
+                                .or_insert_with(|| stream_label.clone());
                         }
                     }
                 }
+                let row = self.rows.get(&key).copied();
+                let old_wall = row.map(|r| self.tracks[r].wall);
+                if matches!(subject, Subject::Intervention(_)) {
+                    let dt = old_wall.map(|w| since(&now, &Mag::from_u64(w)));
+                    let encoded = encode::event(event, &subject, stamp, dt.as_ref(), folded)
+                        .map_err(|e| format!("event layout {} overflow", e.kind.index()))?
+                        .ok_or("private event has no predictive coordinates")?;
+                    self.intervention_latest.insert(key.clone(), vector(encoded));
+                }
+
+                let (
+                    mut latest,
+                    mut anchor,
+                    mut filtered,
+                    mut filtered_sq,
+                    mut filtered_grad,
+                    mut event_filtered,
+                    mut event_filtered_sq,
+                    mut event_filtered_grad,
+                    samples,
+                    dt_s,
+                    first_sample,
+                ) = match row {
+                    Some(r) => {
+                        let prev = &self.tracks[r];
+                        let dt_s = if stamp.wall_ns > prev.wall {
+                            f64::from(float_of(stamp.wall_ns - prev.wall)) * NS_TO_S
+                        } else {
+                            0.0
+                        };
+                        (
+                            prev.latest,
+                            prev.anchor.clone(),
+                            prev.filtered.clone(),
+                            prev.filtered_sq.clone(),
+                            prev.filtered_grad.clone(),
+                            prev.event_filtered,
+                            prev.event_filtered_sq,
+                            prev.event_filtered_grad,
+                            prev.samples + 1,
+                            dt_s,
+                            false,
+                        )
+                    }
+                    None => (
+                        [0.0; P],
+                        Anchor64::default(),
+                        vec![[0.0; P]; scales],
+                        vec![[0.0; P]; scales],
+                        vec![[0.0; P]; scales],
+                        [0.0; P],
+                        [0.0; P],
+                        [0.0; P],
+                        1,
+                        0.0,
+                        true,
+                    ),
+                };
+
+                let (mask, impulses) =
+                    physical::apply_event(event, &subject, stamp, folded, &mut latest, &mut anchor);
+                physical::step_dual_filters(
+                    DualFilterStep {
+                        latest: &latest,
+                        impulses: &impulses,
+                        mask,
+                        dt_s,
+                        rates: &self.rates,
+                        event_rate: self.event_rate,
+                        first_sample,
+                    },
+                    DualFilters {
+                        filtered: &mut filtered,
+                        filtered_sq: &mut filtered_sq,
+                        filtered_grad: &mut filtered_grad,
+                        event_filtered: &mut event_filtered,
+                        event_filtered_sq: &mut event_filtered_sq,
+                        event_filtered_grad: &mut event_filtered_grad,
+                    },
+                );
+
+                let ended = anchor.ended;
                 let track = Track {
                     kind: subject.kind(),
                     wall: stamp.wall_ns,
                     latest,
-                    mean,
-                    variance,
+                    anchor,
                     samples,
                     filtered,
+                    filtered_sq,
                     filtered_grad,
+                    event_filtered,
+                    event_filtered_sq,
+                    event_filtered_grad,
                 };
                 match row {
                     Some(row) => {
                         self.memory.moved(row, &self.tracks[row].latest, &latest)?;
                         self.tracks[row] = track;
+                        if ended {
+                            self.memory
+                                .set_ended(row, true, &self.tracks[row].latest)?;
+                        }
                     }
                     None => {
                         let row = self.tracks.len();
                         self.memory.track(row, subject.kind())?;
-                        if matches!(subject, Subject::Agreement(_) | Subject::Source(_)) {
+                        if ended {
+                            self.memory.set_ended(row, true, &latest)?;
+                        }
+                        if matches!(
+                            subject,
+                            Subject::Agreement(_) | Subject::Source(_) | Subject::Reported { .. }
+                        ) {
                             self.uncoded.push((subject.clone(), row));
                         }
                         self.rows.insert(key, row);
@@ -619,6 +840,7 @@ impl History {
         self.stamp = Some(stamp);
         Ok(())
     }
+
     fn text(&mut self, doc: &Document, processor: &Processor) -> Result<Text, String> {
         let version = doc.version().clone();
         let key: [u8; 32] = version
@@ -646,11 +868,7 @@ impl History {
             tokens,
         })
     }
-    /// Read only the exact verbatim span `[from..through]` established by a
-    /// `TermCitation` (e.g. a two-sentence clause inside a 500 KB OpenAPI spec),
-    /// preserving full fidelity without feeding unrelated specification boilerplate.
-    /// None when the citation locates no passage in `doc`: the tape then states no passage of it,
-    /// and the citation is counted in `unlocated`.
+
     fn cited_text(
         &mut self,
         doc: &Document,
@@ -665,7 +883,6 @@ impl History {
         h.update([0]);
         h.update(citation.through.as_bytes());
         let key: [u8; 32] = h.finalize().into();
-        // A citation the document was read once and did not locate says nothing, as it did then.
         if self.unlocated.contains(&key) {
             return Ok(None);
         }
@@ -688,7 +905,9 @@ impl History {
                 | Fault::Pdf(_)
                 | Fault::Workbook(_)
                 | Fault::Span(
-                    DocumentError::Digest | DocumentError::Version | DocumentError::CompetingVersion,
+                    DocumentError::Digest
+                    | DocumentError::Version
+                    | DocumentError::CompetingVersion,
                 )),
             ) => return Err(fault.to_string()),
         };
@@ -702,7 +921,9 @@ impl History {
                 }
             };
             match p {
-                PassageText::Verbatim(v) => Ok((1, small(v.span.start())?..small(v.span.stop())?)),
+                PassageText::Verbatim(v) => {
+                    Ok((1, small(v.span.start())?..small(v.span.stop())?))
+                }
                 PassageText::Pdf { page, bytes, .. } | PassageText::Cell { page, bytes, .. } => {
                     Ok((*page, bytes.clone()))
                 }
@@ -736,6 +957,7 @@ impl History {
             tokens,
         }))
     }
+
     pub fn observe(
         &mut self,
         folded: &view::Folded,
@@ -763,33 +985,43 @@ impl History {
         let mut ask = None;
         let listing_key = scoped_key(listing.id());
         if let Some(seq) = book_seq {
-            let depth = |ladder: &view::Ladder| -> Q { ladder.iter().fold(Q::zero(), |sum, l| sum.add(&l.qty)) };
-            let (best_bid, best_ask, bid_count, ask_count, bid_total_q, ask_total_q, when, is_full) =
-                if let Some(b) = folded.market.book(origin, listing).filter(|b| b.cut == seq) {
-                    (
-                        b.bids.first(),
-                        b.asks.first(),
-                        b.bids.len(),
-                        b.asks.len(),
-                        depth(&b.bids),
-                        depth(&b.asks),
-                        b.updated_at,
-                        true,
-                    )
-                } else if let Some(t) = folded.market.top(origin, listing).filter(|t| t.cut == seq) {
-                    (
-                        t.bids.first(),
-                        t.asks.first(),
-                        t.bids.len(),
-                        t.asks.len(),
-                        depth(&t.bids),
-                        depth(&t.asks),
-                        t.updated_at,
-                        false,
-                    )
-                } else {
-                    return Err("foreign book version".into());
-                };
+            let depth = |ladder: &view::Ladder| -> Q {
+                ladder.iter().fold(Q::zero(), |sum, l| sum.add(&l.qty))
+            };
+            let (
+                best_bid,
+                best_ask,
+                bid_count,
+                ask_count,
+                bid_total_q,
+                ask_total_q,
+                when,
+                is_full,
+            ) = if let Some(b) = folded.market.book(origin, listing).filter(|b| b.cut == seq) {
+                (
+                    b.bids.first(),
+                    b.asks.first(),
+                    b.bids.len(),
+                    b.asks.len(),
+                    depth(&b.bids),
+                    depth(&b.asks),
+                    b.updated_at,
+                    true,
+                )
+            } else if let Some(t) = folded.market.top(origin, listing).filter(|t| t.cut == seq) {
+                (
+                    t.bids.first(),
+                    t.asks.first(),
+                    t.bids.len(),
+                    t.asks.len(),
+                    depth(&t.bids),
+                    depth(&t.asks),
+                    t.updated_at,
+                    false,
+                )
+            } else {
+                return Err("foreign book version".into());
+            };
             bid = level(&mut touch[..7], best_bid.as_ref())?;
             ask = level(&mut touch[7..14], best_ask.as_ref())?;
             touch[14] = 1.;
@@ -810,7 +1042,6 @@ impl History {
             }
             if let (Some(b), Some(a)) = (bid, ask) {
                 touch[34] = 1.;
-                // The spread on the quote's own scale, the larger side.
                 let widest = b.abs().max(a.abs());
                 if widest > 0. {
                     touch[35] = (a - b) / widest;
@@ -826,60 +1057,120 @@ impl History {
             }
         }
         let scales = self.rates.len();
-        let mut latest = [0.; F];
-        let mut variance = [0.; F];
-        let mut filtered = vec![[0.; F]; scales];
-        let mut filtered_grad = vec![[0.; F]; scales];
+        let mut latest = [0.0; P];
+        let mut filtered = vec![[0.0; P]; scales];
+        let mut filtered_std = vec![[0.0; P]; scales];
+        let mut filtered_grad = vec![[0.0; P]; scales];
+        let mut event_filtered = [0.0; P];
+        let mut event_filtered_std = [0.0; P];
+        let mut event_filtered_grad = [0.0; P];
+        let mut realized_vol_ticks = 0.0f32;
+        let mut recent_flow_rate = 0.0f32;
         if let Some(t) = self.track(&Subject::Agreement(listing.clone()).key()) {
             latest = t.latest;
-            variance = t.variance;
+            physical::update_ex_ante_tte(at.wall_ns, &mut latest, &t.anchor);
             filtered = t.filtered.clone();
+            filtered_std = t
+                .filtered
+                .iter()
+                .zip(&t.filtered_sq)
+                .map(|(m, m2)| physical::scale_std(m, m2))
+                .collect();
             filtered_grad = t.filtered_grad.clone();
+            event_filtered = t.event_filtered;
+            event_filtered_std = physical::scale_std(&t.event_filtered, &t.event_filtered_sq);
+            event_filtered_grad = t.event_filtered_grad;
+            realized_vol_ticks = t.anchor.realized_vol_ticks_1s();
+            recent_flow_rate = t.anchor.recent_flow_rate();
         }
-        let mut declared: Vec<Vec<u8>> = Vec::new();
+        let mut declared: BTreeMap<Vec<u8>, i8> = BTreeMap::new();
         let mut declaration = [0.; F];
-        let own = match self.track(&Subject::Intervention(listing.clone()).key()) {
-            Some(t) => t.latest,
+        let own = match self
+            .intervention_latest
+            .get(&Subject::Intervention(listing.clone()).key())
+        {
+            Some(v) => *v,
             None => [0.; F],
         };
         let mut sources = Vec::new();
         let mut missing_sources = 0;
         if let Some(book) = Rulebook::listing(view, listing) {
-            let mut related = Vec::new();
-            related.push(Subject::Source(book.listing.constituting_source.clone()).key());
+            let record_link = |map: &mut BTreeMap<Vec<u8>, i8>, key: Vec<u8>, sign: i8| {
+                match map.get_mut(&key) {
+                    Some(prev) => {
+                        if *prev == 0 {
+                            *prev = sign;
+                        } else if sign != 0 && *prev != sign {
+                            *prev = 0;
+                        }
+                    }
+                    None => {
+                        map.insert(key, sign);
+                    }
+                }
+            };
+            record_link(
+                &mut declared,
+                Subject::Source(book.listing.constituting_source.clone()).key(),
+                0,
+            );
             for leg in &book.listing.legs {
-                related.push(Subject::Agreement(Agreement::of(leg.instrument.id().clone())).key());
+                let s = match leg.sign {
+                    Sign::Pos => 1i8,
+                    Sign::Neg => -1i8,
+                };
+                record_link(
+                    &mut declared,
+                    Subject::Agreement(Agreement::of(leg.instrument.id().clone())).key(),
+                    s,
+                );
             }
             for p in &book.listing.params {
                 if let ParamValue::Agreement { agreement } = &p.value {
-                    related.push(Subject::Agreement(agreement.clone()).key());
+                    record_link(&mut declared, Subject::Agreement(agreement.clone()).key(), 0);
                 }
                 if let ParamValue::Legs { items } = &p.value {
                     for leg in items {
-                        related.push(
+                        let s = match leg.sign {
+                            Sign::Pos => 1i8,
+                            Sign::Neg => -1i8,
+                        };
+                        record_link(
+                            &mut declared,
                             Subject::Agreement(Agreement::of(leg.instrument.id().clone())).key(),
+                            s,
                         );
                     }
                 }
                 if let ParamValue::Source { source } = &p.value {
-                    related.push(Subject::Source(source.clone()).key());
+                    record_link(&mut declared, Subject::Source(source.clone()).key(), 0);
                 }
                 if let ParamValue::Quantity { quantity } = &p.value {
                     if let Some(reporters) =
                         self.reported_by_quantity.get(&scoped_key(quantity.id()))
                     {
                         for rep in reporters {
-                            related.push(rep.clone());
+                            record_link(&mut declared, rep.clone(), 0);
                         }
                     }
                 }
             }
-            related.sort();
-            related.dedup();
-            declared = related;
+            // Strip mutable close_time when can_close_early == Some(true) so hindsight close
+            // instants never leak into declaration features (Pillar 1 / Dec 11 leak catch).
+            let close_qty = Quantity::of(Scoped::of(b"term", b"close time"));
+            let ex_ante_params: Vec<Param> = if book.listing.can_close_early() == Some(true) {
+                book.listing
+                    .params
+                    .iter()
+                    .filter(|p| p.quantity != close_qty)
+                    .cloned()
+                    .collect()
+            } else {
+                book.listing.params.clone()
+            };
             declaration = vector(
                 encode::declaration(
-                    &book.listing.params,
+                    &ex_ante_params,
                     &book.listing.legs,
                     &Subject::Agreement(listing.clone()),
                     None,
@@ -890,8 +1181,6 @@ impl History {
             let corpus = Corpus::default();
             let closure = book.close(&corpus);
             missing_sources = closure.disputed.len();
-            // Pre-tape archived documents are consulted ONLY when no on-tape lineage exists
-            // for that source and the listing's own cited venue terms name that exact digest.
             let citations = match view.public_spec(&book.listing) {
                 Ok(Some((term, _))) => term.provenance.as_slice(),
                 Ok(None) | Err(_) => &[],
@@ -936,7 +1225,6 @@ impl History {
                             continue;
                         }
                     }
-                    // Never fall back to Prior when an on-tape lineage exists.
                     missing_sources += 1;
                     continue;
                 }
@@ -958,15 +1246,12 @@ impl History {
         touch[20] = count_of(sources.len());
         touch[21] = count_of(missing_sources);
         let phase =
-            float_of(at.wall_ns % 86_400_000_000_000) / 86_400_000_000_000. * std::f32::consts::TAU;
+            float_of(at.wall_ns % DAY_NS) / float_of(DAY_NS) * std::f32::consts::TAU;
         touch[22] = phase.sin();
         touch[23] = phase.cos();
         let reference_scale = self.last_scale.get(&listing_key).copied();
-        // The listing's declared links, each its own token, then what recall finds among every
-        // tracked subject; never the listing itself or the desk's own orders on it.
         let own_subject = Subject::Agreement(listing.clone());
         let statements = self.statements(view, &own_subject, processor)?;
-        // A subject the history has no track of has no state to attend to.
         let own_rows: Vec<usize> = [
             own_subject.key(),
             Subject::Intervention(listing.clone()).key(),
@@ -974,16 +1259,17 @@ impl History {
         .iter()
         .filter_map(|key| self.rows.get(key).copied())
         .collect();
-        let declared_rows: Vec<usize> = declared
+        let declared_entries: Vec<(usize, i8)> = declared
             .iter()
-            .filter_map(|key| self.rows.get(key).copied())
-            .filter(|row| !own_rows.contains(row))
+            .filter_map(|(key, &sign)| self.rows.get(key).copied().map(|row| (row, sign)))
+            .filter(|(row, _)| !own_rows.contains(row))
             .collect();
+        let declared_rows: Vec<usize> = declared_entries.iter().map(|(r, _)| *r).collect();
         let exclude: Vec<usize> = declared_rows.iter().chain(&own_rows).copied().collect();
         self.code_uncoded(view, processor, Some(&declared_rows))?;
         self.observations += 1;
         let audit = self.audit && self.observations.is_power_of_two();
-        let recalled = {
+        let (recalled, recall_max_sim) = {
             let own_code = self
                 .rows
                 .get(&own_subject.key())
@@ -998,25 +1284,38 @@ impl History {
                 audit,
             )?
         };
-        let observed = Mag::from_u64(at.wall_ns);
-        let neighbor = |row: usize, declared: bool| -> Neighbor {
+        let neighbor = |row: usize, declared: bool, leg_sign: i8| -> Neighbor {
             let t = &self.tracks[row];
+            let (age, age_log_s, age_is_neg) = physical::signed_age_log_s(at.wall_ns, t.wall);
+            let dynamics = physical::neighbor_dynamics(
+                &t.latest,
+                &t.filtered,
+                &t.filtered_sq,
+                &t.event_filtered,
+                &t.event_filtered_sq,
+            );
             Neighbor {
                 kind: t.kind,
                 code: self.memory.code(row).copied(),
                 declared,
+                ended: t.anchor.ended,
+                leg_sign,
                 latest: t.latest,
-                age: integer(&since(&observed, &Mag::from_u64(t.wall))),
+                dynamics,
+                age,
+                age_log_s,
+                age_is_neg,
             }
         };
         let mut neighbors: Vec<Neighbor> = Vec::new();
-        for &row in &declared_rows {
-            neighbors.push(neighbor(row, true));
+        for &(row, sign) in &declared_entries {
+            neighbors.push(neighbor(row, true, sign));
         }
         for row in recalled {
-            neighbors.push(neighbor(row, false));
+            neighbors.push(neighbor(row, false, 0));
         }
         Ok(Observation {
+            tape: self.tape,
             cut,
             at,
             origin: origin.to_owned(),
@@ -1032,18 +1331,26 @@ impl History {
             settlement_scale: None,
             reference_scale,
             quotes: [None, None, None],
+            realized_vol_ticks,
+            recent_flow_rate,
+            recall_max_sim,
             latest: Arc::new(latest),
             neighbors: Arc::new(neighbors),
             statements,
             declaration: Arc::new(declaration),
-            variance: Arc::new(variance),
             filtered: Arc::new(filtered),
+            filtered_std: Arc::new(filtered_std),
             filtered_grad: Arc::new(filtered_grad),
             filter_rates: Arc::new(self.rates.clone()),
+            event_filtered: Arc::new(event_filtered),
+            event_filtered_std: Arc::new(event_filtered_std),
+            event_filtered_grad: Arc::new(event_filtered_grad),
+            event_rate: self.event_rate,
             own: Arc::new(own),
             touch,
         })
     }
+
     /// Record an observed positive print price as a wire quotation scale for this listing.
     pub fn record_print_scale(&mut self, listing: &Agreement, price: f32) {
         let mag = price.abs();
@@ -1056,17 +1363,11 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use exact::name::Scoped;
-    use exact::num::Q;
+    use exact::name::{Party, Scoped};
+    use exact::num::{PosMag, Q};
+    use exact::schema::{BookExtent, Side};
     use view::{Event, Op};
 
-    /// A listing the venue states as a combination of others is read through its legs: its
-    /// statements are its legs' own passages, each once, and its own rendering of them is not
-    /// among them, so coding it makes no reading of its own. A leg the view does not hold yet says
-    /// nothing and is counted, and a listing that states no legs reads its own passages as before.
-    /// The combination is tape 2002Z's KXMVECROSSCATEGORY-S2026XYKP266ZGE2VBXYP-HUO3MTL5N as Kalshi
-    /// stated it: five legs held long, a title and subtitle that render them, and Kalshi's shared
-    /// disclaimer.
     #[test]
     fn a_combination_is_read_through_its_legs() -> Result<(), Box<dyn std::error::Error>> {
         use exact::name::{Asset, Quantity};
@@ -1085,13 +1386,31 @@ mod tests {
             },
         };
         let legs = [
-            ("KXNFLPASSYDSPROT-26DEC14PITJAC-JACTLAWRENCE16-225", "Trevor Lawrence: 225+"),
-            ("KXNFLRECYDSPROT-26DEC14PITJAC-JACBTHOMAS7-50", "Brian Thomas Jr.: 50+"),
-            ("KXNFLRECYDSPROT-26DEC14PITJAC-JACJCAMERON19-30", "Josh Cameron: 30+"),
-            ("KXNFLRECYDSPROT-26DEC14PITJAC-JACJMEYERS3-50", "Jakobi Meyers: 50+"),
-            ("KXNFLRECYDSPROT-26DEC14PITJAC-PITDMETCALF4-30", "DK Metcalf: 30+"),
+            (
+                "KXNFLPASSYDSPROT-26DEC14PITJAC-JACTLAWRENCE16-225",
+                "Trevor Lawrence: 225+",
+            ),
+            (
+                "KXNFLRECYDSPROT-26DEC14PITJAC-JACBTHOMAS7-50",
+                "Brian Thomas Jr.: 50+",
+            ),
+            (
+                "KXNFLRECYDSPROT-26DEC14PITJAC-JACJCAMERON19-30",
+                "Josh Cameron: 30+",
+            ),
+            (
+                "KXNFLRECYDSPROT-26DEC14PITJAC-JACJMEYERS3-50",
+                "Jakobi Meyers: 50+",
+            ),
+            (
+                "KXNFLRECYDSPROT-26DEC14PITJAC-PITDMETCALF4-30",
+                "DK Metcalf: 30+",
+            ),
         ];
-        let rendering: Vec<String> = legs.iter().map(|(_, title)| format!("yes {title}")).collect();
+        let rendering: Vec<String> = legs
+            .iter()
+            .map(|(_, title)| format!("yes {title}"))
+            .collect();
         let rendering = rendering.join(",");
         let combination = market("KXMVECROSSCATEGORY-S2026XYKP266ZGE2VBXYP-HUO3MTL5N");
         let stamp = |cut: u64| Stamp {
@@ -1099,7 +1418,6 @@ mod tests {
             monotonic_ns: cut,
         };
         let mut folded = view::Folded::default();
-        // Four of the five legs are declared, each with its own subtitle and the disclaimer.
         for (cut, (ticker, title)) in (1u64..).zip(legs.iter().take(4)) {
             folded.apply(
                 cut,
@@ -1107,7 +1425,10 @@ mod tests {
                 &Event::ListingDeclared {
                     listing: market(ticker),
                     constituting_source: source(),
-                    params: vec![inline(b"yes_sub_title", title), inline(b"rules_secondary", DISCLAIMER)],
+                    params: vec![
+                        inline(b"yes_sub_title", title),
+                        inline(b"rules_secondary", DISCLAIMER),
+                    ],
                     legs: Vec::new(),
                 },
             );
@@ -1134,37 +1455,50 @@ mod tests {
             },
         );
         let digest = |text: &str| -> [u8; 32] { Sha256::digest(text.as_bytes()).into() };
-        let mut history = History::with_rates(vec![1.0])?;
-        let stated = history.statements(&folded.view, &Subject::Agreement(combination), &processor)?;
+        let mut history = History::with_rates(vec![1.0], 0.5)?;
+        let stated =
+            history.statements(&folded.view, &Subject::Agreement(combination), &processor)?;
         let keys: Vec<[u8; 32]> = stated.iter().map(|t| t.key).collect();
-        let mut expected: Vec<[u8; 32]> = legs.iter().take(4).map(|(_, title)| digest(title)).collect();
+        let mut expected: Vec<[u8; 32]> = legs
+            .iter()
+            .take(4)
+            .map(|(_, title)| digest(title))
+            .collect();
         expected.push(digest(DISCLAIMER));
         expected.sort();
         assert_eq!(keys, expected, "its legs' own passages, each once");
-        assert!(!keys.contains(&digest(&rendering)), "its rendering of its legs is not read");
+        assert!(
+            !keys.contains(&digest(&rendering)),
+            "its rendering of its legs is not read"
+        );
         assert_eq!(history.unstated_legs, 1, "the leg the view does not hold");
         let one = history.statements(&folded.view, &Subject::Agreement(market(legs[0].0)), &processor)?;
         let mut own: Vec<[u8; 32]> = one.iter().map(|t| t.key).collect();
         own.sort();
         let mut expected_own = vec![digest(legs[0].1), digest(DISCLAIMER)];
         expected_own.sort();
-        assert_eq!(own, expected_own, "a listing with no legs reads its own passages");
+        assert_eq!(
+            own, expected_own,
+            "a listing with no legs reads its own passages"
+        );
         Ok(())
     }
 
-    /// Exact RTRL sensitivity `filtered_grad` must match central finite differences
-    /// `(s(lambda + eps) - s(lambda - eps)) / (2 * eps)` across irregular timestamps.
+    /// Exact RTRL sensitivities for BOTH continuous-time filters (levels + impulses) AND the
+    /// event-index filter on equal-timestamp bursts (`dt == 0`) must match central finite
+    /// differences `(s(lambda + eps) - s(lambda - eps)) / (2 * eps)`.
     #[test]
     fn rtrl_filter_gradient_matches_finite_difference() {
         let listing = Agreement::of(Scoped::of(b"test", b"rtrl"));
         let steps: &[(u64, u64)] = &[
             (1_000_000_000, 10),
             (1_350_000_000, 25),
+            (1_350_000_000, 26), // equal-timestamp burst (dt == 0)
             (4_800_000_000, 7),
             (19_200_000_000, 42),
         ];
-        let run = |lam: f32| -> (Features, Features) {
-            let mut h = History::with_rates(vec![lam]).expect("rates");
+        let run = |lam: f32, lam_ev: f32| -> (Physical, Physical, Physical, Physical) {
+            let mut h = History::with_rates(vec![lam], lam_ev).expect("rates");
             let mut view = view::Folded::default();
             for (seq, &(wall_ns, price)) in steps.iter().enumerate() {
                 let cut = u64::try_from(seq).expect("seq");
@@ -1176,8 +1510,8 @@ mod tests {
                     origin: "test".into(),
                     listing: listing.clone(),
                     price: Q::from_u64(price),
-                    qty: Q::one(),
-                    side: None,
+                    qty: Q::from_u64(price + 1),
+                    side: Some(Side::Buy),
                     trade_id: String::new(),
                     event_ts: None,
                     sending_ts: None,
@@ -1195,28 +1529,262 @@ mod tests {
                 h.advance(&view, &transition).expect("advance");
             }
             let t = &h.tracks[h.rows[&Subject::Agreement(listing.clone()).key()]];
-            (t.filtered[0], t.filtered_grad[0])
+            (
+                t.filtered[0],
+                t.filtered_grad[0],
+                t.event_filtered,
+                t.event_filtered_grad,
+            )
         };
 
         let lam = 0.25f32;
+        let lam_ev = 0.35f32;
         let eps = 1e-3f32;
-        let (_, analytic) = run(lam);
-        let (plus, _) = run(lam + eps);
-        let (minus, _) = run(lam - eps);
-        let mut max_err = 0.0f32;
-        let mut max_mag = 0.0f32;
-        for i in 0..F {
-            let fd = (plus[i] - minus[i]) / (2.0 * eps);
-            max_err = max_err.max((analytic[i] - fd).abs());
-            max_mag = max_mag.max(analytic[i].abs());
+        let (_, analytic_ct, _, analytic_ev) = run(lam, lam_ev);
+        let (plus_ct, _, _, _) = run(lam + eps, lam_ev);
+        let (minus_ct, _, _, _) = run(lam - eps, lam_ev);
+        let (_, _, plus_ev, _) = run(lam, lam_ev + eps);
+        let (_, _, minus_ev, _) = run(lam, lam_ev - eps);
+        let mut max_err_ct = 0.0f32;
+        let mut max_mag_ct = 0.0f32;
+        let mut max_err_ev = 0.0f32;
+        let mut max_mag_ev = 0.0f32;
+        for i in 0..P {
+            let fd_ct = (plus_ct[i] - minus_ct[i]) / (2.0 * eps);
+            max_err_ct = max_err_ct.max((analytic_ct[i] - fd_ct).abs());
+            max_mag_ct = max_mag_ct.max(analytic_ct[i].abs());
+
+            let fd_ev = (plus_ev[i] - minus_ev[i]) / (2.0 * eps);
+            max_err_ev = max_err_ev.max((analytic_ev[i] - fd_ev).abs());
+            max_mag_ev = max_mag_ev.max(analytic_ev[i].abs());
         }
+        assert!(max_mag_ct > 1e-3, "nontrivial CT sensitivity: {max_mag_ct}");
+        assert!(max_err_ct < 1e-3, "CT RTRL mismatch: {max_err_ct}");
+        assert!(max_mag_ev > 1e-3, "nontrivial EV sensitivity: {max_mag_ev}");
+        assert!(max_err_ev < 1e-3, "EV RTRL mismatch: {max_err_ev}");
+    }
+
+    /// Pillar 1 Control:
+    /// 1. Alternating `BookSnapshot`/`BookUpdates` and `TradePrint` NEVER zeroes out book or print channels.
+    /// 2. Two BTC quotes 1 tick apart (`$95,000.00` vs `$95,000.01`) produce distinct exact `f64`
+    ///    tick deltas & OFI (no `f32` `log2` collapse).
+    /// 3. Equal-timestamp bursts (`dt == 0`) advance the event-index filter.
+    #[test]
+    fn orthogonal_channels_preserve_high_price_ticks_and_advance_on_dt0_bursts() {
+        let listing = Agreement::of(Scoped::of(b"coinbase", b"BTC-USD"));
+        let cents = |n: u64| {
+            Q::from_ratio(
+                Sign::Pos,
+                Mag::from_u64(n),
+                PosMag::from_u64(100).expect("100"),
+            )
+        };
+        let mut h = History::with_rates(vec![1.0, 0.1], 0.5).expect("rates");
+        let mut folded = view::Folded::default();
+        let apply_step = |folded: &mut view::Folded, h: &mut History, cut: u64, wall_ns: u64, ev: Event| {
+            let stamp = Stamp {
+                wall_ns,
+                monotonic_ns: wall_ns,
+            };
+            folded.apply(cut, stamp, &ev);
+            let tr = Transition {
+                cut,
+                stamp,
+                ops: vec![Op::Apply {
+                    event: ev,
+                    sequenced: true,
+                    sending_wall_ns: None,
+                }],
+            };
+            h.advance(folded, &tr).expect("advance");
+        };
+
+        // Cut 0: Full book at $95,000.00 / $95,000.01
+        apply_step(
+            &mut folded,
+            &mut h,
+            0,
+            1_000_000_000,
+            Event::BookSnapshot {
+                origin: "coinbase".into(),
+                stream_id: 1,
+                listing: listing.clone(),
+                extent: BookExtent::Full,
+                bids: vec![
+                    BookLevel {
+                        price: cents(9_500_000),
+                        qty: Q::from_u64(4),
+                    },
+                    BookLevel {
+                        price: cents(9_499_999),
+                        qty: Q::from_u64(10),
+                    },
+                ],
+                asks: vec![
+                    BookLevel {
+                        price: cents(9_500_001),
+                        qty: Q::from_u64(2),
+                    },
+                    BookLevel {
+                        price: cents(9_500_002),
+                        qty: Q::from_u64(8),
+                    },
+                ],
+                sequence: Some(1),
+            },
+        );
+        let key = Subject::Agreement(listing.clone()).key();
+        let after_book = h.tracks[h.rows[&key]].latest;
+        assert_eq!(after_book[physical::IDX_HAS_BOOK], 1.0);
+        assert_eq!(after_book[physical::IDX_IS_FULL], 1.0);
         assert!(
-            max_mag > 1e-3,
-            "expected nontrivial sensitivity, got {max_mag}"
+            after_book[physical::IDX_SPREAD_TICKS] > 0.0,
+            "1-tick spread on $95,000 BTC must be strictly positive"
         );
         assert!(
-            max_err < 1e-3,
-            "RTRL vs finite-difference mismatch: {max_err}"
+            after_book[physical::IDX_MICRO_VS_BID] > after_book[physical::IDX_ASK_VS_MICRO],
+            "heavier bid pushes 3-level opposite-side microprice closer to ask"
         );
+
+        // Cut 1: TradePrint at same timestamp (dt == 0) must NOT zero book channels!
+        let ev_before_burst = h.tracks[h.rows[&key]].event_filtered;
+        apply_step(
+            &mut folded,
+            &mut h,
+            1,
+            1_000_000_000,
+            Event::TradePrint {
+                origin: "coinbase".into(),
+                listing: listing.clone(),
+                price: cents(9_500_001),
+                qty: Q::from_u64(3),
+                side: Some(Side::Buy),
+                trade_id: "t1".into(),
+                event_ts: None,
+                sending_ts: None,
+            },
+        );
+        let t1 = &h.tracks[h.rows[&key]];
+        assert_eq!(
+            t1.latest[physical::IDX_HAS_BOOK], 1.0,
+            "TradePrint must never zero book presence"
+        );
+        assert_eq!(
+            t1.latest[physical::IDX_SPREAD_TICKS],
+            after_book[physical::IDX_SPREAD_TICKS],
+            "TradePrint must never clobber spread_ticks"
+        );
+        assert_eq!(t1.latest[physical::IDX_HAS_PRINT], 1.0);
+        assert!(t1.latest[physical::IDX_BUY_VOL] > 0.0);
+        assert_ne!(
+            t1.event_filtered[physical::IDX_BUY_VOL],
+            ev_before_burst[physical::IDX_BUY_VOL],
+            "dt == 0 burst must advance event-index filter"
+        );
+
+        // Cut 2: Best bid steps up 1 tick from $95,000.00 to $95,000.01 at dt == 0!
+        apply_step(
+            &mut folded,
+            &mut h,
+            2,
+            1_000_000_000,
+            Event::BookSnapshot {
+                origin: "coinbase".into(),
+                stream_id: 1,
+                listing: listing.clone(),
+                extent: BookExtent::Full,
+                bids: vec![
+                    BookLevel {
+                        price: cents(9_500_001),
+                        qty: Q::from_u64(5),
+                    },
+                    BookLevel {
+                        price: cents(9_500_000),
+                        qty: Q::from_u64(4),
+                    },
+                ],
+                asks: vec![BookLevel {
+                    price: cents(9_500_002),
+                    qty: Q::from_u64(2),
+                }],
+                sequence: Some(2),
+            },
+        );
+        let t2 = &h.tracks[h.rows[&key]];
+        assert!(
+            t2.latest[physical::IDX_DBID_TICKS] > 0.5,
+            "1-tick move $95,000.00 -> $95,000.01 must register cleanly in f64: {}",
+            t2.latest[physical::IDX_DBID_TICKS]
+        );
+        assert!(
+            t2.latest[physical::IDX_OFI_TOP] > 0.0,
+            "upward touch jump produces positive signed CKS OFI"
+        );
+        assert_eq!(
+            t2.latest[physical::IDX_HAS_PRINT], 1.0,
+            "BookSnapshot must never zero persistent print channels"
+        );
+    }
+
+    /// Pillar 2 Control: `Subject::Reported` is queued for coding and builds canonical declarative
+    /// text from registered `SeriesDescriptor` metadata (zero closed venue lists).
+    #[test]
+    fn reported_subject_produces_declarative_statements_and_queues_for_coding(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let reader = std::path::PathBuf::from(std::env::var("SEMARB_TEST_READER")?);
+        let processor = Processor::load(&reader).map_err(|e| e.to_string())?;
+        let mut h = History::with_rates(vec![1.0], 0.5)?;
+        h.register_series_descriptors(vec![SeriesDescriptor {
+            publisher: "cfbenchmarks".into(),
+            measure: "index".into(),
+            roles: vec![
+                ("kind".into(), "benchmark".into()),
+                ("asset".into(), "Bitcoin".into()),
+            ],
+            unit: "USD".into(),
+            subject_registry: None,
+        }]);
+        let party = Party::of(Scoped::of(b"party", b"cfbenchmarks"));
+        let quantity = Quantity::of(Scoped::of(b"index", b"BRTI"));
+        let ev = Event::StreamTick {
+            party: party.clone(),
+            quantity: quantity.clone(),
+            stream_label: "BRTI".into(),
+            value: Q::from_u64(95_000),
+            unit: exact::unit::UnitSpec::of(
+                exact::unit::Dimension::Ratio,
+                exact::unit::Denominator::One,
+                exact::num::PosQ::one(),
+            ),
+            valid_at: None,
+        };
+        let mut folded = view::Folded::default();
+        let stamp = Stamp {
+            wall_ns: 1_000_000_000,
+            monotonic_ns: 1_000_000_000,
+        };
+        folded.apply(0, stamp, &ev);
+        let tr = Transition {
+            cut: 0,
+            stamp,
+            ops: vec![Op::Apply {
+                event: ev,
+                sequenced: true,
+                sending_wall_ns: None,
+            }],
+        };
+        h.advance(&folded, &tr)?;
+        assert_eq!(
+            h.uncoded.len(),
+            1,
+            "Subject::Reported must be queued into uncoded on arrival"
+        );
+        let subject = Subject::Reported { party, quantity };
+        let stmts = h.statements(&folded.view, &subject, &processor)?;
+        assert!(
+            !stmts.is_empty() && !stmts[0].tokens.is_empty(),
+            "Subject::Reported must produce non-empty declarative text tokens"
+        );
+        Ok(())
     }
 }

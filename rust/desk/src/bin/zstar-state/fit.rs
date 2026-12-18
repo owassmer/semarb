@@ -399,6 +399,14 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
     if report.training_examples == 0 {
         return Err("no row to train on".into());
     }
+    let stamps = matured(&set)?;
+    if let Some(&cut_wall) = stamps.get(
+        usize::try_from(train_segments - 1).map_err(|_| "segment index overflow")?,
+    ) {
+        if cut_wall > 0 {
+            trainer.advance_maturity_wall_ns(cut_wall);
+        }
+    }
     let digest = trainer.save(&options.checkpoint, through, boundary.prefix)?;
     report.checkpoint_sha256 = Some(digest);
     report.trained_through = Some(through);
@@ -497,15 +505,20 @@ fn score_held_out(
                         });
                     }
                 }
-                Target::Fill { query, filled } => {
-                    let order = query.action.as_ref().ok_or("a fill without its order")?;
-                    let outcome = Outcome::Fill(Filled::of(&filled, &order.quantity)?);
-                    held.push(Held {
-                        query,
-                        outcome,
-                        table: row.table,
-                    });
-                }
+                Target::Fill { query, outcome } => match outcome {
+                    latent::world::FillObservation::Observed { filled } => {
+                        let order = query.action.as_ref().ok_or("a fill without its order")?;
+                        let outcome = Outcome::Fill(Filled::of(&filled, &order.quantity)?);
+                        held.push(Held {
+                            query,
+                            outcome,
+                            table: row.table,
+                        });
+                    }
+                    latent::world::FillObservation::RightCensoredEmpty { .. }
+                    | latent::world::FillObservation::RightCensoredPartial { .. }
+                    | latent::world::FillObservation::Interval { .. } => {}
+                },
                 Target::Reading(lesson) => {
                     *report.lessons.entry(lesson.choice.task.clone()).or_default() += 1;
                     lessons.push(lesson);
