@@ -954,3 +954,108 @@ fn large_distinct_probability_universe_bypasses_quadratic_chain_and_certifies_fa
     assert!(lazy.is_none(), "stationary hold must never call support::feasible");
     assert!(held.units == hold && held.upper.is_zero());
 }
+
+#[test]
+fn screen_cache_survives_scope_index_shifts_and_adverse_law_precheck_matches_exact() {
+    use crate::qmath::q_ratio_u64;
+    use exact::factored::{FactoredLeg, FactoredScope, FactoredTerm};
+
+    let make_scope = |col: usize, row_fill: usize, row_win: usize, win: u64| {
+        FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(); 2],
+            continuation: vec![Q::zero(); 2],
+            legs: vec![FactoredLeg {
+                column: col,
+                cash: vec![Q::from_u64(win), Q::from_u64(2).neg()],
+            }],
+            terms: vec![
+                FactoredTerm { row: row_fill, world: 0, legs: vec![0], coefficient: Q::one() },
+                FactoredTerm { row: row_win, world: 0, legs: vec![], coefficient: Q::one() },
+                FactoredTerm { row: row_fill, world: 1, legs: vec![0], coefficient: Q::one() },
+            ],
+        }
+    };
+    let mut scopes = Vec::new();
+    let mut bounds = Vec::new();
+    let n = 48usize;
+    for i in 0..n {
+        let row_fill = bounds.len();
+        bounds.push(q_ratio_u64(1, 3).unwrap());
+        let row_win = bounds.len();
+        bounds.push(q_ratio_u64(3, 5).unwrap());
+        scopes.push(make_scope(i, row_fill, row_win, 1));
+    }
+    let p1 = problem(scopes.clone(), bounds.clone(), n);
+    let hold1 = vec![Q::zero(); n];
+    let upper1 = vec![Q::one(); n];
+    let tol = q_ratio_u64(1, 1000).unwrap();
+
+    // Warm the content-keyed `SCREENS` cache at `n = 48` scopes.
+    let (_, a1) = solve_master(&p1, &hold1, &upper1, &tol, 8, Goal::Publish)
+        .expect("initial 48-scope stationary solve");
+    assert!(a1.units == hold1 && a1.upper.is_zero());
+
+    // Prepend a new 64-world scope at index 0, shifting EVERY existing scope index by +1
+    // (the exact `4007 -> 4008` shift that caused 100% cache misses under slot indexing)
+    // and testing `adverse_law`'s single-scope precheck across `width = 64`.
+    let mut shifted_bounds = vec![q_ratio_u64(1, 3).unwrap(), q_ratio_u64(3, 4).unwrap()];
+    shifted_bounds.extend(bounds);
+    let mut shifted_scopes = Vec::with_capacity(n + 1);
+    let mut big_cash = vec![Q::from_u64(2).neg(); 64];
+    big_cash[0] = Q::from_u64(1);
+    shifted_scopes.push(FactoredScope {
+        worlds: 64,
+        base: vec![Q::zero(); 64],
+        continuation: vec![Q::zero(); 64],
+        legs: vec![FactoredLeg { column: 0, cash: big_cash }],
+        terms: vec![
+            FactoredTerm { row: 0, world: 0, legs: vec![0], coefficient: Q::one() },
+            FactoredTerm { row: 1, world: 0, legs: vec![], coefficient: Q::one() },
+        ],
+    });
+    for (i, mut sc) in scopes.into_iter().enumerate() {
+        sc.legs[0].column = i + 1;
+        for t in &mut sc.terms {
+            t.row += 2;
+        }
+        shifted_scopes.push(sc);
+    }
+    let p2 = problem(shifted_scopes, shifted_bounds, n + 1);
+    let hold2 = vec![Q::zero(); n + 1];
+    let upper2 = vec![Q::one(); n + 1];
+    let (low2, high2) = wealth_range(&p2.domain, &hold2);
+    // Single-scope precheck rejects uniform rotation cleanly on the 64-world scope (1/64 < 3/4).
+    assert!(adverse_law(&p2.domain, &hold2, &upper2, 8, (&low2, &high2)).unwrap().is_none());
+    let (_, a2) = solve_master(&p2, &hold2, &upper2, &tol, 8, Goal::Publish)
+        .expect("shifted 49-scope solve");
+    assert!(a2.units == hold2 && a2.upper.is_zero());
+
+    // Positive control for `adverse_law`: a 3-world scope whose uniform rotation (1/3 >= 1/4)
+    // IS feasible still certifies directly via `adverse_law`.
+    let feasible_scope = FactoredScope {
+        worlds: 3,
+        base: vec![Q::zero(); 3],
+        continuation: vec![Q::zero(); 3],
+        legs: vec![FactoredLeg {
+            column: 0,
+            cash: vec![Q::from_u64(1).neg(), Q::from_u64(1).neg(), Q::from_u64(1)],
+        }],
+        terms: vec![
+            FactoredTerm { row: 0, world: 0, legs: vec![0], coefficient: Q::one() },
+            FactoredTerm { row: 1, world: 2, legs: vec![], coefficient: Q::one() },
+        ],
+    };
+    let p_adv = problem(
+        vec![feasible_scope],
+        vec![q_ratio_u64(1, 4).unwrap(), q_ratio_u64(1, 4).unwrap()],
+        1,
+    );
+    let h_adv = [Q::zero()];
+    let u_adv = [Q::one()];
+    let (lo, hi) = wealth_range(&p_adv.domain, &h_adv);
+    let cert = adverse_law(&p_adv.domain, &h_adv, &u_adv, 8, (&lo, &hi))
+        .expect("adverse_law ok")
+        .expect("uniform rotation satisfies 1/3 >= 1/4");
+    assert_eq!(cert.support.len(), 3);
+}

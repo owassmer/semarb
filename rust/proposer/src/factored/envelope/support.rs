@@ -4,8 +4,8 @@
 //! taking their Cartesian product. This produces a feasible starting law
 //! only. The optimizer and the checker retain the full joint ambiguity set.
 use super::*;
-use std::collections::{BTreeMap, HashMap};
-use std::hash::{Hash, Hasher};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 // A worker owns the previous comparison's local results exclusively for
@@ -36,6 +36,190 @@ impl<T: 'static> Drop for Previous<T> {
     }
 }
 
+// Shift-invariant content-keyed cache owned exclusively during one solve.
+// Readers probe `&entries` lock-free; workers flush completed components on drop so
+// partial work survives `Err(Interrupted)` and scope-index insertions/deletions.
+// A completed pass sweeps stale untouched entries automatically with zero fixed cap.
+struct KeyedCache<T: 'static> {
+    home: &'static Mutex<HashMap<u64, T>>,
+    entries: HashMap<u64, T>,
+    added: Mutex<Vec<(u64, T)>>,
+    kept: Mutex<Vec<u64>>,
+    completed: bool,
+}
+
+impl<T: 'static> KeyedCache<T> {
+    fn take(home: &'static Mutex<HashMap<u64, T>>) -> Self {
+        let entries = match home.try_lock() {
+            Ok(mut old) => std::mem::take(&mut *old),
+            Err(_) => HashMap::new(),
+        };
+        Self {
+            home,
+            entries,
+            added: Mutex::new(Vec::new()),
+            kept: Mutex::new(Vec::new()),
+            completed: false,
+        }
+    }
+
+    fn get(&self, key: u64) -> Option<&T> {
+        self.entries.get(&key)
+    }
+
+    fn finish(&mut self) {
+        self.completed = true;
+    }
+
+    fn batch(&self) -> KeyedBatch<'_, T> {
+        KeyedBatch {
+            cache: self,
+            added: Vec::new(),
+            kept: Vec::new(),
+        }
+    }
+}
+
+struct KeyedBatch<'a, T: 'static> {
+    cache: &'a KeyedCache<T>,
+    added: Vec<(u64, T)>,
+    kept: Vec<u64>,
+}
+
+impl<T: 'static> KeyedBatch<'_, T> {
+    fn touch(&mut self, key: u64) {
+        self.kept.push(key);
+    }
+
+    fn insert(&mut self, key: u64, value: T) {
+        self.added.push((key, value));
+    }
+}
+
+impl<T: 'static> Drop for KeyedBatch<'_, T> {
+    fn drop(&mut self) {
+        if !self.kept.is_empty() {
+            if let Ok(mut kept) = self.cache.kept.lock() {
+                kept.extend(self.kept.drain(..));
+            }
+        }
+        if !self.added.is_empty() {
+            if let Ok(mut added) = self.cache.added.lock() {
+                added.extend(self.added.drain(..));
+            }
+        }
+    }
+}
+
+impl<T: 'static> Drop for KeyedCache<T> {
+    fn drop(&mut self) {
+        let added = match self.added.get_mut() {
+            Ok(v) => std::mem::take(v),
+            Err(_) => Vec::new(),
+        };
+        let kept = match self.kept.get_mut() {
+            Ok(v) => std::mem::take(v),
+            Err(_) => Vec::new(),
+        };
+        if self.completed {
+            let mut live: HashSet<u64> = kept.into_iter().collect();
+            for &(k, _) in &added {
+                live.insert(k);
+            }
+            self.entries.retain(|k, _| live.contains(k));
+        }
+        for (k, v) in added {
+            self.entries.insert(k, v);
+        }
+        if let Ok(mut old) = self.home.try_lock() {
+            std::mem::swap(&mut *old, &mut self.entries);
+        }
+    }
+}
+
+fn hash_q<H: Hasher>(q: &Q, state: &mut H) {
+    match q {
+        Q::Zero => false.hash(state),
+        Q::Of { sign, size } => {
+            true.hash(state);
+            matches!(sign, exact::num::Sign::Pos).hash(state);
+            for mag in [size.numer().as_mag(), size.denom().as_mag()] {
+                mag.limb_len().hash(state);
+                for i in 0..mag.limb_len() {
+                    mag.limb_at(i).hash(state);
+                }
+            }
+        }
+    }
+}
+
+fn hash_domain<H: Hasher>(d: &FactoredDomain, state: &mut H) {
+    d.columns.hash(state);
+    hash_q(&d.free_wealth, state);
+    d.bounds.len().hash(state);
+    for b in &d.bounds {
+        hash_q(b, state);
+    }
+    d.scopes.len().hash(state);
+    for scope in &d.scopes {
+        scope.worlds.hash(state);
+        scope.base.len().hash(state);
+        for v in &scope.base {
+            hash_q(v, state);
+        }
+        scope.continuation.len().hash(state);
+        for v in &scope.continuation {
+            hash_q(v, state);
+        }
+        scope.legs.len().hash(state);
+        for leg in &scope.legs {
+            leg.column.hash(state);
+            leg.cash.len().hash(state);
+            for c in &leg.cash {
+                hash_q(c, state);
+            }
+        }
+        scope.terms.len().hash(state);
+        for t in &scope.terms {
+            t.row.hash(state);
+            t.world.hash(state);
+            t.legs.hash(state);
+            hash_q(&t.coefficient, state);
+        }
+    }
+    d.atoms.len().hash(state);
+    for atom in &d.atoms {
+        atom.row.hash(state);
+        hash_q(&atom.coefficient, state);
+        atom.tests.len().hash(state);
+        for test in &atom.tests {
+            test.scope.hash(state);
+            test.worlds.hash(state);
+        }
+    }
+}
+
+fn screen_key(model: &FactoredDomain, hold: &[Q], upper: &[Q], scale: &Q) -> u64 {
+    let mut h = DefaultHasher::new();
+    hash_domain(model, &mut h);
+    hold.len().hash(&mut h);
+    for v in hold {
+        hash_q(v, &mut h);
+    }
+    upper.len().hash(&mut h);
+    for v in upper {
+        hash_q(v, &mut h);
+    }
+    hash_q(scale, &mut h);
+    h.finish()
+}
+
+fn feasible_key(model: &FactoredDomain) -> u64 {
+    let mut h = DefaultHasher::new();
+    hash_domain(model, &mut h);
+    h.finish()
+}
+
 struct Screen {
     model: FactoredDomain,
     hold: Vec<Q>,
@@ -43,13 +227,13 @@ struct Screen {
     scale: Q,
     witness: Option<Support>,
 }
-static SCREENS: Mutex<Vec<Mutex<Option<Screen>>>> = Mutex::new(Vec::new());
+static SCREENS: OnceLock<Mutex<HashMap<u64, Screen>>> = OnceLock::new();
 
 struct FeasibleEntry {
     model: FactoredDomain,
     support: Option<Support>,
 }
-static FEASIBLE: Mutex<Vec<Mutex<Option<FeasibleEntry>>>> = Mutex::new(Vec::new());
+static FEASIBLE: OnceLock<Mutex<HashMap<u64, FeasibleEntry>>> = OnceLock::new();
 
 #[derive(Default)]
 struct Component {
@@ -503,9 +687,10 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
     let groups = components(d, Some(&p.portfolio_a));
     let count = groups.len();
     let cash = AdverseCash::new(&scale);
-    let previous = Previous::take(&SCREENS, d.scopes.len());
+    let mut previous = KeyedCache::take(SCREENS.get_or_init(Default::default));
     let hits = std::sync::atomic::AtomicUsize::new(0);
-    let screen_group = |group: Component| -> Result<(Vec<usize>, Option<Support>, bool)> {
+    let screen_group =
+        |group: Component, batch: &mut KeyedBatch<'_, Screen>| -> Result<(Vec<usize>, Option<Support>, bool)> {
         check_deadline()?;
         if group.scopes.is_empty() {
             return Ok((group.scopes, None, false));
@@ -533,13 +718,14 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
             let select = |values: &[Q]| columns.iter().map(|&j| values[j].clone()).collect::<Vec<_>>();
             let held = select(hold);
             let caps = select(upper);
-            let mut slot = previous.slots[group.scopes[0]].lock().expect("exclusive screen");
-            if let Some(saved) = slot.as_ref().filter(|old| old.scale == scale && old.hold == held
+            let fp = screen_key(&local, &held, &caps, &scale);
+            if let Some(saved) = previous.get(fp).filter(|old| old.scale == scale && old.hold == held
                 && old.upper == caps && old.model == local)
             {
                 if profile {
                     hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                batch.touch(fp);
                 return Ok((group.scopes, saved.witness.clone(), saved.witness.is_none()));
             }
             let model = local.clone();
@@ -558,7 +744,7 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
                 None => local.scopes.iter().map(|s| vec![false; s.legs.len()]).collect(),
             };
             let witness = linear(&local, &ends, true)?;
-            *slot = Some(Screen { model, hold: held, upper: caps, scale: scale.clone(), witness: witness.clone() });
+            batch.insert(fp, Screen { model, hold: held, upper: caps, scale: scale.clone(), witness: witness.clone() });
             if let Some(support) = witness {
                 return Ok((group.scopes, Some(support), false));
             }
@@ -584,15 +770,17 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
             }
             let results: Vec<Result<Vec<_>>> = std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(indexed.len());
-                for batch in indexed {
+                for chunk in indexed {
                     let run = &screen_group;
+                    let cache = &previous;
                     let int_flag = interrupt.clone();
                     handles.push(s.spawn(move || {
                         with_deadline(deadline, || {
                             with_interrupt(int_flag, || {
-                                let mut out = Vec::with_capacity(batch.len());
-                                for group in batch {
-                                    out.push(run(group)?);
+                                let mut batch = cache.batch();
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for group in chunk {
+                                    out.push(run(group, &mut batch)?);
                                 }
                                 Ok(out)
                             })
@@ -606,16 +794,44 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
             });
             let mut flat = Vec::with_capacity(count);
             for batch in results {
-                flat.extend(batch?);
+                match batch {
+                    Ok(items) => flat.extend(items),
+                    Err(err) => {
+                        if profile {
+                            eprintln!(
+                                "screen_interrupted components_visited={count} recomputed={} unchanged={} seconds={}",
+                                rebuilt.load(std::sync::atomic::Ordering::Relaxed),
+                                hits.load(std::sync::atomic::Ordering::Relaxed),
+                                began.elapsed().as_secs_f64()
+                            );
+                        }
+                        return Err(err);
+                    }
+                }
             }
             flat
         } else {
+            let mut batch = previous.batch();
             let mut flat = Vec::with_capacity(count);
             for group in groups {
-                flat.push(screen_group(group)?);
+                match screen_group(group, &mut batch) {
+                    Ok(item) => flat.push(item),
+                    Err(err) => {
+                        if profile {
+                            eprintln!(
+                                "screen_interrupted components_visited={count} recomputed={} unchanged={} seconds={}",
+                                rebuilt.load(std::sync::atomic::Ordering::Relaxed),
+                                hits.load(std::sync::atomic::Ordering::Relaxed),
+                                began.elapsed().as_secs_f64()
+                            );
+                        }
+                        return Err(err);
+                    }
+                }
             }
             flat
         };
+    previous.finish();
     for (scopes, witness, keep) in screened {
         if let Some(support) = witness {
             parts.push(Marginal {
@@ -661,10 +877,11 @@ fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
     let mut parts = Vec::new();
     let groups = components(d, None);
     let count = groups.len();
-    let previous = Previous::take(&FEASIBLE, d.scopes.len());
+    let mut previous = KeyedCache::take(FEASIBLE.get_or_init(Default::default));
     let hits = std::sync::atomic::AtomicUsize::new(0);
     let rebuilt = std::sync::atomic::AtomicUsize::new(0);
-    let solve_group = |group: Component| -> Result<Option<Option<Marginal>>> {
+    let solve_group =
+        |group: Component, batch: &mut KeyedBatch<'_, FeasibleEntry>| -> Result<Option<Option<Marginal>>> {
         check_deadline()?;
         if group
             .rows
@@ -677,23 +894,25 @@ fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
             return Ok(None);
         }
         let local = group.domain(d);
-        let mut slot = previous.slots[group.scopes[0]]
-            .lock()
-            .expect("exclusive feasible");
-        let support = if let Some(saved) = slot.as_ref().filter(|old| old.model == local) {
+        let fp = feasible_key(&local);
+        let support = if let Some(saved) = previous.get(fp).filter(|old| old.model == local) {
             if profile {
                 hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            batch.touch(fp);
             saved.support.clone()
         } else {
             if profile {
                 rebuilt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let support = phase_one(&local)?;
-            *slot = Some(FeasibleEntry {
-                model: local,
-                support: support.clone(),
-            });
+            batch.insert(
+                fp,
+                FeasibleEntry {
+                    model: local,
+                    support: support.clone(),
+                },
+            );
             support
         };
         let Some(support) = support else {
@@ -724,15 +943,17 @@ fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
         }
         let results: Vec<Result<Option<Vec<Marginal>>>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(batches.len());
-            for batch in batches {
+            for chunk in batches {
                 let run = &solve_group;
+                let cache = &previous;
                 let int_flag = interrupt.clone();
                 handles.push(s.spawn(move || {
                     with_deadline(deadline, || {
                         with_interrupt(int_flag, || {
+                            let mut batch = cache.batch();
                             let mut out = Vec::new();
-                            for group in batch {
-                                let Some(part) = run(group)? else {
+                            for group in chunk {
+                                let Some(part) = run(group, &mut batch)? else {
                                     return Ok(None);
                                 };
                                 if let Some(marginal) = part {
@@ -756,8 +977,9 @@ fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
             parts.extend(chunk_parts);
         }
     } else {
+        let mut batch = previous.batch();
         for group in groups {
-            let Some(part) = solve_group(group)? else {
+            let Some(part) = solve_group(group, &mut batch)? else {
                 return Ok(None);
             };
             if let Some(marginal) = part {
@@ -765,6 +987,7 @@ fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
             }
         }
     }
+    previous.finish();
     if profile {
         eprintln!(
             "feasible components_visited={count} recomputed={} unchanged={} seconds={}",

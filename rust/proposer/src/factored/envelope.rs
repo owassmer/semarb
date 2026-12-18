@@ -442,6 +442,52 @@ fn adverse_law(
             return absolute(d, hold, dual, vec![point], vec![Q::one()]).map(Some);
         }
     }
+    let count = u64::try_from(width).map_err(|_| invalid("support width"))?;
+    let mass = Q::from_u64(count);
+    // Exact single-scope precheck: for rows not touched by any JointAtom, the total
+    // activity across the uniform rotation `offset in 0..width` is determined solely
+    // by each scope's own terms weighted by `repeats(width, scope.worlds, w)`.
+    // Rejecting impossible rotations here avoids allocating `width` full FactoredPoints.
+    let mut has_atom = vec![false; d.bounds.len()];
+    for atom in &d.atoms {
+        has_atom[atom.row] = true;
+    }
+    let mut single_activity = vec![Q::zero(); d.bounds.len()];
+    for scope in &d.scopes {
+        check_deadline()?;
+        let worlds = scope.worlds;
+        let full = width / worlds;
+        let rem = width % worlds;
+        for term in &scope.terms {
+            if has_atom[term.row] {
+                continue;
+            }
+            let w = term.world;
+            let active = term.legs.iter().all(|&i| {
+                let leg = &scope.legs[i];
+                let j = leg.column;
+                let cash = &leg.cash[w];
+                (hold[j].is_zero() && cash.is_negative())
+                    || (hold[j] == upper[j] && cash.is_positive())
+            });
+            if active {
+                let reps = u64::try_from(full + usize::from(w < rem))
+                    .map_err(|_| invalid("support width"))?;
+                if reps != 0 {
+                    single_activity[term.row] = single_activity[term.row]
+                        .add(&Q::from_u64(reps).mul(&term.coefficient));
+                }
+            }
+        }
+    }
+    if single_activity
+        .iter()
+        .zip(&d.bounds)
+        .enumerate()
+        .any(|(r, (a, b))| !has_atom[r] && q_lt(a, &mass.mul(b)))
+    {
+        return Ok(None);
+    }
     let mut points = Vec::new();
     let mut activity = vec![Q::zero(); d.bounds.len()];
     for offset in 0..width {
@@ -466,8 +512,6 @@ fn adverse_law(
     }
     // A profitable fill can be absent from this law. It is a genuine
     // zero-growth tie, resolved on the executable structural face below.
-    let count = u64::try_from(points.len()).map_err(|_| invalid("support width"))?;
-    let mass = Q::from_u64(count);
     if activity
         .iter()
         .zip(&d.bounds)
@@ -1073,7 +1117,19 @@ fn solve_fresh(
     } else {
         let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
         let t0 = std::time::Instant::now();
-        if let Some(worst) = adverse_law(d, hold, upper, terms, (&low, &high))? {
+        let adverse = match adverse_law(d, hold, upper, terms, (&low, &high)) {
+            Ok(val) => val,
+            Err(err) => {
+                if profile {
+                    eprintln!(
+                        "master_stages outcome=err stage=adverse_law elapsed_s={:.3}",
+                        t0.elapsed().as_secs_f64()
+                    );
+                }
+                return Err(err);
+            }
+        };
+        if let Some(worst) = adverse {
             if profile {
                 eprintln!(
                     "master_stages outcome=adverse_law adverse_s={:.3}",
@@ -1100,9 +1156,19 @@ fn solve_fresh(
         // uncached `support::feasible` pass on stationary cuts and the O(N^2) dense
         // `Chain::propose` allocation blowup across thousands of distinct probabilities.
         if goal == Goal::Publish {
-            if let Some(certified) =
-                direction::incumbent(problem, hold, upper, terms, &mut cached_feasible)?
-            {
+            let inc = match direction::incumbent(problem, hold, upper, terms, &mut cached_feasible) {
+                Ok(val) => val,
+                Err(err) => {
+                    if profile {
+                        eprintln!(
+                            "master_stages outcome=err stage=incumbent adverse_s={t_adverse:.3} incumbent_s={:.3}",
+                            t_inc_start.elapsed().as_secs_f64()
+                        );
+                    }
+                    return Err(err);
+                }
+            };
+            if let Some(certified) = inc {
                 if profile {
                     eprintln!(
                         "master_stages outcome=incumbent adverse_s={t_adverse:.3} incumbent_s={:.3}",
@@ -1119,7 +1185,19 @@ fn solve_fresh(
                 .iter()
                 .all(|s| s.continuation.iter().all(Q::is_zero))
         {
-            if let Some(chain) = chain::Chain::propose(d)? {
+            let proposed = match chain::Chain::propose(d) {
+                Ok(val) => val,
+                Err(err) => {
+                    if profile {
+                        eprintln!(
+                            "master_stages outcome=err stage=chain adverse_s={t_adverse:.3} incumbent_s={t_incumbent:.3} chain_s={:.3}",
+                            t_chain_start.elapsed().as_secs_f64()
+                        );
+                    }
+                    return Err(err);
+                }
+            };
+            if let Some(chain) = proposed {
                 if let Some(certified) = chain.price_basis(problem, hold, upper, tolerance, terms)? {
                     if profile {
                         eprintln!(
@@ -1135,7 +1213,18 @@ fn solve_fresh(
         let t_feas_start = std::time::Instant::now();
         let support = match cached_feasible {
             Some(saved) => saved,
-            None => support::feasible(d)?,
+            None => match support::feasible(d) {
+                Ok(val) => val,
+                Err(err) => {
+                    if profile {
+                        eprintln!(
+                            "master_stages outcome=err stage=feasible adverse_s={t_adverse:.3} incumbent_s={t_incumbent:.3} chain_s={t_chain:.3} feasible_s={:.3}",
+                            t_feas_start.elapsed().as_secs_f64()
+                        );
+                    }
+                    return Err(err);
+                }
+            },
         };
         if profile {
             eprintln!(
