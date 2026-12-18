@@ -742,14 +742,36 @@ fn certify_lifted(
     let hi = if lo == raw_hi { lo.add(&lo) } else { raw_hi };
     let two = Q::from_u64(2);
     let mid = q_div(&lo.add(&hi), &two)?;
-    let mut knots = vec![lo.clone(), hi.clone(), mid, x_low, x_high, h_low.clone(), h_high.clone()];
+    // A dual is a certificate the exact kernel verifies whole: it recomputes the bound from
+    // whatever rows and covering breakpoints it is given. The winning components' prices and
+    // wealth ends carry unrelated denominators, which every kernel sum would then inherit, so
+    // the certificate is stated on one dyadic grid. The ends still cover `[lo, hi]` (the lower
+    // rounded down while it stays positive, the upper rounded up) and every row stays
+    // nonnegative. A rounded certificate that proves less is refused like any other.
+    // classified(measured_machine): 2^-40 shared dyadic grid for a lifted certificate's rows and breakpoints
+    const CERTIFICATE_GRID_BITS: u32 = 40;
+    let grid = super::super::two_to(CERTIFICATE_GRID_BITS);
+    let floor_grid = |v: &Q| crate::qmath::q_floor_on_grid(v, &grid);
+    let ceil_grid = |v: &Q| crate::qmath::q_floor_on_grid(&v.neg(), &grid).neg();
+    let lo_floor = floor_grid(&lo);
+    let lo = if lo_floor.is_positive() { lo_floor } else { lo };
+    let hi = ceil_grid(&hi);
+    for row in &mut dual_rows {
+        if !row.is_zero() {
+            *row = floor_grid(row);
+        }
+    }
+    let mut knots = vec![lo.clone(), hi.clone()];
+    let mut interior = vec![mid, x_low, x_high, h_low.clone(), h_high.clone()];
     for (k, (_, alloc)) in solved.iter().enumerate() {
         if active_parts[k] {
-            for bp in &alloc.worst.dual.breakpoints {
-                if q_lt(&lo, bp) && q_lt(bp, &hi) {
-                    knots.push(bp.clone());
-                }
-            }
+            interior.extend(alloc.worst.dual.breakpoints.iter().cloned());
+        }
+    }
+    for knot in &interior {
+        let knot = floor_grid(knot);
+        if q_lt(&lo, &knot) && q_lt(&knot, &hi) {
+            knots.push(knot);
         }
     }
     knots.sort_by(crate::qmath::q_cmp);
@@ -789,7 +811,7 @@ fn certify_lifted(
             }
             for (&orig, row_price) in part.rows.old.iter().zip(&alloc.worst.dual.rows) {
                 if !row_price.is_zero() {
-                    by_hi[orig] = q_div(&row_price.mul(part_hi), &hi)?;
+                    by_hi[orig] = floor_grid(&q_div(&row_price.mul(part_hi), &hi)?);
                 }
             }
         }
