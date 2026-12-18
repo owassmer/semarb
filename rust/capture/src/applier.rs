@@ -137,6 +137,26 @@ struct Read {
 enum Run {
     Folded(Box<dyn FnOnce(&view::Folded) + Send>),
     View(Box<dyn FnOnce(&view::View) + Send>),
+    Pin {
+        requests: Vec<(String, exact::name::Agreement)>,
+        reply: mpsc::SyncSender<PinExtraction>,
+    },
+}
+
+type PinExtraction = Result<
+    (
+        u64,
+        Vec<Result<view::custody::PinListing, String>>,
+        mpsc::Receiver<[u8; 32]>,
+    ),
+    String,
+>;
+
+/// Messages handed from the catalog applier thread to its publication thread in strict FIFO order.
+enum PublishMsg {
+    Step(Box<ToPublish>),
+    Pass { through: u64 },
+    Chain(mpsc::SyncSender<[u8; 32]>),
 }
 
 /// Where a fold restarted from its ops store stood when it started.
@@ -643,6 +663,52 @@ impl Ledger {
         read: impl FnOnce(&view::View) -> R + Send + 'static,
     ) -> Result<R, Ended> {
         self.ask_view(through, read)?.wait()
+    }
+
+    /// Extract validated, chain-linked [`view::custody::PinListing`] snapshots directly from this
+    /// in-process catalog fold once it holds every receipt before `through`, with zero external
+    /// `semarb-catalog` RPC and exact parity with the `catalog` ring chain.
+    pub fn extract_pins(
+        &self,
+        requests: Vec<(String, exact::name::Agreement)>,
+        through: Seq,
+    ) -> Result<Vec<Result<view::custody::PinListing, String>>, String> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send(through, Run::Pin { requests, reply })
+            .map_err(|_| "catalog_ledger_ended".to_owned())?;
+        let (cut, raw_pins, chain_rx) = rx
+            .recv()
+            .map_err(|_| "catalog_ledger_ended".to_owned())??;
+        let chain = chain_rx
+            .recv()
+            .map_err(|_| "catalog_publication_stopped".to_owned())?;
+        let mut out = Vec::with_capacity(raw_pins.len());
+        for entry in raw_pins {
+            out.push(entry.and_then(|mut pin| {
+                pin.catalog_cut = cut;
+                pin.catalog_chain = chain;
+                pin.validate().map_err(str::to_owned)?;
+                Ok(pin)
+            }));
+        }
+        Ok(out)
+    }
+
+    /// Extract one validated, chain-linked [`view::custody::PinListing`] directly from this
+    /// in-process catalog fold once it holds every receipt before `through`.
+    pub fn extract_pin(
+        &self,
+        origin: &str,
+        listing: &exact::name::Agreement,
+        through: Seq,
+    ) -> Result<view::custody::PinListing, String> {
+        let mut results = self.extract_pins(vec![(origin.to_owned(), listing.clone())], through)?;
+        results
+            .pop()
+            .ok_or_else(|| "catalog_pin_missing_reply".to_owned())?
     }
 
     /// The view the fold holds when the read reaches it ([`Ledger::as_folded`]), read alone.
@@ -1273,6 +1339,9 @@ fn follow_custody(
                 match read.run {
                     Run::View(run) => run(&folded.view),
                     Run::Folded(run) => run(folded),
+                    Run::Pin { reply, .. } => {
+                        let _ = reply.send(Err("extract_pin requires catalog ledger".to_owned()));
+                    }
                 }
             } else {
                 waiting.push(read);
@@ -1485,7 +1554,13 @@ fn follow_custody(
 /// Run every waiting read whose cut the fold has reached: each read of the view alone on the
 /// fold's view as it stands, then the reads of the whole state, in the order they were asked, with
 /// the lane's market lent to them once the lane holds every step the fold took.
-fn answer(waiting: &mut Vec<Read>, publisher: &mut Publisher, lane: &MarketLane) {
+fn answer(
+    waiting: &mut Vec<Read>,
+    publisher: &mut Publisher,
+    lane: &MarketLane,
+    to_publish: &mpsc::SyncSender<PublishMsg>,
+    blobs: &BlobStore,
+) {
     let taken = publisher.taken();
     if waiting.iter().all(|read| read.through > taken) {
         return;
@@ -1501,6 +1576,35 @@ fn answer(waiting: &mut Vec<Read>, publisher: &mut Publisher, lane: &MarketLane)
         match read.run {
             Run::View(run) => run(&publisher.fold().folded().view),
             Run::Folded(run) => lent.push(run),
+            Run::Pin { requests, reply } => {
+                let view = &publisher.fold().folded().view;
+                let read_blob = |digest: &[u8; 32]| {
+                    blobs.get_verified(digest).map_err(|err| format!("blob read: {err}"))
+                };
+                let mut pins = Vec::with_capacity(requests.len());
+                for (origin, listing) in &requests {
+                    let extracted = match view.extract_pin_listing(
+                        origin,
+                        listing,
+                        [0u8; 32],
+                        Some(&read_blob),
+                    ) {
+                        Ok(Some(pin)) => Ok(pin),
+                        Ok(None) => Err(format!(
+                            "catalog_unknown@{taken}:the catalog holds no declaration of this listing at its cut"
+                        )),
+                        Err(why) => Err(format!("catalog_unknown@{taken}:its pin cannot be read whole: {why}")),
+                    };
+                    pins.push(extracted);
+                }
+                let (chain_tx, chain_rx) = mpsc::sync_channel(1);
+                let result = if to_publish.send(PublishMsg::Chain(chain_tx)).is_ok() {
+                    Ok((taken, pins, chain_rx))
+                } else {
+                    Err("catalog_publication_stopped".to_owned())
+                };
+                let _ = reply.send(result);
+            }
         }
     }
     if lent.is_empty() {
@@ -1624,7 +1728,8 @@ fn follow(
     let mut publication = publisher.publication();
     let to_lane = publication.local(STEP_QUEUE);
     let storing = store.is_some();
-    let (to_publish, publishing) = mpsc::sync_channel::<(u64, Option<ToPublish>)>(STEP_QUEUE);
+    let blobs = writer.blob_store();
+    let (to_publish, publishing) = mpsc::sync_channel::<PublishMsg>(STEP_QUEUE);
     thread::scope(|scope| {
         let stage = thread::Builder::new()
             .name("session".to_owned())
@@ -1663,14 +1768,22 @@ fn follow(
             .name("publish".to_owned())
             .spawn_scoped(scope, move || -> Result<(Publication, Option<StoreFeed>), String> {
                 let mut store = store;
-                for (through, step) in publishing {
-                    let Some(ToPublish { receipt, outcome, counted, handed }) = step else {
-                        publication.pass(through);
-                        if let Some(feed) = &store {
-                            feed.pass(through);
+                for msg in publishing {
+                    let step = match msg {
+                        PublishMsg::Pass { through } => {
+                            publication.pass(through);
+                            if let Some(feed) = &store {
+                                feed.pass(through);
+                            }
+                            continue;
                         }
-                        continue;
+                        PublishMsg::Chain(reply) => {
+                            let _ = reply.send(publication.chain());
+                            continue;
+                        }
+                        PublishMsg::Step(step) => step,
                     };
+                    let ToPublish { receipt, outcome, counted, handed } = *step;
                     let cut = outcome.transition.cut;
                     let published = publication
                         .publish(receipt, outcome)
@@ -1734,7 +1847,7 @@ fn follow(
                     }
                     note(&env, outcome.decode_error.as_ref());
                     if to_publish
-                        .send((env.seq.0 + 1, Some(ToPublish { receipt, outcome, counted, handed })))
+                        .send(PublishMsg::Step(Box::new(ToPublish { receipt, outcome, counted, handed })))
                         .is_err()
                     {
                         break Err("the publication thread stopped".to_owned());
@@ -1745,20 +1858,20 @@ fn follow(
                     // within a receipt of being asked however long the fold has been without
                     // a nudge (a restart's catch-up, a stream that never pauses).
                     waiting.extend(asked.try_iter());
-                    answer(&mut waiting, publisher, &lane);
+                    answer(&mut waiting, publisher, &lane, &to_publish, &blobs);
                 }
                 Ok(Staged::Nudged) => {
                     waiting.extend(asked.try_iter());
-                    answer(&mut waiting, publisher, &lane);
+                    answer(&mut waiting, publisher, &lane, &to_publish, &blobs);
                 }
                 Ok(Staged::Passed(through)) => {
                     publisher.pass(through);
                     // A pass must follow the steps it covers on the publication queue.
-                    if to_publish.send((through, None)).is_err() {
+                    if to_publish.send(PublishMsg::Pass { through }).is_err() {
                         break Err("the publication thread stopped".to_owned());
                     }
                     waiting.extend(asked.try_iter());
-                    answer(&mut waiting, publisher, &lane);
+                    answer(&mut waiting, publisher, &lane, &to_publish, &blobs);
                 }
                 Ok(Staged::Ended(session)) => break Ok(session),
                 Ok(Staged::Failed(reason)) => break Err(reason),
@@ -2206,7 +2319,9 @@ mod tests {
                 let _ = viewed.send(view.cut_u64());
             })),
         }];
-        answer(&mut waiting, &mut publisher, &lane);
+        let (to_publish, _publishing) = mpsc::sync_channel(4);
+        let blobs = BlobStore::new(std::env::temp_dir().join(format!("semarb-applier-blobs-{}", std::process::id())));
+        answer(&mut waiting, &mut publisher, &lane, &to_publish, &blobs);
         assert!(waiting.is_empty(), "the view read is still waiting");
         let cut = view_answer.try_recv().expect("the view read was answered with the lane behind");
 
@@ -2220,7 +2335,7 @@ mod tests {
             })),
         });
         thread::scope(|scope| {
-            let answering = scope.spawn(|| answer(&mut waiting, &mut publisher, &lane));
+            let answering = scope.spawn(|| answer(&mut waiting, &mut publisher, &lane, &to_publish, &blobs));
             assert!(
                 matches!(whole_answer.recv_timeout(std::time::Duration::from_millis(200)), Err(mpsc::RecvTimeoutError::Timeout)),
                 "a read of the whole state ran before the lane held the fold's step"

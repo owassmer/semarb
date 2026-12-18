@@ -1245,6 +1245,11 @@ pub struct Publication {
 }
 
 impl Publication {
+    /// The chain's digest through the last step published.
+    pub fn chain(&self) -> [u8; 32] {
+        self.chain
+    }
+
     /// The fold passed these receipts after the steps already published.
     pub fn pass(&mut self, through: u64) {
         if let Some(ring) = &mut self.ring {

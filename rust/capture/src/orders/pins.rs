@@ -1,10 +1,34 @@
-//! Background acquisition for held exposures. No order can queue on a pin.
+//! Background acquisition for held exposures and local in-process pin pre-binding.
+//! Live capture extracts pins directly from its own Plane 1 catalog fold (`PinSource::Local`),
+//! with zero Plane 3 `semarb-catalog` RPC dependency.
 use super::{CatalogClient, Ledger, StopSignal, TapeWriter, WakeHandle};
 use exact::name::Agreement;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use tape::record::Seq;
+
+/// Source of validated, chain-linked [`view::custody::PinListing`] snapshots.
+pub enum PinSource {
+    /// Direct in-process Plane 1 catalog fold (live capture: sub-millisecond, zero external RPC).
+    Local(Ledger),
+    /// External catalog Unix socket (standalone custody drills with a loopback catalog).
+    Remote(CatalogClient),
+}
+
+impl PinSource {
+    pub(crate) fn pin(&mut self, origin: &str, listing: &Agreement, at_least: u64) -> Result<view::custody::PinListing, String> {
+        match self {
+            Self::Local(catalog) => catalog.extract_pin(origin, listing, Seq(at_least)),
+            Self::Remote(client) => client.pin(origin, listing, at_least),
+        }
+    }
+}
+
+pub(super) enum LaneSource {
+    Local(Ledger),
+    Remote(PathBuf),
+}
 
 type Key = (String, view::Key);
 type Scan = (u64, Vec<(String, Agreement)>);
@@ -27,11 +51,11 @@ pub(super) struct Lane {
     watched: BTreeMap<Key, u64>,
     scan: Option<mpsc::Receiver<Scan>>,
     last_scan: Option<u64>,
-    path: PathBuf,
+    remote_path: Option<PathBuf>,
 }
 
 fn fetch(
-    client: &mut CatalogClient,
+    source: &mut PinSource,
     request: &Lookup,
     writer: &TapeWriter,
     stop: &StopSignal,
@@ -39,7 +63,7 @@ fn fetch(
     key: &Key,
 ) -> Result<(), String> {
     let minimum = request.through;
-    let pin = client.pin(&request.origin, &request.listing, minimum)?;
+    let pin = source.pin(&request.origin, &request.listing, minimum)?;
     if pin.catalog_cut < minimum || pin.catalog_cut > writer.next_seq().0 {
         return Err(format!("catalog_cut_mismatch:{}:{minimum}", pin.catalog_cut));
     }
@@ -65,26 +89,106 @@ fn fetch(
     Ok(())
 }
 
-/// Establish all watches before the first catalog round trip.
+/// Establish all watches before extracting pins. With `PinSource::Local` (live capture),
+/// extracts all missing pins in one in-process catalog pass and verifies custody adoption
+/// once, eliminating Plane 3 RPC latency and per-order round trips.
 pub(super) fn preload(
     keys: std::collections::BTreeSet<Key>,
-    client: &mut CatalogClient,
+    source: &mut PinSource,
     writer: &TapeWriter,
     ledger: &Ledger,
     stop: &StopSignal,
 ) -> Result<BTreeMap<Key, String>, String> {
-    let mut jobs = Vec::new();
+    if keys.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut jobs = Vec::with_capacity(keys.len());
+    let mut max_through = 0u64;
     for (origin, key) in keys {
         let listing = Agreement::of(exact::name::Scoped::of(&key.0, &key.1));
         let watch = writer.append_durable(intake::pin::watch(&listing))
             .map_err(|err| format!("custody_watch_wal_failed:{err}"))?;
-        jobs.push(Lookup { origin, listing, through: watch.seq.0 + 1 });
+        let through = watch.seq.0 + 1;
+        max_through = max_through.max(through);
+        jobs.push(Lookup { origin, listing, through });
     }
     let mut failures = BTreeMap::new();
-    for job in jobs {
-        let key = (job.origin.clone(), view::scoped_key(job.listing.id()));
-        if let Err(reason) = fetch(client, &job, writer, stop, ledger, &key) {
-            failures.insert(key, reason);
+    match source {
+        PinSource::Local(catalog) => {
+            let requests: Vec<(String, Agreement)> = jobs
+                .iter()
+                .map(|job| (job.origin.clone(), job.listing.clone()))
+                .collect();
+            let extracted = match catalog.extract_pins(requests, Seq(max_through)) {
+                Ok(pins) => pins,
+                Err(reason) => {
+                    for job in jobs {
+                        let key = (job.origin, view::scoped_key(job.listing.id()));
+                        failures.insert(key, reason.clone());
+                    }
+                    return Ok(failures);
+                }
+            };
+            let mut appended: Vec<(Key, u64)> = Vec::with_capacity(jobs.len());
+            let mut last_seq = None;
+            for (job, pin_res) in jobs.into_iter().zip(extracted) {
+                let key = (job.origin.clone(), view::scoped_key(job.listing.id()));
+                let pin = match pin_res {
+                    Ok(pin) => pin,
+                    Err(reason) => {
+                        failures.insert(key, reason);
+                        continue;
+                    }
+                };
+                if pin.catalog_cut < job.through || pin.catalog_cut > writer.next_seq().0 {
+                    failures.insert(
+                        key,
+                        format!("catalog_cut_mismatch:{}:{}", pin.catalog_cut, job.through),
+                    );
+                    continue;
+                }
+                if stop.is_stopped() {
+                    failures.insert(key, "stopping".into());
+                    continue;
+                }
+                match writer.append_durable(intake::pin::encode_record(&pin)) {
+                    Ok(env) => {
+                        last_seq = Some(env.seq.0);
+                        appended.push((key, pin.catalog_cut));
+                    }
+                    Err(err) => {
+                        stop.trigger("pin_listing_wal_failed");
+                        failures.insert(key, format!("pin_listing_wal_failed:{err}"));
+                    }
+                }
+            }
+            if let Some(seq) = last_seq {
+                let expected = appended.clone();
+                let missing_adopted = ledger
+                    .view_at(Seq(seq + 1), move |view| {
+                        expected
+                            .into_iter()
+                            .filter(|(target, cut)| {
+                                !view.held_pin(&target.1).is_some_and(|held| {
+                                    held.origin == target.0 && held.catalog_cut >= *cut
+                                })
+                            })
+                            .map(|(target, _)| target)
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|_| "custody_ledger_ended")?;
+                for key in missing_adopted {
+                    failures.insert(key, "custody_pin_not_adopted".into());
+                }
+            }
+        }
+        PinSource::Remote(_) => {
+            for job in jobs {
+                let key = (job.origin.clone(), view::scoped_key(job.listing.id()));
+                if let Err(reason) = fetch(source, &job, writer, stop, ledger, &key) {
+                    failures.insert(key, reason);
+                }
+            }
         }
     }
     Ok(failures)
@@ -92,13 +196,17 @@ pub(super) fn preload(
 
 impl Lane {
     pub(super) fn open(
-        path: PathBuf,
+        source_cfg: LaneSource,
         writer: Arc<TapeWriter>,
         ledger: Ledger,
         stop: StopSignal,
         wake: WakeHandle,
         capacity: usize,
     ) -> std::io::Result<Self> {
+        let remote_path = match &source_cfg {
+            LaneSource::Local(_) => None,
+            LaneSource::Remote(path) => Some(path.clone()),
+        };
         // Sequence every watch independently of the catalog's progress.
         // While it catches up to one watch, the next listings already have
         // a fixed lower bound and custody is taking their lifecycle changes.
@@ -129,14 +237,17 @@ impl Lane {
             }
         })?;
         let (reply, done) = mpsc::sync_channel(capacity);
-        let mut client = CatalogClient::new(path.clone(), stop.clone());
+        let mut source = match source_cfg {
+            LaneSource::Local(catalog_ledger) => PinSource::Local(catalog_ledger),
+            LaneSource::Remote(path) => PinSource::Remote(CatalogClient::new(path, stop.clone())),
+        };
         std::thread::Builder::new().name("custody-pins".into()).spawn(move || {
             for request in requests {
                 if stop.is_stopped() {
                     break;
                 }
                 let key = (request.origin.clone(), view::scoped_key(request.listing.id()));
-                let result = fetch(&mut client, &request, &writer, &stop, &ledger, &key);
+                let result = fetch(&mut source, &request, &writer, &stop, &ledger, &key);
                 if reply.send(Answer { key, through: request.through, result }).is_err() {
                     break;
                 }
@@ -148,12 +259,15 @@ impl Lane {
         })?;
         Ok(Self {
             send, done, waiting: BTreeSet::new(), watched: BTreeMap::new(),
-            scan: None, last_scan: None, path,
+            scan: None, last_scan: None, remote_path,
         })
     }
 
     fn available(&self) -> bool {
-        self.path.exists()
+        match &self.remote_path {
+            None => true,
+            Some(path) => path.exists(),
+        }
     }
 
     pub(super) fn request(&mut self, origin: &str, listing: &Agreement, through: u64) -> bool {

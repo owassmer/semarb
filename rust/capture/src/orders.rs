@@ -63,6 +63,7 @@ mod drills;
 pub(crate) mod exercise;
 mod http;
 pub use catalog::CatalogClient;
+pub use pins::PinSource;
 use crate::applier::{Ended, Ledger};
 use crate::governor::{Priority, RateGovernor};
 use crate::{HandleGuard, StopSignal, TwsConfig};
@@ -732,9 +733,12 @@ fn extract_reply_order_id(body: &[u8], path: &[String]) -> Option<String> {
 pub struct PlaneBoundaryConfig {
     pub(crate) warmup: Arc<Warmup>,
     pub(crate) grants: crate::decisions::grants::Shared,
-    /// Mode-`0600` Plane 3 `catalog` Unix socket path (`<tape_dir>/catalog`) for preparation and
-    /// account adoption (`CatalogRequest::Pin` -> `capture:custody/pin-listing`).
+    /// Mode-`0600` Plane 3 `catalog` Unix socket path (`<tape_dir>/catalog`) for standalone
+    /// custody drills without an in-process catalog fold.
     pub catalog_socket: Option<PathBuf>,
+    /// In-process Plane 1 catalog fold (`Applier::Exact`) used by live capture to extract
+    /// listing pins locally in microseconds with zero external `semarb-catalog` RPC.
+    pub catalog_ledger: Option<Ledger>,
     /// Plane 2 shared-memory book cells file (`<ring>.cells`, `tape::shm::cells::CellsReader`)
     /// for taking-order displayed-liquidity verification when `folded.market.is_apart()`.
     pub cells_path: Option<PathBuf>,
@@ -1346,8 +1350,12 @@ pub fn serve_order_boundary_with_planes(
     } else {
         slots
     };
-    let catalog = match planes.catalog_socket.map(|path| {
-        pins::Lane::open(path, writer.clone(), ledger.clone(), stop.clone(), broker_wake.clone(), limit)
+    let lane_source = planes
+        .catalog_ledger
+        .map(pins::LaneSource::Local)
+        .or_else(|| planes.catalog_socket.map(pins::LaneSource::Remote));
+    let catalog = match lane_source.map(|source| {
+        pins::Lane::open(source, writer.clone(), ledger.clone(), stop.clone(), broker_wake.clone(), limit)
     }).transpose() {
         Ok(lane) => lane,
         Err(err) => {

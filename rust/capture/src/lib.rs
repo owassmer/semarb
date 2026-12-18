@@ -1064,7 +1064,7 @@ fn run_with(
         sources: orders::exercise::Sources::new(applier::cells_path(&config.directory, config.bus.as_ref()), run_id),
         ledger: custody_ledger.clone(),
         credentials: Arc::clone(&config.credentials),
-        catalog: orders::CatalogClient::new(config.directory.join("catalog"), stop.clone()),
+        catalog: orders::PinSource::Local(catalog_ledger.clone()),
         stop: stop.clone(),
         reactor: exec_reactor,
     });
@@ -1182,7 +1182,8 @@ fn run_with(
         let planes = orders::PlaneBoundaryConfig {
             warmup,
             grants,
-            catalog_socket: Some(config.directory.join("catalog")),
+            catalog_socket: None,
+            catalog_ledger: Some(catalog_ledger.clone()),
             cells_path: Some(applier::cells_path(&config.directory, config.bus.as_ref())),
             local_orders: exec_inbox,
         };

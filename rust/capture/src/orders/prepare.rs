@@ -28,7 +28,7 @@ pub(crate) struct Context {
     pub ledger: Ledger,
     pub sources: exercise::Sources,
     pub credentials: Arc<Credentials>,
-    pub catalog: CatalogClient,
+    pub catalog: pins::PinSource,
     pub stop: StopSignal,
     pub reactor: Option<super::reactor::Handle>,
 }

@@ -4794,6 +4794,7 @@ mod plane1_custody_drills {
                 grants,
                 warmup: warmup.clone(),
                 catalog_socket: Some(catalog_path.clone()),
+                catalog_ledger: None,
                 cells_path: Some(cells_path.clone()),
                 local_orders: None,
             };
@@ -4937,7 +4938,7 @@ mod plane1_custody_drills {
             sources: super::super::exercise::Sources::new(cells_path.clone(), run_id),
             ledger: ledger.clone(),
             credentials: cfg.credentials.clone(),
-            catalog: super::super::CatalogClient::new(catalog_path.clone(), stop.clone()),
+            catalog: super::super::PinSource::Remote(super::super::CatalogClient::new(catalog_path.clone(), stop.clone())),
             stop: stop.clone(),
             reactor: None,
         };
@@ -5611,6 +5612,7 @@ mod plane1_custody_drills {
                 grants: Default::default(),
                 warmup: Default::default(),
                 catalog_socket: Some(catalog_path),
+                catalog_ledger: None,
                 cells_path: None,
                 local_orders: None,
             };
@@ -5738,7 +5740,7 @@ mod plane1_custody_drills {
             CatalogReply::Pinned(Box::new(pin))
         }).expect("catalog service");
         let (_poll, wake) = wire::poll::WakeablePoll::new().expect("poll");
-        let mut lane = Lane::open(path.clone(), Arc::clone(&writer), ledger.clone(), stop.clone(), wake, 2)
+        let mut lane = Lane::open(super::super::pins::LaneSource::Remote(path.clone()), Arc::clone(&writer), ledger.clone(), stop.clone(), wake, 2)
             .expect("start pin lane");
         assert!(lane.request("kalshi", &first, through));
         assert_eq!(asked.recv_timeout(Duration::from_secs(10)).expect("first ask"), through + 1);
@@ -6370,6 +6372,7 @@ mod plane1_custody_drills {
                 grants,
                 warmup: warmup.clone(),
                 catalog_socket: Some(catalog_path.clone()),
+                catalog_ledger: None,
                 cells_path: Some(cells_path.clone()),
                 local_orders: None,
             };
@@ -6514,7 +6517,7 @@ mod plane1_custody_drills {
             sources: super::super::exercise::Sources::new(cells_path.clone(), run_id),
             ledger: ledger.clone(),
             credentials: cfg.credentials.clone(),
-            catalog: super::super::CatalogClient::new(catalog_path.clone(), stop.clone()),
+            catalog: super::super::PinSource::Remote(super::super::CatalogClient::new(catalog_path.clone(), stop.clone())),
             stop: stop.clone(),
             reactor: None,
         };
@@ -7142,6 +7145,7 @@ mod plane1_custody_drills {
                 grants,
                 warmup: warmup.clone(),
                 catalog_socket: Some(catalog_path.clone()),
+                catalog_ledger: None,
                 cells_path: Some(cells_path.clone()),
                 local_orders: Some(Arc::new(Mutex::new(Some(exec_inbox)))),
             };
@@ -7170,7 +7174,7 @@ mod plane1_custody_drills {
             sources: super::super::exercise::Sources::new(cells_path.clone(), run_id),
             ledger: ledger.clone(),
             credentials: cfg.credentials.clone(),
-            catalog: super::super::CatalogClient::new(catalog_path.clone(), stop.clone()),
+            catalog: super::super::PinSource::Remote(super::super::CatalogClient::new(catalog_path.clone(), stop.clone())),
             stop: stop.clone(),
             reactor: Some(exec_reactor),
         };
@@ -7855,6 +7859,179 @@ mod order_fast_path_drills {
             cancel_ns[199],
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Positive and adversarial control for `CONSTITUTION.md §1.2, §IV.1, §XI.2`:
+    /// live capture extracts listing pins directly from its own in-process Plane 1 catalog fold
+    /// (`PinSource::Local`) with ZERO external `semarb-catalog` Unix socket/process, produces
+    /// pins whose `(catalog_cut, catalog_chain)` verify bit-identically under `intake::bus::join`,
+    /// adopts listings through `pins::Lane` with no catalog socket on disk, and fails closed
+    /// immediately on undeclared listings or wrong-plane extraction.
+    #[test]
+    fn local_catalog_pin_source_links_catalog_chain_and_works_without_external_catalog_socket() {
+        use super::super::pins::{preload, Lane, LaneSource, PinSource};
+        use intake::bus::join::{Follower, Replica};
+        use intake::bus::Followed;
+        use tape::record::Seq;
+
+        let dir = scratch("local-pin-source");
+        let ring = dir.join("pub.ring");
+        let bus = crate::applier::Bus {
+            ring: ring.clone(),
+            bytes: 16 * 1024 * 1024,
+        };
+        let writer = Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("open"));
+        let stop = StopSignal::new();
+        let run_id = clock::now().wall_ns;
+        let latency = Arc::new(crate::latency::LatencyRegistry::new());
+        let crate::applier::Running {
+            catalog: (catalog_thread, catalog_ledger),
+            custody: (custody_thread, custody_ledger),
+        } = crate::applier::spawn_run(
+            &writer,
+            Some(&bus),
+            None,
+            run_id,
+            &latency,
+            &stop,
+        )
+        .expect("spawn_run");
+
+        writer
+            .append_durable(Record::Began {
+                run_id,
+                monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0; 32],
+            })
+            .expect("began");
+        for origin in ["capture", "kalshi"] {
+            writer
+                .append_durable(intake::declarations::readers(origin))
+                .expect("readers");
+        }
+        for kind in ["series", "events", "markets"] {
+            writer
+                .append_durable(Record::Frame {
+                    stream_id: 1,
+                    origin: "kalshi".into(),
+                    channel: format!("rest/{kind}"),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 200,
+                    payload: evidence::read(&format!("20261205T0700Z/kalshi/catalog_{kind}.json")),
+                })
+                .expect("recorded Kalshi catalog");
+        }
+        let after_catalog = writer.next_seq();
+        let listings: Vec<Agreement> = catalog_ledger
+            .view_at(after_catalog, |v| {
+                v.resolved_listings().take(3).map(|l| l.agreement).collect()
+            })
+            .expect("catalog view");
+        assert_eq!(listings.len(), 3, "expected 3 real Kalshi listings from recorded fixture");
+        // Confirm NO external `catalog` Unix socket exists anywhere on disk.
+        assert!(!dir.join("catalog").exists());
+
+        // 1. Adversarial wrong-plane control: custody ledger must refuse `extract_pin`.
+        let wrong_plane = custody_ledger.extract_pin("kalshi", &listings[0], after_catalog);
+        assert!(
+            matches!(wrong_plane, Err(ref why) if why == "extract_pin requires catalog ledger"),
+            "custody ledger must fail closed on extract_pin"
+        );
+
+        // 2. Positive + adversarial batched `preload` via `PinSource::Local(catalog_ledger)`:
+        //    two declared real Kalshi listings succeed and pin into custody; one undeclared
+        //    listing fails closed immediately with its per-order reason without blocking them.
+        let undeclared = Agreement::of(Scoped::of(b"kalshi market", b"KX-DOES-NOT-EXIST"));
+        let mut missing = std::collections::BTreeSet::new();
+        missing.insert(("kalshi".to_owned(), view::scoped_key(listings[0].id())));
+        missing.insert(("kalshi".to_owned(), view::scoped_key(listings[1].id())));
+        missing.insert(("kalshi".to_owned(), view::scoped_key(undeclared.id())));
+        let mut source = PinSource::Local(catalog_ledger.clone());
+        let failures = preload(missing, &mut source, &writer, &custody_ledger, &stop)
+            .expect("local preload");
+        assert_eq!(failures.len(), 1, "only the undeclared listing may fail: {failures:?}");
+        let undeclared_err = failures
+            .get(&("kalshi".to_owned(), view::scoped_key(undeclared.id())))
+            .expect("undeclared failure recorded");
+        assert!(
+            matches!(
+                undeclared_err.split_once(':'),
+                Some((_, "the catalog holds no declaration of this listing at its cut"))
+            ),
+            "unexpected undeclared reason: {undeclared_err}"
+        );
+
+        let k0 = view::scoped_key(listings[0].id());
+        let k1 = view::scoped_key(listings[1].id());
+        let held_both = custody_ledger
+            .view_now(move |v| {
+                v.held_pin(&k0).is_some_and(|p| p.origin == "kalshi")
+                    && v.held_pin(&k1).is_some_and(|p| p.origin == "kalshi")
+            })
+            .expect("custody held check");
+        assert!(held_both, "both declared listings must be held in custody via PinSource::Local");
+
+        // 3. Background `pins::Lane` with `LaneSource::Local` adopts the third listing with zero
+        //    external catalog socket on disk.
+        let (_poll, wake) = wire::poll::WakeablePoll::new().expect("poll");
+        let mut lane = Lane::open(
+            LaneSource::Local(catalog_ledger.clone()),
+            Arc::clone(&writer),
+            custody_ledger.clone(),
+            stop.clone(),
+            wake,
+            4,
+        )
+        .expect("start local pin lane");
+        let through3 = writer.next_seq().0;
+        assert!(lane.request("kalshi", &listings[2], through3));
+        let k2 = view::scoped_key(listings[2].id());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            lane.collect().expect("collect lane");
+            let key = k2.clone();
+            if custody_ledger
+                .view_now(move |v| v.held_pin(&key).is_some_and(|p| p.origin == "kalshi"))
+                .expect("custody lane check")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "local pin lane failed to adopt listing 3");
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(lane);
+
+        // 4. Exact joined-ring verification: `intake::bus::join::Follower` verifies every
+        //    `Op::PinListing`'s `(catalog_cut, catalog_chain)` against the live `catalog` ring!
+        let target = writer.next_seq().0;
+        catalog_ledger.view_at(Seq(target), |_| ()).expect("catalog caught up");
+        custody_ledger.view_at(Seq(target), |_| ()).expect("custody caught up");
+        let mut joined = Follower::attach(&ring, Replica::new(writer.blob_store())).expect("open joined follower");
+        let join_deadline = Instant::now() + Duration::from_secs(10);
+        while joined.covered() < target {
+            match joined.poll_through(target).expect("joined follower verifies exact catalog_chain") {
+                Followed::Step(_) => {}
+                Followed::Level => {
+                    assert!(Instant::now() < join_deadline, "joined follower stalled before {target}");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Followed::Gap { .. } => panic!("unexpected ring gap in local pin drill"),
+            }
+        }
+        for listing in &listings {
+            let k = view::scoped_key(listing.id());
+            assert!(
+                joined.view().held_pin(&k).is_some_and(|p| p.origin == "kalshi"),
+                "joined follower must hold chain-verified pin for listing"
+            );
+        }
+
+        stop.trigger("drill_done");
+        writer.close("drill_done").expect("close");
+        catalog_thread.join().expect("catalog joined");
+        custody_thread.join().expect("custody joined");
         let _ = fs::remove_dir_all(&dir);
     }
 }
