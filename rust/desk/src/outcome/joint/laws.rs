@@ -433,6 +433,74 @@ impl<'a> LawBook<'a> {
                 }
             })
     }
+
+    /// Return every origin group of size >= 2 coupled by any settlement, order, sequential,
+    /// or forecast law in this book so per-island partitioning preserves exact multi-venue
+    /// coupling without serializing disjoint venues.
+    pub fn cross_origin_couplings(
+        &self,
+        claim_origins: &BTreeMap<Key, Vec<String>>,
+    ) -> Vec<Vec<String>> {
+        let mut groups: Vec<Vec<String>> = Vec::new();
+        let mut collect = |law: &Law| {
+            let mut origins: BTreeSet<&str> = BTreeSet::new();
+            match law {
+                Law::World { at, .. } => {
+                    for (origin, _, _) in at.iter() {
+                        origins.insert(origin.as_str());
+                    }
+                }
+                Law::Rows { claims, .. } => {
+                    for key in claims {
+                        if let Some(list) = claim_origins.get(key) {
+                            for origin in list {
+                                origins.insert(origin.as_str());
+                            }
+                        }
+                    }
+                }
+                Law::Combination { output, legs, .. } => {
+                    for key in std::iter::once(output).chain(legs.iter().map(|(k, _)| k)) {
+                        if let Some(list) = claim_origins.get(key) {
+                            for origin in list {
+                                origins.insert(origin.as_str());
+                            }
+                        }
+                    }
+                }
+                Law::Event { parts, .. } => {
+                    for part in parts {
+                        origins.insert(part.order.origin.as_str());
+                    }
+                }
+                Law::SequentialFill { parent, child, .. }
+                | Law::SequentialConditionalFill { parent, child, .. } => {
+                    origins.insert(parent.origin.as_str());
+                    origins.insert(child.origin.as_str());
+                }
+                Law::Contact { .. } | Law::ConditionalFill { .. } | Law::Accrual(_) => {}
+            }
+            if origins.len() > 1 {
+                groups.push(origins.into_iter().map(str::to_owned).collect());
+            }
+        };
+        for &(_, law) in &self.index.settlement {
+            collect(law);
+        }
+        for rows in self.index.orders.values() {
+            for &(_, law) in rows {
+                collect(law);
+            }
+        }
+        if let Some(forecast) = self.index.forecast {
+            for segment in forecast.segments().values() {
+                for law in segment.iter() {
+                    collect(law);
+                }
+            }
+        }
+        groups
+    }
 }
 
 impl<'a> Index<'a> {

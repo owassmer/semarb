@@ -1045,7 +1045,7 @@ fn run_with(
     let (exec_reactor, exec_inbox) = if config.word_path.is_some() {
         match orders::reactor::spawn(stop.clone()) {
             Ok((handle, inbox)) => (
-                Some(handle),
+                Some(Arc::new(handle)),
                 Some(Arc::new(std::sync::Mutex::new(Some(inbox)))),
             ),
             Err(error) => {

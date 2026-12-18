@@ -839,6 +839,43 @@ fn component_linear_upper_exact(
     Ok(max_x.sub(&hold_floor).max(&Q::zero()))
 }
 
+/// Sound O(|legs|) upper bound on an unfinished straggler component's maximum possible log-growth
+/// contribution when fast disjoint winners preempt it on live `Goal::Publish`:
+/// `log(1 + Δ_k / W) <= max_w Δ_k^+ / full_low`, computed without running any LP or simplex pivot.
+fn trivial_component_upper(part: &Part, full_low: &Q) -> Result<Q> {
+    let sub = &part.sub.domain;
+    let n = sub.columns;
+    let mut max_pos = vec![Q::zero(); n];
+    let mut max_neg = vec![Q::zero(); n];
+    for scope in &sub.scopes {
+        for leg in &scope.legs {
+            let mut best_pos = Q::zero();
+            let mut worst_neg = Q::zero();
+            for c in &leg.cash {
+                if q_lt(&best_pos, c) {
+                    best_pos = c.clone();
+                }
+                if q_lt(c, &worst_neg) {
+                    worst_neg = c.clone();
+                }
+            }
+            max_pos[leg.column] = max_pos[leg.column].add(&best_pos);
+            max_neg[leg.column] = max_neg[leg.column].add(&worst_neg.neg());
+        }
+    }
+    let mut cash_cap = Q::zero();
+    for j in 0..n {
+        let up = part.upper[j].sub(&part.hold[j]);
+        if up.is_positive() && max_pos[j].is_positive() {
+            cash_cap = cash_cap.add(&max_pos[j].mul(&up));
+        }
+        if part.hold[j].is_positive() && max_neg[j].is_positive() {
+            cash_cap = cash_cap.add(&max_neg[j].mul(&part.hold[j]));
+        }
+    }
+    q_div(&cash_cap, full_low)
+}
+
 struct LiftCtx<'a> {
     problem: &'a FactoredProblem,
     hold: &'a [Q],
@@ -952,13 +989,30 @@ fn certify_compositional(
     ctx: &LiftCtx<'_>,
     active_parts: &[bool],
 ) -> Result<Option<(WorstCase, Allocation)>> {
-    let p = ctx.problem;
+    let solved_refs: Vec<Option<&(WorstCase, Allocation)>> =
+        ctx.solved.iter().map(Some).collect();
+    certify_compositional_subset(
+        ctx.problem,
+        ctx.hold,
+        ctx.terms,
+        ctx.parts,
+        &solved_refs,
+        ctx.full_upper,
+        active_parts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn certify_compositional_subset(
+    p: &FactoredProblem,
+    hold: &[Q],
+    terms: u64,
+    parts: &[Part],
+    solved: &[Option<&(WorstCase, Allocation)>],
+    full_upper: &Q,
+    active_parts: &[bool],
+) -> Result<Option<(WorstCase, Allocation)>> {
     let d = &p.domain;
-    let hold = ctx.hold;
-    let terms = ctx.terms;
-    let parts = ctx.parts;
-    let solved = ctx.solved;
-    let full_upper = ctx.full_upper;
 
     let mut units = hold.to_vec();
     let mut prices = vec![Q::zero(); p.portfolio_b.len()];
@@ -966,7 +1020,13 @@ fn certify_compositional(
     let mut rounds = 0usize;
     let mut generated = 0usize;
 
-    for (k, (part, (_, alloc))) in parts.iter().zip(solved).enumerate() {
+    for (k, (part, entry)) in parts.iter().zip(solved).enumerate() {
+        let Some((_, alloc)) = entry else {
+            if active_parts[k] {
+                return Ok(None);
+            }
+            continue;
+        };
         rounds += alloc.rounds;
         generated += alloc.generated;
         if active_parts[k] {
@@ -1006,10 +1066,13 @@ fn certify_compositional(
     let mut run_hi = h_high.clone();
     let mut total_gain = Q::zero();
 
-    for (k, (part, (_, alloc))) in parts.iter().zip(solved).enumerate() {
+    for (k, (part, entry)) in parts.iter().zip(solved).enumerate() {
         if !active_parts[k] {
             continue;
         }
+        let Some((_, alloc)) = entry else {
+            return Ok(None);
+        };
         check_deadline()?;
         let (delta_min, delta_max) = component_delta_range(&part.sub.domain, &alloc.units, &part.hold);
         let next_lo = run_lo.add(&delta_min);
@@ -1440,6 +1503,14 @@ pub(super) fn solve_partitioned(
     let next = std::sync::atomic::AtomicUsize::new(0);
     let dl = current_deadline();
     let intr = current_interrupt();
+    // On live timed/interruptible `Goal::Publish`, once the first fast disjoint winner certifies,
+    // allow a bounded grace window for sibling fast components and then preempt multi-second
+    // stragglers cleanly so fast winners emit asynchronously without head-of-line stalls.
+    // Untimed deterministic replay (`dl.is_none() && intr.is_none()`) never arms a wave cutoff.
+    // classified(measured_machine): 500 ms fast-wave grace window after first certified winner
+    const FAST_WAVE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+    let wave_deadline = (goal == Goal::Publish && (dl.is_some() || intr.is_some()))
+        .then(|| std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new()));
     type PartOutcome = Result<(WorstCase, Allocation)>;
     let results: Vec<std::sync::Mutex<Option<PartOutcome>>> =
         (0..parts.len()).map(|_| std::sync::Mutex::new(None)).collect();
@@ -1451,38 +1522,121 @@ pub(super) fn solve_partitioned(
             let next = &next;
             let results = &results;
             let intr = intr.clone();
+            let wave = wave_deadline.clone();
             scope.spawn(move || {
                 with_deadline(dl, || {
                     with_interrupt(intr, || {
-                        while let Some(&k) =
-                            order.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                        {
-                            let part = &parts[k];
-                            let answer = solve_component(
-                                &part.sub,
-                                &part.hold,
-                                &part.upper,
-                                tolerance,
-                                terms,
-                                goal,
-                            );
-                            let mut slot = results[k].lock().expect("component slot");
-                            *slot = Some(answer);
-                        }
+                        crate::factored::with_wave_deadline(wave.clone(), || {
+                            while let Some(&k) =
+                                order.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                            {
+                                let part = &parts[k];
+                                let answer = solve_component(
+                                    &part.sub,
+                                    &part.hold,
+                                    &part.upper,
+                                    tolerance,
+                                    terms,
+                                    goal,
+                                );
+                                if let (Some(cell), Ok((_, alloc))) = (&wave, &answer) {
+                                    if alloc.gain.is_positive() && alloc.units != part.hold {
+                                        let _ = cell.set(std::time::Instant::now() + FAST_WAVE_GRACE);
+                                    }
+                                }
+                                let mut slot = results[k].lock().expect("component slot");
+                                *slot = Some(answer);
+                            }
+                        })
                     })
                 });
             });
         }
     });
 
-    let mut solved: Vec<(WorstCase, Allocation)> = Vec::with_capacity(parts.len());
+    let mut solved_opt: Vec<Option<(WorstCase, Allocation)>> = Vec::with_capacity(parts.len());
+    let mut budget_hit = false;
     for slot in results {
-        let answer = slot
-            .into_inner()
-            .expect("component slot")
-            .ok_or_else(|| invalid("missing component solve result"))??;
-        solved.push(answer);
+        match slot.into_inner().expect("component slot") {
+            Some(Ok(answer)) => solved_opt.push(Some(answer)),
+            Some(Err(ProposerError::BudgetExceeded)) if goal == Goal::Publish => {
+                budget_hit = true;
+                solved_opt.push(None);
+            }
+            Some(Err(err)) => return Err(err),
+            None if goal == Goal::Publish => {
+                budget_hit = true;
+                solved_opt.push(None);
+            }
+            None => return Err(invalid("missing component solve result")),
+        }
     }
+
+    if budget_hit {
+        let partial_winners: Vec<usize> = solved_opt
+            .iter()
+            .zip(&parts)
+            .enumerate()
+            .filter_map(|(k, (entry, part))| {
+                let (_, alloc) = entry.as_ref()?;
+                (alloc.gain.is_positive() && alloc.units != part.hold).then_some(k)
+            })
+            .collect();
+        if partial_winners.is_empty() {
+            return Err(ProposerError::BudgetExceeded);
+        }
+        let t_solve = t0.elapsed().as_secs_f64();
+        let t_upper_start = std::time::Instant::now();
+        let mut full_upper = Q::zero();
+        for (part, entry) in parts.iter().zip(&solved_opt) {
+            let bound = match entry {
+                Some((_, alloc)) => {
+                    component_linear_upper(part, &alloc.worst, &full_low, &full_high, goal)?
+                }
+                None => trivial_component_upper(part, &full_low)?,
+            };
+            full_upper = full_upper.add(&bound);
+        }
+        let t_upper = t_upper_start.elapsed().as_secs_f64();
+        let t_lift_start = std::time::Instant::now();
+        let solved_refs: Vec<Option<&(WorstCase, Allocation)>> =
+            solved_opt.iter().map(Option::as_ref).collect();
+        let mut active_all = vec![false; parts.len()];
+        for &k in &partial_winners {
+            active_all[k] = true;
+        }
+        let certified = with_interrupt(None, || {
+            crate::factored::with_wave_deadline(None, || {
+                certify_compositional_subset(
+                    p,
+                    hold,
+                    terms,
+                    &parts,
+                    &solved_refs,
+                    &full_upper,
+                    &active_all,
+                )
+            })
+        })?;
+        if let Some((inc, alloc)) = certified {
+            if profile {
+                eprintln!(
+                    "components_profile parts={} solved={} winners={} solve_s={t_solve:.3} upper_s={t_upper:.3} lift_s={:.3} outcome=compositional_fast_wave",
+                    parts.len(),
+                    solved_opt.iter().filter(|e| e.is_some()).count(),
+                    partial_winners.len(),
+                    t_lift_start.elapsed().as_secs_f64()
+                );
+            }
+            return Ok((inc, alloc));
+        }
+        return Err(ProposerError::BudgetExceeded);
+    }
+
+    let solved: Vec<(WorstCase, Allocation)> = solved_opt
+        .into_iter()
+        .map(|entry| entry.ok_or_else(|| invalid("missing component solve result")))
+        .collect::<Result<_>>()?;
 
     // Case 1: Every disjoint component proved stationary hold (`gain == 0`, `upper == 0`) with
     // constant incumbent wealth: lift their adverse supports into one exact global certificate.
@@ -2161,5 +2315,33 @@ mod tests {
         .unwrap();
         assert!(bundle_alloc.gain.is_positive());
         assert!(bundle_alloc.units[0].is_positive() && bundle_alloc.units[1].is_positive());
+
+        // 4. Fast-wave partial certification: when a straggler component is preempted (`None`)
+        //    after fast disjoint winners close, `certify_compositional_subset` +
+        //    `trivial_component_upper` certifies the completed winners cleanly while holding the
+        //    straggler at `hold` with sound `full_upper >= gain`.
+        let (parts, full_low, full_high) = partition(&p, &hold, &upper).unwrap().unwrap();
+        let solved0 = solve_component(&parts[0].sub, &parts[0].hold, &parts[0].upper, &q(1, 100), 12, Goal::Publish).unwrap();
+        let solved1 = solve_component(&parts[1].sub, &parts[1].hold, &parts[1].upper, &q(1, 100), 12, Goal::Publish).unwrap();
+        let partial_refs = [Some(&solved0), Some(&solved1), None];
+        let u0 = component_linear_upper(&parts[0], &solved0.1.worst, &full_low, &full_high, Goal::Publish).unwrap();
+        let u1 = component_linear_upper(&parts[1], &solved1.1.worst, &full_low, &full_high, Goal::Publish).unwrap();
+        let u2 = trivial_component_upper(&parts[2], &full_low).unwrap();
+        let partial_upper = u0.add(&u1).add(&u2);
+        let (_, partial_alloc) = certify_compositional_subset(
+            &p,
+            &hold,
+            12,
+            &parts,
+            &partial_refs,
+            &partial_upper,
+            &[true, true, false],
+        )
+        .unwrap()
+        .expect("partial fast-wave winners must certify compositionally");
+        assert!(partial_alloc.gain.is_positive());
+        assert!(!q_lt(&partial_alloc.upper, &partial_alloc.gain));
+        assert!(partial_alloc.units[0].is_positive() && partial_alloc.units[1].is_positive());
+        assert!(partial_alloc.units[2].is_zero());
     }
 }

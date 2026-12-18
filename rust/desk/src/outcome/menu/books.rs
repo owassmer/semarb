@@ -795,7 +795,16 @@ impl MenuState {
         let dirty_before = self.directory.dirty.len();
         for key in self.funding.update(&bankroll.pools) {
             if let Some(slots) = self.by_account.get(&key) {
-                self.directory.dirty.extend(slots);
+                for &slot in slots {
+                    if self
+                        .names
+                        .get(slot)
+                        .and_then(Option::as_ref)
+                        .is_none_or(|name| self.directory.funding_sensitive(name))
+                    {
+                        self.directory.dirty.insert(slot);
+                    }
+                }
             }
         }
         self.invalidated.0.insert("funding", self.directory.dirty.len() - dirty_before);

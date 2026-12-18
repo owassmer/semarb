@@ -318,28 +318,59 @@ pub(crate) fn serve(
     mut publication: Publication,
     preparation: Option<crate::orders::prepare::Context>,
 ) {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<PendingSubmission>(1);
-    let grants = publication.grants.clone();
-    let tape = writer.clone();
-    let worker = std::thread::Builder::new().name("custody-prepare".into()).spawn(move || {
-        let Some(mut context) = preparation else { return };
-        for pending in rx {
-            let result = serde_json::from_slice(&pending.payload)
-                .map_err(|_| "malformed_grant_preparation".to_owned())
-                .and_then(|request| context.prepare(&tape, &grants, request))
-                .and_then(|reply| serde_json::to_string(&reply).map_err(|err| err.to_string()));
-            match result {
-                Ok(body) => { let _ = pending.reply(true, &body); }
-                Err(reason) => { let _ = pending.reply(false, &reason); }
+    // classified(measured_machine): four concurrent custody-prepare workers let disjoint venues prepare grants in parallel without head-of-line queuing
+    const PREPARE_WORKERS: usize = 4;
+    // classified(measured_machine): bounded queue for concurrent per-scope prepare_grant requests across active islands
+    const PREPARE_QUEUE: usize = 16;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<PendingSubmission>(PREPARE_QUEUE);
+    let rx = Arc::new(std::sync::Mutex::new(rx));
+    let mut workers = Vec::new();
+    if let Some(root_ctx) = preparation {
+        for idx in 0..PREPARE_WORKERS {
+            let mut context = root_ctx.fork();
+            let grants = publication.grants.clone();
+            let tape = writer.clone();
+            let rx = Arc::clone(&rx);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("custody-prepare-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let pending = {
+                            let Ok(guard) = rx.lock() else { break };
+                            match guard.recv() {
+                                Ok(p) => p,
+                                Err(_) => break,
+                            }
+                        };
+                        let result = serde_json::from_slice(&pending.payload)
+                            .map_err(|_| "malformed_grant_preparation".to_owned())
+                            .and_then(|request| context.prepare(&tape, &grants, request))
+                            .and_then(|reply| serde_json::to_string(&reply).map_err(|err| err.to_string()));
+                        match result {
+                            Ok(body) => { let _ = pending.reply(true, &body); }
+                            Err(reason) => { let _ = pending.reply(false, &reason); }
+                        }
+                    }
+                })
+            {
+                workers.push(handle);
             }
         }
-    });
+    }
     #[derive(Deserialize)]
-    struct Header { kind: String }
+    struct Header {
+        kind: String,
+        #[serde(default)]
+        scope: String,
+    }
     let result = crate::orders::serve_records(submissions, &stop, |pending| {
         let header = serde_json::from_slice::<Header>(&pending.payload);
         if matches!(&header, Ok(h) if h.kind == "policy_cursor") {
-            match serde_json::to_string(&publication.cursor) {
+            let scope = match &header {
+                Ok(h) => h.scope.as_str(),
+                Err(_) => "",
+            };
+            match serde_json::to_string(&publication.cursor_for(scope)) {
                 Ok(body) => { let _ = pending.reply(true, &body); }
                 Err(error) => { let _ = pending.reply(false, &error.to_string()); }
             }
@@ -359,7 +390,7 @@ pub(crate) fn serve(
         stop.trigger("decision_record_failed");
     }
     drop(tx);
-    if let Ok(handle) = worker {
+    for handle in workers {
         let _ = handle.join();
     }
 }

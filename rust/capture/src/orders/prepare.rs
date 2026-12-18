@@ -30,7 +30,22 @@ pub(crate) struct Context {
     pub credentials: Arc<Credentials>,
     pub catalog: pins::PinSource,
     pub stop: StopSignal,
-    pub reactor: Option<super::reactor::Handle>,
+    pub reactor: Option<Arc<super::reactor::Handle>>,
+}
+
+impl Context {
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            warmup: Arc::clone(&self.warmup),
+            hosts: self.hosts.clone(),
+            ledger: self.ledger.clone(),
+            sources: self.sources.fork(),
+            credentials: Arc::clone(&self.credentials),
+            catalog: self.catalog.fork(),
+            stop: self.stop.clone(),
+            reactor: self.reactor.as_ref().map(Arc::clone),
+        }
+    }
 }
 
 pub(crate) struct Slot {
@@ -458,7 +473,7 @@ pub(crate) fn reconcile(folded: &view::Folded, grants: &Shared, changes: &Change
     if !changes.ready.swap(false, Ordering::AcqRel) {
         return true;
     }
-    let (rights, slots) = {
+    let slots = {
         let mut pending = changes.pending.lock().expect("custody changes");
         if pending.slots.is_empty() {
             drop(pending);
@@ -470,16 +485,19 @@ pub(crate) fn reconcile(folded: &view::Folded, grants: &Shared, changes: &Change
             return false;
         };
         let indices = std::mem::take(&mut pending.slots);
-        let Some(rights) = active.rights.as_ref() else { return true };
-        let slots = indices.into_iter().filter_map(|(seq, i)| {
-            if active.seq != Some(seq) || !active.unspent(i) { return None }
-            let slot = active.prepared.get(i)?.as_ref()?;
-            Some((i, Arc::clone(slot)))
-        }).collect::<Vec<_>>();
-        (Arc::clone(rights), slots)
+        indices.into_iter().filter_map(|(seq, i)| {
+            let scope = active.scope_ref(seq)?;
+            let rights = scope.rights.as_ref()?;
+            if !scope.unspent(i) {
+                return None;
+            }
+            let slot = scope.prepared.get(i)?.as_ref()?;
+            Some((seq, i, Arc::clone(rights), Arc::clone(slot)))
+        }).collect::<Vec<_>>()
     };
     let mut retry = false;
-    for (i, old) in slots {
+    let mut last_rights: Option<Arc<Rights>> = None;
+    for (seq, i, rights, old) in slots {
         changes.work.visited.fetch_add(1, Ordering::Relaxed);
         changes.work.slots.fetch_add(1, Ordering::Relaxed);
         if old.group.check().is_err() || old.check().is_ok() {
@@ -510,18 +528,22 @@ pub(crate) fn reconcile(folded: &view::Folded, grants: &Shared, changes: &Change
             retry = true;
             continue;
         };
-        if active.unspent(i)
-            && active.prepared[i].as_ref().is_some_and(|slot| Arc::ptr_eq(slot, &old))
-        {
-            if active.last_intent.is_some_and(|seq| seq.0 >= folded.view.cut_u64()) {
-                (old.notify)();
-                continue;
+        let last_intent = active.last_intent;
+        if let Some(scope) = active.scope_mut(seq) {
+            if scope.unspent(i)
+                && scope.prepared[i].as_ref().is_some_and(|slot| Arc::ptr_eq(slot, &old))
+            {
+                if last_intent.is_some_and(|intent| intent.0 >= folded.view.cut_u64()) {
+                    (old.notify)();
+                    continue;
+                }
+                changes.work.unchanged.fetch_add(1, Ordering::Relaxed);
+                scope.prepared[i] = Some(Arc::new(next));
             }
-            changes.work.unchanged.fetch_add(1, Ordering::Relaxed);
-            active.prepared[i] = Some(Arc::new(next));
         }
+        last_rights = Some(rights);
     }
-    changes.report(folded.view.cut_u64(), Some(&rights));
+    changes.report(folded.view.cut_u64(), last_rights.as_deref());
     !retry
 }
 
@@ -753,6 +775,10 @@ impl Slot {
     // debit invalidates the former proof and must not revoke that intent.
     pub(crate) fn check_dispatch(&self) -> Result<(), &'static str> {
         self.group.check().map(|_| ())
+    }
+
+    pub(crate) fn origin(&self) -> &str {
+        &self.wire.origin
     }
 
     pub(crate) fn has_pool(&self) -> bool {
@@ -1042,124 +1068,189 @@ impl Context {
         };
         self.warmup.request(&templates, &expires)?;
         let templates = Arc::new(templates);
-        let scan = templates.clone();
-        let missing = self.ledger.view_at(Seq(seq.checked_add(1).ok_or("invalid_decision_seq")?), move |v| {
-            let mut missing = BTreeSet::new();
-            if !v.is_custody_only() {
-                return Err("split_custody_required");
-            }
-            for template in scan.iter() {
-                let request = &template.request;
-                if let Ok(targets) = listings(v, request) {
-                    for listing in targets {
-                        let key = view::scoped_key(listing.id());
-                        if v.held_pin(&key).is_none_or(|pin| pin.origin != request.origin) {
-                            missing.insert((request.origin.clone(), key));
+        // Bind SHM market readers off custody before entering the single custody closure.
+        let markets: Vec<Result<Arc<exercise::Market>, &'static str>> = templates
+            .iter()
+            .map(|t| self.sources.bind(t).map(Arc::new))
+            .collect();
+        let policy_binding = bindings.policy()?.clone();
+        let identities: Vec<intake::execution::ExerciseId> = templates
+            .iter()
+            .map(|t| bindings.exercise_id(&t.request.client_order_id).map_err(str::to_owned))
+            .collect::<Result<_, _>>()?;
+        let order_count = u64::try_from(templates.len()).map_err(|_| "grant_count_overflow")?;
+        let through_target = Seq(seq.checked_add(1).ok_or("invalid_decision_seq")?);
+        type SingleHopBound = (Vec<Option<Arc<Slot>>>, GrantReady, Arc<Rights>);
+        type SingleHopOutcome = Result<SingleHopBound, BTreeSet<(String, view::Key)>>;
+        let run_single_hop = |failures: BTreeMap<(String, view::Key), String>,
+                              allow_missing_preload: bool|
+         -> Result<SingleHopOutcome, String> {
+            let locals: Vec<_> = templates
+                .iter()
+                .map(|exercise| Local::deployment(&exercise.request.origin, &self.hosts, &self.credentials))
+                .collect();
+            let work = Arc::clone(&templates);
+            let expires_local = expires.clone();
+            let markets_local = markets.clone();
+            let policy_local = policy_binding.clone();
+            let identities_local = identities.clone();
+            let changes = Arc::clone(&self.ledger.changes);
+            self.ledger
+                .ask(through_target, move |folded| {
+                    if !folded.view.is_custody_only() {
+                        return Err("split_custody_required".to_owned());
+                    }
+                    if !folded.market.is_apart() {
+                        return Err("split_market_required".to_owned());
+                    }
+                    if allow_missing_preload {
+                        let mut missing = BTreeSet::new();
+                        for template in work.iter() {
+                            let request = &template.request;
+                            if let Ok(targets) = listings(&folded.view, request) {
+                                for listing in targets {
+                                    let key = view::scoped_key(listing.id());
+                                    if folded
+                                        .view
+                                        .held_pin(&key)
+                                        .is_none_or(|pin| pin.origin != request.origin)
+                                    {
+                                        missing.insert((request.origin.clone(), key));
+                                    }
+                                }
+                            }
+                        }
+                        if !missing.is_empty() {
+                            return Ok(Err(missing));
                         }
                     }
-                }
-            }
-            Ok(missing)
-        }).map_err(|_| "custody_ledger_ended")??;
-        let failures = pins::preload(missing, &mut self.catalog, writer, &self.ledger, &self.stop)?;
-        let locals: Vec<_> = templates.iter().map(|exercise| {
-            Local::deployment(&exercise.request.origin, &self.hosts, &self.credentials)
-        }).collect();
-        let work = templates.clone();
-        let (through, bound) = self.ledger.now(move |folded| {
-            if !folded.market.is_apart() {
-                return Err("split_market_required");
-            }
-            folded.view.prune_custody_bindings();
-            let mut venues = BTreeMap::new();
-            let mut invitations = Invitations::default();
-            let rows = work.iter().zip(expires).zip(locals).map(|((exercise, expiry), mut local)| {
-                let column = exercise.request.decision.as_ref().ok_or("missing_decision_reference")?.alternative;
-                invitations.claim(&folded.view, column, &exercise.request)?;
-                let row = bind(folded, exercise, expiry, &mut local, &failures, &mut venues)?;
-                Ok::<_, String>((row, local))
-            }).collect::<Vec<_>>();
-            Ok((folded.view.cut_u64(), rows))
-        }).map_err(|_| "custody_ledger_ended")??;
-        let mut result = GrantReady {
-            binding: bindings.policy()?.clone(),
-            seq, through, orders: u64::try_from(templates.len()).map_err(|_| "grant_count_overflow")?, ready: Vec::new(), failed: BTreeMap::new(),
+                    folded.view.prune_custody_bindings();
+                    let mut venues = BTreeMap::new();
+                    let mut invitations = Invitations::default();
+                    let through = folded.view.cut_u64();
+                    let bound: Vec<_> = work
+                        .iter()
+                        .zip(expires_local)
+                        .zip(locals)
+                        .map(|((exercise, expiry), mut local)| {
+                            let column = exercise
+                                .request
+                                .decision
+                                .as_ref()
+                                .ok_or("missing_decision_reference")?
+                                .alternative;
+                            invitations.claim(&folded.view, column, &exercise.request)?;
+                            let row = bind(folded, exercise, expiry, &mut local, &failures, &mut venues)?;
+                            Ok::<_, String>((row, local))
+                        })
+                        .collect();
+                    let mut result = GrantReady {
+                        binding: policy_local,
+                        seq,
+                        through,
+                        orders: order_count,
+                        ready: Vec::new(),
+                        failed: BTreeMap::new(),
+                    };
+                    let mut groups = BTreeMap::<u64, Vec<_>>::new();
+                    for (i, (template, row)) in work.iter().zip(bound).enumerate() {
+                        let column = template
+                            .request
+                            .decision
+                            .as_ref()
+                            .ok_or("missing_decision_reference")?
+                            .alternative;
+                        groups.entry(column).or_default().push((i, row));
+                    }
+                    let mut prepared = vec![None; work.len()];
+                    for rows in groups.into_values() {
+                        let required = rows.len();
+                        let mut evidence = Vec::new();
+                        let mut members = Vec::new();
+                        for (i, row) in rows {
+                            match row {
+                                Ok(((wire, account, binding), local)) => match &markets_local[i] {
+                                    Ok(market) => {
+                                        members.push((i, wire, account, Arc::clone(market), local));
+                                        evidence.push(binding);
+                                    }
+                                    Err(reason) => {
+                                        result.failed.insert(
+                                            work[i].request.client_order_id.clone(),
+                                            (*reason).into(),
+                                        );
+                                    }
+                                },
+                                Err(reason) => {
+                                    result
+                                        .failed
+                                        .insert(work[i].request.client_order_id.clone(), reason);
+                                }
+                            }
+                        }
+                        let group = if members.len() == required {
+                            Ok(Arc::new(Group::bind(&evidence)))
+                        } else {
+                            Err("alternative_incomplete")
+                        };
+                        for (i, mut wire, account, market, local) in members {
+                            let template = work[i].clone();
+                            let id = template.request.client_order_id.clone();
+                            let group = match &group {
+                                Ok(group) => group.clone(),
+                                Err(reason) => {
+                                    result.failed.insert(id, (*reason).into());
+                                    continue;
+                                }
+                            };
+                            let identity = identities_local[i];
+                            let wal = &mut Arc::get_mut(&mut wire.prepared)
+                                .ok_or("shared_unpublished_wire")?
+                                .wal;
+                            wal.extend_from_slice(br#","exercise_schema":"#);
+                            write_json_str(wal, EXERCISE_SCHEMA);
+                            wal.extend_from_slice(br#","exercise_id":"#);
+                            serde_json::to_writer(wal, &identity).map_err(|e| e.to_string())?;
+                            wire.grant = Some(Arc::new(GrantBytes::prepare(&template)));
+                            let slot = Arc::new(Slot {
+                                identity,
+                                notify: changes.slot(seq, i),
+                                pool: None,
+                                authorization: None,
+                                receipts: std::sync::Mutex::new(
+                                    std::collections::HashSet::with_capacity(template.reads.len()),
+                                ),
+                                local,
+                                pin: template.request.pin_target(),
+                                cancel: matches!(template.request.act, Act::Cancel { .. }),
+                                template: Arc::new(std::sync::Mutex::new(Arc::new(template))),
+                                market,
+                                wire,
+                                account,
+                                group,
+                            });
+                            result.ready.push(id);
+                            prepared[i] = Some(slot);
+                        }
+                    }
+                    // Single custody closure: bind rights and install shared pools immediately.
+                    Ok(Ok(Rights::bind(folded, prepared, result, &changes)))
+                })
+                .map_err(|_| "custody_ledger_ended".to_owned())?
+                .wait()
+                .map_err(|_| "custody_ledger_ended".to_owned())?
         };
-        let mut groups = BTreeMap::<u64, Vec<_>>::new();
-        for (i, (template, row)) in templates.iter().zip(bound).enumerate() {
-            let column = template.request.decision.as_ref().ok_or("missing_decision_reference")?.alternative;
-            groups.entry(column).or_default().push((i, row));
-        }
-        let mut prepared = vec![None; templates.len()];
-        for rows in groups.into_values() {
-            let required = rows.len();
-            let mut evidence = Vec::new();
-            let mut members = Vec::new();
-            for (i, row) in rows {
-                match row {
-                    Ok(((wire, account, binding), local)) => {
-                        match self.sources.bind(&templates[i]) {
-                            Ok(market) => {
-                                members.push((i, wire, account, market, local));
-                                evidence.push(binding);
-                            }
-                            Err(reason) => {
-                                result.failed.insert(templates[i].request.client_order_id.clone(), reason.into());
-                            }
-                        }
-                    }
-                    Err(reason) => {
-                        result.failed.insert(templates[i].request.client_order_id.clone(), reason);
-                    }
+        let (prepared, result, rights) = match run_single_hop(BTreeMap::new(), true)? {
+            Ok(bound) => bound,
+            Err(missing) => {
+                let failures =
+                    pins::preload(missing, &mut self.catalog, writer, &self.ledger, &self.stop)?;
+                match run_single_hop(failures, false)? {
+                    Ok(bound) => bound,
+                    Err(_) => return Err("unexpected_missing_pins_after_preload".into()),
                 }
             }
-            let group = if members.len() == required {
-                Ok(Arc::new(Group::bind(&evidence)))
-            } else {
-                Err("alternative_incomplete")
-            };
-            for (i, mut wire, account, market, local) in members {
-                let template = templates[i].clone();
-                let id = template.request.client_order_id.clone();
-                let group = match &group {
-                    Ok(group) => group.clone(),
-                    Err(reason) => {
-                        result.failed.insert(id, (*reason).into());
-                        continue;
-                    }
-                };
-                let identity = bindings.exercise_id(&id)?;
-                let wal = &mut Arc::get_mut(&mut wire.prepared).ok_or("shared_unpublished_wire")?.wal;
-                wal.extend_from_slice(br#","exercise_schema":"#);
-                write_json_str(wal, EXERCISE_SCHEMA);
-                wal.extend_from_slice(br#","exercise_id":"#);
-                serde_json::to_writer(wal, &identity).map_err(|e| e.to_string())?;
-                wire.grant = Some(Arc::new(GrantBytes::prepare(&template)));
-                let slot = Arc::new(Slot {
-                    identity,
-                    notify: self.ledger.changes.slot(seq, i),
-                    pool: None,
-                    authorization: None,
-                    receipts: std::sync::Mutex::new(std::collections::HashSet::with_capacity(template.reads.len())),
-                    local,
-                    pin: template.request.pin_target(),
-                    cancel: matches!(template.request.act, Act::Cancel { .. }),
-                    template: Arc::new(std::sync::Mutex::new(Arc::new(template))),
-                    market: Arc::new(market),
-                    wire,
-                    account,
-                    group,
-                });
-                result.ready.push(id);
-                prepared[i] = Some(slot);
-            }
-        }
-        // Only complete, market-bound alternatives enter the joint funding
-        // check. The closure reads every predecessor intent durable at entry.
-        let changes = Arc::clone(&self.ledger.changes);
-        let (prepared, result, rights) = self.ledger.now(move |folded| {
-            Rights::bind(folded, prepared, result, &changes)
-        }).map_err(|_| "custody_ledger_ended")?;
+        };
         if result.ready.is_empty() {
             // Every order of the decision was refused. State each one's own reason.
             let reasons = serde_json::to_string(&result.failed).map_err(|e| e.to_string())?;
@@ -1170,6 +1261,11 @@ impl Context {
         }
         let activation = result.activation()?;
         let receipt = Arc::new(result.clone());
+        let next_origins: BTreeSet<String> = prepared
+            .iter()
+            .flatten()
+            .map(|slot| slot.wire.origin.clone())
+            .collect();
         let _switch = grants.switch.lock().map_err(|_| "decision_publication_lost")?;
         let mut current = grants.lock().map_err(|_| "decision_publication_lost")?;
         current.verify_switch(&bindings, &result)?;
@@ -1180,15 +1276,16 @@ impl Context {
             self.stop.trigger("activation_wal_failed");
             err.to_string()
         })?;
-        let prior = current.activate(receipt)?;
+        let (prior, superseded_seqs) =
+            current.activate_with_origins(receipt, Some(next_origins))?;
         current.prepared = prepared;
         current.rights = Some(rights);
         drop(current);
         drop(prior);
         if let Some(reactor) = self.reactor.as_ref() {
             match exec_policy {
-                Some(policy) => reactor.activate(seq, policy)?,
-                None => reactor.supersede(seq),
+                Some(policy) => reactor.activate_scoped(seq, policy, &superseded_seqs)?,
+                None => reactor.disarm_seqs(&superseded_seqs),
             }
         }
         Ok(result)

@@ -19,10 +19,15 @@ pub(super) struct Funding {
 }
 
 impl Funding {
+    /// Update tracked funding pools and return ONLY the `(origin, account)` keys whose
+    /// spendability (`available_cash > maintenance_floor`) flipped or whose pool set changed.
+    /// `live_books` only depends on pool existence and spendability booleans — dollar-level
+    /// headroom changes flow exclusively through `self.accounts` into downstream `Menu` sizing
+    /// without invalidating venue-wide book bindings.
     pub fn update(&mut self, pools: &[PoolAccount]) -> BTreeSet<(String, String)> {
-        let mut affected = BTreeSet::new();
+        let mut spendability_changed = BTreeSet::new();
         if self.pools == pools {
-            return affected;
+            return spendability_changed;
         }
         let mut previous: BTreeMap<_, _> = self.pools.iter().map(|p| (p.key(), p)).collect();
         let mut resized = BTreeSet::new();
@@ -31,10 +36,20 @@ impl Funding {
             if old == Some(pool) {
                 continue;
             }
-            // Conversion sizing reads gross cash. Native ladders and quote
-            // lots read only the available headroom in each payment asset.
             let account = (pool.origin.clone(), pool.account.clone());
-            affected.insert(account.clone());
+            let spendable_now =
+                pool.available_cash.compare(&pool.maintenance_floor) == exact::num::Cmp::Greater;
+            let spendable_changed = match old {
+                Some(prior) => {
+                    let was = prior.available_cash.compare(&prior.maintenance_floor)
+                        == exact::num::Cmp::Greater;
+                    was != spendable_now
+                }
+                None => true,
+            };
+            if spendable_changed {
+                spendability_changed.insert(account.clone());
+            }
             if !old.is_some_and(|prior| {
                 prior.available_cash.sub(&prior.maintenance_floor)
                     == pool.available_cash.sub(&pool.maintenance_floor)
@@ -44,7 +59,7 @@ impl Funding {
         }
         for pool in previous.into_values() {
             let account = (pool.origin.clone(), pool.account.clone());
-            affected.insert(account.clone());
+            spendability_changed.insert(account.clone());
             resized.insert(account);
         }
         if !self
@@ -71,7 +86,7 @@ impl Funding {
         }
         self.accounts = accounts;
         self.pools = pools.to_vec();
-        affected
+        spendability_changed
     }
 
     pub fn account(&self, origin: &str, account: &str) -> Option<&Arc<()>> {
@@ -215,5 +230,60 @@ impl<'a> Inputs<'a> {
             .lock()
             .map_err(|_| "scope compilation poisoned")? = Some(Arc::new(compiled));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::num::{PosMag, Q, Sign};
+
+    #[test]
+    fn funding_update_dirties_books_only_on_spendability_or_pool_membership_change() {
+        let usd = (b"currency".to_vec(), b"USD".to_vec());
+        let q = |n: u64, d: u64| Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(d).unwrap());
+        let mut funding = Funding::default();
+        let mut pools = vec![
+            PoolAccount {
+                origin: "polymarket-us".into(),
+                account: "acct".into(),
+                asset: usd.clone(),
+                available_cash: q(13104, 100),
+                maintenance_floor: Q::zero(),
+                numeraire_rate: Q::one(),
+            },
+            PoolAccount {
+                origin: "coinbase".into(),
+                account: "acct".into(),
+                asset: usd,
+                available_cash: q(21100, 100),
+                maintenance_floor: Q::zero(),
+                numeraire_rate: Q::one(),
+            },
+        ];
+        // Initial insertion dirties both accounts.
+        let initial = funding.update(&pools);
+        assert_eq!(initial.len(), 2);
+        let pmus_v0 = funding.account("polymarket-us", "acct").unwrap().clone();
+        let cb_v0 = funding.account("coinbase", "acct").unwrap().clone();
+
+        // 1-cent fill/reserve move on PMUS: spendability stays true -> ZERO book invalidation,
+        // while PMUS's downstream `account` token updates and Coinbase's stays untouched.
+        pools[0].available_cash = q(13103, 100);
+        assert!(funding.update(&pools).is_empty());
+        let pmus_v1 = funding.account("polymarket-us", "acct").unwrap().clone();
+        assert!(!Arc::ptr_eq(&pmus_v0, &pmus_v1));
+        assert!(Arc::ptr_eq(&cb_v0, funding.account("coinbase", "acct").unwrap()));
+
+        // Coinbase numeraire_rate tick: ZERO book invalidation and ZERO account token churn.
+        pools[1].numeraire_rate = q(101, 100);
+        assert!(funding.update(&pools).is_empty());
+        assert!(Arc::ptr_eq(&cb_v0, funding.account("coinbase", "acct").unwrap()));
+
+        // Pool dropping to 0 flips spendable true -> false: dirties ONLY PMUS.
+        pools[0].available_cash = Q::zero();
+        let depleted = funding.update(&pools);
+        assert_eq!(depleted.len(), 1);
+        assert!(depleted.contains(&("polymarket-us".into(), "acct".into())));
     }
 }

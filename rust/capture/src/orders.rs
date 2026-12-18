@@ -1328,6 +1328,15 @@ pub fn serve_order_boundary_with_planes(
         }
     };
     let broker_wake = wake.clone();
+    let wal_worker = match WalWorker::spawn(Arc::clone(&writer), wake.clone()) {
+        Ok(worker) => worker,
+        Err(err) => {
+            eprintln!("capture: {err}");
+            stop.trigger("wal_worker_launch_failed");
+            lane.join(&stop);
+            return;
+        }
+    };
     let mut http_pool = match OrderHttpPool::open(
         &acting,
         planes.warmup,
@@ -1416,6 +1425,12 @@ pub fn serve_order_boundary_with_planes(
             break;
         }
         http_pool.collect();
+        wal_worker.drain_completed(
+            &ledger, &writer, &creds, &governor, &stop, run_id, &mut lane, &mut inbox,
+        );
+        if stop.is_stopped() {
+            break;
+        }
         if let Some(rx) = parent_outcomes_rx.as_ref() {
             while let Ok(note) = rx.try_recv() {
                 inbox.last_custody_cut = inbox.last_custody_cut.max(note.cut);
@@ -1471,12 +1486,16 @@ pub fn serve_order_boundary_with_planes(
         }
         // Triggered contingent hedges preempt ordinary queued entries so they
         // leave the NIC within microseconds of parent fill confirmation.
+        // When multiple ready triggers sit in the queue (e.g. a 66-order decision
+        // wave from `orders-reactor`), stage their WAL intents and group-commit
+        // them in ONE single `sync_data()` barrier before fanning out concurrently
+        // onto the async non-blocking `http::Lane`.
         let next_work = if let Some((pending, filled)) = inbox.ready_contingent.pop_front() {
             Some((pending, Some(filled)))
         } else {
             inbox.next_order().map(|pending| (pending, None))
         };
-        let Some((pending, contingent_filled)) = next_work else {
+        let Some((first_pending, first_filled)) = next_work else {
             if let Some(catalog) = &mut inbox.catalog {
                 if let Err(reason) = catalog.adopt(&ledger) {
                     stop.trigger(reason);
@@ -1490,21 +1509,47 @@ pub fn serve_order_boundary_with_planes(
             }
             continue;
         };
-        let mut admit = |pending, prior, filled: Option<Q>| {
+        // classified(measured_machine): bound single WAL group-commit burst so guard cancels stay sub-ms
+        const MAX_WAL_BATCH: usize = 64;
+        let mut staged_wal: Vec<StagedWal> = Vec::new();
+        let mut burst = vec![(first_pending, first_filled)];
+        inbox.drain_local();
+        while burst.len() < MAX_WAL_BATCH {
+            let more = if let Some((pending, filled)) = inbox.ready_contingent.pop_front() {
+                Some((pending, Some(filled)))
+            } else {
+                inbox.next_order().map(|pending| (pending, None))
+            };
+            match more {
+                Some(item) => burst.push(item),
+                None => break,
+            }
+        }
+        for (pending, contingent_filled) in burst {
             let mut refresh = None;
             handle_order(
                 pending, &ledger, &writer, &creds, &host_overrides, tws_cfg.as_ref(),
                 &broker_wake, &mut http_pool, &governor, &stop, run_id, &mut lane,
-                &mut inbox, prior, filled, &mut refresh,
+                &mut inbox, None, contingent_filled, &mut refresh, Some(&mut staged_wal),
+                &wal_worker,
             );
-            refresh
-        };
-        if let Some((pending, prior, filled)) = admit(pending, None, contingent_filled) {
-            // Full re-admission binds the new cut, mandate, listing, book,
-            // endpoint and consideration. A second revision closes the fence.
-            let _ = admit(pending, Some(prior), filled);
+            if let Some((pending, prior, filled)) = refresh {
+                // Hand off any staged decision entries asynchronously before re-admitting a direct order.
+                wal_worker.submit_batch(std::mem::take(&mut staged_wal));
+                let mut second_refresh = None;
+                handle_order(
+                    pending, &ledger, &writer, &creds, &host_overrides, tws_cfg.as_ref(),
+                    &broker_wake, &mut http_pool, &governor, &stop, run_id, &mut lane,
+                    &mut inbox, Some(prior), filled, &mut second_refresh, Some(&mut staged_wal),
+                    &wal_worker,
+                );
+            }
         }
+        wal_worker.submit_batch(staged_wal);
     }
+    wal_worker.shutdown(
+        &ledger, &writer, &creds, &governor, &stop, run_id, &mut lane, &mut inbox,
+    );
     for dispatch in inbox.broker.drain() {
         let _ = dispatch.finish(
             uncertain("stopped before TWS reply"),
@@ -3266,6 +3311,8 @@ fn handle_order(
     prior: Option<DirectReservation>,
     mut contingent_filled: Option<Q>,
     refresh: &mut Option<(PendingSubmission, DirectReservation, Option<Q>)>,
+    mut staged_wal: Option<&mut Vec<StagedWal>>,
+    wal_worker: &WalWorker,
 ) {
     let read = || {
         let Some(trigger) = view::encoding::GrantTrigger::decode(&pending.payload)? else {
@@ -3285,7 +3332,7 @@ fn handle_order(
                     } else {
                         (active.preflight(exercise, now)?, true)
                     };
-                    let rights = active.rights.clone();
+                    let rights = active.rights_for_order(&exercise.request.client_order_id);
                     drop(active);
                     slot.bind_full(exercise)?;
                     return Ok((message, Some(slot), rights, slot_fresh));
@@ -3303,7 +3350,10 @@ fn handle_order(
         };
         let (slot, rights) = {
             let active = inbox.grants.try_lock().map_err(|_| "decision_publication_in_progress")?;
-            (active.slot(trigger.seq, trigger.slot)?.clone(), active.rights.clone())
+            (
+                active.slot(trigger.seq, trigger.slot)?.clone(),
+                active.scope_ref(trigger.seq).and_then(|s| s.rights.clone()),
+            )
         };
         let exercise = slot.exercise(&trigger)?;
         let slot_fresh = if exercise.request.contingent.is_some() {
@@ -3528,6 +3578,7 @@ fn handle_order(
     };
 
     let target_sequence = shm_cell.as_ref().map(|(_, image)| image.seq);
+    let shm_target_cell = shm_cell.as_ref().map(|(_, cell)| cell.clone());
 
     // A local exercise never sends a question to the custody fold.
     // The exclusive boundary still sees all intents since the proof cut.
@@ -3656,7 +3707,7 @@ fn handle_order(
         };
         ledger.as_custody(read)
     };
-    let (handled, admitted) = match admission {
+    let (mut handled, admitted) = match admission {
         Ok((cut, closed, state, result)) => {
             (inbox.pending_intents, inbox.reserve_cursor, inbox.live_cancels) = state;
             // Both submission paths append in durable WAL sequence order.
@@ -3919,19 +3970,33 @@ fn handle_order(
             let _ = pending.reply(false, "grant_not_prepared");
             return;
         };
-        if !exercise::target_matches(&order, cell_witness.as_ref()) {
+        let mut refreshed = (*order).clone();
+        if let Err(reason) = slot.market.refresh_and_validate(
+            &mut refreshed,
+            shm_target_cell.as_ref(),
+            run_id,
+            clock::now().monotonic_ns,
+        ) {
+            let _ = pending.reply(false, reason);
+            return;
+        }
+        if !exercise::target_matches(&refreshed, cell_witness.as_ref()) {
             let _ = pending.reply(false, "market_target_mismatch");
             return;
         }
-        if let Err(reason) = slot.market.validate(&order, run_id, clock::now().monotonic_ns) {
+        if let Err(reason) = slot.pin_receipts(&refreshed.reads, &mut evidence_seqs) {
             let _ = pending.reply(false, reason);
             return;
         }
-        if let Err(reason) = slot.pin_receipts(&order.reads, &mut evidence_seqs) {
-            let _ = pending.reply(false, reason);
-            return;
+        let refreshed = Arc::new(refreshed);
+        match &mut handled {
+            HandledSubmission::Prepared(prep) => {
+                prep.authorized = Some(Arc::clone(&refreshed));
+            }
+            #[cfg(test)]
+            HandledSubmission::Wire(_) => {}
         }
-        Some(order)
+        Some(refreshed)
     } else {
         None
     };
@@ -4164,7 +4229,45 @@ fn handle_order(
                 return;
             }
             if !is_cancel {
-                publication = Some(current.validity());
+                publication = Some(current.validity_for_order(client_order_id));
+            }
+            if !is_cancel {
+                if let Some(staged) = staged_wal.as_deref_mut() {
+                    drop(current);
+                    inbox.pending_intents.push(PendingIntent {
+                        seq: u64::MAX,
+                        origin: origin.to_owned(),
+                        account: account.to_owned(),
+                        client_order_id: client_order_id.to_owned(),
+                        asset: Asset::of(Scoped::of(b"asset", asset_code.as_bytes())),
+                        worst_debit: effective_debit,
+                        listing_code: listing_code.clone(),
+                        position,
+                        liquidity: liquidity.map(|checked| checked.reservation),
+                        released: false,
+                        acted: false,
+                    });
+                    let order = AwaitingDurability {
+                        payload_sha256,
+                        pending, source, handled, owned_method, owned_target, owned_account,
+                        listing_code, asset_code, ep_cfg, resolved_host,
+                        is_cancel, priority, deadline_instant, deadline_mono,
+                        http_connection, prepared, target_sequence, market_check,
+                        publication, quote_receipt, ticket_cancel, cancel_target_client,
+                        cancel_native_id, broker_client, resolved_tws_cancel_id,
+                    };
+                    staged.push(StagedWal {
+                        intent,
+                        evidence_seqs,
+                        order,
+                    });
+                    return;
+                }
+            }
+            if let Some(staged) = staged_wal.as_deref_mut() {
+                if !staged.is_empty() {
+                    wal_worker.submit_batch(std::mem::take(staged));
+                }
             }
             let append = writer.append_durable_with_deps(intent, &evidence_seqs);
             if let Ok(env) = &append {
@@ -4172,8 +4275,20 @@ fn handle_order(
             }
             append
         }
-        HandledSubmission::Prepared(_) if is_cancel => writer.append_durable_with_deps(intent, &evidence_seqs),
+        HandledSubmission::Prepared(_) if is_cancel => {
+            if let Some(staged) = staged_wal.as_deref_mut() {
+                if !staged.is_empty() {
+                    wal_worker.submit_batch(std::mem::take(staged));
+                }
+            }
+            writer.append_durable_with_deps(intent, &evidence_seqs)
+        }
         HandledSubmission::Prepared(prep) => {
+            if let Some(staged) = staged_wal {
+                if !staged.is_empty() {
+                    wal_worker.submit_batch(std::mem::take(staged));
+                }
+            }
             if !renewed && prep.funding.as_ref().is_some_and(|proof| !proof.current()) {
                 if let Some((conn, guard)) = http_connection {
                     let (host, port) = split_host_port(&resolved_host, 443);
@@ -4269,6 +4384,181 @@ impl DurableIntent {
             (Some(slot), Some(digest), Some(proof))
                 if proof.seq == seq && proof.identity == slot.identity && proof.payload_sha256 == digest => Ok(()),
             _ => Err("durable_intent_mismatch"),
+        }
+    }
+}
+
+struct StagedWal {
+    intent: Record,
+    evidence_seqs: Vec<Seq>,
+    order: AwaitingDurability,
+}
+
+struct WalDone {
+    orders: Vec<AwaitingDurability>,
+    result: io::Result<Vec<tape::record::Envelope>>,
+}
+
+/// Dedicated async WAL durability worker: moves `sync_data()` completely off the `orders`
+/// boundary thread, automatically group-committing everything queued during the previous
+/// sync and waking the boundary immediately on completion so `guard_cancel`s and contingent
+/// hedges never block on disk durability.
+struct WalWorker {
+    tx: Option<mpsc::Sender<Vec<StagedWal>>>,
+    done_rx: mpsc::Receiver<WalDone>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WalWorker {
+    fn spawn(writer: Arc<TapeWriter>, wake: wire::poll::WakeHandle) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel::<Vec<StagedWal>>();
+        let (done_tx, done_rx) = mpsc::channel::<WalDone>();
+        let thread = std::thread::Builder::new()
+            .name("orders-wal".into())
+            .spawn(move || {
+                // classified(measured_machine): bound dynamic group-commit batch while keeping tail latency sub-ms
+                const MAX_GROUP_COMMIT: usize = 128;
+                while let Ok(mut batch) = rx.recv() {
+                    while batch.len() < MAX_GROUP_COMMIT {
+                        match rx.try_recv() {
+                            Ok(more) => batch.extend(more),
+                            Err(
+                                mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected,
+                            ) => break,
+                        }
+                    }
+                    let mut records = Vec::with_capacity(batch.len());
+                    let mut orders = Vec::with_capacity(batch.len());
+                    for item in batch {
+                        records.push((item.intent, item.evidence_seqs));
+                        orders.push(item.order);
+                    }
+                    let result = writer.append_batch_durable_with_deps(records);
+                    if done_tx.send(WalDone { orders, result }).is_err() {
+                        break;
+                    }
+                    let _ = wake.wake();
+                }
+            })
+            .map_err(|err| format!("spawn orders-wal worker: {err}"))?;
+        Ok(Self {
+            tx: Some(tx),
+            done_rx,
+            thread: Some(thread),
+        })
+    }
+
+    fn submit_batch(&self, batch: Vec<StagedWal>) {
+        if batch.is_empty() {
+            return;
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(batch);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_done(
+        done: WalDone,
+        ledger: &Ledger,
+        writer: &Arc<TapeWriter>,
+        creds: &Credentials,
+        governor: &RateGovernor,
+        stop: &StopSignal,
+        run_id: u64,
+        lane: &mut http::Lane,
+        inbox: &mut OrderInbox,
+    ) {
+        let committed = match done.result {
+            Ok(envs) => envs,
+            Err(err) => {
+                eprintln!("capture: WAL OrderIntent batch F_FULLFSYNC failed: {err}");
+                stop.trigger("wal_fsync_failed");
+                for order in done.orders {
+                    let _ = order.pending.reply(false, "wal_fsync_failed");
+                }
+                return;
+            }
+        };
+        if let Some(last) = committed.last() {
+            if let Ok(mut current) = inbox.grants.lock() {
+                current.last_intent = Some(last.seq);
+            }
+        }
+        for (order, env) in done.orders.into_iter().zip(committed) {
+            let intent_seq = env.seq.0;
+            let client_id = order.source.parts().0.to_owned();
+            if let Some(pending_intent) = inbox
+                .pending_intents
+                .iter_mut()
+                .rev()
+                .find(|p| p.seq == u64::MAX && p.client_order_id == client_id)
+            {
+                pending_intent.seq = intent_seq;
+            }
+            let receipt = order
+                .prepared
+                .as_ref()
+                .zip(order.payload_sha256)
+                .map(|(slot, payload_sha256)| DurableIntent {
+                    seq: intent_seq,
+                    identity: slot.identity,
+                    payload_sha256,
+                });
+            dispatch_committed(
+                order, intent_seq, ledger, writer, creds, governor, stop, run_id, lane, inbox, receipt,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drain_completed(
+        &self,
+        ledger: &Ledger,
+        writer: &Arc<TapeWriter>,
+        creds: &Credentials,
+        governor: &RateGovernor,
+        stop: &StopSignal,
+        run_id: u64,
+        lane: &mut http::Lane,
+        inbox: &mut OrderInbox,
+    ) {
+        while let Ok(done) = self.done_rx.try_recv() {
+            Self::handle_done(
+                done, ledger, writer, creds, governor, stop, run_id, lane, inbox,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shutdown(
+        mut self,
+        ledger: &Ledger,
+        writer: &Arc<TapeWriter>,
+        creds: &Credentials,
+        governor: &RateGovernor,
+        stop: &StopSignal,
+        run_id: u64,
+        lane: &mut http::Lane,
+        inbox: &mut OrderInbox,
+    ) {
+        drop(self.tx.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        while let Ok(done) = self.done_rx.try_recv() {
+            Self::handle_done(
+                done, ledger, writer, creds, governor, stop, run_id, lane, inbox,
+            );
+        }
+    }
+}
+
+impl Drop for WalWorker {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }
@@ -4386,7 +4676,7 @@ fn dispatch_committed(
                 slot.check_dispatch().map_err(io::Error::other)?;
                 slot.market.verify_target(target_sequence).map_err(io::Error::other)?;
                 if let Some(exercise) = &market_check {
-                    slot.market.validate(exercise, run_id, clock::now().monotonic_ns)
+                    slot.market.validate_live(exercise, run_id, clock::now().monotonic_ns)
                         .map_err(io::Error::other)?;
                 }
             }

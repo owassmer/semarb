@@ -79,7 +79,7 @@ pub(crate) struct Serving {
     active: Arc<Bindings>,
     receipt: Arc<GrantReady>,
     spent: Vec<bool>,
-    staged: Option<Arc<Bindings>>,
+    staged: Vec<Arc<Bindings>>,
 }
 
 impl Grants {
@@ -87,7 +87,7 @@ impl Grants {
         let receipt = self.receipt.as_ref().ok_or("missing_active_grant")?;
         Ok(Serving {
             active: self.bindings.clone(), receipt: receipt.clone(), spent: self.spent.clone(),
-            staged: self.staged.as_ref().map(|g| g.bindings.clone()),
+            staged: self.staged.values().map(|g| g.bindings.clone()).collect(),
         })
     }
 }
@@ -129,7 +129,7 @@ impl Retention {
         if receipt.ready.iter().any(|id| !spent[active.entries[id].0] && !covered.contains(id)) {
             return Err("incomplete_retained_grant");
         }
-        if staged.is_some_and(|s| s.entries.keys().any(|id| !s.attribution.eligible(id, &self.halted))) {
+        if staged.iter().any(|s| s.entries.keys().any(|id| !s.attribution.eligible(id, &self.halted))) {
             return Err("ineligible_staged_grant");
         }
         Ok(())

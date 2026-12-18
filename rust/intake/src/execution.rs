@@ -61,6 +61,11 @@ pub struct PolicyCursor {
     pub owner: PolicyOwner,
     pub next_ordinal: u64,
     pub prior: Option<IssuanceReceipt>,
+    /// Independent policy scope key (empty for legacy joint-bankroll cursors, or canonical
+    /// sorted origin key such as `"polymarket-us"` / `"kalshi+polymarket-us"` for per-island
+    /// asynchronous decision streams).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,18 +78,37 @@ pub struct Issuance {
 view::encoded_record!(PolicyId { owner_epoch, generation, scope, digest });
 view::encoded_record!(PolicyOwner { tape, epoch, run });
 view::encoded_record!(IssuanceReceipt { seq, digest, policy });
-view::encoded_record!(PolicyCursor { owner, next_ordinal, prior });
+view::encoded_record!(PolicyCursor { owner, next_ordinal, prior, scope });
+
+/// Canonical sorted scope key for a set of origins (e.g. `"polymarket-us"` or
+/// `"kalshi+polymarket-us"`). Returns an empty string when `origins` is empty.
+pub fn scope_key_from_origins<'a>(origins: impl IntoIterator<Item = &'a str>) -> String {
+    let unique: std::collections::BTreeSet<&str> =
+        origins.into_iter().filter(|o| !o.is_empty()).collect();
+    let mut out = String::new();
+    for (i, origin) in unique.into_iter().enumerate() {
+        if i > 0 {
+            out.push('+');
+        }
+        out.push_str(origin);
+    }
+    out
+}
 
 impl PolicyCursor {
     pub fn new(owner: PolicyOwner) -> Self {
-        Self { owner, next_ordinal: 1, prior: None }
+        Self::for_scope(owner, String::new())
+    }
+
+    pub fn for_scope(owner: PolicyOwner, scope: impl Into<String>) -> Self {
+        Self { owner, next_ordinal: 1, prior: None, scope: scope.into() }
     }
 
     pub fn policy(&self) -> Option<PolicyId> {
         self.prior.as_ref().and_then(|receipt| receipt.policy)
     }
 
-    /// A retained interruption advances the issuance sequence but preserves
+    /// A retained interruption advances the issuance sequence within this scope but preserves
     /// the previous rights, including their original expiry and spent slots.
     pub fn commit(&mut self, seq: u64, digest: [u8; 32], retain: bool) -> Result<(), &'static str> {
         if seq <= self.owner.epoch || self.prior.as_ref().is_some_and(|r| seq <= r.seq) {
@@ -93,14 +117,22 @@ impl PolicyCursor {
         let policy = if retain {
             self.policy()
         } else {
-            Some(PolicyBinding::successor(&self.owner, self.policy(), digest)?.policy)
+            Some(
+                PolicyBinding::successor_for_scope(
+                    &self.owner,
+                    &self.scope,
+                    self.policy(),
+                    digest,
+                )?
+                .policy,
+            )
         };
         self.next_ordinal = self.next_ordinal.checked_add(1).ok_or("issuance_overflow")?;
         self.prior = Some(IssuanceReceipt { seq, digest, policy });
         Ok(())
     }
 
-    /// Only the immediately preceding exact submission can recover a lost
+    /// Only the immediately preceding exact submission in the same scope can recover a lost
     /// acknowledgement. The payload digest includes its complete cursor.
     pub fn compare(&self, proposed: &Self, digest: [u8; 32]) -> Result<Option<u64>, &'static str> {
         if self == proposed {
@@ -111,6 +143,7 @@ impl PolicyCursor {
         }
         if let Some(last) = &self.prior {
             if self.owner == proposed.owner
+                && self.scope == proposed.scope
                 && proposed.next_ordinal.checked_add(1) == Some(self.next_ordinal)
                 && digest == last.digest
             {
@@ -122,13 +155,30 @@ impl PolicyCursor {
 }
 
 impl PolicyBinding {
-    /// Today every activation is jointly certified against one bankroll.
-    /// No disjoint right or second occurrence can be inferred from a guard.
+    /// Legacy joint-bankroll successor (empty scope key).
     pub fn successor(owner: &PolicyOwner, previous: Option<PolicyId>, payload: [u8; 32]) -> Result<Self, &'static str> {
+        Self::successor_for_scope(owner, "", previous, payload)
+    }
+
+    /// Compute the cryptographic successor policy inside `scope_key`. Empty `scope_key` uses the
+    /// legacy joint-bankroll scope digest; non-empty `scope_key` derives an independent domain-
+    /// separated scope digest so disjoint venues/islands never serialize on a shared cursor.
+    pub fn successor_for_scope(
+        owner: &PolicyOwner,
+        scope_key: &str,
+        previous: Option<PolicyId>,
+        payload: [u8; 32],
+    ) -> Result<Self, &'static str> {
         let owner_epoch = owner.epoch;
         let mut scope = tape::sha256::Sha256::new();
-        scope.update(b"semarb:joint-bankroll:v1");
-        scope.update(&owner.tape);
+        if scope_key.is_empty() {
+            scope.update(b"semarb:joint-bankroll:v1");
+            scope.update(&owner.tape);
+        } else {
+            scope.update(b"semarb:scope:v1");
+            scope.update(&owner.tape);
+            scope.update(scope_key.as_bytes());
+        }
         let scope = scope.finalize();
         let mut hash = tape::sha256::Sha256::new();
         hash.update(b"semarb:policy:v1");
@@ -157,7 +207,12 @@ impl PolicyBinding {
     }
 
     pub fn verify(&self, payload: [u8; 32]) -> Result<(), &'static str> {
-        let expected = Self::successor(&self.owner, self.predecessors.first().copied(), payload)?;
+        self.verify_for_scope("", payload)
+    }
+
+    pub fn verify_for_scope(&self, scope_key: &str, payload: [u8; 32]) -> Result<(), &'static str> {
+        let expected =
+            Self::successor_for_scope(&self.owner, scope_key, self.predecessors.first().copied(), payload)?;
         if *self != expected {
             return Err("policy_binding_mismatch");
         }

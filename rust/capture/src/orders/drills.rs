@@ -4926,7 +4926,7 @@ mod plane1_custody_drills {
             "sleeve": "LipQuoting", "is_short_leg": false, "is_buy": true,
         })));
         grant["issuance"] = json!(intake::execution::Issuance {
-            cursor: publication.cursor.clone(), content: tape::blob::sha256_bytes(&serde_json::to_vec(&grant).unwrap()),
+            cursor: publication.cursor_for(""), content: tape::blob::sha256_bytes(&serde_json::to_vec(&grant).unwrap()),
         });
         let seq = publication.record(&writer, Record::EconomicDecision {
             cut: tape::record::Seq(cut), schema: tape::record::ECONOMIC_INLINE_SCHEMA,
@@ -5018,7 +5018,7 @@ mod plane1_custody_drills {
         assert_eq!(interrupted_cut, through);
         let interrupted_chain = publication.chain(&writer, interrupted_cut.0).unwrap();
         let mut interrupted = json!({
-            "issuance": intake::execution::Issuance { cursor: publication.cursor.clone(), content: interrupted_chain },
+            "issuance": intake::execution::Issuance { cursor: publication.cursor_for(""), content: interrupted_chain },
             "cut": interrupted_cut.0, "menu": tape::blob::digest_hex(&menu),
             "chain": tape::blob::digest_hex(&interrupted_chain),
             "acts": [], "orders": [], "authorizations": [], "retain_grant": true,
@@ -5058,7 +5058,7 @@ mod plane1_custody_drills {
         // A durable replacement that is not yet fully prepared cannot
         // revoke the standing pair. Exercise it through both attempts.
         let mut pending = grant.clone();
-        pending["issuance"]["cursor"] = json!(publication.cursor);
+        pending["issuance"]["cursor"] = json!(publication.cursor_for(""));
         let replacement = publication.record(&writer, Record::EconomicDecision {
             cut: tape::record::Seq(cut), schema: tape::record::ECONOMIC_INLINE_SCHEMA,
             payload: serde_json::to_vec(&pending).unwrap(),
@@ -6498,7 +6498,7 @@ mod plane1_custody_drills {
             "authorizations": grant_auths,
         });
         grant["issuance"] = json!(intake::execution::Issuance {
-            cursor: publication.cursor.clone(),
+            cursor: publication.cursor_for(""),
             content: tape::blob::sha256_bytes(&serde_json::to_vec(&grant).unwrap()),
         });
         let seq = publication
@@ -7177,7 +7177,7 @@ mod plane1_custody_drills {
             credentials: cfg.credentials.clone(),
             catalog: super::super::PinSource::Remote(super::super::CatalogClient::new(catalog_path.clone(), stop.clone())),
             stop: stop.clone(),
-            reactor: Some(exec_reactor),
+            reactor: Some(Arc::new(exec_reactor)),
         };
 
         let deadline = clock::now().monotonic_ns + 60_000_000_000;
@@ -7267,7 +7267,7 @@ mod plane1_custody_drills {
                 }],
             });
             grant["issuance"] = json!(intake::execution::Issuance {
-                cursor: publication.cursor.clone(),
+                cursor: publication.cursor_for(""),
                 content: tape::blob::sha256_bytes(&serde_json::to_vec(&grant).unwrap()),
             });
             let seq = publication

@@ -180,6 +180,23 @@ impl Handle {
         })
     }
 
+    /// Fork an independent per-scope handle sharing the underlying `order-transport` audit
+    /// thread while tracking this scope's own `staged` and `current` decision sequence.
+    pub(super) fn fork(&self, ring: &Path) -> Result<Self, String> {
+        let feed =
+            ChangesReader::open(&ring.with_extension("changes")).map_err(|e| e.to_string())?;
+        if feed.run() != self.feed.run() {
+            return Err("reaction fork and feed from different runs".into());
+        }
+        Ok(Self {
+            staged: 0,
+            current: Arc::new(AtomicU64::new(0)),
+            feed,
+            tracker: self.tracker.clone(),
+            audit: None,
+        })
+    }
+
     pub(super) fn snapshot(&self, ring: &Path) -> Result<Snapshot, String> {
         let snapshot = Snapshot::open(ring, self.tracker.clone())?;
         if snapshot.run != self.feed.run() {
@@ -249,13 +266,11 @@ pub(super) struct Publication {
 impl Drop for Handle {
     fn drop(&mut self) {
         self.current.store(0, Ordering::Release);
-        self.tracker.stop();
-        if self
-            .audit
-            .take()
-            .is_some_and(|worker| worker.join().is_err())
-        {
-            eprintln!("order transport worker panicked");
+        if let Some(worker) = self.audit.take() {
+            self.tracker.stop();
+            if worker.join().is_err() {
+                eprintln!("order transport worker panicked");
+            }
         }
     }
 }

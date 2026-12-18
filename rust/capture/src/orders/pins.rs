@@ -17,6 +17,13 @@ pub enum PinSource {
 }
 
 impl PinSource {
+    pub(crate) fn fork(&self) -> Self {
+        match self {
+            Self::Local(catalog) => Self::Local(catalog.clone()),
+            Self::Remote(client) => Self::Remote(client.fork()),
+        }
+    }
+
     pub(crate) fn pin(&mut self, origin: &str, listing: &Agreement, at_least: u64) -> Result<view::custody::PinListing, String> {
         match self {
             Self::Local(catalog) => catalog.extract_pin(origin, listing, Seq(at_least)),

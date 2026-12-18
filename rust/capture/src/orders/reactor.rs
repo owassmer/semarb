@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
         Arc, OnceLock,
     },
@@ -242,16 +242,16 @@ struct ArmedPolicy {
     dispatches: Vec<Vec<Option<ExecDispatch>>>,
     remaining: usize,
     failed: bool,
+    live_flag: Arc<AtomicBool>,
 }
 
 impl ArmedPolicy {
     fn step(
         &mut self,
-        current: &AtomicU64,
         bus: &Bus,
         pending_replies: &mut Vec<PendingReply>,
     ) -> Result<bool, String> {
-        if self.seq != current.load(Ordering::Acquire) {
+        if !self.live_flag.load(Ordering::Acquire) {
             return Ok(false);
         }
         if clock::now().monotonic_ns >= self.last_expiry || self.remaining == 0 {
@@ -259,11 +259,12 @@ impl ArmedPolicy {
         }
         let activate = !self.enabled && self.feed.position() >= self.boundary;
         let seq = self.seq;
+        let live_flag = &self.live_flag;
         let dispatches = &mut self.dispatches;
         let remaining = &mut self.remaining;
         let failed = &mut self.failed;
         let mut emit = |trigger: Trigger<'_>, mut reads: &[MarketRead]| {
-            if seq != current.load(Ordering::Acquire) {
+            if !live_flag.load(Ordering::Acquire) {
                 return;
             }
             let group = &mut dispatches[trigger.region];
@@ -304,29 +305,61 @@ impl ArmedPolicy {
         if self.failed {
             return Err("exec reactor lost order inbox or duplicate trigger slot".into());
         }
-        Ok(self.remaining > 0)
+        Ok(self.remaining > 0 && self.live_flag.load(Ordering::Acquire))
     }
 }
 
+enum ReactorMsg {
+    Arm(Box<ArmedPolicy>),
+    Stop,
+}
+
 /// Handle held by `orders::prepare::Context` to arm or supersede EXEC's in-process guard reactor.
+/// Disjoint-origin policies stay independently armed concurrently; only superseded `seq`s are disarmed.
 pub(crate) struct Handle {
-    current: Arc<AtomicU64>,
-    tx: Sender<Option<ArmedPolicy>>,
+    armed: std::sync::Mutex<BTreeMap<u64, Arc<AtomicBool>>>,
+    tx: Sender<ReactorMsg>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Handle {
-    /// Bump the active sequence without installing a new guard policy, immediately
-    /// disarming any prior policy whose `seq` was superseded.
-    pub(crate) fn supersede(&self, seq: u64) {
-        self.current.store(seq, Ordering::Release);
+    /// Disarm specific superseded decision sequences (leaving disjoint-origin standing policies armed).
+    pub(crate) fn disarm_seqs(&self, seqs: &[u64]) {
+        if let Ok(mut armed) = self.armed.lock() {
+            for seq in seqs {
+                if let Some(flag) = armed.remove(seq) {
+                    flag.store(false, Ordering::Release);
+                }
+            }
+        }
     }
 
-    /// Atomically install a newly committed, custody-verified guard policy on EXEC.
-    pub(crate) fn activate(&self, seq: u64, policy: PreparedPolicy) -> Result<(), String> {
-        self.current.store(seq, Ordering::Release);
+    /// Disarm every active policy (used on full desk withdrawal / Hold).
+    pub(crate) fn supersede(&self, _seq: u64) {
+        if let Ok(mut armed) = self.armed.lock() {
+            for (_, flag) in std::mem::take(&mut *armed) {
+                flag.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Atomically install a newly committed, custody-verified guard policy on EXEC while disarming
+    /// only the overlapping `superseded` sequences (preserving disjoint-origin standing policies).
+    pub(crate) fn activate_scoped(
+        &self,
+        seq: u64,
+        policy: PreparedPolicy,
+        superseded: &[u64],
+    ) -> Result<(), String> {
+        self.disarm_seqs(superseded);
         if policy.remaining == 0 {
             return Ok(());
+        }
+        let live_flag = Arc::new(AtomicBool::new(true));
+        if let Ok(mut armed) = self.armed.lock() {
+            if let Some(old) = armed.insert(seq, Arc::clone(&live_flag)) {
+                old.store(false, Ordering::Release);
+            }
         }
         let boundary = policy.feed.reserved();
         let armed = ArmedPolicy {
@@ -339,17 +372,18 @@ impl Handle {
             dispatches: policy.dispatches,
             remaining: policy.remaining,
             failed: false,
+            live_flag,
         };
         self.tx
-            .send(Some(armed))
+            .send(ReactorMsg::Arm(Box::new(armed)))
             .map_err(|_| "exec_reactor_stopped".to_owned())
     }
 }
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        self.current.store(0, Ordering::Release);
-        let _ = self.tx.send(None);
+        self.supersede(0);
+        let _ = self.tx.send(ReactorMsg::Stop);
         if let Some(worker) = self.thread.take() {
             let _ = worker.join();
         }
@@ -366,16 +400,14 @@ pub(crate) fn spawn(stop: StopSignal) -> Result<(Handle, Inbox), String> {
         wake: Arc::clone(&wake),
     };
     let inbox = Inbox { rx: order_rx, wake };
-    let current = Arc::new(AtomicU64::new(0));
-    let worker_current = Arc::clone(&current);
-    let (policy_tx, policy_rx) = mpsc::channel::<Option<ArmedPolicy>>();
+    let (policy_tx, policy_rx) = mpsc::channel::<ReactorMsg>();
     let thread = thread::Builder::new()
         .name("orders-reactor".into())
-        .spawn(move || run_loop(policy_rx, worker_current, bus, stop))
+        .spawn(move || run_loop(policy_rx, bus, stop))
         .map_err(|err| format!("spawn orders-reactor: {err}"))?;
     Ok((
         Handle {
-            current,
+            armed: std::sync::Mutex::new(BTreeMap::new()),
             tx: policy_tx,
             thread: Some(thread),
         },
@@ -404,16 +436,15 @@ fn drain_reply_logs(pending: &mut Vec<PendingReply>) {
 }
 
 fn run_loop(
-    plans: Receiver<Option<ArmedPolicy>>,
-    current: Arc<AtomicU64>,
+    plans: Receiver<ReactorMsg>,
     bus: Bus,
     stop: StopSignal,
 ) {
     let mut pending_replies: Vec<PendingReply> = Vec::new();
-    let mut active: Option<ArmedPolicy> = None;
+    let mut active: Vec<ArmedPolicy> = Vec::new();
     while !stop.is_stopped() {
         drain_reply_logs(&mut pending_replies);
-        let incoming = if active.is_none() {
+        let incoming = if active.is_empty() {
             match plans.recv_timeout(IDLE_POLL) {
                 Ok(msg) => Ok(msg),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -423,23 +454,42 @@ fn run_loop(
             plans.try_recv()
         };
         match incoming {
-            Ok(Some(policy)) => {
-                active = Some(policy);
+            Ok(ReactorMsg::Arm(policy)) => {
+                active.retain(|p| p.seq != policy.seq && p.live_flag.load(Ordering::Acquire));
+                active.push(*policy);
             }
-            Ok(None) | Err(TryRecvError::Disconnected) => break,
+            Ok(ReactorMsg::Stop) | Err(TryRecvError::Disconnected) => break,
             Err(TryRecvError::Empty) => {}
         }
-        if let Some(policy) = active.as_mut() {
-            match policy.step(&current, &bus, &mut pending_replies) {
-                Ok(true) => std::hint::spin_loop(),
-                Ok(false) => {
-                    active = None;
+        while let Ok(msg) = plans.try_recv() {
+            match msg {
+                ReactorMsg::Arm(policy) => {
+                    active.retain(|p| p.seq != policy.seq && p.live_flag.load(Ordering::Acquire));
+                    active.push(*policy);
                 }
-                Err(reason) => {
-                    eprintln!("capture exec reactor seq={}: {reason}", policy.seq);
-                    active = None;
+                ReactorMsg::Stop => {
+                    drain_reply_logs(&mut pending_replies);
+                    return;
                 }
             }
+        }
+        let mut idx = 0usize;
+        while idx < active.len() {
+            match active[idx].step(&bus, &mut pending_replies) {
+                Ok(true) => {
+                    idx += 1;
+                }
+                Ok(false) => {
+                    active.swap_remove(idx);
+                }
+                Err(reason) => {
+                    eprintln!("capture exec reactor seq={}: {reason}", active[idx].seq);
+                    active.swap_remove(idx);
+                }
+            }
+        }
+        if !active.is_empty() {
+            std::hint::spin_loop();
         }
     }
     drain_reply_logs(&mut pending_replies);

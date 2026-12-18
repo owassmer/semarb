@@ -64,6 +64,12 @@ impl Directory {
         )
     }
 
+    /// Whether `name` currently has compiled books or a recorded refusal (skipping empty-ladder
+    /// vacuous tail slots when pool headroom shifts).
+    pub fn funding_sensitive(&self, name: &Name) -> bool {
+        self.admitted.contains_key(name) || self.refusals.contains_key(name)
+    }
+
     pub fn active(&self, name: &Name) -> impl Iterator<Item = &Arc<LiveBook>> + Clone {
         self.admitted
             .get(name)

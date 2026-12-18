@@ -608,12 +608,12 @@ fn hold(priced: &mut Priced) {
 // A ready grant can leave the valuation worker while the scoped search
 // threads wind down. The sender has no custody authority. Only the one
 // returned result can proceed to the decision WAL.
-pub(super) fn valuation(
+pub(super) fn valuation<T: Send + 'static>(
     concurrent: bool,
-    run: impl FnOnce(&std::sync::mpsc::Sender<Result<Made, String>>) -> Result<Option<Refinement>, String>
+    run: impl FnOnce(&std::sync::mpsc::Sender<Result<T, String>>) -> Result<Option<Refinement>, String>
         + Send
         + 'static,
-) -> super::Valuation {
+) -> Box<dyn FnOnce() -> Result<T, String> + Send> {
     Box::new(move || {
         let (tx, rx) = std::sync::mpsc::channel();
         let execute = move || {

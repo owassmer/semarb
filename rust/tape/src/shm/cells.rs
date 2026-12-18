@@ -793,10 +793,49 @@ impl PreparedBook {
     }
 
     /// Select the latest publication when the decision did not prescribe
-    /// one. A racing writer invalidates this attempt, including an odd seq.
-    pub fn copy_current(&self, image: CellRead) -> Result<CellRead, SweepError> {
-        let sequence = self.descriptor.0.atomic_u64(self.at + D_SEQ).load(Ordering::Acquire);
-        self.copy_at(sequence, image)
+    /// one, retrying briefly across concurrent seqlock writes.
+    pub fn copy_current(&self, mut image: CellRead) -> Result<CellRead, SweepError> {
+        // classified(measured_machine): bounded seqlock retry count across concurrent writer ticks
+        const MAX_TRIES: usize = 8;
+        for _ in 0..MAX_TRIES {
+            let sequence = self.descriptor.0.atomic_u64(self.at + D_SEQ).load(Ordering::Acquire);
+            if sequence == 0 || sequence & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            match self.copy_at(sequence, image) {
+                Ok(read) => return Ok(read),
+                Err(SweepError::Replaced) => {
+                    image = CellRead::default();
+                    std::hint::spin_loop();
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Err(SweepError::Replaced)
+    }
+
+    /// Read the current live top-of-book (`levels = 1`), verifying origin epoch and active state
+    /// without coupling to a historical SHM sequence number.
+    pub fn touch_current(&self, mut image: CellRead) -> Result<CellRead, SweepError> {
+        // classified(measured_machine): bounded seqlock retry count across concurrent writer ticks
+        const MAX_TRIES: usize = 8;
+        for _ in 0..MAX_TRIES {
+            let sequence = self.descriptor.0.atomic_u64(self.at + D_SEQ).load(Ordering::Acquire);
+            if sequence == 0 || sequence & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            match self.touch_at(sequence, image) {
+                Ok(read) => return Ok(read),
+                Err(SweepError::Replaced) => {
+                    image = CellRead::default();
+                    std::hint::spin_loop();
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Err(SweepError::Replaced)
     }
 
     /// Recheck a previously admitted ladder immediately before emission.
@@ -906,6 +945,27 @@ impl PreparedSeries {
             return Err(SweepError::Retired);
         }
         Ok(value)
+    }
+
+    /// Read the current live series value without coupling to a historical SHM sequence number.
+    pub fn read_current(&self) -> Result<SeriesValue, SweepError> {
+        // classified(measured_machine): bounded seqlock retry count across concurrent writer ticks
+        const MAX_TRIES: usize = 8;
+        let desc = &self.descriptor.0;
+        let seq = desc.atomic_u64(self.at + D_SEQ);
+        for _ in 0..MAX_TRIES {
+            let sequence = seq.load(Ordering::Acquire);
+            if sequence == 0 || sequence & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            match self.read_at(sequence) {
+                Ok(value) => return Ok(value),
+                Err(SweepError::Replaced) => std::hint::spin_loop(),
+                Err(other) => return Err(other),
+            }
+        }
+        Err(SweepError::Replaced)
     }
 }
 

@@ -284,7 +284,12 @@ impl Staged {
             || cursor.prior.as_ref().is_some_and(|prior| prior.seq >= seq) {
             return Err("foreign or stale policy staging".into());
         }
-        let binding = intake::execution::PolicyBinding::successor(&cursor.owner, cursor.policy(), digest)?;
+        let binding = intake::execution::PolicyBinding::successor_for_scope(
+            &cursor.owner,
+            &cursor.scope,
+            cursor.policy(),
+            digest,
+        )?;
         let members = clients.iter().cloned().collect::<BTreeSet<_>>();
         if members.is_empty() || members.len() != clients.len() || members.iter().any(String::is_empty) {
             return Err("invalid policy membership".into());

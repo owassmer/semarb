@@ -18,6 +18,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::record::{decode_body, encode_envelope, Envelope};
 use crate::sha256::Sha256;
@@ -85,6 +86,22 @@ impl Custody {
         let closing = digest(&framed);
         framed.extend_from_slice(&closing);
         self.file.write_all(&framed)?;
+        self.file.sync_data()
+    }
+
+    /// Append a contiguous batch of envelopes in one write and one `sync_data()` barrier.
+    pub(crate) fn append_batch(&mut self, envs: &[Arc<Envelope>]) -> io::Result<()> {
+        if envs.is_empty() {
+            return Ok(());
+        }
+        let mut buf = Vec::new();
+        for env in envs {
+            let framed = encode_envelope(env)?;
+            let closing = digest(&framed);
+            buf.extend_from_slice(&framed);
+            buf.extend_from_slice(&closing);
+        }
+        self.file.write_all(&buf)?;
         self.file.sync_data()
     }
 

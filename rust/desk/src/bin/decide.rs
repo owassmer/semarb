@@ -455,10 +455,11 @@ impl FrozenSeed {
         }
     }
 
-    fn finish(self) -> SeedEvidence {
-        let Self { source, fills, rewards, sleeves } = self;
-        let fills: Vec<_> = fills.iter().map(|(k, c)| (k.clone(), c.clone())).collect();
-        let rewards: Vec<_> = rewards.iter().map(|(k, c)| (k.clone(), c.clone())).collect();
+    fn finish(&self) -> SeedEvidence {
+        let source = self.source.clone();
+        let fills: Vec<_> = self.fills.iter().map(|(k, c)| (k.clone(), c.clone())).collect();
+        let rewards: Vec<_> = self.rewards.iter().map(|(k, c)| (k.clone(), c.clone())).collect();
+        let sleeves = self.sleeves.clone();
         let digest = hex(&seed_digest(&source, &fills, &rewards, &sleeves));
         SeedEvidence { schema: 4, source, fills, rewards, sleeves, digest }
     }
@@ -765,7 +766,7 @@ fn decide_at(
     let Some(fold) = Folding::cold(view).freeze(view, compiler, issued, evidence.sleeves)? else {
         return Ok(None);
     };
-    prepare_at(
+    let made = prepare_at(
         &fold,
         compiler,
         evidence,
@@ -779,12 +780,288 @@ fn decide_at(
         None,
     )?
     .map(|work| work())
-    .transpose()
+    .transpose()?;
+    Ok(made)
 }
 
 /// Freeze the economic inputs at their linked cut. The search owns this
 /// snapshot and cannot refresh an expiring order by reading a later book.
 type Valuation = Box<dyn FnOnce() -> Result<Made, String> + Send>;
+
+/// Lock-free issuance finalizer returned by a search worker and executed on the
+/// owning scope's dedicated `PolicyCursor` lane (`"submit-<scope>"`).
+type FinalizeDecision = Box<dyn FnOnce(Option<PolicyCursor>) -> Result<Made, String> + Send>;
+
+/// One independent island search closure running lock-free inside `SearchPool`.
+type IslandSearch = Box<dyn FnOnce() -> Result<FinalizeDecision, String> + Send>;
+
+/// One dirty independent `(funding-pool U payoff-coupling)` island ready for async search.
+struct IslandWork {
+    scope_key: String,
+    search: IslandSearch,
+    snapshot: reaction::Snapshot,
+    change: Option<Arc<conditional::Change>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct OriginBankrollSnapshot {
+    pools: Vec<desk::outcome::world::PoolAccount>,
+    holdings: Vec<(String, desk::outcome::Holding, Q)>,
+    working: Vec<desk::outcome::world::WorkingOrder>,
+}
+
+/// Per-island dirty tracker owned by the `"prepare"` thread: maps bankroll changes, Z* read
+/// changes, semantic updates, series dependencies, and retired islands strictly to the exact
+/// affected origins — zero global dirty flag.
+#[derive(Default)]
+struct IslandTracker {
+    seen_islands: BTreeMap<String, BTreeSet<String>>,
+    bankroll_by_origin: BTreeMap<String, OriginBankrollSnapshot>,
+    zstar_by_origin: BTreeMap<String, Vec<Arc<desk::outcome::forecast::reader::Bound>>>,
+}
+
+impl IslandTracker {
+    fn diff_bankroll(&mut self, bankroll: &BankrollState, dirty: &mut BTreeSet<String>) {
+        let mut next: BTreeMap<String, OriginBankrollSnapshot> = BTreeMap::new();
+        for pool in &bankroll.pools {
+            next.entry(pool.origin.clone())
+                .or_insert_with(|| OriginBankrollSnapshot {
+                    pools: Vec::new(),
+                    holdings: Vec::new(),
+                    working: Vec::new(),
+                })
+                .pools
+                .push(pool.clone());
+        }
+        for held in &bankroll.holdings {
+            next.entry(held.origin.clone())
+                .or_insert_with(|| OriginBankrollSnapshot {
+                    pools: Vec::new(),
+                    holdings: Vec::new(),
+                    working: Vec::new(),
+                })
+                .holdings
+                .push((
+                    held.account.clone(),
+                    held.holding.clone(),
+                    held.principal_basis.clone(),
+                ));
+        }
+        for order in &bankroll.working_orders {
+            next.entry(order.origin.clone())
+                .or_insert_with(|| OriginBankrollSnapshot {
+                    pools: Vec::new(),
+                    holdings: Vec::new(),
+                    working: Vec::new(),
+                })
+                .working
+                .push(order.clone());
+        }
+        for (origin, snap) in &next {
+            if self.bankroll_by_origin.get(origin) != Some(snap) {
+                dirty.insert(origin.clone());
+            }
+        }
+        for origin in self.bankroll_by_origin.keys() {
+            if !next.contains_key(origin) {
+                dirty.insert(origin.clone());
+            }
+        }
+        self.bankroll_by_origin = next;
+    }
+
+    fn diff_zstar(
+        &mut self,
+        zstar: &[Arc<desk::outcome::forecast::reader::Bound>],
+        dirty: &mut BTreeSet<String>,
+    ) {
+        let mut next: BTreeMap<String, Vec<Arc<desk::outcome::forecast::reader::Bound>>> =
+            BTreeMap::new();
+        for bound in zstar {
+            next.entry(bound.order.origin.clone())
+                .or_default()
+                .push(Arc::clone(bound));
+        }
+        for (origin, bounds) in &next {
+            let same = self.zstar_by_origin.get(origin).is_some_and(|prior| {
+                prior.len() == bounds.len()
+                    && prior.iter().zip(bounds).all(|(a, b)| Arc::ptr_eq(a, b))
+            });
+            if !same {
+                dirty.insert(origin.clone());
+            }
+        }
+        for origin in self.zstar_by_origin.keys() {
+            if !next.contains_key(origin) {
+                dirty.insert(origin.clone());
+            }
+        }
+        self.zstar_by_origin = next;
+    }
+}
+
+/// Exact connected-component island of the `(funding-pool U payoff-coupling)` graph.
+struct Island {
+    scope_key: String,
+    origins: BTreeSet<String>,
+    scoped: Scoped,
+    bankroll: BankrollState,
+}
+
+fn find_root(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+fn union_roots(parent: &mut [usize], a: usize, b: usize) {
+    let ra = find_root(parent, a);
+    let rb = find_root(parent, b);
+    if ra != rb {
+        if ra < rb {
+            parent[rb] = ra;
+        } else {
+            parent[ra] = rb;
+        }
+    }
+}
+
+/// Partition `scoped` and `bankroll` into exact maximal independent islands over the
+/// connected components of `(funding-pool U payoff-coupling)`:
+/// - menus sharing an origin, a claim, a shared collateral line, or any multi-origin law in `laws`
+///   belong to the same island (preserving exact multi-pool allocation per ACCEPTANCE.md C2);
+/// - disjoint venues become completely independent islands with separate `PolicyCursor`s and
+///   non-blocking async search/submit lanes.
+fn partition_islands(
+    scoped: &Scoped,
+    bankroll: &BankrollState,
+    laws: &desk::outcome::joint::LawBook<'_>,
+) -> Vec<Island> {
+    let mut origin_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut origin_names: Vec<String> = Vec::new();
+    let mut intern = |origin: &str| -> usize {
+        if let Some(&idx) = origin_index.get(origin) {
+            return idx;
+        }
+        let idx = origin_names.len();
+        origin_names.push(origin.to_owned());
+        origin_index.insert(origin.to_owned(), idx);
+        idx
+    };
+    let mut claim_origins: BTreeMap<Key, Vec<String>> = BTreeMap::new();
+    let mut menu_origins: Vec<Vec<usize>> = Vec::with_capacity(scoped.menus.len());
+    for pool in &bankroll.pools {
+        intern(&pool.origin);
+    }
+    for menu in &scoped.menus {
+        let mut ids = Vec::new();
+        for claim in &menu.domain.claims {
+            let idx = intern(&claim.origin);
+            ids.push(idx);
+            let list = claim_origins.entry(claim.listing.clone()).or_default();
+            if !list.iter().any(|o| o == &claim.origin) {
+                list.push(claim.origin.clone());
+            }
+        }
+        for alt in menu.alternatives.iter() {
+            for leg in &alt.legs {
+                ids.push(intern(&leg.origin));
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        menu_origins.push(ids);
+    }
+    let mut parent: Vec<usize> = (0..origin_names.len()).collect();
+    for ids in &menu_origins {
+        if let Some(&first) = ids.first() {
+            for &other in &ids[1..] {
+                union_roots(&mut parent, first, other);
+            }
+        }
+    }
+    for group in bankroll.shared_origin_groups() {
+        let ids: Vec<usize> = group
+            .iter()
+            .filter_map(|o| origin_index.get(o).copied())
+            .collect();
+        if let Some(&first) = ids.first() {
+            for &other in &ids[1..] {
+                union_roots(&mut parent, first, other);
+            }
+        }
+    }
+    for group in laws.cross_origin_couplings(&claim_origins) {
+        let ids: Vec<usize> = group
+            .iter()
+            .filter_map(|o| origin_index.get(o).copied())
+            .collect();
+        if let Some(&first) = ids.first() {
+            for &other in &ids[1..] {
+                union_roots(&mut parent, first, other);
+            }
+        }
+    }
+    let mut grouped_origins: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    for (idx, name) in origin_names.iter().enumerate() {
+        let root = find_root(&mut parent, idx);
+        grouped_origins.entry(root).or_default().insert(name.clone());
+    }
+    let mut grouped_menus: BTreeMap<usize, Vec<desk::outcome::menu::Menu>> = BTreeMap::new();
+    for (menu, ids) in scoped.menus.iter().zip(&menu_origins) {
+        if let Some(&first) = ids.first() {
+            let root = find_root(&mut parent, first);
+            grouped_menus.entry(root).or_default().push(menu.clone());
+        }
+    }
+    let mut islands = Vec::new();
+    let mut attached_refusals = false;
+    for (root, origins) in grouped_origins {
+        let menus = match grouped_menus.remove(&root) {
+            Some(m) if !m.is_empty() => m,
+            Some(_) | None => continue,
+        };
+        let island_bankroll = bankroll.for_origins(&origins);
+        if island_bankroll.pools.is_empty() {
+            continue;
+        }
+        let refusals = if !attached_refusals {
+            attached_refusals = true;
+            scoped.refusals.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let scope_key = intake::execution::scope_key_from_origins(origins.iter().map(String::as_str));
+        islands.push(Island {
+            scope_key,
+            origins,
+            scoped: Scoped {
+                cut: scoped.cut,
+                chain: scoped.chain,
+                menus,
+                refusals,
+                timing: scoped.timing.clone(),
+            },
+            bankroll: island_bankroll,
+        });
+    }
+    islands
+}
+
+enum DispatchMode<'a> {
+    Single,
+    Islands {
+        tracker: &'a mut IslandTracker,
+        reaction_base: &'a reaction::Snapshot,
+    },
+}
+
+enum PreparedWork {
+    Single(IslandSearch),
+    Islands(Vec<IslandWork>),
+}
 
 /// The pricing worker's caches: everything prepare_at keeps between valuations. None of it
 /// reads the view; the fold thread's [`Folding`] does.
@@ -1286,6 +1563,84 @@ fn prepare_at(
     state: &mut EconomicState,
     reaction: Option<(&mut reaction::Snapshot, Duration)>,
 ) -> Result<Option<Valuation>, String> {
+    let cursor = evidence.cursor.clone();
+    match prepare_at_mode(
+        fold,
+        compiler,
+        evidence,
+        kinds,
+        chain,
+        ledger,
+        deadline_monotonic_ns,
+        change,
+        replay_after,
+        state,
+        reaction,
+        DispatchMode::Single,
+    )? {
+        Some(PreparedWork::Single(search)) => Ok(Some(Box::new(move || {
+            let finalize = search()?;
+            finalize(cursor)
+        }))),
+        Some(PreparedWork::Islands(_)) => Err("unexpected island work in single mode".into()),
+        None => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_islands_at(
+    fold: &Fold,
+    compiler: &mut Compiler,
+    evidence: EvidenceRef<'_>,
+    kinds: &mut BTreeMap<String, u64>,
+    chain: [u8; 32],
+    ledger: &Ledger,
+    deadline_monotonic_ns: u64,
+    change: Option<Arc<conditional::Change>>,
+    replay_after: Option<usize>,
+    state: &mut EconomicState,
+    reaction: (&mut reaction::Snapshot, Duration),
+    tracker: &mut IslandTracker,
+) -> Result<Vec<IslandWork>, String> {
+    let reaction_base = reaction.0.publication();
+    match prepare_at_mode(
+        fold,
+        compiler,
+        evidence,
+        kinds,
+        chain,
+        ledger,
+        deadline_monotonic_ns,
+        change,
+        replay_after,
+        state,
+        Some(reaction),
+        DispatchMode::Islands {
+            tracker,
+            reaction_base: &reaction_base,
+        },
+    )? {
+        Some(PreparedWork::Islands(works)) => Ok(works),
+        Some(PreparedWork::Single(_)) => Err("unexpected single work in island mode".into()),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_at_mode(
+    fold: &Fold,
+    compiler: &mut Compiler,
+    evidence: EvidenceRef<'_>,
+    kinds: &mut BTreeMap<String, u64>,
+    chain: [u8; 32],
+    ledger: &Ledger,
+    deadline_monotonic_ns: u64,
+    change: Option<Arc<conditional::Change>>,
+    replay_after: Option<usize>,
+    state: &mut EconomicState,
+    reaction: Option<(&mut reaction::Snapshot, Duration)>,
+    mode: DispatchMode<'_>,
+) -> Result<Option<PreparedWork>, String> {
     let snapshot = &fold.snapshot;
     let cut = snapshot.cut;
     if evidence.cut > cut {
@@ -1505,9 +1860,9 @@ fn prepare_at(
         *scoped.refusals.entry(reason).or_default() += n;
     }
     let reward_law_count = reward_laws.laws.len();
-    let incentives: Vec<_> = reward_laws.laws.iter().filter_map(|law| {
+    let incentives: Vec<desk::outcome::credal::Accrual> = reward_laws.laws.iter().filter_map(|law| {
         if let desk::outcome::credal::Law::Accrual(credit) = law {
-            Some(credit.clone())
+            Some((**credit).clone())
         } else {
             None
         }
@@ -1515,7 +1870,6 @@ fn prepare_at(
     active_only = active_only.with(reward_laws);
 
     let admissions = Arc::clone(&state.admissions);
-    let cursor = evidence.cursor;
     let selection_limit = evidence.selection_limit;
     let replay_refined = evidence.replay_refined;
     let interrupted_branches = evidence.interrupted_branches;
@@ -1605,8 +1959,281 @@ fn prepare_at(
         }));
     }
     let concurrent = change.is_some();
-    Ok(Some(conditional::valuation(concurrent, move |ready| {
-        let valid = desk::outcome::credal::OrderRef::validity(zstar.iter().map(|b| (&b.order, b.until)));
+    let shared = Arc::new(SharedPricing {
+        funding,
+        credal,
+        forecast_delta,
+        fill_laws,
+        zstar,
+        active_only,
+        anchors,
+        conditional: conditional.to_vec(),
+        listings,
+        admissions,
+        rates,
+        sleeves,
+        times,
+        fixings,
+        dependencies,
+        semantic_guards,
+        ev_obj,
+        system_one,
+        incentives,
+        by_engine,
+        amounts,
+        market_read,
+        market_blobs,
+        cash,
+        at_ns,
+        rate,
+        equity,
+        ledgers,
+        realized_cash,
+        series,
+        fill_kinds,
+        unmeasured,
+        programs,
+        reward_kinds,
+        obs_law_count,
+        fill_law_count,
+        reward_law_count,
+        zstar_law_count,
+        zstar_history,
+        semantic_revision,
+        semantic_revision_claims,
+        semantic_lowered_claims,
+        observation_digest,
+        issued,
+        issued_at,
+        chain,
+        cut,
+        deadline_monotonic_ns,
+        selection_limit,
+        replay_refined,
+        interrupted_branches,
+        repriced_branches,
+        expiry,
+        replay_after,
+        menus_secs: (t1 - t0).as_secs_f64(),
+        credal_secs: (refresh + (t1b - t1)).as_secs_f64(),
+        refresh_secs: refresh.as_secs_f64(),
+        t1b,
+        concurrent,
+    });
+    match mode {
+        DispatchMode::Single => {
+            let search = build_island_search(
+                shared,
+                scoped,
+                (*bankroll).clone(),
+                None,
+                menu,
+                change,
+            );
+            Ok(Some(PreparedWork::Single(search)))
+        }
+        DispatchMode::Islands { tracker, reaction_base } => {
+            let laws = desk::outcome::joint::LawBook::with_forecast(
+                &shared.credal.laws,
+                &shared.forecast_delta,
+                &shared.fill_laws,
+                shared
+                    .zstar
+                    .iter()
+                    .flat_map(|b| &b.constraints.laws)
+                    .chain(&shared.active_only.laws),
+            );
+            let islands = partition_islands(&scoped, &bankroll, &laws);
+            drop(laws);
+            let mut claim_origins: BTreeMap<Key, Vec<String>> = BTreeMap::new();
+            for menu in &scoped.menus {
+                for claim in &menu.domain.claims {
+                    let list = claim_origins.entry(claim.listing.clone()).or_default();
+                    if !list.iter().any(|o| o == &claim.origin) {
+                        list.push(claim.origin.clone());
+                    }
+                }
+            }
+            let delta = state.menus.delta();
+            let mut dirty_origins: BTreeSet<String> = BTreeSet::new();
+            for (origin, _) in delta.changed_slot_names.values() {
+                dirty_origins.insert(origin.clone());
+            }
+            for (origin, _) in &delta.changed_drivers {
+                dirty_origins.insert(origin.clone());
+            }
+            for (origin, _) in &delta.changed_claims {
+                dirty_origins.insert(origin.clone());
+            }
+            for key in &delta.changed_listings {
+                if let Some(origins) = claim_origins.get(key) {
+                    dirty_origins.extend(origins.iter().cloned());
+                }
+            }
+            for key in &evidence.semantic_delta.changed_claims {
+                let claim_key = (key.registry.as_bytes().to_vec(), key.code.as_bytes().to_vec());
+                if let Some(origins) = claim_origins.get(&claim_key) {
+                    dirty_origins.extend(origins.iter().cloned());
+                }
+            }
+            if !delta.changed_series.is_empty() {
+                for ((origin, _), guards) in shared.dependencies.iter() {
+                    if guards.iter().any(|guard| match &guard.source {
+                        view::GuardSource::Stream { party, quantity } => delta
+                            .changed_series
+                            .contains(&(view::scoped_key(party.id()), view::scoped_key(quantity.id()))),
+                        view::GuardSource::Book { .. } => false,
+                    }) {
+                        dirty_origins.insert(origin.clone());
+                    }
+                }
+            }
+            tracker.diff_bankroll(&bankroll, &mut dirty_origins);
+            tracker.diff_zstar(&shared.zstar, &mut dirty_origins);
+            let mut next_seen: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut active_origins: BTreeSet<String> = BTreeSet::new();
+            let mut works: Vec<IslandWork> = Vec::new();
+            for island in islands {
+                let is_new = !tracker.seen_islands.contains_key(&island.scope_key);
+                let is_dirty = is_new
+                    || island.origins.iter().any(|o| dirty_origins.contains(o));
+                active_origins.extend(island.origins.iter().cloned());
+                next_seen.insert(island.scope_key.clone(), island.origins.clone());
+                if !is_dirty {
+                    continue;
+                }
+                let island_menu = menu_digest(&island.scoped);
+                let mut island_snap = reaction_base.publication();
+                island_snap.freeze(&island.scoped, island_menu, Arc::clone(&books.clocks))?;
+                // Each island gets its OWN independent `conditional::Change` so a newer tick on
+                // Venue A never interrupts an in-flight search on Venue B.
+                let island_change = Arc::new(conditional::Change::default());
+                let search = build_island_search(
+                    Arc::clone(&shared),
+                    island.scoped,
+                    island.bankroll,
+                    Some(island.origins),
+                    island_menu,
+                    Some(Arc::clone(&island_change)),
+                );
+                works.push(IslandWork {
+                    scope_key: island.scope_key,
+                    search,
+                    snapshot: island_snap,
+                    change: Some(island_change),
+                });
+            }
+            // Any previously active island whose origins disappeared completely emits a scoped
+            // Hold on its own `scope_key` so its grants revoke without touching other venues.
+            for (old_scope, old_origins) in &tracker.seen_islands {
+                if old_origins.iter().all(|o| !active_origins.contains(o)) {
+                    let empty_scoped = Scoped {
+                        cut: scoped.cut,
+                        chain: scoped.chain,
+                        menus: Vec::new(),
+                        refusals: BTreeMap::new(),
+                        timing: scoped.timing.clone(),
+                    };
+                    let empty_bankroll = bankroll.for_origins(old_origins);
+                    let hold_menu = menu_digest(&empty_scoped);
+                    let mut hold_snap = reaction_base.publication();
+                    hold_snap.freeze(&empty_scoped, hold_menu, Arc::clone(&books.clocks))?;
+                    let search = build_island_search(
+                        Arc::clone(&shared),
+                        empty_scoped,
+                        empty_bankroll,
+                        Some(old_origins.clone()),
+                        hold_menu,
+                        None,
+                    );
+                    works.push(IslandWork {
+                        scope_key: old_scope.clone(),
+                        search,
+                        snapshot: hold_snap,
+                        change: None,
+                    });
+                }
+            }
+            tracker.seen_islands = next_seen;
+            Ok(Some(PreparedWork::Islands(works)))
+        }
+    }
+}
+
+struct SharedPricing {
+    funding: Arc<desk::outcome::joint::FundingState>,
+    credal: Arc<CredalSet>,
+    forecast_delta: desk::outcome::observation::ForecastDelta,
+    fill_laws: desk::outcome::fills::FillLaws,
+    zstar: Vec<Arc<desk::outcome::forecast::reader::Bound>>,
+    active_only: CredalSet,
+    anchors: desk::outcome::reward::Anchors,
+    conditional: Vec<desk::outcome::observation::ConditionalLaw>,
+    listings: conditional::Listings,
+    admissions: Arc<conditional::Selections>,
+    rates: BTreeMap<(String, String, Key), Q>,
+    sleeves: SleeveLedger,
+    times: InputTimes,
+    fixings: Arc<Fixings>,
+    dependencies: Arc<BTreeMap<(String, Key), Vec<QuoteGuard>>>,
+    semantic_guards: BTreeMap<(String, Key), view::SemanticGuard>,
+    ev_obj: Value,
+    system_one: Value,
+    incentives: Vec<desk::outcome::credal::Accrual>,
+    by_engine: BTreeMap<String, u64>,
+    amounts: Arc<amounts::State>,
+    market_read: Option<market::Read>,
+    market_blobs: MarketEvidenceMode,
+    cash: Q,
+    at_ns: Q,
+    rate: Option<Q>,
+    equity: AccountEquity,
+    ledgers: Vec<Value>,
+    realized_cash: Vec<Value>,
+    series: usize,
+    fill_kinds: usize,
+    unmeasured: u64,
+    programs: usize,
+    reward_kinds: usize,
+    obs_law_count: usize,
+    fill_law_count: usize,
+    reward_law_count: usize,
+    zstar_law_count: usize,
+    zstar_history: Option<desk::outcome::forecast::reader::Citation>,
+    semantic_revision: u64,
+    semantic_revision_claims: usize,
+    semantic_lowered_claims: usize,
+    observation_digest: [u8; 32],
+    issued: view::Stamp,
+    issued_at: u64,
+    chain: [u8; 32],
+    cut: u64,
+    deadline_monotonic_ns: u64,
+    selection_limit: Option<usize>,
+    replay_refined: bool,
+    interrupted_branches: Vec<usize>,
+    repriced_branches: BTreeMap<usize, usize>,
+    expiry: Option<Instant>,
+    replay_after: Option<usize>,
+    menus_secs: f64,
+    credal_secs: f64,
+    refresh_secs: f64,
+    t1b: Instant,
+    concurrent: bool,
+}
+
+fn build_island_search(
+    shared: Arc<SharedPricing>,
+    scoped: Scoped,
+    bankroll: BankrollState,
+    scope_origins: Option<BTreeSet<String>>,
+    menu: [u8; 32],
+    change: Option<Arc<conditional::Change>>,
+) -> IslandSearch {
+    conditional::valuation(shared.concurrent, move |ready| {
+        let valid = desk::outcome::credal::OrderRef::validity(
+            shared.zstar.iter().map(|b| (&b.order, b.until)),
+        );
         let forecast_until = |col: &Column| col.unit.iter().filter_map(&valid).min();
         let sleeve_of = |col: &Column| -> Sleeve {
             if forecast_until(col).is_some() {
@@ -1617,7 +2244,7 @@ fn prepare_at(
                 ActKind::ConversionCircuit | ActKind::CoupledBasket => Sleeve::CrossVenueIntl,
                 ActKind::PassiveQuote => {
                     if let Some(leg) = col.unit.first() {
-                        if anchors.quotes.contains_key(&(
+                        if shared.anchors.quotes.contains_key(&(
                             leg.origin.clone(),
                             leg.listing.clone(),
                             leg.side == Side::Buy,
@@ -1632,221 +2259,316 @@ fn prepare_at(
             }
         };
         let laws = desk::outcome::joint::LawBook::with_forecast(
-            &credal.laws,
-            &forecast_delta,
-            &fill_laws,
-            zstar.iter().flat_map(|b| &b.constraints.laws).chain(&active_only.laws),
+            &shared.credal.laws,
+            &shared.forecast_delta,
+            &shared.fill_laws,
+            shared
+                .zstar
+                .iter()
+                .flat_map(|b| &b.constraints.laws)
+                .chain(&shared.active_only.laws),
         );
         let mut improvement = None;
-        conditional::publish(conditional::Pricing {
-                funding: &funding,
+        let shared_ref = Arc::clone(&shared);
+        conditional::publish(
+            conditional::Pricing {
+                funding: &shared.funding,
                 scoped: &scoped,
                 bankroll: &bankroll,
                 credal: &laws,
-                contingent: &conditional,
-                listings: &listings,
-                admissions: &admissions,
-                selection_limit,
-                replay_refined,
-                interrupted_branches,
-                repriced_branches,
-                rates: &rates,
-                sleeves: &sleeves,
+                contingent: &shared.conditional,
+                listings: &shared.listings,
+                admissions: &shared.admissions,
+                selection_limit: shared.selection_limit,
+                replay_refined: shared.replay_refined,
+                interrupted_branches: shared.interrupted_branches.clone(),
+                repriced_branches: shared.repriced_branches.clone(),
+                rates: &shared.rates,
+                sleeves: &shared.sleeves,
                 sleeve_of: &sleeve_of,
                 forecast_until: &forecast_until,
                 change,
-                expiry,
-                replay_after,
-                times: &times,
-                fixings: &fixings,
-                dependencies: &dependencies,
-                semantic_guards: &semantic_guards,
-                issued, menu, chain, cut, deadline_monotonic_ns,
-            }, |bundle| {
-                let conditional::Bundle { priced, mut requests, mut sleeve_orders, mut branches, acts, active, interrupted, repriced, selection_limit, displaced } = bundle;
-                let Priced { refined, joint, decision, rates: priced, searches } = priced;
+                expiry: shared.expiry,
+                replay_after: shared.replay_after,
+                times: &shared.times,
+                fixings: &shared.fixings,
+                dependencies: &shared.dependencies,
+                semantic_guards: &shared.semantic_guards,
+                issued: shared.issued,
+                menu,
+                chain: shared.chain,
+                cut: shared.cut,
+                deadline_monotonic_ns: shared.deadline_monotonic_ns,
+            },
+            |bundle| {
                 let t2 = Instant::now();
-                let t3 = t2;
-                let mut timing = json!({
-                    // Compare each grant with the issue clock plus elapsed
-                    // shadow time. Contingent requests follow active ones.
-                    "issued_monotonic_ns": issued_at,
-                    "active_requests": active,
-                    "menus": (t1 - t0).as_secs_f64(),
-                    // The live index freezes before borrowing the evidence.
-                    // Charge that work to the same stage as replay reconstruction.
-                    "credal": (refresh + (t1b - t1)).as_secs_f64(),
-                    "execution_index_refresh": refresh.as_secs_f64(),
-                    "searches": (t2 - t1b).as_secs_f64(),
-                    "decide": (t3 - t2).as_secs_f64(),
-                    "columns": joint.columns.len(),
-                    "scopes_kept": joint.problem.domain.scopes.len(),
-                    "menu_stages": scoped.timing,
-                    "semantic_revision": semantic_revision,
-                    "semantic_revision_claims": semantic_revision_claims,
-                    "semantic_lowered_claims": semantic_lowered_claims,
-                });
-                let issuance = cursor.map(|cursor| issue(
-                    cursor, menu, issued, &mut requests, &mut sleeve_orders, &mut branches,
-                )).transpose()?;
-                let aged_book = InputTimes::aged_flags(&requests);
-                let authorizations = authorize_requests(&mut requests, |request| {
-                    let use_book_age = aged_book
-                        .get(&request.client_order_id)
-                        .copied()
-                        .is_some_and(|v| v);
-                    times.observed_with_age(request, issued_at, use_book_age)
-                })?;
-                let mut record = record(
-                    &joint, &decision, &scoped, menu, chain, cut, &cash, &at_ns, &rate, &requests,
-                );
-                record["economics"] = economics(&joint, &decision, &bankroll, &requests[..active], &incentives, &by_engine, &amounts)?;
-                if refined {
-                    ev_obj["refined_active"] = json!(true);
-                }
-                if let Some(limit) = selection_limit {
-                    ev_obj["selection_limit"] = json!(limit);
-                }
-                if let Some(displaced) = displaced {
-                    record["displaced_active"] = displaced;
-                }
-                if !repriced.is_empty() {
-                    ev_obj["repriced_branches"] = json!(repriced);
-                }
-                if !interrupted.is_empty() {
-                    ev_obj["interrupted_branches"] = json!(interrupted);
-                }
-                if !branches.is_empty() {
-                    record["branches"] = Value::Array(branches);
-                    record["acts"].as_array_mut().ok_or("missing decision acts")?.extend(acts);
-                }
-                if let Some(issuance) = issuance {
-                    record["issuance"] = json!(issuance);
-                }
-                record["authorizations"] = Value::Array(authorizations);
-                if !sleeve_orders.is_empty() {
-                    let attribution = forecast_orders(
-                        sleeve_orders, &requests, active, &record, observation_digest, issued,
-                    )?;
-                    record["order_attribution"] = json!(attribution);
-                }
-                record["system_one"] = system_one;
-                if decision.timed_out {
-                    ev_obj["search_budget_hit"] = json!(true);
-                }
-                if let Some(completed) = decision.interrupted_after {
-                    ev_obj["repricing_interrupted_after"] = json!(completed);
-                }
-                // No replacement was certified. Leave the existing policy on
-                // its original custody sequence, witnesses and absolute expiry.
-                let halted = Sleeve::ALL.into_iter().filter(|&s| !sleeves.is_active(s)).collect::<Vec<_>>();
-                let interrupted = decision.timed_out && requests.is_empty() && record["acts"] == json!([]);
-                let retained_policy = if interrupted && !halted.is_empty() {
-                    sleeves.retained_policy()
-                } else {
-                    None
+                let decision_timed_out = bundle.priced.decision.timed_out;
+                let decision_refined = bundle.priced.refined;
+                let shared_fin = Arc::clone(&shared_ref);
+                let scoped_fin = Scoped {
+                    cut: scoped.cut,
+                    chain: scoped.chain,
+                    menus: scoped.menus.clone(),
+                    refusals: scoped.refusals.clone(),
+                    timing: scoped.timing.clone(),
                 };
-                if interrupted && (halted.is_empty() || retained_policy.is_some()) {
-                    record["retain_grant"] = json!(true);
-                }
-                if let Some(read) = market_read {
-                    let encoding = Instant::now();
-                    ev_obj["market"] = match &market_blobs {
-                        MarketEvidenceMode::Inline => {
-                            serde_json::to_value(&read).map_err(|e| e.to_string())?
-                        }
-                        MarketEvidenceMode::Store(store) => {
-                            let raw = serde_json::to_vec(&read).map_err(|e| e.to_string())?;
-                            let sha256 = store.put(&raw).map_err(|e| format!("store market evidence blob: {e}"))?;
-                            let len = u64::try_from(raw.len()).map_err(|_| "market evidence length overflow")?;
-                            json!({
-                                "run": read.run(),
-                                "monotonic_ns": read.monotonic_ns(),
-                                "wall_ns": read.wall_ns(),
-                                "blob": { "sha256": hex(&sha256), "bytes": len },
-                            })
-                        }
-                        MarketEvidenceMode::HashOnly => {
-                            let raw = serde_json::to_vec(&read).map_err(|e| e.to_string())?;
-                            let sha256 = tape::blob::sha256_bytes(&raw);
-                            let len = u64::try_from(raw.len()).map_err(|_| "market evidence length overflow")?;
-                            json!({
-                                "run": read.run(),
-                                "monotonic_ns": read.monotonic_ns(),
-                                "wall_ns": read.wall_ns(),
-                                "blob": { "sha256": hex(&sha256), "bytes": len },
-                            })
-                        }
-                    };
-                    timing["market_evidence"] = json!(encoding.elapsed().as_secs_f64());
-                }
-                record["evidence"] = ev_obj;
-                // Only shadow prices from binding portfolio rows price the capital here.
-                let mut capital: BTreeMap<String, String> = BTreeMap::new();
-                for ((origin, account, asset), at) in &priced {
-                    if !at.is_zero() {
-                        capital.insert(
-                            format!(
-                                "{origin} {account} {}:{}",
-                                String::from_utf8_lossy(&asset.0),
-                                String::from_utf8_lossy(&asset.1)
-                            ),
-                            ratio(at),
-                        );
+                let bankroll_fin = bankroll.clone();
+                let scope_origins_fin = scope_origins.clone();
+                let finalize: FinalizeDecision = Box::new(move |effective_cursor| {
+                    let conditional::Bundle {
+                        priced,
+                        mut requests,
+                        mut sleeve_orders,
+                        mut branches,
+                        acts,
+                        active,
+                        interrupted,
+                        repriced,
+                        selection_limit,
+                        displaced,
+                    } = bundle;
+                    let Priced { refined, joint, decision, rates: priced, searches } = priced;
+                    let t3 = t2;
+                    let mut timing = json!({
+                        "issued_monotonic_ns": shared_fin.issued_at,
+                        "active_requests": active,
+                        "menus": shared_fin.menus_secs,
+                        "credal": shared_fin.credal_secs,
+                        "execution_index_refresh": shared_fin.refresh_secs,
+                        "searches": (t2 - shared_fin.t1b).as_secs_f64(),
+                        "decide": (t3 - t2).as_secs_f64(),
+                        "columns": joint.columns.len(),
+                        "scopes_kept": joint.problem.domain.scopes.len(),
+                        "menu_stages": scoped_fin.timing,
+                        "semantic_revision": shared_fin.semantic_revision,
+                        "semantic_revision_claims": shared_fin.semantic_revision_claims,
+                        "semantic_lowered_claims": shared_fin.semantic_lowered_claims,
+                    });
+                    let issuance = effective_cursor
+                        .map(|cursor| {
+                            issue(
+                                cursor,
+                                menu,
+                                shared_fin.issued,
+                                &mut requests,
+                                &mut sleeve_orders,
+                                &mut branches,
+                            )
+                        })
+                        .transpose()?;
+                    let aged_book = InputTimes::aged_flags(&requests);
+                    let authorizations = authorize_requests(&mut requests, |request| {
+                        let use_book_age = aged_book
+                            .get(&request.client_order_id)
+                            .copied()
+                            .is_some_and(|v| v);
+                        shared_fin.times.observed_with_age(
+                            request,
+                            shared_fin.issued_at,
+                            use_book_age,
+                        )
+                    })?;
+                    let mut ev_obj = shared_fin.ev_obj.clone();
+                    let mut record = record(
+                        &joint,
+                        &decision,
+                        &scoped_fin,
+                        menu,
+                        shared_fin.chain,
+                        shared_fin.cut,
+                        &shared_fin.cash,
+                        &shared_fin.at_ns,
+                        &shared_fin.rate,
+                        &requests,
+                    );
+                    record["economics"] = economics(
+                        &joint,
+                        &decision,
+                        &bankroll_fin,
+                        &requests[..active],
+                        &shared_fin.incentives,
+                        &shared_fin.by_engine,
+                        &shared_fin.amounts,
+                    )?;
+                    if refined {
+                        ev_obj["refined_active"] = json!(true);
                     }
-                }
-                record["capital"] = json!({
-                    "searches": searches,
-                    "rates_per_second": capital,
-                    "ledgers": ledgers,
-                    "exposure_refusals": bankroll.refusals,
+                    if let Some(limit) = selection_limit {
+                        ev_obj["selection_limit"] = json!(limit);
+                    }
+                    if let Some(displaced) = displaced {
+                        record["displaced_active"] = displaced;
+                    }
+                    if !repriced.is_empty() {
+                        ev_obj["repriced_branches"] = json!(repriced);
+                    }
+                    if !interrupted.is_empty() {
+                        ev_obj["interrupted_branches"] = json!(interrupted);
+                    }
+                    if !branches.is_empty() {
+                        record["branches"] = Value::Array(branches);
+                        record["acts"]
+                            .as_array_mut()
+                            .ok_or("missing decision acts")?
+                            .extend(acts);
+                    }
+                    if let Some(issuance) = issuance {
+                        record["issuance"] = json!(issuance);
+                    }
+                    record["authorizations"] = Value::Array(authorizations);
+                    if let Some(ref origins) = scope_origins_fin {
+                        record["scope_origins"] = json!(origins);
+                    } else if !requests.is_empty() {
+                        let req_origins: BTreeSet<&str> =
+                            requests.iter().map(|r| r.origin.as_str()).collect();
+                        record["scope_origins"] = json!(req_origins);
+                    }
+                    if !sleeve_orders.is_empty() {
+                        let attribution = forecast_orders(
+                            sleeve_orders,
+                            &requests,
+                            active,
+                            &record,
+                            shared_fin.observation_digest,
+                            shared_fin.issued,
+                        )?;
+                        record["order_attribution"] = json!(attribution);
+                    }
+                    record["system_one"] = shared_fin.system_one.clone();
+                    if decision.timed_out {
+                        ev_obj["search_budget_hit"] = json!(true);
+                    }
+                    if let Some(completed) = decision.interrupted_after {
+                        ev_obj["repricing_interrupted_after"] = json!(completed);
+                    }
+                    let halted = Sleeve::ALL
+                        .into_iter()
+                        .filter(|&s| !shared_fin.sleeves.is_active(s))
+                        .collect::<Vec<_>>();
+                    let interrupted = decision.timed_out
+                        && requests.is_empty()
+                        && record["acts"] == json!([]);
+                    let retained_policy = if interrupted && !halted.is_empty() {
+                        shared_fin.sleeves.retained_policy()
+                    } else {
+                        None
+                    };
+                    if interrupted && (halted.is_empty() || retained_policy.is_some()) {
+                        record["retain_grant"] = json!(true);
+                    }
+                    if let Some(read) = &shared_fin.market_read {
+                        let encoding = Instant::now();
+                        ev_obj["market"] = match &shared_fin.market_blobs {
+                            MarketEvidenceMode::Inline => {
+                                serde_json::to_value(read).map_err(|e| e.to_string())?
+                            }
+                            MarketEvidenceMode::Store(store) => {
+                                let raw = serde_json::to_vec(read).map_err(|e| e.to_string())?;
+                                let sha256 = store
+                                    .put(&raw)
+                                    .map_err(|e| format!("store market evidence blob: {e}"))?;
+                                let len = u64::try_from(raw.len())
+                                    .map_err(|_| "market evidence length overflow")?;
+                                json!({
+                                    "run": read.run(),
+                                    "monotonic_ns": read.monotonic_ns(),
+                                    "wall_ns": read.wall_ns(),
+                                    "blob": { "sha256": hex(&sha256), "bytes": len },
+                                })
+                            }
+                            MarketEvidenceMode::HashOnly => {
+                                let raw = serde_json::to_vec(read).map_err(|e| e.to_string())?;
+                                let sha256 = tape::blob::sha256_bytes(&raw);
+                                let len = u64::try_from(raw.len())
+                                    .map_err(|_| "market evidence length overflow")?;
+                                json!({
+                                    "run": read.run(),
+                                    "monotonic_ns": read.monotonic_ns(),
+                                    "wall_ns": read.wall_ns(),
+                                    "blob": { "sha256": hex(&sha256), "bytes": len },
+                                })
+                            }
+                        };
+                        timing["market_evidence"] = json!(encoding.elapsed().as_secs_f64());
+                    }
+                    record["evidence"] = ev_obj;
+                    let mut capital: BTreeMap<String, String> = BTreeMap::new();
+                    for ((origin, account, asset), at) in &priced {
+                        if !at.is_zero() {
+                            capital.insert(
+                                format!(
+                                    "{origin} {account} {}:{}",
+                                    String::from_utf8_lossy(&asset.0),
+                                    String::from_utf8_lossy(&asset.1)
+                                ),
+                                ratio(at),
+                            );
+                        }
+                    }
+                    record["capital"] = json!({
+                        "searches": searches,
+                        "rates_per_second": capital,
+                        "ledgers": shared_fin.ledgers,
+                        "exposure_refusals": bankroll_fin.refusals,
+                    });
+                    record["observation"] = json!({
+                        "series": shared_fin.series,
+                        "laws": shared_fin.obs_law_count,
+                        "by_engine": shared_fin.by_engine,
+                    });
+                    record["fill_laws"] = json!({
+                        "kinds_counted": shared_fin.fill_kinds,
+                        "unmeasured_orders": shared_fin.unmeasured,
+                        "laws": shared_fin.fill_law_count,
+                    });
+                    record["rewards"] = json!({
+                        "programs": shared_fin.programs,
+                        "kinds_counted": shared_fin.reward_kinds,
+                        "laws": shared_fin.reward_law_count,
+                    });
+                    record["sleeves"] = json!({
+                        "realized_cash_changes": shared_fin.realized_cash,
+                        "open_lots": shared_fin
+                            .sleeves
+                            .open_lots
+                            .values()
+                            .map(VecDeque::len)
+                            .sum::<usize>(),
+                        "pending_orders": shared_fin.sleeves.pending_orders.len(),
+                        "halted": halted,
+                    });
+                    if let Some((seq, clients)) = retained_policy {
+                        record["sleeves"]["retained_policy"] =
+                            json!({"seq": seq, "clients": clients});
+                    }
+                    record["zstar"] = json!({"laws": shared_fin.zstar_law_count});
+                    if let Some(cited) = &shared_fin.zstar_history {
+                        record["zstar"]["history"] = json!(cited);
+                    }
+                    Ok(Made {
+                        clocks: Arc::clone(&shared_fin.times.clocks),
+                        plan: None,
+                        record,
+                        requests,
+                        equity: shared_fin.equity.clone(),
+                        at_ns: shared_fin.at_ns.clone(),
+                        timing,
+                    })
                 });
-                record["observation"] = json!({
-                    "series": series,
-                    "laws": obs_law_count,
-                    "by_engine": by_engine,
-                });
-                record["fill_laws"] = json!({
-                    "kinds_counted": fill_kinds,
-                    "unmeasured_orders": unmeasured,
-                    "laws": fill_law_count,
-                });
-                record["rewards"] = json!({
-                    "programs": programs,
-                    "kinds_counted": reward_kinds,
-                    "laws": reward_law_count,
-                });
-                record["sleeves"] = json!({
-                    "realized_cash_changes": realized_cash,
-                    "open_lots": sleeves.open_lots.values().map(VecDeque::len).sum::<usize>(),
-                    "pending_orders": sleeves.pending_orders.len(),
-                    "halted": halted,
-                });
-                if let Some((seq, clients)) = retained_policy {
-                    record["sleeves"]["retained_policy"] = json!({"seq": seq, "clients": clients});
-                }
-                record["zstar"] = json!({"laws": zstar_law_count});
-                if let Some(cited) = zstar_history {
-                    record["zstar"]["history"] = json!(cited);
-                }
-                ready.send(Ok(Made {
-                    clocks: Arc::clone(&times.clocks),
-                    plan: None,
-                    record,
-                    requests,
-                    equity,
-                    at_ns,
-                    timing,
-                })).map_err(|_| "policy receiver stopped".to_string())?;
-                // Only detached live or timed shadow work may improve a
-                // published solution. Replay follows the recorded goal.
-                if let Some(end) = expiry.filter(|_| concurrent && !decision.timed_out && !refined) {
-                    improvement = funding.refinement(end)?;
+                ready
+                    .send(Ok(finalize))
+                    .map_err(|_| "policy receiver stopped".to_string())?;
+                if let Some(end) = shared
+                    .expiry
+                    .filter(|_| shared.concurrent && !decision_timed_out && !decision_refined)
+                {
+                    improvement = shared.funding.refinement(end)?;
                 }
                 Ok(())
-        })?;
+            },
+        )?;
         Ok(improvement)
-    })))
+    })
 }
 
 /// Bind the very branch used at valuation. Side and terminal payoff
@@ -2197,7 +2919,7 @@ fn economics(
     decision: &Decision,
     bankroll: &BankrollState,
     requests: &[OrderRequest],
-    incentives: &[Box<desk::outcome::credal::Accrual>],
+    incentives: &[desk::outcome::credal::Accrual],
     upstream: &BTreeMap<String, u64>,
     amounts: &amounts::State,
 ) -> Result<Value, String> {
@@ -2961,57 +3683,24 @@ mod history;
 #[cfg(test)]
 use history::advance_replica_forward;
 
-/// Lightweight decision/order submission payload handed off to the async submitter thread so
-/// IPC/socket writes and JSONL flushing never stall ring draining, without cloning `Folded`.
-struct SubmitJob {
-    cut: u64,
-    made: Result<Made, String>,
-    seed: Option<FrozenSeed>,
-    timeout: Duration,
-}
-
 /// This seed stays with the valuation. A later overlay may already be
-/// running when the submitter records the result.
+/// running when a scope's submit lane records the result.
+#[derive(Clone)]
 struct PricingCut {
     cut: u64,
     started: Instant,
-    seed: FrozenSeed,
+    seed: Arc<FrozenSeed>,
 }
 
 impl PricingCut {
-    fn finish(self, made: Result<Made, String>) -> SubmitJob {
-        SubmitJob {
-            cut: self.cut,
-            made,
-            seed: Some(self.seed),
-            timeout: self.started.elapsed().max(Duration::from_secs(1)),
-        }
+    fn timeout(&self) -> Duration {
+        self.started.elapsed().max(Duration::from_secs(1))
     }
 }
 
 struct Search {
     cut: u64,
     change: Arc<conditional::Change>,
-}
-
-struct ValuationJob {
-    work: Valuation,
-    issue: PricingCut,
-    snapshot: reaction::Snapshot,
-}
-
-impl ValuationJob {
-    fn complete(self, source: &mut intake::markets::Markets) -> SubmitJob {
-        let Self { work, issue, mut snapshot } = self;
-        let made = work().and_then(|mut decision| {
-            let answered = tape::clock::now().monotonic_ns;
-            conditional::prepare(&mut decision, source, &mut snapshot)?;
-            decision.timing["answered_monotonic_ns"] = json!(answered);
-            decision.timing["bound_monotonic_ns"] = json!(tape::clock::now().monotonic_ns);
-            Ok(decision)
-        });
-        issue.finish(made)
-    }
 }
 
 struct Portfolio {
@@ -3032,13 +3721,13 @@ struct PricingJob {
     evidence: Evidence,
     zstar: Option<zstar::Snapshot>,
     market: market::Read,
-    cursor: PolicyCursor,
     chain: [u8; 32],
     ledger: Ledger,
     change: Arc<conditional::Change>,
     issue: PricingCut,
     reaction: reaction::Snapshot,
     refresh: Duration,
+    island_mode: bool,
 }
 
 /// The worker's answer: whether a decision went out, and when the priced menu's books and its
@@ -3049,44 +3738,287 @@ struct Answered {
     funding: Arc<desk::outcome::joint::FundingState>,
 }
 
+/// Lightweight per-scope submission payload handed off from a lock-free search worker straight
+/// to that scope's independent async `"submit-<scope>"` lane.
+struct ScopeSubmitJob {
+    cut: u64,
+    result: Result<FinalizeDecision, String>,
+    snapshot: Option<reaction::Snapshot>,
+    seed: Arc<FrozenSeed>,
+    timeout: Duration,
+}
+
+struct SearchTask {
+    scope_key: String,
+    cut: u64,
+    search: IslandSearch,
+    snapshot: reaction::Snapshot,
+    issue: PricingCut,
+    change: Option<Arc<conditional::Change>>,
+}
+
+/// Async multi-worker search pool decoupled from `"prepare"`, the fold loop, and every scope's
+/// `PolicyCursor`. `"prepare"` drops `PricingSnapshot` immediately and fans dirty islands here;
+/// search workers run `proposer::search` 100% lock-free and hand each finished island straight
+/// to its own scope's async submitter lane in `SubmitterHub`. Each scope carries its own
+/// `conditional::Change` so a newer cut on one venue never interrupts an in-flight search on
+/// another venue.
+type ScopeChanges = Arc<Mutex<BTreeMap<String, (u64, Arc<conditional::Change>)>>>;
+
+struct SearchPool {
+    tx: std::sync::mpsc::SyncSender<SearchTask>,
+    in_flight: Arc<(Mutex<usize>, Condvar)>,
+    latest_decided: Arc<std::sync::atomic::AtomicU64>,
+    active_changes: ScopeChanges,
+}
+
+impl SearchPool {
+    fn spawn(
+        workers: usize,
+        submit: Arc<SubmitterHub>,
+    ) -> Result<Self, String> {
+        let count = workers.max(1);
+        // classified(measured_machine): queue depth holds concurrent dirty islands across all active venues without stalling prepare
+        const SEARCH_QUEUE: usize = 16;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SearchTask>(SEARCH_QUEUE.max(count));
+        let rx = Arc::new(Mutex::new(rx));
+        let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let latest_decided = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let active_changes: ScopeChanges = Arc::new(Mutex::new(BTreeMap::new()));
+        for idx in 0..count {
+            let rx = Arc::clone(&rx);
+            let submit = Arc::clone(&submit);
+            let in_flight = Arc::clone(&in_flight);
+            let latest_decided = Arc::clone(&latest_decided);
+            let active_changes = Arc::clone(&active_changes);
+            std::thread::Builder::new()
+                .name(format!("search-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let task = {
+                            let Ok(guard) = rx.lock() else { break };
+                            match guard.recv() {
+                                Ok(t) => t,
+                                Err(_) => break,
+                            }
+                        };
+                        let result = (task.search)();
+                        if let Ok(mut map) = active_changes.lock() {
+                            let remove = map
+                                .get(&task.scope_key)
+                                .is_some_and(|(c, _)| *c == task.cut);
+                            if remove {
+                                map.remove(&task.scope_key);
+                            }
+                        }
+                        let ok = result.is_ok();
+                        let job = ScopeSubmitJob {
+                            cut: task.cut,
+                            result,
+                            snapshot: Some(task.snapshot),
+                            seed: Arc::clone(&task.issue.seed),
+                            timeout: task.issue.timeout(),
+                        };
+                        match submit.dispatch(&task.scope_key, job) {
+                            Ok(()) => {
+                                if ok {
+                                    latest_decided
+                                        .fetch_max(task.cut, std::sync::atomic::Ordering::AcqRel);
+                                }
+                            }
+                            Err(reason) => {
+                                submit.fail(reason);
+                            }
+                        }
+                        let (lock, cvar) = &*in_flight;
+                        if let Ok(mut n) = lock.lock() {
+                            *n = n.checked_sub(1).expect("search in_flight underflow");
+                        }
+                        cvar.notify_all();
+                    }
+                })
+                .map_err(|e| format!("search worker {idx}: {e}"))?;
+        }
+        Ok(Self {
+            tx,
+            in_flight,
+            latest_decided,
+            active_changes,
+        })
+    }
+
+    fn enqueue(&self, task: SearchTask) -> Result<(), String> {
+        if let Ok(mut map) = self.active_changes.lock() {
+            if let Some((prev_cut, prev_change)) = map.get(&task.scope_key) {
+                if task.cut > *prev_cut {
+                    prev_change.notify();
+                }
+            }
+            if let Some(ref change) = task.change {
+                map.insert(task.scope_key.clone(), (task.cut, Arc::clone(change)));
+            }
+        }
+        {
+            let (lock, _) = &*self.in_flight;
+            let mut n = lock.lock().map_err(|_| "search pool lock poisoned")?;
+            *n += 1;
+        }
+        if self.tx.send(task).is_err() {
+            let (lock, cvar) = &*self.in_flight;
+            if let Ok(mut n) = lock.lock() {
+                *n = n.checked_sub(1).expect("search in_flight underflow");
+            }
+            cvar.notify_all();
+            return Err("search worker pool stopped".into());
+        }
+        Ok(())
+    }
+
+    fn idle(&self) -> bool {
+        match self.in_flight.0.lock() {
+            Ok(n) => *n == 0,
+            Err(_) => false,
+        }
+    }
+
+    fn wait_idle(&self) -> Result<(), String> {
+        let (lock, cvar) = &*self.in_flight;
+        let mut n = lock.lock().map_err(|_| "search pool lock poisoned")?;
+        while *n > 0 {
+            n = cvar.wait(n).map_err(|_| "search pool lock poisoned")?;
+        }
+        Ok(())
+    }
+
+    fn last_decided_cut(&self) -> u64 {
+        self.latest_decided.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 impl PricingJob {
-    /// Price the snapshot and search it, on the pricing worker. The fold thread waits for none
-    /// of it, and takes its next snapshot once this one is dropped.
+    /// Price the snapshot on the `"prepare"` worker, release `fold` immediately, and fan out
+    /// every dirty `(funding-pool U payoff-coupling)` island to the concurrent `SearchPool`.
+    #[allow(clippy::too_many_arguments)]
     fn price(
         self,
         economic: &mut EconomicState,
         compiler: &mut Compiler,
         kinds: &mut BTreeMap<String, u64>,
-        submit: &Arc<(Mutex<SubmitterSlot>, Condvar)>,
-        publication: &mut intake::markets::Markets,
+        submit: &Arc<SubmitterHub>,
+        searches: &SearchPool,
         blobs: &tape::blob::BlobStore,
+        tracker: &mut IslandTracker,
     ) -> Answered {
-        let Self { fold, evidence, zstar, market, cursor, chain, ledger, change, issue, mut reaction, refresh } = self;
+        let Self {
+            fold,
+            evidence,
+            zstar,
+            market,
+            chain,
+            ledger,
+            change,
+            issue,
+            mut reaction,
+            refresh,
+            island_mode,
+        } = self;
+        let cut = issue.cut;
         let mut read = evidence.as_ref();
-        read.cursor = Some(cursor);
         read.market = Some(market);
         read.market_blobs = MarketEvidenceMode::Store(blobs.clone());
         read.zstar_reads = zstar.as_ref();
-        let prepared = prepare_at(
-            &fold, compiler, read, kinds, chain, &ledger, 0, Some(change), None, economic,
-            Some((&mut reaction, refresh)),
-        );
+        let single_change = Arc::clone(&change);
+        let prepared = if island_mode {
+            prepare_islands_at(
+                &fold,
+                compiler,
+                read,
+                kinds,
+                chain,
+                &ledger,
+                0,
+                Some(change),
+                None,
+                economic,
+                (&mut reaction, refresh),
+                tracker,
+            )
+            .map(PreparedWork::Islands)
+        } else {
+            prepare_at_mode(
+                &fold,
+                compiler,
+                read,
+                kinds,
+                chain,
+                &ledger,
+                0,
+                Some(change),
+                None,
+                economic,
+                Some((&mut reaction, refresh)),
+                DispatchMode::Single,
+            )
+            .map(|opt| match opt {
+                Some(work) => work,
+                None => PreparedWork::Islands(Vec::new()),
+            })
+        };
         let deadlines = vec![economic.menus.next_deadline(), economic.forecast_deadline];
-        // The snapshot goes before the search runs and before the answer: the fold thread steps
-        // the projection in place only once no reader holds it.
+        // Release `fold` (`PricingSnapshot`) BEFORE handing searches to the concurrent pool so
+        // the fold loop immediately advances live state and prepares the next dirty cut.
         drop(fold);
         let decided = match prepared {
-            Ok(Some(work)) => dispatch(submit, ValuationJob { work, issue, snapshot: reaction }.complete(publication)),
-            Ok(None) => Ok(false),
-            Err(reason) => dispatch(submit, issue.finish(Err(reason))),
+            Ok(PreparedWork::Islands(works)) => {
+                let mut res = Ok(false);
+                for work in works {
+                    if let Err(err) = searches.enqueue(SearchTask {
+                        scope_key: work.scope_key,
+                        cut,
+                        search: work.search,
+                        snapshot: work.snapshot,
+                        issue: issue.clone(),
+                        change: work.change,
+                    }) {
+                        res = Err(err);
+                        break;
+                    }
+                }
+                res
+            }
+            Ok(PreparedWork::Single(search)) => searches
+                .enqueue(SearchTask {
+                    scope_key: String::new(),
+                    cut,
+                    search,
+                    snapshot: reaction,
+                    issue,
+                    change: Some(single_change),
+                })
+                .map(|()| false),
+            Err(reason) => {
+                let timeout = issue.timeout();
+                submit
+                    .dispatch(
+                        "",
+                        ScopeSubmitJob {
+                            cut,
+                            result: Err(reason),
+                            snapshot: None,
+                            seed: issue.seed,
+                            timeout,
+                        },
+                    )
+                    .map(|()| false)
+            }
         };
         Answered { decided, deadlines, funding: Arc::clone(&economic.funding) }
     }
 }
 
 impl Portfolio {
-    // Submission has its own path. Only the permission to issue a new
-    // valuation waits for the reader to observe the completion.
+    // Submission has its own per-scope async lanes. Only the permission to issue a new
+    // prepare pass waits for the reader to observe prepare's completion.
     fn ready(&mut self, tally: &Tally, terminal: bool) -> Result<(), String> {
         let Some(search) = &self.searching else {
             return Ok(());
@@ -3115,157 +4047,354 @@ impl Portfolio {
     }
 }
 
-fn policy_cursor(lane: &Submitter) -> Result<PolicyCursor, String> {
-    let reply = lane.send(br#"{"kind":"policy_cursor"}"#).map_err(|e| e.to_string())?;
+fn policy_cursor(lane: &Submitter, scope: &str) -> Result<PolicyCursor, String> {
+    let req = if scope.is_empty() {
+        r#"{"kind":"policy_cursor"}"#.to_owned()
+    } else {
+        json!({"kind": "policy_cursor", "scope": scope}).to_string()
+    };
+    let reply = lane.send(req.as_bytes()).map_err(|e| e.to_string())?;
     serde_json::from_str(&reply).map_err(|e| format!("invalid custody cursor: {e}"))
 }
 
-struct SubmitterSlot {
-    cursor: PolicyCursor,
-    pending: Option<SubmitJob>,
-    idle: bool,
-    recorded_ledger: Option<(AccountEquity, Q, String)>,
-    stopped: Option<String>,
+struct ScopeLaneMailbox {
+    pending: Option<ScopeSubmitJob>,
+    stopped: bool,
 }
 
-fn dispatch(slot: &(Mutex<SubmitterSlot>, Condvar), job: SubmitJob) -> Result<bool, String> {
-    let (lock, ready) = slot;
-    let mut guard = lock.lock().map_err(|_| "submitter lock poisoned")?;
-    if let Some(reason) = &guard.stopped {
-        return Err(reason.clone());
-    }
-    if !guard.idle || guard.pending.is_some() || guard.recorded_ledger.is_some() {
-        return Err("another issuance is still outstanding".into());
-    }
-    let decided = job.made.is_ok();
-    guard.pending = Some(job);
-    ready.notify_one();
-    Ok(decided)
+struct ScopeLane {
+    mailbox: Arc<(Mutex<ScopeLaneMailbox>, Condvar)>,
 }
 
-fn submitter_loop(
+impl ScopeLane {
+    fn enqueue(&self, job: ScopeSubmitJob) -> Result<bool, String> {
+        let (lock, cvar) = &*self.mailbox;
+        let mut guard = lock.lock().map_err(|_| "scope lane lock poisoned")?;
+        if guard.stopped {
+            return Err("scope submit lane stopped".into());
+        }
+        let replaced = match &guard.pending {
+            Some(existing) if existing.cut > job.cut => return Ok(false),
+            Some(_) => true,
+            None => false,
+        };
+        guard.pending = Some(job);
+        cvar.notify_one();
+        Ok(!replaced)
+    }
+}
+
+type RecordedAck = (AccountEquity, Q, String, intake::execution::IssuanceReceipt);
+
+/// Per-scope async submitter hub: each independent island scope (`"polymarket-us"`, `"kalshi"`,
+/// `"ibkr"`, `"coinbase"`, `"kalshi+polymarket-us"`, or `""` in deterministic `--until` mode)
+/// runs its own dedicated thread owning its own `PolicyCursor`, `reaction::Handle`, SHM `Markets`
+/// reader, and capture sockets — zero global `PolicyCursor` or cross-venue submit serialization.
+struct SubmitterHub {
     tape: PathBuf,
-    report: PathBuf,
+    ring: PathBuf,
     state_path: PathBuf,
-    mut reactor: reaction::Handle,
-    slot: Arc<(Mutex<SubmitterSlot>, Condvar)>,
+    report: Arc<Mutex<BufWriter<File>>>,
+    root_reactor: Mutex<reaction::Handle>,
     pulse: Arc<pulse::Pulse>,
+    lanes: Mutex<BTreeMap<String, Arc<ScopeLane>>>,
+    recorded_ledger: Mutex<Vec<RecordedAck>>,
+    seed_save: Mutex<u64>,
+    stopped: Mutex<Option<String>>,
+    in_flight: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl SubmitterHub {
+    fn new(
+        tape: PathBuf,
+        ring: PathBuf,
+        report: PathBuf,
+        state_path: PathBuf,
+        root_reactor: reaction::Handle,
+        pulse: Arc<pulse::Pulse>,
+    ) -> Result<Self, String> {
+        let out = BufWriter::new(
+            File::options()
+                .append(true)
+                .create(true)
+                .open(&report)
+                .map_err(|e| format!("{}: {e}", report.display()))?,
+        );
+        Ok(Self {
+            tape,
+            ring,
+            state_path,
+            report: Arc::new(Mutex::new(out)),
+            root_reactor: Mutex::new(root_reactor),
+            pulse,
+            lanes: Mutex::new(BTreeMap::new()),
+            recorded_ledger: Mutex::new(Vec::new()),
+            seed_save: Mutex::new(0),
+            stopped: Mutex::new(None),
+            in_flight: Arc::new((Mutex::new(0usize), Condvar::new())),
+        })
+    }
+
+    fn fail(&self, reason: String) {
+        if let Ok(mut stopped) = self.stopped.lock() {
+            if stopped.is_none() {
+                *stopped = Some(reason);
+            }
+        }
+        self.in_flight.1.notify_all();
+    }
+
+    fn check_stopped(&self) -> Result<(), String> {
+        let guard = self.stopped.lock().map_err(|_| "submitter hub lock poisoned")?;
+        if let Some(reason) = &*guard {
+            return Err(format!("the submitter stopped: {reason}"));
+        }
+        Ok(())
+    }
+
+    fn drain_recorded(&self) -> Result<(bool, Vec<RecordedAck>), String> {
+        self.check_stopped()?;
+        let acks = {
+            let mut guard = self
+                .recorded_ledger
+                .lock()
+                .map_err(|_| "submitter recorded lock poisoned")?;
+            std::mem::take(&mut *guard)
+        };
+        let idle = match self.in_flight.0.lock() {
+            Ok(n) => *n == 0,
+            Err(_) => false,
+        };
+        Ok((idle, acks))
+    }
+
+    fn wait_idle(&self) -> Result<(), String> {
+        let (lock, cvar) = &*self.in_flight;
+        let mut n = lock.lock().map_err(|_| "submitter in_flight lock poisoned")?;
+        while *n > 0 {
+            self.check_stopped()?;
+            n = cvar.wait(n).map_err(|_| "submitter in_flight lock poisoned")?;
+        }
+        self.check_stopped()
+    }
+
+    fn dispatch(self: &Arc<Self>, scope: &str, job: ScopeSubmitJob) -> Result<(), String> {
+        self.check_stopped()?;
+        let lane = self.lane_for(scope)?;
+        let added = lane.enqueue(job)?;
+        if added {
+            let (lock, _) = &*self.in_flight;
+            let mut n = lock.lock().map_err(|_| "submitter in_flight lock poisoned")?;
+            *n += 1;
+        }
+        Ok(())
+    }
+
+    fn lane_for(self: &Arc<Self>, scope: &str) -> Result<Arc<ScopeLane>, String> {
+        let mut lanes = self.lanes.lock().map_err(|_| "submitter lanes lock poisoned")?;
+        if let Some(existing) = lanes.get(scope) {
+            return Ok(Arc::clone(existing));
+        }
+        let mailbox = Arc::new((
+            Mutex::new(ScopeLaneMailbox {
+                pending: None,
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+        let scope_owned = scope.to_owned();
+        let thread_name = if scope.is_empty() {
+            "submit-global".to_owned()
+        } else {
+            format!("submit-{scope}")
+        };
+        let lane_mailbox = Arc::clone(&mailbox);
+        let hub = Arc::clone(self);
+        let reactor = self
+            .root_reactor
+            .lock()
+            .map_err(|_| "root reactor lock poisoned")?
+            .fork(&self.ring)?;
+        let publication = intake::markets::Markets::open(&self.ring).map_err(|e| e.to_string())?;
+        std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                if let Err(reason) = scope_submit_loop(
+                    scope_owned,
+                    hub.clone(),
+                    reactor,
+                    publication,
+                    lane_mailbox.clone(),
+                ) {
+                    hub.fail(reason);
+                }
+                let (lock, cvar) = &*lane_mailbox;
+                if let Ok(mut guard) = lock.lock() {
+                    guard.stopped = true;
+                }
+                cvar.notify_all();
+            })
+            .map_err(|e| format!("scope submit thread for {scope}: {e}"))?;
+        let lane = Arc::new(ScopeLane { mailbox });
+        lanes.insert(scope.to_owned(), Arc::clone(&lane));
+        Ok(lane)
+    }
+}
+
+fn scope_submit_loop(
+    scope: String,
+    hub: Arc<SubmitterHub>,
+    mut reactor: reaction::Handle,
+    mut publication: intake::markets::Markets,
+    mailbox: Arc<(Mutex<ScopeLaneMailbox>, Condvar)>,
 ) -> Result<(), String> {
-    let decisions = Submitter::decisions(&tape);
-    let orders = Submitter::new(&tape);
-    let mut out = BufWriter::new(
-        File::options()
-            .append(true)
-            .create(true)
-            .open(&report)
-            .map_err(|e| format!("{}: {e}", report.display()))?,
-    );
+    let decisions = Submitter::decisions(&hub.tape);
+    let orders = Submitter::new(&hub.tape);
+    let mut cursor = policy_cursor(&decisions, &scope)?;
+    let mut last_cut = 0u64;
     loop {
         let job = {
-            let (lock, cvar) = &*slot;
-            let mut guard = lock.lock().map_err(|_| "the submitter lock is poisoned")?;
-            while guard.pending.is_none() && guard.stopped.is_none() {
-                guard = cvar
-                    .wait(guard)
-                    .map_err(|_| "the submitter lock is poisoned")?;
+            let (lock, cvar) = &*mailbox;
+            let mut guard = lock.lock().map_err(|_| "scope mailbox lock poisoned")?;
+            while guard.pending.is_none() && !guard.stopped {
+                guard = cvar.wait(guard).map_err(|_| "scope mailbox lock poisoned")?;
             }
-            if guard.stopped.is_some() {
+            if guard.stopped {
                 return Ok(());
             }
-            guard.idle = false;
-            guard.pending.take().ok_or("missing submitter job")?
+            guard.pending.take().ok_or("missing scope submit job")?
         };
-        let _publication = handoff::publishing(&tape)?;
-        let mut recorded_ledger = None;
-        let mut updated = None;
-        match job.made {
-            Ok(made) => {
-                let (request, payload) = lane_request(job.cut, &made.record)?;
-                let recording_started = tape::clock::now().monotonic_ns;
-                let mut recorded = decisions
-                    .send_within(&request, job.timeout)
-                    .map_err(|e| e.to_string());
-                let mut cursor = slot.0.lock().map_err(|_| "submitter lock poisoned")?.cursor.clone();
-                let retained = made.record.get("retain_grant") == Some(&Value::Bool(true));
-                if let Ok(reply) = &recorded {
-                    let seq = reaction::receipt_seq(job.cut, reply)?;
-                    cursor.commit(seq, payload, retained)?;
-                } else {
-                    let actual = policy_cursor(&decisions)?;
-                    if let Some(seq) = actual.compare(&cursor, payload)? {
-                        recorded = Ok(format!("recorded:{seq}"));
+        let finish_flight = || {
+            let (lock, cvar) = &*hub.in_flight;
+            if let Ok(mut n) = lock.lock() {
+                *n = n.checked_sub(1).expect("submitter in_flight underflow");
+            }
+            cvar.notify_all();
+        };
+        if job.cut < last_cut {
+            finish_flight();
+            continue;
+        }
+        last_cut = job.cut;
+        let outcome = (|| -> Result<(), String> {
+            let _publication = handoff::publishing(&hub.tape)?;
+            let mut recorded_ledger: Option<(AccountEquity, Q, intake::execution::IssuanceReceipt)> =
+                None;
+            let made_result = match job.result {
+                Ok(finalize) => finalize(Some(cursor.clone())).and_then(|mut made| {
+                    if let Some(mut snap) = job.snapshot {
+                        let answered = tape::clock::now().monotonic_ns;
+                        conditional::prepare(&mut made, &mut publication, &mut snap)?;
+                        made.timing["answered_monotonic_ns"] = json!(answered);
+                        made.timing["bound_monotonic_ns"] = json!(tape::clock::now().monotonic_ns);
                     }
-                    cursor = actual;
-                }
-                let recording_finished = tape::clock::now().monotonic_ns;
-                let mut sent = Vec::new();
-                let mut published_ns = None;
-                let mut preparation = None;
-                let mut unavailable = BTreeMap::new();
-                if recorded.is_ok() {
-                    if !retained {
-                        let receipt = cursor.prior.as_ref().ok_or("missing committed issuance")?;
-                        let publication = reactor.recorded(job.cut, receipt)?;
-                        if made.requests.is_empty() {
-                            // Only an explicit withdrawal takes effect at the
-                            // decision receipt; a staged portfolio needs custody.
-                            reactor.activate(publication)?;
-                            published_ns = Some(tape::clock::now().monotonic_ns);
-                        } else {
-                            let ready = reactor.prepare_grant(
-                                publication, &made.requests, made.plan.as_ref(), &decisions, &orders,
-                            );
-                            let ready = ready.map(|mut prepared| {
+                    Ok(made)
+                }),
+                Err(reason) => Err(reason),
+            };
+            match made_result {
+                Ok(made) => {
+                    let (request, payload) = lane_request(job.cut, &made.record)?;
+                    let recording_started = tape::clock::now().monotonic_ns;
+                    let mut recorded = decisions
+                        .send_within(&request, job.timeout)
+                        .map_err(|e| e.to_string());
+                    let retained = made.record.get("retain_grant") == Some(&Value::Bool(true));
+                    if let Ok(reply) = &recorded {
+                        let seq = reaction::receipt_seq(job.cut, reply)?;
+                        cursor.commit(seq, payload, retained)?;
+                    } else {
+                        let actual = policy_cursor(&decisions, &scope)?;
+                        if let Some(seq) = actual.compare(&cursor, payload)? {
+                            recorded = Ok(format!("recorded:{seq}"));
+                        }
+                        cursor = actual;
+                    }
+                    let recording_finished = tape::clock::now().monotonic_ns;
+                    let mut sent = Vec::new();
+                    let mut published_ns = None;
+                    let mut preparation = None;
+                    let mut unavailable = BTreeMap::new();
+                    if recorded.is_ok() {
+                        if !retained {
+                            let receipt =
+                                cursor.prior.as_ref().ok_or("missing committed issuance")?;
+                            let pub_rec = reactor.recorded(job.cut, receipt)?;
+                            if made.requests.is_empty() {
+                                reactor.activate(pub_rec)?;
                                 published_ns = Some(tape::clock::now().monotonic_ns);
-                                sent = prepared.collect(&reactor, &made.requests);
-                                unavailable = prepared.unavailable;
-                                prepared.ack
-                            });
-                            preparation = Some(ready);
+                            } else {
+                                let ready = reactor.prepare_grant(
+                                    pub_rec,
+                                    &made.requests,
+                                    made.plan.as_ref(),
+                                    &decisions,
+                                    &orders,
+                                );
+                                let ready = ready.map(|mut prepared| {
+                                    published_ns = Some(tape::clock::now().monotonic_ns);
+                                    sent = prepared.collect(&reactor, &made.requests);
+                                    unavailable = prepared.unavailable;
+                                    prepared.ack
+                                });
+                                preparation = Some(ready);
+                            }
+                        }
+                        if let Some(issued) = cursor.prior.clone() {
+                            recorded_ledger = Some((made.equity, made.at_ns, issued));
                         }
                     }
-                    recorded_ledger = Some((made.equity, made.at_ns));
+                    let line = json!({
+                        "decision": made.record,
+                        "recorded": recorded,
+                        "recording_started_ns": recording_started,
+                        "recording_finished_ns": recording_finished,
+                        "published_ns": published_ns,
+                        "preparation": preparation,
+                        "unavailable_columns": unavailable,
+                        "sent": sent,
+                        "timing": made.timing,
+                    });
+                    {
+                        let mut out = hub.report.lock().map_err(|_| "report lock poisoned")?;
+                        writeln!(out, "{line}").map_err(|e| e.to_string())?;
+                        out.flush().map_err(|e| e.to_string())?;
+                    }
+                    hub.pulse.decided(&line);
                 }
-                updated = Some(cursor);
-                let line = json!({
-                    "decision": made.record,
-                    "recorded": recorded,
-                    "recording_started_ns": recording_started,
-                    "recording_finished_ns": recording_finished,
-                    "published_ns": published_ns,
-                    "preparation": preparation,
-                    "unavailable_columns": unavailable,
-                    "sent": sent,
-                    "timing": made.timing,
-                });
-                writeln!(out, "{line}").map_err(|e| e.to_string())?;
-                pulse.decided(&line);
+                Err(reason) => {
+                    let line = json!({"cut": job.cut, "scope": scope, "error": reason});
+                    {
+                        let mut out = hub.report.lock().map_err(|_| "report lock poisoned")?;
+                        writeln!(out, "{line}").map_err(|e| e.to_string())?;
+                        out.flush().map_err(|e| e.to_string())?;
+                    }
+                    hub.pulse.failed();
+                    hub.pulse.decided(&line);
+                }
             }
-            Err(reason) => {
-                let line = json!({"cut": job.cut, "error": reason});
-                writeln!(out, "{line}").map_err(|e| e.to_string())?;
-                pulse.failed();
-                pulse.decided(&line);
+            if let Some((equity, at_ns, issued)) = recorded_ledger {
+                let seed = job.seed.finish();
+                {
+                    let mut last_saved = hub
+                        .seed_save
+                        .lock()
+                        .map_err(|_| "seed save lock poisoned")?;
+                    if job.cut >= *last_saved {
+                        save_seed_evidence(&hub.state_path, &seed)?;
+                        *last_saved = job.cut;
+                    }
+                }
+                let mut acks = hub
+                    .recorded_ledger
+                    .lock()
+                    .map_err(|_| "submitter recorded lock poisoned")?;
+                acks.push((equity, at_ns, seed.digest, issued));
             }
-        }
-        out.flush().map_err(|e| e.to_string())?;
-        let recorded = if let Some((equity, at_ns)) = recorded_ledger {
-            let seed = job.seed.ok_or("missing evidence for recorded decision")?.finish();
-            save_seed_evidence(&state_path, &seed)?;
-            Some((equity, at_ns, seed.digest))
-        } else {
-            None
-        };
-        let (lock, _) = &*slot;
-        let mut guard = lock.lock().map_err(|_| "the submitter lock is poisoned")?;
-        if let Some(cursor) = updated {
-            guard.cursor = cursor;
-        }
-        if let Some(noted) = recorded {
-            guard.recorded_ledger = Some(noted);
-        }
-        guard.idle = true;
-        slot.1.notify_all();
+            Ok(())
+        })();
+        finish_flight();
+        outcome?;
     }
 }
 
@@ -3905,7 +5034,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         tally.checkpoint.as_ref().map(|c| &c.seed),
     )?;
     let mut attachment = attachment::Attachment::open(&tape, tally.meaning.catalog_epoch()?)?;
-    let initial = policy_cursor(&Submitter::decisions(&tape))?;
+    let initial = policy_cursor(&Submitter::decisions(&tape), "")?;
     let owner = initial.owner.clone();
     let mut zstar_tailer = forecasts.map(|reader| reader.attach(&tape, &initial)).transpose()?;
     // decide's own state comes from its last decision's root, or from nothing and the seed prior.
@@ -3928,70 +5057,53 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut empirical: Option<empirical::Handle> = None;
     let mut live_cells: Option<intake::markets::LiveCellsReader> = None;
     let mut chain = follower.chain().ok_or("a landed follower without its chain")?;
-    let slot = Arc::new((
-        Mutex::new(SubmitterSlot {
-            cursor: initial,
-            pending: None,
-            idle: true,
-            recorded_ledger: None,
-            stopped: None,
-        }),
-        Condvar::new(),
-    ));
-    {
-        let (tape, report, state_out, slot, beat) = (
-            tape.clone(),
-            report.clone(),
-            state_path.clone(),
-            slot.clone(),
-            Arc::clone(&pulse),
-        );
-        std::thread::Builder::new()
-            .name("submitter".into())
-            .spawn(move || {
-                if let Err(reason) = submitter_loop(tape, report, state_out, reactor, slot.clone(), beat) {
-                    let (lock, cvar) = &*slot;
-                    if let Ok(mut guard) = lock.lock() {
-                        guard.stopped = Some(reason);
-                    }
-                    cvar.notify_all();
-                }
-            })
-            .map_err(|e| format!("the submitter's thread: {e}"))?;
-    }
-    // The pricing worker owns all of pricing and the search: the compiler, the economic caches
-    // and the kinds. It takes one snapshot at a time, newest first, and never blocks the fold.
+    let submit_hub = Arc::new(SubmitterHub::new(
+        tape.clone(),
+        ring.clone(),
+        report.clone(),
+        state_path.clone(),
+        reactor,
+        Arc::clone(&pulse),
+    )?);
+    // Async per-island pipeline: `"prepare"` runs incremental menus+credal, drops
+    // `PricingSnapshot` immediately, and fans dirty `(funding-pool U payoff-coupling)` islands
+    // into concurrent lock-free `"search-*"` workers feeding independent per-scope
+    // `"submit-<scope>"` lanes (each owning its own `PolicyCursor` and `reaction::Handle`).
+    // classified(measured_machine): four concurrent live search workers match probe-2's active venue pools without serializing unrelated islands
+    const LIVE_SEARCH_WORKERS: usize = 4;
+    let island_mode = until.is_none();
+    let search_workers = if island_mode { LIVE_SEARCH_WORKERS } else { 1 };
+    let search_pool = Arc::new(SearchPool::spawn(search_workers, Arc::clone(&submit_hub))?);
     let (schedule, jobs) = std::sync::mpsc::sync_channel::<PricingJob>(1);
     let (send_result, answers) = std::sync::mpsc::sync_channel(1);
     let mut portfolio = Portfolio { answers, searching: None, last_decided_cut: 0, deadlines: None, funding };
-    // Use a separate handle to the live writer for attachment and
-    // priming. No historical overlay or portfolio poll stands between
-    // a completed solve and the custody submitter.
-    let mut publication = intake::markets::Markets::open(&ring).map_err(|e| e.to_string())?;
-    let submit = Arc::clone(&slot);
+    let submit = Arc::clone(&submit_hub);
+    let worker_searches = Arc::clone(&search_pool);
     let worker_bodies = desk::tape_bodies(blobs.clone());
     let worker_blobs = blobs.clone();
     std::thread::Builder::new()
-        .name("portfolio".into())
+        .name("prepare".into())
         .spawn(move || {
             let mut economic = economic;
             let mut compiler = Compiler::default().with_bodies(Some(worker_bodies));
             let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
+            let mut tracker = IslandTracker::default();
             while let Ok(job) = jobs.recv() {
                 let answer = job.price(
                     &mut economic,
                     &mut compiler,
                     &mut kinds,
                     &submit,
-                    &mut publication,
+                    &worker_searches,
                     &worker_blobs,
+                    &mut tracker,
                 );
                 if send_result.send(answer).is_err() {
                     break;
                 }
             }
         })
-        .map_err(|e| format!("portfolio thread: {e}"))?;
+        .map_err(|e| format!("prepare thread: {e}"))?;
     let mut wake = ValuationWake { pending: tally.cut != 0, ..Default::default() };
     let mut asked_stores = Instant::now();
     loop {
@@ -4013,7 +5125,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         } else {
             published
         };
-        let (lock, cvar) = &*slot;
         let mut deliver = |state: &mut Tally, _| -> Result<(), String> {
             portfolio.ready(state, until == Some(state.cut))
         };
@@ -4098,22 +5209,15 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             all.push(folding.bankroll.next_deadline());
             wake = ValuationWake::priced(&all);
         }
-        let (submitter_idle, cursor) = {
-            let mut guard = lock.lock().map_err(|_| "the submitter lock is poisoned")?;
-            if let Some(reason) = &guard.stopped {
-                return Err(format!("the submitter stopped: {reason}"));
-            }
-            if let Some((equity, at_ns, digest)) = guard.recorded_ledger.take() {
-                empirical
-                    .as_ref()
-                    .ok_or("decision ACK without empirical worker")?
-                    .recorded()?;
-                ledger.note(&equity, &at_ns);
-                let issued = guard.cursor.prior.clone().ok_or("decision ACK without an issuance")?;
-                attachment.acknowledge(digest, issued);
-            }
-            (guard.idle && guard.pending.is_none(), guard.cursor.clone())
-        };
+        let (submitter_idle, recorded_acks) = submit_hub.drain_recorded()?;
+        for (equity, at_ns, digest, issued) in recorded_acks {
+            empirical
+                .as_ref()
+                .ok_or("decision ACK without empirical worker")?
+                .recorded()?;
+            ledger.note(&equity, &at_ns);
+            attachment.acknowledge(digest, issued);
+        }
         // A decide the publishers have left behind stands at the stores' newest frontier rather
         // than taking every step to it: a valuation at a trailing ledger clock judges live books
         // by a stale one. Only between valuations, with nothing in flight (including an in-flight
@@ -4121,6 +5225,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         // beats following ([`jump::Landed::beaten_by`]).
         if submitter_idle
             && portfolio.searching.is_none()
+            && search_pool.idle()
             && asked_stores.elapsed() >= jump::ASK_EVERY
         {
             asked_stores = Instant::now();
@@ -4221,15 +5326,12 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         }
         wake.pending |= portfolio.funding.take_improvement();
         pulse.stage(pulse::Stage::Draining);
-        let (emp_changed, emp_reread) = empirical.take_activity();
+        let (emp_changed, _emp_reread) = empirical.take_activity();
         let terminal_drained = if terminal {
             empirical.drain_to_idle()?
         } else {
             false
         };
-        if emp_reread {
-            tally.reread_market = true;
-        }
         let live_sync = live_cells
             .sync(follower.market_mut())
             .map_err(|e| format!("live cells sync: {e}"))?;
@@ -4248,7 +5350,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             );
             snapshot.advance(&follower.folded().market, live_cells, &clocks, &changed)?;
         }
-        if submitter_idle && portfolio.searching.is_none() && standby.is_none() {
+        if submitter_idle && portfolio.searching.is_none() && search_pool.idle() && standby.is_none() {
             attachment.maintain_empirical(&follower, &tally, empirical, &ledger, terminal)?;
         }
         // Decode and lower off this thread. The market read remains
@@ -4275,25 +5377,18 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             continue;
         }
         if terminal && !wake.pending {
-            if portfolio.last_decided_cut != tally.cut {
+            search_pool.wait_idle()?;
+            let decided_cut = portfolio.last_decided_cut.max(search_pool.last_decided_cut());
+            if decided_cut != tally.cut {
                 return Err("terminal input not evaluated".into());
             }
-            let mut state = lock.lock().map_err(|_| "submitter lock poisoned")?;
-            while !state.idle || state.pending.is_some() {
-                if let Some(e) = &state.stopped {
-                    return Err(e.clone());
-                }
-                state = cvar.wait(state).map_err(|_| "submitter lock poisoned")?;
-            }
-            if let Some(e) = &state.stopped {
-                return Err(e.clone());
-            }
+            submit_hub.wait_idle()?;
             load_seed_evidence(&state_path)?;
             eprintln!(
                 "decide live: terminal applied={} evidence={} recorded={}",
                 follower.view().cut_u64(),
                 tally.cut,
-                portfolio.last_decided_cut
+                decided_cut
             );
             return Ok(());
         }
@@ -4302,7 +5397,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         if !folding.ready() {
             return Err("a pricing snapshot outlived its valuation".into());
         }
-        if paired && submitter_idle && wake.due(observed) {
+        if paired && wake.due(observed) {
             pulse.stage(pulse::Stage::Pricing);
             let started = Instant::now();
             let cut = follower.view().cut_u64();
@@ -4359,13 +5454,13 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                             let issue = PricingCut {
                                 cut,
                                 started,
-                                seed: FrozenSeed::capture_with(
+                                seed: Arc::new(FrozenSeed::capture_with(
                                     &tally,
                                     chain,
                                     sealed.market_cursor,
                                     Arc::clone(&sealed.fills_kinds),
                                     Arc::clone(&sealed.rewards_kinds),
-                                ),
+                                )),
                             };
                             match tally.live_evidence_from_empirical(sealed) {
                                 Ok(evidence) => {
@@ -4375,18 +5470,28 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                                         evidence,
                                         zstar: zstar_tailer.as_ref().map(|reader| reader.current().clone()),
                                         market: read,
-                                        cursor,
                                         chain,
                                         ledger: ledger.clone(),
                                         change: Arc::clone(&change),
                                         issue,
                                         reaction: snapshot.publication(),
                                         refresh,
+                                        island_mode,
                                     }).map_err(|_| "portfolio worker stopped")?;
                                     portfolio.searching = Some(Search { cut, change });
                                 }
                                 Err(reason) => {
-                                    dispatch(&slot, issue.finish(Err(reason)))?;
+                                    let timeout = issue.timeout();
+                                    submit_hub.dispatch(
+                                        "",
+                                        ScopeSubmitJob {
+                                            cut,
+                                            result: Err(reason),
+                                            snapshot: None,
+                                            seed: issue.seed,
+                                            timeout,
+                                        },
+                                    )?;
                                 }
                             }
                         }
@@ -4394,15 +5499,25 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                             let issue = PricingCut {
                                 cut,
                                 started,
-                                seed: FrozenSeed::capture_with(
+                                seed: Arc::new(FrozenSeed::capture_with(
                                     &tally,
                                     chain,
                                     None,
                                     Arc::default(),
                                     Arc::default(),
-                                ),
+                                )),
                             };
-                            dispatch(&slot, issue.finish(Err(reason)))?;
+                            let timeout = issue.timeout();
+                            submit_hub.dispatch(
+                                "",
+                                ScopeSubmitJob {
+                                    cut,
+                                    result: Err(reason),
+                                    snapshot: None,
+                                    seed: issue.seed,
+                                    timeout,
+                                },
+                            )?;
                         }
                     }
                 }
@@ -4415,15 +5530,25 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     let issue = PricingCut {
                         cut,
                         started,
-                        seed: FrozenSeed::capture_with(
+                        seed: Arc::new(FrozenSeed::capture_with(
                             &tally,
                             chain,
                             None,
                             Arc::default(),
                             Arc::default(),
-                        ),
+                        )),
                     };
-                    dispatch(&slot, issue.finish(Err(reason)))?;
+                    let timeout = issue.timeout();
+                    submit_hub.dispatch(
+                        "",
+                        ScopeSubmitJob {
+                            cut,
+                            result: Err(reason),
+                            snapshot: None,
+                            seed: issue.seed,
+                            timeout,
+                        },
+                    )?;
                 }
             }
             continue;
@@ -4596,7 +5721,7 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let Some(frozen) = folding.freeze(view, &mut compiler, issued, evidence.sleeves)? else {
                 return Ok(None);
             };
-            prepare_at(
+            let made = prepare_at(
                 &frozen,
                 &mut compiler,
                 evidence,
@@ -4610,7 +5735,8 @@ fn shadow(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 None,
             )?
             .map(|work| work())
-            .transpose()
+            .transpose()?;
+            Ok(made)
         });
         let line = match made {
             Ok(None) => {
@@ -4686,7 +5812,8 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
     // The WAL sequence orders distinct publications at one evidence prefix.
     let mut recorded: BTreeMap<(u64, u64), Vec<u8>> = BTreeMap::new();
     let mut activations = reaction::replay::Activations::default();
-    let mut cursor = None;
+    let mut owner: Option<intake::execution::PolicyOwner> = None;
+    let mut cursors: BTreeMap<String, PolicyCursor> = BTreeMap::new();
     let mut source = None;
     let mut first_run = None;
     let mut reader = TapeReader::open(tape).map_err(|e| format!("open tape: {e}"))?;
@@ -4702,9 +5829,12 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
         if let Record::Began { run_id, .. } = &env.record {
             first_run.get_or_insert(*run_id);
             activations.clear();
-            cursor = Some(PolicyCursor::new(intake::execution::PolicyOwner {
+            let run_owner = intake::execution::PolicyOwner {
                 tape: source.ok_or("missing source epoch")?, epoch: env.seq.0, run: *run_id,
-            }));
+            };
+            owner = Some(run_owner.clone());
+            cursors.clear();
+            cursors.insert(String::new(), PolicyCursor::new(run_owner));
         }
         if let Record::OrderIntent { payload, .. } = &env.record {
             activations.intent(env.seq.0, payload)?;
@@ -4720,10 +5850,11 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
             payload,
         } = &env.record
         {
-            let current = cursor.as_mut().ok_or("decision before run")?;
+            let run_owner = owner.clone().ok_or("decision before run")?;
             let digest = tape::blob::sha256_bytes(payload);
             let mut retain = false;
             let mut nonempty = false;
+            let mut scope = String::new();
             if *schema == ECONOMIC_INLINE_SCHEMA {
                 if cut.0 > env.seq.0 {
                     return Err("decision cites a future prefix".into());
@@ -4736,6 +5867,10 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
                     retain_grant: bool,
                 }
                 let header: Header = serde_json::from_slice(payload).map_err(|e| format!("issuance at {}: {e}", env.seq.0))?;
+                scope = header.issuance.cursor.scope.clone();
+                let current = cursors
+                    .entry(scope.clone())
+                    .or_insert_with(|| PolicyCursor::for_scope(run_owner.clone(), scope.clone()));
                 if header.issuance.cursor != *current {
                     return Err("decision issuance lineage mismatch".into());
                 }
@@ -4743,18 +5878,23 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
                 nonempty = !header.orders.is_empty();
                 recorded.insert((cut.0, env.seq.0), payload.clone());
             }
+            let current = cursors
+                .entry(scope.clone())
+                .or_insert_with(|| PolicyCursor::for_scope(run_owner, scope.clone()));
             if !retain {
                 if nonempty {
                     activations.stage(current, env.seq.0, digest)?;
                 } else {
-                    activations.clear();
+                    activations.clear_scope(&scope);
                 }
             }
             current.commit(env.seq.0, digest, retain)?;
         }
     }
-    if through.is_some() && cursor.as_ref() != through {
-        return Err("decision WAL differs from the custody cursor".into());
+    if let Some(expected) = through {
+        if cursors.get(&expected.scope) != Some(expected) {
+            return Err("decision WAL differs from the custody cursor".into());
+        }
     }
     // The last affecting semantic receipt and the count digest are checked independently.
     let mut cited: BTreeMap<(u64, u64), Cited> = BTreeMap::new();
@@ -5820,7 +6960,7 @@ mod tests {
             let original_market = tally.prediction.market_cursor();
             let (answer, answers) = std::sync::mpsc::sync_channel(1);
             let cut = follower.view().cut_u64();
-            let issue = PricingCut { cut, started: Instant::now(), seed: FrozenSeed::capture(&tally, chain) };
+            let issue = PricingCut { cut, started: Instant::now(), seed: Arc::new(FrozenSeed::capture(&tally, chain)) };
             let mut pending = Portfolio {
                 answers,
                 searching: Some(Search { cut, change: Arc::default() }),
@@ -5849,14 +6989,20 @@ mod tests {
             // The second socket advanced while the valuation was outstanding.
             // Even an interrupted answer carries precisely the issued read.
             assert_ne!(tally.prediction.market_cursor(), original_market);
-            let result = issue.finish(Err("interrupted".into()));
-            answer.send(Answered { decided: Ok(result.made.is_ok()), deadlines: Vec::new(), funding: Arc::default() })
+            let result = ScopeSubmitJob {
+                cut: issue.cut,
+                result: Err("interrupted".into()),
+                snapshot: None,
+                seed: Arc::clone(&issue.seed),
+                timeout: issue.timeout(),
+            };
+            answer.send(Answered { decided: Ok(result.result.is_ok()), deadlines: Vec::new(), funding: Arc::default() })
                 .map_err(|_| "missing search receiver")?;
             pending.ready(&tally, false)?;
             assert!(pending.searching.is_none());
             assert_eq!(pending.last_decided_cut, 0);
-            assert!(result.made.is_err());
-            let seed = result.seed.ok_or("missing interrupted seed")?.finish();
+            assert!(result.result.is_err());
+            let seed = result.seed.finish();
             assert_eq!(seed.source.market, original_market);
             assert_eq!(seed.source.chain, chain);
             let mut forged = seed.clone();
@@ -6035,7 +7181,8 @@ mod tests {
                     stop,
                     &mut retained,
                     None,
-                )?.expect("funded retained read")()?;
+                )?
+                .expect("funded retained read")()?;
                 drop(frozen);
                 let cold = decide_at(
                     follower.folded(),
@@ -6208,32 +7355,49 @@ mod tests {
                 deadlines: None,
                 funding: Arc::default(),
             };
-            let issue = || PricingCut { cut, started: Instant::now(), seed: FrozenSeed::capture(&tally, chain) };
-            let mut answer = Some(issue().finish(Ok(made)));
-            let duplicate = issue().finish(Err("duplicate".into()));
-            let delayed = issue().finish(Err("interrupted".into()));
-            let slot = (Mutex::new(SubmitterSlot {
-                cursor,
-                pending: None,
-                idle: true,
-                recorded_ledger: None,
-                stopped: None,
-            }), Condvar::new());
-            let mut duplicate = Some(duplicate);
+            let issue = || PricingCut {
+                cut,
+                started: Instant::now(),
+                seed: Arc::new(FrozenSeed::capture(&tally, chain)),
+            };
+            let lane = ScopeLane {
+                mailbox: Arc::new((
+                    Mutex::new(ScopeLaneMailbox { pending: None, stopped: false }),
+                    Condvar::new(),
+                )),
+            };
+            let mut answer = Some(ScopeSubmitJob {
+                cut,
+                result: Ok(Box::new(move |_| Ok(made))),
+                snapshot: None,
+                seed: issue().seed,
+                timeout: issue().timeout(),
+            });
+            let delayed = ScopeSubmitJob {
+                cut,
+                result: Err("interrupted".into()),
+                snapshot: None,
+                seed: issue().seed,
+                timeout: issue().timeout(),
+            };
             let mut delivered = None;
             let mut prefix = chain;
             advance_replica_forward(
                 dir, follower.take_replica(), cut + 1, &mut tally, &mut prefix,
                 |state, _| {
                     if let Some(answer) = answer.take() {
-                        tx.send(Answered { decided: dispatch(&slot, answer), deadlines: Vec::new(), funding: Arc::default() }).map_err(|_| "answer receiver lost")?;
-                        // The submitter already has the exact answer. The
+                        let accepted = lane.enqueue(answer)?;
+                        tx.send(Answered {
+                            decided: Ok(accepted),
+                            deadlines: Vec::new(),
+                            funding: Arc::default(),
+                        }).map_err(|_| "answer receiver lost")?;
+                        // The scope lane already has the exact answer. The
                         // reader has not polled its completion even once.
                         assert!(portfolio.searching.is_some());
-                        assert!(dispatch(&slot, duplicate.take().unwrap()).is_err());
-                        let job = slot.0.lock().unwrap().pending.take().ok_or("missing independent delivery")?;
+                        let job = lane.mailbox.0.lock().unwrap().pending.take().ok_or("missing independent delivery")?;
                         assert_eq!(job.cut, cut);
-                        let record = job.made?.record;
+                        let record = (job.result?)(None)?.record;
                         assert_eq!(record["cut"], cut);
                         let expected = json!({
                             "kind": "economic_decision",
@@ -6243,7 +7407,7 @@ mod tests {
                             "evidence_seqs": [],
                         });
                         assert_eq!(lane_request(cut, &record)?.0, expected.to_string().as_bytes());
-                        let seed = job.seed.ok_or("missing handoff seed")?.finish();
+                        let seed = job.seed.finish();
                         assert_eq!(seed.source.chain, chain);
                         assert_eq!(seed.source.cut, cut);
                         assert!(delivered.replace(seed.digest).is_none());
@@ -6257,11 +7421,12 @@ mod tests {
             assert!(tally.cut > cut);
             assert_ne!(chain, prefix);
             portfolio.searching = Some(Search { cut, change: Arc::default() });
-            tx.send(Answered { decided: dispatch(&slot, delayed), deadlines: Vec::new(), funding: Arc::default() }).map_err(|_| "answer receiver lost")?;
+            let accepted = lane.enqueue(delayed)?;
+            tx.send(Answered { decided: Ok(accepted), deadlines: Vec::new(), funding: Arc::default() }).map_err(|_| "answer receiver lost")?;
             portfolio.ready(&tally, true)?;
-            let delayed = slot.0.lock().unwrap().pending.take().ok_or("missing delayed answer")?;
-            assert!(delayed.made.is_err());
-            let seed = delayed.seed.ok_or("missing delayed seed")?.finish();
+            let delayed = lane.mailbox.0.lock().unwrap().pending.take().ok_or("missing delayed answer")?;
+            assert!(delayed.result.is_err());
+            let seed = delayed.seed.finish();
             assert_eq!(seed.source.cut, cut);
             assert_eq!(seed.source.chain, chain);
             assert_eq!(Some(seed.digest), delivered);
@@ -7965,5 +9130,89 @@ mod tests {
             .halted = false;
         assert!(apply_seed_evidence(&mut t3, &tampered).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn island_partition_couplings_and_bankroll_projection_isolate_disjoint_venues() {
+        use desk::outcome::credal::Law;
+        use desk::outcome::Resolution;
+        use desk::outcome::joint::LawBook;
+        use desk::outcome::world::{BankrollState, PoolAccount};
+        use exact::num::{PosMag, Sign};
+
+        let usd = (b"currency".to_vec(), b"USD".to_vec());
+        let q = |n: u64, d: u64| Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(d).unwrap());
+        let bankroll = BankrollState::new(
+            usd.clone(),
+            vec![
+                PoolAccount {
+                    origin: "kalshi".into(),
+                    account: "k-acct".into(),
+                    asset: usd.clone(),
+                    available_cash: q(2000, 100),
+                    maintenance_floor: Q::zero(),
+                    numeraire_rate: Q::one(),
+                },
+                PoolAccount {
+                    origin: "polymarket-us".into(),
+                    account: "p-acct".into(),
+                    asset: usd.clone(),
+                    available_cash: q(13100, 100),
+                    maintenance_floor: Q::zero(),
+                    numeraire_rate: Q::one(),
+                },
+                PoolAccount {
+                    origin: "coinbase".into(),
+                    account: "c-acct".into(),
+                    asset: usd,
+                    available_cash: q(21100, 100),
+                    maintenance_floor: Q::zero(),
+                    numeraire_rate: Q::one(),
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("bankroll");
+
+        // Bankroll projection isolates each island's pools cleanly.
+        let pmus_set: BTreeSet<String> = ["polymarket-us".to_owned()].into_iter().collect();
+        let pmus_bank = bankroll.for_origins(&pmus_set);
+        assert_eq!(pmus_bank.pools.len(), 1);
+        assert_eq!(pmus_bank.pools[0].origin, "polymarket-us");
+
+        // Cross-venue Law::World couples kalshi + polymarket-us while leaving coinbase disjoint.
+        let k_key = (b"kalshi".to_vec(), b"KXBTC-YES".to_vec());
+        let p_key = (b"pmus".to_vec(), b"PM-BTC-YES".to_vec());
+        let cross_law = Law::World {
+            at: Arc::from([
+                ("kalshi".to_owned(), k_key, Resolution::Determined(Q::one())),
+                ("polymarket-us".to_owned(), p_key, Resolution::Determined(Q::one())),
+            ]),
+            lower: q(40, 100),
+            upper: q(60, 100),
+        };
+        let book = LawBook::new(std::slice::from_ref(&cross_law), &[]);
+        let couplings = book.cross_origin_couplings(&BTreeMap::new());
+        assert_eq!(couplings, vec![vec!["kalshi".to_owned(), "polymarket-us".to_owned()]]);
+
+        // Union-Find merges kalshi+polymarket-us into one canonical scope key and keeps coinbase separate.
+        let names = ["coinbase", "kalshi", "polymarket-us"];
+        let mut parent = vec![0usize, 1, 2];
+        union_roots(&mut parent, 1, 2);
+        let mut groups: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
+        for (idx, name) in names.iter().enumerate() {
+            groups.entry(find_root(&mut parent, idx)).or_default().insert(*name);
+        }
+        let keys: BTreeSet<String> = groups
+            .values()
+            .map(|origins| intake::execution::scope_key_from_origins(origins.iter().copied()))
+            .collect();
+        assert_eq!(
+            keys,
+            ["coinbase".to_owned(), "kalshi+polymarket-us".to_owned()]
+                .into_iter()
+                .collect()
+        );
     }
 }

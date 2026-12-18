@@ -45,6 +45,8 @@ use crate::sparse_portfolio::{propose_joint_portfolio, JointPortfolioProposal};
 thread_local! {
     static SEARCH_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
     static SEARCH_INTERRUPT: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static SEARCH_WAVE_DEADLINE: RefCell<Option<Arc<std::sync::OnceLock<Instant>>>> =
+        const { RefCell::new(None) };
 }
 
 struct DeadlineGuard {
@@ -85,9 +87,39 @@ pub fn with_interrupt<T>(interrupt: Option<Arc<AtomicBool>>, f: impl FnOnce() ->
     f()
 }
 
+struct WaveDeadlineGuard {
+    previous: Option<Arc<std::sync::OnceLock<Instant>>>,
+}
+
+impl Drop for WaveDeadlineGuard {
+    fn drop(&mut self) {
+        SEARCH_WAVE_DEADLINE.with(|slot| *slot.borrow_mut() = self.previous.take());
+    }
+}
+
+/// Run `f` under an optional shared fast-wave cutoff populated once the first disjoint winner
+/// closes on live `Goal::Publish`, so multi-second straggler components yield cleanly without
+/// blocking fast winners or altering untimed deterministic replay.
+pub(crate) fn with_wave_deadline<T>(
+    deadline: Option<Arc<std::sync::OnceLock<Instant>>>,
+    f: impl FnOnce() -> T,
+) -> T {
+    let previous = SEARCH_WAVE_DEADLINE.with(|slot| slot.replace(deadline));
+    let _guard = WaveDeadlineGuard { previous };
+    f()
+}
+
 /// Check the current thread's active wall-clock search deadline and cooperative interrupt flag.
 pub(crate) fn check_deadline() -> Result<(), ProposerError> {
     if SEARCH_DEADLINE.with(|slot| slot.get().is_some_and(|d| Instant::now() >= d)) {
+        return Err(ProposerError::BudgetExceeded);
+    }
+    if SEARCH_WAVE_DEADLINE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|cell| cell.get())
+            .is_some_and(|&d| Instant::now() >= d)
+    }) {
         return Err(ProposerError::BudgetExceeded);
     }
     if SEARCH_INTERRUPT.with(|slot| {

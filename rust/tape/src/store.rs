@@ -1480,6 +1480,39 @@ impl TapeWriter {
         self.append_inner(record, self.default_durable_class(), true, evidence_seqs, None)
     }
 
+    /// Group-commit a batch of durable records in one custody WAL write + single `sync_data()`
+    /// barrier when backed by a live custody file, preserving strict tape sequence order.
+    pub fn append_batch_durable_with_deps(
+        &self,
+        items: Vec<(Record, Vec<Seq>)>,
+    ) -> io::Result<Vec<Envelope>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let class = self.default_durable_class();
+        if let (Some(live), Some(custody)) = (&self.live, &self.custody) {
+            let mut file = custody.lock().expect("custody file poisoned");
+            let mut envs = Vec::with_capacity(items.len());
+            for (record, evidence_seqs) in items {
+                envs.push(live.sequence_durable(record, class, evidence_seqs, None)?);
+            }
+            file.append_batch(&envs)?;
+            let next_committed = envs
+                .last()
+                .expect("non-empty batch")
+                .seq
+                .next();
+            drop(file);
+            live.note_committed(next_committed);
+            return Ok(envs.into_iter().map(Arc::unwrap_or_clone).collect());
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for (record, evidence_seqs) in items {
+            out.push(self.append_inner(record, class, true, &evidence_seqs, None)?);
+        }
+        Ok(out)
+    }
+
     /// Append a durable permanent record while atomically flushing & fsyncing the rolling market
     /// store and committing a compact `O(1)` [`RetentionRecord::EvidenceRangePin`] protecting the
     /// ENTIRE contiguous prefix `[prefix_start ..= env.seq - 1]` (inclusive of every intervening

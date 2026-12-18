@@ -1003,6 +1003,84 @@ impl BankrollState {
         })
     }
 
+    /// Return any origin groups of size >= 2 whose pools share a common collateral line.
+    pub fn shared_origin_groups(&self) -> Vec<Vec<String>> {
+        let mut groups = Vec::new();
+        for row in &self.shared {
+            let origins: BTreeSet<&str> = row
+                .iter()
+                .filter_map(|&idx| self.pools.get(idx).map(|p| p.origin.as_str()))
+                .collect();
+            if origins.len() > 1 {
+                groups.push(origins.into_iter().map(str::to_owned).collect());
+            }
+        }
+        groups
+    }
+
+    /// Project this bankroll onto an independent island's `origins`, preserving `cash_limits`
+    /// and remapping `shared` pool indices identically.
+    pub fn for_origins(&self, origins: &BTreeSet<String>) -> Self {
+        let mut index_map = BTreeMap::new();
+        let mut pools = Vec::new();
+        for (old_idx, pool) in self.pools.iter().enumerate() {
+            if origins.contains(&pool.origin) {
+                let new_idx = pools.len();
+                index_map.insert(old_idx, new_idx);
+                pools.push(pool.clone());
+            }
+        }
+        let shared = self
+            .shared
+            .iter()
+            .filter_map(|row| {
+                let mapped: Vec<usize> = row
+                    .iter()
+                    .filter_map(|old| index_map.get(old).copied())
+                    .collect();
+                if mapped.len() > 1 {
+                    Some(mapped)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let cash_limits = self
+            .cash_limits
+            .iter()
+            .filter(|(k, _)| origins.contains(&k.0))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let holdings = self
+            .holdings
+            .iter()
+            .filter(|h| origins.contains(&h.origin))
+            .cloned()
+            .collect();
+        let working_orders = self
+            .working_orders
+            .iter()
+            .filter(|w| origins.contains(&w.origin))
+            .cloned()
+            .collect();
+        let excluded = self
+            .excluded
+            .iter()
+            .filter(|(k, _)| origins.contains(&k.0))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        Self {
+            cash_limits,
+            shared,
+            numeraire: self.numeraire.clone(),
+            pools,
+            holdings,
+            working_orders,
+            excluded,
+            refusals: self.refusals.clone(),
+        }
+    }
+
     /// Build the live production bankroll state from `View` across all accounts
     /// that pass funding and production clearing admission, deriving non-numeraire
     /// asset marks from live executable spot/exchange books where available.

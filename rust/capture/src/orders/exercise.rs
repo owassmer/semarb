@@ -120,6 +120,7 @@ pub(super) fn target_matches(exercise: &Exercise, witness: Option<&CellWitness>)
             && read.epoch == Some(w.epoch))
 }
 
+#[cfg(test)]
 fn same_read(read: &MarketRead, sequence: u64, receipt: u64, wall: u64, monotonic: u64, stream: Option<u64>) -> bool {
     read.cell_sequence == sequence && receipt.checked_add(1) == Some(read.cut)
         && read.stamp.wall_ns == wall && read.stamp.monotonic_ns == monotonic && read.stream_id == stream
@@ -151,6 +152,10 @@ pub(crate) struct Sources {
 impl Sources {
     pub(crate) fn new(path: std::path::PathBuf, run: u64) -> Self {
         Self { path, run, reader: None }
+    }
+
+    pub(crate) fn fork(&self) -> Self {
+        Self::new(self.path.clone(), self.run)
     }
 
     pub(super) fn cells_reader(&mut self) -> Result<(&std::path::Path, u64, &mut CellsReader), &'static str> {
@@ -259,18 +264,16 @@ pub(super) struct Market {
 }
 
 impl Market {
-    /// Only the checked slot can supply the exercised target image.
-    pub(super) fn target(&self, exercise: &Exercise) -> Result<Option<(u32, CellRead)>, &'static str> {
+    /// Only the checked slot can supply the exercised target image. Reads the current live book
+    /// so non-breaching updates between reactor emission and boundary commit never kill valid orders.
+    pub(super) fn target(&self, _exercise: &Exercise) -> Result<Option<(u32, CellRead)>, &'static str> {
         let Some((index, slot)) = self.target else { return Ok(None) };
         let Source::Book(book, image) = &self.inputs[index] else {
             return Err("market_target_mismatch");
         };
         let mut image = image.try_lock().map_err(|_| "market_reader_busy")?;
         let storage = std::mem::take(&mut *image);
-        let full = match exercise.reads.get(index) {
-            Some(read) => book.copy_at(read.cell_sequence, storage),
-            None => book.copy_current(storage),
-        }.map_err(book_error)?;
+        let full = book.copy_current(storage).map_err(book_error)?;
         Ok(Some((slot, full)))
     }
 
@@ -282,8 +285,153 @@ impl Market {
         book.verify_at(sequence.ok_or("market_target_mismatch")?).map_err(book_error)
     }
 
+    /// Validate against the CURRENT live SHM cells (epoch, stream_id, active flags, QuoteGuard /
+    /// stream guard) and refresh `exercise.reads` to the exact live cell witnesses BEFORE WAL
+    /// serialization and evidence pinning. Eliminates exact-sequence lockstep between the reactor
+    /// and order boundary while preserving 100% deterministic `order_audit` replay parity.
+    pub(super) fn refresh_and_validate(
+        &self,
+        exercise: &mut Exercise,
+        target_cell: Option<&CellRead>,
+        run: u64,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        if self.inputs.len() < exercise.reads.len() {
+            return Err("incomplete_market_reads");
+        }
+        let target_index = self.target.map(|(idx, _)| idx);
+        let mut live_now = now;
+        for (index, (source, read)) in self.inputs.iter().zip(&mut exercise.reads).enumerate() {
+            if read.run != run {
+                return Err("foreign_market_run");
+            }
+            let guard = exercise.request.guards.get(index);
+            match source {
+                Source::Book(book, image) => {
+                    if read.valid_ns.is_some() {
+                        return Err("invalid_book_identity");
+                    }
+                    let mut image = image.try_lock().map_err(|_| "market_reader_busy")?;
+                    let live = if target_index == Some(index) {
+                        match target_cell {
+                            Some(tc) => tc,
+                            None => {
+                                *image = book.touch_current(std::mem::take(&mut *image)).map_err(book_error)?;
+                                &*image
+                            }
+                        }
+                    } else {
+                        *image = book.touch_current(std::mem::take(&mut *image)).map_err(book_error)?;
+                        &*image
+                    };
+                    let stream = (live.flags & NO_STREAM == 0).then_some(live.stream_id);
+                    if live.flags & !(NO_SEQUENCE | NO_STREAM) != 0
+                        || read.epoch != Some(live.epoch)
+                        || read.stream_id != stream
+                    {
+                        return Err("market_book_changed");
+                    }
+                    let next_cut = live.receipt.checked_add(1).ok_or("invalid_market_publication")?;
+                    if next_cut < read.cut {
+                        return Err("market_book_changed");
+                    }
+                    check_book(guard, live)?;
+                    read.cell_sequence = live.seq;
+                    read.cut = next_cut;
+                    read.stamp = view::Stamp {
+                        wall_ns: live.wall_ns,
+                        monotonic_ns: live.monotonic_ns,
+                    };
+                    if live.monotonic_ns > live_now {
+                        live_now = live.monotonic_ns;
+                    }
+                }
+                Source::Series(series) => {
+                    let tick = series.read_current().map_err(|_| "market_series_changed")?;
+                    let stream = (tick.flags & NO_STREAM == 0).then_some(tick.stream_id);
+                    if tick.flags & !(tape::shm::cells::BINARY | NO_STREAM | NO_VALID_TIME) != 0
+                        || read.stream_id != stream
+                    {
+                        return Err("market_series_changed");
+                    }
+                    let next_cut = tick.receipt.checked_add(1).ok_or("invalid_market_publication")?;
+                    if next_cut < read.cut {
+                        return Err("market_series_changed");
+                    }
+                    let value = intake::book_cells::series_quantity(tick.value, tick.scale, tick.flags)
+                        .ok_or("invalid_series_scale")?;
+                    if stream_breached(guard.ok_or("missing_series_guard")?, &value) {
+                        return Err("series_guard_breached");
+                    }
+                    read.cell_sequence = tick.seq;
+                    read.cut = next_cut;
+                    read.stamp = view::Stamp {
+                        wall_ns: tick.wall_ns,
+                        monotonic_ns: tick.monotonic_ns,
+                    };
+                    read.valid_ns = (tick.flags & NO_VALID_TIME == 0).then_some(tick.valid_ns);
+                    if tick.monotonic_ns > live_now {
+                        live_now = tick.monotonic_ns;
+                    }
+                }
+            }
+        }
+        clocks(exercise, live_now)
+    }
+
+    /// Pre-write live guard check right before socket transmission: checks epoch, stream_id,
+    /// active flags, deadline, and QuoteGuard / stream guard against current SHM cells without
+    /// rejecting on non-breaching sequence updates during WAL persistence.
+    pub(super) fn validate_live(&self, exercise: &Exercise, run: u64, now: u64) -> Result<(), &'static str> {
+        if now >= exercise.request.deadline_monotonic_ns {
+            return Err("market_read_expired_or_extended");
+        }
+        if self.inputs.len() < exercise.reads.len() {
+            return Err("incomplete_market_reads");
+        }
+        for (index, (source, read)) in self.inputs.iter().zip(&exercise.reads).enumerate() {
+            if read.run != run {
+                return Err("foreign_market_run");
+            }
+            let guard = exercise.request.guards.get(index);
+            match source {
+                Source::Book(book, image) => {
+                    if read.valid_ns.is_some() {
+                        return Err("invalid_book_identity");
+                    }
+                    let mut image = image.try_lock().map_err(|_| "market_reader_busy")?;
+                    *image = book.touch_current(std::mem::take(&mut *image)).map_err(book_error)?;
+                    let stream = (image.flags & NO_STREAM == 0).then_some(image.stream_id);
+                    if image.flags & !(NO_SEQUENCE | NO_STREAM) != 0
+                        || read.epoch != Some(image.epoch)
+                        || read.stream_id != stream
+                    {
+                        return Err("market_book_changed");
+                    }
+                    check_book(guard, &image)?;
+                }
+                Source::Series(series) => {
+                    let tick = series.read_current().map_err(|_| "market_series_changed")?;
+                    let stream = (tick.flags & NO_STREAM == 0).then_some(tick.stream_id);
+                    if tick.flags & !(tape::shm::cells::BINARY | NO_STREAM | NO_VALID_TIME) != 0
+                        || read.stream_id != stream
+                    {
+                        return Err("market_series_changed");
+                    }
+                    let value = intake::book_cells::series_quantity(tick.value, tick.scale, tick.flags)
+                        .ok_or("invalid_series_scale")?;
+                    if stream_breached(guard.ok_or("missing_series_guard")?, &value) {
+                        return Err("series_guard_breached");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Both compact and complete requests have passed the immutable slot
     /// commitment. Recheck only the actual publication and current clocks.
+    #[cfg(test)]
     pub(super) fn validate(&self, exercise: &Exercise, run: u64, now: u64) -> Result<(), &'static str> {
         clocks(exercise, now)?;
         if self.inputs.len() < exercise.reads.len() {
@@ -674,6 +822,94 @@ mod tests {
             validate(&good, &reader, 22, 304_000_000_000),
             Err("market_book_changed")
         );
+        std::fs::remove_dir_all(dir).expect("temporary cells");
+    }
+
+    #[test]
+    fn refresh_and_validate_advances_across_non_breaching_book_updates_and_fences_breach_or_epoch() {
+        let dir = std::env::temp_dir().join(format!(
+            "semarb-exercise-live-refresh-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temporary cells");
+        let path = dir.join("books.cells");
+        let cells = Cells::create(&path, 23).expect("cells");
+        cells.origin("polymarket-us", 4, false).expect("open origin");
+        let slot = cells.slot("polymarket-us", b"polymarket-us market", b"PM-LIVE").expect("book");
+        let snap1 = CellBook {
+            book_sequence: 1, receipt: 100, epoch: 4, wall_ns: 10_000,
+            monotonic_ns: 10_000_000_000, stream_id: 7, bid_scales: (2, 0), ask_scales: (2, 0),
+            flags: tape::shm::cells::NO_SEQUENCE, bids: &[(50, 10)], asks: &[(55, 10)],
+        };
+        let seq1 = cells.write(slot, &snap1).expect("write 1");
+        let listing = Agreement::of(Scoped::of(b"polymarket-us market", b"PM-LIVE"));
+        let mut ex = Exercise {
+            request: OrderRequest {
+                client_order_id: "pm-live-1".into(),
+                origin: "polymarket-us".into(),
+                account: None,
+                act: Act::Enter {
+                    listing: listing.clone(),
+                    intent: OrderIntent::BuyLong,
+                    quantity: Q::one(),
+                    limit: Q::from_u64_ratio(exact::num::Sign::Pos, 50, exact::num::PosMag::from_u64(100).unwrap()),
+                    immediate: false,
+                    post_only: true,
+                },
+                deadline_monotonic_ns: 100_000_000_000,
+                decision: Some(DecisionRef { cut: 50, menu: [1; 32], chain: [2; 32], alternative: 1 }),
+                guards: vec![QuoteGuard {
+                    source: GuardSource::Book { origin: "polymarket-us".into(), listing: listing.clone() },
+                    low: Some(Q::from_u64_ratio(exact::num::Sign::Pos, 48, exact::num::PosMag::from_u64(100).unwrap())),
+                    high: None,
+                }],
+                contingent: None,
+                semantic: None,
+            },
+            reads: vec![MarketRead {
+                source: GuardSource::Book { origin: "polymarket-us".into(), listing },
+                run: 23, slot, generation: 50, version: [1; 32], cell_sequence: seq1, cut: 101,
+                epoch: Some(4), stream_id: Some(7), stream_label: None,
+                stamp: Stamp { wall_ns: 10_000, monotonic_ns: 10_000_000_000 },
+                valid_ns: None, max_age_ns: u64::MAX,
+            }],
+        };
+        let mut sources = Sources::new(path.clone(), 23);
+        let market = sources.bind(&ex).expect("bind");
+        // Non-breaching book update arrives between reactor trigger and boundary commit (bid 50 -> 49 >= low 48).
+        let snap2 = CellBook {
+            receipt: 105, wall_ns: 12_000, monotonic_ns: 12_000_000_000,
+            bids: &[(49, 25)], asks: &[(55, 8)], ..snap1
+        };
+        let seq2 = cells.write(slot, &snap2).expect("write 2");
+        assert!(market.refresh_and_validate(&mut ex, None, 23, 13_000_000_000).is_ok());
+        assert_eq!(ex.reads[0].cell_sequence, seq2);
+        assert_eq!(ex.reads[0].cut, 106);
+        assert_eq!(ex.reads[0].stamp.monotonic_ns, 12_000_000_000);
+        // Another non-breaching depth update during WAL still passes `validate_live`.
+        let snap3 = CellBook {
+            receipt: 108, wall_ns: 13_500, monotonic_ns: 13_500_000_000,
+            bids: &[(49, 12)], asks: &[(56, 5)], ..snap1
+        };
+        let _seq3 = cells.write(slot, &snap3).expect("write 3");
+        assert!(market.validate_live(&ex, 23, 14_000_000_000).is_ok());
+        // Adversarial 1: breaching bid (47 < low 48) fails closed immediately.
+        let breach = CellBook {
+            receipt: 110, wall_ns: 14_500, monotonic_ns: 14_500_000_000,
+            bids: &[(47, 10)], asks: &[(55, 10)], ..snap1
+        };
+        cells.write(slot, &breach).expect("write breach");
+        assert_eq!(market.validate_live(&ex, 23, 15_000_000_000), Err("book_guard_breached"));
+        assert_eq!(market.refresh_and_validate(&mut ex, None, 23, 15_000_000_000), Err("book_guard_breached"));
+        // Adversarial 2: epoch bump fails closed immediately even if price returns inside band.
+        let bumped = CellBook {
+            receipt: 112, epoch: 5, wall_ns: 15_500, monotonic_ns: 15_500_000_000,
+            bids: &[(50, 10)], asks: &[(55, 10)], ..snap1
+        };
+        cells.write(slot, &bumped).expect("write epoch bump");
+        assert_eq!(market.validate_live(&ex, 23, 16_000_000_000), Err("market_book_changed"));
+        assert_eq!(market.refresh_and_validate(&mut ex, None, 23, 16_000_000_000), Err("market_book_changed"));
         std::fs::remove_dir_all(dir).expect("temporary cells");
     }
 }

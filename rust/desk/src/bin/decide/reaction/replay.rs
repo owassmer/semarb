@@ -28,7 +28,7 @@ mod marks;
 /// verify complete alternative membership against the cold reconstruction.
 #[derive(Default)]
 pub(crate) struct Activations {
-    staged: Option<(u64, intake::execution::PolicyBinding)>,
+    staged: BTreeMap<u64, (String, intake::execution::PolicyBinding)>,
     last_intent: Option<u64>,
     accepted: BTreeMap<u64, intake::execution::GrantReady>,
 }
@@ -56,7 +56,15 @@ impl Activations {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.staged = None;
+        self.staged.clear();
+    }
+
+    pub(crate) fn clear_scope(&mut self, scope: &str) {
+        if scope.is_empty() {
+            self.staged.clear();
+        } else {
+            self.staged.retain(|_, (s, _)| s != scope);
+        }
     }
 
     pub(crate) fn stage(
@@ -65,23 +73,37 @@ impl Activations {
         seq: u64,
         digest: [u8; 32],
     ) -> Result<(), String> {
-        let binding = intake::execution::PolicyBinding::successor(&cursor.owner, cursor.policy(), digest)?;
-        self.staged = Some((seq, binding));
+        let binding = intake::execution::PolicyBinding::successor_for_scope(
+            &cursor.owner,
+            &cursor.scope,
+            cursor.policy(),
+            digest,
+        )?;
+        self.clear_scope(&cursor.scope);
+        self.staged.insert(seq, (cursor.scope.clone(), binding));
         Ok(())
     }
 
     pub(crate) fn accept(&mut self, record: &Record, seq: u64) -> Result<(), String> {
-        let (pending, binding) = self.staged.as_ref().ok_or("activation without a staged decision")?;
-        let run = (binding.owner.epoch, binding.owner.run);
-        let grant = intake::execution::GrantReady::decode_activation(record, seq, Some(run))?;
-        if grant.seq != *pending || grant.binding != *binding {
+        if self.staged.is_empty() {
+            return Err("activation without a staged decision".into());
+        }
+        let first_owner = self
+            .staged
+            .values()
+            .next()
+            .map(|(_, b)| (b.owner.epoch, b.owner.run));
+        let grant = intake::execution::GrantReady::decode_activation(record, seq, first_owner)?;
+        let Some((_, (_, binding))) = self.staged.remove_entry(&grant.seq) else {
+            return Err("activation does not match the staged decision".into());
+        };
+        if grant.binding != binding {
             return Err("activation does not match the staged decision".into());
         }
         if self.last_intent.is_some_and(|intent| intent >= grant.through) {
             return Err("activation proof predates a reservation".into());
         }
-        self.accepted.insert(*pending, grant);
-        self.clear();
+        self.accepted.insert(grant.seq, grant);
         Ok(())
     }
 

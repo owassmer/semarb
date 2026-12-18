@@ -76,6 +76,10 @@ impl CatalogClient {
         Self { path, stop, stream: None }
     }
 
+    pub fn fork(&self) -> Self {
+        Self::new(self.path.clone(), self.stop.clone())
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

@@ -16,6 +16,7 @@
 
 mod market;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -88,7 +89,8 @@ pub struct Finding {
 pub struct Auditor {
     scan: TapeReader,
     build: Option<[u8; 32]>,
-    cursor: Option<intake::execution::PolicyCursor>,
+    owner: Option<intake::execution::PolicyOwner>,
+    cursors: BTreeMap<String, intake::execution::PolicyCursor>,
     tape_digest: Option<[u8; 32]>,
     releases: Releases,
     replay: TapeReader,
@@ -146,7 +148,8 @@ impl Auditor {
         Ok(Self {
             scan: open()?,
             build: None,
-            cursor: None,
+            owner: None,
+            cursors: BTreeMap::new(),
             tape_digest: None,
             releases: Releases::Single,
             replay: open()?,
@@ -226,9 +229,12 @@ impl Auditor {
                     Some(original) => original,
                     None => env.seq,
                 };
-                self.cursor = Some(intake::execution::PolicyCursor::new(intake::execution::PolicyOwner {
+                let owner = intake::execution::PolicyOwner {
                     run: *run_id, epoch: began.0, tape: self.tape_digest.ok_or("missing_tape_identity")?,
-                }));
+                };
+                self.owner = Some(owner.clone());
+                self.cursors.clear();
+                self.cursors.insert(String::new(), intake::execution::PolicyCursor::new(owner));
                 self.grants = crate::decisions::grants::Grants::default();
             }
             if matches!(env.record, Record::Began { .. } | Record::OrderOutcome { .. }) {
@@ -259,29 +265,39 @@ impl Auditor {
                 Record::EconomicDecision { payload, .. } => {
                     use crate::decisions::grants::PublicationChange;
                     let digest = tape::blob::sha256_bytes(payload);
-                    let cursor = self.cursor.as_ref().ok_or("decision_before_run")?;
-                    let change = PublicationChange::read(&env.record, cursor, digest)?;
+                    let owner = self.owner.clone().ok_or("decision_before_run")?;
+                    let resolve = |scope: &str| match self.cursors.get(scope) {
+                        Some(cursor) => cursor.clone(),
+                        None => intake::execution::PolicyCursor::for_scope(owner.clone(), scope),
+                    };
+                    let change = PublicationChange::read(&env.record, resolve, digest)?;
                     let retain = matches!(change, PublicationChange::Retain { .. });
                     let seq = match self.scan.custody_original_seq(env.seq).map_err(|e| e.to_string())? {
                         Some(original) => original,
                         None => env.seq,
                     };
-                    match change {
+                    let scope = match change {
                         PublicationChange::Retry(_) => return Err("duplicate durable issuance".into()),
-                        PublicationChange::Replace(mut grants) => {
-                            grants.bind(cursor, digest)?;
+                        PublicationChange::Replace { scope, mut grants } => {
+                            let scope_cursor = resolve(&scope);
+                            grants.bind(&scope_cursor, digest)?;
                             drop(self.grants.stage(grants, seq));
+                            scope
                         }
-                        PublicationChange::Retain { cut, chain, witness } => {
+                        PublicationChange::Retain { scope, cut, chain, witness } => {
                             if cut > env.seq.0 || hex(&self.chain_at(cut)?) != chain {
                                 return Err("invalid retained decision chain".into());
                             }
                             if let Some(witness) = witness {
                                 witness.verify(self.grants.retention()?)?;
                             }
+                            scope
                         }
-                    }
-                    self.cursor.as_mut().ok_or("decision_before_run")?.commit(seq.0, digest, retain)?;
+                    };
+                    self.cursors
+                        .entry(scope.clone())
+                        .or_insert_with(|| intake::execution::PolicyCursor::for_scope(owner, scope))
+                        .commit(seq.0, digest, retain)?;
                 }
                 Record::OrderOutcome {
                     origin,
@@ -316,13 +332,13 @@ impl Auditor {
                 }
                 Record::Frame { origin, channel, kind: intake::execution::ACTIVATION_KIND, .. }
                     if origin == intake::execution::VERIFIER_ORIGIN && channel == intake::execution::VERIFIER_CHANNEL => {
-                    let cursor = self.cursor.as_ref().ok_or("activation_before_run")?;
+                    let owner = self.owner.as_ref().ok_or("activation_before_run")?;
                     let seq = match self.scan.custody_original_seq(env.seq).map_err(|e| e.to_string())? {
                         Some(original) => original,
                         None => env.seq,
                     };
                     let receipt = intake::execution::GrantReady::decode_activation(
-                        &env.record, seq.0, Some((cursor.owner.epoch, cursor.owner.run)),
+                        &env.record, seq.0, Some((owner.epoch, owner.run)),
                     )?;
                     if self.grants.last_intent.is_some_and(|intent| intent.0 >= receipt.through) {
                         return Err("reservation_after_proof".into());
