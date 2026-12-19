@@ -1284,6 +1284,52 @@ fn update_active_levels(
     }
 }
 
+/// Initialize the 1st- and 2nd-moment physical state vectors on a subject's first observed event
+/// (used by lazy `Track` initialization in `history.rs` to avoid allocating 6-scale arrays for
+/// 1-event dead historical markets).
+pub(super) fn init_first_sample(latest: &Physical, impulses: &Physical) -> (Physical, Physical) {
+    let mut init = *latest;
+    for &(lo, hi) in &IMPULSE_RANGES {
+        init[lo..hi].copy_from_slice(&impulses[lo..hi]);
+    }
+    let mut init_sq = [0.0f32; P];
+    for i in 0..P {
+        init_sq[i] = init[i] * init[i];
+    }
+    (init, init_sq)
+}
+
+/// Neighbor dynamics for a 1-event track whose continuous-time scales all equal `event_filtered`
+/// (exact bit-identical match with `neighbor_dynamics` when `filtered[k] == event_filtered`).
+pub(super) fn neighbor_dynamics_first(
+    latest: &Physical,
+    event_filtered: &Physical,
+    event_filtered_sq: &Physical,
+) -> NeighborDynamics {
+    let mut innov_fast = [0.0f32; P];
+    for i in 0..P {
+        innov_fast[i] = latest[i] - event_filtered[i];
+    }
+    let sum = event_filtered_sq[IDX_DBID_TICKS].max(0.0)
+        + event_filtered_sq[IDX_DASK_TICKS].max(0.0)
+        + event_filtered_sq[IDX_PRINT_RET].max(0.0)
+        + event_filtered_sq[IDX_REP_RET].max(0.0);
+    let rms = if sum.is_finite() { sum.sqrt() } else { 0.0 };
+    let tfi = event_filtered[IDX_BUY_VOL] - event_filtered[IDX_SELL_VOL];
+    NeighborDynamics {
+        innov_fast,
+        innov_med: [0.0; P],
+        innov_slow: [0.0; P],
+        vol: [rms, rms, rms, rms],
+        flow: [
+            event_filtered[IDX_OFI_TOP] + event_filtered[IDX_OFI_TOP],
+            event_filtered[IDX_OFI_TOP],
+            tfi,
+            tfi,
+        ],
+    }
+}
+
 /// Advance continuous-time multi-scale RTRL filters (1st + 2nd moments) AND event-index RTRL filter
 /// (`dt_ev = 1.0` per event so equal-timestamp bursts never stall).
 ///

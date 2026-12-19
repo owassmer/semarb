@@ -17,7 +17,7 @@ cuda = ["burn/cuda"]
 
 [dependencies]
 reading = { path = "../reading" }
-burn = { version = "=0.22.1", default-features = false, features = ["std", "autodiff", "optim", "flex", "simd", "rayon"] }
+burn = { version = "=0.22.1", default-features = false, features = ["std", "autodiff", "optim", "flex", "simd", "rayon", "x86-v4"] }
 exact = { path = "../exact" }
 sha2 = "0.10"
 view = { path = "../view" }

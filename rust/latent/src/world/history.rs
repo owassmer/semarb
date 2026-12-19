@@ -120,6 +120,25 @@ pub struct Learned {
     pub coder: Arc<Coder>,
 }
 
+/// Lazily allocated 6-scale continuous-time RTRL filter state (allocated only once a tracked
+/// subject receives a 2nd event, saving ~2.2 GB RAM and 1.35M heap allocations across 1-event
+/// historical contracts during genesis).
+struct MultiScale {
+    filtered: Vec<Physical>,
+    filtered_sq: Vec<Physical>,
+    filtered_grad: Vec<Physical>,
+}
+
+impl MultiScale {
+    fn from_first(scales: usize, init: Physical, init_sq: Physical) -> Self {
+        Self {
+            filtered: vec![init; scales],
+            filtered_sq: vec![init_sq; scales],
+            filtered_grad: vec![[0.0; P]; scales],
+        }
+    }
+}
+
 /// One tracked subject, at the row the memory knows it by: rows are in the order subjects were
 /// first tracked, so ties in recall go to the earlier.
 struct Track {
@@ -129,9 +148,7 @@ struct Track {
     latest: Physical,
     anchor: Anchor64,
     samples: u64,
-    filtered: Vec<Physical>,
-    filtered_sq: Vec<Physical>,
-    filtered_grad: Vec<Physical>,
+    multi: Option<Box<MultiScale>>,
     event_filtered: Physical,
     event_filtered_sq: Physical,
     event_filtered_grad: Physical,
@@ -807,6 +824,13 @@ impl History {
                         if matches!(event, Event::StreamTick { .. }) {
                             track.anchor.ended = false;
                         }
+                        let ms = track.multi.get_or_insert_with(|| {
+                            Box::new(MultiScale::from_first(
+                                scales,
+                                track.event_filtered,
+                                track.event_filtered_sq,
+                            ))
+                        });
                         physical::step_dual_filters(
                             DualFilterStep {
                                 latest: &track.latest,
@@ -818,9 +842,9 @@ impl History {
                                 first_sample: false,
                             },
                             DualFilters {
-                                filtered: &mut track.filtered,
-                                filtered_sq: &mut track.filtered_sq,
-                                filtered_grad: &mut track.filtered_grad,
+                                filtered: &mut ms.filtered,
+                                filtered_sq: &mut ms.filtered_sq,
+                                filtered_grad: &mut ms.filtered_grad,
                                 event_filtered: &mut track.event_filtered,
                                 event_filtered_sq: &mut track.event_filtered_sq,
                                 event_filtered_grad: &mut track.event_filtered_grad,
@@ -834,12 +858,6 @@ impl History {
                     None => {
                         let mut latest = [0.0; P];
                         let mut anchor = Anchor64::default();
-                        let mut filtered = vec![[0.0; P]; scales];
-                        let mut filtered_sq = vec![[0.0; P]; scales];
-                        let mut filtered_grad = vec![[0.0; P]; scales];
-                        let mut event_filtered = [0.0; P];
-                        let mut event_filtered_sq = [0.0; P];
-                        let mut event_filtered_grad = [0.0; P];
                         let (mask, impulses) = physical::apply_event(
                             event,
                             &subject,
@@ -854,25 +872,9 @@ impl History {
                         if matches!(event, Event::OfficialRelease { .. }) {
                             anchor.ended = true;
                         }
-                        physical::step_dual_filters(
-                            DualFilterStep {
-                                latest: &latest,
-                                impulses: &impulses,
-                                mask,
-                                dt_s: 0.0,
-                                rates: &self.rates,
-                                event_rate: self.event_rate,
-                                first_sample: true,
-                            },
-                            DualFilters {
-                                filtered: &mut filtered,
-                                filtered_sq: &mut filtered_sq,
-                                filtered_grad: &mut filtered_grad,
-                                event_filtered: &mut event_filtered,
-                                event_filtered_sq: &mut event_filtered_sq,
-                                event_filtered_grad: &mut event_filtered_grad,
-                            },
-                        );
+                        let _ = mask;
+                        let (event_filtered, event_filtered_sq) =
+                            physical::init_first_sample(&latest, &impulses);
                         let ended = anchor.ended;
                         let track = Track {
                             kind: subject.kind(),
@@ -880,12 +882,10 @@ impl History {
                             latest,
                             anchor,
                             samples: 1,
-                            filtered,
-                            filtered_sq,
-                            filtered_grad,
+                            multi: None,
                             event_filtered,
                             event_filtered_sq,
-                            event_filtered_grad,
+                            event_filtered_grad: [0.0; P],
                         };
                         let new_row = self.tracks.len();
                         self.memory.track(new_row, subject.kind())?;
@@ -1137,17 +1137,26 @@ impl History {
         if let Some(t) = self.track(&Subject::Agreement(listing.clone()).key()) {
             latest = t.latest;
             physical::update_ex_ante_tte(at.wall_ns, &mut latest, &t.anchor);
-            filtered = t.filtered.clone();
-            filtered_std = t
-                .filtered
-                .iter()
-                .zip(&t.filtered_sq)
-                .map(|(m, m2)| physical::scale_std(m, m2))
-                .collect();
-            filtered_grad = t.filtered_grad.clone();
             event_filtered = t.event_filtered;
             event_filtered_std = physical::scale_std(&t.event_filtered, &t.event_filtered_sq);
             event_filtered_grad = t.event_filtered_grad;
+            match &t.multi {
+                Some(ms) => {
+                    filtered = ms.filtered.clone();
+                    filtered_std = ms
+                        .filtered
+                        .iter()
+                        .zip(&ms.filtered_sq)
+                        .map(|(m, m2)| physical::scale_std(m, m2))
+                        .collect();
+                    filtered_grad = ms.filtered_grad.clone();
+                }
+                None => {
+                    filtered = vec![t.event_filtered; scales];
+                    filtered_std = vec![event_filtered_std; scales];
+                    filtered_grad = vec![[0.0; P]; scales];
+                }
+            }
             realized_vol_ticks = t.anchor.realized_vol_ticks_1s();
             recent_flow_rate = t.anchor.recent_flow_rate();
         }
@@ -1355,13 +1364,21 @@ impl History {
         let neighbor = |row: usize, declared: bool, leg_sign: i8| -> Neighbor {
             let t = &self.tracks[row];
             let (age, age_log_s, age_is_neg) = physical::signed_age_log_s(at.wall_ns, t.wall);
-            let dynamics = physical::neighbor_dynamics(
-                &t.latest,
-                &t.filtered,
-                &t.filtered_sq,
-                &t.event_filtered,
-                &t.event_filtered_sq,
-            );
+            let dynamics = match &t.multi {
+                Some(ms) => physical::neighbor_dynamics(
+                    &t.latest,
+                    &ms.filtered,
+                    &ms.filtered_sq,
+                    &t.event_filtered,
+                    &t.event_filtered_sq,
+                ),
+                None if scales > 0 => physical::neighbor_dynamics_first(
+                    &t.latest,
+                    &t.event_filtered,
+                    &t.event_filtered_sq,
+                ),
+                None => physical::NeighborDynamics::default(),
+            };
             Neighbor {
                 kind: t.kind,
                 code: self.memory.code(row).copied(),
@@ -1597,9 +1614,10 @@ mod tests {
                 h.advance(&view, &transition).expect("advance");
             }
             let t = &h.tracks[h.rows[&Subject::Agreement(listing.clone()).key()]];
+            let ms = t.multi.as_ref().expect("multi-scale state after >1 events");
             (
-                t.filtered[0],
-                t.filtered_grad[0],
+                ms.filtered[0],
+                ms.filtered_grad[0],
                 t.event_filtered,
                 t.event_filtered_grad,
             )

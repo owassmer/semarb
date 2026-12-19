@@ -13,10 +13,11 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-burn = { version = "=0.22.1", default-features = false, features = ["std", "autodiff", "optim", "store", "flex", "simd", "rayon"], optional = true }
+burn = { version = "=0.22.1", default-features = false, features = ["std", "autodiff", "optim", "store", "flex", "simd", "rayon", "x86-v4"], optional = true }
 exact = { path = "../exact" }
 icu_properties = { version = "2.4", optional = true }
 pdf-extract = "=0.12.1"
+rayon = { version = "1.12", optional = true }
 serde_json = "1"
 sha2 = "0.10"
 tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"], optional = true }
@@ -34,7 +35,7 @@ codec = { path = "../codec" }
 # Numerical lowering and evidence consumers do not require Burn.
 [features]
 default = ["encoder"]
-encoder = ["dep:burn", "dep:icu_properties", "dep:tokenizers"]
+encoder = ["dep:burn", "dep:icu_properties", "dep:rayon", "dep:tokenizers"]
 # The encoder on this machine's GPU through Metal. `Device::default()` then answers Metal, and
 # `BURN_DEVICE` names any runtime compiled in.
 metal = ["encoder", "burn/metal"]

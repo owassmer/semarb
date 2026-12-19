@@ -5565,6 +5565,7 @@ dependencies = [
  "exact",
  "icu_properties",
  "pdf-extract",
+ "rayon",
  "serde_json",
  "sha2 0.10.9",
  "tokenizers",

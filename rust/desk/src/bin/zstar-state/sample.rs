@@ -98,6 +98,10 @@ struct Standing {
     excluded: Option<(String, u64)>,
     /// Whether a request labelled it at its origin's last count.
     admitted: bool,
+    /// Whether this book's declaration, lifecycle, or book availability changed since last `admit`.
+    dirty: bool,
+    /// `Sampler::terms_epoch` at the last `admit` evaluation (`0` = never checked).
+    checked_epoch: u64,
 }
 
 /// Each origin's standing books, in a place each so a block of them can be named in constant time.
@@ -114,10 +118,22 @@ impl Books {
         match self.at.get(&key) {
             Some(&place) => {
                 let held = &self.standing[place];
-                let (excluded, admitted) = (held.excluded.clone(), held.admitted);
+                let book_recovered = !held.admitted
+                    && held
+                        .excluded
+                        .as_ref()
+                        .is_some_and(|(reason, _)| reason == "no standing book");
+                let (excluded, admitted, dirty, checked_epoch) = (
+                    held.excluded.clone(),
+                    held.admitted,
+                    held.dirty || book_recovered,
+                    held.checked_epoch,
+                );
                 self.standing[place] = Standing {
                     excluded,
                     admitted,
+                    dirty,
+                    checked_epoch,
                     ..standing
                 };
             }
@@ -126,6 +142,11 @@ impl Books {
                 self.keys.push(key);
                 self.standing.push(standing);
             }
+        }
+    }
+    fn mark_dirty(&mut self, key: &Key) {
+        if let Some(&place) = self.at.get(key) {
+            self.standing[place].dirty = true;
         }
     }
     fn remove(&mut self, key: &Key) {
@@ -202,6 +223,9 @@ pub(super) struct Sampler {
     /// whose tick falls at or after that transition.
     laid: bool,
     books: BTreeMap<String, Books>,
+    /// Monotonic epoch bumped whenever `VenueTermDeclared` or parent `AgreementTerms` arrives,
+    /// invalidating cached `admit` verdicts in O(1) without rescanning unchanged books every 8 s.
+    terms_epoch: u64,
     /// Tape between two counts of an origin's books a request labels.
     recount: u64,
     pub census: Census,
@@ -257,6 +281,7 @@ impl Sampler {
             run: 0,
             laid: false,
             books: BTreeMap::new(),
+            terms_epoch: 1,
             recount: RECOUNT_NS,
             census: Census::default(),
         })
@@ -293,15 +318,10 @@ impl Sampler {
             None
         }
     }
-    /// Take the transition's book changes and retirements, then draw what each clock due at it
-    /// asks for.
-    /// `admit` says whether a request labels a standing book, and if not why
-    /// (`markout::Fold::labelable`).
-    pub(super) fn step(
-        &mut self,
-        t: &Transition,
-        admit: &mut dyn FnMut(&str, &Agreement) -> Result<(), String>,
-    ) -> Result<Vec<Draw>, String> {
+    /// Track standing books, retirements, and admissibility invalidation signals WITHOUT firing
+    /// ticks or running `admit` recounts (used during warmup prior to `--start-wall-ns` so
+    /// 60,000-book `resolve_venue_terms` recounts never burn CPU when no rows are emitted).
+    pub(super) fn observe_books(&mut self, t: &Transition) {
         let now = t.stamp.monotonic_ns;
         for op in &t.ops {
             if let Op::RetireSessionBooks = op {
@@ -322,39 +342,87 @@ impl Sampler {
             }
         }
         for event in t.events() {
-            if let Event::BookSnapshot {
-                origin,
-                listing,
-                stream_id,
-                ..
-            }
-            | Event::BookUpdates {
-                origin,
-                listing,
-                stream_id,
-                ..
-            } = event
-            {
-                self.books.entry(origin.clone()).or_default().upsert(
-                    scoped_key(listing.id()),
-                    Standing {
-                        listing: listing.clone(),
-                        stream: *stream_id,
-                        changed: now,
-                        excluded: None,
-                        admitted: false,
-                    },
-                );
-            }
-            if let Event::Determination { listing, .. } | Event::SettlementFinalized { listing } =
-                event
-            {
-                let key = scoped_key(listing.id());
-                for books in self.books.values_mut() {
-                    books.remove(&key);
+            match event {
+                Event::BookSnapshot {
+                    origin,
+                    listing,
+                    stream_id,
+                    ..
                 }
+                | Event::BookUpdates {
+                    origin,
+                    listing,
+                    stream_id,
+                    ..
+                } => {
+                    self.books.entry(origin.clone()).or_default().upsert(
+                        scoped_key(listing.id()),
+                        Standing {
+                            listing: listing.clone(),
+                            stream: *stream_id,
+                            changed: now,
+                            excluded: None,
+                            admitted: false,
+                            dirty: true,
+                            checked_epoch: 0,
+                        },
+                    );
+                }
+                Event::Determination { listing, .. } | Event::SettlementFinalized { listing } => {
+                    let key = scoped_key(listing.id());
+                    for books in self.books.values_mut() {
+                        books.remove(&key);
+                    }
+                }
+                Event::ListingDeclared { listing, .. }
+                | Event::LifecycleSignal {
+                    target: listing, ..
+                } => {
+                    let key = scoped_key(listing.id());
+                    for books in self.books.values_mut() {
+                        books.mark_dirty(&key);
+                    }
+                }
+                Event::VenueTermDeclared(_) | Event::AgreementTerms { .. } => {
+                    self.terms_epoch += 1;
+                }
+                Event::TradePrint { .. }
+                | Event::RfqSignal { .. }
+                | Event::StreamTick { .. }
+                | Event::OfficialRelease { .. }
+                | Event::ClockReading { .. }
+                | Event::BalanceAttested { .. }
+                | Event::CashPosting { .. }
+                | Event::AccountTerms { .. }
+                | Event::AccountLifecycle { .. }
+                | Event::AccountSourceServed { .. }
+                | Event::AccountEvidence { .. }
+                | Event::PositionEvidence { .. }
+                | Event::PositionAttested { .. }
+                | Event::WordStated { .. }
+                | Event::OrderSubmitted { .. }
+                | Event::OrderDispatched { .. }
+                | Event::ForecastIssued { .. }
+                | Event::Fill { .. }
+                | Event::OrderState { .. }
+                | Event::SourceServed { .. }
+                | Event::SourceUnavailable { .. }
+                | Event::Maintenance { .. } => {}
             }
         }
+    }
+
+    /// Take the transition's book changes and retirements, then draw what each clock due at it
+    /// asks for.
+    /// `admit` says whether a request labels a standing book, and if not why
+    /// (`markout::Fold::labelable`).
+    pub(super) fn step(
+        &mut self,
+        t: &Transition,
+        admit: &mut dyn FnMut(&str, &Agreement) -> Result<(), String>,
+    ) -> Result<Vec<Draw>, String> {
+        let now = t.stamp.monotonic_ns;
+        self.observe_books(t);
         if !self.laid {
             for c in 0..self.clocks.len() {
                 let index = now / self.clocks[c].spacing;
@@ -417,19 +485,33 @@ impl Sampler {
         due: u64,
         admit: &mut dyn FnMut(&str, &Agreement) -> Result<(), String>,
     ) -> Result<Vec<Draw>, String> {
-        let (seed, run, budget, recount) = (self.seed, self.run, self.budget, self.recount);
+        let (seed, run, budget, recount, terms_epoch) = (
+            self.seed,
+            self.run,
+            self.budget,
+            self.recount,
+            self.terms_epoch,
+        );
         let mut out = Vec::new();
         for (origin, books) in &mut self.books {
             // The origin's count, where its last is a count's interval of tape old or it has none.
+            // Re-evaluate `admit` ONLY for books that are newly seen, dirtied by a listing or
+            // lifecycle event, or older than `terms_epoch` (VenueTermDeclared / AgreementTerms).
             if books.counted.is_none_or(|at| due.checked_sub(at).is_none_or(|ago| ago >= recount)) {
+                let mut checked = 0u64;
                 for standing in &mut books.standing {
-                    let verdict = admit(origin, &standing.listing);
-                    note(&mut self.census, origin, standing, &verdict, due);
-                    standing.admitted = verdict.is_ok();
+                    if standing.dirty || standing.checked_epoch != terms_epoch {
+                        let verdict = admit(origin, &standing.listing);
+                        note(&mut self.census, origin, standing, &verdict, due);
+                        standing.admitted = verdict.is_ok();
+                        standing.dirty = false;
+                        standing.checked_epoch = terms_epoch;
+                        checked += 1;
+                    }
                 }
                 books.counted = Some(due);
                 self.census.counts += 1;
-                self.census.counted += u64::try_from(books.standing.len()).map_err(|_| "a count of books")?;
+                self.census.counted += checked;
             }
             // Each book admitted at the count, by whether it changed within the horizon before the
             // tick or since it: the active stratum, then the quiet one.
@@ -536,6 +618,8 @@ mod tests {
                     changed: 0,
                     excluded: None,
                     admitted: false,
+                    dirty: true,
+                    checked_epoch: 0,
                 },
             );
         }
@@ -569,6 +653,20 @@ mod tests {
         let mut joined = false;
         for step in 0..400u64 {
             let declared = step >= 200;
+            let mut transition = at(step);
+            if step == 200 {
+                use exact::name::{Scoped, Source};
+                transition.ops.push(Op::Apply {
+                    event: Event::ListingDeclared {
+                        listing: Agreement::of(Scoped::of(b"kalshi", b"B")),
+                        constituting_source: Source::of(Scoped::of(b"kalshi", b"catalog")),
+                        params: Vec::new(),
+                        legs: Vec::new(),
+                    },
+                    sequenced: false,
+                    sending_wall_ns: None,
+                });
+            }
             let mut admit = |_: &str, l: &Agreement| -> Result<(), String> {
                 if l.id().code() == b"B" && !declared {
                     Err("no declaration".into())
@@ -576,7 +674,7 @@ mod tests {
                     Ok(())
                 }
             };
-            for draw in sampler.step(&at(step), &mut admit).unwrap() {
+            for draw in sampler.step(&transition, &mut admit).unwrap() {
                 if declared {
                     assert!([2, 3].contains(&draw.one_in), "one in m over the frame, at {step}");
                 } else {

@@ -1065,18 +1065,20 @@ impl Run {
     /// of the drawn observation.
     fn sample(&mut self, folded: &view::Folded, t: &Transition, emit: bool) -> Result<(), String> {
         let started = std::time::Instant::now();
-        let panel = &mut self.panel;
-        let draws = match &mut self.sampler {
-            // A stratum holds the books a request labels, as the panel resolves them now.
-            Some(sampler) => sampler.step(t, &mut |origin, listing| {
-                panel.labelable(folded, origin, listing)
-            })?,
-            None => return Ok(()),
+        let Some(sampler) = &mut self.sampler else {
+            return Ok(());
         };
-        self.report.sample_ns += started.elapsed().as_nanos();
         if !emit {
+            sampler.observe_books(t);
+            self.report.sample_ns += started.elapsed().as_nanos();
             return Ok(());
         }
+        let panel = &mut self.panel;
+        // A stratum holds the books a request labels, as the panel resolves them now.
+        let draws = sampler.step(t, &mut |origin, listing| {
+            panel.labelable(folded, origin, listing)
+        })?;
+        self.report.sample_ns += started.elapsed().as_nanos();
         for draw in draws {
             let started = std::time::Instant::now();
             let issued = self.panel.request(

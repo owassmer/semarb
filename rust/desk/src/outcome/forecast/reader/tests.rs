@@ -632,3 +632,95 @@ fn cross_tape_wall_clock_causal_issue_is_accepted_and_past_or_missing_wall_is_re
     assert!(r2.poll(3).is_err());
     Ok(())
 }
+
+#[test]
+fn multi_design_covers_multiple_origins_and_bases_and_refuses_duplicate_ranks_or_scopes()
+-> Result<(), String> {
+    let f = Fixture::new();
+    let evidence_sha256 = BlobStore::for_tape_dir(&f.path)
+        .put(b"multi-scope-h1-graduation-scorecard")
+        .map_err(reason)?;
+    let mut trained_tape = f.model.tape;
+    trained_tape[0] ^= 0xAA;
+    let max_wall = 1_766_000_000_000_000_000u64;
+    let model = Model {
+        tape: trained_tape,
+        trained_through: 50_000,
+        weights_sha256: f.model.weights_sha256,
+        prior_sha256: None,
+        max_maturity_wall_ns: Some(max_wall),
+    };
+    let make = |origin: &str, basis: Basis, horizon_ns: u64, risk_rank: u64| Design {
+        model: model.clone(),
+        registered_through: 0,
+        evidence_sha256,
+        origin: origin.to_owned(),
+        account: None,
+        basis,
+        horizon_ns,
+        max_age_ns: 60_000_000_000,
+        drift: "1/20".into(),
+        risk_rank,
+    };
+
+    // Positive control: JSON array of 2 distinct (origin, basis, horizon) designs with unique ranks.
+    let valid_list = vec![
+        make("kalshi", Basis::Displayed, 1, 0),
+        make("polymarket-us", Basis::TradedThrough, 60_000_000_000, 1),
+    ];
+    let p_valid = f.path.join("multi_valid.json");
+    fs::write(&p_valid, serde_json::to_vec(&valid_list).map_err(reason)?).map_err(reason)?;
+    let mut reader = Reader::open(&f.path, f.path.join("forecast"), Some(&p_valid))?;
+    let mut w = f.writer();
+    let mut s1 = f.market.clone();
+    s1.action_id = action(101);
+    let mut s2 = f.market.clone();
+    s2.action_id = action(102);
+    s2.origin = "polymarket-us".into();
+    s2.immediate = false;
+    s2.basis = Basis::TradedThrough;
+    s2.horizon_ns = 60_000_000_000;
+    for (ev, subj) in [(2u64, s1), (3u64, s2)] {
+        append(
+            &mut w,
+            &Publication::Issue(Issue {
+                monotonic_ns: ev,
+                wall_ns: Some(max_wall + ev),
+                evidence: ev,
+                chain: f.chain,
+                model: model.clone(),
+                orders: vec![subj],
+                cells: CELLS.map(|b| (vec![b], "1/4".into())).into(),
+                lineage: vec![vec![f.chain]],
+                missing_sources: vec![0],
+                epistemic: None,
+            }),
+        )?;
+    }
+    let snap = reader.poll(4)?;
+    assert_eq!(snap.citation.unwrap().questions, 2);
+
+    // Adversarial 1: empty design list is refused.
+    let p_empty = f.path.join("multi_empty.json");
+    fs::write(&p_empty, b"[]").map_err(reason)?;
+    assert!(Reader::open(&f.path, f.path.join("forecast"), Some(&p_empty)).is_err());
+
+    // Adversarial 2: duplicate risk_rank is refused (violates union bound).
+    let p_dup_rank = f.path.join("multi_dup_rank.json");
+    let dup_rank = vec![
+        make("kalshi", Basis::Displayed, 1, 0),
+        make("polymarket-us", Basis::Displayed, 1, 0),
+    ];
+    fs::write(&p_dup_rank, serde_json::to_vec(&dup_rank).map_err(reason)?).map_err(reason)?;
+    assert!(Reader::open(&f.path, f.path.join("forecast"), Some(&p_dup_rank)).is_err());
+
+    // Adversarial 3: overlapping (origin, basis, horizon_ns) scope is refused.
+    let p_dup_scope = f.path.join("multi_dup_scope.json");
+    let dup_scope = vec![
+        make("kalshi", Basis::Displayed, 1, 0),
+        make("kalshi", Basis::Displayed, 1, 1),
+    ];
+    fs::write(&p_dup_scope, serde_json::to_vec(&dup_scope).map_err(reason)?).map_err(reason)?;
+    assert!(Reader::open(&f.path, f.path.join("forecast"), Some(&p_dup_scope)).is_err());
+    Ok(())
+}

@@ -80,6 +80,9 @@ type Question = (Digest, u64);
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone)]
 pub struct Stratum {
+    origin: String,
+    basis: Basis,
+    horizon_ns: u64,
     buy: bool,
     immediate: bool,
     post_only: bool,
@@ -92,6 +95,9 @@ pub struct Stratum {
 impl From<&Subject> for Stratum {
     fn from(q: &Subject) -> Self {
         Self {
+            origin: q.origin.clone(),
+            basis: q.basis,
+            horizon_ns: q.horizon_ns,
             buy: q.buy,
             immediate: q.immediate,
             post_only: q.post_only,

@@ -5,7 +5,7 @@ use crate::outcome::{
     credal::{CredalSet, OrderRef},
     forecast::{
         calibration::{Calibration, Design, Stratum},
-        Digest, Disputes, Publication,
+        Digest, Disputes, Issue, Publication,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,7 @@ pub struct Bound {
     stratum: Stratum,
     support: Arc<BTreeSet<view::Key>>,
     ordinal: u64,
+    model_weights: Digest,
 }
 
 #[derive(Clone, Default)]
@@ -134,10 +135,20 @@ struct Notice {
     ids: BTreeSet<Id>,
 }
 
+/// Either a single authorized `Design` object (legacy compatible) or a multi-scope array of
+/// `Design`s covering arbitrary origins, execution bases (`Displayed`, `TradedThrough`), and
+/// horizons simultaneously under exact union-bound `share(risk_rank)` allocation.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DesignPayload {
+    One(Box<Design>),
+    Many(Vec<Design>),
+}
+
 struct Ledger {
     tape: Digest,
     store: BlobStore,
-    design: Option<(Digest, Design)>,
+    designs: Option<(Digest, Vec<Design>)>,
     calibration: Calibration,
     citation: Option<Citation>,
     active: BTreeMap<Id, Arc<Bound>>,
@@ -154,7 +165,7 @@ impl Ledger {
         Ok(Self {
             tape: crate::source_epoch(tape)?,
             store: BlobStore::new(tape.join("joint-order-evidence")),
-            design: None,
+            designs: None,
             calibration: Calibration::default(),
             citation: None,
             active: BTreeMap::new(),
@@ -168,21 +179,46 @@ impl Ledger {
     }
 
     fn authorize(&mut self, tape: &Path, id: Digest, bytes: &[u8]) -> Result<(), String> {
-        let design: Design = serde_json::from_slice(bytes).map_err(reason)?;
-        design.validate(self.tape)?;
-        let proof = BlobStore::for_tape_dir(tape)
-            .get_verified(&design.evidence_sha256)
-            .map_err(reason)?;
-        if proof.is_empty() {
-            return Err("empty intervention stability evidence".into());
+        let payload: DesignPayload = serde_json::from_slice(bytes).map_err(reason)?;
+        let list = match payload {
+            DesignPayload::One(d) => vec![*d],
+            DesignPayload::Many(v) => v,
+        };
+        if list.is_empty() {
+            return Err("empty order transport design list".into());
         }
-        self.design = Some((id, design));
+        let blobs = BlobStore::for_tape_dir(tape);
+        let mut seen_ranks = BTreeSet::new();
+        let mut seen_scopes = BTreeSet::new();
+        for design in &list {
+            design.validate(self.tape)?;
+            if !seen_ranks.insert(design.risk_rank) {
+                return Err("duplicate risk_rank across authorized transport designs".into());
+            }
+            if !seen_scopes.insert((design.origin.clone(), design.basis, design.horizon_ns)) {
+                return Err("overlapping (origin, basis, horizon_ns) transport designs".into());
+            }
+            let proof = blobs
+                .get_verified(&design.evidence_sha256)
+                .map_err(reason)?;
+            if proof.is_empty() {
+                return Err("empty intervention stability evidence".into());
+            }
+        }
+        self.designs = Some((id, list));
         Ok(())
+    }
+
+    fn design_for(&self, issue: &Issue) -> Option<&Design> {
+        let ([subject], Some((_, list))) = (issue.orders.as_slice(), &self.designs) else {
+            return None;
+        };
+        list.iter().find(|d| d.covers(issue, subject))
     }
 
     fn record(&mut self, head: Digest, batch: Batch) -> Result<(), String> {
         if batch.tape != self.tape
-            || batch.design != self.design.as_ref().map(|d| d.0)
+            || batch.design != self.designs.as_ref().map(|d| d.0)
             || batch.previous != self.citation.map(|c| c.head)
             || batch.records.is_empty()
             || batch.records.iter().any(|r| r.evidence() >= batch.through)
@@ -225,8 +261,8 @@ impl Ledger {
                     if (!same_tape && !cross_tape_causal) || issue.chain == [0; 32] {
                         return Err("joint read belongs to another recording".into());
                     }
-                    let design = self.design.as_ref().map(|d| &d.1);
-                    let read = self.calibration.issue(design, issue)?;
+                    let design = self.design_for(issue).cloned();
+                    let read = self.calibration.issue(design.as_ref(), issue)?;
                     citation.questions += 1;
                     for order in &issue.orders {
                         if order.book > issue.evidence
@@ -249,9 +285,6 @@ impl Ledger {
                     let ([subject], Some(design)) = (issue.orders.as_slice(), design) else {
                         continue;
                     };
-                    if !design.covers(issue, subject) {
-                        continue;
-                    }
                     let max_age_ns = design.max_age_ns;
                     let id = (subject.action_id, subject.horizon_ns);
                     let target = (
@@ -293,6 +326,7 @@ impl Ledger {
                                     .monotonic_ns
                                     .checked_add(max_age_ns)
                                     .ok_or("forecast validity overflow")?,
+                                model_weights: issue.model.weights_sha256,
                             }),
                         );
                     }
@@ -344,18 +378,30 @@ impl Ledger {
                     {
                         return Err("invalid or repeated model withdrawal".into());
                     }
-                    if let Some((_, design)) = &self.design {
-                        if design.model.weights_sha256 == model.weights_sha256 {
-                            if &design.model != model {
-                                return Err(
-                                    "withdrawn model differs from the calibrated lineage".into()
-                                );
+                    if let Some((_, list)) = &self.designs {
+                        let mut matched = false;
+                        for design in list {
+                            if design.model.weights_sha256 == model.weights_sha256 {
+                                if &design.model != model {
+                                    return Err(
+                                        "withdrawn model differs from the calibrated lineage"
+                                            .into(),
+                                    );
+                                }
+                                matched = true;
                             }
-                            // A ledger has a single authenticated design.
-                            // Its issued trials remain gradeable as history.
-                            self.active.clear();
-                            self.dependents.clear();
-                            self.latest.clear();
+                        }
+                        if matched {
+                            let drop_ids: Vec<Id> = self
+                                .active
+                                .iter()
+                                .filter(|(_, b)| b.model_weights == model.weights_sha256)
+                                .map(|(&id, _)| id)
+                                .collect();
+                            for id in drop_ids {
+                                self.remove(id);
+                            }
+                            self.latest.retain(|_, id| self.active.contains_key(id));
                         }
                     }
                     citation.withdrawals += 1;
@@ -424,10 +470,14 @@ impl Ledger {
             citation: self.citation,
             active: self.active.values().cloned().collect(),
             trained_through: self
-                .design
+                .designs
                 .as_ref()
-                .filter(|(_, plan)| plan.model.tape == self.tape)
-                .map(|(_, plan)| plan.model.trained_through),
+                .and_then(|(_, list)| {
+                    list.iter()
+                        .filter(|plan| plan.model.tape == self.tape)
+                        .map(|plan| plan.model.trained_through)
+                        .max()
+                }),
         }
     }
 }
@@ -637,7 +687,7 @@ impl Reader {
             let batch = Batch {
                 tape: self.ledger.tape,
                 previous: self.current.citation.map(|c| c.head),
-                design: self.ledger.design.as_ref().map(|p| p.0),
+                design: self.ledger.designs.as_ref().map(|p| p.0),
                 through: cut,
                 end: self.offset,
                 source: self.source.clone().finalize().into(),
