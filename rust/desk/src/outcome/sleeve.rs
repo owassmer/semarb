@@ -396,8 +396,10 @@ pub struct SleeveState {
     commitments: std::sync::Arc<BTreeMap<view::ReserveKey, Commitment>>,
     #[serde(default, serialize_with = "map_as_pairs::serialize", deserialize_with = "map_as_pairs::shared", skip_serializing_if = "BTreeMap::is_empty")]
     release_wall_ns: std::sync::Arc<BTreeMap<u64, u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staged: Option<Staged>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    staged: BTreeMap<u64, Staged>,
+    staged_scopes: BTreeMap<u64, Staged>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     serving: Option<Serving>,
     /// Attribution for the current grant set, replaced at the same WAL boundary as
@@ -453,22 +455,27 @@ impl SleeveLedger {
     /// Only the custody activation transfers the surviving rights. Staging,
     /// retry and retention cannot retire attribution for an earlier exercise.
     pub fn observe_receipt(&mut self, receipt: &Receipt, seq: u64, run: Option<(u64, u64)>) -> Result<(), String> {
+        if self.staged.is_some() {
+            if let Some(legacy) = self.staged.take() {
+                self.staged_scopes.entry(legacy.seq).or_insert(legacy);
+            }
+        }
         match receipt {
             Receipt::RejectedDecision { .. } => return Err("malformed policy receipt".into()),
             Receipt::StagedDecision { digest, clients, orders, cursor } => {
                 let staged = Staged::new(seq, *digest, clients, orders, cursor, run)?;
                 if staged.scope.is_empty() {
-                    self.staged.clear();
+                    self.staged_scopes.clear();
                 } else {
-                    self.staged.retain(|_, existing| existing.scope != staged.scope);
+                    self.staged_scopes.retain(|_, existing| existing.scope != staged.scope);
                 }
-                self.staged.insert(seq, staged);
+                self.staged_scopes.insert(seq, staged);
             }
             Receipt::GrantActivation { payload } => {
                 let grant = intake::execution::GrantReady::decode_activation_body(payload, seq, run)?;
-                let next = self.staged.get(&grant.seq).ok_or("activation without a staged policy")?;
+                let next = self.staged_scopes.get(&grant.seq).ok_or("activation without a staged policy")?;
                 next.verify(&grant)?;
-                let mut next = self.staged.remove(&grant.seq).expect("validated activation");
+                let mut next = self.staged_scopes.remove(&grant.seq).expect("validated activation");
                 for id in grant.failed.keys() {
                     next.orders.remove(id);
                 }
@@ -486,8 +493,8 @@ impl SleeveLedger {
                 }
             }
             Receipt::Began { .. } | Receipt::Stopped { .. } | Receipt::EconomicDecision => {
-                if !self.staged.is_empty() || self.serving.is_some() || !self.policy.is_empty() {
-                    self.staged.clear();
+                if !self.staged_scopes.is_empty() || self.serving.is_some() || !self.policy.is_empty() {
+                    self.staged_scopes.clear();
                     self.serving = None;
                     self.policy.clear();
                 }
@@ -507,7 +514,9 @@ impl SleeveLedger {
                 && legs.iter().all(|order| self.is_active(order.leg.sleeve)))
         };
         if !active.unattributed.is_empty() || self.policy.is_empty() || !safe(&self.policy)
-            || self.staged.values().any(|next|
+            || self.staged.as_ref().is_some_and(|next|
+                !next.incomplete.is_empty() || !safe(&next.orders))
+            || self.staged_scopes.values().any(|next|
                 !next.incomplete.is_empty() || !safe(&next.orders))
         {
             return None;
@@ -1307,7 +1316,7 @@ mod tests {
 
     fn activate(ledger: &mut SleeveLedger, ready: &[&str], failed: &[&str]) -> Result<(), String> {
         use intake::execution::GrantReady;
-        let staged = ledger.staged.values().next_back().unwrap();
+        let staged = ledger.staged_scopes.values().next_back().unwrap();
         let through = staged.seq + 1;
         let grant = GrantReady {
             seq: staged.seq,
@@ -1367,7 +1376,7 @@ mod tests {
         assert!(ledger.retained_policy().is_none());
         ledger.observe_receipt(&stage(&[old], &["quote"]), 7, Some((0, 1))).unwrap();
         ledger.observe_receipt(&Receipt::EconomicDecision, 8, Some((0, 1))).unwrap();
-        assert!(ledger.staged.is_empty() && ledger.serving.is_none());
+        assert!(ledger.staged_scopes.is_empty() && ledger.staged.is_none() && ledger.serving.is_none());
     }
 
     #[test]
@@ -1391,7 +1400,7 @@ mod tests {
         let run = Some((0, 1));
         ledger.observe_receipt(&through_ring(&stage), 1, run).unwrap();
         let grant = GrantReady {
-            binding: ledger.staged.values().next_back().unwrap().binding.clone(), seq: 1, through: 2, orders: 2,
+            binding: ledger.staged_scopes.values().next_back().unwrap().binding.clone(), seq: 1, through: 2, orders: 2,
             ready: vec!["quote".into(), "other".into()], failed: BTreeMap::new(),
         };
         let snapshot = ledger.clone();
@@ -1748,11 +1757,11 @@ mod tests {
         let r_p = mk_receipt("polymarket-us", "p-1", quote(false));
         ledger.observe_receipt(&r_k, 1, Some((0, 1))).unwrap();
         ledger.observe_receipt(&r_p, 2, Some((0, 1))).unwrap();
-        assert_eq!(ledger.staged.len(), 2, "both disjoint scopes stay concurrently staged");
+        assert_eq!(ledger.staged_scopes.len(), 2, "both disjoint scopes stay concurrently staged");
 
         // Activate PMUS (seq 2) BEFORE Kalshi (seq 1) — both succeed and stay in `policy`.
-        let p_binding = ledger.staged[&2].binding.clone();
-        let k_binding = ledger.staged[&1].binding.clone();
+        let p_binding = ledger.staged_scopes[&2].binding.clone();
+        let k_binding = ledger.staged_scopes[&1].binding.clone();
         assert_ne!(p_binding.policy.scope, k_binding.policy.scope);
         let p_ack = GrantReady {
             binding: p_binding, seq: 2, through: 3, orders: 1,
@@ -1765,6 +1774,6 @@ mod tests {
         };
         ledger.observe_receipt(&Receipt::of(&k_ack.activation().unwrap()), 4, Some((0, 1))).unwrap();
         assert!(ledger.policy.contains_key("p-1") && ledger.policy.contains_key("k-1"));
-        assert!(ledger.staged.is_empty());
+        assert!(ledger.staged_scopes.is_empty());
     }
 }
