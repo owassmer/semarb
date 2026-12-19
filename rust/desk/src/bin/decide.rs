@@ -970,6 +970,16 @@ fn partition_islands(
                 ids.push(intern(&leg.origin));
             }
         }
+        for &h in &menu.holdings {
+            if let Some(held) = bankroll.holdings.get(h) {
+                ids.push(intern(&held.origin));
+            }
+        }
+        for w in &menu.working {
+            if let Some(order) = bankroll.working_orders.get(w.order) {
+                ids.push(intern(&order.origin));
+            }
+        }
         ids.sort_unstable();
         ids.dedup();
         menu_origins.push(ids);
@@ -1019,13 +1029,28 @@ fn partition_islands(
     let mut islands = Vec::new();
     let mut attached_refusals = false;
     for (root, origins) in grouped_origins {
-        let menus = match grouped_menus.remove(&root) {
+        let mut menus = match grouped_menus.remove(&root) {
             Some(m) if !m.is_empty() => m,
             Some(_) | None => continue,
         };
-        let island_bankroll = bankroll.for_origins(&origins);
+        let (island_bankroll, holding_map, working_map) = bankroll.project_origins(&origins);
         if island_bankroll.pools.is_empty() {
             continue;
+        }
+        for menu in &mut menus {
+            menu.holdings = menu
+                .holdings
+                .iter()
+                .filter_map(|old| holding_map.get(old).copied())
+                .collect();
+            let mut remapped_working = Vec::with_capacity(menu.working.len());
+            for mut w in std::mem::take(&mut menu.working) {
+                if let Some(&new_idx) = working_map.get(&w.order) {
+                    w.order = new_idx;
+                    remapped_working.push(w);
+                }
+            }
+            menu.working = remapped_working;
         }
         let refusals = if !attached_refusals {
             attached_refusals = true;
@@ -9191,11 +9216,43 @@ mod tests {
         )
         .expect("bankroll");
 
-        // Bankroll projection isolates each island's pools cleanly.
+        // Bankroll projection isolates each island's pools and remaps working/holding indices.
         let pmus_set: BTreeSet<String> = ["polymarket-us".to_owned()].into_iter().collect();
-        let pmus_bank = bankroll.for_origins(&pmus_set);
+        let (pmus_bank, _, _) = bankroll.project_origins(&pmus_set);
         assert_eq!(pmus_bank.pools.len(), 1);
         assert_eq!(pmus_bank.pools[0].origin, "polymarket-us");
+        let listing = exact::name::Agreement::of(exact::name::Scoped::of(b"pmus", b"MKT-1"));
+        let with_working = BankrollState::new(
+            bankroll.numeraire.clone(),
+            bankroll.pools.clone(),
+            Vec::new(),
+            vec![
+                desk::outcome::world::WorkingOrder {
+                    origin: "kalshi".into(),
+                    account: "k-acct".into(),
+                    client_order_id: "k-w".into(),
+                    listing: listing.clone(),
+                    intent: view::OrderIntent::BuyLong,
+                    limit: q(50, 100),
+                    remaining_qty: Q::one(),
+                },
+                desk::outcome::world::WorkingOrder {
+                    origin: "polymarket-us".into(),
+                    account: "p-acct".into(),
+                    client_order_id: "p-w".into(),
+                    listing,
+                    intent: view::OrderIntent::BuyLong,
+                    limit: q(50, 100),
+                    remaining_qty: Q::one(),
+                },
+            ],
+        )
+        .expect("bankroll with working");
+        let (pmus_w, _, w_map) = with_working.project_origins(&pmus_set);
+        assert_eq!(pmus_w.working_orders.len(), 1);
+        assert_eq!(pmus_w.working_orders[0].client_order_id, "p-w");
+        assert_eq!(w_map.get(&1), Some(&0));
+        assert!(!w_map.contains_key(&0));
 
         // Cross-venue Law::World couples kalshi + polymarket-us while leaving coinbase disjoint.
         let k_key = (b"kalshi".to_vec(), b"KXBTC-YES".to_vec());

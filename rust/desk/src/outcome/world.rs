@@ -1018,9 +1018,13 @@ impl BankrollState {
         groups
     }
 
-    /// Project this bankroll onto an independent island's `origins`, preserving `cash_limits`
-    /// and remapping `shared` pool indices identically.
-    pub fn for_origins(&self, origins: &BTreeSet<String>) -> Self {
+    /// Project this bankroll onto an independent island's `origins`, preserving `cash_limits`,
+    /// remapping `shared` pool indices, and returning the exact `old -> new` index maps for
+    /// `holdings` and `working_orders` so `Menu::holdings` and `Menu::working` remap cleanly.
+    pub fn project_origins(
+        &self,
+        origins: &BTreeSet<String>,
+    ) -> (Self, BTreeMap<usize, usize>, BTreeMap<usize, usize>) {
         let mut index_map = BTreeMap::new();
         let mut pools = Vec::new();
         for (old_idx, pool) in self.pools.iter().enumerate() {
@@ -1051,25 +1055,31 @@ impl BankrollState {
             .filter(|(k, _)| origins.contains(&k.0))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let holdings = self
-            .holdings
-            .iter()
-            .filter(|h| origins.contains(&h.origin))
-            .cloned()
-            .collect();
-        let working_orders = self
-            .working_orders
-            .iter()
-            .filter(|w| origins.contains(&w.origin))
-            .cloned()
-            .collect();
+        let mut holding_map = BTreeMap::new();
+        let mut holdings = Vec::new();
+        for (old_idx, held) in self.holdings.iter().enumerate() {
+            if origins.contains(&held.origin) {
+                let new_idx = holdings.len();
+                holding_map.insert(old_idx, new_idx);
+                holdings.push(held.clone());
+            }
+        }
+        let mut working_map = BTreeMap::new();
+        let mut working_orders = Vec::new();
+        for (old_idx, order) in self.working_orders.iter().enumerate() {
+            if origins.contains(&order.origin) {
+                let new_idx = working_orders.len();
+                working_map.insert(old_idx, new_idx);
+                working_orders.push(order.clone());
+            }
+        }
         let excluded = self
             .excluded
             .iter()
             .filter(|(k, _)| origins.contains(&k.0))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        Self {
+        let projected = Self {
             cash_limits,
             shared,
             numeraire: self.numeraire.clone(),
@@ -1078,7 +1088,12 @@ impl BankrollState {
             working_orders,
             excluded,
             refusals: self.refusals.clone(),
-        }
+        };
+        (projected, holding_map, working_map)
+    }
+
+    pub fn for_origins(&self, origins: &BTreeSet<String>) -> Self {
+        self.project_origins(origins).0
     }
 
     /// Build the live production bankroll state from `View` across all accounts
