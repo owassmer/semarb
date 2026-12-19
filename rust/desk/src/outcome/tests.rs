@@ -2236,7 +2236,20 @@ pub(super) mod decision {
             refusals: BTreeMap::new(),
             timing: BTreeMap::new(),
         };
-        let book = crate::outcome::joint::LawBook::new(&credal.laws, &[]);
+        let mut wide_laws = credal.laws.clone();
+        // Regression lock: an unrelated sibling scope carrying its own `Law::World` (e.g.
+        // another crypto series on the same venue) must NOT trigger `unbound settlement event`
+        // inside `price_component_reporting` when solving a conditional branch on `EXCL-A`.
+        wide_laws.push(Law::World {
+            at: std::sync::Arc::from([(
+                String::from("kalshi"),
+                make_key("DORMANT-05"),
+                Resolution::Determined(Q::one()),
+            )]),
+            lower: Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(4).unwrap()),
+            upper: Q::from_u64_ratio(Sign::Pos, 3, PosMag::from_u64(4).unwrap()),
+        });
+        let book = crate::outcome::joint::LawBook::new(&wide_laws, &[]);
         let cut = crate::outcome::joint::PricingCut::new(&wide_scoped, &bankroll);
         let origin = String::from("kalshi");
         let excl_a = make_key("EXCL-A");

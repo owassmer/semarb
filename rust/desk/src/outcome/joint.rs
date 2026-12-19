@@ -3430,8 +3430,16 @@ impl PricingCut<'_> {
             deadline,
             interrupt: interrupt.as_deref(),
         };
+        let mut sub_claims: std::collections::HashSet<(String, Key)> =
+            std::collections::HashSet::with_capacity(sub_scoped.menus.len());
+        for menu in &sub_scoped.menus {
+            for claim in &menu.domain.claims {
+                sub_claims.insert((claim.origin.clone(), claim.listing.clone()));
+            }
+        }
+        let sub_credal = query.credal.for_claims(sub_claims);
         let sub_priced = sub_cut.price_reporting(
-            query.credal,
+            &sub_credal,
             query.base,
             query.goal,
             query.sleeves,

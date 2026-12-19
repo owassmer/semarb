@@ -232,6 +232,7 @@ pub struct LawBook<'a> {
     replacement: Option<&'a ConditionalLaw>,
     withdrawn_fills: BTreeSet<Claim<'a>>,
     scope_origins: Option<Arc<BTreeSet<String>>>,
+    scope_claims: Option<Arc<std::collections::HashSet<(String, Key)>>>,
 }
 
 impl<'a> LawBook<'a> {
@@ -291,6 +292,7 @@ impl<'a> LawBook<'a> {
             replacement: None,
             withdrawn_fills: BTreeSet::new(),
             scope_origins: None,
+            scope_claims: None,
         }
     }
 
@@ -299,6 +301,19 @@ impl<'a> LawBook<'a> {
     pub fn for_origins(mut self, origins: BTreeSet<String>) -> Self {
         self.scope_origins = Some(Arc::new(origins));
         self
+    }
+
+    /// Restrict `settlement()` world laws to a connected component's `(origin, listing)` set so
+    /// unrelated sibling-series `Law::World` entries never trigger `unbound settlement event`
+    /// during component sub-problem pricing (`price_component_reporting`).
+    pub fn for_claims(&self, claims: std::collections::HashSet<(String, Key)>) -> Self {
+        Self {
+            index: self.index.clone(),
+            replacement: self.replacement,
+            withdrawn_fills: self.withdrawn_fills.clone(),
+            scope_origins: self.scope_origins.clone(),
+            scope_claims: Some(Arc::new(claims)),
+        }
     }
 
     pub fn replace(&self, branch: &'a ConditionalLaw) -> Result<Self, String> {
@@ -323,6 +338,7 @@ impl<'a> LawBook<'a> {
             replacement: Some(branch),
             withdrawn_fills,
             scope_origins: self.scope_origins.clone(),
+            scope_claims: self.scope_claims.clone(),
         })
     }
 
@@ -332,6 +348,25 @@ impl<'a> LawBook<'a> {
         self.index.settlement.iter()
             .take_while(|(id, _)| *id < self.index.prefix)
             .filter_map(|&(_, law)| matches!(law, Law::Combination { .. }).then_some(law))
+    }
+
+    fn allows_law(&self, law: &Law) -> bool {
+        if let Law::World { at, .. } = law {
+            if let Some(ref origins) = self.scope_origins {
+                if !at.iter().all(|(o, _, _)| origins.contains(o)) {
+                    return false;
+                }
+            }
+            if let Some(ref claims) = self.scope_claims {
+                if !at
+                    .iter()
+                    .all(|(o, k, _)| claims.contains(&(o.clone(), k.clone())))
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub fn settlement(&self) -> impl Iterator<Item = &'a Law> + '_ {
@@ -346,10 +381,8 @@ impl<'a> LawBook<'a> {
             .chain(forecast)
             .chain(tail)
             .filter(|law| {
-                if let (Some(ref origins), Law::World { at, .. }) = (&self.scope_origins, law) {
-                    if !at.iter().all(|(o, _, _)| origins.contains(o)) {
-                        return false;
-                    }
+                if !self.allows_law(law) {
+                    return false;
                 }
                 if let (Some(branch), Law::World { at, .. }) = (self.replacement, law) {
                     return !at.iter().any(|(o, k, _)| {
@@ -358,7 +391,12 @@ impl<'a> LawBook<'a> {
                 }
                 true
             });
-        retained.chain(self.replacement.into_iter().flat_map(|branch| &branch.credal.laws))
+        let replacement = self
+            .replacement
+            .into_iter()
+            .flat_map(|branch| &branch.credal.laws)
+            .filter(|law| self.allows_law(law));
+        retained.chain(replacement)
     }
 
     pub(super) fn requirements(&self, origin: &str, key: &Key) -> adverse::Requirements {
