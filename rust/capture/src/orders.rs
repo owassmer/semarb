@@ -3356,17 +3356,18 @@ fn handle_order(
             )
         };
         let exercise = slot.exercise(&trigger)?;
-        let slot_fresh = if exercise.request.contingent.is_some() {
-            match slot.check() {
-                Ok(()) => true,
-                Err("funding_changed_before_commit" | "liquidity_binding_changed") => {
-                    slot.check_dispatch()?;
-                    false
-                }
-                Err(reason) => return Err(reason),
+        let slot_fresh = match slot.check() {
+            Ok(()) => true,
+            Err(
+                "funding_changed_before_commit"
+                | "liquidity_binding_changed"
+                | "custody_evidence_changed"
+                | "reservation_advancing",
+            ) => {
+                slot.check_dispatch()?;
+                false
             }
-        } else {
-            true
+            Err(reason) => return Err(reason),
         };
         Ok((Asked::Request(exercise), Some(slot), rights, slot_fresh))
     };

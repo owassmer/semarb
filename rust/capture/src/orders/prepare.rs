@@ -395,19 +395,19 @@ impl Pool {
                     | Event::StreamTick { .. }
                     | Event::ClockReading { .. }
                     | Event::OfficialRelease { .. }
-                    | Event::ForecastIssued { .. } => {}
-                    Event::ListingDeclared { .. }
+                    | Event::ForecastIssued { .. }
+                    | Event::ListingDeclared { .. }
                     | Event::AgreementTerms { .. }
-                    | Event::AccountTerms { .. }
-                    | Event::AccountLifecycle { .. }
                     | Event::VenueTermDeclared(_)
                     | Event::RfqSignal { .. }
-                    | Event::Determination { .. }
-                    | Event::SettlementFinalized { .. }
                     | Event::LifecycleSignal { .. }
                     | Event::SourceServed { .. }
+                    | Event::SourceUnavailable { .. } => {}
+                    Event::AccountTerms { .. }
+                    | Event::AccountLifecycle { .. }
+                    | Event::Determination { .. }
+                    | Event::SettlementFinalized { .. }
                     | Event::AccountSourceServed { .. }
-                    | Event::SourceUnavailable { .. }
                     | Event::Maintenance { .. }
                     | Event::WordStated { .. } => return false,
                 },
@@ -417,17 +417,17 @@ impl Pool {
                 | Op::OpenSet { .. }
                 | Op::KeeperDelivery(_)
                 | Op::Advance
-                | Op::Observation(_) => {}
-                Op::RetireSubscription { .. }
+                | Op::Observation(_)
+                | Op::RetireSubscription { .. }
                 | Op::RetireStreamBooks { .. }
                 | Op::RetireSessionBooks
-                | Op::DesignateAccount { .. }
                 | Op::DecisionReceipt { .. }
-                | Op::RetireKeeperStream { .. }
                 | Op::HistoryRevision { .. }
                 | Op::HistoryCoverage { .. }
                 | Op::CatalogRetention { .. }
-                | Op::PinListing { .. } => return false,
+                | Op::PinListing { .. } => {}
+                Op::DesignateAccount { .. }
+                | Op::RetireKeeperStream { .. } => return false,
             }
         }
         let mut remaining = {
