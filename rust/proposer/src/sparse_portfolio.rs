@@ -151,16 +151,31 @@ fn replace_coefficient(
 }
 
 /// Minimize c'x subject to Ax=b, x>=0. Slack columns are exactly `native_columns + row`.
-/// Search returns a complete primal/dual pair only after the pure sparse kernel accepts it.
+/// Tries exact-kernel-verified `numerical::checked_face` first so large decimal-fraction LPs
+/// (such as multi-book `interval_cover` and `bracket` scopes) never stall in bigint `Tableau`,
+/// falling back to `Tableau` only when numerical face recovery returns `None`.
 pub fn solve_with_slack_basis(
     matrix: &SparseMatrix,
     b: &[Q],
     c: &[Q],
     native_columns: usize,
 ) -> Result<SparseSolution, ProposerError> {
+    if let Some(solution) = numerical::checked_face(matrix, b, c, native_columns, false)? {
+        return Ok(solution);
+    }
     let mut tableau = Tableau::new(matrix, b, c, native_columns)?;
     tableau.primal()?;
     tableau.solution(matrix, b, c)
+}
+
+#[cfg(test)]
+pub(crate) fn checked_face_for_test(
+    matrix: &SparseMatrix,
+    b: &[Q],
+    c: &[Q],
+    native_columns: usize,
+) -> Result<Option<SparseSolution>, ProposerError> {
+    numerical::checked_face(matrix, b, c, native_columns, false)
 }
 
 /// Nested sparse relaxations with the same variables and costs and only new

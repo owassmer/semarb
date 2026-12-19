@@ -174,6 +174,25 @@ impl Grid {
 pub fn solve_grid(p: &Problem, quantum: &BTreeMap<u64, Q>) -> Result<GridCover> {
     let grid = Grid::new(p, quantum)?;
     let lp = Program::build(p)?;
+    // Exact 0-pivot weak-duality certificate when an exception (such as an all-refund void)
+    // yields non-positive net cash on every leg: dual y[ex_row] = -1 with x = 0 certifies
+    // upper = lower = 0 via `check_sparse_lp` without running simplex on the refund LP.
+    if let Some((ex_idx, _)) = lp
+        .exceptions
+        .iter()
+        .enumerate()
+        .find(|(_, net)| net.values().all(|v| !v.is_positive()))
+    {
+        let relaxation = Relaxation::new(&lp, &[]);
+        let ex_row = lp.a.rows - lp.exceptions.len() + ex_idx;
+        let mut primal = vec![Q::zero(); relaxation.matrix.columns];
+        primal[relaxation.matrix.columns - 1] = Q::one();
+        let mut dual = vec![Q::zero(); relaxation.matrix.rows];
+        dual[ex_row] = Q::one().neg();
+        if relaxation.bound(&primal, &dual)?.is_zero() {
+            return replay(p, &lp, &grid, vec![Node::Leaf { primal, dual }]);
+        }
+    }
     let mut stack = vec![vec![]];
     let mut proof = vec![];
     let mut incumbent = Q::zero();
@@ -245,4 +264,145 @@ pub fn verify_grid(p: &Problem, quantum: &BTreeMap<u64, Q>, c: &GridCover) -> Re
         return Err(invalid("grid receipt mismatch"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod grid_perf_tests {
+    use super::*;
+    use crate::interval_cover::{Leg, Limit, Strip};
+    use crate::qmath::q_ratio_u64;
+    use exact::liquidity::{ResourceCapacity, RouteCapacity};
+    use exact::payout::End;
+
+    #[test]
+    fn live_shaped_80_book_281_level_41_cell_interval_cover_uses_checked_face_without_bigint_stall() {
+        // Matches live probe-2 S1 scope shape (`books=80 levels=281 cells=41 exceptions=3280`)
+        // that previously burned 85.81% of prepare CPU in bigint `Tableau::pivot`.
+        let cells = 41usize;
+        let books = 80usize;
+        let domain: Vec<Interval> = (0..cells)
+            .map(|i| {
+                let v = Q::from_u64(u64::try_from(i).unwrap());
+                Interval {
+                    low: End::Closed { value: v.clone() },
+                    high: End::Closed { value: v },
+                }
+            })
+            .collect();
+        let mut legs = Vec::new();
+        let mut resources = Vec::new();
+        let mut routes = Vec::new();
+        let mut limits = Vec::new();
+        let mut lots = BTreeMap::new();
+        let mut refund_exception = Vec::new();
+        let mut next_id = 1u64;
+        for b in 0..books {
+            let levels_for_book = if b < 41 { 4 } else { 3 }; // 41*4 + 39*3 = 281 levels
+            // Start strikes at cell >= 1 so cell 0 pays 0 on every leg (no free-lunch arbitrage
+            // in cell 0, matching live S1 `full_positive=false conditional_positive=false`).
+            let strike = 1 + (b % (cells - 1));
+            let low = End::Closed {
+                value: Q::from_u64(u64::try_from(strike).unwrap()),
+            };
+            let high = End::Closed {
+                value: Q::from_u64(u64::try_from(cells - 1).unwrap()),
+            };
+            let strip = Strip {
+                interval: Interval { low, high },
+                payout: Q::one(),
+            };
+            for lvl in 0..levels_for_book {
+                let id = next_id;
+                next_id += 1;
+                // Realistic decimal-fraction ask prices + fees (no free-lunch arbitrage so
+                // ordinary optimum is 0, matching live S1 `full_positive=false conditional_positive=false`).
+                let price_cents = 52u64 + u64::try_from((b + lvl * 3) % 40).unwrap();
+                let cost = q_ratio_u64(price_cents, 100).unwrap();
+                let fee = q_ratio_u64(7, 1000).unwrap();
+                let qty = Q::from_u64(10 + u64::try_from(lvl * 5).unwrap());
+                resources.push(ResourceCapacity {
+                    id,
+                    source: id,
+                    observation: 1,
+                    capacity: qty.clone(),
+                });
+                routes.push(RouteCapacity {
+                    id,
+                    resource_id: id,
+                    source: id,
+                    observation: 1,
+                    units: Q::one(),
+                    capacity: qty.clone(),
+                });
+                legs.push(Leg {
+                    id,
+                    route_id: id,
+                    cash: cost.add(&fee).neg(),
+                    strips: vec![strip.clone()],
+                });
+                limits.push(Limit {
+                    terms: vec![(id, Q::one())],
+                    bound: qty,
+                });
+                lots.insert(id, Q::one());
+                refund_exception.push((id, cost));
+            }
+        }
+        assert_eq!(legs.len(), 281);
+
+        // 1. Refund-bounded full problem must certify exact zero in 0 pivots (1-leaf dual witness).
+        let with_refund = Problem {
+            domain: domain.clone(),
+            legs: legs.clone(),
+            resources: resources.clone(),
+            routes: routes.clone(),
+            reserved: Vec::new(),
+            limits: limits.clone(),
+            exceptions: vec![refund_exception],
+        };
+        let started_refund = std::time::Instant::now();
+        let full = solve_grid(&with_refund, &lots).expect("refund grid cover");
+        assert!(full.lower.is_zero() && full.upper.is_zero());
+        assert_eq!(full.proof.len(), 1);
+        verify_grid(&with_refund, &lots, &full).expect("verify refund grid cover");
+        assert!(
+            started_refund.elapsed() < std::time::Duration::from_secs(1),
+            "0-pivot refund proof took {:?}",
+            started_refund.elapsed()
+        );
+
+        // 2. Ordinary (exception-free) 281-level 41-cell rhs=0 relaxation MUST resolve directly
+        //    through `numerical::checked_face` (zero silent bigint Tableau fallback) and finish fast.
+        let ordinary = Problem {
+            domain,
+            legs,
+            resources,
+            routes,
+            reserved: Vec::new(),
+            limits,
+            exceptions: Vec::new(),
+        };
+        let lp = Program::build(&ordinary).expect("ordinary program");
+        let root_rel = Relaxation::new(&lp, &[]);
+        let face_started = std::time::Instant::now();
+        let checked = crate::sparse_portfolio::checked_face_for_test(
+            &root_rel.matrix,
+            &root_rel.rhs,
+            &root_rel.cost,
+            root_rel.native,
+        )
+        .expect("checked_face must not error");
+        assert!(
+            checked.is_some(),
+            "281-level 41-cell interval_cover root relaxation MUST resolve via numerical::checked_face without falling back to bigint Tableau"
+        );
+        let ord = solve_grid(&ordinary, &lots).expect("ordinary grid cover");
+        assert!(ord.lower.is_zero() && ord.upper.is_zero());
+        verify_grid(&ordinary, &lots, &ord).expect("verify ordinary grid cover");
+        assert!(
+            face_started.elapsed() < std::time::Duration::from_secs(2),
+            "281-level 41-cell ordinary interval_cover took {:?}",
+            face_started.elapsed()
+        );
+    }
 }
