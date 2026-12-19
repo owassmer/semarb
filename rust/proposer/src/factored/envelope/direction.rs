@@ -616,9 +616,12 @@ pub(super) fn independent<A: Send, B: Send, C: Send, D>(
 }
 
 /// A single world can rule out an entire family of refinements at these
-/// fixed prices. For positive wealth X and H, log(X/H) <= (X-H)/H.
-/// Thus X-H + H y.(b-A) <= 0 precludes a positive certified dual for
-/// *any* mesh. This says nothing about other prices, sizes or portfolios.
+/// fixed prices. For positive wealth X and H, log(X/H) <= (X-H)/H, and for any
+/// mesh or endpoint floor the certified value cannot exceed `log(X/H) + y.(b-A)`
+/// at that world. Thus either `X - H + H y.(b-A) <= 0` or exact
+/// `log_interval(X/H, terms).upper + y.(b-A) <= 0` precludes a positive
+/// certified dual for *any* mesh. This says nothing about other prices, sizes
+/// or portfolios.
 ///
 /// Seek a witness at each endpoint marginal. Ignoring cross-scope atoms
 /// here can only miss a witness. Re-evaluate both portfolios and every
@@ -630,6 +633,7 @@ fn blocks_refinement(
     prices: &[Q],
     endpoint: &Q,
     high: bool,
+    terms: u64,
 ) -> Result<bool> {
     let slope = q_div(&Q::one(), endpoint)?;
     let delta: Vec<_> = units.iter().zip(held).map(|(u, h)| u.sub(h)).collect();
@@ -668,7 +672,18 @@ fn blocks_refinement(
     let (x, _, activity) = evaluate(domain, units, &point)?;
     let (h, _, _) = evaluate(domain, held, &point)?;
     let credit = q_dot(prices, &domain.bounds)?.sub(&q_dot(prices, &activity)?);
-    Ok(!x.sub(&h).add(&h.mul(&credit)).is_positive())
+    if !x.is_positive() || !x.sub(&h).add(&h.mul(&credit)).is_positive() {
+        return Ok(true);
+    }
+    if h.is_positive() {
+        let ratio = q_div(&x, &h)?;
+        if let Opt::Some { value } = log_interval(&ratio, terms) {
+            if !value.upper.add(&credit).is_positive() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Solve the exact active-scope LP for the globally optimal nonnegative dual prices `y >= 0`
@@ -1068,9 +1083,11 @@ fn certify(
                     // as well as its refinements. Keep the same trial index
                     // and checkpoint when skipping that first separation.
                     let first = std::mem::take(&mut first_mesh);
-                    if first && !use_endpoints
-                        && (blocks_refinement(domain, &units, held, &dual.rows, &held_low, false)?
-                            || blocks_refinement(domain, &units, held, &dual.rows, &held_high, true)?)
+                    if first
+                        && (blocks_refinement(domain, &units, held, &dual.rows, &held_low, false, terms)?
+                            || blocks_refinement(domain, &units, held, &dual.rows, &held_high, true, terms)?
+                            || (q_lt(&lo, &held_low)
+                                && blocks_refinement(domain, &units, held, &dual.rows, &lo, false, terms)?))
                     {
                         trial_index += 1;
                         if profile { eprintln!("direction_blocked trial={trial_index}"); }
@@ -1392,7 +1409,7 @@ mod tests {
             };
             let units = [Q::from_u64(size)];
             let gain = verdict_to_result(same_law_lower(&p.domain, &units, &hold, &dual)).unwrap();
-            let blocked = blocks_refinement(&p.domain, &units, &hold, &dual.rows, &Q::from_u64(10), false).unwrap();
+            let blocked = blocks_refinement(&p.domain, &units, &hold, &dual.rows, &Q::from_u64(10), false, 8).unwrap();
             assert_eq!(blocked, !gain.is_positive());
             gain
         };
@@ -1445,10 +1462,10 @@ mod tests {
         // full proposal at these prices but leaves the subset certifiable.
         for high in [false, true] {
             assert!(blocks_refinement(
-                &domain, &units, &held, &dual.rows, &domain.free_wealth, high,
+                &domain, &units, &held, &dual.rows, &domain.free_wealth, high, 8,
             ).unwrap());
             assert!(!blocks_refinement(
-                &domain, &subset, &held, &prices.rows, &domain.free_wealth, high,
+                &domain, &subset, &held, &prices.rows, &domain.free_wealth, high, 8,
             ).unwrap());
         }
         let mut refined = dual.clone();
@@ -1538,5 +1555,98 @@ mod tests {
             &p.domain, &result.units, &held, &result.worst.dual,
         )).unwrap();
         assert!(checked == result.gain);
+    }
+
+    #[test]
+    fn direction_certify_blocks_curvature_refuted_bracket_dual_before_mesh_explosion() {
+        // Locking regression test for W1B (live cut=569002111 / 610163833 `pieces=6851` storm):
+        // With stochastic open holdings (`held_low = 100 < held_high = 120`) and a tiny marginal
+        // `target`, a binary leg whose loss world has positive linear `(X-H)/H + credit > 0` yet
+        // negative concave `log(X/H) + credit <= 0` must be refuted immediately on the first
+        // witness check (zero exponential mesh refinement into thousands of pieces).
+        let held_risk = FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(), Q::from_u64(20)],
+            continuation: vec![Q::zero(); 2],
+            legs: Vec::new(),
+            terms: Vec::new(),
+        };
+        // Candidate leg: +20 in world 0 (P >= 51/100), -20 in world 1.
+        // At `units = [2]`, cash = +40 / -40 on `H = 100`: `log(60/100) ≈ -0.5108` vs
+        // `log(140/100) ≈ +0.3365`, so even at `y = 0.42`:
+        // - linear `(X - H)/H + credit` on loss world (X=60, H=100, A=0): `-0.40 + 0.42 * 0.51 = -0.1858`,
+        // - and at `y = 0.85`: linear on loss world is `-0.40 + 0.85 * 0.51 = +0.0335 > 0`,
+        //   while exact `log(60/100) + 0.85 * 0.51 = -0.5108 + 0.4335 = -0.0773 < 0`!
+        let bet = FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(); 2],
+            continuation: vec![Q::zero(); 2],
+            legs: vec![FactoredLeg {
+                column: 0,
+                cash: vec![Q::from_u64(20), Q::from_u64(20).neg()],
+            }],
+            terms: vec![FactoredTerm {
+                row: 0,
+                world: 0,
+                legs: vec![0],
+                coefficient: Q::one(),
+            }],
+        };
+        let domain = FactoredDomain {
+            free_wealth: Q::from_u64(100),
+            columns: 1,
+            bounds: vec![crate::qmath::q_ratio_u64(51, 100).unwrap()],
+            scopes: vec![held_risk.clone(), bet.clone()],
+            atoms: Vec::new(),
+        };
+        let held = vec![Q::zero()];
+        let units = vec![Q::from_u64(2)];
+        let y_curv = vec![crate::qmath::q_ratio_u64(85, 100).unwrap()];
+        // Verify the exact curvature regime: linear witness at H=100 is positive, exact log is negative!
+        let loss_world = FactoredPoint {
+            worlds: vec![0, 1],
+            fills: vec![vec![], vec![true]],
+        };
+        let (x, _, act) = evaluate(&domain, &units, &loss_world).unwrap();
+        let (h, _, _) = evaluate(&domain, &held, &loss_world).unwrap();
+        let credit = q_dot(&y_curv, &domain.bounds).unwrap().sub(&q_dot(&y_curv, &act).unwrap());
+        assert!(x.sub(&h).add(&h.mul(&credit)).is_positive(), "test setup: linear upper must be positive");
+        assert!(
+            blocks_refinement(&domain, &units, &held, &y_curv, &Q::from_u64(60), false, 8).unwrap(),
+            "exact log_interval witness at endpoint=lo must refute curvature-negative dual immediately"
+        );
+
+        // Now run full `certify` with tiny `marginal` (`1/100000`, which would otherwise force
+        // thousands of `[100, 120]` breakpoint splits on any unblocked `use_endpoints = true` dual):
+        // `units = [2]` is concave-negative on `H in [100, 120]`, while halving to `[1]` is also
+        // concave-negative (`0.51*ln(120/100) + 0.49*ln(80/100) < 0` on `H=100`!), so `certify`
+        // must finish fast with zero mesh explosion!
+        let p = FactoredProblem {
+            domain: domain.into(),
+            portfolio_a: SparseMatrix {
+                rows: 1,
+                columns: 2,
+                coefficients: vec![
+                    SparseCoefficient { row: 0, column: 0, value: Q::one() },
+                    SparseCoefficient { row: 0, column: 1, value: Q::one() },
+                ],
+            }
+            .into(),
+            portfolio_b: vec![Q::from_u64(2)].into(),
+        };
+        let law = support::feasible(&p.domain).unwrap();
+        let trial = Direction {
+            units: vec![Q::from_u64(2)],
+            multipliers: vec![Q::from_u64(20)],
+            marginal: crate::qmath::q_ratio_u64(1, 100_000).unwrap(),
+        };
+        let t0 = std::time::Instant::now();
+        let result = certify(&p, &held, &[Q::from_u64(2)], 8, &law, trial).unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(result.is_none(), "concave-negative binary leg must not falsely certify");
+        assert!(
+            elapsed_ms < 250,
+            "certify took {elapsed_ms} ms on refuted bracket dual (expected < 250 ms, zero mesh storm)"
+        );
     }
 }
