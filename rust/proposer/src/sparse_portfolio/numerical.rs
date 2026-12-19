@@ -8,6 +8,8 @@ use exact::num::{Mag, Sign, Q};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, ProposerError>;
+type RawRecovery = (Vec<Q>, Vec<Q>, bool);
+pub(crate) type ParametricRows = (Vec<BTreeMap<usize, Q>>, Vec<BTreeSet<usize>>);
 
 // A rejected basis goes back to exact polishing, even for one ulp.
 // classified(measured_machine): pivot noise relative to one in binary64.
@@ -28,6 +30,23 @@ const ANTI_CYCLE_CAP: usize = 512;
 const MAX_PERTURB_ROUNDS: usize = 3;
 // classified(measured_machine): multiplicative scale bump between successive Harris perturbation rounds.
 const ROUND_SCALE_STEP: f64 = 8.0;
+// classified(measured_machine): maximum Gleixner-Steffy-Wolter rational iterative refinement rounds.
+const MAX_GSW_ROUNDS: usize = 32;
+// classified(measured_machine): clamp magnitude for zoomed exact primal/dual residuals in f64 GSW steps.
+const GSW_CLAMP: f64 = 1.0e6;
+// classified(measured_machine): ratio threshold triggering fresh scale normalization on incremental row append.
+const SCALE_REBUILD_RATIO: f64 = 1.0e6;
+
+fn max_abs_scale(values: &[Q]) -> f64 {
+    let mut peak = 0.0f64;
+    for v in values {
+        let a = scalar(v).abs();
+        if a.is_finite() && a > peak {
+            peak = a;
+        }
+    }
+    if peak > 0.0 { peak } else { 1.0 }
+}
 
 fn perturb_offset(index: usize, round: usize, scale: f64) -> f64 {
     // classified(measured_machine): Knuth golden-ratio hash constant for deterministic perturbation dispersion.
@@ -97,6 +116,8 @@ pub(crate) struct Dictionary {
     perturbed: bool,
     perturb_round: usize,
     perturb_factor: f64,
+    scale_b: f64,
+    scale_c: f64,
 }
 
 #[derive(Clone)]
@@ -165,32 +186,44 @@ impl Dictionary {
             for (k, entry) in self.rows[i].iter().enumerate() {
                 self.positions[entry.column] = k;
             }
-        }
-        for k in 0..self.rows[pivot].len() {
-            let entry = &self.rows[pivot][k];
-            let j = entry.column;
-            let delta = factor * entry.value;
-            let offset = if index_row {
+            for k in 0..self.rows[pivot].len() {
+                let entry = &self.rows[pivot][k];
+                let j = entry.column;
+                let delta = factor * entry.value;
                 let pos = self.positions[j];
-                self.rows[i].get(pos).filter(|e| e.column == j).map(|_| pos)
-            } else {
-                self.incidence[j]
+                if pos < self.rows[i].len() && self.rows[i][pos].column == j {
+                    let value = self.rows[i][pos].value - delta;
+                    if value.abs() <= NOISE {
+                        self.remove(i, pos);
+                        if let Some(moved) = self.rows[i].get(pos) {
+                            self.positions[moved.column] = pos;
+                        }
+                    } else {
+                        self.rows[i][pos].value = value;
+                    }
+                } else if delta.abs() > NOISE {
+                    self.insert(i, j, -delta);
+                }
+            }
+        } else {
+            for k in 0..self.rows[pivot].len() {
+                let entry = &self.rows[pivot][k];
+                let j = entry.column;
+                let delta = factor * entry.value;
+                let offset = self.incidence[j]
                     .iter()
                     .find(|&&(row, _)| row == i)
-                    .map(|&(_, pos)| pos)
-            };
-            if let Some(offset) = offset {
-                let value = self.rows[i][offset].value - delta;
-                if value.abs() <= NOISE {
-                    self.remove(i, offset);
-                    if let Some(moved) = self.rows[i].get(offset) {
-                        self.positions[moved.column] = offset;
+                    .map(|&(_, pos)| pos);
+                if let Some(offset) = offset {
+                    let value = self.rows[i][offset].value - delta;
+                    if value.abs() <= NOISE {
+                        self.remove(i, offset);
+                    } else {
+                        self.rows[i][offset].value = value;
                     }
-                } else {
-                    self.rows[i][offset].value = value;
+                } else if delta.abs() > NOISE {
+                    self.insert(i, j, -delta);
                 }
-            } else if delta.abs() > NOISE {
-                self.insert(i, j, -delta);
             }
         }
     }
@@ -514,21 +547,243 @@ impl Dictionary {
         }
     }
 
-    pub(super) fn solve(
+    fn install_objective(&mut self, c: &[Q], native: usize) {
+        let scale_c = if self.scale_c > 0.0 {
+            self.scale_c
+        } else {
+            1.0
+        };
+        for j in 0..self.reduced.len() {
+            self.reduced[j] = if j < native {
+                scalar(&c[j]) / scale_c
+            } else {
+                0.0
+            };
+        }
+        for (row, &basic) in self.rows.iter().zip(&self.basic) {
+            let price = std::mem::take(&mut self.reduced[basic]);
+            if price != 0.0 {
+                for entry in row {
+                    self.reduced[entry.column] -= price * entry.value;
+                }
+            }
+        }
+    }
+
+    fn reset_preserving_cache(&mut self, factor: f64) {
+        let checked = self.checked.take();
+        *self = Self {
+            checked,
+            perturb_factor: factor,
+            ..Default::default()
+        };
+    }
+
+    /// Solve `min c'x s.t. A x = b, x >= 0` (standard slack form, allowing signed `b` and `c`)
+    /// strictly via f64 `Dictionary` pivoting + Dixon p-adic exact basis recovery +
+    /// Gleixner-Steffy-Wolter (GSW) rational iterative refinement, certified by `#![no_std]`
+    /// `exact::sparse::check_sparse_lp` (or incremental `Columns::check`). Zero bigint Tableau pivoting.
+    pub(super) fn solve_exact(
         &mut self,
         matrix: &SparseMatrix,
         b: &[Q],
         c: &[Q],
         native: usize,
-    ) -> Result<Option<SparseSolution>> {
-        if !self.recovering && !self.select(matrix, b, c, native, PivotRule::Direction)? {
-            return Ok(None);
+        use_column_cache: bool,
+    ) -> Result<(SparseSolution, Vec<usize>)> {
+        let had_rows = !self.rows.is_empty();
+        if !self.recovering && self.interrupted.is_none() {
+            self.pivots = 0;
         }
-        let mut checked = self.checked.take();
-        let result = self.recover_using(matrix, b, c, native, Some(&mut checked));
-        self.checked = checked;
-        self.recovering = matches!(result, Err(ProposerError::BudgetExceeded));
-        result
+        if !self.recovering && !self.select(matrix, b, c, native, PivotRule::Direction)? {
+            if had_rows {
+                self.reset_preserving_cache(1.0);
+                if !self.select(matrix, b, c, native, PivotRule::Direction)? {
+                    return Err(invalid("sparse LP is infeasible or unbounded"));
+                }
+            } else {
+                return Err(invalid("sparse LP is infeasible or unbounded"));
+            }
+        }
+        let mut checked = if use_column_cache {
+            self.checked.take()
+        } else {
+            None
+        };
+        let outcome = self.refine_gsw(matrix, b, c, native, use_column_cache.then_some(&mut checked));
+        if use_column_cache {
+            self.checked = checked;
+        }
+        self.recovering = matches!(outcome, Err(ProposerError::BudgetExceeded));
+        outcome
+    }
+
+    fn refine_gsw(
+        &mut self,
+        matrix: &SparseMatrix,
+        b: &[Q],
+        c: &[Q],
+        native: usize,
+        mut checked: Option<&mut Option<std::sync::Arc<Columns>>>,
+    ) -> Result<(SparseSolution, Vec<usize>)> {
+        for gsw_round in 0..MAX_GSW_ROUNDS {
+            check_deadline()?;
+            let Some((primal, mut dual, used_reduced_price)) =
+                self.recover_raw(matrix, b, c, native, true)?
+            else {
+                // Singular or drifted face (e.g. perturbed solve hit a near-singular pivot):
+                // rebuild fresh with alternating tighter perturbation scale and re-optimize.
+                let factor = if gsw_round % 2 == 0 {
+                    TIGHT_PERTURB_FACTOR
+                } else {
+                    1.0
+                };
+                self.reset_preserving_cache(factor);
+                if !self.select(matrix, b, c, native, PivotRule::Direction)? {
+                    return Err(invalid("sparse LP is infeasible or unbounded"));
+                }
+                continue;
+            };
+
+            if let Some(objective) =
+                verify_solution(matrix, b, c, &primal, &dual, checked.as_deref_mut())?
+            {
+                return Ok((
+                    SparseSolution {
+                        primal,
+                        dual,
+                        objective,
+                        pivots: self.pivots,
+                    },
+                    self.basic.clone(),
+                ));
+            }
+
+            // If reduced-support `price` missed a sub-NOISE nonzero dual, solve full `price` on
+            // the same basis before taking a zoomed GSW pivot step.
+            if used_reduced_price {
+                if let Some((full_primal, full_dual, _)) =
+                    self.recover_raw(matrix, b, c, native, false)?
+                {
+                    if let Some(objective) = verify_solution(
+                        matrix,
+                        b,
+                        c,
+                        &full_primal,
+                        &full_dual,
+                        checked.as_deref_mut(),
+                    )? {
+                        return Ok((
+                            SparseSolution {
+                                primal: full_primal,
+                                dual: full_dual,
+                                objective,
+                                pivots: self.pivots,
+                            },
+                            self.basic.clone(),
+                        ));
+                    }
+                    dual = full_dual;
+                }
+            }
+
+            // Compute exact primal violations on basic coordinates and exact reduced costs
+            // `rc = c - A^T dual` to zoom sub-epsilon distinctions (e.g. 1 +/- 1e-20) to O(1)
+            // directly inside the current f64 basis dictionary.
+            let mut is_basic = vec![false; matrix.columns];
+            let mut max_p_viol = Q::zero();
+            for &col in &self.basic {
+                is_basic[col] = true;
+                if primal[col].is_negative() {
+                    let viol = primal[col].neg();
+                    if crate::qmath::q_gt(&viol, &max_p_viol) {
+                        max_p_viol = viol;
+                    }
+                }
+            }
+            let mut rc = c.to_vec();
+            for e in &matrix.coefficients {
+                if !dual[e.row].is_zero() {
+                    rc[e.column] = rc[e.column].sub(&e.value.mul(&dual[e.row]));
+                }
+            }
+            let mut max_d_viol = Q::zero();
+            for (j, cost) in rc.iter().enumerate() {
+                if !is_basic[j] && cost.is_negative() {
+                    let viol = cost.neg();
+                    if crate::qmath::q_gt(&viol, &max_d_viol) {
+                        max_d_viol = viol;
+                    }
+                }
+            }
+
+            if max_p_viol.is_positive() {
+                // Zoom exact primal values onto `self.rhs` (worst violation -> -1.0) and repair
+                // primal feasibility via f64 dual simplex from the current basis.
+                self.infeasible.clear();
+                for (i, &col) in self.basic.iter().enumerate() {
+                    let scaled = scalar(&q_div(&primal[col], &max_p_viol)?);
+                    // classified(measured_machine): bound zoomed GSW primal values to keep f64 ratios conditioned.
+                    let clamped = scaled.clamp(-GSW_CLAMP, GSW_CLAMP);
+                    self.rhs[i] = clamped;
+                    if clamped < -NOISE {
+                        self.infeasible.insert((col, i));
+                    }
+                }
+                if max_d_viol.is_zero() {
+                    let scale_rc = max_abs_scale(&rc);
+                    for j in 0..matrix.columns {
+                        self.reduced[j] = if is_basic[j] {
+                            0.0
+                        } else {
+                            // classified(measured_machine): bound zoomed non-negative reduced costs in GSW dual step.
+                            (scalar(&rc[j]) / scale_rc).clamp(0.0, GSW_CLAMP)
+                        };
+                    }
+                } else {
+                    self.reduced.fill(0.0);
+                }
+                self.perturbed = false;
+                self.perturb_round = 0;
+                if !self.optimize(PivotRule::Direction)? {
+                    return Err(invalid("sparse LP is infeasible"));
+                }
+                continue;
+            }
+
+            if max_d_viol.is_positive() {
+                // Zoom exact reduced costs onto `self.reduced` (worst dual violation -> -1.0)
+                // and run f64 primal simplex directly from the current basis.
+                let scale_x = max_abs_scale(&primal);
+                self.infeasible.clear();
+                for (i, &col) in self.basic.iter().enumerate() {
+                    // classified(measured_machine): bound zoomed non-negative primal values in GSW primal step.
+                    self.rhs[i] = (scalar(&primal[col]) / scale_x).clamp(0.0, GSW_CLAMP);
+                }
+                for (j, cost) in rc.iter().enumerate() {
+                    self.reduced[j] = if is_basic[j] {
+                        0.0
+                    } else {
+                        let scaled = scalar(&q_div(cost, &max_d_viol)?);
+                        // classified(measured_machine): bound zoomed reduced costs in GSW primal step.
+                        scaled.clamp(-GSW_CLAMP, GSW_CLAMP)
+                    };
+                }
+                self.perturbed = false;
+                self.perturb_round = 0;
+                if !self.optimize(PivotRule::Direction)? {
+                    return Err(invalid("sparse LP is unbounded"));
+                }
+                continue;
+            }
+
+            return Err(ProposerError::VerificationFailed(
+                "exact recovered basis failed kernel optimality check".to_owned(),
+            ));
+        }
+        Err(ProposerError::VerificationFailed(
+            "GSW rational iterative refinement exceeded round budget".to_owned(),
+        ))
     }
 
     /// Reprice an unchanged feasible block at new resource prices.
@@ -542,37 +797,32 @@ impl Dictionary {
     ) -> Result<Option<(Vec<Q>, usize)>> {
         self.pivots = 0;
         if self.perturbed {
-            let checked = self.checked.take();
-            *self = Self::default();
-            self.checked = checked;
+            self.reset_preserving_cache(1.0);
         }
         if self.rows.is_empty() {
             if !self.select(matrix, b, c, native, PivotRule::Direction)? {
                 return Ok(None);
             }
         } else {
-            for (cost, value) in self.reduced.iter_mut().zip(c) {
-                *cost = scalar(value);
-            }
-            for (row, &basic) in self.rows.iter().zip(&self.basic) {
-                let price = std::mem::take(&mut self.reduced[basic]);
-                if price != 0.0 {
-                    for entry in row {
-                        self.reduced[entry.column] -= price * entry.value;
-                    }
-                }
-            }
+            self.scale_c = max_abs_scale(&c[..native]);
+            self.install_objective(c, native);
             if !self.optimize(PivotRule::Direction)? {
                 return Ok(None);
             }
         }
+        let scale_b = if self.scale_b > 0.0 {
+            self.scale_b
+        } else {
+            1.0
+        };
         let mut primal = vec![Q::zero(); native];
         for (&column, &value) in self.basic.iter().zip(&self.rhs) {
-            if !value.is_finite() {
+            let scaled = value * scale_b;
+            if !scaled.is_finite() {
                 return Ok(None);
             }
             if column < native {
-                let Some(amount) = dyadic(value.max(0.0)) else {
+                let Some(amount) = dyadic(scaled.max(0.0)) else {
                     return Ok(None);
                 };
                 primal[column] = amount;
@@ -590,11 +840,8 @@ impl Dictionary {
         rule: PivotRule,
     ) -> Result<bool> {
         if self.perturbed {
-            let checked = self.checked.take();
             let factor = self.perturb_factor;
-            *self = Self::default();
-            self.checked = checked;
-            self.perturb_factor = factor;
+            self.reset_preserving_cache(factor);
         }
         if matrix.rows != b.len()
             || matrix.columns != c.len()
@@ -603,9 +850,35 @@ impl Dictionary {
         {
             return Err(invalid("numerical basis dimension mismatch"));
         }
-        if self.rows.is_empty() {
-            self.reduced = c[..native].iter().map(scalar).collect();
+        if !self.rows.is_empty() {
+            let old_sb = if self.scale_b > 0.0 { self.scale_b } else { 1.0 };
+            let new_sb = max_abs_scale(&b[self.rows.len()..]);
+            if new_sb > old_sb * SCALE_REBUILD_RATIO {
+                let factor = self.perturb_factor;
+                self.reset_preserving_cache(factor);
+            }
         }
+        let fresh = self.rows.is_empty();
+        let two_phase = fresh
+            && b.iter().any(Q::is_negative)
+            && c[..native].iter().any(Q::is_negative);
+        if fresh {
+            self.scale_b = max_abs_scale(b);
+            self.scale_c = max_abs_scale(&c[..native]);
+            self.reduced = if two_phase {
+                vec![0.0; matrix.columns]
+            } else {
+                c[..native]
+                    .iter()
+                    .map(|v| scalar(v) / self.scale_c)
+                    .collect()
+            };
+        }
+        let scale_b = if self.scale_b > 0.0 {
+            self.scale_b
+        } else {
+            1.0
+        };
         self.reduced.resize(matrix.columns, 0.0);
         self.positions.resize(matrix.columns, 0);
         self.incidence.resize_with(matrix.columns, Vec::new);
@@ -614,7 +887,7 @@ impl Dictionary {
         for (i, bound) in b.iter().enumerate().skip(first) {
             self.rows.push(Vec::new());
             self.basic.push(native + i);
-            self.rhs.push(scalar(bound));
+            self.rhs.push(scalar(bound) / scale_b);
             while let Some(e) = matrix.coefficients.get(cursor).filter(|e| e.row == i) {
                 if e.column < native {
                     self.insert(i, e.column, scalar(&e.value));
@@ -630,7 +903,16 @@ impl Dictionary {
                 self.infeasible.insert((native + i, i));
             }
         }
-        self.optimize(rule)
+        if !self.optimize(rule)? {
+            return Ok(false);
+        }
+        if two_phase {
+            self.install_objective(c, native);
+            self.perturbed = false;
+            self.perturb_round = 0;
+            return self.optimize(rule);
+        }
+        Ok(true)
     }
 
     pub(crate) fn recover(
@@ -640,17 +922,28 @@ impl Dictionary {
         c: &[Q],
         native: usize,
     ) -> Result<Option<SparseSolution>> {
-        self.recover_using(matrix, b, c, native, None)
+        let Some((primal, dual, _)) = self.recover_raw(matrix, b, c, native, true)? else {
+            return Ok(None);
+        };
+        let Some(objective) = verify_solution(matrix, b, c, &primal, &dual, None)? else {
+            return Ok(None);
+        };
+        Ok(Some(SparseSolution {
+            primal,
+            dual,
+            objective,
+            pivots: self.pivots,
+        }))
     }
 
-    fn recover_using(
+    fn recover_raw(
         &self,
         matrix: &SparseMatrix,
         b: &[Q],
         c: &[Q],
         native: usize,
-        checked: Option<&mut Option<std::sync::Arc<Columns>>>,
-    ) -> Result<Option<SparseSolution>> {
+        try_reduced_price: bool,
+    ) -> Result<Option<RawRecovery>> {
         let mut basic = vec![false; matrix.columns];
         for &j in &self.basic {
             basic[j] = true;
@@ -686,42 +979,42 @@ impl Dictionary {
         if !solve_face(quantity, &mut primal)? {
             return Ok(None);
         }
-        // On massively degenerate cutting-plane LPs (`phase_one`), most non-basic rows carry
-        // zero dual multiplier (`reduced[native + i] <= NOISE`). Solve the exact rational dual
-        // over the strictly active dual support first (dropping zero-multiplier rows so an
-        // r-point Carathéodory support solves an r×r system instead of m×m), falling back to
-        // the full non-basic face if any sub-NOISE dual is genuinely nonzero. All answers are
-        // still independently certified by `check_sparse_lp` below.
-        let mut active_rows = 0usize;
-        let mut support_rows = vec![false; matrix.rows];
-        let mut support_count = 0usize;
-        for i in 0..matrix.rows {
-            if !basic[native + i] {
-                active_rows += 1;
-                if self.reduced.get(native + i).is_some_and(|&rc| rc > NOISE) {
-                    support_rows[i] = true;
-                    support_count += 1;
+        let mut used_reduced = false;
+        let solved_price = if try_reduced_price {
+            let mut active_rows = 0usize;
+            let mut support_rows = vec![false; matrix.rows];
+            let mut support_count = 0usize;
+            for i in 0..matrix.rows {
+                if !basic[native + i] {
+                    active_rows += 1;
+                    if self.reduced.get(native + i).is_some_and(|&rc| rc > NOISE) {
+                        support_rows[i] = true;
+                        support_count += 1;
+                    }
                 }
             }
-        }
-        let solved_price = if support_count > 0 && support_count < active_rows {
-            let mut reduced_price = Equations::default();
-            for (&j, (row, rhs)) in &price {
-                let filtered: BTreeMap<usize, Q> = row
-                    .iter()
-                    .filter(|&(&r, _)| support_rows[r])
-                    .map(|(&r, v)| (r, v.clone()))
-                    .collect();
-                if !filtered.is_empty() || !rhs.is_zero() {
-                    reduced_price.insert(j, (filtered, rhs.clone()));
+            if support_count > 0 && support_count < active_rows {
+                let mut reduced_price = Equations::default();
+                for (&j, (row, rhs)) in &price {
+                    let filtered: BTreeMap<usize, Q> = row
+                        .iter()
+                        .filter(|&(&r, _)| support_rows[r])
+                        .map(|(&r, v)| (r, v.clone()))
+                        .collect();
+                    if !filtered.is_empty() || !rhs.is_zero() {
+                        reduced_price.insert(j, (filtered, rhs.clone()));
+                    }
                 }
-            }
-            if solve_face(reduced_price, &mut dual)? {
-                true
+                if solve_face(reduced_price, &mut dual)? {
+                    used_reduced = true;
+                    true
+                } else {
+                    for v in &mut dual {
+                        *v = Q::zero();
+                    }
+                    solve_face(price, &mut dual)?
+                }
             } else {
-                for v in &mut dual {
-                    *v = Q::zero();
-                }
                 solve_face(price, &mut dual)?
             }
         } else {
@@ -738,26 +1031,28 @@ impl Dictionary {
                 *slack = slack.sub(&use_);
             }
         }
-        let objective = if let Some(slot) = checked {
-            let Some(value) = Columns::check(slot, matrix, b, c, &primal, &dual)? else {
-                return Ok(None);
-            };
-            value
-        } else {
-            let Verdict::Established { checked } = check_sparse_lp(matrix, b, c, &primal, &dual) else {
-                return Ok(None);
-            };
-            if !checked.gap.is_zero() {
-                return Ok(None);
-            }
-            checked.primal_objective
+        Ok(Some((primal, dual, used_reduced)))
+    }
+}
+
+fn verify_solution(
+    matrix: &SparseMatrix,
+    b: &[Q],
+    c: &[Q],
+    primal: &[Q],
+    dual: &[Q],
+    checked: Option<&mut Option<std::sync::Arc<Columns>>>,
+) -> Result<Option<Q>> {
+    if let Some(slot) = checked {
+        Columns::check(slot, matrix, b, c, primal, dual)
+    } else {
+        let Verdict::Established { checked } = check_sparse_lp(matrix, b, c, primal, dual) else {
+            return Ok(None);
         };
-        Ok(Some(SparseSolution {
-            primal,
-            dual,
-            objective,
-            pivots: self.pivots,
-        }))
+        if !checked.gap.is_zero() {
+            return Ok(None);
+        }
+        Ok(Some(checked.primal_objective))
     }
 }
 
@@ -848,8 +1143,15 @@ impl Columns {
         }
         // Admit one parallel master at a time. Component workers use
         // recover() directly and never recursively dispatch a dual check.
+        let total_terms: usize = dirty
+            .iter()
+            .map(|&j| self.terms[j].len().max(1))
+            .sum();
         // classified(measured_machine): minimum dirty columns per thread.
-        let blocks = dirty.len() / 256;
+        let col_blocks = dirty.len() / 256;
+        // classified(measured_machine): minimum nonzero rational dual terms per thread so dense native columns parallelize evenly.
+        let term_blocks = total_terms / 2048;
+        let blocks = col_blocks.max(term_blocks);
         // classified(measured_machine): parallel dispatch needs distinct caller and worker blocks.
         if blocks < 2 {
             return verify_slice(dirty);
@@ -862,10 +1164,20 @@ impl Columns {
         let Ok(_permit) = PROOF_DISPATCH.try_lock() else {
             return verify_slice(dirty);
         };
+        // Round-robin interleave columns across workers so dense native columns and sparse
+        // slack columns split evenly instead of concentrating all native work on worker 0.
+        let mut buckets: Vec<Vec<usize>> = (0..workers)
+            .map(|_| Vec::with_capacity(dirty.len().div_ceil(workers)))
+            .collect();
+        for (idx, &col) in dirty.iter().enumerate() {
+            buckets[idx % workers].push(col);
+        }
         std::thread::scope(|scope| {
-            let mut blocks = dirty.chunks(dirty.len().div_ceil(workers));
-            let first = blocks.next().expect("nonempty changed columns");
-            let checks: Vec<_> = blocks.map(|block| scope.spawn(move || verify_slice(block))).collect();
+            let mut iter = buckets.iter();
+            let first = iter.next().expect("nonempty worker bucket");
+            let checks: Vec<_> = iter
+                .map(|block| scope.spawn(move || verify_slice(block)))
+                .collect();
             let mut valid = verify_slice(first);
             for check in checks {
                 valid &= check.join().expect("dual verification worker");
@@ -945,6 +1257,122 @@ pub(crate) fn screen_candidate(
     face.recover(matrix, b, c, native)
 }
 
+/// Solve a standard slack-form LP (allowing signed `b` and `c`) to exact `#![no_std]`
+/// `check_sparse_lp` optimality via f64 `Dictionary` + Dixon p-adic lifting + GSW iterative
+/// refinement, returning `(solution, optimal_basic_columns)`. Zero bigint Tableau pivoting.
+pub(crate) fn exact_solve_with_basis(
+    matrix: &SparseMatrix,
+    b: &[Q],
+    c: &[Q],
+    native: usize,
+) -> Result<(SparseSolution, Vec<usize>)> {
+    let mut dict = Dictionary::default();
+    dict.solve_exact(matrix, b, c, native, false)
+}
+
+/// Build the exact parametric basis representation `B^{-1} A_N` for `sensitivity::Book` directly
+/// from an optimal basis `basic` using Dixon/singleton `solve_face` (zero bigint simplex pivoting).
+pub(crate) fn build_parametric_rows(
+    matrix: &SparseMatrix,
+    native: usize,
+    basic: &[usize],
+) -> Result<ParametricRows> {
+    let m = matrix.rows;
+    let n = matrix.columns;
+    let mut is_basic = vec![false; n];
+    let mut row_of_basic = vec![None; n];
+    for (i, &col) in basic.iter().enumerate() {
+        is_basic[col] = true;
+        row_of_basic[col] = Some(i);
+    }
+
+    // Active square block A[active_rows, basic_native], plus non-active rows' basic-native terms
+    // and per-non-basic-column entries.
+    let mut base_eqs: BTreeMap<usize, BTreeMap<usize, Q>> = BTreeMap::new();
+    let mut slack_basic_rows: BTreeMap<usize, Vec<(usize, Q)>> = BTreeMap::new();
+    let mut nonbasic_cols: Vec<Vec<(usize, Q)>> = vec![Vec::new(); n];
+    for r in 0..m {
+        if !is_basic[native + r] {
+            base_eqs.insert(r, BTreeMap::new());
+            nonbasic_cols[native + r].push((r, Q::one()));
+        }
+    }
+    for e in &matrix.coefficients {
+        if e.column < native {
+            if is_basic[e.column] {
+                if !is_basic[native + e.row] {
+                    base_eqs
+                        .get_mut(&e.row)
+                        .expect("active row")
+                        .insert(e.column, e.value.clone());
+                } else {
+                    slack_basic_rows
+                        .entry(e.row)
+                        .or_default()
+                        .push((e.column, e.value.clone()));
+                }
+            } else {
+                nonbasic_cols[e.column].push((e.row, e.value.clone()));
+            }
+        }
+    }
+
+    let mut rows = vec![BTreeMap::new(); m];
+    let mut inverse = vec![BTreeSet::new(); n];
+    for (col, entries) in nonbasic_cols.iter().enumerate() {
+        if is_basic[col] {
+            continue;
+        }
+        let mut a_col: BTreeMap<usize, Q> = BTreeMap::new();
+        for (r, v) in entries {
+            a_col.insert(*r, v.clone());
+        }
+        let mut v_native = vec![Q::zero(); native];
+        if !base_eqs.is_empty() {
+            let mut eqs = Equations::default();
+            for (&r, row_map) in &base_eqs {
+                let mut rhs = Q::zero();
+                if let Some(v) = a_col.get(&r) {
+                    rhs.clone_from(v);
+                }
+                eqs.insert(r, (row_map.clone(), rhs));
+            }
+            if !solve_face(eqs, &mut v_native)? {
+                return Err(invalid("singular optimal basis in parametric book"));
+            }
+        }
+        for (j, val) in v_native.iter().enumerate() {
+            if is_basic[j] && !val.is_zero() {
+                let i = row_of_basic[j].expect("basic native row");
+                rows[i].insert(col, val.clone());
+                inverse[col].insert(i);
+            }
+        }
+        for r in 0..m {
+            let slack = native + r;
+            let Some(i) = row_of_basic[slack] else {
+                continue;
+            };
+            let mut val = Q::zero();
+            if let Some(v) = a_col.get(&r) {
+                val.clone_from(v);
+            }
+            if let Some(terms) = slack_basic_rows.get(&r) {
+                for (j, coeff) in terms {
+                    if !v_native[*j].is_zero() {
+                        val = val.sub(&coeff.mul(&v_native[*j]));
+                    }
+                }
+            }
+            if !val.is_zero() {
+                rows[i].insert(col, val);
+                inverse[col].insert(i);
+            }
+        }
+    }
+    Ok((rows, inverse))
+}
+
 pub(crate) fn checked_face(
     matrix: &SparseMatrix,
     b: &[Q],
@@ -953,15 +1381,6 @@ pub(crate) fn checked_face(
     screening: bool,
 ) -> Result<Option<SparseSolution>> {
     Ok(checked_face_inner(matrix, b, c, native, screening)?.map(|(sol, _)| sol))
-}
-
-pub(crate) fn checked_face_with_basis(
-    matrix: &SparseMatrix,
-    b: &[Q],
-    c: &[Q],
-    native: usize,
-) -> Result<Option<(SparseSolution, Vec<usize>)>> {
-    checked_face_inner(matrix, b, c, native, false)
 }
 
 fn checked_face_inner(

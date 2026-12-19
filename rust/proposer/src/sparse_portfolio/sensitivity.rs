@@ -2,13 +2,15 @@
 //! active region is x_B + B⁻¹ Δb ≥ 0 and r_N + Δc_N − Δc_B B⁻¹ A_N ≥ 0.
 //! No second inverse: B⁻¹ is already indexed by the original slack columns.
 //! `advance` visits only the affected dictionary entries and never pivots.
+//! `compile` and `repair` solve strictly via GSW rational iterative refinement
+//! and Dixon p-adic exact basis recovery (zero bigint Tableau pivoting).
 //! The exact kernel binds and certifies each replacement against its own
 //! fixed incidence indexes. A certified LP is not authorization to trade.
-use super::{invalid, ProposerError, SparseMatrix, SparseSolution, Tableau};
+use super::{invalid, numerical, validate_slack_structure, ProposerError, SparseMatrix, SparseSolution};
 use crate::qmath::verdict_to_result;
 use exact::num::Q;
 use exact::sparse::incremental::{Certified, Delta};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, ProposerError>;
 type Patch = BTreeMap<usize, Q>;
@@ -40,18 +42,52 @@ pub enum Region {
     },
 }
 
-struct Basis {
-    table: Tableau,
+struct OptimalBasis {
+    rows: Vec<BTreeMap<usize, Q>>,
+    inverse: Vec<BTreeSet<usize>>,
+    rhs: Vec<Q>,
+    basic: Vec<usize>,
+    reduced: BTreeMap<usize, Q>,
     row: Vec<Option<usize>>,
+    pivots: usize,
 }
 
-impl Basis {
-    fn index(table: Tableau) -> Self {
-        let mut row = vec![None; table.inverse.len()];
-        for (i, &j) in table.basic.iter().enumerate() {
-            row[j] = Some(i);
+impl OptimalBasis {
+    fn build(
+        matrix: &SparseMatrix,
+        c: &[Q],
+        native: usize,
+        sol: &SparseSolution,
+        basic: Vec<usize>,
+    ) -> Result<Self> {
+        let (rows, inverse) = numerical::build_parametric_rows(matrix, native, &basic)?;
+        let mut row = vec![None; matrix.columns];
+        let mut rhs = Vec::with_capacity(basic.len());
+        for (i, &col) in basic.iter().enumerate() {
+            row[col] = Some(i);
+            rhs.push(sol.primal[col].clone());
         }
-        Self { table, row }
+        let mut rc = c.to_vec();
+        for e in &matrix.coefficients {
+            if !sol.dual[e.row].is_zero() {
+                rc[e.column] = rc[e.column].sub(&e.value.mul(&sol.dual[e.row]));
+            }
+        }
+        let mut reduced = BTreeMap::new();
+        for (j, val) in rc.into_iter().enumerate() {
+            if row[j].is_none() && !val.is_zero() {
+                reduced.insert(j, val);
+            }
+        }
+        Ok(Self {
+            rows,
+            inverse,
+            rhs,
+            basic,
+            reduced,
+            row,
+            pivots: sol.pivots,
+        })
     }
 
     fn rhs(&self, native: usize, b: &[Q], changes: &[(usize, Q)]) -> Patch {
@@ -60,14 +96,14 @@ impl Basis {
             let delta = value.sub(&b[*r]);
             let slack = native + r;
             let mut add = |i, v: &Q| {
-                let entry = next.entry(i).or_insert_with(|| self.table.rhs[i].clone());
+                let entry = next.entry(i).or_insert_with(|| self.rhs[i].clone());
                 *entry = entry.add(v);
             };
             if let Some(i) = self.row[slack] {
                 add(i, &delta);
             } else {
-                for &i in &self.table.inverse[slack] {
-                    add(i, &delta.mul(&self.table.rows[i][&slack]));
+                for &i in &self.inverse[slack] {
+                    add(i, &delta.mul(&self.rows[i][&slack]));
                 }
             }
         }
@@ -77,18 +113,19 @@ impl Basis {
     fn costs(&self, c: &[Q], changes: &[(usize, Q)]) -> Patch {
         let mut next = Patch::new();
         let mut add = |j, v: &Q| {
-            let entry = next
-                .entry(j)
-                .or_insert_with(|| match self.table.reduced.get(&j) {
-                    Some(v) => v.clone(),
-                    None => Q::zero(),
-                });
+            let entry = next.entry(j).or_insert_with(|| {
+                let mut cur = Q::zero();
+                if let Some(existing) = self.reduced.get(&j) {
+                    cur.clone_from(existing);
+                }
+                cur
+            });
             *entry = entry.add(v);
         };
         for (j, value) in changes {
             let delta = value.sub(&c[*j]);
             if let Some(i) = self.row[*j] {
-                for (&k, a) in &self.table.rows[i] {
+                for (&k, a) in &self.rows[i] {
                     add(k, &delta.mul(a).neg());
                 }
             } else {
@@ -99,15 +136,11 @@ impl Basis {
     }
 
     fn install(&mut self, prices: Patch) {
-        // Called only from a dual-feasible dictionary with no negative costs.
         for (j, v) in prices {
-            if v.is_negative() {
-                self.table.negative.insert(j);
-            }
             if v.is_zero() {
-                self.table.reduced.remove(&j);
+                self.reduced.remove(&j);
             } else {
-                self.table.reduced.insert(j, v);
+                self.reduced.insert(j, v);
             }
         }
     }
@@ -115,7 +148,7 @@ impl Basis {
 
 pub struct Book {
     certificate: Certified,
-    basis: Basis,
+    basis: OptimalBasis,
     native: usize,
 }
 
@@ -134,44 +167,20 @@ fn valid(changes: &[(usize, Q)], length: usize) -> bool {
 
 impl Book {
     /// Minimize c'x. The last m columns must be zero-cost identity slacks.
-    /// Negative right-hand sides are allowed: restore feasibility at zero
-    /// cost before applying prices, so dual simplex has a feasible start.
+    /// Negative right-hand sides are allowed and resolved via two-phase f64 + GSW + Dixon.
     pub fn compile(matrix: SparseMatrix, b: Vec<Q>, c: Vec<Q>, revision: u64) -> Result<Self> {
         let native = matrix
             .columns
             .checked_sub(matrix.rows)
             .ok_or_else(|| invalid("missing slacks"))?;
-        if matrix.rows != b.len()
-            || matrix.columns != c.len()
-            || c[native..].iter().any(|q| !q.is_zero())
-        {
-            return Err(invalid(
-                "inconsistent parametric LP dimensions or slack prices",
-            ));
-        }
-        let mut t = if b.iter().any(Q::is_negative) {
-            let zero = vec![Q::zero(); c.len()];
-            let mut t = Tableau::new(&matrix, &zero[..b.len()], &zero, native)?;
-            t.rhs.clone_from(&b);
-            t.dual()?;
-            let mut basis = Basis::index(t);
-            let changes: Vec<_> = c
-                .iter()
-                .cloned()
-                .enumerate()
-                .filter(|(_, v)| !v.is_zero())
-                .collect();
-            basis.install(basis.costs(&zero, &changes));
-            basis.table
-        } else {
-            Tableau::new(&matrix, &b, &c, native)?
-        };
-        t.primal()?;
-        let (x, y) = t.witness(&matrix);
-        let certificate = verdict_to_result(Certified::start(matrix, b, c, x, y, revision))?;
+        validate_slack_structure(&matrix, &b, &c, native, false)?;
+        let (sol, basic) = numerical::exact_solve_with_basis(&matrix, &b, &c, native)?;
+        let basis = OptimalBasis::build(&matrix, &c, native, &sol, basic)?;
+        let certificate =
+            verdict_to_result(Certified::start(matrix, b, c, sol.primal, sol.dual, revision))?;
         Ok(Self {
             certificate,
-            basis: Basis::index(t),
+            basis,
             native,
         })
     }
@@ -186,7 +195,7 @@ impl Book {
             primal: self.certificate.primal().to_vec(),
             dual: self.certificate.dual().to_vec(),
             objective: self.certificate.objective().clone(),
-            pivots: self.basis.table.pivots,
+            pivots: self.basis.pivots,
         }
     }
 
@@ -221,17 +230,16 @@ impl Book {
         let rhs = self
             .basis
             .rhs(self.native, self.certificate.bounds(), u.bounds);
-        let t = &self.basis.table;
         let mut primal = Vec::with_capacity(rhs.len());
         for (&i, x) in &rhs {
-            let j = t.basic[i];
+            let j = self.basis.basic[i];
             if x.is_negative() {
                 return Ok(Region::PrimalExit {
                     column: j,
                     value: x.clone(),
                 });
             }
-            if *x != t.rhs[i] {
+            if *x != self.basis.rhs[i] {
                 primal.push((j, x.clone()));
             }
         }
@@ -257,41 +265,38 @@ impl Book {
         }
         let value = self.check(u, &primal, &dual)?;
         for (i, x) in rhs {
-            self.basis.table.rhs[i] = x;
+            self.basis.rhs[i] = x;
         }
         self.basis.install(prices);
-        self.basis.table.pivots = 0;
+        self.basis.pivots = 0;
         Ok(Region::Inside { objective: value })
     }
 
-    /// Off the hot path. First restore the RHS under old prices (dual),
-    /// then change prices on the NEW basis (primal). Commit only after
-    /// independent verification. Failed repairs leave the old cut intact.
+    /// Off the hot path. Re-solve the updated cut via GSW rational iterative refinement
+    /// and Dixon p-adic lifting (zero bigint Tableau pivoting) and commit only after
+    /// independent kernel verification. Failed repairs leave the old cut intact.
     pub fn repair(&mut self, u: &Update<'_>) -> Result<SparseSolution> {
         self.validate(u)?;
-        let mut t = self.basis.table.clone();
-        t.pivots = 0;
-        for (i, x) in self
-            .basis
-            .rhs(self.native, self.certificate.bounds(), u.bounds)
-        {
-            t.rhs[i] = x;
+        let matrix = self.certificate.matrix().clone();
+        let mut b = self.certificate.bounds().to_vec();
+        let mut c = self.certificate.costs().to_vec();
+        for (r, value) in u.bounds {
+            b[*r].clone_from(value);
         }
-        t.dual()?;
-        let mut next = Basis::index(t);
-        next.install(next.costs(self.certificate.costs(), u.costs));
-        next.table.primal()?;
-        let (primal, dual) = next.table.witness(self.certificate.matrix());
-        let dx = replacements(self.certificate.primal(), &primal);
-        let dy = replacements(self.certificate.dual(), &dual);
+        for (j, value) in u.costs {
+            c[*j].clone_from(value);
+        }
+        let (sol, basic) = numerical::exact_solve_with_basis(&matrix, &b, &c, self.native)?;
+        let next_basis = OptimalBasis::build(&matrix, &c, self.native, &sol, basic)?;
+        let dx = replacements(self.certificate.primal(), &sol.primal);
+        let dy = replacements(self.certificate.dual(), &sol.dual);
         let objective = self.check(u, &dx, &dy)?;
-        let pivots = next.table.pivots;
-        self.basis = Basis::index(next.table);
+        self.basis = next_basis;
         Ok(SparseSolution {
-            primal,
-            dual,
+            primal: sol.primal,
+            dual: sol.dual,
             objective,
-            pivots,
+            pivots: sol.pivots,
         })
     }
 
@@ -311,15 +316,18 @@ impl Book {
         {
             return Err(invalid("current LP differs from compiled cut"));
         }
-        let sol = self.basis.table.solution(matrix, b, c)?;
-        if sol.objective != *cert.objective()
-            || sol.primal != cert.primal()
-            || sol.dual != cert.dual()
-        {
+        let checked = verdict_to_result(exact::sparse::check_sparse_lp(
+            matrix,
+            b,
+            c,
+            cert.primal(),
+            cert.dual(),
+        ))?;
+        if !checked.gap.is_zero() || checked.primal_objective != *cert.objective() {
             return Err(ProposerError::VerificationFailed(
                 "incremental witness differs".into(),
             ));
         }
-        Ok(sol)
+        Ok(self.solution())
     }
 }
