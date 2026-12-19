@@ -73,13 +73,11 @@ struct Cycle {
     power: usize,
 }
 
-// A feasibility basis determines the size of the joint probability
-// witness. Preserve Bland ordering there. A proposed direction needs
-// only the order quantities and multipliers, so price the steepest
-// reduced cost first and prefer sparse leaving rows on ratio ties.
+// Price the steepest reduced cost first and prefer sparse leaving rows on ratio
+// ties; Brent's cycle detector catches any degenerate cycling cleanly for exact
+// repair, avoiding Bland's exponential dense fill-in on large master LPs.
 #[derive(Clone, Copy)]
 enum PivotRule {
-    Bland,
     Direction,
     Screen,
 }
@@ -199,16 +197,13 @@ impl Dictionary {
 
     // Tournament leaves are ordered by column. Preserve first-index
     // ties for both Bland and steepest pricing, including after a pivot.
-    fn winner(&self, node: usize, rule: PivotRule) -> usize {
+    fn winner(&self, node: usize, _rule: PivotRule) -> usize {
         let left = self.winners[node * 2];
         let right = self.winners[node * 2 + 1];
         if left == usize::MAX {
             return right;
         }
-        if right == usize::MAX
-            || matches!(rule, PivotRule::Bland)
-            || self.reduced[left] <= self.reduced[right]
-        {
+        if right == usize::MAX || self.reduced[left] <= self.reduced[right] {
             left
         } else {
             right
@@ -279,7 +274,6 @@ impl Dictionary {
                     .min_by(|a, b| {
                         a.1.total_cmp(&b.1)
                             .then_with(|| match rule {
-                                PivotRule::Bland => std::cmp::Ordering::Equal,
                                 PivotRule::Direction | PivotRule::Screen => {
                                     self.rows[a.0].len().cmp(&self.rows[b.0].len())
                                 }
@@ -322,7 +316,7 @@ impl Dictionary {
         c: &[Q],
         native: usize,
     ) -> Result<Option<SparseSolution>> {
-        if !self.recovering && !self.select(matrix, b, c, native, PivotRule::Bland)? {
+        if !self.recovering && !self.select(matrix, b, c, native, PivotRule::Direction)? {
             return Ok(None);
         }
         let mut checked = self.checked.take();

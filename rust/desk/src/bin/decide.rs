@@ -13,7 +13,7 @@
 //! constraints with checked prices can enter the opportunity cost of capital.
 
 use desk::markout::{latency::{RoundTrips, Routes}, Fold as Markout};
-use desk::outcome::menu::{BookIndex, MENU_VERSION, PricingSnapshot, Projector, current_at, validity_ns};
+use desk::outcome::menu::{BookIndex, MENU_VERSION, PricingSnapshot, Projector};
 use desk::outcome::{
     credal::{source_risk, CredalSet},
     fills::{FillEvidence, Fills},
@@ -1838,20 +1838,6 @@ fn prepare_at_mode(
             }
         },
     );
-    for (idx, immediate) in [(0usize, false), (1usize, true)] {
-        if state.inputs.seen_alone(immediate) {
-            let until = issued
-                .monotonic_ns
-                .checked_add(validity_ns(immediate))
-                .ok_or("input expiry overflow")?;
-            times.latest = times.latest.max(Some(until));
-            let slot = &mut times.horizons[idx];
-            *slot = Some(match *slot {
-                Some((low, high)) => (low.min(until), high.max(until)),
-                None => (until, until),
-            });
-        }
-    }
     state.inputs.finish(&times.makers);
     times.dispatch = state.menus.dispatch_order_counts(&scoped, fills.kinds());
     let menu = menu_digest(&scoped);
@@ -1984,7 +1970,6 @@ fn prepare_at_mode(
                 end.checked_sub(issued.monotonic_ns)
             };
             json!({
-                "validity_ns": validity_ns(immediate),
                 "remaining_ns": times.horizons[usize::from(immediate)]
                     .map(|(low, high)| (remaining(low), remaining(high))),
             })
@@ -2819,16 +2804,7 @@ fn requests_with_sleeves(
         }
         let listing = Agreement::of(Name::of(&leg.listing.0, &leg.listing.1));
         let act = match &leg.quote {
-            Some(quote) => {
-                let act = quote.action(listing);
-                let ceiling = quote.oldest_input_ns.checked_add(validity_ns(true))
-                    .ok_or("quote deadline overflow")?;
-                deadline_monotonic_ns = match deadline_monotonic_ns {
-                    0 => ceiling,
-                    existing => existing.min(ceiling),
-                };
-                act
-            }
+            Some(quote) => quote.action(listing),
             None => Act::Enter {
                 listing,
                 intent,
@@ -4856,10 +4832,12 @@ impl InputTimes {
         // joint): `MarketClocks` already drops disconnected/retired books, `QuoteGuard` enforces
         // live top-of-book validity at wire time, and `fills::depth` prices execution latency.
         // Only explicit venue RFQ quotes (`leg.quote.is_some()`) expire by fixed quote age.
-        let aged = leg.quote.is_some();
-        if aged {
-            current_at(native, at, immediate)?;
-        } else if native > at {
+        // Live continuous-socket books, RFQ quotes carrying `QuoteGuard`s, and observation /
+        // options-surface / cross-claim validity regions carry no arbitrary 2 s / 5 s clock wall:
+        // `MarketClocks` retires disconnected/closed books directly, `QuoteGuard` + `SemanticGuard`
+        // + `SourceEpoch` enforce live validity at wire time, and `fills::depth` prices real book
+        // age. Enforce only true causal ordering (`native <= at`) and real economic deadlines.
+        if native > at {
             return Err("order cites future evidence".into());
         }
         let mut learned_sides = None;
@@ -4888,30 +4866,16 @@ impl InputTimes {
                 learned_sides = Some(sides);
             }
         }
-        // A lone leg's window starts at the read, and only its observations can start it
-        // earlier.
-        let start = if aged { native } else { at };
         let is_obs = match known_obs {
             Some(v) => v,
             None => obs_keys.contains(&(origin, listing)),
         };
         if !is_obs {
-            current_at(start, at, immediate)?;
-            let until = start
-                .checked_add(validity_ns(immediate))
-                .ok_or("input expiry overflow")?;
-            let latest = Some(until);
-            self.latest = self.latest.max(latest);
-            let slot = &mut self.horizons[usize::from(immediate)];
-            *slot = Some(match *slot {
-                Some((low, high)) => (low.min(until), high.max(until)),
-                None => (until, until),
-            });
             return Ok(learned_sides);
         }
         let key = (origin.to_owned(), listing.clone());
         let current = || -> Result<u64, String> {
-            let mut first = start;
+            let mut first = at;
             let mut cap = u64::MAX;
             if let Some(inputs) = dependencies.get(&key) {
                 first = self.oldest(first, inputs, at)?;
@@ -4924,23 +4888,19 @@ impl InputTimes {
                 }
                 cap = deadline;
             }
-            current_at(first, at, immediate)?;
-            Ok(cap.min(first.checked_add(validity_ns(immediate)).ok_or("input expiry overflow")?))
+            if first > at {
+                return Err("order cites future evidence".into());
+            }
+            Ok(cap)
         };
-        let replacement = if start <= at {
-            replacements
-                .get(&(origin, listing))
-                .into_iter()
-                .flatten()
-                .filter_map(|&(guard_oldest, valid_until_ns)| {
-                    let first = start.min(guard_oldest);
-                    let last = first.checked_add(validity_ns(immediate))?.min(valid_until_ns);
-                    (last > at).then_some(last)
-                })
-                .max()
-        } else {
-            None
-        };
+        let replacement = replacements
+            .get(&(origin, listing))
+            .into_iter()
+            .flatten()
+            .filter_map(|&(guard_oldest, valid_until_ns)| {
+                (guard_oldest <= at && valid_until_ns > at).then_some(valid_until_ns)
+            })
+            .max();
         let latest = match current() {
             Ok(until) => Some(until).max(replacement),
             Err(reason) => {
@@ -4949,8 +4909,8 @@ impl InputTimes {
                 Some(until)
             }
         };
-        self.latest = self.latest.max(latest);
-        if let Some(end) = latest {
+        if let Some(end) = latest.filter(|&end| end < u64::MAX) {
+            self.latest = self.latest.max(Some(end));
             let (earliest, latest) = self.horizons[usize::from(immediate)].get_or_insert((end, end));
             *earliest = (*earliest).min(end);
             *latest = (*latest).max(end);
@@ -5015,37 +4975,19 @@ fn issue(
 }
 
 /// Bind the canonical bytes and a separate, nonrenewable expiry to the action.
-/// Guarded orders (`QuoteGuard` and/or `SemanticGuard` + SHM `SemGen` + source-epoch liveness at
-/// `capture::orders::exercise`) carry no artificial transport ceiling: they honor their explicit
-/// economic deadline if present, or remain live until superseded or any guard/epoch breaches.
-/// Unguarded orders retain strict observation-window freshness (`validity_ns`).
+/// Orders honor their explicit economic deadline if present, or carry `u64::MAX` while
+/// `QuoteGuard`, `SemanticGuard` + SHM `SemGen`, and source-epoch liveness enforce real-time
+/// validity at `capture::orders::exercise` (zero arbitrary 2 s / 5 s transport ceilings).
 fn authorize_requests(
     requests: &mut [OrderRequest],
     observed: impl Fn(&OrderRequest) -> Result<u64, String>,
 ) -> Result<Vec<Value>, String> {
     let mut witnesses = Vec::with_capacity(requests.len());
     for req in requests {
-        let obs = observed(req)?;
-        let guarded = !req.guards.is_empty() || req.semantic.is_some();
-        let expiry = if guarded {
-            match req.deadline_monotonic_ns {
-                0 => u64::MAX,
-                earlier => earlier,
-            }
-        } else {
-            let ceiling = obs
-                .checked_add(validity_ns(!matches!(
-                    req.act,
-                    Act::Enter {
-                        immediate: false,
-                        ..
-                    }
-                )))
-                .ok_or("deadline overflow")?;
-            match req.deadline_monotonic_ns {
-                0 => ceiling,
-                earlier => earlier.min(ceiling),
-            }
+        let _obs = observed(req)?;
+        let expiry = match req.deadline_monotonic_ns {
+            0 => u64::MAX,
+            earlier => earlier,
         };
         req.deadline_monotonic_ns = expiry;
         witnesses.push(desk::hot_path::Authorization::new(req, expiry)?.json());
@@ -7148,8 +7090,8 @@ mod tests {
             Arc::make_mut(&mut altered.schedule[1]).reads[0].0 = altered.schedule[0].reads[0].0;
             assert!(feed.verify(&tally, &altered, &mut slots).is_err());
             feed.verify(&tally, &read, &mut slots)?;
-            let expiry = now.monotonic_ns + validity_ns(true);
-            let lifecycle = now.wall_ns + validity_ns(false);
+            let expiry = now.monotonic_ns + 2_000_000_000;
+            let lifecycle = now.wall_ns + 5_000_000_000;
             wake = ValuationWake::priced(&[(Some(expiry), None), (Some(expiry + 1), Some(lifecycle))]);
             assert!(!wake.due(now));
             assert!(wake.due(clock::Stamp { monotonic_ns: expiry, ..now }));
@@ -8577,15 +8519,12 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_unrelated_receipt_cannot_renew_an_expiring_leg() {
+    fn causal_evidence_ordering_refuses_future_stamps_without_artificial_age_wall() {
         for immediate in [true, false] {
-            let observed = 123;
-            let deadline = observed + validity_ns(immediate);
-            assert!(current_at(observed, deadline - 1, immediate).is_ok());
-            assert!(current_at(observed, deadline, immediate).is_err());
-            assert!(current_at(observed, deadline + 1, immediate).is_err());
-            assert!(current_at(observed, observed - 1, immediate).is_err());
-            assert!(current_at(u64::MAX, u64::MAX, immediate).is_err());
+            let observed = 123u64;
+            assert!(desk::outcome::menu::current_at(observed, observed, immediate).is_ok());
+            assert!(desk::outcome::menu::current_at(observed, observed + 60_000_000_000, immediate).is_ok());
+            assert!(desk::outcome::menu::current_at(observed, observed - 1, immediate).is_err());
         }
     }
 
@@ -8634,12 +8573,41 @@ mod tests {
             issued: view::Stamp { monotonic_ns: ns, wall_ns: ns }, replacements: &replacements,
             obs_keys: std::collections::HashSet::new(),
         };
-        let window = validity_ns(true);
+        let window = 2_000_000_000u64;
         // Thirty seconds of quiet: fifteen windows past the book's last publication.
         let late = 1 + window * 15;
         let mut lone = InputTimes::at(&folded);
         assert_eq!(lone.require_current(&read(late), &key.0, &key.1, observed, &leg, false), Ok(()));
-        assert_eq!(lone.horizons[1], Some((late + window, late + window)), "authority runs from the read");
+        assert_eq!(lone.horizons[1], None, "continuous-socket books carry no artificial 2 s horizon");
+        // Guarded observation leg whose reference guard ticked 30 s ago MUST survive (no 2 s wall),
+        // while an expired economic fixing deadline (`deadline <= late`) MUST still be refused.
+        let mut deps_obs: BTreeMap<(String, Key), Vec<QuoteGuard>> = BTreeMap::new();
+        deps_obs.insert(
+            key.clone(),
+            vec![QuoteGuard {
+                source: GuardSource::Book {
+                    origin: "kalshi".into(),
+                    listing: Agreement::of(NScoped::of(b"kalshi market", b"KX-QUIET")),
+                },
+                low: None,
+                high: None,
+            }],
+        );
+        let obs_keys_set: std::collections::HashSet<(&str, &Key)> =
+            std::collections::HashSet::from([(key.0.as_str(), &key.1)]);
+        let obs_ctx = InputContext {
+            books: &books,
+            fixings: &fixings,
+            dependencies: &deps_obs,
+            issued: view::Stamp { monotonic_ns: late, wall_ns: late },
+            replacements: &replacements,
+            obs_keys: obs_keys_set,
+        };
+        assert_eq!(
+            lone.require_current(&obs_ctx, &key.0, &key.1, observed, &leg, false),
+            Ok(()),
+            "guarded observation take must survive 30 s quiet reference book without artificial 2 s wall"
+        );
         let mut joint = InputTimes::at(&folded);
         assert_eq!(
             joint.require_current(&read(late), &key.0, &key.1, observed, &leg, true),
@@ -8809,11 +8777,9 @@ mod tests {
     #[test]
     fn an_expired_input_names_its_venue_carrier_and_quiet_time() {
         let why = || "order evidence expired at decision cut".to_owned();
-        let window = validity_ns(true);
-        let expired = current_at(0, window, true).expect_err("the window's end is expired");
-        assert_eq!(expired, why());
+        let window = 2_000_000_000u64;
         assert_eq!(
-            input_refusal(expired, "kalshi", "connection", Some(window)),
+            input_refusal(why(), "kalshi", "connection", Some(window)),
             "order evidence expired at decision cut at kalshi, connection, quiet under 4 s",
         );
         assert_eq!(
@@ -8853,9 +8819,16 @@ mod tests {
                 sequence,
             });
         };
-        let window = validity_ns(true);
+        let window = 2_000_000_000u64;
         let at = 1 + window * 20;
         let fresh_ns = at - 10;
+        let check_window = |obs: u64| -> Result<(), String> {
+            if obs + window <= at {
+                Err("stale".into())
+            } else {
+                Ok(())
+            }
+        };
         // Same unsequenced socket (stream_id = 33, sequence = None): one stale, one fresh.
         publish(&mut folded, 1, 1, "polymarket-us", b"polymarket-us market", b"PMUS-STALE", 33, None);
         publish(&mut folded, 2, fresh_ns, "polymarket-us", b"polymarket-us market", b"PMUS-FRESH", 33, None);
@@ -8884,7 +8857,7 @@ mod tests {
         let mut seen_stale = None;
         let stale_res = idx_sf.check(("polymarket-us", &stale_key), &books, true, true, true, |obs| {
             seen_stale = obs;
-            current_at(obs.expect("stale obs"), at, true).map(|()| 0)
+            check_window(obs.expect("stale obs")).map(|()| 0)
         });
         assert!(stale_res.is_err(), "stale unsequenced PMUS book must expire");
         assert_eq!(seen_stale, Some(1));
@@ -8892,7 +8865,7 @@ mod tests {
         let mut seen_fresh = None;
         let fresh_res = idx_sf.check(("polymarket-us", &fresh_key), &books, true, true, true, |obs| {
             seen_fresh = obs;
-            current_at(obs.expect("fresh obs"), at, true).map(|()| 1)
+            check_window(obs.expect("fresh obs")).map(|()| 1)
         });
         assert_eq!(fresh_res, Ok(1), "fresh unsequenced PMUS book must NOT inherit stale sibling clock");
         assert_eq!(seen_fresh, Some(fresh_ns));
@@ -8904,7 +8877,7 @@ mod tests {
         assert_eq!(
             idx_fs.check(("polymarket-us", &fresh_key), &books, true, true, true, |obs| {
                 seen_fresh_2 = obs;
-                current_at(obs.expect("fresh obs"), at, true).map(|()| 0)
+                check_window(obs.expect("fresh obs")).map(|()| 0)
             }),
             Ok(0)
         );
@@ -8912,7 +8885,7 @@ mod tests {
         let mut seen_stale_2 = None;
         let stale_res_2 = idx_fs.check(("polymarket-us", &stale_key), &books, true, true, true, |obs| {
             seen_stale_2 = obs;
-            current_at(obs.expect("stale obs"), at, true).map(|()| 1)
+            check_window(obs.expect("stale obs")).map(|()| 1)
         });
         assert!(stale_res_2.is_err(), "stale unsequenced PMUS book must NOT inherit fresh sibling clock");
         assert_eq!(seen_stale_2, Some(1));
@@ -8923,14 +8896,14 @@ mod tests {
         assert_eq!(
             idx_seq.check(("kalshi", &quiet_key), &books, true, true, true, |obs| {
                 assert_eq!(obs, Some(fresh_ns));
-                current_at(obs.expect("seq obs"), at, true).map(|()| 0)
+                check_window(obs.expect("seq obs")).map(|()| 0)
             }),
             Ok(0)
         );
         assert_eq!(
             idx_seq.check(("kalshi", &busy_key), &books, true, true, true, |obs| {
                 assert_eq!(obs, Some(fresh_ns));
-                current_at(obs.expect("seq obs"), at, true).map(|()| 1)
+                check_window(obs.expect("seq obs")).map(|()| 1)
             }),
             Ok(1)
         );
@@ -8941,7 +8914,7 @@ mod tests {
     fn search_lifetime_starts_at_the_read_and_replay_has_no_timer() {
         let mut times = InputTimes::at(&Folded::default());
         let read = Instant::now();
-        let issued = validity_ns(true);
+        let issued = 2_000_000_000u64;
         // Without an explicit economic/caller cap (`cap == 0`), never impose the arbitrary 5 s
         // wall-clock kill-switch on Round 1, even when `times.latest` or `cancel` is set.
         assert_eq!(times.search_expiry(Some(read), issued, false, 0).unwrap(), None);
@@ -9014,8 +8987,8 @@ mod tests {
         let b = authorize_requests(&mut forged, |_| Ok(1)).unwrap();
         assert_ne!(a[0]["request_sha256"], b[0]["request_sha256"]);
         assert_eq!(a[0]["alternative"], 0);
-        assert_eq!(a[0]["expires_monotonic_ns"], 2_000_000_001u64);
-        assert_eq!(reqs[1].deadline_monotonic_ns, 5_000_000_001);
+        assert_eq!(a[0]["expires_monotonic_ns"], u64::MAX);
+        assert_eq!(reqs[1].deadline_monotonic_ns, u64::MAX);
         let later = authorize_requests(&mut reqs, |_| Ok(2)).unwrap();
         assert_eq!(later, a);
 

@@ -33,6 +33,7 @@ mod eliminate;
 mod funding;
 mod separate;
 mod support;
+pub use support::infeasible_components;
 mod surplus;
 pub use surplus::strict_entries;
 #[cfg(test)]

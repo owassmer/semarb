@@ -817,6 +817,56 @@ pub(super) fn feasible(d: &FactoredDomain) -> Result<Support> {
     solve(d)?.ok_or_else(|| invalid("no joint law satisfies the credal rows"))
 }
 
+/// Identify every connected credal component `(scopes, rows)` of `d` that admits no joint
+/// probability distribution (`phase_one == None`), enabling Meta-Law #3 local fail-closed
+/// isolation without halting unrelated healthy components.
+pub fn infeasible_components(d: &FactoredDomain) -> Result<Vec<(Vec<usize>, Vec<usize>)>> {
+    let contact = direction::contact(d);
+    let zero = vec![Q::zero(); d.columns];
+    let activity = evaluate(d, &zero, &contact)?.2;
+    let groups = components(d, None);
+    let mut previous = KeyedCache::take(FEASIBLE.get_or_init(Default::default));
+    let mut batch = previous.batch();
+    let mut bad = Vec::new();
+    for group in groups {
+        check_deadline()?;
+        if group.rows.iter().all(|&r| !q_lt(&activity[r], &d.bounds[r])) {
+            continue;
+        }
+        if group.scopes.is_empty() {
+            bad.push((group.scopes, group.rows));
+            continue;
+        }
+        let mut local = group.domain(d);
+        for scope in &mut local.scopes {
+            for leg in &mut scope.legs {
+                leg.cash.fill(Q::zero());
+            }
+        }
+        let fp = feasible_key(&local);
+        let support = if let Some(saved) = previous.get(fp).filter(|old| old.model == local) {
+            batch.touch(fp);
+            saved.support.clone()
+        } else {
+            let support = phase_one(&local)?;
+            batch.insert(
+                fp,
+                FeasibleEntry {
+                    model: local,
+                    support: support.clone(),
+                },
+            );
+            support
+        };
+        if support.is_none() {
+            bad.push((group.scopes, group.rows));
+        }
+    }
+    drop(batch);
+    previous.finish();
+    Ok(bad)
+}
+
 fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
     let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
     let began = std::time::Instant::now();

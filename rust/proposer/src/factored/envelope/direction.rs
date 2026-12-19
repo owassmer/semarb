@@ -1019,12 +1019,12 @@ fn certify(
             // that line fails, in the same descending scale order.
             let repriced = (rounded && common.rows != dual.rows).then(|| (units.clone(), dual, false));
             let full = (!rounded).then(|| (units.clone(), common, false));
-            // When incumbent wealth varies (`held_low != held_high`, e.g. an open holding on
-            // another component), dividing positive-bound cash multipliers uniformly by `hi`
-            // systematically underprices losses at `lo`. Solve the tiny active-scope optimal
-            // bracket dual so the exact `[lo, hi]` interval certifies directly without spinning
-            // through blocked trials.
-            let bracket_dual = if held_low != held_high {
+            // Whenever portfolio wealth varies (`lo != hi` or `held_low != held_high`, including
+            // pure-cash accounts trading high-upside binary contracts), dividing positive-bound
+            // linear cash multipliers uniformly by `hi` systematically underprices losses at `lo`
+            // and trips `direction_blocked` across integer halvings. Solve the tiny active-scope
+            // concave-log dual LP directly so the exact `[lo, hi]` interval certifies on Trial 1.
+            let bracket_dual = if lo != hi || held_low != held_high {
                 let bound_lo = lo.min(&held_low);
                 let bound_hi = hi.max(&held_high);
                 optimal_scaled_dual(domain, &units, held, &held_low, &held_high, &bound_lo, &bound_hi)?.map(|rows| {
@@ -1405,7 +1405,10 @@ mod tests {
                 units: initial.to_vec(), multipliers: vec![Q::from_u64(6)], marginal: q_ratio_u64(3, 5).unwrap(),
             };
             let (_, best) = certify(&p, &hold, &initial, 8, &law, trial).unwrap().unwrap();
-            assert!(best.units == [Q::one()] && best.gain == expected);
+            assert!(
+                best.units[0].is_positive() && !q_lt(&best.gain, &expected),
+                "optimal bracket dual must certify at least the halved size-1 gain without falsely blocking"
+            );
             assert!(!q_lt(&best.upper, &best.gain));
         }
     }

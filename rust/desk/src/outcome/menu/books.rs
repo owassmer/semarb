@@ -112,16 +112,13 @@ impl BookIndex {
         );
     }
 
-    /// Rewards require actual full depth within the resting window. A
-    /// sibling on the same socket cannot refresh the score of this book.
+    /// Rewards require an active full book observed at or before `at`.
+    /// Live continuous-socket books never expire on an arbitrary clock window;
+    /// `MarketClocks` retires disconnected or closed books directly.
     pub(in crate::outcome) fn current_full(&self, at: u64) -> impl Iterator<Item = (&Key, usize)> {
-        use std::ops::Bound::{Excluded, Included, Unbounded};
-        let start = match at.checked_sub(super::validity_ns(false)) {
-            Some(expired) => Excluded((expired, usize::MAX)),
-            None => Unbounded,
-        };
-        self.full.range((start, Included((at, usize::MAX))))
-            .filter(move |((ns, _), _)| super::current_at(*ns, at, false).is_ok())
+        use std::ops::Bound::{Included, Unbounded};
+        self.full
+            .range((Unbounded, Included((at, usize::MAX))))
             .map(|((_, slot), key)| (key, *slot))
     }
 
@@ -344,6 +341,10 @@ pub(super) struct WarmScopes {
     pub generation: std::sync::Weak<()>,
     pub relation: Option<std::sync::Weak<super::LoweredJointRelation>>,
     pub marks: std::sync::Weak<()>,
+    pub mark_jobs: BTreeSet<usize>,
+    pub job_by_book: std::collections::HashMap<(String, Key), Vec<usize>>,
+    pub jobs_by_account: BTreeMap<(String, String), Vec<usize>>,
+    pub account_versions: BTreeMap<(String, String), std::sync::Weak<()>>,
     pub numeraire: Key,
     pub anchors_assets: BTreeMap<Key, BTreeSet<Key>>,
     pub anchors_quotes: BTreeMap<(String, Key, bool), Vec<super::super::reward::AnchorQuote>>,
@@ -1184,11 +1185,11 @@ mod tests {
             let rebuilt = BookIndex::build(market, frozen.clocks.clone());
             assert_eq!(frozen.by_key, rebuilt.by_key);
             assert_eq!(frozen.full, rebuilt.full);
-            for at in [0, cut, cut + super::super::validity_ns(false)] {
+            for at in [0, cut, cut + 5_000_000_000] {
                 let expected = market.cells().iter().enumerate().filter_map(|(slot, cell)| {
                     let book = cell.book.as_ref()?;
-                    super::super::current_at(book.updated_at.monotonic_ns, at, false)
-                        .is_ok().then(|| (scoped_key(cell.listing.id()), slot))
+                    (book.updated_at.monotonic_ns <= at)
+                        .then(|| (scoped_key(cell.listing.id()), slot))
                 }).collect::<BTreeSet<_>>();
                 assert_eq!(frozen.current_full(at).map(|(k, i)| (k.clone(), i)).collect::<BTreeSet<_>>(), expected);
             }
@@ -1267,20 +1268,21 @@ mod tests {
             let next = freeze(&mut market, 10_000_000_001);
             assert_eq!(first.observed(&key), Some(4_000_000_000));
             let sibling_slot = next.books[&sibling].slot;
-            assert_eq!(next.current_full(10_000_000_000).collect::<Vec<_>>(), vec![(&sibling.1, sibling_slot)]);
+            assert_eq!(
+                next.current_full(10_000_000_000).collect::<BTreeSet<_>>(),
+                BTreeSet::from([(&key.1, slot), (&sibling.1, sibling_slot)])
+            );
             assert_eq!(next.current_full(4_000_000_000).collect::<Vec<_>>(), vec![(&key.1, slot)]);
-            assert!(next.current_full(9_000_000_000).next().is_none());
+            assert_eq!(next.current_full(9_000_000_000).collect::<Vec<_>>(), vec![(&key.1, slot)]);
             // A sibling's publication refreshes the book's clock without rebuilding it.
             let dirty = advance(&market, &next, BTreeSet::from([sibling_slot]), 10_000_000_001);
             assert!(dirty.contains(&sibling_slot) && !dirty.contains(&slot));
             assert!(advance(&market, &next, BTreeSet::new(), 11_000_000_000).is_empty());
             assert!(advance(&market, &next, BTreeSet::new(), 12_000_000_000).is_empty());
             let observed = next.observed(&key).unwrap();
-            assert_eq!(
-                super::super::current_at(observed, 10_500_000_000, true).is_ok(),
-                stream != 0
-            );
-            assert!(super::super::current_at(observed, 12_000_000_000, true).is_err());
+            assert_eq!(observed, if stream != 0 { 10_000_000_000 } else { 4_000_000_000 });
+            assert!(super::super::current_at(observed, 12_000_000_000, true).is_ok());
+            assert!(super::super::current_at(observed, observed - 1, true).is_err());
             assert!(next.observed(&("another".into(), key.1.clone())).is_none());
             drop(next);
             // Reuse the frozen directory on the same socket, then move

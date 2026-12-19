@@ -2,7 +2,7 @@
 //! Replay restores only the physical cell address from the WAL. The price,
 //! epoch, source, clock and dependency order come from the replayed market.
 use super::{
-    reaction, requests_with_sleeves, validity_ns, BankrollState, Column, Fixings, InputTimes, Key,
+    reaction, requests_with_sleeves, BankrollState, Column, Fixings, InputTimes, Key,
     Made, Priced, QuoteGuard, Scoped, Sleeve, SleeveLedger, SleeveOrderRecord, Q,
 };
 use desk::hot_path::market::{Bindings, Dependency, Input, Publication, Source};
@@ -194,11 +194,8 @@ impl Pricing<'_> {
                 && !branch.is_some_and(|law| {
                     let at = self.issued.monotonic_ns;
                     law.claims.contains(&(key.0, key.1))
-                        && self
-                            .times
-                            .oldest(at, &law.guards, at)
-                            .and_then(|first| desk::outcome::menu::current_at(first, at, immediate))
-                            .is_ok()
+                        && law.valid_until_ns > at
+                        && self.times.oldest(at, &law.guards, at).is_ok()
                 })
         })
     }
@@ -350,22 +347,11 @@ impl Pricing<'_> {
         let at = self.issued.monotonic_ns;
         let aged_flags = InputTimes::aged_flags(&orders);
         for order in &orders {
-            let immediate = !matches!(
-                order.act,
-                Act::Enter {
-                    immediate: false,
-                    ..
-                }
-            );
             let aged = aged_flags
                 .get(&order.client_order_id)
                 .copied()
                 .is_some_and(|v| v);
-            if let Err(reason) = self
-                .times
-                .observed_with_age(order, at, aged)
-                .and_then(|ns| desk::outcome::menu::current_at(ns, at, immediate))
-            {
+            if let Err(reason) = self.times.observed_with_age(order, at, aged) {
                 return Ok(Err(reason));
             }
         }
@@ -1664,30 +1650,10 @@ fn dependencies(
         if decision.cut != clocks.cut {
             return Err("entry references a different market clock cut".into());
         }
-        let base_age = validity_ns(!matches!(
-            request.act,
-            Act::Enter {
-                immediate: false,
-                ..
-            }
-        ));
-        let guarded = !request.guards.is_empty() || request.semantic.is_some();
-        let age = if guarded && request.deadline_monotonic_ns == u64::MAX {
-            u64::MAX
-        } else if guarded {
-            match observed {
-                Some(obs)
-                    if obs
-                        .checked_add(base_age)
-                        .is_some_and(|lim| request.deadline_monotonic_ns > lim) =>
-                {
-                    request.deadline_monotonic_ns - obs
-                }
-                _ => base_age,
-            }
-        } else {
-            base_age
-        };
+        // No artificial relative `max_age_ns` clock wall on dependencies: `QuoteGuard`,
+        // `SemanticGuard` + SHM `SemGen`, and source-epoch liveness enforce live validity, while
+        // `request.deadline_monotonic_ns` enforces any real absolute economic deadline directly.
+        let age = u64::MAX;
         let is_probe = request.contingent.is_none()
             && contingent_parents.contains(request.client_order_id.as_str());
         let mut require = |source: &GuardSource, unaged_probe: bool| -> Result<(), String> {

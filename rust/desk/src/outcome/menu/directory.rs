@@ -4,7 +4,7 @@
 //! next valuation. Ledger time boundaries and monotonic evidence deadlines
 //! are independent.
 use super::{
-    validity_ns, Arc, BTreeMap, BTreeSet, BookIndex, Key, LiveBook, Stamp,
+    Arc, BTreeMap, BTreeSet, BookIndex, Key, LiveBook, Stamp,
 };
 
 type Name = (String, Key);
@@ -284,18 +284,9 @@ impl Directory {
                 continue;
             };
             let observed = index.observed(&name(first)).expect("selected book clock");
-            let next = [
-                Some(observed),
-                observed.checked_add(validity_ns(true)),
-                observed.checked_add(validity_ns(false)),
-            ]
-            .into_iter()
-            .flatten()
-            .filter(|&ns| ns > at.monotonic_ns)
-            .min();
-            if let Some(ns) = next {
-                group.next = Some(ns);
-                self.deadlines.insert((ns, clock));
+            if observed > at.monotonic_ns {
+                group.next = Some(observed);
+                self.deadlines.insert((observed, clock));
             }
         }
         dirty

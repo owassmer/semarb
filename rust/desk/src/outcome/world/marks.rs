@@ -488,7 +488,7 @@ fn recorded_exchange_bid_tracks_wallet_arrival_and_retirement() {
     // Continuous-socket books remain valid past the retired 2 s window until retired,
     // closed, or superseded by a governing term boundary (never artificially expiring quiet books).
     let quiet_later = Stamp {
-        monotonic_ns: stamp.monotonic_ns + menu::validity_ns(true) * 10,
+        monotonic_ns: stamp.monotonic_ns + 20_000_000_000,
         ..stamp
     };
     assert!(check(view, quiet_later).0 == Some(original.price.clone()));

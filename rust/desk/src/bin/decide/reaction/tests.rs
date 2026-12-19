@@ -124,7 +124,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         epoch: 0,
         in_maintenance: false,
     };
-    let quiet = crate::validity_ns(false);
+    let quiet = 5_000_000_000u64;
     let stamp = Stamp {
         wall_ns: frame["payload"]["sending_ts_ms"].as_u64().unwrap() * 1_000_000,
         monotonic_ns: start - quiet,
@@ -287,7 +287,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     let mut handle = Handle::start(&dir, &ring, start).unwrap();
     let mut snapshot = handle.snapshot(&ring).unwrap();
     let version = Sha256::digest(recorded).into();
-    let age = crate::validity_ns(!passive);
+    let age = if passive { 5_000_000_000u64 } else { 2_000_000_000u64 };
     assert!(stamp.monotonic_ns + age <= start);
     // The market writer has already published receipt 2 while the ledger
     // decision covers [0, 2). Both source clocks must survive exercise.
@@ -786,7 +786,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     assert_eq!(exercise.reads[0].cell_sequence, 6);
     assert_eq!(exercise.reads[1].cell_sequence, if sweep { 6 } else { 2 });
     assert!(exercise.reads[1].source == depth);
-    assert_eq!(exercise.reads[1].max_age_ns, age + quiet);
+    assert_eq!(exercise.reads[1].max_age_ns, u64::MAX);
     if !sweep {
         assert_eq!(exercise.reads[1].stamp.monotonic_ns, stamp.monotonic_ns);
     }

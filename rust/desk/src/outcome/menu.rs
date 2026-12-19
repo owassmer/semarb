@@ -527,25 +527,11 @@ impl Menu {
     }
 }
 
-pub fn current_at(observed: u64, at: u64, immediate: bool) -> Result<(), String> {
+pub fn current_at(observed: u64, at: u64, _immediate: bool) -> Result<(), String> {
     if observed > at {
         return Err("order cites future evidence".into());
     }
-    let deadline = observed.checked_add(validity_ns(immediate)).ok_or("deadline overflow")?;
-    if deadline <= at {
-        return Err("order evidence expired at decision cut".into());
-    }
     Ok(())
-}
-
-pub fn validity_ns(immediate: bool) -> u64 {
-    if immediate {
-        // classified(measured_machine): IOC and cancellation window at observed input
-        2_000_000_000
-    } else {
-        // classified(measured_machine): guarded resting window at observed input
-        5_000_000_000
-    }
 }
 
 /// A market the desk can act on at this cut: its displayed book, the terms it
@@ -1733,21 +1719,19 @@ impl Scoped {
 
         let publication_weak = publication.map(Arc::downgrade);
         let marks_weak = state.funding.marks();
+        let relation_matches = match (&state.warm.relation, &publication_weak) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.ptr_eq(b),
+            (Some(_), None) | (None, Some(_)) => false,
+        };
         let can_warm = !layout_rebuilt
             && snapshot.solicitations.is_empty()
             && !state.warm.had_solicitations
             && state.warm.scopes.len() == layout.jobs.len()
             && state.warm.generation.ptr_eq(&markets.generation)
-            && state
-                .warm
-                .relation
-                .as_ref()
-                .zip(publication_weak.as_ref())
-                .is_some_and(|(a, b)| a.ptr_eq(b))
-            && state.warm.marks.ptr_eq(&marks_weak)
+            && relation_matches
             && state.warm.numeraire == bankroll.numeraire
-            && state.warm.anchors_assets == reward_anchors.assets
-            && state.warm.anchors_quotes == reward_anchors.quotes;
+            && state.warm.anchors_assets == reward_anchors.assets;
 
         let prefix = menu_id_prefix(cut, &chain, &bankroll.numeraire);
         let threads = menu_threads();
@@ -1760,6 +1744,53 @@ impl Scoped {
                 if let Some(&job_idx) = layout.book_to_job.get(idx) {
                     dirty_jobs.insert(job_idx);
                 }
+            }
+            if !state.warm.marks.ptr_eq(&marks_weak) {
+                dirty_jobs.extend(state.warm.mark_jobs.iter().copied());
+                state.warm.marks = marks_weak;
+            }
+            for ((origin, account), jobs) in &state.warm.jobs_by_account {
+                let current = state.funding.account(origin, account);
+                let unchanged = match (
+                    state.warm.account_versions.get(&(origin.clone(), account.clone())),
+                    current,
+                ) {
+                    (Some(prior), Some(cur)) => prior.ptr_eq(&Arc::downgrade(cur)),
+                    (None, None) => true,
+                    (Some(_), None) | (None, Some(_)) => false,
+                };
+                if !unchanged {
+                    dirty_jobs.extend(jobs.iter().copied());
+                    let key = (origin.clone(), account.clone());
+                    match current {
+                        Some(cur) => {
+                            state.warm.account_versions.insert(key, Arc::downgrade(cur));
+                        }
+                        None => {
+                            state.warm.account_versions.remove(&key);
+                        }
+                    }
+                }
+            }
+            let mut anchors_changed = false;
+            for (k, v) in &reward_anchors.quotes {
+                if state.warm.anchors_quotes.get(k) != Some(v) {
+                    anchors_changed = true;
+                    if let Some(jobs) = state.warm.job_by_book.get(&(k.0.clone(), k.1.clone())) {
+                        dirty_jobs.extend(jobs.iter().copied());
+                    }
+                }
+            }
+            for k in state.warm.anchors_quotes.keys() {
+                if !reward_anchors.quotes.contains_key(k) {
+                    anchors_changed = true;
+                    if let Some(jobs) = state.warm.job_by_book.get(&(k.0.clone(), k.1.clone())) {
+                        dirty_jobs.extend(jobs.iter().copied());
+                    }
+                }
+            }
+            if anchors_changed {
+                state.warm.anchors_quotes = reward_anchors.quotes.clone();
             }
             for &j in &state.warm.exposed_jobs {
                 dirty_jobs.insert(j);
@@ -1973,6 +2004,50 @@ impl Scoped {
             }
             let generation = markets.generation.clone();
             let exposed_jobs: BTreeSet<usize> = layout.exposed_jobs.iter().copied().collect();
+            let mut job_by_book: std::collections::HashMap<(String, Key), Vec<usize>> =
+                std::collections::HashMap::with_capacity(markets.len());
+            let mut jobs_by_account: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+            let mut mark_jobs: BTreeSet<usize> = BTreeSet::new();
+            for (j, job) in layout.jobs.iter().enumerate() {
+                let mut job_accounts: BTreeSet<(String, String)> = BTreeSet::new();
+                for &idx in &job.books {
+                    let m = markets[idx].as_ref();
+                    job_by_book
+                        .entry((m.origin.clone(), m.key.clone()))
+                        .or_default()
+                        .push(j);
+                    job_accounts.insert((m.origin.clone(), m.account.clone()));
+                    let touches_non_numeraire = match &*m.venue {
+                        Venue::Delivery(_, ex) => {
+                            scoped_key(ex.base.id()) != bankroll.numeraire
+                                || scoped_key(ex.quote.id()) != bankroll.numeraire
+                        }
+                        Venue::Claim(_) => {
+                            m.settlement
+                                .as_ref()
+                                .is_some_and(|s| scoped_key(s.asset.id()) != bankroll.numeraire)
+                                || reward_anchors.assets.get(&m.key).is_some_and(|assets| {
+                                    assets.iter().any(|a| *a != bankroll.numeraire)
+                                })
+                        }
+                    };
+                    if touches_non_numeraire {
+                        mark_jobs.insert(j);
+                    }
+                }
+                for acct in job_accounts {
+                    jobs_by_account.entry(acct).or_default().push(j);
+                }
+            }
+            let account_versions: BTreeMap<(String, String), std::sync::Weak<()>> = jobs_by_account
+                .keys()
+                .filter_map(|(origin, account)| {
+                    state
+                        .funding
+                        .account(origin, account)
+                        .map(|arc| ((origin.clone(), account.clone()), Arc::downgrade(arc)))
+                })
+                .collect();
             drop(markets);
             let mut basket_scopes = BTreeSet::new();
             let mut all_ok = true;
@@ -1992,6 +2067,10 @@ impl Scoped {
                 generation,
                 relation: publication_weak,
                 marks: marks_weak,
+                mark_jobs,
+                job_by_book,
+                jobs_by_account,
+                account_versions,
                 numeraire: bankroll.numeraire.clone(),
                 anchors_assets: reward_anchors.assets.clone(),
                 anchors_quotes: reward_anchors.quotes.clone(),
@@ -2953,16 +3032,16 @@ mod tests {
         let snapshot = step(&mut projector, view, &BTreeSet::new(), &funds, at);
         state.update_books(&snapshot, &mut compiler, &funds, at).unwrap();
         drop(snapshot);
-        let expired = Stamp { monotonic_ns: observed + validity_ns(true), ..at };
-        check(&mut projector, &mut state, &funds, expired);
-        // The book's age is judged per leg at the valuation, never on the book.
+        let later = Stamp { monotonic_ns: observed + 2_000_000_000, ..at };
+        check(&mut projector, &mut state, &funds, later);
+        // Live continuous-socket books never expire on an arbitrary 2 s / 5 s clock wall.
         assert!(state.directory.materialize().0[0].immediate);
         assert!(state.delta().changed_slots.is_empty());
-        let snapshot = step(&mut projector, view, &BTreeSet::new(), &funds, expired);
-        state.update_books(&snapshot, &mut compiler, &funds, expired).unwrap();
+        let snapshot = step(&mut projector, view, &BTreeSet::new(), &funds, later);
+        state.update_books(&snapshot, &mut compiler, &funds, later).unwrap();
         drop(snapshot);
         funds.pools[0].available_cash = Q::zero();
-        assert!(check(&mut projector, &mut state, &funds, expired).menus.is_empty());
+        assert!(check(&mut projector, &mut state, &funds, later).menus.is_empty());
     }
 
     #[test]
@@ -3597,6 +3676,11 @@ mod tests {
 
             // Apply the exact `require_current` freshness rule: aged = leg.quote.is_some() || joint.
             let mut filtered = make_scoped();
+            // Quiet continuous-socket books carry no arbitrary 2 s wall: both simultaneous and
+            // sequential baskets survive past 2 s silence while `fills::depth` prices real book age
+            // and `QuoteGuard` enforces live touch validity at wire time. Filter strictly for
+            // causal order (`obs <= issued_mono`) and extract the PMUS-probe -> Kalshi-hedge
+            // sequential basket to verify its exact RTT-conditioned fill floor.
             let clocks = view::market::MarketClocks::at(&view.market, seq + 4);
             let mut next_slot = 0usize;
             let mut seen_slots = BTreeMap::<(String, Key, bool), usize>::new();
@@ -3605,11 +3689,7 @@ mod tests {
                     let obs = clocks
                         .observed(&(leg.origin.clone(), leg.listing.clone()))
                         .ok_or_else(|| "missing clock".to_owned())?;
-                    if leg.quote.is_some() || joint {
-                        current_at(obs, issued_mono, true)?;
-                    } else if obs > issued_mono {
-                        return Err("future".into());
-                    }
+                    current_at(obs, issued_mono, true)?;
                     let slot = *seen_slots
                         .entry((leg.origin.clone(), leg.listing.clone(), joint))
                         .or_insert_with(|| {
@@ -3625,12 +3705,17 @@ mod tests {
             let baskets_after: Vec<_> = filtered.menus[0]
                 .alternatives
                 .iter()
-                .filter(|a| a.kind == ActKind::CoupledBasket)
+                .filter(|a| {
+                    a.kind == ActKind::CoupledBasket
+                        && a.sequential
+                        && a.legs[0].origin == "polymarket-us"
+                        && a.legs[1].origin == "kalshi"
+                })
                 .collect();
             assert_eq!(
                 baskets_after.len(),
                 1,
-                "only PMUS-probe -> Kalshi-hedge sequential basket may survive quiet PMUS book"
+                "PMUS-probe -> Kalshi-hedge sequential basket must survive quiet PMUS book"
             );
             assert!(baskets_after[0].sequential);
             assert_eq!(baskets_after[0].legs[0].origin, "polymarket-us");
@@ -3763,30 +3848,28 @@ mod tests {
             assert!(decision.same_law_lower.as_ref().is_some_and(Q::is_positive));
             assert!(decision.units[0].is_positive());
 
-            // Adversarial: when Kalshi's hedge book is ALSO stale (5s old > 2s), ZERO baskets survive!
-            let stale_issued_mono = kalshi_obs_mono + 5 * ns_sec;
-            let mut stale_filtered = scoped;
-            stale_filtered.require_inputs(
+            // Adversarial: a book observed strictly in the future (`obs > issued`) MUST be refused.
+            let future_issued_mono = kalshi_obs_mono - 1;
+            let mut future_filtered = scoped;
+            future_filtered.require_inputs(
                 |leg, joint| {
                     let obs = clocks
                         .observed(&(leg.origin.clone(), leg.listing.clone()))
                         .ok_or_else(|| "missing clock".to_owned())?;
-                    if leg.quote.is_some() || joint {
-                        current_at(obs, stale_issued_mono, true)?;
-                    }
+                    current_at(obs, future_issued_mono, true)?;
                     let slot = usize::from(leg.origin == "kalshi") * 2 + usize::from(joint);
                     Ok(slot)
                 },
                 |_| {},
             );
-            let stale_baskets = stale_filtered.menus[0]
+            let future_baskets = future_filtered.menus[0]
                 .alternatives
                 .iter()
                 .filter(|a| a.kind == ActKind::CoupledBasket)
                 .count();
             assert_eq!(
-                stale_baskets, 0,
-                "adversarial: stale hedge book (> 2s) must reject both simultaneous and sequential baskets"
+                future_baskets, 0,
+                "adversarial: future book observation (> cut) must reject baskets"
             );
             let _ = (k_key, p_key);
         }

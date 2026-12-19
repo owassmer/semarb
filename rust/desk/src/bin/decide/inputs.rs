@@ -74,7 +74,6 @@ pub(super) struct Index {
     revision: u64,
     issued_ns: u64,
     next_slot: usize,
-    seen_alone_modes: [bool; 2],
     socket_ids: HashMap<(String, Socket), usize>,
     socket_obs: Vec<Option<Option<u64>>>,
     pub(super) changed: usize,
@@ -135,7 +134,6 @@ impl Index {
         self.revision = delta.revision;
         self.issued_ns = issued_ns;
         self.next_slot = 0;
-        self.seen_alone_modes = [false; 2];
         self.reads = 0;
         self.visited = 0;
         self.checked = 0;
@@ -146,10 +144,6 @@ impl Index {
         let slot = self.next_slot;
         self.next_slot += 1;
         slot
-    }
-
-    pub(super) fn seen_alone(&self, immediate: bool) -> bool {
-        self.seen_alone_modes[usize::from(immediate)]
     }
 
     pub(super) fn finish(&mut self, touches: &Touches) {
@@ -297,7 +291,6 @@ impl Index {
                         if let Some(cached) = row.alone_cached.get(immediate, bid) {
                             let out = match cached {
                                 Ok(()) => {
-                                    self.seen_alone_modes[usize::from(immediate)] = true;
                                     let s = self.next_slot;
                                     self.next_slot += 1;
                                     Ok(s)
@@ -329,7 +322,6 @@ impl Index {
                 } else if let Some(cached) = row.alone_cached.get(immediate, bid) {
                     let out = match cached {
                         Ok(()) => {
-                            self.seen_alone_modes[usize::from(immediate)] = true;
                             let s = self.next_slot;
                             self.next_slot += 1;
                             Ok(s)
