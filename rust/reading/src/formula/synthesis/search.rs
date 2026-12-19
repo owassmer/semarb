@@ -3,18 +3,25 @@
 //! affine spans by divided differences, then solve for every coefficient
 //! in the declaration. No fitted ordinate becomes a literal.
 use super::*;
-type Ground = BTreeMap<Num, BTreeSet<Term>>;
+type Ground = BTreeMap<Num, Term>;
 type Rows = Vec<usize>;
 fn insert(m: &mut Ground, v: Q, term: Term) {
-    let set = m.entry(Num(v)).or_default();
-    if let Some(best) = set.first() {
-        match term.nodes().cmp(&best.nodes()) {
-            Ordering::Less => set.clear(),
-            Ordering::Greater => return,
-            Ordering::Equal => (),
+    let key = Num(v);
+    match m.get_mut(&key) {
+        Some(best) => {
+            let better = match term.nodes().cmp(&best.nodes()) {
+                Ordering::Less => true,
+                Ordering::Greater => false,
+                Ordering::Equal => term < *best,
+            };
+            if better {
+                *best = term;
+            }
+        }
+        None => {
+            m.insert(key, term);
         }
     }
-    set.insert(term);
 }
 fn scalars(source: &Source) -> (Ground, Ground) {
     let mut numbers = Ground::new();
@@ -31,47 +38,39 @@ fn scalars(source: &Source) -> (Ground, Ground) {
     let one = Term::atom("one");
     insert(&mut factors, Q::one(), one.clone());
     insert(&mut factors, Q::zero(), Term::atom("zero"));
-    for (n, ts) in &numbers {
-        for t in ts {
-            let neg = Term::unary("neg", t);
-            insert(&mut factors, n.0.neg(), neg.clone());
-            insert(
-                &mut factors,
-                Q::one().sub(&n.0),
-                Term::binary("add", &one, &neg),
-            );
-            insert(
-                &mut factors,
-                n.0.sub(&Q::one()),
-                Term::binary("add", t, &Term::unary("neg", &one)),
-            );
-            insert(
-                &mut factors,
-                Q::one().add(&n.0),
-                Term::binary("add", &one, t),
-            );
-        }
+    for (n, t) in &numbers {
+        let neg = Term::unary("neg", t);
+        insert(&mut factors, n.0.neg(), neg.clone());
+        insert(
+            &mut factors,
+            Q::one().sub(&n.0),
+            Term::binary("add", &one, &neg),
+        );
+        insert(
+            &mut factors,
+            n.0.sub(&Q::one()),
+            Term::binary("add", t, &Term::unary("neg", &one)),
+        );
+        insert(
+            &mut factors,
+            Q::one().add(&n.0),
+            Term::binary("add", &one, t),
+        );
     }
     let mut values = factors.clone();
-    for (a, ats) in &amounts {
-        for t in ats {
-            insert(&mut values, a.0.clone(), t.clone());
-            insert(&mut values, a.0.neg(), Term::unary("neg", t));
-            for (b, bts) in &factors {
-                for u in bts {
-                    insert(&mut values, a.0.mul(&b.0), Term::binary("mul", t, u));
-                }
-            }
-            for (b, bts) in &amounts {
-                for u in bts {
-                    insert(&mut values, a.0.add(&b.0), Term::binary("add", t, u));
-                    insert(
-                        &mut values,
-                        a.0.sub(&b.0),
-                        Term::binary("add", t, &Term::unary("neg", u)),
-                    );
-                }
-            }
+    for (a, t) in &amounts {
+        insert(&mut values, a.0.clone(), t.clone());
+        insert(&mut values, a.0.neg(), Term::unary("neg", t));
+        for (b, u) in &factors {
+            insert(&mut values, a.0.mul(&b.0), Term::binary("mul", t, u));
+        }
+        for (b, u) in &amounts {
+            insert(&mut values, a.0.add(&b.0), Term::binary("add", t, u));
+            insert(
+                &mut values,
+                a.0.sub(&b.0),
+                Term::binary("add", t, &Term::unary("neg", u)),
+            );
         }
     }
     (factors, values)
@@ -119,7 +118,7 @@ impl Search<'_> {
     fn through(&self, best: &mut Best, axis: &str, x: &Q, y: &Q, known: &Q) -> Result<(), String> {
         for (base, b) in self.origins {
             let delta = y.sub(base);
-            for (pivot, ts) in self.guards {
+            for (pivot, t) in self.guards {
                 let distance = x.sub(&pivot.0);
                 if distance.is_zero() {
                     continue;
@@ -128,27 +127,23 @@ impl Search<'_> {
                 if slope.is_zero() || *known != slope {
                     continue;
                 }
-                let Some(scales) = self.values.get(&Num(slope.clone())) else {
+                let Some(s) = self.values.get(&Num(slope.clone())) else {
                     continue;
                 };
-                for t in ts {
-                    for s in scales {
-                        let input = Term::input(axis);
-                        let arg = if pivot.0.is_zero() {
-                            input
-                        } else if t.0 == "neg" {
-                            Term::binary("add", &input, &t.1[0])
-                        } else {
-                            Term::binary("add", &input, &Term::unary("neg", t))
-                        };
-                        let change = if slope == Q::one() {
-                            arg
-                        } else {
-                            Term::binary("mul", s, &arg)
-                        };
-                        best.add(1, Term::binary("add", b, &change));
-                    }
-                }
+                let input = Term::input(axis);
+                let arg = if pivot.0.is_zero() {
+                    input
+                } else if t.0 == "neg" {
+                    Term::binary("add", &input, &t.1[0])
+                } else {
+                    Term::binary("add", &input, &Term::unary("neg", t))
+                };
+                let change = if slope == Q::one() {
+                    arg
+                } else {
+                    Term::binary("mul", s, &arg)
+                };
+                best.add(1, Term::binary("add", b, &change));
             }
         }
         Ok(())
@@ -158,10 +153,8 @@ impl Search<'_> {
         let i = rows[0];
         let y = self.value(i);
         if rows.iter().all(|&j| self.value(j) == y) {
-            if let Some(ts) = self.values.get(&Num(y.clone())) {
-                for t in ts {
-                    best.add(1, t.clone())
-                }
+            if let Some(t) = self.values.get(&Num(y.clone())) {
+                best.add(1, t.clone());
             }
             // A singleton determines a constant only. It cannot identify
             // a slope: allowing arbitrary pivots through it interpolates
@@ -175,7 +168,7 @@ impl Search<'_> {
             };
             let slope = ratio(&self.value(j).sub(y), &x(j).sub(x(i)))?;
             let intercept = y.sub(&slope.mul(x(i)));
-            let Some(ss) = self.values.get(&Num(slope.clone())) else {
+            let Some(s) = self.values.get(&Num(slope.clone())) else {
                 continue;
             };
             if !rows
@@ -184,30 +177,26 @@ impl Search<'_> {
             {
                 continue;
             }
-            let Some(bs) = self.values.get(&Num(intercept.clone())) else {
+            let Some(b) = self.values.get(&Num(intercept.clone())) else {
                 // Choose a witness away from any particular pivot.
                 self.through(&mut best, axis, x(i), y, &slope)?;
                 self.through(&mut best, axis, x(j), self.value(j), &slope)?;
                 continue;
             };
-            for s in ss {
-                for b in bs {
-                    let input = Term::input(axis);
-                    let v = if slope == Q::one() {
-                        input
-                    } else {
-                        Term::binary("mul", s, &input)
-                    };
-                    best.add(
-                        1,
-                        if intercept.is_zero() {
-                            v
-                        } else {
-                            Term::binary("add", b, &v)
-                        },
-                    );
-                }
-            }
+            let input = Term::input(axis);
+            let v = if slope == Q::one() {
+                input
+            } else {
+                Term::binary("mul", s, &input)
+            };
+            best.add(
+                1,
+                if intercept.is_zero() {
+                    v
+                } else {
+                    Term::binary("add", b, &v)
+                },
+            );
         }
         Ok(best)
     }
@@ -241,14 +230,12 @@ impl Search<'_> {
                         continue;
                     }
                     let mut tests = Best::default();
-                    for (v, ops) in self.guards.range(Num(a.clone())..=Num(b.clone())) {
-                        for op in ops {
-                            for relation in ["lt", "le"] {
-                                if relation == "lt" && &v.0 == a || relation == "le" && &v.0 == b {
-                                    continue;
-                                }
-                                tests.add(1, Term::binary(relation, &Term::input(&axis), op));
+                    for (v, op) in self.guards.range(Num(a.clone())..=Num(b.clone())) {
+                        for relation in ["lt", "le"] {
+                            if relation == "lt" && &v.0 == a || relation == "le" && &v.0 == b {
+                                continue;
                             }
+                            tests.add(1, Term::binary(relation, &Term::input(&axis), op));
                         }
                     }
                     for low in &l.terms {

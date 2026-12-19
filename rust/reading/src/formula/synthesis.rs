@@ -1016,6 +1016,59 @@ mod in_place_tests {
         assert!(space.unexplained().is_none());
         assert!(!space.graphs().is_empty());
     }
+
+    #[test]
+    fn synthesis_search_quotients_constant_gauge_without_cartesian_blowup() {
+        // Dense governing rulebook with 25 overlapping rational/dollar/percent constants across 3
+        // output ports: before quotienting Ground by value, (|activations| x |amounts|)^3 exploded
+        // into millions of algebraically identical constant-gauge terms (210 s / 32 GB OOM).
+        let text = "Schedule 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 \
+                    Payouts $0 $1 $2 $3 $4 $5 $6 $7 $8 $9 $10 50% 100% 200% threshold 100.";
+        let src = make_source("dense-rules", text);
+        let mk_key = |name: &str| FlowKey {
+            obligation: name.to_owned(),
+            asset: (b"asset".to_vec(), b"USD".to_vec()),
+            observation: super::super::Clock::Event("obs".to_owned()),
+            due: super::super::Clock::Event("settle".to_owned()),
+        };
+        let keys = vec![mk_key("leg-a"), mk_key("leg-b"), mk_key("leg-c")];
+        let trials = vec![
+            Trial {
+                history: BTreeMap::from([("x".to_owned(), Q::from_u64(150))]),
+                awards: BTreeMap::from([
+                    (keys[0].clone(), Q::from_u64(10)),
+                    (keys[1].clone(), Q::from_u64(5)),
+                    (keys[2].clone(), Q::from_u64(2)),
+                ]),
+            },
+            Trial {
+                history: BTreeMap::from([("x".to_owned(), Q::from_u64(50))]),
+                awards: BTreeMap::from([
+                    (keys[0].clone(), Q::zero()),
+                    (keys[1].clone(), Q::zero()),
+                    (keys[2].clone(), Q::zero()),
+                ]),
+            },
+        ];
+        let started = std::time::Instant::now();
+        let sol = Solutions::synthesize(&src, &keys, &trials).expect("synthesize");
+        let elapsed_ms = started.elapsed().as_millis();
+        assert!(!sol.graphs.is_empty());
+        assert!(
+            sol.graphs.len() <= 64,
+            "constant gauge must stay quotiented, got {} graphs",
+            sol.graphs.len()
+        );
+        assert!(
+            elapsed_ms < 2000,
+            "dense constant-gauge synthesis must finish quickly, took {elapsed_ms} ms"
+        );
+        for g in &sol.graphs {
+            for t in &trials {
+                assert!(g.evaluate(&t.history).expect("eval") == t.awards);
+            }
+        }
+    }
 }
 
 
