@@ -41,8 +41,9 @@ TimeoutStartSec=infinity
 ExecStartPre=/opt/semarb/decide/decide wait --ring ${SEMARB_RING}
 # A standby is started with SEMARB_DESK_STANDBY=--standby ENDPOINT from a runtime drop-in the
 # handoff writes and removes (with OOMScoreAdjust=1000 and Restart=no while it is one); a writer
-# is started without it.
-ExecStart=/opt/semarb/decide/decide live --ring ${SEMARB_RING} --tape ${SEMARB_TAPE} --report /data/operating/desk-decisions.jsonl $SEMARB_DESK_STANDBY
+# is started without it. Optional Z* read flags enter via a persistent drop-in setting
+# SEMARB_DESK_ZSTAR (harmlessly empty when unset) so upgrades and @a/@b handoffs preserve them.
+ExecStart=/opt/semarb/decide/decide live --ring ${SEMARB_RING} --tape ${SEMARB_TAPE} --report /data/operating/desk-decisions.jsonl $SEMARB_DESK_ZSTAR $SEMARB_DESK_STANDBY
 Restart=on-failure
 RestartSec=10s
 StandardOutput=append:/data/operating/desk.log

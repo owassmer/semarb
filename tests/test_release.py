@@ -206,7 +206,7 @@ def test_a_decide_only_release_moves_decide_alone_and_switches_back_on_a_refused
     repo = Path(__file__).resolve().parent.parent
     host = json.loads((repo / "deploy/hosts/ashburn.json").read_text())
     unit = (repo / "deploy/systemd/semarb-desk@.service").read_text().splitlines()
-    assert f"ExecStart={host['desk']['decide']}/decide live --ring ${{SEMARB_RING}} --tape ${{SEMARB_TAPE}} --report /data/operating/desk-decisions.jsonl $SEMARB_DESK_STANDBY" in unit
+    assert f"ExecStart={host['desk']['decide']}/decide live --ring ${{SEMARB_RING}} --tape ${{SEMARB_TAPE}} --report /data/operating/desk-decisions.jsonl $SEMARB_DESK_ZSTAR $SEMARB_DESK_STANDBY" in unit
     for script in (release.START, release.UPGRADE):
         assert "decide_link = Path(desk['decide'])" in script
         assert "os.replace(decide_staged, decide_link)" in script
