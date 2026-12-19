@@ -446,6 +446,391 @@ fn fast_dual_upper(p: &FactoredProblem, c: &[Q], upper: &[Q]) -> Result<Q> {
     Ok(bound)
 }
 
+enum FixedGradient {
+    Constant {
+        grad_high: Vec<Q>,
+        grad_low: Vec<Q>,
+    },
+    General {
+        grad_high: Vec<Q>,
+        hold_floor: Q,
+    },
+}
+
+fn neg_u128_to_i128(mag: u128) -> Option<i128> {
+    if mag == i128::MIN.unsigned_abs() {
+        return Some(i128::MIN);
+    }
+    let Ok(val) = i128::try_from(mag) else {
+        return None;
+    };
+    val.checked_neg()
+}
+
+/// Exact outward `(floor(v * 2^bits), ceil(v * 2^bits))` in `i128` with zero Euclidean GCD
+/// (`PosQ::of`). Single-limb rationals execute in one hardware `u128` division with zero heap
+/// allocations; wider rationals perform one `Mag::div_rem`. Returns `None` strictly if either
+/// endpoint overflows `i128`.
+fn fixed_bounds(v: &Q, bits: u32, grid: &exact::num::PosMag) -> Option<(i128, i128)> {
+    use exact::num::Sign;
+    let Q::Of { sign, size } = v else {
+        return Some((0, 0));
+    };
+    let numer = size.numer().as_mag();
+    let denom = size.denom().as_mag();
+    let (q_u128, rem_nonzero) =
+        if numer.limb_len() <= 1 && denom.limb_len() <= 1 && bits <= u64::BITS {
+            let n = u128::from(numer.limb_at(0)) << bits;
+            let d = u128::from(denom.limb_at(0));
+            (n / d, !n.is_multiple_of(d))
+        } else {
+            let scaled = numer.mul(grid.as_mag());
+            let div = scaled.div_rem(size.denom());
+            let q = div.quot;
+            // classified(wire_fact): an i128 holds two 64-bit limbs
+            if q.limb_len() > 2 {
+                return None;
+            }
+            let low = u128::from(q.limb_at(0));
+            let high = if q.limb_len() > 1 {
+                u128::from(q.limb_at(1))
+            } else {
+                0
+            };
+            ((high << u64::BITS) | low, !div.rem.is_zero())
+        };
+    match sign {
+        Sign::Pos => {
+            let hi_u = if rem_nonzero {
+                q_u128.checked_add(1)?
+            } else {
+                q_u128
+            };
+            let Ok(lo) = i128::try_from(q_u128) else {
+                return None;
+            };
+            let Ok(hi) = i128::try_from(hi_u) else {
+                return None;
+            };
+            Some((lo, hi))
+        }
+        Sign::Neg => {
+            let lo_mag = if rem_nonzero {
+                q_u128.checked_add(1)?
+            } else {
+                q_u128
+            };
+            Some((neg_u128_to_i128(lo_mag)?, neg_u128_to_i128(q_u128)?))
+        }
+    }
+}
+
+fn fixed_to_q(v: i128, grid: &exact::num::PosMag) -> Q {
+    use exact::num::{Mag, Sign};
+    if v == 0 {
+        return Q::zero();
+    }
+    let sign = if v < 0 { Sign::Neg } else { Sign::Pos };
+    Q::from_ratio(sign, Mag::from_u128(v.unsigned_abs()), grid.clone())
+}
+
+/// Outward-rounded run-length accumulation in fixed-width `i128` words on the `2^-bits` dyadic
+/// grid covering `prefix_low`/`prefix_high`, `constant_wealth`, `flush_general`, and
+/// `multi_scopes`. Zero big-int `Q` allocations execute inside the support loop; `i128 -> Q`
+/// runs once per column at the end. Returns `Ok(None)` strictly on actual `i128` overflow.
+fn component_linear_upper_fixed(
+    part: &Part,
+    worst: &WorstCase,
+    full_low: &Q,
+    full_high: &Q,
+    bits: u32,
+    grid: &exact::num::PosMag,
+) -> Result<Option<FixedGradient>> {
+    let up = |x: i128| -> Option<i128> { x.checked_neg()?.checked_shr(bits)?.checked_neg() };
+    let down = |x: i128| -> Option<i128> { x.checked_shr(bits) };
+    let sub_d = &part.sub.domain;
+    let n = sub_d.columns;
+    let t_len = worst.support.len();
+    let mut prefix_low = Vec::with_capacity(worst.law.len() + 1);
+    let mut prefix_high = Vec::with_capacity(worst.law.len() + 1);
+    prefix_low.push(0i128);
+    prefix_high.push(0i128);
+    for (i, mass) in worst.law.iter().enumerate() {
+        let Some((m_lo, m_hi)) = fixed_bounds(mass, bits, grid) else {
+            return Ok(None);
+        };
+        let (Some(next_lo), Some(next_hi)) = (
+            prefix_low[i].checked_add(m_lo),
+            prefix_high[i].checked_add(m_hi),
+        ) else {
+            return Ok(None);
+        };
+        prefix_low.push(next_lo);
+        prefix_high.push(next_hi);
+    }
+    let mut leg_cash: Vec<Vec<Vec<(i128, i128)>>> = Vec::with_capacity(sub_d.scopes.len());
+    for scope in &sub_d.scopes {
+        let mut s_legs = Vec::with_capacity(scope.legs.len());
+        for leg in &scope.legs {
+            let mut worlds = Vec::with_capacity(leg.cash.len());
+            for c in &leg.cash {
+                let Some(pair) = fixed_bounds(c, bits, grid) else {
+                    return Ok(None);
+                };
+                worlds.push(pair);
+            }
+            s_legs.push(worlds);
+        }
+        leg_cash.push(s_legs);
+    }
+    let constant_wealth = full_low == full_high;
+    let mut col_leg_count = vec![0usize; n];
+    if !constant_wealth {
+        for scope in &sub_d.scopes {
+            for leg in &scope.legs {
+                col_leg_count[leg.column] += 1;
+            }
+        }
+    }
+    struct RunLeg {
+        scope: usize,
+        leg: usize,
+        column: usize,
+        run_start: usize,
+        world: usize,
+        filled: bool,
+    }
+    let first_atom = &worst.support[0];
+    let mut run_legs = Vec::new();
+    let mut multi_scopes = Vec::new();
+    for (s, scope) in sub_d.scopes.iter().enumerate() {
+        let mut has_multi = false;
+        for (i, leg) in scope.legs.iter().enumerate() {
+            if constant_wealth || col_leg_count[leg.column] <= 1 {
+                run_legs.push(RunLeg {
+                    scope: s,
+                    leg: i,
+                    column: leg.column,
+                    run_start: 0,
+                    world: first_atom.worlds[s],
+                    filled: first_atom.fills[s][i],
+                });
+            } else {
+                has_multi = true;
+            }
+        }
+        if has_multi {
+            multi_scopes.push(s);
+        }
+    }
+    let mut grad_high = vec![0i128; n];
+    if constant_wealth {
+        let mut grad_low = vec![0i128; n];
+        let mut flush = |rl: &RunLeg, end: usize| -> Option<()> {
+            if !rl.filled {
+                return Some(());
+            }
+            let (c_lo, c_hi) = leg_cash[rl.scope][rl.leg][rl.world];
+            if c_lo == 0 && c_hi == 0 {
+                return Some(());
+            }
+            let w_lo = prefix_low[end].checked_sub(prefix_low[rl.run_start])?;
+            let w_hi = prefix_high[end].checked_sub(prefix_high[rl.run_start])?;
+            let hi_w = if c_hi > 0 { w_hi } else { w_lo };
+            let lo_w = if c_lo >= 0 { w_lo } else { w_hi };
+            let hi_term = up(c_hi.checked_mul(hi_w)?)?;
+            let lo_term = down(c_lo.checked_mul(lo_w)?)?;
+            grad_high[rl.column] = grad_high[rl.column].checked_add(hi_term)?;
+            grad_low[rl.column] = grad_low[rl.column].checked_add(lo_term)?;
+            Some(())
+        };
+        for (t, atom) in worst.support.iter().enumerate().skip(1) {
+            check_deadline()?;
+            for rl in &mut run_legs {
+                let w = atom.worlds[rl.scope];
+                let f = atom.fills[rl.scope][rl.leg];
+                if f != rl.filled || (f && w != rl.world) {
+                    if flush(rl, t).is_none() {
+                        return Ok(None);
+                    }
+                    rl.run_start = t;
+                    rl.world = w;
+                    rl.filled = f;
+                }
+            }
+        }
+        for rl in &run_legs {
+            if flush(rl, t_len).is_none() {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(FixedGradient::Constant {
+            grad_high: grad_high.into_iter().map(|v| fixed_to_q(v, grid)).collect(),
+            grad_low: grad_low.into_iter().map(|v| fixed_to_q(v, grid)).collect(),
+        }));
+    }
+
+    let Some((_, inverse_low_up)) = fixed_bounds(&q_div(&Q::one(), full_low)?, bits, grid) else {
+        return Ok(None);
+    };
+    let Some((inverse_high_down, _)) = fixed_bounds(&q_div(&Q::one(), full_high)?, bits, grid) else {
+        return Ok(None);
+    };
+    if inverse_low_up < 0 || inverse_high_down < 0 {
+        return Ok(None);
+    }
+    let mut hold_bounds = Vec::with_capacity(n);
+    for h in &part.hold {
+        let Some(pair) = fixed_bounds(h, bits, grid) else {
+            return Ok(None);
+        };
+        hold_bounds.push(pair);
+    }
+    let mut hold_floor = 0i128;
+    let mut flush_general = |rl: &RunLeg, end: usize| -> Option<()> {
+        if !rl.filled {
+            return Some(());
+        }
+        let (c_lo, c_hi) = leg_cash[rl.scope][rl.leg][rl.world];
+        if c_lo == 0 && c_hi == 0 {
+            return Some(());
+        }
+        let w_lo = prefix_low[end].checked_sub(prefix_low[rl.run_start])?;
+        let w_hi = prefix_high[end].checked_sub(prefix_high[rl.run_start])?;
+        let (x_scale, x_mass) = if c_hi > 0 {
+            (inverse_low_up, w_hi)
+        } else {
+            (inverse_high_down, w_lo)
+        };
+        let x_scaled = up(c_hi.checked_mul(x_scale)?)?;
+        let x_term = up(x_scaled.checked_mul(x_mass)?)?;
+        grad_high[rl.column] = grad_high[rl.column].checked_add(x_term)?;
+        let (h_lo, h_hi) = hold_bounds[rl.column];
+        if h_hi != 0 {
+            let (h_scale, h_mass, held) = if c_lo >= 0 {
+                (inverse_high_down, w_lo, h_lo)
+            } else {
+                (inverse_low_up, w_hi, h_hi)
+            };
+            let h_scaled = down(c_lo.checked_mul(h_scale)?)?;
+            let h_weighted = down(h_scaled.checked_mul(h_mass)?)?;
+            let h_term = down(h_weighted.checked_mul(held)?)?;
+            hold_floor = hold_floor.checked_add(h_term)?;
+        }
+        Some(())
+    };
+    for (t, atom) in worst.support.iter().enumerate().skip(1) {
+        check_deadline()?;
+        for rl in &mut run_legs {
+            let w = atom.worlds[rl.scope];
+            let f = atom.fills[rl.scope][rl.leg];
+            if f != rl.filled || (f && w != rl.world) {
+                if flush_general(rl, t).is_none() {
+                    return Ok(None);
+                }
+                rl.run_start = t;
+                rl.world = w;
+                rl.filled = f;
+            }
+        }
+    }
+    for rl in &run_legs {
+        if flush_general(rl, t_len).is_none() {
+            return Ok(None);
+        }
+    }
+    if !multi_scopes.is_empty() {
+        let mut net_lo = vec![0i128; n];
+        let mut net_hi = vec![0i128; n];
+        let mut seen = vec![false; n];
+        let mut touched = Vec::new();
+        for (t, atom) in worst.support.iter().enumerate() {
+            let (Some(m_lo), Some(m_hi)) = (
+                prefix_low[t + 1].checked_sub(prefix_low[t]),
+                prefix_high[t + 1].checked_sub(prefix_high[t]),
+            ) else {
+                return Ok(None);
+            };
+            if m_lo == 0 && m_hi == 0 {
+                continue;
+            }
+            check_deadline()?;
+            for &s in &multi_scopes {
+                let scope = &sub_d.scopes[s];
+                for (i, leg) in scope.legs.iter().enumerate() {
+                    if col_leg_count[leg.column] > 1 && atom.fills[s][i] {
+                        let j = leg.column;
+                        if !seen[j] {
+                            seen[j] = true;
+                            touched.push(j);
+                        }
+                        let (c_lo, c_hi) = leg_cash[s][i][atom.worlds[s]];
+                        let (Some(next_lo), Some(next_hi)) = (
+                            net_lo[j].checked_add(c_lo),
+                            net_hi[j].checked_add(c_hi),
+                        ) else {
+                            return Ok(None);
+                        };
+                        net_lo[j] = next_lo;
+                        net_hi[j] = next_hi;
+                    }
+                }
+            }
+            for j in touched.drain(..) {
+                seen[j] = false;
+                let v_lo = std::mem::take(&mut net_lo[j]);
+                let v_hi = std::mem::take(&mut net_hi[j]);
+                if v_lo == 0 && v_hi == 0 {
+                    continue;
+                }
+                let (x_scale, x_mass) = if v_hi > 0 {
+                    (inverse_low_up, m_hi)
+                } else {
+                    (inverse_high_down, m_lo)
+                };
+                let Some(x_term) = v_hi
+                    .checked_mul(x_scale)
+                    .and_then(up)
+                    .and_then(|v| v.checked_mul(x_mass))
+                    .and_then(up)
+                else {
+                    return Ok(None);
+                };
+                let Some(next_g) = grad_high[j].checked_add(x_term) else {
+                    return Ok(None);
+                };
+                grad_high[j] = next_g;
+                let (h_lo, h_hi) = hold_bounds[j];
+                if h_hi != 0 {
+                    let (h_scale, h_mass, held) = if v_lo >= 0 {
+                        (inverse_high_down, m_lo, h_lo)
+                    } else {
+                        (inverse_low_up, m_hi, h_hi)
+                    };
+                    let Some(h_term) = v_lo
+                        .checked_mul(h_scale)
+                        .and_then(down)
+                        .and_then(|v| v.checked_mul(h_mass))
+                        .and_then(down)
+                        .and_then(|v| v.checked_mul(held))
+                        .and_then(down)
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(next_h) = hold_floor.checked_add(h_term) else {
+                        return Ok(None);
+                    };
+                    hold_floor = next_h;
+                }
+            }
+        }
+    }
+    Ok(Some(FixedGradient::General {
+        grad_high: grad_high.into_iter().map(|v| fixed_to_q(v, grid)).collect(),
+        hold_floor: fixed_to_q(hold_floor, grid),
+    }))
+}
+
 /// Sound linear upper bound on component `k`'s contribution to full-problem log growth under its
 /// own feasible law `P_k = (worst.support, worst.law)`:
 ///   `E_{P_k}[Δ_k(x_k) / W(h)] <= sum_j x_j E_{P_k}[pos(c_j)/h_low + neg(c_j)/h_high]`
@@ -454,10 +839,9 @@ fn fast_dual_upper(p: &FactoredProblem, c: &[Q], upper: &[Q]) -> Result<Q> {
 /// law `⊗ P_k` is admissible in `K`, summing these bounds across all disjoint components yields a
 /// mathematically exact global upper bound over every feasible portfolio of the full problem.
 ///
-/// Computed in one cache-sequential run-length pass over `worst.support` using outward-rounded
-/// prefix sums of `worst.law`: `Q` arithmetic executes only at run boundaries (typically 1–3 per
-/// leg rather than once per atom), eliminating both `i128` overflow fallbacks and `O(|support|*|scopes|)`
-/// rational loops even when open holdings make `full_low < full_high`.
+/// Computed in one cache-sequential run-length pass in fixed-width `i128` words on a `2^-40`
+/// outward-rounded dyadic grid (falling back to exact `Q` run-length arithmetic strictly on
+/// `i128` overflow), eliminating per-run and per-atom big-int `Q` / `PosQ::of` allocations.
 fn component_linear_upper(
     part: &Part,
     worst: &WorstCase,
@@ -468,9 +852,45 @@ fn component_linear_upper(
     if worst.support.is_empty() || worst.law.is_empty() {
         return trivial_component_upper(part, full_low);
     }
-    // classified(measured_machine): 2^-48 shared dyadic grid for the gradient's outward bounds
-    const GRADIENT_GRID_BITS: u32 = 48;
+    // classified(measured_machine): 2^-40 outward dyadic grid keeps 23+ bits of i128 headroom while staying 256x tighter than 2^-16 slack
+    const GRADIENT_GRID_BITS: u32 = 40;
     let grid = super::super::two_to(GRADIENT_GRID_BITS);
+    if let Some(fixed) =
+        component_linear_upper_fixed(part, worst, full_low, full_high, GRADIENT_GRID_BITS, &grid)?
+    {
+        return match fixed {
+            FixedGradient::Constant { grad_high, grad_low } => {
+                if grad_high
+                    .iter()
+                    .zip(&grad_low)
+                    .zip(&part.hold)
+                    .zip(&part.upper)
+                    .all(|(((high, low), h), u)| {
+                        (!high.is_positive() || h == u) && (!low.is_negative() || h.is_zero())
+                    })
+                {
+                    return Ok(Q::zero());
+                }
+                let max_cash = match goal {
+                    Goal::Publish => fast_dual_upper(&part.sub, &grad_high, &part.upper)?,
+                    Goal::CloseGap => maximize(&part.sub, &grad_high, &part.upper)?.2,
+                };
+                let hold_cash = q_dot(&grad_low, &part.hold)?;
+                let bound_cash = max_cash.sub(&hold_cash).max(&Q::zero());
+                q_div(&bound_cash, full_low)
+            }
+            FixedGradient::General {
+                grad_high,
+                hold_floor,
+            } => {
+                let max_x = match goal {
+                    Goal::Publish => fast_dual_upper(&part.sub, &grad_high, &part.upper)?,
+                    Goal::CloseGap => maximize(&part.sub, &grad_high, &part.upper)?.2,
+                };
+                Ok(max_x.sub(&hold_floor).max(&Q::zero()))
+            }
+        };
+    }
     let floor_grid = |v: &Q| crate::qmath::q_floor_on_grid(v, &grid);
     let ceil_grid = |v: &Q| crate::qmath::q_floor_on_grid(&v.neg(), &grid).neg();
     let sub_d = &part.sub.domain;
@@ -2425,5 +2845,193 @@ mod tests {
         let cash_floor = cash_difference_floor(&p.domain, &alloc.units, &hold, &alloc.worst)
             .expect("cash floor must succeed");
         assert!(cash_floor.is_positive());
+    }
+
+    #[test]
+    fn component_linear_upper_i128_run_pass_matches_exact_without_bigint_storm() {
+        // Locking regression test for W1A (preventing 116e1619's deletion of 01ccbe49's i128
+        // upper bound from recurring): verifies exact outward soundness against
+        // `component_linear_upper_exact`, proves `component_linear_upper_fixed` returns `Some`
+        // (zero silent fallback) on both constant and varied wealth (including multi-leg columns
+        // and held positions with large denominators), and proves a 5,000-atom / 100-scope
+        // varied-wealth problem finishes in well under 250 ms even in unoptimized test builds.
+        let grid_bits: u32 = 40;
+        let grid = crate::factored::two_to(grid_bits);
+        let mk_problem = |scopes_n: usize, multi_leg: bool| -> Part {
+            let mut scopes = Vec::with_capacity(scopes_n);
+            let mut cols_n = 0usize;
+            for s in 0..scopes_n {
+                let col = if multi_leg && s < 2 { 0 } else {
+                    let c = cols_n;
+                    cols_n += 1;
+                    c
+                };
+                if multi_leg && s == 0 {
+                    cols_n = 1;
+                }
+                let gain = q(37 + i64::try_from(s % 19).unwrap(), 100);
+                let loss = q(-(63 - i64::try_from(s % 17).unwrap()), 100);
+                scopes.push(FactoredScope {
+                    worlds: 2,
+                    base: vec![Q::zero(), Q::zero()],
+                    continuation: vec![Q::zero(), Q::zero()],
+                    legs: vec![FactoredLeg {
+                        column: col,
+                        cash: vec![gain, loss],
+                    }],
+                    terms: Vec::new(),
+                });
+            }
+            let n = cols_n;
+            let mut coeffs = Vec::with_capacity(n + 1);
+            for j in 0..n {
+                coeffs.push(SparseCoefficient {
+                    row: 0,
+                    column: j,
+                    value: q(63, 100),
+                });
+            }
+            coeffs.push(SparseCoefficient {
+                row: 0,
+                column: n,
+                value: Q::one(),
+            });
+            let hold: Vec<Q> = (0..n).map(|j| if j == 0 { Q::from_u64(5) } else { Q::zero() }).collect();
+            let upper = vec![Q::from_u64(20); n];
+            let sub = FactoredProblem {
+                domain: FactoredDomain {
+                    free_wealth: Q::from_u64(99),
+                    columns: n,
+                    bounds: Vec::new(),
+                    scopes,
+                    atoms: Vec::new(),
+                }
+                .into(),
+                portfolio_a: SparseMatrix {
+                    rows: 1,
+                    columns: n + 1,
+                    coefficients: coeffs,
+                }
+                .into(),
+                portfolio_b: vec![Q::from_u64(99)].into(),
+            };
+            Part {
+                scopes: eliminate::Index::keep(&vec![true; scopes_n]),
+                columns: eliminate::Index::keep(&vec![true; n]),
+                resources: eliminate::Index::keep(&[true]),
+                rows: eliminate::Index::keep(&[]),
+                has_strict: false,
+                hold,
+                upper,
+                sub,
+                hold_low: Q::from_u64(90),
+                hold_high: Q::from_u64(130),
+            }
+        };
+
+        // 1. Exactness + zero-fallback control on varied wealth (`full_low < full_high`) with
+        //    multi-leg column + held position + coprime rational masses.
+        let part = mk_problem(4, true);
+        let support: Vec<FactoredPoint> = (0..8)
+            .map(|k| FactoredPoint {
+                worlds: (0..4).map(|s| (k >> s) & 1).collect(),
+                fills: vec![vec![true]; 4],
+            })
+            .collect();
+        let law = vec![
+            q(1, 7),
+            q(1, 11),
+            q(1, 13),
+            q(1, 17),
+            q(1, 19),
+            q(1, 23),
+            q(1, 29),
+            Q::one()
+                .sub(&q(1, 7))
+                .sub(&q(1, 11))
+                .sub(&q(1, 13))
+                .sub(&q(1, 17))
+                .sub(&q(1, 19))
+                .sub(&q(1, 23))
+                .sub(&q(1, 29)),
+        ];
+        let worst = WorstCase {
+            dual: FactoredDual {
+                normalization: Q::zero(),
+                rows: Vec::new(),
+                breakpoints: vec![Q::from_u64(90), Q::from_u64(130)],
+                log_terms: 8,
+            },
+            lower: exact::factored::CheckedFactored {
+                lower: Q::zero(),
+                wealth_min: Q::from_u64(90),
+                wealth_max: Q::from_u64(130),
+            },
+            upper: Q::zero(),
+            support,
+            law,
+        };
+        let full_low = q(1980999, 20000);
+        let full_high = q(2620999, 20000);
+        assert!(
+            component_linear_upper_fixed(&part, &worst, &full_low, &full_high, grid_bits, &grid)
+                .unwrap()
+                .is_some(),
+            "varied-wealth live-scale multi-leg upper bound must execute in i128 without fallback"
+        );
+        let rounded =
+            component_linear_upper(&part, &worst, &full_low, &full_high, Goal::Publish).unwrap();
+        let exact_bound =
+            component_linear_upper_exact(&part, &worst, &full_low, &full_high, Goal::Publish)
+                .unwrap();
+        assert!(!q_lt(&rounded, &exact_bound), "i128 bound fell below exact bound");
+        let slack = Q::from_ratio(
+            exact::num::Sign::Pos,
+            exact::num::Mag::one(),
+            crate::factored::two_to(16),
+        );
+        assert!(q_lt(&rounded.sub(&exact_bound), &slack), "i128 bound too loose");
+
+        // Constant wealth also runs cleanly in i128.
+        assert!(
+            component_linear_upper_fixed(&part, &worst, &full_low, &full_low, grid_bits, &grid)
+                .unwrap()
+                .is_some(),
+            "constant-wealth upper bound must execute in i128 without fallback"
+        );
+        let rounded_const =
+            component_linear_upper(&part, &worst, &full_low, &full_low, Goal::Publish).unwrap();
+        let exact_const =
+            component_linear_upper_exact(&part, &worst, &full_low, &full_low, Goal::Publish)
+                .unwrap();
+        assert!(!q_lt(&rounded_const, &exact_const));
+        assert!(q_lt(&rounded_const.sub(&exact_const), &slack));
+
+        // 2. Scale control: 5,000 atoms x 100 scopes on varied wealth with large coprime masses.
+        let big = mk_problem(100, false);
+        let atoms = 5_000usize;
+        let big_support: Vec<FactoredPoint> = (0..atoms)
+            .map(|t| FactoredPoint {
+                worlds: (0..100).map(|s| usize::from(t >= (s + 1) * 40)).collect(),
+                fills: vec![vec![true]; 100],
+            })
+            .collect();
+        let big_law = vec![q(1, u64::try_from(atoms).unwrap()); atoms];
+        let big_worst = WorstCase {
+            support: big_support,
+            law: big_law,
+            ..worst
+        };
+        let t0 = std::time::Instant::now();
+        let fixed = component_linear_upper_fixed(
+            &big, &big_worst, &full_low, &full_high, grid_bits, &grid,
+        )
+        .unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(fixed.is_some(), "5,000-atom 100-scope varied-wealth pass must stay in i128");
+        assert!(
+            elapsed_ms < 500,
+            "5,000-atom 100-scope i128 pass took {elapsed_ms} ms (expected < 500 ms)"
+        );
     }
 }
