@@ -78,7 +78,7 @@ pub struct Issuance {
 view::encoded_record!(PolicyId { owner_epoch, generation, scope, digest });
 view::encoded_record!(PolicyOwner { tape, epoch, run });
 view::encoded_record!(IssuanceReceipt { seq, digest, policy });
-view::encoded_record!(PolicyCursor { owner, next_ordinal, prior, scope });
+view::encoded_record!(PolicyCursor { owner, next_ordinal, prior; derived scope });
 
 /// Canonical sorted scope key for a set of origins (e.g. `"polymarket-us"` or
 /// `"kalshi+polymarket-us"`). Returns an empty string when `origins` is empty.

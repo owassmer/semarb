@@ -537,7 +537,6 @@ impl Storage {
         let source = root.source;
         let expected = self.identity(full_observations);
         if root.identity.epoch != expected.epoch
-            || root.identity.ledger != expected.ledger
             || root.identity.full_observations != expected.full_observations
             || source.cut == 0 || source.first_ns > source.through_ns
             || root.semantic_next > source.cut

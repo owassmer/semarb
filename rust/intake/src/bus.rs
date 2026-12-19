@@ -136,7 +136,7 @@ impl Receipt {
                 let Policy { retain_grant, orders, issuance, order_attribution, acts, authorizations } = policy;
                 match (orders, issuance, acts, authorizations) {
                     (None, None, None, None) if !retain_grant && order_attribution.is_none() => Receipt::EconomicDecision,
-                    (Some(clients), Some(issuance), Some(acts), Some(grants)) => {
+                    (Some(clients), Some(mut issuance), Some(acts), Some(grants)) => {
                         if clients.is_empty() {
                             let empty = |rows: &serde_json::value::RawValue|
                                 matches!(serde_json::from_str::<Vec<serde::de::IgnoredAny>>(rows.get()), Ok(v) if v.is_empty());
@@ -147,8 +147,16 @@ impl Receipt {
                         }
                         if retain_grant { return rejected(); }
                         // Preserve the exact attribution and the map from native IDs
-                        // to act kinds. No desk estimates enter intake's fold.
-                        let Ok(orders) = serde_json::to_string(&(order_attribution, acts, grants)) else { return rejected() };
+                        // to act kinds. Carry non-empty policy scope inside `orders` so
+                        // `PolicyCursor`'s ring wire form stays unchanged across upgrades.
+                        let scope = std::mem::take(&mut issuance.cursor.scope);
+                        let Ok(orders) = (if scope.is_empty() {
+                            serde_json::to_string(&(order_attribution, acts, grants))
+                        } else {
+                            serde_json::to_string(&(order_attribution, acts, grants, scope))
+                        }) else {
+                            return rejected();
+                        };
                         Receipt::StagedDecision {
                             digest: tape::blob::sha256_bytes(payload), clients,
                             cursor: Box::new(issuance.cursor), orders,
