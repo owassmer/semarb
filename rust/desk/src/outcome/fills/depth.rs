@@ -22,10 +22,10 @@ const LOG_INV_ALPHA: f64 = 7.600_902_459_542_083;
 const HALVINGS: u32 = 8;
 // classified(wire_fact): binary64 rounding allowance through the eight squarings
 const ROUNDING_MARGIN: f64 = 1.0 - 1.0e-12;
-// classified(estimated_band): adverse selection reduces winning contact at launch
-pub(super) const ADVERSE_HAIR: f64 = 0.80;
-// classified(estimated_band): adverse selection raises losing contact at launch
-pub(super) const UNFAVORABLE_SHIFT: f64 = 1.05;
+// classified(estimated_band): launch adverse-selection margin on winning contact before empirical fills calibrate it
+pub(super) const ADVERSE_HAIR: f64 = 0.95;
+// classified(estimated_band): launch adverse-selection margin on losing contact before empirical fills calibrate it
+pub(super) const UNFAVORABLE_SHIFT: f64 = 1.01;
 
 #[derive(PartialEq, Eq)]
 struct Exposure {
@@ -83,7 +83,7 @@ fn floors_grid(inputs: &Exposure, conditions: bool) -> (u64, u64, u64) {
     (
         lower,
         down_grid(marginal * ADVERSE_HAIR),
-        down_grid(marginal * UNFAVORABLE_SHIFT),
+        down_grid((marginal * UNFAVORABLE_SHIFT).min(1.0)),
     )
 }
 

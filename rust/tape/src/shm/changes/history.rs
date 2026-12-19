@@ -506,6 +506,29 @@ impl Blocks {
     fn new(tape: &Path, run: u64) -> io::Result<Self> {
         let dir = directory(tape, run);
         fs::create_dir_all(&dir)?;
+        // Prune dead superseded run directories under `market-publications/` once a new capture
+        // writer takes over the ring, preventing multi-restart 50+ GB dead directories from
+        // filling the operating disk while leaving any directory with active `holds` untouched.
+        let current_name = format!("{run:016x}");
+        let root = tape.join("market-publications");
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                if path.file_name().and_then(|n| n.to_str()) == Some(current_name.as_str()) {
+                    continue;
+                }
+                let has_holds = match held(&path) {
+                    Ok(Some(_)) | Err(_) => true,
+                    Ok(None) => false,
+                };
+                if !has_holds {
+                    let _ = fs::remove_dir_all(&path);
+                }
+            }
+        }
         let create = |name: &str| {
             OpenOptions::new()
                 .write(true)

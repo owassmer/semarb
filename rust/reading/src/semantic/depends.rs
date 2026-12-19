@@ -20,7 +20,7 @@
 //!   lagging endpoints, and — for an unseen series — only settled-trial endpoints at that second
 //!   plus active/trialed constructions whose texts or documents mention that series identifier.
 
-use super::egraph::{ClaimKey, ClauseId, CoordSpan, LoweredJointRelation};
+use super::egraph::{ClaimKey, ClauseId, CoordSpan, LoweredJointRelation, WallAuthority};
 use super::observed::{TickKey, TickWatch};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -54,6 +54,13 @@ pub enum Key {
     Ancestor(view::Key),
     Source((String, String)),
     Construction(String),
+    /// One settled/determined listing, withholding pool-wide tick-zero or ambiguous claims
+    /// only where this determination can actually shift them.
+    Determination {
+        claim: ClaimKey,
+        family: Option<[u8; 32]>,
+        pool: Option<String>,
+    },
     /// Every listing of an issuer pool read at tick zero.
     TickZero(String),
     /// Every listing of an issuer pool whose group's window is ambiguous.
@@ -135,20 +142,33 @@ pub fn keys_of(view: &View, cut: u64, event: &Event, out: &mut Vec<Key>) {
         let Some((registry, code)) = scoped(target.id()) else {
             return;
         };
-        out.push(Key::Listing(ClaimKey { registry, code }));
-        if let Some((family, _)) = super::live::family_of(view, target) {
-            out.push(Key::Family(family));
+        let claim = ClaimKey { registry, code };
+        if view.payout_fix(target).is_some() {
+            // Redeclaring an already-determined listing can retract its trial in `SystemOne`/`Observed`.
+            let (family, pool) = match super::live::family_of(view, target) {
+                Some((f, p)) => (Some(f), Some(p)),
+                None => (None, None),
+            };
+            out.push(Key::Determination { claim, family, pool });
+        } else {
+            out.push(Key::Listing(claim));
+            if let Some((family, _)) = super::live::family_of(view, target) {
+                out.push(Key::Family(family));
+            }
         }
     } else if let Event::Determination { listing, .. } | Event::SettlementFinalized { listing } = event {
         let Some((registry, code)) = scoped(listing.id()) else {
             return;
         };
-        out.push(Key::Listing(ClaimKey { registry, code }));
-        if let Some((family, pool)) = super::live::family_of(view, listing) {
-            out.push(Key::Family(family));
-            out.push(Key::TickZero(pool.clone()));
-            out.push(Key::Ambiguous(pool));
-        }
+        let (family, pool) = match super::live::family_of(view, listing) {
+            Some((f, p)) => (Some(f), Some(p)),
+            None => (None, None),
+        };
+        out.push(Key::Determination {
+            claim: ClaimKey { registry, code },
+            family,
+            pool,
+        });
     } else if let Event::SourceServed { source, .. } | Event::SourceUnavailable { source, .. } = event {
         if let Some(key) = scoped(source.id()) {
             out.push(Key::Source(key));
@@ -191,6 +211,15 @@ fn hashed(key: &Key) -> u64 {
 pub struct Index {
     /// Each claim row: its claim, its clause and what it rests on.
     rows: Vec<(ClaimKey, ClauseId, Depends)>,
+    /// True when `!d.tick_zero` and this construction carries a program not shared by any other
+    /// non-tick-zero construction in `d.pool` (so altering it can shift `pool_programs`).
+    unique_pool_program: Vec<bool>,
+    /// True when this claim currently carries multiple candidate programs (narrowing on settlement
+    /// can shift `pool_programs`).
+    multi_program: Vec<bool>,
+    /// True when this claim's observation fixing is already `WallAuthority::Compiled` (its group
+    /// is already uniquely identified in `observed.identified[pool]`).
+    compiled_obs: Vec<bool>,
     by_key: HashMap<u64, Vec<usize>>,
     by_claim: HashMap<ClaimKey, Vec<usize>>,
     /// Each row's joins: the rows of its clause, its coordinate class and its declared factors.
@@ -212,6 +241,21 @@ impl Index {
                 groups.push(members);
             }
         };
+        // Count how many distinct non-tick-zero constructions in each pool hold each program,
+        // so normal listing/declaration/settlement events on common programs never blast
+        // `Key::TickZero(pool)` across the entire issuer universe.
+        let mut program_constructions: HashMap<(&str, [u8; 32]), BTreeSet<&str>> =
+            HashMap::new();
+        for row in &relation.claims {
+            if !row.depends.tick_zero {
+                for prog in &row.programs {
+                    program_constructions
+                        .entry((row.depends.pool.as_str(), *prog.id()))
+                        .or_default()
+                        .insert(row.depends.construction.as_str());
+                }
+            }
+        }
         let mut class_of: HashMap<&CoordSpan, usize> = HashMap::new();
         for (n, members) in relation.coordinate_classes.values().enumerate() {
             for span in members {
@@ -243,6 +287,20 @@ impl Index {
                 by_class.entry(class).or_default().push(slot);
             }
             by_observation.entry(&row.observation).or_default().push(slot);
+            let unique_prog = !d.tick_zero
+                && row.programs.iter().any(|prog| {
+                    program_constructions
+                        .get(&(d.pool.as_str(), *prog.id()))
+                        .is_none_or(|cs| cs.len() <= 1)
+                });
+            let multi_prog = row.programs.len() > 1;
+            let compiled = row
+                .observation_term
+                .as_ref()
+                .is_some_and(|obs| obs.basis.as_ref().is_some_and(WallAuthority::certified));
+            index.unique_pool_program.push(unique_prog);
+            index.multi_program.push(multi_prog);
+            index.compiled_obs.push(compiled);
             index.rows.push((row.claim.clone(), row.clause.clone(), d.clone()));
         }
         // A declared factor and every claim of its declaring clause: withholding a leg withholds
@@ -292,8 +350,9 @@ impl Index {
                         let d = &rows[slot].2;
                         keys.push(Key::Family(d.family));
                         keys.push(Key::Construction(d.construction.clone()));
-                        keys.push(Key::TickZero(d.pool.clone()));
-                        keys.push(Key::Ambiguous(d.pool.clone()));
+                        if self.unique_pool_program[slot] {
+                            keys.push(Key::TickZero(d.pool.clone()));
+                        }
                     }
                 }
                 Key::Ancestor(_) => {
@@ -302,16 +361,47 @@ impl Index {
                         let d = &rows[slot].2;
                         keys.push(Key::Family(d.family));
                         keys.push(Key::Construction(d.construction.clone()));
-                        keys.push(Key::TickZero(d.pool.clone()));
-                        keys.push(Key::Ambiguous(d.pool.clone()));
+                        if self.unique_pool_program[slot] {
+                            keys.push(Key::TickZero(d.pool.clone()));
+                        }
                     }
                 }
-                Key::Family(_) | Key::Construction(_) => {
+                Key::Family(_) => {
                     for &slot in self.by_key.get(&hashed(&key)).into_iter().flatten() {
                         mark(slot, &mut marked, &mut pending);
-                        let pool = &rows[slot].2.pool;
-                        keys.push(Key::TickZero(pool.clone()));
-                        keys.push(Key::Ambiguous(pool.clone()));
+                        if self.unique_pool_program[slot] {
+                            keys.push(Key::TickZero(rows[slot].2.pool.clone()));
+                        }
+                    }
+                }
+                Key::Construction(_) => {
+                    for &slot in self.by_key.get(&hashed(&key)).into_iter().flatten() {
+                        mark(slot, &mut marked, &mut pending);
+                        if !self.compiled_obs[slot] {
+                            keys.push(Key::Ambiguous(rows[slot].2.pool.clone()));
+                        }
+                    }
+                }
+                Key::Determination { claim, family, pool } => {
+                    if let Some(f) = family {
+                        keys.push(Key::Family(*f));
+                    }
+                    if let Some(slots) = self.by_claim.get(claim) {
+                        for &slot in slots {
+                            mark(slot, &mut marked, &mut pending);
+                            let d = &rows[slot].2;
+                            keys.push(Key::Family(d.family));
+                            keys.push(Key::Construction(d.construction.clone()));
+                            if d.tick_zero || self.multi_program[slot] || self.unique_pool_program[slot] {
+                                keys.push(Key::TickZero(d.pool.clone()));
+                            }
+                            if d.ambiguous || !self.compiled_obs[slot] {
+                                keys.push(Key::Ambiguous(d.pool.clone()));
+                            }
+                        }
+                    } else if let Some(p) = pool {
+                        keys.push(Key::TickZero(p.clone()));
+                        keys.push(Key::Ambiguous(p.clone()));
                     }
                 }
                 Key::Source(_) | Key::TickZero(_) | Key::Ambiguous(_) => {
@@ -495,4 +585,136 @@ pub fn semgen_for_claims(
         out.insert(row.claim.clone(), (key_hash, state_digest));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formula::{Bindings, Clock, Flow, FlowKey, Graph, Program};
+    use crate::semantic::egraph::{Layer, LoweredClaim, LoweredReading};
+    use crate::semantic::graph::ByteSpan;
+    use crate::semantic::observed::ReadFixing;
+
+    fn sample_program(val: u64) -> Program {
+        let one = exact::amount::ScalarExpr::Const { value: exact::num::Q::one() };
+        let amt = exact::amount::ScalarExpr::Const { value: exact::num::Q::from_u64(val) };
+        Program::new(Graph {
+            requirements: Vec::new(),
+            flows: vec![Flow {
+                key: FlowKey {
+                    obligation: format!("ob-{val}"),
+                    asset: (b"asset".to_vec(), b"USD".to_vec()),
+                    observation: Clock::Event("settle".into()),
+                    due: Clock::Event("settle".into()),
+                },
+                when: one,
+                amount: amt,
+                evidence: Vec::new(),
+            }],
+        })
+    }
+
+    fn sample_fixing(certified: bool) -> ReadFixing {
+        use view::terms::{Fixing, PublishedSeries};
+        ReadFixing {
+            fixing: Fixing {
+                series: PublishedSeries {
+                    publisher: (b"publisher".to_vec(), b"cf".to_vec()),
+                    id: "BRTI".into(),
+                },
+                operators: Vec::new(),
+            },
+            basis: Some(if certified {
+                WallAuthority::Compiled {
+                    compiler: "test".into(),
+                    evidence: vec!["ev".into()],
+                }
+            } else {
+                WallAuthority::Inferred {
+                    reader_version: "v1".into(),
+                    kind: "k".into(),
+                    pairs: 1,
+                    disagreements: 0,
+                }
+            }),
+        }
+    }
+
+    #[test]
+    fn normal_listing_and_compiled_determination_do_not_blast_pool_tick_zero_while_tick_zero_does() {
+        let shared = sample_program(1);
+        let unique = sample_program(2);
+        let make = |code: &str, fam: u8, constr: &str, progs: Vec<Program>, tz: bool, amb: bool, obs: Option<ReadFixing>| {
+            let layer_name = format!("L-{code}");
+            let layer = Layer::new(&layer_name);
+            let span = ByteSpan::new(0, 4).unwrap();
+            LoweredClaim {
+                claim: ClaimKey { registry: "kalshi market".into(), code: code.into() },
+                clause: ClauseId::new(layer.clone(), span).unwrap(),
+                edge: format!("E-{code}"),
+                construction: Some(constr.into()),
+                basis: None,
+                observation: CoordSpan::new(layer, span).unwrap(),
+                fixed: Bindings::new(),
+                slots: 0,
+                programs: progs.clone(),
+                reading: LoweredReading::Collapsed { program: progs[0].clone() },
+                observation_term: obs,
+                depends: Depends {
+                    family: [fam; 32],
+                    pool: "kalshi".into(),
+                    construction: constr.into(),
+                    ancestors: Vec::new(),
+                    sources: Vec::new(),
+                    tick_zero: tz,
+                    ambiguous: amb,
+                },
+            }
+        };
+        let relation = LoweredJointRelation {
+            claims: vec![
+                // Two separate constructions share `shared` program (multiplicity = 2).
+                make("COMMON-A", 1, "c-common-a", vec![shared.clone()], false, false, Some(sample_fixing(true))),
+                make("COMMON-B", 2, "c-common-b", vec![shared.clone()], false, false, Some(sample_fixing(true))),
+                // One unique-program construction (multiplicity = 1 in pool).
+                make("UNIQUE-C", 3, "c-unique", vec![unique], false, false, Some(sample_fixing(true))),
+                // Unrelated tick-zero & ambiguous claims in the same pool.
+                make("TZ-1", 4, "c-tz-1", vec![shared.clone()], true, false, None),
+                make("AMB-1", 5, "c-amb-1", vec![shared], false, true, Some(sample_fixing(false))),
+            ],
+            ..LoweredJointRelation::default()
+        };
+        let index = Index::of(&relation);
+        let ck = |code: &str| ClaimKey { registry: "kalshi market".into(), code: code.into() };
+
+        // 1. Open ListingDeclared on COMMON-A must withhold ONLY COMMON-A (never TZ-1 or AMB-1).
+        let (moved_list, _) = index.moved(&[Key::Listing(ck("COMMON-A"))]);
+        assert!(moved_list.contains(&ck("COMMON-A")));
+        assert!(!moved_list.contains(&ck("TZ-1")), "normal listing must not withhold pool tick-zero");
+        assert!(!moved_list.contains(&ck("AMB-1")), "normal listing must not withhold pool ambiguous");
+
+        // 2. Determination on compiled single-program COMMON-A must withhold ONLY COMMON-A.
+        let (moved_det, _) = index.moved(&[Key::Determination {
+            claim: ck("COMMON-A"),
+            family: Some([1; 32]),
+            pool: Some("kalshi".into()),
+        }]);
+        assert!(moved_det.contains(&ck("COMMON-A")));
+        assert!(!moved_det.contains(&ck("TZ-1")), "compiled common determination must not withhold pool tick-zero");
+        assert!(!moved_det.contains(&ck("AMB-1")), "compiled common determination must not withhold pool ambiguous");
+
+        // 3. Adversarial soundness: Determination on TZ-1 MUST withhold TZ-1 & pool tick-zero,
+        //    and ListingDeclared on UNIQUE-C MUST withhold TZ-1 (sole pool program).
+        let (moved_tz, _) = index.moved(&[Key::Determination {
+            claim: ck("TZ-1"),
+            family: Some([4; 32]),
+            pool: Some("kalshi".into()),
+        }]);
+        assert!(moved_tz.contains(&ck("TZ-1")));
+        assert!(moved_tz.contains(&ck("AMB-1")), "uncompiled TZ-1 determination must withhold ambiguous pool");
+
+        let (moved_uniq, _) = index.moved(&[Key::Listing(ck("UNIQUE-C"))]);
+        assert!(moved_uniq.contains(&ck("UNIQUE-C")));
+        assert!(moved_uniq.contains(&ck("TZ-1")), "sole pool program change must withhold pool tick-zero");
+    }
 }

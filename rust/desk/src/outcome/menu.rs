@@ -2478,22 +2478,31 @@ impl Scoped {
                     if !most.is_positive() || !range.contains(&range.last) {
                         continue;
                     }
-                    let chosen_lots = match &knee_size {
-                        Some(knee) if knee.is_positive() => {
+                    // Offer the knee-sized tranche (if strictly smaller than full capacity) AND
+                    // the full-capacity tranche so the solver is never artificially capped below
+                    // full bankroll deployment by a thin book's knee.
+                    let mut sizes: Vec<Q> = Vec::with_capacity(2);
+                    if let Some(knee) = &knee_size {
+                        if knee.is_positive() {
                             let knee_lots = Rounding::Up.apply(
                                 &PosQ::one(),
                                 &knee.over(exact::num::Sign::Pos, &m.lot),
                             );
-                            knee_lots.max(&range.first).min(&range.last)
+                            let clamped = knee_lots.max(&range.first).min(&range.last);
+                            if clamped != range.last {
+                                sizes.push(clamped);
+                            }
                         }
-                        Some(_) | None => range.last,
-                    };
-                    match bind_leg(m, side, mode, limit, lot_mul(&m.lot, &chosen_lots), false, inventory)
-                        .and_then(|(leg, lot, uses)| {
-                            Alternative::orders(ActKind::PassiveQuote, vec![leg], vec![lot], uses)
-                        }) {
-                        Ok(alt) => alternatives.push(alt),
-                        Err(reason) => refuse(format!("quote: {reason}")),
+                    }
+                    sizes.push(range.last.clone());
+                    for chosen_lots in sizes {
+                        match bind_leg(m, side, mode, limit.clone(), lot_mul(&m.lot, &chosen_lots), false, inventory)
+                            .and_then(|(leg, lot, uses)| {
+                                Alternative::orders(ActKind::PassiveQuote, vec![leg], vec![lot], uses)
+                            }) {
+                            Ok(alt) => alternatives.push(alt),
+                            Err(reason) => refuse(format!("quote: {reason}")),
+                        }
                     }
                 }
             }

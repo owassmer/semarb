@@ -12,6 +12,10 @@ type Unit = (String, Key);
 // Slot order preserves the original market traversal, including promotion
 // of the preceding bid when a later listing disappears.
 type Bids = BTreeMap<Unit, BTreeMap<usize, Q>>;
+/// Cross-pair asks keyed by `(origin, quote_asset)` -> `slot -> (base_asset, best_ask)` for
+/// 1-hop executable liquidation marking (`bid(base/numeraire) / ask(base/quote)`) when a held
+/// asset has no direct `asset/numeraire` orderbook on that venue.
+type CrossAsks = BTreeMap<Unit, BTreeMap<usize, (Key, Q)>>;
 pub(super) type Marks = BTreeMap<Unit, Q>;
 
 #[derive(Default)]
@@ -101,6 +105,7 @@ impl Schedule {
 struct Binding {
     dependencies: Vec<Key>,
     unit: Option<Unit>,
+    cross_quote: Option<Unit>,
     book: (String, Key),
     close: ScheduledTradingClose,
 }
@@ -116,6 +121,7 @@ pub struct BankrollIndex {
     bindings: BTreeMap<usize, Binding>,
     readers: BTreeMap<Key, BTreeSet<usize>>,
     bids: Bids,
+    cross_asks: CrossAsks,
     marks: Marks,
     deadlines: Deadlines,
 }
@@ -227,16 +233,21 @@ impl BankrollIndex {
             }
             let cell = &view.market.cells()[slot];
             let bid = cell.book.as_ref().and_then(|book| book.bids.first())
-                .filter(|level| level.price.is_positive());
-            let Some(level) = bid else {
+                .filter(|level| level.price.is_positive())
+                .map(|level| level.price.clone());
+            let ask = cell.book.as_ref().and_then(|book| book.asks.first())
+                .filter(|level| level.price.is_positive())
+                .map(|level| level.price.clone());
+            if bid.is_none() && ask.is_none() {
                 self.remove(slot);
                 continue;
-            };
+            }
+            let mut cross_pair: Option<(Key, Key)> = None;
             if !self.bindings.contains_key(&slot) {
                 let book = (cell.origin.clone(), scoped_key(cell.listing.id()));
                 let mut dependencies = Vec::new();
                 let mut close = ScheduledTradingClose::Absent;
-                let unit = view.listing_with_lineage_at(&cell.listing, now).and_then(|(listing, lineage)| {
+                let pair = view.listing_with_lineage_at(&cell.listing, now).and_then(|(listing, lineage)| {
                     dependencies = lineage;
                     close = listing.scheduled_trading_close();
                     for param in &listing.params {
@@ -247,63 +258,167 @@ impl BankrollIndex {
                     let Ok(Some(delivery)) = intake::forecast::delivery_at(view, &listing, now) else {
                         return None;
                     };
-                    (scoped_key(delivery.exchange.quote.id()) == numeraire)
-                        .then(|| (cell.origin.clone(), scoped_key(delivery.exchange.base.id())))
+                    Some((
+                        scoped_key(delivery.exchange.base.id()),
+                        scoped_key(delivery.exchange.quote.id()),
+                    ))
                 });
+                let (unit, cross_quote) = match pair {
+                    Some((base, quote)) if quote == numeraire => {
+                        (Some((cell.origin.clone(), base)), None)
+                    }
+                    Some((base, quote)) if base != numeraire && quote != numeraire => {
+                        cross_pair = Some((base, quote.clone()));
+                        (None, Some((cell.origin.clone(), quote)))
+                    }
+                    Some(_) | None => (None, None),
+                };
                 dependencies.push(book.1.clone());
                 dependencies.sort_unstable();
                 dependencies.dedup();
                 for key in &dependencies {
                     self.readers.entry(key.clone()).or_default().insert(slot);
                 }
-                self.bindings.insert(slot, Binding { dependencies, unit, book, close });
+                self.bindings.insert(slot, Binding { dependencies, unit, cross_quote, book, close });
             }
             if let Some(unit) = &self.bindings[&slot].unit {
-                self.bids.entry(unit.clone()).or_default().insert(slot, level.price);
+                if let Some(price) = bid {
+                    self.bids.entry(unit.clone()).or_default().insert(slot, price);
+                } else if let Some(rows) = self.bids.get_mut(unit) {
+                    rows.remove(&slot);
+                    if rows.is_empty() {
+                        self.bids.remove(unit);
+                    }
+                }
+            }
+            if let Some(quote_unit) = &self.bindings[&slot].cross_quote {
+                if let Some(ask_price) = ask {
+                    let base_key = match cross_pair {
+                        Some((base, _)) => Some(base),
+                        None => self
+                            .cross_asks
+                            .get(quote_unit)
+                            .and_then(|rows| rows.get(&slot).map(|(b, _)| b.clone()))
+                            .or_else(|| {
+                                view.listing_with_lineage_at(&cell.listing, now).and_then(|(listing, _)| {
+                                    match intake::forecast::delivery_at(view, &listing, now) {
+                                        Ok(Some(d)) => Some(scoped_key(d.exchange.base.id())),
+                                        Ok(None) | Err(_) => None,
+                                    }
+                                })
+                            }),
+                    };
+                    if let Some(base) = base_key {
+                        self.cross_asks
+                            .entry(quote_unit.clone())
+                            .or_default()
+                            .insert(slot, (base, ask_price));
+                    }
+                } else if let Some(rows) = self.cross_asks.get_mut(quote_unit) {
+                    rows.remove(&slot);
+                    if rows.is_empty() {
+                        self.cross_asks.remove(quote_unit);
+                    }
+                }
             }
         }
         self.origins = origins;
         self.cut = Some(view.cut_u64());
         self.numeraire = Some(numeraire.clone());
         self.marks.clear();
-        // A socket heartbeat can refresh many books without a price change.
-        // Probe only the collateral units held and stop at the first live bid.
+        let slot_live = |slot: usize,
+                         origin: &str,
+                         deadlines: &mut Deadlines|
+         -> bool {
+            let binding = &self.bindings[&slot];
+            let agreement = &view.market.cells()[slot].listing;
+            if !menu::listing_active(view, origin, agreement, now) {
+                return false;
+            }
+            match &binding.close {
+                ScheduledTradingClose::Declared(end) => {
+                    if now.starts_at_or_after(end) {
+                        return false;
+                    }
+                    deadlines.boundary(now, end);
+                }
+                ScheduledTradingClose::Conflicting(_) => return false,
+                ScheduledTradingClose::Absent => {}
+            }
+            if let Some(time) = view.lifecycle(origin, agreement).and_then(|r| r.effective_at.as_ref()) {
+                deadlines.boundary(now, time);
+            }
+            let Some(observed) = clocks.observed(&binding.book) else {
+                return false;
+            };
+            if observed > monotonic {
+                earliest(&mut deadlines.monotonic, observed);
+                return false;
+            }
+            true
+        };
+        // Direct executable bid in the numeraire (`base/numeraire`), plus 1-hop executable
+        // liquidation (`bid(bridge/numeraire) / ask(bridge/asset)`) when a held asset lacks a
+        // direct numeraire orderbook on its origin (e.g. USDC via BTC-USDC -> BTC-USD).
+        let mut missing_units: Vec<Unit> = Vec::new();
         for (origin, _, asset) in view.accounts().keys() {
+            if *asset == numeraire {
+                continue;
+            }
             let unit = (origin.clone(), asset.clone());
-            let Some(rows) = self.bids.get(&unit) else { continue };
             if self.marks.contains_key(&unit) {
                 continue;
             }
-            for (slot, price) in rows.iter().rev() {
-                let binding = &self.bindings[slot];
-                let agreement = &view.market.cells()[*slot].listing;
-                if !menu::listing_active(view, origin, agreement, now) {
-                    continue;
-                }
-                match &binding.close {
-                    ScheduledTradingClose::Declared(end) => {
-                        if now.starts_at_or_after(end) {
-                            continue;
-                        }
-                        deadlines.boundary(now, end);
+            let mut found = false;
+            if let Some(rows) = self.bids.get(&unit) {
+                for (slot, price) in rows.iter().rev() {
+                    if slot_live(*slot, origin, &mut deadlines) {
+                        self.marks.insert(unit.clone(), price.clone());
+                        found = true;
+                        break;
                     }
-                    ScheduledTradingClose::Conflicting(_) => continue,
-                    ScheduledTradingClose::Absent => {}
                 }
-                if let Some(time) = view.lifecycle(origin, agreement).and_then(|r| r.effective_at.as_ref()) {
-                    deadlines.boundary(now, time);
-                }
-                let Some(observed) = clocks.observed(&binding.book) else { continue };
-                if observed > monotonic {
-                    earliest(&mut deadlines.monotonic, observed);
+            }
+            if !found && !missing_units.contains(&unit) {
+                missing_units.push(unit);
+            }
+        }
+        for unit in missing_units {
+            let (origin, _) = &unit;
+            let Some(bridges) = self.cross_asks.get(&unit) else {
+                continue;
+            };
+            let mut best: Option<Q> = None;
+            for (&ask_slot, (bridge_base, ask_price)) in bridges {
+                if !ask_price.is_positive() || !slot_live(ask_slot, origin, &mut deadlines) {
                     continue;
                 }
-                if menu::current_at(observed, monotonic, true).is_err() {
+                let bridge_unit = (origin.clone(), bridge_base.clone());
+                let Some(direct_rows) = self.bids.get(&bridge_unit) else {
                     continue;
+                };
+                let mut bridge_bid: Option<Q> = None;
+                for (&bid_slot, bid_price) in direct_rows.iter().rev() {
+                    if slot_live(bid_slot, origin, &mut deadlines) {
+                        bridge_bid = Some(bid_price.clone());
+                        break;
+                    }
                 }
-                earliest(&mut deadlines.monotonic, observed + menu::validity_ns(true));
-                self.marks.insert(unit, price.clone());
-                break;
+                let Some(bid_price) = bridge_bid else {
+                    continue;
+                };
+                if let Ok(implied) = proposer::qmath::q_div(&bid_price, ask_price) {
+                    if implied.is_positive()
+                        && best.as_ref().is_none_or(|prev| {
+                            implied.compare(prev) == exact::num::Cmp::Greater
+                        })
+                    {
+                        best = Some(implied);
+                    }
+                }
+            }
+            if let Some(rate) = best {
+                self.marks.insert(unit, rate);
             }
         }
         self.deadlines = deadlines;
@@ -320,10 +435,19 @@ impl BankrollIndex {
             }
         }
         if let Some(unit) = binding.unit {
-            let bids = self.bids.get_mut(&unit).expect("registered bid");
-            bids.remove(&slot);
-            if bids.is_empty() {
-                self.bids.remove(&unit);
+            if let Some(bids) = self.bids.get_mut(&unit) {
+                bids.remove(&slot);
+                if bids.is_empty() {
+                    self.bids.remove(&unit);
+                }
+            }
+        }
+        if let Some(quote_unit) = binding.cross_quote {
+            if let Some(asks) = self.cross_asks.get_mut(&quote_unit) {
+                asks.remove(&slot);
+                if asks.is_empty() {
+                    self.cross_asks.remove(&quote_unit);
+                }
             }
         }
     }
@@ -361,12 +485,14 @@ fn recorded_exchange_bid_tracks_wallet_arrival_and_retirement() {
         net_liquidation: None, as_of: None, includes: None, params: Vec::new(),
     });
     assert!(check(view, stamp).0 == Some(original.price.clone()));
-    let expiry = check(view, stamp).1.expect("live bid has an expiry");
-    let before = Stamp { monotonic_ns: expiry - 1, ..stamp };
-    let expired = Stamp { monotonic_ns: expiry, ..stamp };
-    assert!(check(view, before).0 == Some(original.price.clone()));
-    assert!(check(view, expired).0.is_none());
-    assert!(check(view, expired).1.is_none());
+    // Continuous-socket books remain valid past the retired 2 s window until retired,
+    // closed, or superseded by a governing term boundary (never artificially expiring quiet books).
+    let quiet_later = Stamp {
+        monotonic_ns: stamp.monotonic_ns + menu::validity_ns(true) * 10,
+        ..stamp
+    };
+    assert!(check(view, quiet_later).0 == Some(original.price.clone()));
+    assert!(check(view, quiet_later).1.is_none());
     let snapshot = |price| view::Event::BookSnapshot {
         origin: "coinbase".into(), listing: listing.agreement.clone(),
         stream_id: 77, extent: exact::schema::BookExtent::Full, sequence: None,
@@ -405,4 +531,87 @@ fn recorded_exchange_bid_tracks_wallet_arrival_and_retirement() {
     assert!(check(view, stamp).0 == Some(original.price.clone()));
     assert!(check(view, Stamp { wall_ns: boundary, ..stamp }).0.is_none());
     assert!(check(view, stamp).0 == Some(original.price));
+}
+
+#[test]
+fn transitive_one_hop_book_marks_held_asset_without_direct_numeraire_pair() {
+    use exact::name::{Asset, Agreement, Quantity, Scoped};
+    use exact::schema::{Param, ParamValue};
+    let (mut fold, _) = crate::markout::tests::coinbase_book();
+    let view = fold.folded_mut();
+    let btc_usd = view.resolved_listing_by_code("coinbase", "BTC-USD").unwrap();
+    let delivery = intake::forecast::delivery(view, &btc_usd).unwrap().unwrap();
+    let usd = scoped_key(delivery.exchange.quote.id());
+    let btc_bid = view
+        .market
+        .book("coinbase", &btc_usd.agreement)
+        .unwrap()
+        .bids
+        .first()
+        .unwrap()
+        .price
+        .clone();
+    let usdc = Asset::of(Scoped::of(b"asset", b"USDC"));
+    let usdc_unit = ("coinbase".to_owned(), scoped_key(usdc.id()));
+    let stamp = view.last_stamp().unwrap();
+    let cut = view.cut_u64();
+
+    // Hold USDC on Coinbase with NO direct USDC-USD orderbook, plus a live BTC-USDC book.
+    view.apply(cut + 1, stamp, &view::Event::BalanceAttested {
+        origin: "coinbase".into(),
+        account: "spot".into(),
+        asset: usdc.clone(),
+        total_cash: Some(Q::from_u64(100)),
+        available: Some(Q::from_u64(100)),
+        hold: Some(Q::zero()),
+        net_liquidation: None,
+        as_of: None,
+        includes: None,
+        params: Vec::new(),
+    });
+    let btc_usdc_listing = Agreement::of(Scoped::of(b"coinbase product", b"BTC-USDC"));
+    let mut params: Vec<Param> = btc_usd
+        .params
+        .iter()
+        .filter(|p| p.quantity.id().code() != b"quote_currency")
+        .cloned()
+        .collect();
+    params.push(Param {
+        quantity: Quantity::of(Scoped::of(b"param", b"quote_currency")),
+        value: ParamValue::Asset { asset: usdc },
+    });
+    view.apply(cut + 2, stamp, &view::Event::ListingDeclared {
+        listing: btc_usdc_listing.clone(),
+        constituting_source: btc_usd.constituting_source.clone(),
+        params,
+        legs: Vec::new(),
+    });
+    // Ask on BTC-USDC is `btc_bid * 1001 / 1000`, so 1-hop executable rate is `1000 / 1001`.
+    let bridge_ask = btc_bid
+        .mul(&Q::from_u64(1001))
+        .over(exact::num::Sign::Pos, &exact::num::PosQ::whole(exact::num::PosMag::from_u64(1000).unwrap()));
+    view.apply(cut + 3, stamp, &view::Event::BookSnapshot {
+        origin: "coinbase".into(),
+        stream_id: 88,
+        listing: btc_usdc_listing,
+        extent: exact::schema::BookExtent::Full,
+        bids: vec![],
+        asks: vec![exact::schema::BookLevel { price: bridge_ask, qty: Q::one() }],
+        sequence: None,
+    });
+
+    let mut index = BankrollIndex::default();
+    let mut compiler = Compiler::default();
+    index.observe(&view.market.take_changed_slots());
+    let clocks = MarketClocks::at(&view.market, view.cut_u64());
+    let bankroll = index.freeze(view, &mut compiler, usd.clone(), stamp, &clocks).unwrap();
+    let expected = Q::from_u64(1000)
+        .over(exact::num::Sign::Pos, &exact::num::PosQ::whole(exact::num::PosMag::from_u64(1001).unwrap()));
+    assert!(
+        index.marks.get(&usdc_unit) == Some(&expected),
+        "1-hop BTC-USDC -> BTC-USD must mark USDC at exact executable rate",
+    );
+    let mut cold_idx = BankrollIndex::default();
+    let cold = cold_idx.freeze(view, &mut compiler, usd, stamp, &clocks).unwrap();
+    assert!(index.marks == cold_idx.marks && bankroll.same_funding(&cold));
 }

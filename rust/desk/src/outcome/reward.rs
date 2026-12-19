@@ -38,7 +38,7 @@
 //! bounded rate reaches that minimum by the period's end. Whether the desk rests on is its own
 //! later decisions', so that condition is the desk's plan and not a law.
 use super::{
-    bootstrap::{adverse_contact, Trials, RETENTION},
+    bootstrap::{adverse_contact, retention_prior, Trials},
     credal::{Accrual, CredalSet, Law, OrderRef},
     observation::{down, q_f64, up},
     sleeve::u64_to_f64,
@@ -85,13 +85,15 @@ const F64_MIN_NORMAL_SHIFT: i64 = -1000;
 // classified(wire_fact): number of spread_tier buckets (None, Some(0), Some(1), Some(2))
 const SPREAD_BUCKETS: usize = 4;
 
-/// When a reward period runs: either a single `[start, end)` window or a recurring per-local-day
-/// pool in an IANA time zone (midnight to midnight local time each day from `since` onward).
+/// When a reward period runs: either a single `[start, end)` window (clamped by `until` when the
+/// underlying market declares an earlier close) or a recurring per-local-day pool in an IANA time
+/// zone (midnight to midnight local time each day from `since` onward).
 #[derive(Clone, PartialEq, Eq)]
 pub enum Period {
     Fixed {
         start: UtcInstant,
         end: UtcInstant,
+        until: Option<UtcInstant>,
     },
     RecurringLocalDay {
         since: UtcInstant,
@@ -363,7 +365,11 @@ impl Program {
             Some(PeriodStart::LocalMidnight { .. }) | None => api_start.clone(),
         };
         let period = match instant(&spec.end) {
-            Some(end) => Period::Fixed { start, end },
+            Some(end) => Period::Fixed {
+                start,
+                end,
+                until: super::menu::declared_release(view, &market),
+            },
             None => {
                 let code =
                     kind_code.ok_or_else(|| fail("program: states no end and no period kind"))?;
@@ -387,10 +393,18 @@ impl Program {
                     }
                     PeriodEnd::BeforeEventStart { seconds } => {
                         let end = event_offset(*seconds)?;
-                        Period::Fixed { start, end }
+                        Period::Fixed {
+                            start,
+                            end,
+                            until: super::menu::declared_release(view, &market),
+                        }
                     }
                     PeriodEnd::Settlement => match super::menu::declared_release(view, &market) {
-                        Some(close) => Period::Fixed { start, end: close },
+                        Some(close) => Period::Fixed {
+                            start,
+                            end: close.clone(),
+                            until: Some(close),
+                        },
                         None => {
                             return Err(ReadError::WaitingMarket(
                                 market_key,
@@ -418,8 +432,13 @@ impl Program {
             .ok_or_else(|| fail("program: states no side share"))?
             .to_q();
         let valid_window = match &period {
-            Period::Fixed { start, end } => {
-                end.ticks_ns().to_q().compare(&start.ticks_ns().to_q()) == Cmp::Greater
+            Period::Fixed { start, end, until } => {
+                let s = start.ticks_ns().to_q();
+                let e = end.ticks_ns().to_q();
+                e.compare(&s) == Cmp::Greater
+                    && until
+                        .as_ref()
+                        .is_none_or(|close| close.ticks_ns().to_q().compare(&s) == Cmp::Greater)
             }
             Period::RecurringLocalDay { since, until, .. } => until.as_ref().is_none_or(|end| {
                 end.ticks_ns().to_q().compare(&since.ticks_ns().to_q()) == Cmp::Greater
@@ -465,11 +484,15 @@ impl Program {
     /// `None` where the program is not active at `now`.
     pub fn window_at(&self, now: &Q) -> Option<(Q, Q, Q)> {
         match &self.period {
-            Period::Fixed { start, end } => {
+            Period::Fixed { start, end, until } => {
                 let s = start.ticks_ns().to_q();
                 let e = end.ticks_ns().to_q();
-                if s.compare(now) != Cmp::Greater && e.compare(now) == Cmp::Greater {
-                    Some((s, e.clone(), e))
+                let effective_end = match until {
+                    Some(close) => e.min(&close.ticks_ns().to_q()),
+                    None => e.clone(),
+                };
+                if s.compare(now) != Cmp::Greater && effective_end.compare(now) == Cmp::Greater {
+                    Some((s, e, effective_end))
                 } else {
                     None
                 }
@@ -917,9 +940,21 @@ struct AnchorPair {
     quotes: Vec<(bool, AnchorQuote)>,
 }
 
+/// Program-declared competing score floor (`target * discount`, i.e., one tick behind target
+/// depth). Prevents dust-tip books (e.g., 0.05 contracts at the touch on a 500-contract program)
+/// from projecting a 50% static pool share onto sub-dollar quotes.
+fn competition_floor(program: &Program) -> Q {
+    if program.target.is_positive() && program.discount.is_positive() {
+        program.target.mul(&program.discount)
+    } else {
+        Q::zero()
+    }
+}
+
 impl AnchorPair {
     fn build(program: &Program, grid: &VenueGrid, book: &view::SocketBook) -> Self {
         let (tick, step) = grid;
+        let floor = competition_floor(program);
         let mut quotes = Vec::new();
         for (buy, levels, opposite) in [
             (true, &book.bids, &book.asks),
@@ -931,7 +966,8 @@ impl AnchorPair {
                 program, tick, buy, &w, anchor, opposite.first().as_ref().map(|l| &l.price), step.as_ref(),
             );
             let m = multiplier(program, tick, buy, &w, &limit);
-            let knee_size = positive(&m).map(|size| w.scores(program, tick, buy).over(Sign::Pos, &size));
+            let effective_scores = w.scores(program, tick, buy).max(&floor);
+            let knee_size = positive(&m).map(|size| effective_scores.over(Sign::Pos, &size));
             quotes.push((buy, AnchorQuote { limit, knee_size }));
         }
         Self {
@@ -1660,7 +1696,11 @@ impl Rewards {
         match Program::read_inner(view, &spec, params) {
             Ok(Some(program)) => {
                 self.refused.remove(&key);
-                if matches!(program.period, Period::RecurringLocalDay { until: None, .. }) {
+                if matches!(
+                    program.period,
+                    Period::RecurringLocalDay { until: None, .. }
+                        | Period::Fixed { until: None, .. }
+                ) {
                     let waiting = self.waiting.entry(program.market.clone()).or_default();
                     waiting.retain(|(id, _, _)| id != &key);
                     waiting.push((key.clone(), agreement.clone(), params.to_vec()));
@@ -1828,19 +1868,25 @@ impl Rewards {
 
     fn hash_programs(&self) -> crate::markout::Sha256 {
         let mut h = crate::markout::Sha256::new();
-        h.update(b"semarb:reward-counts:v3");
+        h.update(b"semarb:reward-counts:v4");
         for (key, program) in self.programs.iter() {
             crate::markout::field(&mut h, &key.0);
             crate::markout::field(&mut h, &key.1);
             crate::markout::field(&mut h, format_ratio(&program.reward).as_bytes());
             match &program.period {
-                Period::Fixed { start, end } => {
+                Period::Fixed { start, end, until } => {
                     h.update(b"F");
                     crate::markout::field(
                         &mut h,
                         format_ratio(&start.ticks_ns().to_q()).as_bytes(),
                     );
                     crate::markout::field(&mut h, format_ratio(&end.ticks_ns().to_q()).as_bytes());
+                    if let Some(u) = until {
+                        crate::markout::field(
+                            &mut h,
+                            format_ratio(&u.ticks_ns().to_q()).as_bytes(),
+                        );
+                    }
                 }
                 Period::RecurringLocalDay { since, tz, until } => {
                     h.update(b"R");
@@ -2658,7 +2704,8 @@ impl Rewards {
                                 None => (Trials::default(), 0, 0),
                             };
                             let adverse = up(adverse_contact(kind.tail_price, *hours, windows, fills));
-                            let retention = down(local.band(cohort.siblings(local, RETENTION)).0);
+                            let prior = retention_prior(*hours);
+                            let retention = down(local.band(cohort.siblings(local, prior)).0);
                             let default_accrued = Q::one().sub(&adverse).mul(&retention);
                             curve.push((adverse, retention, default_accrued));
                         }
@@ -2818,11 +2865,12 @@ impl Rewards {
                             }
                             let mine = leg.quantity.mul(&m);
                             let scores = own.scores.get_or_init(|| own.depth.scores(program, &tick, buy));
-                            if mine.is_zero() && scores.is_zero() {
+                            let effective = scores.max(&competition_floor(program));
+                            if mine.is_zero() && effective.is_zero() {
                                 continue;
                             }
                             let pool = program.side_snapshot_at(now).over(Sign::Pos, &program.snapshot_seconds);
-                            (share_rate(&pool, &mine, scores)?, std::sync::Arc::new(program.clone()))
+                            (share_rate(&pool, &mine, &effective)?, std::sync::Arc::new(program.clone()))
                         };
                         scoring.visited += 1;
                         rates.push(QuoteRate { id: id.clone(), program: program_arc, period, rate: rate.clone() });
@@ -3257,6 +3305,7 @@ mod tests {
             period: Period::Fixed {
                 start: view::terms::utc_from_wall_ns(NS_PER_SECOND),
                 end: view::terms::utc_from_wall_ns(10_001 * NS_PER_SECOND),
+                until: None,
             },
             target: Q::from_u64(target),
             discount,
@@ -3520,6 +3569,7 @@ mod tests {
         incentive.period = Period::Fixed {
             start: view::terms::utc_from_wall_ns(start),
             end: view::terms::utc_from_wall_ns(start + 300 * NS_PER_SECOND),
+            until: None,
         };
         let id = scoped_key(Agreement::of(Name::of(b"program", b"depth")).id());
         let mut ordered = Rewards::default();
@@ -4501,19 +4551,20 @@ mod tests {
         assert!(maintained.scores == cold.scores);
         assert_eq!(kept.laws.len(), exp.laws.len());
 
-        // 2. Mutating ONLY octave 0 (non-winning 1s octave) on the quote's OWN side still retains
-        //    via per-octave delta check when octave 0 does not beat the winning horizon (and matches cold!).
+        // 2. Mutating ONLY a non-winning octave (`octave = 10`, with low retention so it does not
+        //    beat the winning horizon) on the quote's OWN side still retains via per-octave delta
+        //    and matches cold bit-for-bit.
         for spread in [None, Some(0), Some(1), Some(2)] {
             for tail in [false, true] {
                 kinds.insert(
                     Kind {
                         origin: leg.origin.clone(),
                         buy: quote_buy,
-                        octave: 0,
+                        octave: 10,
                         tail_price: tail,
                         spread_tier: spread,
                     },
-                    Count { first: 2, windows: 200, filled: 10, retained: 185 * u128::from(GRID) },
+                    Count { first: 2, windows: 200, filled: 100, retained: 10 * u128::from(GRID) },
                 );
             }
         }
@@ -4530,7 +4581,7 @@ mod tests {
         let mut cold3 = RewardIndex::default();
         let (exp3, exp3_ref) = rewards.laws(&snap3, &scoped, &Default::default(), &Q::from_u64(wall3), &edit3, &mut cold3).unwrap();
         assert_eq!(delta_ref, exp3_ref);
-        assert!(maintained.retained_searches > 0, "non-winning octave-0 tick must retain via per-octave delta");
+        assert!(maintained.retained_searches > 0, "non-winning octave-10 tick must retain via per-octave delta");
         assert!(maintained.scores == cold3.scores);
         assert_eq!(delta_kept.laws.len(), exp3.laws.len());
 
@@ -4597,12 +4648,14 @@ mod tests {
         p1.period = Period::Fixed {
             start: view::terms::utc_from_wall_ns(0),
             end: view::terms::utc_from_wall_ns(100_000 * NS_PER_SECOND),
+            until: None,
         };
         let mut p2 = p1.clone();
         p2.reward = Q::from_u64(500);
         p2.period = Period::Fixed {
             start: view::terms::utc_from_wall_ns(0),
             end: view::terms::utc_from_wall_ns(10_000 * NS_PER_SECOND),
+            until: None,
         };
         rewards.state((b"prog".to_vec(), b"p1".to_vec()), p1.clone());
         rewards.state((b"prog".to_vec(), b"p2".to_vec()), p2);
@@ -4659,6 +4712,7 @@ mod tests {
         a1.period = Period::Fixed {
             start: view::terms::utc_from_wall_ns(0),
             end: view::terms::utc_from_wall_ns(20 * NS_PER_SECOND),
+            until: None,
         };
         let mut a2 = p1;
         a2.asset = (b"iso".to_vec(), b"BBB".to_vec());
@@ -4666,6 +4720,7 @@ mod tests {
         a2.period = Period::Fixed {
             start: view::terms::utc_from_wall_ns(0),
             end: view::terms::utc_from_wall_ns(100_000 * NS_PER_SECOND),
+            until: None,
         };
         mixed.state((b"prog".to_vec(), b"a1".to_vec()), a1);
         mixed.state((b"prog".to_vec(), b"a2".to_vec()), a2);
@@ -4684,6 +4739,61 @@ mod tests {
         assert!(mix_idx.scores == mix_cold.scores);
         assert_eq!(mix_kept.laws.len(), mix_exp.laws.len());
     }
+
+    #[test]
+    fn fixed_period_clamps_to_declared_release_and_dust_book_uses_competition_floor() {
+        // 1. Period::Fixed with a 12-day program end on a game closing in 2 hours must clamp
+        //    effective_end to 2 hours while preserving the 12-day snapshot denominator.
+        let mut p = program(500, q(3, 10), Q::zero(), false, None);
+        let day_ns = 86_400 * NS_PER_SECOND;
+        let hour_ns = 3_600 * NS_PER_SECOND;
+        p.period = Period::Fixed {
+            start: view::terms::utc_from_wall_ns(0),
+            end: view::terms::utc_from_wall_ns(12 * day_ns),
+            until: Some(view::terms::utc_from_wall_ns(2 * hour_ns)),
+        };
+        let now = Q::from_u64(hour_ns);
+        let (start, period_end, effective_end) = p.window_at(&now).expect("active before game close");
+        assert!(start == Q::zero());
+        assert!(period_end == Q::from_u64(12 * day_ns));
+        assert!(effective_end == Q::from_u64(2 * hour_ns));
+        assert!(p.window_at(&Q::from_u64(2 * hour_ns)).is_none(), "must stop accruing at game close");
+
+        // 2. Horizon-decayed retention prior decays multi-day unobserved octaves to ~0 while
+        //    remaining positive at short horizons.
+        assert!(retention_prior(1.0 / 3600.0) > 0.5);
+        assert!(retention_prior(18.0) < 1.0e-6);
+        assert!(retention_prior(291.0) < 1.0e-100);
+
+        // 3. Dust-tip book (0.05 contracts at touch, 500 contracts 10 ticks behind on a 500-target,
+        //    0.3-discount program) must apply competition_floor = 500 * 0.3 = 150 so a 0.05-contract
+        //    quote never sizes to 0.05 or claims 50% of the pool.
+        let mut view = Folded::default();
+        let listing = Agreement::of(Name::of(&market().0, &market().1));
+        let bids = vec![
+            BookLevel { price: q(50, 100), qty: q(5, 100) },
+            BookLevel { price: q(40, 100), qty: Q::from_u64(500) },
+        ];
+        let asks = vec![
+            BookLevel { price: q(51, 100), qty: q(5, 100) },
+            BookLevel { price: q(61, 100), qty: Q::from_u64(500) },
+        ];
+        view.market.snapshot(
+            "polymarket-us", 1, &listing, exact::schema::BookExtent::Full,
+            &bids, &asks, None, view::OriginState { epoch: 0, in_maintenance: false },
+            false, None, 1, view::Stamp { wall_ns: 1, monotonic_ns: 1 }, None,
+        );
+        let book = view.market.book("polymarket-us", &listing).unwrap();
+        let pair = AnchorPair::build(&p, &(cent(), None), book);
+        assert_eq!(pair.quotes.len(), 2);
+        for (_, quote) in &pair.quotes {
+            let knee = quote.knee_size.as_ref().expect("knee sized against competition floor");
+            assert!(
+                knee.compare(&Q::from_u64(150)) != Cmp::Less,
+                "dust-tip knee must reflect target*discount=150 floor"
+            );
+        }
+    }
 }
 
 mod checkpoint {
@@ -4701,10 +4811,11 @@ mod checkpoint {
     impl Store for Period {
         fn save(&self, out: &mut impl Write) -> io::Result<()> {
             match self {
-                Self::Fixed { start, end } => {
+                Self::Fixed { start, end, until } => {
                     false.save(out)?;
                     start.save(out)?;
-                    end.save(out)
+                    end.save(out)?;
+                    until.save(out)
                 }
                 Self::RecurringLocalDay { since, tz, until } => {
                     true.save(out)?;
@@ -4722,7 +4833,11 @@ mod checkpoint {
                     until: Store::load(input)?,
                 }
             } else {
-                Self::Fixed { start: Store::load(input)?, end: Store::load(input)? }
+                Self::Fixed {
+                    start: Store::load(input)?,
+                    end: Store::load(input)?,
+                    until: Store::load(input)?,
+                }
             })
         }
     }

@@ -24,7 +24,7 @@ impl Frozen {
 }
 
 impl State {
-    pub const CHECKPOINT_SCHEMA: &'static str = "semarb/prediction/9/sha2-0.11.3";
+    pub const CHECKPOINT_SCHEMA: &'static str = "semarb/prediction/10/sha2-0.11.3";
 
     pub fn new() -> Result<Self, String> {
         Ok(Self {

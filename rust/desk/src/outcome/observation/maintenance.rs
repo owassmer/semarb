@@ -131,6 +131,7 @@ impl Engine {
         &self,
         head: &Head,
         cut: Cut<'_>,
+        live_series: &[Series],
         kinds: &mut BTreeMap<String, u64>,
     ) -> Result<Forecast, String> {
         let mut state = self.0.lock().map_err(|_| "forecast graph interrupted")?;
@@ -159,7 +160,7 @@ impl Engine {
             cut.changes,
             reset,
         )?;
-        let forecast = state.update(head, &cut, snapshot, at_ms, reset, kinds)?;
+        let forecast = state.update(head, &cut, snapshot, live_series, at_ms, reset, kinds)?;
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
             let unchanged = state.prices.len() - state.evaluated;
             eprintln!("forecast_marginals {}", serde_json::json!({
@@ -175,16 +176,21 @@ impl Engine {
 }
 
 impl State {
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &mut self,
         head: &Head,
         cut: &Cut<'_>,
         snapshot: Snapshot,
+        live_series: &[Series],
         at_ms: i64,
         reset: bool,
         kinds: &mut BTreeMap<String, u64>,
     ) -> Result<Forecast, String> {
-        let mut affected = BTreeSet::new();
+        let mut affected: BTreeSet<Series> = live_series.iter().cloned().collect();
+        for series in live_series {
+            affected.extend(head.public.publisher_users(series).cloned());
+        }
         let mut dirty = BTreeSet::new();
         let mut updates = Updates::new();
         let mut market_keys = BTreeSet::new();
@@ -889,6 +895,7 @@ pub(super) fn check_replay(
                         projection: Default::default(),
                         refusals: BTreeMap::new(),
                     },
+                    &[],
                     at,
                     reset,
                     &mut BTreeMap::new(),
@@ -1069,6 +1076,7 @@ fn removed_changed_slot_retires_via_delta_name_while_unknown_slot_errors() {
             projection: Default::default(),
             refusals: BTreeMap::new(),
         },
+        &[],
         1_000,
         false,
         &mut BTreeMap::new(),
@@ -1113,6 +1121,7 @@ fn removed_changed_slot_retires_via_delta_name_while_unknown_slot_errors() {
             projection: Default::default(),
             refusals: BTreeMap::new(),
         },
+        &[],
         1_000,
         false,
         &mut BTreeMap::new(),

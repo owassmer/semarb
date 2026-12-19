@@ -10,8 +10,18 @@ const STRENGTH: f64 = 6.0;
 const WIDTH: f64 = 1.5;
 // classified(estimated_band): whole displayed IOC at the observed arrival
 pub(super) const IOC: f64 = 0.72;
-// classified(estimated_band): fraction retained by a program-eligible resting order
+// classified(estimated_band): fraction retained by a program-eligible resting order at short horizons
 pub(super) const RETENTION: f64 = 0.55;
+
+/// Horizon-decayed cold-start retention center for unobserved reward octaves.
+/// Resting orders face continuous-time cancel/dilution hazard, so unobserved multi-hour or
+/// multi-day horizons cannot assume the same retention as a 1-second window.
+pub(super) fn retention_prior(hours: f64) -> f64 {
+    if !hours.is_finite() || hours < 0.0 {
+        return 0.0;
+    }
+    RETENTION * (-hours).exp()
+}
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Trials {
@@ -83,7 +93,7 @@ pub(super) fn print_probability(prints: u64, volume: f64, required: f64, span: f
 /// measured on the actual exposure, even for a very thin prior.
 pub(super) fn adverse_contact(tail: bool, hours: f64, windows: u64, contacts: u64) -> f64 {
     // classified(estimated_band): launch adverse-contact intensity per hour for guarded quotes
-    let hourly = if tail { 0.0001 } else { 0.0005 };
+    let hourly = if tail { 0.01 } else { 0.05 };
     let exposure = u64_to_f64(windows) * hours;
     let events = u64_to_f64(contacts);
     let shape = 1.0 + events;

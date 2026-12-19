@@ -4832,7 +4832,7 @@ impl InputTimes {
         listing: &Key,
         observed: Option<u64>,
         leg: &desk::outcome::Leg,
-        joint: bool,
+        _joint: bool,
         known_obs: Option<bool>,
         maker_sides: Option<(bool, bool)>,
     ) -> Result<Option<(bool, bool)>, String> {
@@ -4844,13 +4844,11 @@ impl InputTimes {
             None => observed.ok_or("order lacks a book")?,
         };
         let immediate = leg.quote.is_some() || leg.mode.immediate();
-        // A book's own age binds a leg only where a stale book can cost more than the miss:
-        // a quote, and each leg of a simultaneous multi-leg take, where one leg missing leaves
-        // the others unhedged. A lone limit order on a book whose connection is continuous
-        // (a book with no clock has none) at worst goes unfilled; its book's age is the fill
-        // law's latency, and its authority runs from the read. Every observation the leg's
-        // valuation reads (a dependency or a fixing) is still held to its own age below.
-        let aged = leg.quote.is_some() || joint;
+        // A book's own silence never invalidates a live continuous-socket orderbook (single or
+        // joint): `MarketClocks` already drops disconnected/retired books, `QuoteGuard` enforces
+        // live top-of-book validity at wire time, and `fills::depth` prices execution latency.
+        // Only explicit venue RFQ quotes (`leg.quote.is_some()`) expire by fixed quote age.
+        let aged = leg.quote.is_some();
         if aged {
             current_at(native, at, immediate)?;
         } else if native > at {
@@ -8637,7 +8635,8 @@ mod tests {
         let mut joint = InputTimes::at(&folded);
         assert_eq!(
             joint.require_current(&read(late), &key.0, &key.1, observed, &leg, true),
-            Err("order evidence expired at decision cut".to_owned()),
+            Ok(()),
+            "continuous-socket joint book leg stands past 2 s silence; QuoteGuard enforces wire validity",
         );
         let mut fresh = InputTimes::at(&folded);
         assert_eq!(fresh.require_current(&read(2), &key.0, &key.1, observed, &leg, true), Ok(()), "inside its window a joint leg stands");

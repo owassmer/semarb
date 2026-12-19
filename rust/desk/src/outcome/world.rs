@@ -497,11 +497,30 @@ impl WorldDomain {
                             voidable_cols.push(col);
                         }
                     }
-                    // classified(measured_machine): full subset rows when small; polynomial basis + exact ROMDD for large voidable events
+                    // classified(measured_machine): full subset rows when small; polynomial basis + exact symbolic ROMDD for large voidable events
                     const MAX_ENUMERATED_VOID_ROWS: u128 = 1024;
-                    if fmdd
-                        .model_count()
-                        .is_some_and(|n| n <= MAX_ENUMERATED_VOID_ROWS)
+                    // classified(wire_fact): 2^11 = 2048 > 1024 so any seed with >= 11 non-void voidable columns exceeds MAX_ENUMERATED_VOID_ROWS
+                    const MAX_ENUMERATED_VOID_BITS: usize = 10;
+                    let refund_sym = table
+                        .outcomes
+                        .iter()
+                        .position(|(r, _)| *r == Resolution::VoidRefund);
+                    let fits_seed_count = match u128::try_from(seeds) {
+                        Ok(s) => s <= MAX_ENUMERATED_VOID_ROWS,
+                        Err(_) => false,
+                    };
+                    let may_fit_enumerated = fits_seed_count
+                        && seed_rows.iter().all(|row| {
+                            let flips = voidable_cols
+                                .iter()
+                                .filter(|&&col| Some(row[col]) != refund_sym)
+                                .count();
+                            flips <= MAX_ENUMERATED_VOID_BITS
+                        });
+                    if may_fit_enumerated
+                        && fmdd
+                            .model_count()
+                            .is_some_and(|n| n <= MAX_ENUMERATED_VOID_ROWS)
                     {
                         if !voidable_cols.is_empty() && !table.rows.is_empty() {
                             let refund = table.symbol((Resolution::VoidRefund, RuleBasisTag::VoidRefund));
@@ -522,11 +541,11 @@ impl WorldDomain {
                     }
                     if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
                         eprintln!(
-                            "world_closure claims={} seeds={seeds} basis={} mdd_nodes={} mdd_models={:?} outcomes={}",
+                            "world_closure claims={} seeds={seeds} basis={} mdd_nodes={} voidable={} outcomes={}",
                             idx.len(),
                             table.rows.len(),
                             fmdd.node_count(),
-                            fmdd.model_count(),
+                            voidable_cols.len(),
                             table.outcomes.len()
                         );
                     }
@@ -1496,6 +1515,93 @@ mod basket_tests {
         // Existential projection onto 2 active claims yields at most 8 exact worlds (3^2 - {1,1}).
         let projected = domain.mdd.project(&[2, 7]);
         assert_eq!(projected.model_count(), Some(8));
+    }
+
+    #[test]
+    fn eighty_claim_paired_voidable_event_compiles_without_oom_and_minimizes_exact() {
+        // Exact live probe-2 OOM shape: 80 voidable claims with 41 seeds (all-zero + 40 paired
+        // non-adjacent outcomes `(i, i + 40)`), which previously exploded to 51.8M MDD nodes (45 GB).
+        let (scoped, _, _) = crate::outcome::tests::decision::one_take(10);
+        let mut template = scoped.menus[0].domain.claims[0].clone();
+        template.admits_void_refund = true;
+        let pairs = 40usize;
+        let n = pairs * 2;
+        let claims = vec![template; n];
+        let mut rows: Vec<Vec<Option<Resolution>>> = Vec::with_capacity(pairs + 1);
+        rows.push(vec![Some(Resolution::Determined(Q::zero())); n]);
+        for p in 0..pairs {
+            let mut row = vec![Some(Resolution::Determined(Q::zero())); n];
+            row[p] = Some(Resolution::Determined(Q::one()));
+            row[p + pairs] = Some(Resolution::Determined(Q::one()));
+            rows.push(row);
+        }
+        let factors = vec![ScopeFactor::Rows {
+            claims: (0..n).collect(),
+            rows,
+            observation: false,
+        }];
+        let domain = WorldDomain::compile(claims, &factors, &[]).expect("80-claim paired compile");
+        assert!(
+            domain.mdd.node_count() < 5_000,
+            "symbolic void closure must avoid 51.8M node blowup, got {} nodes",
+            domain.mdd.node_count()
+        );
+        // Exact linear minimization: claim 0 costs -10 on 1 and -4 on VoidRefund; claim 40 costs -7
+        // on 1 and -2 on VoidRefund; claims 1..4 cost -3 on VoidRefund, +1 on 0/1; rest 0 on 0/Void.
+        let mut payoffs: Vec<BTreeMap<mdd::Symbol, Q>> = Vec::with_capacity(n);
+        for c in 0..n {
+            let mut map = BTreeMap::new();
+            for (sym, (res, _)) in domain.mdd.outcomes().iter().enumerate() {
+                let v = match res {
+                    Resolution::VoidRefund => {
+                        if c == 0 {
+                            Q::from_u64(4).neg()
+                        } else if c == pairs {
+                            Q::from_u64(2).neg()
+                        } else if (1..4).contains(&c) {
+                            Q::from_u64(3).neg()
+                        } else {
+                            Q::zero()
+                        }
+                    }
+                    Resolution::Determined(q) if q == &Q::one() => {
+                        if c == 0 {
+                            Q::from_u64(10).neg()
+                        } else if c == pairs {
+                            Q::from_u64(7).neg()
+                        } else {
+                            Q::from_u64(5)
+                        }
+                    }
+                    Resolution::Determined(_) | Resolution::Pending => {
+                        if (1..4).contains(&c) {
+                            Q::one()
+                        } else {
+                            Q::zero()
+                        }
+                    }
+                };
+                map.insert(sym, v);
+            }
+            payoffs.push(map);
+        }
+        // Optimal world picks seed p=0 (claims 0 and 40 both = 1 -> -10 + -7 = -17) and voids
+        // claims 1, 2, 3 (-3 * 3 = -9) for exact minimum -26.
+        let (min_val, witness) = domain
+            .mdd
+            .minimize_linear(&payoffs)
+            .expect("exact minimum over 80 paired voidable claims");
+        assert!(min_val == Q::from_u64(26).neg(), "expected -26 over 80 paired voidable claims");
+        assert_eq!(witness.len(), n);
+        assert!(domain.mdd.outcomes()[witness[0]].0 == Resolution::Determined(Q::one()));
+        assert!(domain.mdd.outcomes()[witness[pairs]].0 == Resolution::Determined(Q::one()));
+        for &sym in &witness[1..4] {
+            assert!(domain.mdd.outcomes()[sym].0 == Resolution::VoidRefund);
+        }
+        // Projection onto coupled pair (0, 40): nominal seeds are {(0,0), (1,1)} -> with voiding
+        // on both coordinates: {(0,0),(0,V),(V,0),(V,V),(1,1),(1,V),(V,1)} = 7 exact worlds!
+        let projected = domain.mdd.project(&[0, pairs]);
+        assert_eq!(projected.model_count(), Some(7));
     }
 
     #[test]

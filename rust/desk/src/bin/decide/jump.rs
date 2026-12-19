@@ -126,11 +126,7 @@ pub(super) fn land(
         if let Some(frontier) = target {
             // Both planes read their checkpoints at once, before either can be replaced, and
             // decode side by side. The attribution custody's steps reach is kept only if both open.
-            let mut policy_run = match tally.policy_run {
-                Some(run) => Some(run),
-                None if frontier > owner.epoch => Some((owner.epoch, owner.run)),
-                None => None,
-            };
+            let mut policy_run = tally.policy_run;
             let mut sleeves = tally.sleeves.clone();
             let attributed = carried.attributed;
             let (catalog, custody) = thread::scope(|scope| {
@@ -144,6 +140,42 @@ pub(super) fn land(
                             policy_run = Some((cut, *run_id));
                         } else if matches!(applied.receipt, Receipt::Stopped { .. }) {
                             policy_run = None;
+                        } else if policy_run.is_none() {
+                            if cut > owner.epoch {
+                                policy_run = Some((owner.epoch, owner.run));
+                            } else if cut < owner.epoch {
+                                // A custody checkpoint predating the current capture restart can
+                                // replay tail receipts of the prior capture run before reaching
+                                // `Receipt::Began` at `owner.epoch`. Recover that prior run from
+                                // the verified custody receipt rather than substituting the new
+                                // post-restart `owner` (which would falsely reject with
+                                // `invalid_activation_receipt`).
+                                match &applied.receipt {
+                                    Receipt::StagedDecision { cursor, .. }
+                                        if cursor.owner.epoch < owner.epoch =>
+                                    {
+                                        policy_run = Some((cursor.owner.epoch, cursor.owner.run));
+                                    }
+                                    Receipt::GrantActivation { payload } => {
+                                        if let Ok(ack) = serde_json::from_slice::<intake::execution::GrantReady>(payload) {
+                                            if ack.binding.owner.epoch < owner.epoch {
+                                                policy_run = Some((ack.binding.owner.epoch, ack.binding.owner.run));
+                                            }
+                                        }
+                                    }
+                                    Receipt::Began { .. }
+                                    | Receipt::Frame { .. }
+                                    | Receipt::OrderIntent
+                                    | Receipt::OrderOutcome
+                                    | Receipt::Forecast
+                                    | Receipt::StagedDecision { .. }
+                                    | Receipt::RetainedDecision
+                                    | Receipt::RejectedDecision { .. }
+                                    | Receipt::Word
+                                    | Receipt::Stopped { .. }
+                                    | Receipt::EconomicDecision => {}
+                                }
+                            }
                         }
                         sleeves.observe_receipt(&applied.receipt, cut, policy_run)?;
                         sleeves.observe_step(replica.view(), &applied.outcome);

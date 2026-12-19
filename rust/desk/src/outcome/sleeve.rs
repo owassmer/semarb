@@ -466,9 +466,10 @@ impl SleeveLedger {
                 let staged = Staged::new(seq, *digest, clients, orders, cursor, run)?;
                 if staged.scope.is_empty() {
                     self.staged_scopes.clear();
-                } else {
-                    self.staged_scopes.retain(|_, existing| existing.scope != staged.scope);
                 }
+                // Do not evict an earlier in-flight staged policy for the same scope before its
+                // `GrantActivation` lands: concurrent island submissions can stage decision #2
+                // while decision #1's custody activation is still in flight.
                 self.staged_scopes.insert(seq, staged);
             }
             Receipt::GrantActivation { payload } => {
@@ -476,6 +477,10 @@ impl SleeveLedger {
                 let next = self.staged_scopes.get(&grant.seq).ok_or("activation without a staged policy")?;
                 next.verify(&grant)?;
                 let mut next = self.staged_scopes.remove(&grant.seq).expect("validated activation");
+                // Retire only strictly older unactivated stagings for the same scope.
+                self.staged_scopes.retain(|&other_seq, existing| {
+                    other_seq > grant.seq || existing.scope != next.scope
+                });
                 for id in grant.failed.keys() {
                     next.orders.remove(id);
                 }

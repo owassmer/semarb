@@ -1781,6 +1781,67 @@ impl Head {
         self.forecast(lowered, scoped, issued, kinds, source, (cut, custody), Some(changes))
     }
 
+    /// Sync any newer whole-millisecond publisher stream ticks present in `view.stream_ticks()`
+    /// (e.g. from `LiveCellsReader` ahead of the background empirical fold) onto a lightweight
+    /// per-cut pricing copy so `regions::publication` binds the exact live publication instead of
+    /// refusing as `"observation: absent or superseded guard publication"`.
+    fn with_live_ticks(&self, view: &dyn Source) -> Result<Option<(Self, Vec<Series>)>, String> {
+        if !self.pricing_only {
+            return Ok(None);
+        }
+        let mut pending: Vec<(i64, u64, Series, &view::StreamTickState)> = Vec::new();
+        for tick in view.stream_ticks().values() {
+            let Some(at) = &tick.valid_at else {
+                continue;
+            };
+            let ns = instant_ns(at)?;
+            // classified(wire_fact): one millisecond in nanoseconds
+            const NS_PER_MS: i128 = 1_000_000;
+            if ns.rem_euclid(NS_PER_MS) != 0 {
+                continue;
+            }
+            let series = Series {
+                publisher: key(PUBLISHER, tick.quantity.id().registry()),
+                id: tick.quantity.id().code().to_vec(),
+            };
+            if scoped_key(tick.party.id()) != series.publisher {
+                continue;
+            }
+            let at_ms = i64::try_from(ns.div_euclid(NS_PER_MS)).map_err(|_| "an instant out of range")?;
+            let normalized = tick.unit.quantity(&tick.value);
+            let already = self.paths.get(&series).is_some_and(|path| {
+                path.value(at_ms).or_else(|| path.intermediate.get(&at_ms)) == Some(&normalized)
+            });
+            if !already {
+                pending.push((at_ms, tick.cut, series, tick));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        pending.sort_by_key(|(at_ms, cut, _, _)| (*at_ms, *cut));
+        let mut synced = self.pricing_snapshot().0;
+        let mut moved_series = Vec::new();
+        for (_, _, series, tick) in pending {
+            let event = Event::StreamTick {
+                party: tick.party.clone(),
+                quantity: tick.quantity.clone(),
+                stream_label: tick.stream_label.clone(),
+                value: tick.value.clone(),
+                unit: tick.unit.clone(),
+                valid_at: tick.valid_at.clone(),
+            };
+            synced.observe(&event)?;
+            if !moved_series.contains(&series) {
+                moved_series.push(series);
+            }
+        }
+        // Keep `signals.revision` anchored to the empirical fold so incremental `maintenance`
+        // never observes a non-monotonic revision jump on the next cut.
+        synced.signals = self.signals.clone();
+        Ok(Some((synced, moved_series)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forecast(
         &self,
@@ -1806,7 +1867,21 @@ impl Head {
         {
             return Err("observation: market and menu disagree on decision cut or clock".into());
         }
-        self.outputs.issue(self, maintenance::Cut {lowered, scoped, issued, view, changes: changes.as_ref()}, kinds)
+        if let Some((synced, moved_series)) = self.with_live_ticks(view)? {
+            self.outputs.issue(
+                &synced,
+                maintenance::Cut { lowered, scoped, issued, view, changes: changes.as_ref() },
+                &moved_series,
+                kinds,
+            )
+        } else {
+            self.outputs.issue(
+                self,
+                maintenance::Cut { lowered, scoped, issued, view, changes: changes.as_ref() },
+                &[],
+                kinds,
+            )
+        }
     }
 }
 

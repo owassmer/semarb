@@ -27,12 +27,12 @@ const YEAR: f64 = 31_536_000.0;
 pub(super) const INITIAL_VARIANCE: (f64, f64) = (0.20 * 0.20 / YEAR, 1.20 * 1.20 / YEAR);
 // classified(estimated_band): prior precision of empirical calibration, in independent windows.
 pub(super) const PRIOR_WINDOWS: f64 = 32.0;
-// classified(estimated_band): 50 bp non-executable quote priority and staleness buffer.
-pub(super) const QUOTE_EXECUTION_BUFFER: f64 = 0.005;
-// classified(estimated_band): short-horizon jump/model-failure prior floor (50 bp).
-const JUMP_FLOOR: f64 = 0.005;
-// classified(estimated_band): multi-day jump/model-failure prior ceiling (250 bp).
-const JUMP_CAP: f64 = 0.025;
+// classified(estimated_band): 10 bp non-executable quote priority and staleness buffer.
+pub(super) const QUOTE_EXECUTION_BUFFER: f64 = 0.001;
+// classified(estimated_band): short-horizon jump/model-failure prior floor (10 bp).
+const JUMP_FLOOR: f64 = 0.001;
+// classified(estimated_band): multi-day jump/model-failure prior ceiling (100 bp).
+const JUMP_CAP: f64 = 0.010;
 // classified(wire_fact): seconds in an hour.
 const HOUR_SECONDS: f64 = 3600.0;
 /// Horizon-scaled jump/model-failure prior mass, shrinking cleanly as calibrated trials accumulate.
