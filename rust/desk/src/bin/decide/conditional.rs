@@ -638,10 +638,8 @@ type Sender = std::sync::mpsc::Sender<Result<Answer, String>>;
 pub(super) struct Change {
     pub(super) shadow_read: Option<Instant>,
     pending: AtomicBool,
-    superseded: AtomicBool,
     sender: OnceLock<std::sync::Weak<Sender>>,
     solo: OnceLock<Arc<AtomicBool>>,
-    live_stop: OnceLock<Arc<AtomicBool>>,
 }
 
 impl Change {
@@ -657,24 +655,6 @@ impl Change {
             let _ = sender.send(Ok(Answer::Changed));
         }
         if let Some(stop) = self.solo.get() {
-            stop.store(true, Ordering::Release);
-        }
-    }
-
-    /// Immediately interrupt an in-flight search whose exact `scope_key` has been
-    /// superseded by a freshly prepared newer cut, preventing obsolete searches
-    /// from stacking across search workers.
-    pub(super) fn supersede(&self) {
-        self.superseded.store(true, Ordering::Release);
-        if let Some(stop) = self.live_stop.get() {
-            stop.store(true, Ordering::Release);
-        }
-        self.notify();
-    }
-
-    fn attach_stop(&self, stop: &Arc<AtomicBool>) {
-        let _ = self.live_stop.set(Arc::clone(stop));
-        if self.superseded.load(Ordering::Acquire) {
             stop.store(true, Ordering::Release);
         }
     }
@@ -1170,9 +1150,6 @@ fn run(
         stop,
         funded: OnceLock::new(),
     };
-    if let Some(change) = &input.change {
-        change.attach_stop(&auction.stop);
-    }
     if work.is_empty() {
         let live = input.expiry.is_some() || input.change.is_some();
         let priced = input.solve(input.credal, None, None, active_expiry, &auction, |priced| {

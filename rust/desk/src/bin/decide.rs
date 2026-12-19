@@ -3845,19 +3845,33 @@ struct SearchTask {
     change: Option<Arc<conditional::Change>>,
 }
 
-/// Async multi-worker search pool decoupled from `"prepare"`, the fold loop, and every scope's
-/// `PolicyCursor`. `"prepare"` drops `PricingSnapshot` immediately and fans dirty islands here;
-/// search workers run `proposer::search` 100% lock-free and hand each finished island straight
-/// to its own scope's async submitter lane in `SubmitterHub`. Each scope carries its own
-/// `conditional::Change` so a newer cut on one venue never interrupts an in-flight search on
-/// another venue.
-type ScopeChanges = Arc<Mutex<BTreeMap<String, (u64, Arc<conditional::Change>)>>>;
+/// Per-scope coalescing queue for [`SearchPool`].
+///
+/// At most one active search runs per `scope_key` at a time (zero same-scope stacking across
+/// workers), while distinct venues/islands run concurrently in parallel. Newer cuts for a busy
+/// `scope_key` coalesce in `pending` (keeping only the freshest unstarted cut) and notify the
+/// active search only to skip post-certification speculative branches — NEVER preempting an
+/// active search before it finishes certifying and emitting live orders.
+#[derive(Default)]
+struct SearchQueue {
+    running: BTreeMap<String, Option<Arc<conditional::Change>>>,
+    pending: BTreeMap<String, SearchTask>,
+    closed: bool,
+}
 
 struct SearchPool {
-    tx: std::sync::mpsc::SyncSender<SearchTask>,
-    in_flight: Arc<(Mutex<usize>, Condvar)>,
+    queue: Arc<(Mutex<SearchQueue>, Condvar)>,
     latest_decided: Arc<std::sync::atomic::AtomicU64>,
-    active_changes: ScopeChanges,
+}
+
+impl Drop for SearchPool {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut q) = lock.lock() {
+            q.closed = true;
+            cvar.notify_all();
+        }
+    }
 }
 
 impl SearchPool {
@@ -3866,39 +3880,40 @@ impl SearchPool {
         submit: Arc<SubmitterHub>,
     ) -> Result<Self, String> {
         let count = workers.max(1);
-        // classified(measured_machine): queue depth holds concurrent dirty islands across all active venues without stalling prepare
-        const SEARCH_QUEUE: usize = 16;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<SearchTask>(SEARCH_QUEUE.max(count));
-        let rx = Arc::new(Mutex::new(rx));
-        let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let queue = Arc::new((Mutex::new(SearchQueue::default()), Condvar::new()));
         let latest_decided = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let active_changes: ScopeChanges = Arc::new(Mutex::new(BTreeMap::new()));
         for idx in 0..count {
-            let rx = Arc::clone(&rx);
+            let queue = Arc::clone(&queue);
             let submit = Arc::clone(&submit);
-            let in_flight = Arc::clone(&in_flight);
             let latest_decided = Arc::clone(&latest_decided);
-            let active_changes = Arc::clone(&active_changes);
             std::thread::Builder::new()
                 .name(format!("search-{idx}"))
                 .spawn(move || {
                     loop {
                         let task = {
-                            let Ok(guard) = rx.lock() else { break };
-                            match guard.recv() {
-                                Ok(t) => t,
-                                Err(_) => break,
+                            let (lock, cvar) = &*queue;
+                            let Ok(mut q) = lock.lock() else { break };
+                            loop {
+                                let ready = q
+                                    .pending
+                                    .keys()
+                                    .find(|scope| !q.running.contains_key(scope.as_str()))
+                                    .cloned();
+                                if let Some(scope) = ready {
+                                    let task = q.pending.remove(&scope).expect("ready key present");
+                                    q.running.insert(scope, task.change.clone());
+                                    break Some(task);
+                                }
+                                if q.closed && q.pending.is_empty() {
+                                    break None;
+                                }
+                                let Ok(next) = cvar.wait(q) else { return };
+                                q = next;
                             }
                         };
+                        let Some(task) = task else { break };
+                        let scope_key = task.scope_key.clone();
                         let result = (task.search)();
-                        if let Ok(mut map) = active_changes.lock() {
-                            let remove = map
-                                .get(&task.scope_key)
-                                .is_some_and(|(c, _)| *c == task.cut);
-                            if remove {
-                                map.remove(&task.scope_key);
-                            }
-                        }
                         let ok = result.is_ok();
                         let job = ScopeSubmitJob {
                             cut: task.cut,
@@ -3907,7 +3922,7 @@ impl SearchPool {
                             seed: Arc::clone(&task.issue.seed),
                             timeout: task.issue.timeout(),
                         };
-                        match submit.dispatch(&task.scope_key, job) {
+                        match submit.dispatch(&scope_key, job) {
                             Ok(()) => {
                                 if ok {
                                     latest_decided
@@ -3918,62 +3933,55 @@ impl SearchPool {
                                 submit.fail(reason);
                             }
                         }
-                        let (lock, cvar) = &*in_flight;
-                        if let Ok(mut n) = lock.lock() {
-                            *n = n.checked_sub(1).expect("search in_flight underflow");
+                        let (lock, cvar) = &*queue;
+                        if let Ok(mut q) = lock.lock() {
+                            q.running.remove(&scope_key);
+                            cvar.notify_all();
                         }
-                        cvar.notify_all();
                     }
                 })
                 .map_err(|e| format!("search worker {idx}: {e}"))?;
         }
         Ok(Self {
-            tx,
-            in_flight,
+            queue,
             latest_decided,
-            active_changes,
         })
     }
 
     fn enqueue(&self, task: SearchTask) -> Result<(), String> {
-        if let Ok(mut map) = self.active_changes.lock() {
-            if let Some((prev_cut, prev_change)) = map.get(&task.scope_key) {
-                if task.cut > *prev_cut {
-                    prev_change.supersede();
-                }
-            }
-            if let Some(ref change) = task.change {
-                map.insert(task.scope_key.clone(), (task.cut, Arc::clone(change)));
-            }
-        }
-        {
-            let (lock, _) = &*self.in_flight;
-            let mut n = lock.lock().map_err(|_| "search pool lock poisoned")?;
-            *n += 1;
-        }
-        if self.tx.send(task).is_err() {
-            let (lock, cvar) = &*self.in_flight;
-            if let Ok(mut n) = lock.lock() {
-                *n = n.checked_sub(1).expect("search in_flight underflow");
-            }
-            cvar.notify_all();
+        let (lock, cvar) = &*self.queue;
+        let mut q = lock.lock().map_err(|_| "search pool lock poisoned")?;
+        if q.closed {
             return Err("search worker pool stopped".into());
+        }
+        if let Some(Some(active_change)) = q.running.get(&task.scope_key) {
+            // Signal post-certification speculative branches to yield once active certification
+            // finishes, without ever killing the in-flight active search itself.
+            active_change.notify();
+        }
+        let replace = match q.pending.get(&task.scope_key) {
+            Some(existing) => task.cut >= existing.cut,
+            None => true,
+        };
+        if replace {
+            q.pending.insert(task.scope_key.clone(), task);
+            cvar.notify_one();
         }
         Ok(())
     }
 
     fn idle(&self) -> bool {
-        match self.in_flight.0.lock() {
-            Ok(n) => *n == 0,
+        match self.queue.0.lock() {
+            Ok(q) => q.running.is_empty() && q.pending.is_empty(),
             Err(_) => false,
         }
     }
 
     fn wait_idle(&self) -> Result<(), String> {
-        let (lock, cvar) = &*self.in_flight;
-        let mut n = lock.lock().map_err(|_| "search pool lock poisoned")?;
-        while *n > 0 {
-            n = cvar.wait(n).map_err(|_| "search pool lock poisoned")?;
+        let (lock, cvar) = &*self.queue;
+        let mut q = lock.lock().map_err(|_| "search pool lock poisoned")?;
+        while !q.running.is_empty() || !q.pending.is_empty() {
+            q = cvar.wait(q).map_err(|_| "search pool lock poisoned")?;
         }
         Ok(())
     }
