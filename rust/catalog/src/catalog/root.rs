@@ -30,7 +30,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc,
     },
     thread::{self, JoinHandle},
@@ -348,6 +348,10 @@ impl<W: Write> Write for HashingZstdWriter<'_, W> {
     }
 }
 
+/// Monotonic per-process nonce ensuring concurrent `try_submit` and `flush_and_join` staging
+/// writes at the same `(identity, cut)` never share or unlink each other's `.tmp` path.
+static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
 struct StagedRoot {
     tmp_path: PathBuf,
     final_path: PathBuf,
@@ -375,7 +379,11 @@ fn stage_root_file_streaming(
     fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let tag = identity.tag();
     let final_path = dir.join(format!("root_{tag}_{cut:020}.zst"));
-    let tmp_path = dir.join(format!(".root_{tag}_{cut:020}.{}.zst.tmp", std::process::id()));
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(
+        ".root_{tag}_{cut:020}.{}.{nonce}.zst.tmp",
+        std::process::id()
+    ));
     let write_res = (|| -> io::Result<(u64, u64)> {
         let mut file = File::create(&tmp_path)?;
         file.write_all(&[0u8; HEADER_BYTES])?;
@@ -511,7 +519,11 @@ pub fn write_root_file(
     };
     let tag = identity.tag();
     let final_path = dir.join(format!("root_{tag}_{cut:020}.zst"));
-    let tmp_path = dir.join(format!(".root_{tag}_{cut:020}.{}.zst.tmp", std::process::id()));
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(
+        ".root_{tag}_{cut:020}.{}.{nonce}.zst.tmp",
+        std::process::id()
+    ));
     let write_res = (|| -> io::Result<u64> {
         let mut file = File::create(&tmp_path)?;
         file.write_all(&header.encode())?;
@@ -550,34 +562,42 @@ fn reconstruct_replica(
     view_cut: u64,
     chain: [u8; 32],
 ) -> Result<Replica, String> {
-    let replica = match ops::open_through(ops_dir, Some(blobs.clone()), cut, |_, _| Ok(())) {
-        Ok(Some(opened)) => opened.replica,
-        Ok(None) => {
-            let mut steps = ops::Steps::open_store(ops_dir)
-                .map_err(|e| format!("no ops checkpoint before {cut} and store cannot open from 0: {e}"))?;
-            let mut replica = Replica::new_for(Some(intake::Plane::Catalog), Some(blobs.clone()));
-            while let Some(published) = steps
-                .next_step()
-                .map_err(|e| format!("read ops step before {cut}: {e}"))?
-            {
-                if published.step.cut() >= cut {
-                    break;
-                }
-                replica
-                    .advance(&published.step)
-                    .map_err(|e| format!("apply ops step {}: {e:?}", published.step.cut()))?;
+    let (replica, actual_chain) =
+        match ops::open_through(ops_dir, Some(blobs.clone()), cut, |_, _| Ok(())) {
+            Ok(Some(opened)) => {
+                let c = opened.replica.chain();
+                (opened.replica, c)
             }
-            replica
-        }
-        Err(e) => return Err(format!("open ops through {cut}: {e}")),
-    };
+            Ok(None) => {
+                let mut steps = ops::Steps::open_store(ops_dir).map_err(|e| {
+                    format!("no ops checkpoint before {cut} and store cannot open from 0: {e}")
+                })?;
+                let mut replica =
+                    Replica::new_for(Some(intake::Plane::Catalog), Some(blobs.clone()));
+                let mut last_chain = None;
+                while let Some(published) = steps
+                    .next_step()
+                    .map_err(|e| format!("read ops step before {cut}: {e}"))?
+                {
+                    if published.step.cut() >= cut {
+                        break;
+                    }
+                    replica
+                        .advance(&published.step)
+                        .map_err(|e| format!("apply ops step {}: {e:?}", published.step.cut()))?;
+                    last_chain = Some(published.chain);
+                }
+                (replica, last_chain)
+            }
+            Err(e) => return Err(format!("open ops through {cut}: {e}")),
+        };
     if replica.view().cut_u64() != view_cut {
         return Err(format!(
             "ops view_cut {} differs from Meaning root view_cut {view_cut} at cut {cut}",
             replica.view().cut_u64()
         ));
     }
-    if replica.chain() != Some(chain) {
+    if actual_chain != Some(chain) {
         return Err(format!(
             "ops chain differs from Meaning root chain {} at cut {cut}",
             hex32(&chain)
@@ -1090,6 +1110,17 @@ mod tests {
             read_and_verify_payload(path, &header).is_err(),
             "tampered streamed Meaning root must fail closed"
         );
+        // Same-cut try_submit + flush_and_join must use distinct .tmp nonces with zero ENOENT race.
+        let writer2 = RootWriter::spawn(ops.clone(), id, MAX_KEPT_ROOTS).expect("spawn writer 2");
+        assert!(writer2.try_submit(124, 124, chain, &one));
+        writer2
+            .flush_and_join(Some(RootSnapshot {
+                cut: 124,
+                view_cut: 124,
+                chain,
+                one: &one,
+            }))
+            .expect("same-cut try_submit + flush_and_join must never collide on .tmp");
         fs::remove_dir_all(&ops).expect("cleanup");
     }
 }

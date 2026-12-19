@@ -1033,7 +1033,7 @@ impl Store {
         };
         let mut bytes = Vec::new();
         mark.encode(&mut bytes);
-        write_whole(&self.dir, &format!("checkpoint_{cut:020}.snap"), &[&bytes, snapshot], checkpoints, cut, self.keep)
+        write_whole(&self.dir, &format!("checkpoint_{cut:020}.snap"), &[&bytes, snapshot], checkpoints, cut, self.keep, true)
     }
 
     /// Go on storing at receipt `resumes`, after a stop that left the receipts from the store's
@@ -1055,7 +1055,7 @@ impl Store {
         self.market.close()?;
         let mut bytes = Vec::new();
         resumes.encode(&mut bytes);
-        write_whole(&self.dir, &format!("{GAP}_{after:020}.{GAP}"), &[&bytes], |_| Ok(Vec::new()), after, Keep::Every)?;
+        write_whole(&self.dir, &format!("{GAP}_{after:020}.{GAP}"), &[&bytes], |_| Ok(Vec::new()), after, Keep::Every, false)?;
         self.next = resumes;
         Ok(())
     }
@@ -1092,7 +1092,7 @@ impl Store {
         };
         let mut bytes = Vec::new();
         mark.encode(&mut bytes);
-        write_whole(&self.dir, &format!("carried_{cut:020}.state"), &[&bytes, carried], carried_checkpoints, cut, self.keep)
+        write_whole(&self.dir, &format!("carried_{cut:020}.state"), &[&bytes, carried], carried_checkpoints, cut, self.keep, false)
     }
 
     /// Flush both streams' open segments to the operating system.
@@ -1148,7 +1148,16 @@ fn oldest_kept(dir: &Path, keep: Keep, cut: u64) -> io::Result<Option<u64>> {
     }
     let Some(kept) = keep.kept() else { return Ok(None) };
     let held = checkpoints(dir)?;
-    let oldest = held.iter().rev().take(kept).next_back().map(|(at, _)| (*at).min(cut));
+    let pinned = pinned_meaning_checkpoint(dir, &held);
+    let oldest = held
+        .iter()
+        .rev()
+        .take(kept)
+        .next_back()
+        .map(|(at, _)| match pinned {
+            Some(pin) => (*at).min(cut).min(pin),
+            None => (*at).min(cut),
+        });
     oldest.map(Some).ok_or_else(|| invalid(format!("{} holds no checkpoint after writing one at {cut}", dir.display())))
 }
 
@@ -1355,7 +1364,7 @@ fn cross_gap(dir: &Path, blobs: Option<BlobStore>, keep: Keep) -> Result<Option<
     sync_segments(dir, cut)?;
     let mut head = Vec::new();
     stands.encode(&mut head);
-    write_whole(dir, &format!("checkpoint_{cut:020}.snap"), &[&head, &snapshot], checkpoints, cut, keep)?;
+    write_whole(dir, &format!("checkpoint_{cut:020}.snap"), &[&head, &snapshot], checkpoints, cut, keep, true)?;
     if let Some(oldest) = oldest_kept(dir, keep, cut)? {
         prune_before(dir, oldest)?;
     }
@@ -1486,7 +1495,7 @@ fn advance_to(
         sync_segments(dir, cut)?;
         let mut head = Vec::new();
         stands.encode(&mut head);
-        write_whole(dir, &format!("checkpoint_{cut:020}.snap"), &[&head, &snapshot], checkpoints, cut, keep)?;
+        write_whole(dir, &format!("checkpoint_{cut:020}.snap"), &[&head, &snapshot], checkpoints, cut, keep, true)?;
         if let Some(oldest) = oldest_kept(dir, keep, cut)? {
             prune_before(dir, oldest)?;
         }
@@ -1549,7 +1558,7 @@ fn prune_before(dir: &Path, cut: u64) -> io::Result<()> {
     let mut removed = false;
     let mut remove_segment = |path: &Path| -> io::Result<()> {
         if !removed && !pruned(dir) {
-            write_whole(dir, PRUNED, &[], |_| Ok(Vec::new()), cut, Keep::Every)?;
+            write_whole(dir, PRUNED, &[], |_| Ok(Vec::new()), cut, Keep::Every, false)?;
         }
         fs::remove_file(path)?;
         removed = true;
@@ -2254,9 +2263,63 @@ fn marked(dir: &Path, kind: &str, extension: &str) -> io::Result<Vec<(u64, PathB
     Ok(found)
 }
 
+fn parse_meaning_root_cut(name: &str) -> Option<u64> {
+    let mut parts = name.split('.');
+    let stem = parts.next()?;
+    if parts.next() != Some("zst") || parts.next().is_some() {
+        return None;
+    }
+    let mut segs = stem.split('_');
+    if segs.next() != Some("root") {
+        return None;
+    }
+    let second = segs.next()?;
+    let raw = match (segs.next(), segs.next()) {
+        (None, None) => second,
+        (Some(cut), None) => cut,
+        _ => return None,
+    };
+    let Ok(v) = raw.parse::<u64>() else {
+        return None;
+    };
+    Some(v)
+}
+
+/// The newest full checkpoint strictly preceding the newest persisted Meaning root under
+/// `<dir>/meaning/` (if any): pinning it prevents `--keep N` checkpoint rotation from deleting
+/// the exact base checkpoint `catalog::root::restore_latest` needs for fast `ops::open_through`.
+fn pinned_meaning_checkpoint(dir: &Path, existing: &[(u64, PathBuf)]) -> Option<u64> {
+    let meaning = dir.join("meaning");
+    let entries = match fs::read_dir(&meaning) {
+        Ok(entries) => entries,
+        Err(_) => return None,
+    };
+    let mut newest_root: Option<u64> = None;
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(root_cut) = parse_meaning_root_cut(&name) else {
+            continue;
+        };
+        newest_root = Some(match newest_root {
+            Some(prev) => prev.max(root_cut),
+            None => root_cut,
+        });
+    }
+    let root_cut = newest_root?;
+    existing
+        .iter()
+        .rev()
+        .find(|(ckpt_cut, _)| *ckpt_cut < root_cut)
+        .map(|(ckpt_cut, _)| *ckpt_cut)
+}
+
 /// Write `parts` as the file `name` in the store `dir`, whole or not at all: written aside,
 /// synced, renamed into place. Then, where the store keeps a number of them ([`Keep::Newest`],
-/// [`Keep::Last`]), every file of `older` before the newest that many is removed.
+/// [`Keep::Last`]), every file of `older` before the newest that many is removed (except any
+/// checkpoint pinned behind the newest persisted Meaning root when `pin_meaning` is true).
 fn write_whole(
     dir: &Path,
     name: &str,
@@ -2264,6 +2327,7 @@ fn write_whole(
     older: impl Fn(&Path) -> io::Result<Vec<(u64, PathBuf)>>,
     cut: u64,
     keep: Keep,
+    pin_meaning: bool,
 ) -> io::Result<()> {
     let writing = dir.join(WRITING);
     fs::create_dir_all(&writing)?;
@@ -2279,8 +2343,14 @@ fn write_whole(
     fs::rename(&tmp, &path)?;
     sync_parent_dir(&path)?;
     if let Some(kept) = keep.kept() {
-        for (before, before_path) in older(dir)?.iter().rev().skip(kept) {
-            if *before < cut {
+        let existing = older(dir)?;
+        let pinned = if pin_meaning {
+            pinned_meaning_checkpoint(dir, &existing)
+        } else {
+            None
+        };
+        for (before, before_path) in existing.iter().rev().skip(kept) {
+            if *before < cut && pinned != Some(*before) {
                 fs::remove_file(before_path)?;
             }
         }
@@ -2674,5 +2744,40 @@ mod tests {
                 assert_eq!(framed, copied, "{len} bytes in frames of {chunk}");
             }
         }
+    }
+
+    #[test]
+    fn checkpoint_pruning_pins_base_checkpoint_preceding_newest_meaning_root() {
+        let dir = std::env::temp_dir().join(format!("sa-ops-pin-meaning-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let meaning = dir.join("meaning");
+        fs::create_dir_all(&meaning).expect("mkdir meaning");
+        let keep = Keep::SnapshotsAndAllSteps(std::num::NonZeroU16::new(2).unwrap());
+
+        // Write checkpoints 100, 200, then persist a Meaning root at 250.
+        for c in [100u64, 200u64] {
+            write_whole(&dir, &format!("checkpoint_{c:020}.snap"), &[b"ckpt"], checkpoints, c, keep, true)
+                .expect("write ckpt");
+        }
+        fs::write(meaning.join("root_bb2c24679b476967_00000000000000000250.zst"), b"root")
+            .expect("write meaning root 250");
+
+        // Advance checkpoints 300, 400, 500 past the Meaning root cut (250) with keep=2.
+        // Without pinning, checkpoint 200 would be pruned, breaking fast ops::open_through(250).
+        for c in [300u64, 400u64, 500u64] {
+            write_whole(&dir, &format!("checkpoint_{c:020}.snap"), &[b"ckpt"], checkpoints, c, keep, true)
+                .expect("write ckpt");
+        }
+        let cuts: Vec<u64> = checkpoints(&dir).expect("list").into_iter().map(|(c, _)| c).collect();
+        assert_eq!(cuts, vec![200, 400, 500], "checkpoint 200 must remain pinned behind Meaning root 250");
+
+        // Once a newer Meaning root arrives at 450, checkpoint 400 becomes the pinned base and 200 is released.
+        fs::write(meaning.join("root_bb2c24679b476967_00000000000000000450.zst"), b"root")
+            .expect("write meaning root 450");
+        write_whole(&dir, &format!("checkpoint_{:020}.snap", 600u64), &[b"ckpt"], checkpoints, 600, keep, true)
+            .expect("write ckpt 600");
+        let cuts2: Vec<u64> = checkpoints(&dir).expect("list").into_iter().map(|(c, _)| c).collect();
+        assert_eq!(cuts2, vec![400, 500, 600], "old pin 200 releases once Meaning root advances to 450");
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

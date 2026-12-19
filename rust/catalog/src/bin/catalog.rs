@@ -2202,6 +2202,63 @@ mod tests {
             factors::root::Restored::Cold { .. }
         ));
 
+        //    (d) Warm restore MUST still succeed when ops::open_through returns Ok(None)
+        //        (no ops checkpoint precedes the Meaning root cut), verifying the exact chain
+        //        from uncheckpointed ops steps — and still rejecting a wrong chain!
+        for entry in std::fs::read_dir(&cold.history.dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("snap") {
+                std::fs::remove_file(path)?;
+            }
+        }
+        assert!(
+            intake::ops::open_through(&cold.history.dir, Some(blobs.clone()), mid_cut, |_, _| Ok(()))?
+                .is_none()
+        );
+        factors::root::write_root_file(
+            &cold.history.dir,
+            root_id,
+            mid_cut,
+            mid_view_cut,
+            mid_chain,
+            &cold_root_bytes,
+            factors::root::MAX_KEPT_ROOTS,
+        )?;
+        let no_ckpt_warm = factors::root::restore_latest(
+            &cold.history.dir,
+            &blobs,
+            root_id,
+            documents.reader(bodies.clone())?,
+            &mut || documents.reader(bodies.clone()),
+        )?;
+        assert!(
+            matches!(
+                no_ckpt_warm,
+                factors::root::Restored::Warm { cut, view_cut, chain, .. }
+                    if cut == mid_cut && view_cut == mid_view_cut && chain == mid_chain
+            ),
+            "uncheckpointed ops store must warm-restore with exact verified chain"
+        );
+        factors::root::write_root_file(
+            &cold.history.dir,
+            root_id,
+            mid_cut,
+            mid_view_cut,
+            wrong_chain,
+            &cold_root_bytes,
+            factors::root::MAX_KEPT_ROOTS,
+        )?;
+        assert!(matches!(
+            factors::root::restore_latest(
+                &cold.history.dir,
+                &blobs,
+                root_id,
+                documents.reader(bodies.clone())?,
+                &mut || documents.reader(bodies.clone()),
+            )?,
+            factors::root::Restored::Cold { .. }
+        ));
+
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
