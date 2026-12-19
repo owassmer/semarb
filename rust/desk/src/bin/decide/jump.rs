@@ -126,7 +126,11 @@ pub(super) fn land(
         if let Some(frontier) = target {
             // Both planes read their checkpoints at once, before either can be replaced, and
             // decode side by side. The attribution custody's steps reach is kept only if both open.
-            let mut policy_run = tally.policy_run;
+            let mut policy_run = match tally.policy_run {
+                Some(run) => Some(run),
+                None if frontier > owner.epoch => Some((owner.epoch, owner.run)),
+                None => None,
+            };
             let mut sleeves = tally.sleeves.clone();
             let attributed = carried.attributed;
             let (catalog, custody) = thread::scope(|scope| {

@@ -220,7 +220,7 @@ impl Handle {
         if ack.binding.policy != policy {
             return Err("custody prepared a different issuance".into());
         }
-        ack.binding.verify(payload)?;
+        ack.binding.verify_for_scope(&self.scope, payload)?;
         let columns = membership(cut, seq, requests, &ack)?;
         if plan.is_some_and(|plan| plan.cut != cut) {
             return Err("superseded conditional grant".into());

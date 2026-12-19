@@ -4325,7 +4325,7 @@ impl SubmitterHub {
             .root_reactor
             .lock()
             .map_err(|_| "root reactor lock poisoned")?
-            .fork(&self.ring)?;
+            .fork(&self.ring, scope)?;
         let publication = intake::markets::Markets::open(&self.ring).map_err(|e| e.to_string())?;
         std::thread::Builder::new()
             .name(thread_name)

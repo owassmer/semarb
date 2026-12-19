@@ -154,6 +154,7 @@ fn advance_write(
 pub(super) struct Handle {
     // The serial WAL writer advances the staged sequence. The reader
     // follows only durable activation or an explicit empty replacement.
+    scope: String,
     staged: u64,
     current: Arc<AtomicU64>,
     feed: ChangesReader,
@@ -172,6 +173,7 @@ impl Handle {
         let current = Arc::new(AtomicU64::new(0));
         let (tracker, audit) = wire::Tracker::start(feed.run(), tape)?;
         Ok(Self {
+            scope: String::new(),
             staged: 0,
             current,
             feed,
@@ -181,14 +183,15 @@ impl Handle {
     }
 
     /// Fork an independent per-scope handle sharing the underlying `order-transport` audit
-    /// thread while tracking this scope's own `staged` and `current` decision sequence.
-    pub(super) fn fork(&self, ring: &Path) -> Result<Self, String> {
+    /// thread while tracking this scope's own `staged`, `current`, and `PolicyBinding` scope key.
+    pub(super) fn fork(&self, ring: &Path, scope: &str) -> Result<Self, String> {
         let feed =
             ChangesReader::open(&ring.with_extension("changes")).map_err(|e| e.to_string())?;
         if feed.run() != self.feed.run() {
             return Err("reaction fork and feed from different runs".into());
         }
         Ok(Self {
+            scope: scope.to_owned(),
             staged: 0,
             current: Arc::new(AtomicU64::new(0)),
             feed,

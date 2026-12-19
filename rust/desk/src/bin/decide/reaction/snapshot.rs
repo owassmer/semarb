@@ -16,6 +16,14 @@ use std::{
 use tape::shm::cells::CellsReader;
 use view::{scoped_key, Cell, GuardSource, Key, Market, SocketBook};
 
+fn clone_source(source: &Source) -> Source {
+    match source {
+        Source::Book(origin, key) => Source::Book(origin.clone(), key.clone()),
+        Source::Series(party, quantity) => Source::Series(party.clone(), quantity.clone()),
+    }
+}
+
+#[derive(Clone)]
 struct Priced {
     slot: u32,
     stream_id: Option<u64>,
@@ -105,6 +113,14 @@ impl Snapshot {
         changed: &BTreeSet<usize>,
     ) -> Result<(), String> {
         self.advance(market, source, clocks, changed)?;
+        if Arc::strong_count(&self.prices) > 1 {
+            let cloned: HashMap<Source, Result<Priced, &'static str>> = self
+                .prices
+                .iter()
+                .map(|(k, v)| (clone_source(k), v.clone()))
+                .collect();
+            self.prices = Arc::new(cloned);
+        }
         let prices = Arc::get_mut(&mut self.prices).ok_or("prior pricing still in flight")?;
         self.menu = None;
         self.chain = None;
