@@ -38,6 +38,7 @@ fn unchanged(joint: &Joint) -> Decision {
         prices: Default::default(),
         timed_out: false,
         interrupted_after: None,
+        chosen_cash_floor: None,
     }
 }
 
@@ -356,6 +357,7 @@ fn optimize(
         prices: std::sync::Arc::new(solution.prices),
         timed_out: false,
         interrupted_after: None,
+        chosen_cash_floor: None,
     }))
 }
 

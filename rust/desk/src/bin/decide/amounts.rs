@@ -65,6 +65,17 @@ impl State {
         duration: Option<Q>,
         lock: Option<Q>,
     ) -> Result<[Option<String>; 3], String> {
+        if let Some(net) = &decision.chosen_cash_floor {
+            let d = match duration.filter(Q::is_positive) {
+                Some(s) => Some(hourly(net, &s)?),
+                None => None,
+            };
+            let l = match lock.filter(Q::is_positive) {
+                Some(s) => Some(hourly(net, &s)?),
+                None => None,
+            };
+            return Ok([Some(ratio(net)), d, l]);
+        }
         let Some(chosen) = &decision.chosen else {
             return Ok([None, None, None]);
         };

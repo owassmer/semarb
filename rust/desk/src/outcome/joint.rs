@@ -108,6 +108,7 @@ impl std::ops::Deref for Column {
 }
 
 /// A decision problem assembled from a cut's scopes, ready for the factored search.
+#[derive(Clone)]
 pub struct Joint {
     version: Arc<()>,
     classifications: Arc<[Sleeve]>,
@@ -227,6 +228,10 @@ pub struct Decision {
     /// A prior funded comparison survived interruption of a later rate solve.
     /// Replay stops after this many fully certified rate iterations.
     pub interrupted_after: Option<usize>,
+    /// Exact `cash_difference_floor` scaled to numeraire units when a decision was solved on a
+    /// strict connected component and lifted onto a full-cut reference `Joint` whose domain holds
+    /// the full cut's (or active cut's) credal rows rather than the component's branch rows.
+    pub chosen_cash_floor: Option<Q>,
 }
 
 fn positive(q: &Q) -> Result<PosQ, String> {
@@ -3252,6 +3257,15 @@ pub struct ComponentQuery<'a> {
     pub goal: Goal,
     pub sleeves: &'a SleeveLedger,
     pub sleeve_of: Option<&'a dyn Fn(&Column) -> Sleeve>,
+    /// Optional already-assembled full-cut `Joint` (e.g. from the active solve on the same cut)
+    /// reused when `sub_priced.rates == *base` to avoid re-assembling 40k+ scopes per qualifying
+    /// conditional branch. Only its funding/exposure/column coordinates are read — never its
+    /// `problem.domain`.
+    pub reference: Option<&'a Joint>,
+    /// Optional predicate excluding unavailable columns (e.g. `conditional_only` legs not covered
+    /// by this branch) so any re-solve runs against `sub_priced.joint.problem.domain` (which
+    /// holds the branch's true replaced `ConditionalLaw`) before lifting onto `reference`.
+    pub unavailable: Option<&'a dyn Fn(&Column) -> bool>,
 }
 
 fn uf_find(parent: &mut [usize], mut i: usize) -> usize {
@@ -3438,7 +3452,7 @@ impl PricingCut<'_> {
             }
         }
         let sub_credal = query.credal.for_claims(sub_claims);
-        let sub_priced = sub_cut.price_reporting(
+        let mut sub_priced = sub_cut.price_reporting(
             &sub_credal,
             query.base,
             query.goal,
@@ -3447,22 +3461,70 @@ impl PricingCut<'_> {
             control,
             &mut report,
         )?;
+        if let Some(unavailable) = query.unavailable {
+            if sub_priced.decision.tier.is_some()
+                && sub_priced
+                    .decision
+                    .changed
+                    .iter()
+                    .any(|&i| unavailable(&sub_priced.joint.columns[i]))
+            {
+                let interrupted = sub_priced.decision.interrupted_after;
+                let sub_sleeves = sub_priced.joint.classifications();
+                sub_priced.decision = decide_remaining(
+                    &mut sub_priced.joint,
+                    &BTreeMap::new(),
+                    query.sleeves,
+                    &sub_sleeves,
+                    unavailable,
+                    deadline,
+                )?;
+                if sub_priced.decision.timed_out {
+                    return Ok(Some(sub_priced));
+                }
+                sub_priced.decision.interrupted_after = interrupted;
+                sub_priced.searches += 1;
+            }
+        }
         if sub_priced.decision.timed_out || sub_priced.decision.tier.is_none() {
             return Ok(Some(sub_priced));
         }
+        let chosen_cash_floor = match &sub_priced.decision.chosen {
+            Some(chosen) => {
+                let lower = proposer::factored::envelope::cash_difference_floor(
+                    &sub_priced.joint.problem.domain,
+                    &sub_priced.decision.units,
+                    &sub_priced.joint.hold,
+                    chosen,
+                )
+                .map_err(|e| e.to_string())?;
+                Some(if sub_priced.joint.wealth_scale == PosQ::one() {
+                    lower
+                } else {
+                    lower.mul(&sub_priced.joint.wealth_scale.to_q())
+                })
+            }
+            None => None,
+        };
 
         // Lift the qualified component decision onto the full cut's `Joint` and check its spend-right
         // slice (`can_arm`) and shared depth (`shared_depth_available`) on the full matrix.
-        let full_joint = match assemble_until(self, query.credal, &sub_priced.rates, &budget) {
-            Ok(joint) => joint,
-            Err(BuildError::Interrupted) => {
-                let mut timed = sub_priced;
-                timed.decision.timed_out = true;
-                timed.decision.tier = None;
-                timed.decision.changed.clear();
-                return Ok(Some(timed));
+        // Reuse the cut's already-assembled `reference` when rates did not change so qualifying
+        // conditional branches never rebuild 40k+ scopes from scratch.
+        let full_joint = if let Some(reference) = query.reference.filter(|_| sub_priced.rates == *query.base) {
+            reference.clone()
+        } else {
+            match assemble_until(self, query.credal, &sub_priced.rates, &budget) {
+                Ok(joint) => joint,
+                Err(BuildError::Interrupted) => {
+                    let mut timed = sub_priced;
+                    timed.decision.timed_out = true;
+                    timed.decision.tier = None;
+                    timed.decision.changed.clear();
+                    return Ok(Some(timed));
+                }
+                Err(BuildError::Invalid(reason)) => return Err(reason),
             }
-            Err(BuildError::Invalid(reason)) => return Err(reason),
         };
         let mut source_to_col: std::collections::HashMap<(bool, usize, usize), usize> =
             std::collections::HashMap::with_capacity(full_joint.columns.len());
@@ -3523,6 +3585,7 @@ impl PricingCut<'_> {
             prices: Arc::new(full_prices),
             timed_out: false,
             interrupted_after: sub_priced.decision.interrupted_after,
+            chosen_cash_floor,
         };
         Ok(Some(Priced {
             refined: false,

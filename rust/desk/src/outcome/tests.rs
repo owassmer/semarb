@@ -2269,6 +2269,8 @@ pub(super) mod decision {
                     goal: proposer::factored::envelope::Goal::Publish,
                     sleeves: &crate::outcome::sleeve::SleeveLedger::new(),
                     sleeve_of: None,
+                    reference: None,
+                    unavailable: None,
                 },
                 crate::outcome::joint::SearchBudget::default(),
                 |_| {},
@@ -2279,6 +2281,70 @@ pub(super) mod decision {
         assert_eq!(lifted.decision.tier, Some(Tier::CredalGrowth));
         assert_eq!(lifted.decision.changed, vec![0, 1]);
         assert!(lifted.decision.units[2..].iter().all(Q::is_zero));
+        assert!(
+            lifted.decision.chosen_cash_floor.is_some(),
+            "lifted component decision must carry exact component-domain cash_difference_floor"
+        );
+
+        // Reusing an active-cut reference `Joint` (with different active credal laws) must lift
+        // identically without rebuilding all 22 scopes AND must run `unavailable` filtering
+        // against the branch's own component `ConditionalLaw` domain (never `reference`'s domain).
+        let active_reference = crate::outcome::joint::assemble(
+            &wide_scoped,
+            &bankroll,
+            &CredalSet::vacuous(),
+            &BTreeMap::new(),
+        )
+        .expect("active reference joint");
+        let reused = cut
+            .price_component_reporting(
+                crate::outcome::joint::ComponentQuery {
+                    affected: &affected_a,
+                    credal: &book,
+                    base: &BTreeMap::new(),
+                    goal: proposer::factored::envelope::Goal::Publish,
+                    sleeves: &crate::outcome::sleeve::SleeveLedger::new(),
+                    sleeve_of: None,
+                    reference: Some(&active_reference),
+                    unavailable: None,
+                },
+                crate::outcome::joint::SearchBudget::default(),
+                |_| {},
+            )
+            .expect("reused reference component pricing")
+            .expect("strict sub-component must be used");
+        assert!(reused.decision.units == lifted.decision.units);
+        assert_eq!(reused.decision.changed, lifted.decision.changed);
+        assert!(reused.decision.chosen_cash_floor == lifted.decision.chosen_cash_floor);
+
+        // Adversarial unavailable control: excluding `EXCL-A` while reusing the vacuous active
+        // `reference` must still re-solve on the branch's `sub_credal` domain (NOT `reference`'s
+        // vacuous domain) and exclude `EXCL-A` cleanly.
+        let excl_a_key = make_key("EXCL-A");
+        let block_a = |col: &crate::outcome::joint::Column| {
+            col.unit.iter().any(|leg| leg.listing == excl_a_key)
+        };
+        let filtered = cut
+            .price_component_reporting(
+                crate::outcome::joint::ComponentQuery {
+                    affected: &affected_a,
+                    credal: &book,
+                    base: &BTreeMap::new(),
+                    goal: proposer::factored::envelope::Goal::Publish,
+                    sleeves: &crate::outcome::sleeve::SleeveLedger::new(),
+                    sleeve_of: None,
+                    reference: Some(&active_reference),
+                    unavailable: Some(&block_a),
+                },
+                crate::outcome::joint::SearchBudget::default(),
+                |_| {},
+            )
+            .expect("filtered component pricing")
+            .expect("strict sub-component must be used");
+        assert!(
+            filtered.decision.changed.iter().all(|&j| !block_a(&filtered.joint.columns[j])),
+            "unavailable filter must exclude blocked leg on sub_priced.joint before lifting"
+        );
 
         // Adversarial: an affected dormant scope must isolate strictly to its own 1-scope
         // component without pulling in `EXCL-A`/`EXCL-B`, and must hold cleanly.
@@ -2294,6 +2360,8 @@ pub(super) mod decision {
                     goal: proposer::factored::envelope::Goal::Publish,
                     sleeves: &crate::outcome::sleeve::SleeveLedger::new(),
                     sleeve_of: None,
+                    reference: Some(&active_reference),
+                    unavailable: None,
                 },
                 crate::outcome::joint::SearchBudget::default(),
                 |_| {},

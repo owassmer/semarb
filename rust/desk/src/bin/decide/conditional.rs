@@ -82,6 +82,8 @@ const BRANCH_CLOSE_MARGIN: Duration = Duration::from_millis(250);
 const ACTIVE_CLOSE_MARGIN: Duration = Duration::from_millis(120);
 // classified(measured_machine): cap speculative conditional branch work on live cuts when active is Hold so future cuts are never starved
 const LIVE_BRANCH_BUDGET: Duration = Duration::from_secs(2);
+// classified(measured_machine): cap live conditional branch workers to desk cgroup's 4 logical CPUs so non-cgroup hosts never oversubscribe
+const MAX_LIVE_BRANCH_WORKERS: usize = 4;
 
 fn remaining(end: Instant) -> Duration {
     match end.checked_duration_since(Instant::now()) {
@@ -112,6 +114,7 @@ impl Pricing<'_> {
         };
         let mut priced = match (index, affected) {
             (Some(_), Some(affected)) => {
+                let unavailable = |column: &Column| self.unavailable(column, branch);
                 match auction.cut.price_component_reporting(
                     ComponentQuery {
                         affected,
@@ -120,6 +123,8 @@ impl Pricing<'_> {
                         goal: proposer::factored::envelope::Goal::Publish,
                         sleeves: self.sleeves,
                         sleeve_of: None,
+                        reference: auction.funded.get(),
+                        unavailable: Some(&unavailable),
                     },
                     make_budget(),
                     &mut report,
@@ -1193,6 +1198,10 @@ fn run(
                 }
             }
         })?;
+        // Seed the shared full-cut `Joint` reference from the completed active solve so
+        // qualifying conditional branches lift onto its funding/depth coordinates in O(1)
+        // instead of re-assembling 40k+ scopes per branch.
+        let _ = auction.funded.set(active_priced.joint.clone());
         // Clearing our own active early-stop flag lets conditional branch workers run instead
         // of poisoning `auction.stop` (an external expiry still stops them via `live_branch_expiry`).
         if active_certified_early.load(Ordering::Acquire)
@@ -1215,7 +1224,7 @@ fn run(
                 .map_err(|e| e.to_string())?
                 .get()
                 / 2)
-                .max(1)
+                .clamp(1, MAX_LIVE_BRANCH_WORKERS)
                 .min(work.len());
             let (send, answers) = std::sync::mpsc::channel::<Result<Answer, String>>();
             let send = Arc::new(send);
