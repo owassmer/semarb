@@ -1782,4 +1782,61 @@ mod joint_tests {
         ))
         .is_ok());
     }
+
+    #[test]
+    fn growing_master_breaks_beale_degenerate_rhs_zero_cycle_in_f64_without_bigint_tableau() {
+        // Beale's classic cycling LP (min -3/4 x0 + 20 x1 - 1/2 x2 + 6 x3 subject to
+        // 1/4 x0 - 8 x1 - x2 + 9 x3 <= 0, 1/2 x0 - 12 x1 - 1/2 x2 + 3 x3 <= 0, x2 <= 1, x >= 0).
+        // Under steepest-cost `PivotRule::Direction`, this degenerate rhs=0 LP cycles indefinitely;
+        // switching in-place to `PivotRule::AntiCycle` (Bland) in f64 must resolve the exact face
+        // (`x = [1, 0, 1, 0]`, objective `-5/4`) with zero bigint `Tableau` fallback!
+        let matrix = SparseMatrix {
+            rows: 3,
+            columns: 7,
+            coefficients: vec![
+                // row 0: 1/4 x0 - 8 x1 - x2 + 9 x3 + s0 = 0
+                SparseCoefficient { row: 0, column: 0, value: ratio(1, 4) },
+                SparseCoefficient { row: 0, column: 1, value: Q::from_u64(8).neg() },
+                SparseCoefficient { row: 0, column: 2, value: Q::one().neg() },
+                SparseCoefficient { row: 0, column: 3, value: Q::from_u64(9) },
+                SparseCoefficient { row: 0, column: 4, value: Q::one() },
+                // row 1: 1/2 x0 - 12 x1 - 1/2 x2 + 3 x3 + s1 = 0
+                SparseCoefficient { row: 1, column: 0, value: ratio(1, 2) },
+                SparseCoefficient { row: 1, column: 1, value: Q::from_u64(12).neg() },
+                SparseCoefficient { row: 1, column: 2, value: ratio(1, 2).neg() },
+                SparseCoefficient { row: 1, column: 3, value: Q::from_u64(3) },
+                SparseCoefficient { row: 1, column: 5, value: Q::one() },
+                // row 2: x2 + s2 = 1
+                SparseCoefficient { row: 2, column: 2, value: Q::one() },
+                SparseCoefficient { row: 2, column: 6, value: Q::one() },
+            ],
+        };
+        let b = vec![Q::zero(), Q::zero(), Q::one()];
+        let c = vec![
+            ratio(3, 4).neg(),
+            Q::from_u64(20),
+            ratio(1, 2).neg(),
+            Q::from_u64(6),
+            Q::zero(),
+            Q::zero(),
+            Q::zero(),
+        ];
+        let mut master = GrowingMaster::default();
+        let sol = master
+            .solve(&matrix, &b, &c, 4)
+            .expect("exact checked solution");
+        assert!(
+            master.repair.is_none(),
+            "degenerate rhs=0 cycling LP must resolve via f64 AntiCycle + exact face recovery without latching bigint Tableau"
+        );
+        assert!(sol.objective == ratio(5, 4).neg());
+        assert!(sol.primal[0] == Q::one());
+        assert!(sol.primal[1].is_zero());
+        assert!(sol.primal[2] == Q::one());
+        assert!(sol.primal[3].is_zero());
+        assert!(matches!(
+            check_sparse_lp(&matrix, &b, &c, &sol.primal, &sol.dual),
+            exact::certificate::Verdict::Established { checked } if checked.gap.is_zero()
+        ));
+    }
 }

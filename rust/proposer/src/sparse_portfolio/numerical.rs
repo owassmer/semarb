@@ -71,14 +71,18 @@ struct Cycle {
     checkpoint: Vec<usize>,
     period: usize,
     power: usize,
+    rule: PivotRule,
 }
 
 // Price the steepest reduced cost first and prefer sparse leaving rows on ratio
-// ties; Brent's cycle detector catches any degenerate cycling cleanly for exact
-// repair, avoiding Bland's exponential dense fill-in on large master LPs.
+// ties; when Brent's cycle detector catches a degenerate rhs=0 cycle, switch
+// in-place to Bland's smallest-index rule (`AntiCycle`) inside f64 rather than
+// bailing straight into arbitrary-precision bigint Tableau pivoting, while still
+// recovering and verifying the exact rational face via `check_sparse_lp`.
 #[derive(Clone, Copy)]
 enum PivotRule {
     Direction,
+    AntiCycle,
     Screen,
 }
 
@@ -196,17 +200,25 @@ impl Dictionary {
     }
 
     // Tournament leaves are ordered by column. Preserve first-index
-    // ties for both Bland and steepest pricing, including after a pivot.
-    fn winner(&self, node: usize, _rule: PivotRule) -> usize {
+    // ties for both Bland (`AntiCycle`) and steepest pricing, including after a pivot.
+    fn winner(&self, node: usize, rule: PivotRule) -> usize {
         let left = self.winners[node * 2];
         let right = self.winners[node * 2 + 1];
         if left == usize::MAX {
             return right;
         }
-        if right == usize::MAX || self.reduced[left] <= self.reduced[right] {
-            left
-        } else {
-            right
+        if right == usize::MAX {
+            return left;
+        }
+        match rule {
+            PivotRule::AntiCycle => left,
+            PivotRule::Direction | PivotRule::Screen => {
+                if self.reduced[left] <= self.reduced[right] {
+                    left
+                } else {
+                    right
+                }
+            }
         }
     }
 
@@ -229,31 +241,37 @@ impl Dictionary {
     }
 
     fn optimize(&mut self, rule: PivotRule) -> Result<bool> {
-        // Prefer sparse pivots on ratio ties. Cycling is a reason to repair
-        // this face exactly, never an economic stopping condition.
-        // Brent's cycle detector keeps one basis rather than the entire
-        // sequence. An apparent repetition only requests exact repair.
-        let (mut checkpoint, mut period, mut power) = if let Some(saved) = self.interrupted.take() {
-            (saved.checkpoint, saved.period, saved.power)
-        } else {
-            let leaves = self.reduced.len().next_power_of_two();
-            self.winners.clear();
-            self.winners.resize(2 * leaves, usize::MAX);
-            for (column, &cost) in self.reduced.iter().enumerate() {
-                if cost < -NOISE {
-                    self.winners[leaves + column] = column;
+        // Prefer sparse pivots on ratio ties. On a degenerate rhs=0 cycle, switch
+        // from `Direction` to `AntiCycle` (Bland's smallest-index rule) in f64 before
+        // ever falling back to bigint exact Tableau pivoting; the final basis is still
+        // recovered in exact Q and verified by `check_sparse_lp`.
+        let (mut checkpoint, mut period, mut power, mut active) =
+            if let Some(saved) = self.interrupted.take() {
+                (saved.checkpoint, saved.period, saved.power, saved.rule)
+            } else {
+                let leaves = self.reduced.len().next_power_of_two();
+                self.winners.clear();
+                self.winners.resize(2 * leaves, usize::MAX);
+                for (column, &cost) in self.reduced.iter().enumerate() {
+                    if cost < -NOISE {
+                        self.winners[leaves + column] = column;
+                    }
                 }
-            }
-            for node in (1..leaves).rev() {
-                self.winners[node] = self.winner(node, rule);
-            }
-            (self.basic.clone(), 0usize, 1usize)
-        };
+                for node in (1..leaves).rev() {
+                    self.winners[node] = self.winner(node, rule);
+                }
+                (self.basic.clone(), 0usize, 1usize, rule)
+            };
         loop {
             if let Err(reason) = check_deadline() {
                 // Preserve the exact pivot history including the detector
                 // that chooses whether this face needs exact repair.
-                self.interrupted = Some(Box::new(Cycle { checkpoint, period, power }));
+                self.interrupted = Some(Box::new(Cycle {
+                    checkpoint,
+                    period,
+                    power,
+                    rule: active,
+                }));
                 return Err(reason);
             }
             let next = if let Some(&(_, i)) = self.infeasible.first() {
@@ -265,18 +283,29 @@ impl Dictionary {
                     .map(|(j, _)| (i, j))
             } else if self.winners[1] != usize::MAX {
                 let j = self.winners[1];
+                let anti_cycle = matches!(active, PivotRule::AntiCycle);
                 self.incidence[j]
                     .iter()
                     .filter_map(|&(i, k)| {
                         let a = self.rows[i][k].value;
-                        (a > NOISE).then_some((i, self.rhs[i].max(0.0) / a))
+                        if a > NOISE {
+                            let rhs = if anti_cycle && self.rhs[i] <= NOISE {
+                                0.0
+                            } else {
+                                self.rhs[i].max(0.0)
+                            };
+                            Some((i, rhs / a))
+                        } else {
+                            None
+                        }
                     })
                     .min_by(|a, b| {
                         a.1.total_cmp(&b.1)
-                            .then_with(|| match rule {
+                            .then_with(|| match active {
                                 PivotRule::Direction | PivotRule::Screen => {
                                     self.rows[a.0].len().cmp(&self.rows[b.0].len())
                                 }
+                                PivotRule::AntiCycle => std::cmp::Ordering::Equal,
                             })
                             .then(self.basic[a.0].cmp(&self.basic[b.0]))
                     })
@@ -289,14 +318,25 @@ impl Dictionary {
             };
             // Screening is optional. After a pass the size of the
             // basis, leave the unresolved component in the funded LP.
-            if matches!(rule, PivotRule::Screen) && self.pivots >= self.rows.len() {
+            if matches!(active, PivotRule::Screen) && self.pivots >= self.rows.len() {
                 return Ok(false);
             }
-            if !self.pivot(i, j, rule) {
+            if !self.pivot(i, j, active) {
                 return Ok(false);
             }
             period += 1;
             if self.basic == checkpoint {
+                if matches!(active, PivotRule::Direction) {
+                    active = PivotRule::AntiCycle;
+                    let leaves = self.winners.len() / 2;
+                    for node in (1..leaves).rev() {
+                        self.winners[node] = self.winner(node, active);
+                    }
+                    checkpoint.clone_from(&self.basic);
+                    period = 0;
+                    power = 1;
+                    continue;
+                }
                 return Ok(false);
             }
             if period == power {
