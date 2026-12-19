@@ -794,7 +794,7 @@ fn decode_orders(
         );
         let source = document.version().clone();
         return Ok(vec![
-            document.into_event(),
+            document.into_account_event(ORIGIN, account),
             Event::AccountEvidence {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
@@ -4238,6 +4238,29 @@ mod live_data_and_overflow_tests {
         assert!(!source_urls.contains(&b"https://www.reuters.com/".as_slice()));
         assert!(source_urls.contains(
             &b"https://assets.kalshi.com/contract_terms/EFFECTIVELEAVE.pdf".as_slice()
+        ));
+    }
+
+    #[test]
+    fn cancel_v2_response_emits_private_account_source_served_not_public_source_served() {
+        let raw = br#"{"order_id":"ord-1","client_order_id":"cid-1","reduced_by":"12.50","ts_ms":1797700948000}"#;
+        let val: Value = serde_json::from_slice(raw).expect("valid json");
+        let events = decode_orders("rest/orders", "acct-1", &val, raw).expect("decode cancel");
+        assert_eq!(events.len(), 2);
+        assert!(
+            matches!(
+                &events[0],
+                Event::AccountSourceServed { origin, account, .. }
+                if origin == "kalshi" && account == "acct-1"
+            ),
+            "Kalshi cancel document must emit Event::AccountSourceServed so custody plane isolation and View::from_planes never drop it",
+        );
+        assert!(matches!(
+            &events[1],
+            Event::AccountEvidence {
+                fact: view::AccountFact::OrderCancellation { order_id, client_order_id, .. },
+                ..
+            } if order_id == "ord-1" && client_order_id == "cid-1"
         ));
     }
 }

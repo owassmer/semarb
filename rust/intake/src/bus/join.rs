@@ -193,7 +193,8 @@ fn common<'a>(catalog: &'a Step, custody: &Step) -> io::Result<Cow<'a, Step>> {
             Op::HistoryCoverage { .. }
                 | Op::Apply {
                     event: view::Event::AccountEvidence { .. }
-                        | view::Event::PositionEvidence { .. },
+                        | view::Event::PositionEvidence { .. }
+                        | view::Event::AccountSourceServed { .. },
                     ..
                 }
         ) {

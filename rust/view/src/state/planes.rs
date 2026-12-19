@@ -152,6 +152,14 @@ impl View {
                 .insert(declaration_key(b'D', fix.listing.id()), digest);
             catalog.payout_fixes.insert(key, fix);
         }
+        let mut source_lineages = catalog.source_lineages;
+        // Preserve any legacy custody-plane-only documentary sources (e.g. historical
+        // `order-cancellation` responses recorded via `SourceServed` before the switch to
+        // `AccountSourceServed`) so `View::from_planes` never drops retained cancel proofs and
+        // falsely retracts zero-fill capital releases after a jump/restart.
+        for (k, v) in custody.source_lineages {
+            source_lineages.entry(k).or_insert(v);
+        }
         let mut joined = Self {
             cut: catalog.cut.max(custody.cut),
             last_stamp,
@@ -173,7 +181,7 @@ impl View {
             observations: catalog.observations,
             lifecycle_signals: catalog.lifecycle_signals,
             clock_truths: catalog.clock_truths,
-            source_lineages: catalog.source_lineages,
+            source_lineages,
             forecasts: catalog.forecasts,
             retirement: catalog.retirement,
             pinned: catalog.pinned,
