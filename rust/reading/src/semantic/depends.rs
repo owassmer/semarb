@@ -61,8 +61,11 @@ pub enum Key {
         family: Option<[u8; 32]>,
         pool: Option<String>,
     },
-    /// Every listing of an issuer pool read at tick zero.
+    /// Every listing of an issuer pool read at tick zero (invalidated when `pool_programs` shifts).
     TickZero(String),
+    /// Tick-zero listings whose issuer pool has not yet recorded its first settled tick-zero
+    /// listing (`basis == None`, which `SystemOne` restates once on `pairs: 0 -> 1`).
+    TickZeroUnmeasured(String),
     /// Every listing of an issuer pool whose group's window is ambiguous.
     Ambiguous(String),
 }
@@ -272,6 +275,9 @@ impl Index {
             keys.extend(d.sources.iter().cloned().map(Key::Source));
             if d.tick_zero {
                 keys.push(Key::TickZero(d.pool.clone()));
+                if row.basis.is_none() {
+                    keys.push(Key::TickZeroUnmeasured(d.pool.clone()));
+                }
             }
             if d.ambiguous {
                 keys.push(Key::Ambiguous(d.pool.clone()));
@@ -293,7 +299,7 @@ impl Index {
                         .get(&(d.pool.as_str(), *prog.id()))
                         .is_none_or(|cs| cs.len() <= 1)
                 });
-            let multi_prog = row.programs.len() > 1;
+            let multi_prog = !d.tick_zero && row.programs.len() > 1;
             let compiled = row
                 .observation_term
                 .as_ref()
@@ -392,19 +398,30 @@ impl Index {
                             let d = &rows[slot].2;
                             keys.push(Key::Family(d.family));
                             keys.push(Key::Construction(d.construction.clone()));
-                            if d.tick_zero || self.multi_program[slot] || self.unique_pool_program[slot] {
+                            if self.multi_program[slot] || self.unique_pool_program[slot] {
                                 keys.push(Key::TickZero(d.pool.clone()));
+                            } else if d.tick_zero {
+                                // `SystemOne` (`live.rs:4532`) only restates open tick-zero
+                                // clauses on the pool's first settled tick-zero listing
+                                // (`basis: None -> Some`); subsequent counts flow via
+                                // `FactorsSince` patch counts without withholding open claims.
+                                keys.push(Key::TickZeroUnmeasured(d.pool.clone()));
                             }
                             if d.ambiguous || !self.compiled_obs[slot] {
                                 keys.push(Key::Ambiguous(d.pool.clone()));
                             }
                         }
                     } else if let Some(p) = pool {
-                        keys.push(Key::TickZero(p.clone()));
+                        // A determination on a listing absent from this publication (e.g.
+                        // newly declared post-cut or purged by `evict_ended`) can only
+                        // transition unmeasured tick-zero claims (`basis: None -> Some`);
+                        // measured open claims keep `publication.cut`'s conservative counts
+                        // until `FactorsSince` publishes an explicit update.
+                        keys.push(Key::TickZeroUnmeasured(p.clone()));
                         keys.push(Key::Ambiguous(p.clone()));
                     }
                 }
-                Key::Source(_) | Key::TickZero(_) | Key::Ambiguous(_) => {
+                Key::Source(_) | Key::TickZero(_) | Key::TickZeroUnmeasured(_) | Key::Ambiguous(_) => {
                     for &slot in self.by_key.get(&hashed(&key)).into_iter().flatten() {
                         mark(slot, &mut marked, &mut pending);
                     }
@@ -644,7 +661,14 @@ mod tests {
     fn normal_listing_and_compiled_determination_do_not_blast_pool_tick_zero_while_tick_zero_does() {
         let shared = sample_program(1);
         let unique = sample_program(2);
-        let make = |code: &str, fam: u8, constr: &str, progs: Vec<Program>, tz: bool, amb: bool, obs: Option<ReadFixing>| {
+        let make = |code: &str,
+                    fam: u8,
+                    constr: &str,
+                    progs: Vec<Program>,
+                    tz: bool,
+                    amb: bool,
+                    basis: Option<WallAuthority>,
+                    obs: Option<ReadFixing>| {
             let layer_name = format!("L-{code}");
             let layer = Layer::new(&layer_name);
             let span = ByteSpan::new(0, 4).unwrap();
@@ -653,7 +677,7 @@ mod tests {
                 clause: ClauseId::new(layer.clone(), span).unwrap(),
                 edge: format!("E-{code}"),
                 construction: Some(constr.into()),
-                basis: None,
+                basis,
                 observation: CoordSpan::new(layer, span).unwrap(),
                 fixed: Bindings::new(),
                 slots: 0,
@@ -671,26 +695,36 @@ mod tests {
                 },
             }
         };
+        let measured_tz = Some(WallAuthority::Inferred {
+            reader_version: "v1".into(),
+            kind: "tick_zero:kalshi".into(),
+            pairs: 10,
+            disagreements: 0,
+        });
         let relation = LoweredJointRelation {
             claims: vec![
                 // Two separate constructions share `shared` program (multiplicity = 2).
-                make("COMMON-A", 1, "c-common-a", vec![shared.clone()], false, false, Some(sample_fixing(true))),
-                make("COMMON-B", 2, "c-common-b", vec![shared.clone()], false, false, Some(sample_fixing(true))),
+                make("COMMON-A", 1, "c-common-a", vec![shared.clone()], false, false, None, Some(sample_fixing(true))),
+                make("COMMON-B", 2, "c-common-b", vec![shared.clone()], false, false, None, Some(sample_fixing(true))),
                 // One unique-program construction (multiplicity = 1 in pool).
-                make("UNIQUE-C", 3, "c-unique", vec![unique], false, false, Some(sample_fixing(true))),
-                // Unrelated tick-zero & ambiguous claims in the same pool.
-                make("TZ-1", 4, "c-tz-1", vec![shared.clone()], true, false, None),
-                make("AMB-1", 5, "c-amb-1", vec![shared], false, true, Some(sample_fixing(false))),
+                make("UNIQUE-C", 3, "c-unique", vec![unique.clone()], false, false, None, Some(sample_fixing(true))),
+                // Unmeasured tick-zero claim (`basis == None`, pairs == 0) + two measured
+                // tick-zero claims carrying multiple borrowed `pool_programs`.
+                make("TZ-UNMEASURED", 4, "c-tz-unmeasured", vec![shared.clone(), unique.clone()], true, false, None, None),
+                make("TZ-MEASURED-1", 6, "c-tz-m1", vec![shared.clone(), unique.clone()], true, false, measured_tz.clone(), None),
+                make("TZ-MEASURED-2", 7, "c-tz-m2", vec![shared.clone(), unique], true, false, measured_tz, None),
+                make("AMB-1", 5, "c-amb-1", vec![shared], false, true, None, Some(sample_fixing(false))),
             ],
             ..LoweredJointRelation::default()
         };
         let index = Index::of(&relation);
         let ck = |code: &str| ClaimKey { registry: "kalshi market".into(), code: code.into() };
 
-        // 1. Open ListingDeclared on COMMON-A must withhold ONLY COMMON-A (never TZ-1 or AMB-1).
+        // 1. Open ListingDeclared on COMMON-A must withhold ONLY COMMON-A (never TZ or AMB-1).
         let (moved_list, _) = index.moved(&[Key::Listing(ck("COMMON-A"))]);
         assert!(moved_list.contains(&ck("COMMON-A")));
-        assert!(!moved_list.contains(&ck("TZ-1")), "normal listing must not withhold pool tick-zero");
+        assert!(!moved_list.contains(&ck("TZ-UNMEASURED")), "normal listing must not withhold pool tick-zero");
+        assert!(!moved_list.contains(&ck("TZ-MEASURED-1")), "normal listing must not withhold measured tick-zero");
         assert!(!moved_list.contains(&ck("AMB-1")), "normal listing must not withhold pool ambiguous");
 
         // 2. Determination on compiled single-program COMMON-A must withhold ONLY COMMON-A.
@@ -700,21 +734,41 @@ mod tests {
             pool: Some("kalshi".into()),
         }]);
         assert!(moved_det.contains(&ck("COMMON-A")));
-        assert!(!moved_det.contains(&ck("TZ-1")), "compiled common determination must not withhold pool tick-zero");
+        assert!(!moved_det.contains(&ck("TZ-UNMEASURED")), "compiled common determination must not withhold pool tick-zero");
+        assert!(!moved_det.contains(&ck("TZ-MEASURED-1")), "compiled common determination must not withhold measured tick-zero");
         assert!(!moved_det.contains(&ck("AMB-1")), "compiled common determination must not withhold pool ambiguous");
 
-        // 3. Adversarial soundness: Determination on TZ-1 MUST withhold TZ-1 & pool tick-zero,
-        //    and ListingDeclared on UNIQUE-C MUST withhold TZ-1 (sole pool program).
+        // 3. Determination on a measured tick-zero claim (even with >1 borrowed pool_programs)
+        //    must withhold itself, unmeasured (`basis == None`) tick-zero claims, and ambiguous
+        //    pool claims, while NEVER blasting unrelated measured open tick-zero claims!
         let (moved_tz, _) = index.moved(&[Key::Determination {
-            claim: ck("TZ-1"),
-            family: Some([4; 32]),
+            claim: ck("TZ-MEASURED-1"),
+            family: Some([6; 32]),
             pool: Some("kalshi".into()),
         }]);
-        assert!(moved_tz.contains(&ck("TZ-1")));
-        assert!(moved_tz.contains(&ck("AMB-1")), "uncompiled TZ-1 determination must withhold ambiguous pool");
+        assert!(moved_tz.contains(&ck("TZ-MEASURED-1")));
+        assert!(moved_tz.contains(&ck("TZ-UNMEASURED")), "first-settlement unmeasured tick-zero must still withhold");
+        assert!(!moved_tz.contains(&ck("TZ-MEASURED-2")), "unrelated measured tick-zero claim must NOT be blasted");
+        assert!(moved_tz.contains(&ck("AMB-1")), "uncompiled TZ determination must withhold ambiguous pool");
 
+        // 4. Determination on a post-cut / purged listing absent from `by_claim` must NOT blast
+        //    measured open tick-zero claims (only unmeasured `basis == None` & ambiguous).
+        let (moved_unknown, _) = index.moved(&[Key::Determination {
+            claim: ck("POST-CUT-99"),
+            family: Some([99; 32]),
+            pool: Some("kalshi".into()),
+        }]);
+        assert!(moved_unknown.contains(&ck("TZ-UNMEASURED")), "post-cut determination must still withhold unmeasured tick-zero");
+        assert!(!moved_unknown.contains(&ck("TZ-MEASURED-1")), "post-cut determination must NOT blast measured tick-zero");
+        assert!(!moved_unknown.contains(&ck("TZ-MEASURED-2")), "post-cut determination must NOT blast measured tick-zero");
+        assert!(moved_unknown.contains(&ck("AMB-1")), "post-cut determination must withhold ambiguous pool");
+
+        // 5. Adversarial soundness: ListingDeclared on UNIQUE-C MUST still withhold ALL pool
+        //    tick-zero claims because altering the sole construction of a program shifts `pool_programs`.
         let (moved_uniq, _) = index.moved(&[Key::Listing(ck("UNIQUE-C"))]);
         assert!(moved_uniq.contains(&ck("UNIQUE-C")));
-        assert!(moved_uniq.contains(&ck("TZ-1")), "sole pool program change must withhold pool tick-zero");
+        assert!(moved_uniq.contains(&ck("TZ-UNMEASURED")), "sole pool program change must withhold unmeasured tick-zero");
+        assert!(moved_uniq.contains(&ck("TZ-MEASURED-1")), "sole pool program change must withhold measured tick-zero");
+        assert!(moved_uniq.contains(&ck("TZ-MEASURED-2")), "sole pool program change must withhold measured tick-zero");
     }
 }
