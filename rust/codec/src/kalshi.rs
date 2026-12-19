@@ -2605,17 +2605,29 @@ fn decode_ws(
         | "pyth_value_underlying_list"
         | "ebattle_scores_matchlist" => Ok(Vec::new()),
         "error" => {
-            // Kalshi WS error code 25 ("Subscription buffer overflow") is a documented server-side
-            // connection continuity drop (immediately followed by `unsubscribed`); intake retires
-            // all L2 books owned by `stream_id` until fresh snapshots arrive rather than raising a
-            // spurious codec decode error or a synthetic venue-wide halt. All other WS error codes
-            // fail closed as decode errors.
-            if val
-                .get("msg")
-                .and_then(|m| m.get("code"))
-                .and_then(Value::as_i64)
-                == Some(25)
-            {
+            // Documented Kalshi WS operational/lifecycle error codes (Kalshi AsyncAPI
+            // `1ae67126...yaml`, lines 28-57):
+            // - 7: Unknown subscription ID (async race after server-side drop / empty sid)
+            // - 10: Channel error (terminal per-subscription drop, followed by `unsubscribed`)
+            // - 11 with `market_ticker`: Invalid parameter naming a delisted/settled ticker
+            // - 16: Market not found (ticker closed between REST catalog fetch and WS subscribe)
+            // - 18: Command timeout (transient server timeout)
+            // - 25: Subscription buffer overflow (terminal server drop, followed by `unsubscribed`)
+            // - 26: Subscription market limit exceeded
+            // - 27: Too many requests (subscribe/add_markets rate throttle)
+            // For every WS `error` frame, `delivery.rs` sets `retire = true` (retiring all L2
+            // books on `stream_id`) and `feeds.rs` reconnects the shard cleanly; returning
+            // `Ok(Vec::new())` prevents benign market-data WS races from latching
+            // `ledger.undecoded("kalshi")` and halting custody orders. Client protocol/auth errors
+            // (codes 1..6, 8, 9, 11 without market_ticker, 12..15, 29) still fail closed.
+            let msg_obj = val.get("msg");
+            let code = msg_obj.and_then(|m| m.get("code")).and_then(Value::as_i64);
+            let delisted_ticker = code == Some(11)
+                && msg_obj
+                    .and_then(|m| m.get("market_ticker"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+            if matches!(code, Some(7 | 10 | 16 | 18 | 25 | 26 | 27)) || delisted_ticker {
                 Ok(Vec::new())
             } else {
                 Err(DecodeError::new(
@@ -3930,8 +3942,27 @@ mod live_data_and_overflow_tests {
         let evs = decode("ws/v2", "", 7, overflow).expect("code 25 overflow decodes cleanly");
         assert!(evs.is_empty());
 
-        let bad_sub = br#"{"type":"error","sid":1,"seq":2,"msg":{"code":6,"msg":"Already subscribed"}}"#;
-        assert!(decode("ws/v2", "", 7, bad_sub).is_err());
+        // Real live probe-2 frames (seqs 922972716, 926484913): code 7 Unknown subscription ID,
+        // code 10 terminal channel error, code 11 delisted market_ticker, code 18/27 transient.
+        for frame in [
+            br#"{"id":11,"msg":{"code":7,"msg":"Unknown subscription ID"},"sending_ts_ms":1797715473227,"type":"error"}"#.as_slice(),
+            br#"{"type":"error","sid":1,"msg":{"code":10,"msg":"Channel error"}}"#.as_slice(),
+            br#"{"id":12,"type":"error","msg":{"code":11,"msg":"Invalid parameter","market_ticker":"KXEXPIRED-1"}}"#.as_slice(),
+            br#"{"id":13,"type":"error","msg":{"code":18,"msg":"Command timeout"}}"#.as_slice(),
+            br#"{"id":14,"type":"error","msg":{"code":27,"msg":"Too many requests"}}"#.as_slice(),
+        ] {
+            let decoded = decode("ws/v2", "", 7, frame).expect("operational WS lifecycle error decodes cleanly");
+            assert!(decoded.is_empty());
+        }
+
+        // Adversarial controls: client protocol/auth errors still fail closed.
+        for bad in [
+            br#"{"type":"error","sid":1,"seq":2,"msg":{"code":6,"msg":"Already subscribed"}}"#.as_slice(),
+            br#"{"type":"error","msg":{"code":9,"msg":"Authentication required"}}"#.as_slice(),
+            br#"{"type":"error","msg":{"code":11,"msg":"update_interval_ms cannot change on an existing subscription"}}"#.as_slice(),
+        ] {
+            assert!(decode("ws/v2", "", 7, bad).is_err());
+        }
     }
 
     #[test]

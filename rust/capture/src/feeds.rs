@@ -2230,6 +2230,23 @@ enum SyncStep {
     Reconnect(&'static str),
 }
 
+/// Choose the next incremental symbol-removal chunk for a numbered subscription.
+/// Returns `None` when removing the chunk would leave zero symbols on the subscription (`sid`),
+/// because servers close an empty numbered subscription immediately and reject the subsequent
+/// `add_markets` on that `sid` with `Unknown subscription ID` (code 7).
+fn removal_chunk(
+    subscribed: &BTreeSet<String>,
+    live_set: &BTreeSet<String>,
+    chunk_size: usize,
+) -> Option<Vec<String>> {
+    let remove: Vec<String> = subscribed.difference(live_set).take(chunk_size).cloned().collect();
+    if remove.len() == subscribed.len() {
+        None
+    } else {
+        Some(remove)
+    }
+}
+
 /// Send at most ONE chunk of subscription additions or removals so the caller returns immediately
 /// to the `poll(2)` reactor to drain server acks and initial snapshots (eliminating Kalshi
 /// `code: 25` subscription buffer overflows without multiplying TCP sockets).
@@ -2266,10 +2283,12 @@ fn sync_ws_symbol_diff(
         let (Some(sid), Some(message)) = (ob_sid, &subscribe.remove) else {
             return Ok(SyncStep::Reconnect("subscription_removal"));
         };
+        let Some(remove) = removal_chunk(subscribed, live_set, chunk_size) else {
+            return Ok(SyncStep::Reconnect("subscription_empty"));
+        };
         if let Some(wait) = budget.delay(governor) {
             return Ok(SyncStep::Wait(wait));
         }
-        let remove: Vec<String> = subscribed.difference(live_set).take(chunk_size).cloned().collect();
         let message = declared(message)?;
         let jwt = message_jwt(spec, &message, creds, origin)?;
         let with = Filling {
@@ -6064,5 +6083,26 @@ mod tests {
         assert!(!c2_p1.iter().any(|d| p1_head.contains(d)));
         let c2_p2 = super::cursor_page_item_digests(&page(&["a5", "a4"]));
         assert!(c2_p2.iter().any(|d| p1_head.contains(d)));
+    }
+
+    #[test]
+    fn numbered_ws_removal_reconnects_instead_of_emptying_sid() {
+        let subscribed: std::collections::BTreeSet<String> =
+            ["KX-A", "KX-B"].into_iter().map(str::to_owned).collect();
+        // Removing every remaining symbol on a numbered subscription must reconnect rather than
+        // sending delete_markets that empties `sid` and triggers `Unknown subscription ID`.
+        let empty_live: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        assert_eq!(super::removal_chunk(&subscribed, &empty_live, 100), None);
+        let disjoint_live: std::collections::BTreeSet<String> =
+            ["KX-C"].into_iter().map(str::to_owned).collect();
+        assert_eq!(super::removal_chunk(&subscribed, &disjoint_live, 100), None);
+
+        // Partial removal leaves at least one symbol live on `sid` and proceeds incrementally.
+        let partial_live: std::collections::BTreeSet<String> =
+            ["KX-A", "KX-C"].into_iter().map(str::to_owned).collect();
+        assert_eq!(
+            super::removal_chunk(&subscribed, &partial_live, 100),
+            Some(vec!["KX-B".to_owned()])
+        );
     }
 }
