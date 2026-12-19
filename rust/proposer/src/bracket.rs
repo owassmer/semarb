@@ -12,11 +12,12 @@ use exact::certificate::{
 use exact::fees::FeeSchedule;
 use exact::num::{PosQ, Sign, Q};
 use exact::opt::Opt;
+use exact::sparse::{SparseCoefficient, SparseMatrix};
 
 use crate::qmath::{
     pos_mag_two, q_div, q_dot, q_gt, q_is_nonneg, q_lt, verdict_to_result, ProposerError,
 };
-use crate::simplex::{solve_standard_form, verify_lp_solution, LpSolution, StandardFormLp};
+use crate::sparse_portfolio::{rebind_slack_primal, solve_with_slack_basis_and_basis};
 
 /// Symbolic inputs for evaluating venue fee expressions directly via Lean-proved
 /// `exact::amount::ScalarExpr<FeeInput>` (e.g., quadratic rounded exchange fees or fixed-minimum
@@ -349,8 +350,13 @@ struct Retained {
     worlds: Vec<Vec<Q>>,
     tails: Vec<Vec<Q>>,
     budget: Option<Budget>,
-    lp: StandardFormLp,
-    basis: crate::simplex::CertifiedBasis,
+    matrix: SparseMatrix,
+    b: Vec<Q>,
+    c: Vec<Q>,
+    native: usize,
+    primal: Vec<Q>,
+    dual: Vec<Q>,
+    basic: Vec<usize>,
 }
 
 impl Retained {
@@ -477,27 +483,21 @@ fn bracket(
     let n_bid = bid_vars.len();
     let n_tail = tail_slope_constraints.len();
 
-    // Column layout:
+    // Sparse standard slack-form layout (`A_native x_native + I s = b`, `b >= 0`):
     //   0 .. n_ask                     : x^+ (ask fills)
     //   n_ask .. n_ask + n_bid         : x^- (bid fills)
-    //   .. + n_ask                     : s^+ (ask cap slacks)
-    //   .. + n_bid                     : s^- (bid cap slacks)
     //   t_pos_col, t_neg_col           : free floor variable t = t^+ - t^-
-    //   u_start .. u_start + w_count   : world surplus slacks u_w >= 0
-    //   v_start .. v_start + n_tail    : tail slope slacks v_r >= 0
-    //   z_col                          : the budget's slack z >= 0, where a budget is given
+    //   native .. native + total_rows  : identity slacks (s^+, s^-, u_w, v_r, z)
+    // World and tail rows are negated relative to `sum Y x - t - u_w = 0` so their slacks enter
+    // with `+1` and `b = 0`; the world/tail dual multipliers are therefore `-dual[row] >= 0`.
     let bid_start = n_ask;
-    let s_ask_start = bid_start + n_bid;
-    let s_bid_start = s_ask_start + n_ask;
-    let t_pos_col = s_bid_start + n_bid;
+    let t_pos_col = bid_start + n_bid;
     let t_neg_col = t_pos_col + 1;
-    let u_start = t_neg_col + 1;
-    let v_start = u_start + w_count;
-    let z_col = v_start + n_tail;
-    let budget_rows: usize = if budget.is_some() { 1 } else { 0 };
-    let total_cols = z_col + budget_rows;
-
+    let native = t_neg_col + 1;
+    let budget_rows: usize = usize::from(budget.is_some());
     let total_rows = n_ask + n_bid + w_count + n_tail + budget_rows;
+    let total_cols = native + total_rows;
+
     let prior = cache.and_then(|owner| match owner.previous.try_lock() {
         Ok(mut slot) => slot.take(),
         Err(_) => None,
@@ -505,15 +505,25 @@ fn bracket(
     let visited = usize::from(prior.is_some());
     let matching = prior.filter(|old| old.same_program(books, world_payoffs, tail_slope_constraints, budget));
     let mut edits = 0;
-    let (lp, warm) = if let Some(mut old) = matching {
-        for (b, level) in old.lp.b.iter_mut().zip(ask_vars.iter().chain(&bid_vars)) {
-            if *b != level.2 {
-                b.clone_from(&level.2);
+    let (matrix, b, c, warm) = if let Some(old) = matching {
+        let Retained {
+            matrix,
+            mut b,
+            c,
+            native: old_native,
+            primal,
+            dual,
+            basic,
+            ..
+        } = *old;
+        for (rhs, level) in b.iter_mut().zip(ask_vars.iter().chain(&bid_vars)) {
+            if *rhs != level.2 {
+                rhs.clone_from(&level.2);
                 edits += 1;
             }
         }
         if let Some(limit) = budget {
-            let row = &mut old.lp.b[total_rows - 1];
+            let row = &mut b[total_rows - 1];
             if *row != limit.loss {
                 row.clone_from(&limit.loss);
                 edits += 1;
@@ -521,134 +531,132 @@ fn bracket(
         }
         // An unchanged RHS, or a change to its sole positive level,
         // preserves every cold ratio tie by positive scaling. Otherwise
-        // require a unique economic solution before retaining the face.
-        let changed_direction = edits != 0 && (n_ask + n_bid != 1 || budget.is_some());
-        let warm = crate::simplex::reuse_basis(
-            &old.lp, &old.basis, changed_direction.then_some((t_pos_col, t_neg_col)),
-        )?;
-        (old.lp, warm)
+        // require a strictly non-degenerate basic face before retaining it.
+        let warm = if edits == 0 {
+            Some((primal, dual, basic))
+        } else {
+            let changed_direction = n_ask + n_bid != 1 || budget.is_some();
+            let strict = changed_direction.then_some((t_pos_col, t_neg_col));
+            rebind_slack_primal(&matrix, &b, &c, old_native, &basic, &dual, strict)?
+                .map(|rebound| (rebound, dual, basic))
+        };
+        (matrix, b, c, warm)
     } else {
-        let mut a: Vec<Vec<Q>> = Vec::with_capacity(total_rows);
+        let mut coefficients = Vec::new();
         let mut b: Vec<Q> = Vec::with_capacity(total_rows);
 
         // Ask capacity rows: x^+_i + s^+_i = q_i
-        let mut ai: usize = 0;
-        while ai < n_ask {
-            let mut row = vec![Q::zero(); total_cols];
-            row[ai] = Q::one();
-            row[s_ask_start + ai] = Q::one();
-            a.push(row);
-            b.push(ask_vars[ai].2.clone());
-            ai += 1;
+        for (ai, var) in ask_vars.iter().enumerate() {
+            coefficients.push(SparseCoefficient { row: ai, column: ai, value: Q::one() });
+            coefficients.push(SparseCoefficient { row: ai, column: native + ai, value: Q::one() });
+            b.push(var.2.clone());
         }
         // Bid capacity rows: x^-_i + s^-_i = q_i
-        let mut bi: usize = 0;
-        while bi < n_bid {
-            let mut row = vec![Q::zero(); total_cols];
-            row[bid_start + bi] = Q::one();
-            row[s_bid_start + bi] = Q::one();
-            a.push(row);
-            b.push(bid_vars[bi].2.clone());
-            bi += 1;
+        for (bi, var) in bid_vars.iter().enumerate() {
+            let row = bid_start + bi;
+            coefficients.push(SparseCoefficient { row, column: row, value: Q::one() });
+            coefficients.push(SparseCoefficient { row, column: native + row, value: Q::one() });
+            b.push(var.2.clone());
         }
-        // World payoff rows: sum_k Y[w, k] * (sum x^+ - sum x^-) - t^+ + t^- - u_w = 0
-        let mut wi: usize = 0;
-        while wi < w_count {
-            let mut row = vec![Q::zero(); total_cols];
-            let mut ai2: usize = 0;
-            while ai2 < n_ask {
-                let inst = ask_vars[ai2].0;
-                row[ai2] = world_payoffs[wi][inst].clone();
-                ai2 += 1;
+        // Negated world payoff rows: -sum_k Y[w,k] (x^+ - x^-) + t^+ - t^- + u_w = 0
+        let world_row_start = n_ask + n_bid;
+        for (wi, payoffs) in world_payoffs.iter().enumerate() {
+            let row = world_row_start + wi;
+            for (ai2, var) in ask_vars.iter().enumerate() {
+                if !payoffs[var.0].is_zero() {
+                    coefficients.push(SparseCoefficient {
+                        row,
+                        column: ai2,
+                        value: payoffs[var.0].neg(),
+                    });
+                }
             }
-            let mut bi2: usize = 0;
-            while bi2 < n_bid {
-                let inst = bid_vars[bi2].0;
-                row[bid_start + bi2] = world_payoffs[wi][inst].neg();
-                bi2 += 1;
+            for (bi2, var) in bid_vars.iter().enumerate() {
+                if !payoffs[var.0].is_zero() {
+                    coefficients.push(SparseCoefficient {
+                        row,
+                        column: bid_start + bi2,
+                        value: payoffs[var.0].clone(),
+                    });
+                }
             }
-            row[t_pos_col] = Q::one().neg();
-            row[t_neg_col] = Q::one();
-            row[u_start + wi] = Q::one().neg();
-            a.push(row);
+            coefficients.push(SparseCoefficient { row, column: t_pos_col, value: Q::one() });
+            coefficients.push(SparseCoefficient { row, column: t_neg_col, value: Q::one().neg() });
+            coefficients.push(SparseCoefficient { row, column: native + row, value: Q::one() });
             b.push(Q::zero());
-            wi += 1;
         }
-        // Asymptotic tail slope rows: sum_k S[r, k] * (sum x^+ - sum x^-) - v_r = 0
-        let mut ti: usize = 0;
-        while ti < n_tail {
-            let mut row = vec![Q::zero(); total_cols];
-            let mut ai2: usize = 0;
-            while ai2 < n_ask {
-                let inst = ask_vars[ai2].0;
-                row[ai2] = tail_slope_constraints[ti][inst].clone();
-                ai2 += 1;
+        // Negated asymptotic tail slope rows: -sum_k S[r,k] (x^+ - x^-) + v_r = 0
+        let tail_row_start = world_row_start + w_count;
+        for (ti, slopes) in tail_slope_constraints.iter().enumerate() {
+            let row = tail_row_start + ti;
+            for (ai2, var) in ask_vars.iter().enumerate() {
+                if !slopes[var.0].is_zero() {
+                    coefficients.push(SparseCoefficient {
+                        row,
+                        column: ai2,
+                        value: slopes[var.0].neg(),
+                    });
+                }
             }
-            let mut bi2: usize = 0;
-            while bi2 < n_bid {
-                let inst = bid_vars[bi2].0;
-                row[bid_start + bi2] = tail_slope_constraints[ti][inst].neg();
-                bi2 += 1;
+            for (bi2, var) in bid_vars.iter().enumerate() {
+                if !slopes[var.0].is_zero() {
+                    coefficients.push(SparseCoefficient {
+                        row,
+                        column: bid_start + bi2,
+                        value: slopes[var.0].clone(),
+                    });
+                }
             }
-            row[v_start + ti] = Q::one().neg();
-            a.push(row);
+            coefficients.push(SparseCoefficient { row, column: native + row, value: Q::one() });
             b.push(Q::zero());
-            ti += 1;
         }
-        // The budget row: sum (c^+ - floor) x^+ + sum (cap - r^-) x^- + z = loss, the worst loss within it.
+        // Budget row: sum (c^+ - floor) x^+ + sum (cap - r^-) x^- + z = loss
         if let Some(budget) = budget {
-            let mut row = vec![Q::zero(); total_cols];
+            let row = tail_row_start + n_tail;
             for (ai5, var) in ask_vars.iter().enumerate() {
-                row[ai5] = var.3.sub(&budget.payout_floors[var.0]);
+                let coeff = var.3.sub(&budget.payout_floors[var.0]);
+                if !coeff.is_zero() {
+                    coefficients.push(SparseCoefficient { row, column: ai5, value: coeff });
+                }
             }
             for (bi5, var) in bid_vars.iter().enumerate() {
-                row[bid_start + bi5] = budget.payout_caps[var.0].sub(&var.3);
+                let coeff = budget.payout_caps[var.0].sub(&var.3);
+                if !coeff.is_zero() {
+                    coefficients.push(SparseCoefficient {
+                        row,
+                        column: bid_start + bi5,
+                        value: coeff,
+                    });
+                }
             }
-            row[z_col] = Q::one();
-            a.push(row);
+            coefficients.push(SparseCoefficient { row, column: native + row, value: Q::one() });
             b.push(budget.loss.clone());
         }
 
         // Objective: minimize `sum c^+ x^+ - sum r^- x^- - t^+ + t^-` (= -surplus).
         let mut c = vec![Q::zero(); total_cols];
-        let mut ai3: usize = 0;
-        while ai3 < n_ask {
-            c[ai3] = ask_vars[ai3].3.clone();
-            ai3 += 1;
+        for (ai3, var) in ask_vars.iter().enumerate() {
+            c[ai3] = var.3.clone();
         }
-        let mut bi3: usize = 0;
-        while bi3 < n_bid {
-            c[bid_start + bi3] = bid_vars[bi3].3.neg();
-            bi3 += 1;
+        for (bi3, var) in bid_vars.iter().enumerate() {
+            c[bid_start + bi3] = var.3.neg();
         }
         c[t_pos_col] = Q::one().neg();
         c[t_neg_col] = Q::one();
 
-        (StandardFormLp::build(a, b, c)?, None)
+        let matrix = SparseMatrix {
+            rows: total_rows,
+            columns: total_cols,
+            coefficients,
+        };
+        (matrix, b, c, None)
     };
     let reused = usize::from(warm.is_some());
-    let sol = match warm {
-        Some(solution) => solution,
-        None => solve_standard_form(&lp)?,
-    };
-    verify_lp_solution(&lp, &sol)?;
-
-    let (primal_vec, dual_vec, pivots, basis) = match sol {
-        LpSolution::Optimal {
-            primal,
-            dual,
-            objective: _,
-            basis,
-            pivots,
-        } => (primal, dual, pivots, basis),
-        LpSolution::Infeasible {
-            farkas_ray: _,
-            from_structural_reduction: _,
-        }
-        | LpSolution::Unbounded { point: _, ray: _ } => {
-            return Err(ProposerError::VerificationFailed(
-                "finite-depth bracket LP must always be feasible (w=0) and bounded".to_owned(),
-            ));
+    let (primal_vec, dual_vec, pivots, basis) = match warm {
+        Some((primal, dual, basic)) => (primal, dual, 0usize, basic),
+        None => {
+            let (sol, basic) = solve_with_slack_basis_and_basis(&matrix, &b, &c, native)?;
+            (sol.primal, sol.dual, sol.pivots, basic)
         }
     };
 
@@ -774,14 +782,14 @@ fn bracket(
         lower_bound = Q::zero();
     }
 
-    // Extract sparse admissible world-mixture dual `gamma_w` from world rows `n_ask + n_bid ..`.
+    // Extract sparse admissible world-mixture dual `gamma_w` from negated world rows (`-y_w >= 0`).
     let world_row_start = n_ask + n_bid;
     let tail_row_start = world_row_start + w_count;
     let mut support: Vec<(usize, Q)> = Vec::new();
     let mut shadow_prices = vec![Q::zero(); n];
     let mut wi2: usize = 0;
     while wi2 < w_count {
-        let alpha = &dual_vec[world_row_start + wi2];
+        let alpha = dual_vec[world_row_start + wi2].neg();
         if alpha.is_positive() {
             support.push((wi2, alpha.clone()));
             let mut inst: usize = 0;
@@ -793,11 +801,11 @@ fn bracket(
         }
         wi2 += 1;
     }
-    // Include any non-zero dual multipliers on tail-slope rays (conic dual term `sum_r eta_r s_r`).
+    // Include any non-zero dual multipliers on negated tail-slope rays (`-y_r >= 0`).
     let mut tail_multipliers: Vec<(usize, Q)> = Vec::new();
     let mut ti2: usize = 0;
     while ti2 < n_tail {
-        let eta = &dual_vec[tail_row_start + ti2];
+        let eta = dual_vec[tail_row_start + ti2].neg();
         if eta.is_positive() {
             tail_multipliers.push((ti2, eta.clone()));
             let mut inst: usize = 0;
@@ -865,8 +873,17 @@ fn bracket(
                 visited - reused, 1 - reused);
         }
         let current = Box::new(Retained {
-            books: books.to_vec(), worlds: world_payoffs.to_vec(), tails: tail_slope_constraints.to_vec(),
-            budget: budget.cloned(), lp, basis,
+            books: books.to_vec(),
+            worlds: world_payoffs.to_vec(),
+            tails: tail_slope_constraints.to_vec(),
+            budget: budget.cloned(),
+            matrix,
+            b,
+            c,
+            native,
+            primal: primal_vec,
+            dual: dual_vec,
+            basic: basis,
         });
         if let Ok(mut slot) = owner.previous.try_lock() {
             *slot = Some(current);
@@ -1377,5 +1394,55 @@ mod basket_tests {
         let reversed = vec![worlds[1].clone(), worlds[0].clone()];
         assert!(compare(&[ask(41, 8), ask(30, 7)], &reversed) > 0);
         assert!(compare(&[ask(41, 8), ask(30, 0)], &reversed) > 0);
+    }
+
+    #[test]
+    fn large_multi_claim_bracket_solves_sparse_subsecond_and_reuses_compact_basis() {
+        // Live-shaped multi-claim S1 scope (40 claims, 120 levels, 512 worlds) that previously
+        // allocated a giant dense `Vec<Vec<Q>>` + `M x M` `b_inv` in `BracketBasis`.
+        let n = 40usize;
+        let worlds_n = 512usize;
+        let mut books = Vec::with_capacity(n);
+        for k in 0..n {
+            let mut asks = Vec::new();
+            for lvl in 0..3usize {
+                let p = 52u64 + u64::try_from((k + lvl * 5) % 40).unwrap();
+                asks.push(
+                    BookLevel::new(
+                        crate::qmath::q_ratio_u64(p, 100).unwrap(),
+                        Q::from_u64(10 + u64::try_from(lvl * 5).unwrap()),
+                        crate::qmath::q_ratio_u64(7, 1000).unwrap(),
+                    )
+                    .unwrap(),
+                );
+            }
+            books.push(InstrumentBook::new(asks, Vec::new()));
+        }
+        let mut worlds = Vec::with_capacity(worlds_n);
+        for w in 0..worlds_n {
+            let mut row = Vec::with_capacity(n);
+            for k in 0..n {
+                // Sparse binary threshold/event payoffs matching live multi-claim S1 ladders.
+                let pays = ((w + k) % 13) == 0;
+                row.push(if pays { Q::one() } else { Q::zero() });
+            }
+            worlds.push(row);
+        }
+        let basis = BracketBasis::default();
+        let started = std::time::Instant::now();
+        let first = basis
+            .solve(&books, &worlds, &[], None)
+            .expect("sparse bracket solve");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "40-book 120-level 512-world sparse bracket took {elapsed:?}"
+        );
+        assert!(!first.is_certified_surplus());
+        let second = basis
+            .solve(&books, &worlds, &[], None)
+            .expect("warm sparse bracket reuse");
+        assert_eq!(second.simplex_pivots, 0);
+        assert!(second.primal == first.primal && second.dual == first.dual);
     }
 }

@@ -150,6 +150,52 @@ fn replace_coefficient(
     }
 }
 
+fn validate_slack_basis(
+    matrix: &SparseMatrix,
+    b: &[Q],
+    c: &[Q],
+    native_columns: usize,
+) -> Result<(), ProposerError> {
+    if matrix.rows != b.len()
+        || matrix.columns != c.len()
+        || matrix.columns
+            != native_columns
+                .checked_add(matrix.rows)
+                .ok_or_else(|| invalid("slack dimensions overflow"))?
+    {
+        return Err(invalid("sparse slack-basis dimensions disagree"));
+    }
+    if b.iter().any(Q::is_negative) || c[native_columns..].iter().any(|q| !q.is_zero()) {
+        return Err(invalid(
+            "native sparse basis requires nonnegative bounds and zero-cost identity slacks",
+        ));
+    }
+    let mut slack_seen = vec![false; matrix.rows];
+    let mut previous = None;
+    for entry in &matrix.coefficients {
+        if entry.row >= matrix.rows
+            || entry.column >= matrix.columns
+            || entry.value.is_zero()
+            || previous.is_some_and(|p| p >= (entry.row, entry.column))
+        {
+            return Err(invalid(
+                "sparse matrix coordinates must be distinct, nonzero and ordered",
+            ));
+        }
+        previous = Some((entry.row, entry.column));
+        if entry.column >= native_columns {
+            if entry.column != native_columns + entry.row || entry.value != Q::one() {
+                return Err(invalid("native slack basis is not identity"));
+            }
+            slack_seen[entry.row] = true;
+        }
+    }
+    if slack_seen.iter().any(|seen| !seen) {
+        return Err(invalid("native slack column is missing"));
+    }
+    Ok(())
+}
+
 /// Minimize c'x subject to Ax=b, x>=0. Slack columns are exactly `native_columns + row`.
 /// Tries exact-kernel-verified `numerical::checked_face` first so large decimal-fraction LPs
 /// (such as multi-book `interval_cover` and `bracket` scopes) never stall in bigint `Tableau`,
@@ -160,12 +206,45 @@ pub fn solve_with_slack_basis(
     c: &[Q],
     native_columns: usize,
 ) -> Result<SparseSolution, ProposerError> {
+    validate_slack_basis(matrix, b, c, native_columns)?;
     if let Some(solution) = numerical::checked_face(matrix, b, c, native_columns, false)? {
         return Ok(solution);
     }
     let mut tableau = Tableau::new(matrix, b, c, native_columns)?;
     tableau.primal()?;
     tableau.solution(matrix, b, c)
+}
+
+/// Same exact slack-form solve as [`solve_with_slack_basis`], additionally returning the optimal
+/// basic column indices so callers like `BracketBasis` can rebind updated RHS vectors in O(active)
+/// without retaining a dense `M x M` inverse matrix.
+pub(crate) fn solve_with_slack_basis_and_basis(
+    matrix: &SparseMatrix,
+    b: &[Q],
+    c: &[Q],
+    native_columns: usize,
+) -> Result<(SparseSolution, Vec<usize>), ProposerError> {
+    validate_slack_basis(matrix, b, c, native_columns)?;
+    if let Some(pair) = numerical::checked_face_with_basis(matrix, b, c, native_columns)? {
+        return Ok(pair);
+    }
+    let mut tableau = Tableau::new(matrix, b, c, native_columns)?;
+    tableau.primal()?;
+    let basic = tableau.basic.clone();
+    let sol = tableau.solution(matrix, b, c)?;
+    Ok((sol, basic))
+}
+
+pub(crate) fn rebind_slack_primal(
+    matrix: &SparseMatrix,
+    b: &[Q],
+    c: &[Q],
+    native: usize,
+    basic: &[usize],
+    dual: &[Q],
+    strict_except: Option<(usize, usize)>,
+) -> Result<Option<Vec<Q>>, ProposerError> {
+    numerical::rebind_primal(matrix, b, c, native, basic, dual, strict_except)
 }
 
 #[cfg(test)]

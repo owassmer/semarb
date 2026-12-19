@@ -952,6 +952,25 @@ pub(crate) fn checked_face(
     native: usize,
     screening: bool,
 ) -> Result<Option<SparseSolution>> {
+    Ok(checked_face_inner(matrix, b, c, native, screening)?.map(|(sol, _)| sol))
+}
+
+pub(crate) fn checked_face_with_basis(
+    matrix: &SparseMatrix,
+    b: &[Q],
+    c: &[Q],
+    native: usize,
+) -> Result<Option<(SparseSolution, Vec<usize>)>> {
+    checked_face_inner(matrix, b, c, native, false)
+}
+
+fn checked_face_inner(
+    matrix: &SparseMatrix,
+    b: &[Q],
+    c: &[Q],
+    native: usize,
+    screening: bool,
+) -> Result<Option<(SparseSolution, Vec<usize>)>> {
     let rule = if screening {
         PivotRule::Screen
     } else {
@@ -963,19 +982,85 @@ pub(crate) fn checked_face(
         &[1.0, TIGHT_PERTURB_FACTOR]
     };
     for &factor in factors {
-        let mut face = Dictionary::default();
-        face.perturb_factor = factor;
+        let mut face = Dictionary {
+            perturb_factor: factor,
+            ..Default::default()
+        };
         if !face.select(matrix, b, c, native, rule)? {
             continue;
         }
         if let Some(sol) = face.recover(matrix, b, c, native)? {
-            return Ok(Some(sol));
+            return Ok(Some((sol, face.basic)));
         }
         if !face.perturbed {
             break;
         }
     }
     Ok(None)
+}
+
+/// Rebind a cached sparse slack-form basis `(basic, dual)` to an updated RHS `b` with zero
+/// simplex pivots. Solves only the active face `A_B x_B = b`, enforces strict interiority on
+/// basic coordinates outside `strict_except` when requested (to preserve exact tie-breaking
+/// when capacity directions shift), and independently certifies the result via `check_sparse_lp`.
+pub(crate) fn rebind_primal(
+    matrix: &SparseMatrix,
+    b: &[Q],
+    c: &[Q],
+    native: usize,
+    basic: &[usize],
+    dual: &[Q],
+    strict_except: Option<(usize, usize)>,
+) -> Result<Option<Vec<Q>>> {
+    if basic.len() != matrix.rows || b.len() != matrix.rows || dual.len() != matrix.rows {
+        return Ok(None);
+    }
+    let mut is_basic = vec![false; matrix.columns];
+    for &j in basic {
+        let Some(slot) = is_basic.get_mut(j) else {
+            return Ok(None);
+        };
+        *slot = true;
+    }
+    let mut quantity = Equations::default();
+    for (i, v) in b.iter().enumerate() {
+        if !is_basic[native + i] {
+            quantity.insert(i, (BTreeMap::new(), v.clone()));
+        }
+    }
+    for e in &matrix.coefficients {
+        if e.column < native && is_basic[e.column] && !is_basic[native + e.row] {
+            if let Some((row, _)) = quantity.get_mut(&e.row) {
+                row.insert(e.column, e.value.clone());
+            }
+        }
+    }
+    let mut primal = vec![Q::zero(); matrix.columns];
+    if !solve_face(quantity, &mut primal)? {
+        return Ok(None);
+    }
+    primal[native..].clone_from_slice(b);
+    for e in &matrix.coefficients {
+        if e.column < native && !primal[e.column].is_zero() {
+            let use_ = e.value.mul(&primal[e.column]);
+            let slack = &mut primal[native + e.row];
+            *slack = slack.sub(&use_);
+        }
+    }
+    if let Some((t_pos, t_neg)) = strict_except {
+        for &col in basic {
+            if col != t_pos && col != t_neg && !primal[col].is_positive() {
+                return Ok(None);
+            }
+        }
+    }
+    let Verdict::Established { checked } = check_sparse_lp(matrix, b, c, &primal, dual) else {
+        return Ok(None);
+    };
+    if !checked.gap.is_zero() {
+        return Ok(None);
+    }
+    Ok(Some(primal))
 }
 
 type Equations = BTreeMap<usize, (BTreeMap<usize, Q>, Q)>;
