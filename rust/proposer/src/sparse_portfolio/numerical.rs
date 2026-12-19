@@ -1084,10 +1084,21 @@ fn solve_face(mut equations: Equations, out: &mut [Q]) -> Result<bool> {
             incidence[*j].insert(i);
         }
     }
-    while let Some((_, i)) = lengths.pop_first() {
+    // classified(measured_machine): coupled residual faces wider than 4 equations switch from Q elimination to Dixon p-adic lifting.
+    const DIXON_MIN_BLOCK: usize = 4;
+    while let Some(&(row_len, _)) = lengths.first() {
         if nonzero_rhs == 0 {
             break;
         }
+        if row_len > 1 && equations.len() > DIXON_MIN_BLOCK {
+            if !super::dixon::solve_coupled_dixon(&equations, out)? {
+                return Ok(false);
+            }
+            break;
+        }
+        let Some((_, i)) = lengths.pop_first() else {
+            break;
+        };
         check_deadline()?;
         let (mut row, rhs) = equations.remove(&i).expect("chosen equation");
         if !rhs.is_zero() {
