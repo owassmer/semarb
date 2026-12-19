@@ -1185,6 +1185,7 @@ pub(crate) fn run_rest_manifest_poller(
     trust: Arc<TrustStore>,
     symbol_bus: Arc<SymbolBus>,
     bootstrap_prerequisites: usize,
+    keeper_lane: bool,
     governor: Arc<RateGovernor>,
     governing: Arc<GoverningQueue>,
     catalog: Arc<details::Catalog>,
@@ -1237,10 +1238,15 @@ pub(crate) fn run_rest_manifest_poller(
     let interval = Duration::from_secs(manifest.poll_interval_secs.max(1));
     // When the last pass the poll interval timed began.
     let mut timed_at: Option<Instant> = None;
+    let mut keeper_gen = symbol_bus.keeper_generation();
+    let mut keeper_woken = false;
+    let mut last_keeper_wake: Option<Instant> = None;
 
     while !stop.is_stopped() {
         let started = Instant::now();
+        let early_keeper = std::mem::take(&mut keeper_woken);
         let timed = linked_lane
+            || early_keeper
             || timed_at.is_none_or(|at| started.checked_duration_since(at).is_some_and(|d| d >= interval));
         if timed {
             timed_at = Some(started);
@@ -1891,7 +1897,23 @@ pub(crate) fn run_rest_manifest_poller(
         if linked_lane || std::mem::take(&mut live_keys.advanced) {
             continue;
         }
-        if !listens {
+        if keeper_lane {
+            // classified(measured_machine): minimum cooldown between WS-triggered keeper refreshes prevents REST bursts
+            const KEEPER_WAKE_COOLDOWN: Duration = Duration::from_secs(1);
+            // classified(measured_machine): 150 ms coalesce window batches simultaneous multi-order WS fills into one keeper pass
+            const KEEPER_WAKE_COALESCE: Duration = Duration::from_millis(150);
+            if symbol_bus.wait_keeper(&stop, &mut keeper_gen, interval) {
+                if let Some(prev) = last_keeper_wake {
+                    if let Some(left) = KEEPER_WAKE_COOLDOWN.checked_sub(prev.elapsed()) {
+                        stop.sleep_interruptible(left);
+                    }
+                }
+                stop.sleep_interruptible(KEEPER_WAKE_COALESCE);
+                keeper_gen = symbol_bus.keeper_generation();
+                last_keeper_wake = Some(Instant::now());
+                keeper_woken = true;
+            }
+        } else if !listens {
             stop.sleep_interruptible(interval);
         } else {
             // Wake for the next timed pass, a nomination, or a lookup due on its own schedule.
@@ -2541,6 +2563,40 @@ fn publish_ws_lifecycle_symbols(
                     symbol_bus.nominate_stated(code);
                 }
             }
+            view::Event::Fill { .. } | view::Event::CashPosting { .. } => {
+                symbol_bus.wake_keeper();
+            }
+            view::Event::BalanceAttested {
+                origin,
+                account,
+                asset,
+                total_cash,
+                available,
+                hold,
+                net_liquidation,
+                ..
+            } => {
+                symbol_bus.observe_ws_balance(
+                    origin,
+                    account,
+                    asset,
+                    (
+                        total_cash.clone(),
+                        available.clone(),
+                        hold.clone(),
+                        net_liquidation.clone(),
+                    ),
+                );
+            }
+            view::Event::PositionAttested {
+                origin,
+                account,
+                listing,
+                qty,
+                ..
+            } => {
+                symbol_bus.observe_ws_position(origin, account, listing, qty);
+            }
             view::Event::AgreementTerms { .. }
             | view::Event::AccountTerms { .. }
             | view::Event::AccountLifecycle { .. }
@@ -2553,12 +2609,8 @@ fn publish_ws_lifecycle_symbols(
             | view::Event::StreamTick { .. }
             | view::Event::OfficialRelease { .. }
             | view::Event::ClockReading { .. }
-            | view::Event::BalanceAttested { .. }
-            | view::Event::PositionAttested { .. }
-            | view::Event::CashPosting { .. }
             | view::Event::AccountEvidence { .. }
             | view::Event::PositionEvidence { .. }
-            | view::Event::Fill { .. }
             | view::Event::OrderState { .. }
             | view::Event::SourceServed { .. }
             | view::Event::AccountSourceServed { .. }

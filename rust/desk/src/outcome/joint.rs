@@ -38,8 +38,6 @@ mod exposure;
 use exposure::ExposureIndex;
 pub use exposure::ExposureKey;
 mod fast;
-mod refinement;
-pub use refinement::Refinement;
 
 use super::{
     credal::{CredalSet, Law, Part},
@@ -1542,7 +1540,6 @@ pub struct FundingState {
     geometry: std::sync::Mutex<Option<Arc<Geometry>>>,
     incidence: incidence::Cache,
     comparison: std::sync::Mutex<Option<Arc<Comparison>>>,
-    improvement: Arc<refinement::Work>,
 }
 
 /// A new native batch can compile to the same optimization problem. Save
@@ -1557,8 +1554,6 @@ struct Comparison {
     eligible: Vec<bool>,
     goal: Goal,
     decision: Decision,
-    superseded: Arc<AtomicBool>,
-    refined: OnceLock<Option<Decision>>,
 }
 
 impl Comparison {
@@ -3628,12 +3623,7 @@ impl PricingCut<'_> {
                     if budget.check().is_err() {
                         break;
                     }
-                    let upgrade = deadline.and_then(|_| saved.refined.get()).and_then(Option::as_ref);
-                    refined = upgrade.is_some();
-                    let mut decision = match upgrade {
-                        Some(better) => better.clone(),
-                        None => saved.decision.clone(),
-                    };
+                    let mut decision = saved.decision.clone();
                     decision.refusals.clone_from(&joint.refusals);
                     decision
                 } else {
@@ -3648,13 +3638,8 @@ impl PricingCut<'_> {
                             eligible,
                             goal,
                             decision: decision.clone(),
-                            superseded: Arc::default(),
-                            refined: OnceLock::new(),
                         });
-                        let retired = slot()?.replace(certificate);
-                        if let Some(old) = retired {
-                            old.superseded.store(true, Ordering::Release);
-                        }
+                        let _retired = slot()?.replace(certificate);
                     }
                     decision
                 }

@@ -132,18 +132,11 @@ fn hash_domain<H: Hasher>(d: &FactoredDomain, state: &mut H) {
     }
 }
 
-fn screen_key(model: &FactoredDomain, hold: &[Q], upper: &[Q], scale: &Q) -> u64 {
+fn screen_key(model: &FactoredDomain, can_buy: &[bool], can_sell: &[bool]) -> u64 {
     let mut h = DefaultHasher::new();
     hash_domain(model, &mut h);
-    hold.len().hash(&mut h);
-    for v in hold {
-        hash_q(v, &mut h);
-    }
-    upper.len().hash(&mut h);
-    for v in upper {
-        hash_q(v, &mut h);
-    }
-    hash_q(scale, &mut h);
+    can_buy.hash(&mut h);
+    can_sell.hash(&mut h);
     h.finish()
 }
 
@@ -155,8 +148,8 @@ fn feasible_key(model: &FactoredDomain) -> u64 {
 
 struct Screen {
     model: FactoredDomain,
-    hold: Vec<Q>,
-    upper: Vec<Q>,
+    can_buy: Vec<bool>,
+    can_sell: Vec<bool>,
     scale: Q,
     witness: Option<Support>,
 }
@@ -445,8 +438,8 @@ fn adverse_scale(d: &FactoredDomain, hold: &[Q]) -> Result<Q> {
         Q::one()
     } else {
         let ratio = q_div(&high, &low)?;
-        // classified(numerical_precision): 2^-16 outward dyadic ceiling keeps adverse-domain screening denominators single-limb
-        let grid = super::super::two_to(16);
+        // classified(measured_machine): 2^-4 outward dyadic ceiling keeps adverse-domain screening scale invariant across small fills while remaining strictly sound
+        let grid = super::super::two_to(4);
         crate::qmath::q_floor_on_grid(&ratio.neg(), &grid).neg()
     };
     Ok(neg_scale)
@@ -651,10 +644,24 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
             let select = |values: &[Q]| columns.iter().map(|&j| values[j].clone()).collect::<Vec<_>>();
             let held = select(hold);
             let caps = select(upper);
-            let fp = screen_key(&local, &held, &caps, &scale);
-            if let Some(saved) = previous.get(fp).filter(|old| old.scale == scale && old.hold == held
-                && old.upper == caps && old.model == local)
-            {
+            let can_buy: Vec<bool> = held.iter().zip(&caps).map(|(h, u)| q_lt(h, u)).collect();
+            let can_sell: Vec<bool> = held.iter().map(Q::is_positive).collect();
+            let fp = screen_key(&local, &can_buy, &can_sell);
+            // Monotonicity in `scale`: every adverse constraint is `E[pos + scale * neg] >= 0`
+            // with `neg <= 0`. Thus a feasible witness at `old.scale >= scale` stays strictly
+            // feasible at `scale`, and infeasibility at `old.scale <= scale` stays strictly
+            // infeasible at `scale`. Keying by `(model, can_buy, can_sell)` strips pure depth and
+            // cash gauge from `SCREENS`.
+            let reusable = |old: &Screen| {
+                old.can_buy == can_buy
+                    && old.can_sell == can_sell
+                    && old.model == local
+                    && match &old.witness {
+                        Some(_) => !q_lt(&old.scale, &scale),
+                        None => !q_lt(&scale, &old.scale),
+                    }
+            };
+            if let Some(saved) = previous.get(fp).filter(|old| reusable(old)) {
                 if profile {
                     hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -677,7 +684,16 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
                 None => local.scopes.iter().map(|s| vec![false; s.legs.len()]).collect(),
             };
             let witness = linear(&local, &ends, true)?;
-            batch.insert(fp, Screen { model, hold: held, upper: caps, scale: scale.clone(), witness: witness.clone() });
+            batch.insert(
+                fp,
+                Screen {
+                    model,
+                    can_buy,
+                    can_sell,
+                    scale: scale.clone(),
+                    witness: witness.clone(),
+                },
+            );
             if let Some(support) = witness {
                 return Ok((group.scopes, Some(support), false));
             }
@@ -826,7 +842,14 @@ fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
         if group.scopes.is_empty() {
             return Ok(None);
         }
-        let local = group.domain(d);
+        let mut local = group.domain(d);
+        // Credal row feasibility (`phase_one`) depends only on worlds, fill bits, terms, and
+        // bounds, never on leg cash payoffs; strip cash gauge so price ticks keep FEASIBLE hot.
+        for scope in &mut local.scopes {
+            for leg in &mut scope.legs {
+                leg.cash.fill(Q::zero());
+            }
+        }
         let fp = feasible_key(&local);
         let support = if let Some(saved) = previous.get(fp).filter(|old| old.model == local) {
             if profile {

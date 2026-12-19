@@ -261,12 +261,111 @@ impl Drop for BootstrapGuard {
     }
 }
 
+type BalanceKey = (String, String, (Vec<u8>, Vec<u8>));
+type BalanceSnapshot = (
+    Option<exact::num::Q>,
+    Option<exact::num::Q>,
+    Option<exact::num::Q>,
+    Option<exact::num::Q>,
+);
+type PositionKey = (String, String, (Vec<u8>, Vec<u8>));
+
+#[derive(Default)]
+struct KeeperState {
+    generation: u64,
+    last_balances: BTreeMap<BalanceKey, BalanceSnapshot>,
+    last_positions: BTreeMap<PositionKey, exact::num::Q>,
+}
+
+/// Event-driven wakeup for an origin's ordered `keeper` REST lane (`rest/balances` ->
+/// `rest/positions` -> `rest/activities`): fires immediately when any WS fill, cash posting,
+/// balance change, or position change arrives so post-fill conservation reconciles in milliseconds
+/// instead of waiting a full `poll_interval_secs` sleep.
+#[derive(Default)]
+struct KeeperWake {
+    state: Mutex<KeeperState>,
+    ready: std::sync::Condvar,
+}
+
+impl KeeperWake {
+    fn wake(&self) {
+        let mut st = self.state.lock().expect("keeper wake");
+        st.generation = st.generation.checked_add(1).expect("keeper wake generation overflow");
+        self.ready.notify_all();
+    }
+
+    fn notify_stop(&self) {
+        drop(self.state.lock().expect("keeper wake"));
+        self.ready.notify_all();
+    }
+
+    fn generation(&self) -> u64 {
+        self.state.lock().expect("keeper wake").generation
+    }
+
+    fn observe_balance(
+        &self,
+        origin: &str,
+        account: &str,
+        asset: &exact::name::Asset,
+        snapshot: BalanceSnapshot,
+    ) {
+        let key = (origin.to_owned(), account.to_owned(), view::scoped_key(asset.id()));
+        let mut st = self.state.lock().expect("keeper wake");
+        if st.last_balances.get(&key) != Some(&snapshot) {
+            st.last_balances.insert(key, snapshot);
+            st.generation = st.generation.checked_add(1).expect("keeper wake generation overflow");
+            self.ready.notify_all();
+        }
+    }
+
+    fn observe_position(
+        &self,
+        origin: &str,
+        account: &str,
+        listing: &exact::name::Agreement,
+        qty: &exact::num::Q,
+    ) {
+        let key = (origin.to_owned(), account.to_owned(), view::scoped_key(listing.id()));
+        let mut st = self.state.lock().expect("keeper wake");
+        if st.last_positions.get(&key) != Some(qty) {
+            st.last_positions.insert(key, qty.clone());
+            st.generation = st.generation.checked_add(1).expect("keeper wake generation overflow");
+            self.ready.notify_all();
+        }
+    }
+
+    fn wait(&self, stop: &crate::StopSignal, observed: &mut u64, timeout: std::time::Duration) -> bool {
+        let Some(deadline) = std::time::Instant::now().checked_add(timeout) else {
+            return false;
+        };
+        let mut st = self.state.lock().expect("keeper wake");
+        while st.generation == *observed && !stop.is_stopped() {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            if left.is_zero() {
+                break;
+            }
+            let (next, res) = self.ready.wait_timeout(st, left).expect("keeper wake wait");
+            st = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+        let woken = st.generation != *observed && !stop.is_stopped();
+        *observed = st.generation;
+        woken
+    }
+}
+
 #[derive(Default)]
 pub struct SymbolBus {
     /// Streams that subscribe a different coordinate of the same REST pages
     /// own independent symbol sets, wakeups and slot assignments.
     projections: BTreeMap<usize, Arc<SymbolBus>>,
     bootstrap: Arc<BootstrapGate>,
+    keeper: Arc<KeeperWake>,
     catalog: RwLock<Catalog>,
     lookups: BTreeMap<String, view::terms::LifecycleQuery>,
     linked: Vec<view::RestEndpointSpec>,
@@ -302,6 +401,7 @@ impl SymbolBus {
             })
             .collect();
         let bootstrap = Arc::new(BootstrapGate::default());
+        let keeper = Arc::new(KeeperWake::default());
         let projections = manifest.ws_streams.iter().enumerate()
             .filter(|(_, stream)| stream.symbol_source.is_some())
             .map(|(index, _)| {
@@ -309,6 +409,7 @@ impl SymbolBus {
                     index,
                     Arc::new(Self {
                         bootstrap: Arc::clone(&bootstrap),
+                        keeper: Arc::clone(&keeper),
                         ..Self::default()
                     }),
                 )
@@ -317,6 +418,7 @@ impl SymbolBus {
         Self {
             projections,
             bootstrap,
+            keeper,
             lookups,
             linked: manifest.rest_endpoints.iter().filter(|ep| super::linked(ep)).cloned().collect(),
             ..Self::default()
@@ -346,6 +448,43 @@ impl SymbolBus {
         &self.linked
     }
 
+    pub(super) fn wake_keeper(&self) {
+        self.keeper.wake();
+    }
+
+    pub(super) fn keeper_generation(&self) -> u64 {
+        self.keeper.generation()
+    }
+
+    pub(super) fn observe_ws_balance(
+        &self,
+        origin: &str,
+        account: &str,
+        asset: &exact::name::Asset,
+        snapshot: BalanceSnapshot,
+    ) {
+        self.keeper.observe_balance(origin, account, asset, snapshot);
+    }
+
+    pub(super) fn observe_ws_position(
+        &self,
+        origin: &str,
+        account: &str,
+        listing: &exact::name::Agreement,
+        qty: &exact::num::Q,
+    ) {
+        self.keeper.observe_position(origin, account, listing, qty);
+    }
+
+    pub(super) fn wait_keeper(
+        &self,
+        stop: &crate::StopSignal,
+        observed: &mut u64,
+        timeout: std::time::Duration,
+    ) -> bool {
+        self.keeper.wait(stop, observed, timeout)
+    }
+
     /// Synchronize notification with the empty check before each wait. A stop
     /// between the check and the condvar wait must not leave a worker behind.
     pub(crate) fn wake_on_stop(self: &Arc<Self>, stop: &crate::StopSignal) {
@@ -357,6 +496,7 @@ impl SymbolBus {
                 drop(bus.nominations.lock().expect("lifecycle requests"));
                 bus.nominated.notify_all();
                 bus.bootstrap.wake();
+                bus.keeper.notify_stop();
             }
         });
     }
@@ -865,7 +1005,7 @@ mod tests {
         let (send, receive) = mpsc::channel();
         let finish = send.clone();
         stop.on_stop(move || { let _ = finish.send(None); });
-        let started = std::sync::Barrier::new(5);
+        let started = std::sync::Barrier::new(6);
         let until = std::time::Duration::from_secs(3600);
         std::thread::scope(|scope| {
             let demand = stop.clone();
@@ -881,6 +1021,11 @@ mod tests {
             scope.spawn(|| {
                 started.wait();
                 bus.wait_for_nominations(&stop, until);
+            });
+            scope.spawn(|| {
+                let mut gen = bus.keeper_generation();
+                started.wait();
+                assert!(!bus.wait_keeper(&stop, &mut gen, until));
             });
             scope.spawn(|| {
                 started.wait();
@@ -1048,5 +1193,39 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(15));
         stop2.trigger("shutdown_during_bootstrap");
         h2.join().expect("waiter wakes on stop signal");
+    }
+
+    #[test]
+    fn keeper_wake_triggers_on_balance_change_and_deduplicates_unchanged_snapshots() {
+        let bus = Arc::new(SymbolBus::new());
+        let stop = crate::StopSignal::new();
+        let usd = exact::name::Asset::of(exact::name::Scoped::of(b"asset", b"USD"));
+        let mut gen = bus.keeper_generation();
+        let bal_a = Some(exact::num::Q::from_u64(131));
+        let bal_b = Some(exact::num::Q::from_u64(120));
+
+        // First WS balance wakes once and advances generation.
+        bus.observe_ws_balance("venue-a", "acct-1", &usd, (bal_a.clone(), bal_a.clone(), None, None));
+        assert!(bus.wait_keeper(&stop, &mut gen, std::time::Duration::from_millis(50)));
+
+        // Identical periodic WS balance snapshot must NOT spuriously wake the keeper.
+        bus.observe_ws_balance("venue-a", "acct-1", &usd, (bal_a.clone(), bal_a, None, None));
+        assert!(!bus.wait_keeper(&stop, &mut gen, std::time::Duration::from_millis(15)));
+
+        // Changed balance wakes the sleeping keeper immediately.
+        let waiter_bus = Arc::clone(&bus);
+        let waiter_stop = stop.clone();
+        let h = std::thread::spawn(move || {
+            let mut g = gen;
+            waiter_bus.wait_keeper(&waiter_stop, &mut g, std::time::Duration::from_secs(5))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        bus.observe_ws_balance("venue-a", "acct-1", &usd, (bal_b.clone(), bal_b, None, None));
+        assert!(h.join().expect("waiter wakes on changed balance"));
+
+        // Explicit WS fill wake also wakes the keeper immediately.
+        let mut gen2 = bus.keeper_generation();
+        bus.wake_keeper();
+        assert!(bus.wait_keeper(&stop, &mut gen2, std::time::Duration::from_millis(50)));
     }
 }

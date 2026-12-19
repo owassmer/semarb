@@ -8,7 +8,7 @@ use super::{
 use desk::hot_path::market::{Bindings, Dependency, Input, Publication, Source};
 use desk::outcome::{
     credal::Law,
-    joint::{ComponentQuery, Joint, LawBook, PricingCut, Refinement, SearchBudget},
+    joint::{ComponentQuery, Joint, LawBook, PricingCut, SearchBudget},
     observation::ConditionalLaw,
 };
 use serde::{Deserialize, Serialize};
@@ -605,38 +605,17 @@ fn hold(priced: &mut Priced) {
         .or_default() += 1;
 }
 
-// A ready grant can leave the valuation worker while the scoped search
-// threads wind down. The sender has no custody authority. Only the one
-// returned result can proceed to the decision WAL.
+// Run each island's valuation directly on its `SearchPool` worker thread with
+// zero detached background `Goal::CloseGap` refinement threads competing for live CPUs.
 pub(super) fn valuation<T: Send + 'static>(
-    concurrent: bool,
-    run: impl FnOnce(&std::sync::mpsc::Sender<Result<T, String>>) -> Result<Option<Refinement>, String>
+    run: impl FnOnce(&std::sync::mpsc::Sender<Result<T, String>>) -> Result<(), String>
         + Send
         + 'static,
 ) -> Box<dyn FnOnce() -> Result<T, String> + Send> {
     Box::new(move || {
         let (tx, rx) = std::sync::mpsc::channel();
-        let execute = move || {
-            match run(&tx) {
-                Ok(Some(job)) => {
-                    drop(tx);
-                    if let Err(reason) = job.run() {
-                        eprintln!("global refinement failed: {reason}");
-                    }
-                }
-                Ok(None) => {}
-                Err(reason) => {
-                    let _ = tx.send(Err(reason));
-                }
-            }
-        };
-        if concurrent {
-            std::thread::Builder::new()
-                .name("policy-cut".into())
-                .spawn(execute)
-                .map_err(|e| e.to_string())?;
-        } else {
-            execute();
+        if let Err(reason) = run(&tx) {
+            let _ = tx.send(Err(reason));
         }
         rx.recv()
             .map_err(|_| "policy search stopped without a result")?
@@ -659,8 +638,10 @@ type Sender = std::sync::mpsc::Sender<Result<Answer, String>>;
 pub(super) struct Change {
     pub(super) shadow_read: Option<Instant>,
     pending: AtomicBool,
+    superseded: AtomicBool,
     sender: OnceLock<std::sync::Weak<Sender>>,
     solo: OnceLock<Arc<AtomicBool>>,
+    live_stop: OnceLock<Arc<AtomicBool>>,
 }
 
 impl Change {
@@ -676,6 +657,24 @@ impl Change {
             let _ = sender.send(Ok(Answer::Changed));
         }
         if let Some(stop) = self.solo.get() {
+            stop.store(true, Ordering::Release);
+        }
+    }
+
+    /// Immediately interrupt an in-flight search whose exact `scope_key` has been
+    /// superseded by a freshly prepared newer cut, preventing obsolete searches
+    /// from stacking across search workers.
+    pub(super) fn supersede(&self) {
+        self.superseded.store(true, Ordering::Release);
+        if let Some(stop) = self.live_stop.get() {
+            stop.store(true, Ordering::Release);
+        }
+        self.notify();
+    }
+
+    fn attach_stop(&self, stop: &Arc<AtomicBool>) {
+        let _ = self.live_stop.set(Arc::clone(stop));
+        if self.superseded.load(Ordering::Acquire) {
             stop.store(true, Ordering::Release);
         }
     }
@@ -1171,6 +1170,9 @@ fn run(
         stop,
         funded: OnceLock::new(),
     };
+    if let Some(change) = &input.change {
+        change.attach_stop(&auction.stop);
+    }
     if work.is_empty() {
         let live = input.expiry.is_some() || input.change.is_some();
         let priced = input.solve(input.credal, None, None, active_expiry, &auction, |priced| {

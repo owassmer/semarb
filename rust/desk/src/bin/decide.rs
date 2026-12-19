@@ -2004,7 +2004,6 @@ fn prepare_at_mode(
                 "withdrawn":forecast_delta.removed.len()},
         }));
     }
-    let concurrent = change.is_some();
     let shared = Arc::new(SharedPricing {
         funding,
         credal,
@@ -2064,7 +2063,6 @@ fn prepare_at_mode(
         credal_secs: (refresh + (t1b - t1)).as_secs_f64(),
         refresh_secs: refresh.as_secs_f64(),
         t1b,
-        concurrent,
     });
     match mode {
         DispatchMode::Single => {
@@ -2284,7 +2282,6 @@ struct SharedPricing {
     credal_secs: f64,
     refresh_secs: f64,
     t1b: Instant,
-    concurrent: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2298,7 +2295,7 @@ fn build_island_search(
     funding: Arc<desk::outcome::joint::FundingState>,
     admissions: Arc<conditional::Selections>,
 ) -> IslandSearch {
-    conditional::valuation(shared.concurrent, move |ready| {
+    conditional::valuation(move |ready| {
         let valid = desk::outcome::credal::OrderRef::validity(
             shared.zstar.iter().map(|b| (&b.order, b.until)),
         );
@@ -2372,7 +2369,6 @@ fn build_island_search(
             }
             None => &shared.listings,
         };
-        let mut improvement = None;
         let shared_ref = Arc::clone(&shared);
         conditional::publish(
             conditional::Pricing {
@@ -2406,8 +2402,6 @@ fn build_island_search(
             },
             |bundle| {
                 let t2 = Instant::now();
-                let decision_timed_out = bundle.priced.decision.timed_out;
-                let decision_refined = bundle.priced.refined;
                 let shared_fin = Arc::clone(&shared_ref);
                 let scoped_fin = Scoped {
                     cut: scoped.cut,
@@ -2662,16 +2656,10 @@ fn build_island_search(
                 ready
                     .send(Ok(finalize))
                     .map_err(|_| "policy receiver stopped".to_string())?;
-                if let Some(end) = shared
-                    .expiry
-                    .filter(|_| shared.concurrent && !decision_timed_out && !decision_refined)
-                {
-                    improvement = funding.refinement(end)?;
-                }
                 Ok(())
             },
         )?;
-        Ok(improvement)
+        Ok(())
     })
 }
 
@@ -3813,9 +3801,6 @@ struct Portfolio {
     last_decided_cut: u64,
     /// When the last priced menu's books and forecast next change, once the worker answered.
     deadlines: Option<Vec<(Option<u64>, Option<u64>)>>,
-    /// The worker's funding state, whose background refinement wakes the fold thread. A reset
-    /// worker answers with its new one.
-    funding: Arc<desk::outcome::joint::FundingState>,
 }
 
 /// One valuation the fold thread hands the pricing worker: the snapshot of the tradable
@@ -3839,7 +3824,6 @@ struct PricingJob {
 struct Answered {
     decided: Result<bool, String>,
     deadlines: Vec<(Option<u64>, Option<u64>)>,
-    funding: Arc<desk::outcome::joint::FundingState>,
 }
 
 /// Lightweight per-scope submission payload handed off from a lock-free search worker straight
@@ -3955,7 +3939,7 @@ impl SearchPool {
         if let Ok(mut map) = self.active_changes.lock() {
             if let Some((prev_cut, prev_change)) = map.get(&task.scope_key) {
                 if task.cut > *prev_cut {
-                    prev_change.notify();
+                    prev_change.supersede();
                 }
             }
             if let Some(ref change) = task.change {
@@ -4116,7 +4100,7 @@ impl PricingJob {
                     .map(|()| false)
             }
         };
-        Answered { decided, deadlines, funding: Arc::clone(&economic.funding) }
+        Answered { decided, deadlines }
     }
 }
 
@@ -4145,7 +4129,6 @@ impl Portfolio {
             self.last_decided_cut = search.cut;
         }
         self.deadlines = Some(answered.deadlines);
-        self.funding = answered.funding;
         self.searching = None;
         Ok(())
     }
@@ -5124,7 +5107,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let mut folding = Folding::default();
     let mut fold_compiler = Compiler::default().with_bodies(Some(desk::tape_bodies(blobs.clone())));
     let economic = EconomicState::default();
-    let funding = Arc::clone(&economic.funding);
     let mut tally = Tally::new(Meaning::subscribe(&tape)?)?;
     if state_path.exists() {
         let seed = load_seed_evidence(&state_path)?;
@@ -5193,7 +5175,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     let search_pool = Arc::new(SearchPool::spawn(search_workers, Arc::clone(&submit_hub))?);
     let (schedule, jobs) = std::sync::mpsc::sync_channel::<PricingJob>(1);
     let (send_result, answers) = std::sync::mpsc::sync_channel(1);
-    let mut portfolio = Portfolio { answers, searching: None, last_decided_cut: 0, deadlines: None, funding };
+    let mut portfolio = Portfolio { answers, searching: None, last_decided_cut: 0, deadlines: None };
     let submit = Arc::clone(&submit_hub);
     let worker_searches = Arc::clone(&search_pool);
     let worker_bodies = desk::tape_bodies(blobs.clone());
@@ -5444,7 +5426,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         if let Some(reader) = &mut zstar_tailer {
             wake.pending |= reader.refresh(tally.cut)?;
         }
-        wake.pending |= portfolio.funding.take_improvement();
         pulse.stage(pulse::Stage::Draining);
         let (emp_changed, _emp_reread) = empirical.take_activity();
         let terminal_drained = if terminal {
@@ -7086,7 +7067,6 @@ mod tests {
                 searching: Some(Search { cut, change: Arc::default() }),
                 last_decided_cut: 0,
                 deadlines: None,
-                funding: Arc::default(),
             };
             let (mut after, mut continued, mut resumed_feed) =
                 attachment::verify_recorded_attachment(dir, &ring, &follower, &tally, &feed)?;
@@ -7116,7 +7096,7 @@ mod tests {
                 seed: Arc::clone(&issue.seed),
                 timeout: issue.timeout(),
             };
-            answer.send(Answered { decided: Ok(result.result.is_ok()), deadlines: Vec::new(), funding: Arc::default() })
+            answer.send(Answered { decided: Ok(result.result.is_ok()), deadlines: Vec::new() })
                 .map_err(|_| "missing search receiver")?;
             pending.ready(&tally, false)?;
             assert!(pending.searching.is_none());
@@ -7473,7 +7453,6 @@ mod tests {
                 searching: Some(Search { cut, change: Arc::default() }),
                 last_decided_cut: 0,
                 deadlines: None,
-                funding: Arc::default(),
             };
             let issue = || PricingCut {
                 cut,
@@ -7510,7 +7489,6 @@ mod tests {
                         tx.send(Answered {
                             decided: Ok(accepted),
                             deadlines: Vec::new(),
-                            funding: Arc::default(),
                         }).map_err(|_| "answer receiver lost")?;
                         // The scope lane already has the exact answer. The
                         // reader has not polled its completion even once.
@@ -7542,7 +7520,7 @@ mod tests {
             assert_ne!(chain, prefix);
             portfolio.searching = Some(Search { cut, change: Arc::default() });
             let accepted = lane.enqueue(delayed)?;
-            tx.send(Answered { decided: Ok(accepted), deadlines: Vec::new(), funding: Arc::default() }).map_err(|_| "answer receiver lost")?;
+            tx.send(Answered { decided: Ok(accepted), deadlines: Vec::new() }).map_err(|_| "answer receiver lost")?;
             portfolio.ready(&tally, true)?;
             let delayed = lane.mailbox.0.lock().unwrap().pending.take().ok_or("missing delayed answer")?;
             assert!(delayed.result.is_err());

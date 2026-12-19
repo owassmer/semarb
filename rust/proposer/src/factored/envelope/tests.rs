@@ -1031,6 +1031,19 @@ fn screen_cache_survives_scope_index_shifts_and_adverse_law_precheck_matches_exa
         .expect("shifted 49-scope solve");
     assert!(a2.units == hold2 && a2.upper.is_zero());
 
+    // Mutate book depths (`upper`), free cash (`free_wealth`), and open-holding wealth spread
+    // (`low < high`): gauge-free monotonic `SCREENS` remains sound and reuses cached witnesses.
+    let mut p3 = p1.clone();
+    std::sync::Arc::make_mut(&mut p3.domain).free_wealth = Q::from_u64(120);
+    std::sync::Arc::make_mut(&mut p3.domain).scopes[0].base = vec![Q::from_u64(4), Q::zero()];
+    let upper3 = vec![Q::from_u64(5); n];
+    if let Ok(mut slot) = Goal::Publish.state().certified.lock() {
+        *slot = None;
+    }
+    let (_, a3) = solve_master(&p3, &hold1, &upper3, &tol, 8, Goal::Publish)
+        .expect("wealth-shifted and depth-changed solve");
+    assert!(a3.units == hold1 && a3.upper.is_zero());
+
     // Positive control for `adverse_law`: a 3-world scope whose uniform rotation (1/3 >= 1/4)
     // IS feasible still certifies directly via `adverse_law`.
     let feasible_scope = FactoredScope {

@@ -158,15 +158,6 @@ pub(super) fn decide_exact(
     }
 }
 
-pub(super) fn refine(certificate: &super::Comparison, end: Instant) -> Result<Option<Decision>, String> {
-    let kernel = Kernel {
-        problem: &certificate.problem, hold: &certificate.hold,
-        precision: &certificate.precision, depth: &certificate.depth,
-    };
-    let eligible = |j: usize| certificate.eligible.get(j).is_none_or(|&active| active);
-    optimize(&kernel, eligible, |_| false, None, Some(end), Goal::CloseGap)
-}
-
 fn optimize(
     joint: &Kernel<'_>,
     eligible: impl Fn(usize) -> bool,

@@ -1260,6 +1260,7 @@ fn run_with(
             manifest: FeedManifestSpec,
             symbol_bus: Arc<feeds::SymbolBus>,
             bootstrap_prerequisites: usize,
+            keeper_lane: bool,
         },
         Brokerage {
             origin: String,
@@ -1418,12 +1419,12 @@ fn run_with(
         if live_prerequisites > 0 {
             symbol_bus.arm_bootstrap();
         }
-        for (lane_name, lane_eps, bootstrap_prerequisites) in [
-            ("live", live_eps, live_prerequisites),
-            ("backfill", backfill_eps, 0),
-            ("keeper", ordered, 0),
-            ("lifecycle", lifecycle_eps, 0),
-            ("linked", symbol_bus.linked_endpoints().to_vec(), 0),
+        for (lane_name, lane_eps, bootstrap_prerequisites, keeper_lane) in [
+            ("live", live_eps, live_prerequisites, false),
+            ("backfill", backfill_eps, 0, false),
+            ("keeper", ordered, 0, true),
+            ("lifecycle", lifecycle_eps, 0, false),
+            ("linked", symbol_bus.linked_endpoints().to_vec(), 0, false),
         ] {
             if lane_eps.is_empty() {
                 continue;
@@ -1446,6 +1447,7 @@ fn run_with(
                 manifest: lane_mf,
                 symbol_bus: Arc::clone(&symbol_bus),
                 bootstrap_prerequisites,
+                keeper_lane,
             });
         }
 
@@ -1697,6 +1699,7 @@ fn run_with(
                 manifest,
                 symbol_bus,
                 bootstrap_prerequisites,
+                keeper_lane,
             } => {
                 let orig = origin.clone();
                 let host_ov = host_overrides.get(&origin).cloned();
@@ -1712,7 +1715,7 @@ fn run_with(
                     .spawn(move || {
                         feeds::run_rest_manifest_poller(
                             orig, stream_id, manifest, host_ov, sink, c, t, symbol_bus,
-                            bootstrap_prerequisites, gov, gq, details, s,
+                            bootstrap_prerequisites, keeper_lane, gov, gq, details, s,
                         )
                     }) {
                     Ok(jh) => handles.push(jh),

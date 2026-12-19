@@ -671,6 +671,199 @@ fn blocks_refinement(
     Ok(!x.sub(&h).add(&h.mul(&credit)).is_positive())
 }
 
+/// Solve the exact active-scope LP for the globally optimal nonnegative dual prices `y >= 0`
+/// maximizing the worst-case concave log-growth floor over the incumbent wealth range `[h_lo, h_hi]`:
+///   `y · b + min_{ω, f} (sum_i log_gain_i(ω, f) - y · A(ω, f))`
+/// where each positive increment uses exact `log((h_hi + Δ)/h_hi)` (strictly minimizing over
+/// `B in [h_lo, h_hi]`) and each negative increment uses exact `log((h_lo + Δ)/h_lo)` (or the
+/// conservative linear slope `Δ / lo` when `h_lo + Δ <= 0` in an offsetting multi-leg bundle).
+/// Handles both modest stochastic-holding spreads and large nonlinear multi-component swings
+/// without scalar step-over heuristics.
+pub(super) fn optimal_scaled_dual(
+    domain: &FactoredDomain,
+    units: &[Q],
+    held: &[Q],
+    h_lo: &Q,
+    h_hi: &Q,
+    lo: &Q,
+    hi: &Q,
+) -> Result<Option<Vec<Q>>> {
+    if !lo.is_positive()
+        || !h_lo.is_positive()
+        || q_lt(hi, lo)
+        || q_lt(h_hi, h_lo)
+        || units.len() != domain.columns
+        || held.len() != domain.columns
+    {
+        return Ok(None);
+    }
+    let delta: Vec<Q> = units.iter().zip(held).map(|(u, h)| u.sub(h)).collect();
+    if delta.iter().all(Q::is_zero) {
+        return Ok(None);
+    }
+    let n_scopes = domain.scopes.len();
+    let n_rows = domain.bounds.len();
+    let mut row_scopes: Vec<Vec<usize>> = vec![Vec::new(); n_rows];
+    let mut scope_atoms: Vec<Vec<usize>> = vec![Vec::new(); n_scopes];
+    for (s, scope) in domain.scopes.iter().enumerate() {
+        for term in &scope.terms {
+            row_scopes[term.row].push(s);
+        }
+    }
+    for (a_idx, atom) in domain.atoms.iter().enumerate() {
+        for test in &atom.tests {
+            row_scopes[atom.row].push(test.scope);
+            scope_atoms[test.scope].push(a_idx);
+        }
+    }
+    let mut active_scope = vec![false; n_scopes];
+    let mut active_row = vec![false; n_rows];
+    let mut stack = Vec::new();
+    for (s, scope) in domain.scopes.iter().enumerate() {
+        if scope.legs.iter().any(|leg| !delta[leg.column].is_zero()) {
+            active_scope[s] = true;
+            stack.push(s);
+        }
+    }
+    while let Some(s) = stack.pop() {
+        for term in &domain.scopes[s].terms {
+            if !active_row[term.row] {
+                active_row[term.row] = true;
+                for &other in &row_scopes[term.row] {
+                    if !active_scope[other] {
+                        active_scope[other] = true;
+                        stack.push(other);
+                    }
+                }
+            }
+        }
+        for &a_idx in &scope_atoms[s] {
+            let row = domain.atoms[a_idx].row;
+            if !active_row[row] {
+                active_row[row] = true;
+                for &other in &row_scopes[row] {
+                    if !active_scope[other] {
+                        active_scope[other] = true;
+                        stack.push(other);
+                    }
+                }
+            }
+        }
+    }
+    let scopes_idx = eliminate::Index::keep(&active_scope);
+    if scopes_idx.old.is_empty() {
+        return Ok(None);
+    }
+    let rows_idx = eliminate::Index::keep(&active_row);
+    // classified(measured_machine): 2^-48 outward dyadic grid keeps the tiny active-scope dual LP single-limb
+    const RECIP_GRID_BITS: u32 = 48;
+    // classified(measured_machine): 12-term exact rational log enclosure bounds log(1 + delta / B) tightly for dual LP
+    const DUAL_LOG_TERMS: u64 = 12;
+    let grid = super::super::two_to(RECIP_GRID_BITS);
+    let floor_grid = |v: &Q| crate::qmath::q_floor_on_grid(v, &grid);
+    let ceil_grid = |v: &Q| crate::qmath::q_floor_on_grid(&v.neg(), &grid).neg();
+    let inv_hi_down = floor_grid(&q_div(&Q::one(), hi)?);
+    let inv_lo_up = ceil_grid(&q_div(&Q::one(), lo)?);
+
+    let mut local_scopes = Vec::with_capacity(scopes_idx.old.len());
+    for &s in &scopes_idx.old {
+        let src = &domain.scopes[s];
+        let mut legs = Vec::with_capacity(src.legs.len());
+        for leg in &src.legs {
+            let dx = &delta[leg.column];
+            let mut cash = Vec::with_capacity(leg.cash.len());
+            for c in &leg.cash {
+                let prod = c.mul(dx);
+                let val = if prod.is_positive() {
+                    let ratio = q_div(&h_hi.add(&prod), h_hi)?;
+                    match exact::logarithm::log_interval(&ratio, DUAL_LOG_TERMS) {
+                        Opt::Some { value } => floor_grid(&value.lower),
+                        Opt::None => floor_grid(&prod.mul(&inv_hi_down)),
+                    }
+                } else if prod.is_negative() {
+                    let after = h_lo.add(&prod);
+                    if after.is_positive() {
+                        let ratio = q_div(&after, h_lo)?;
+                        match exact::logarithm::log_interval(&ratio, DUAL_LOG_TERMS) {
+                            Opt::Some { value } => floor_grid(&value.lower),
+                            Opt::None => floor_grid(&prod.mul(&inv_lo_up)),
+                        }
+                    } else {
+                        floor_grid(&prod.mul(&inv_lo_up))
+                    }
+                } else {
+                    Q::zero()
+                };
+                cash.push(val);
+            }
+            legs.push(exact::factored::FactoredLeg { column: 0, cash });
+        }
+        let terms = src
+            .terms
+            .iter()
+            .map(|t| exact::factored::FactoredTerm {
+                world: t.world,
+                row: rows_idx.new[t.row],
+                legs: t.legs.clone(),
+                coefficient: t.coefficient.clone(),
+            })
+            .collect();
+        local_scopes.push(exact::factored::FactoredScope {
+            worlds: src.worlds,
+            base: vec![Q::zero(); src.worlds],
+            continuation: vec![Q::zero(); src.worlds],
+            legs,
+            terms,
+        });
+    }
+    let local_atoms = domain
+        .atoms
+        .iter()
+        .filter(|a| active_row[a.row])
+        .map(|a| {
+            let mut copy = a.clone();
+            copy.row = rows_idx.new[copy.row];
+            for test in &mut copy.tests {
+                test.scope = scopes_idx.new[test.scope];
+            }
+            copy
+        })
+        .collect();
+    let local = FactoredDomain {
+        free_wealth: Q::zero(),
+        columns: 1,
+        bounds: rows_idx.select(&domain.bounds),
+        scopes: local_scopes,
+        atoms: local_atoms,
+    };
+    let mut matrix = Rows::default();
+    let cap_row = matrix.push(Q::one());
+    matrix.add(cap_row, 0, Q::one());
+    let mut cost = vec![Q::zero()];
+    let _events = price_worlds(&mut matrix, &mut cost, &local, Some(&[false]))?;
+    let native = cost.len();
+    let (matrix, rhs, cost) = matrix.standard(cost);
+    let Some(solution) = funding::solve(&matrix, &rhs, &cost, native, 1)? else {
+        return Ok(None);
+    };
+    if !solution.objective.is_negative() {
+        return Ok(None);
+    }
+    let z0 = &solution.primal[0];
+    if !z0.is_positive() {
+        return Ok(None);
+    }
+    let raw_rows: Vec<Q> = if *z0 == Q::one() {
+        solution.primal[1..1 + local.bounds.len()].to_vec()
+    } else {
+        solution.primal[1..1 + local.bounds.len()]
+            .iter()
+            .map(|y| if y.is_zero() { Ok(Q::zero()) } else { q_div(y, z0) })
+            .collect::<Result<Vec<_>>>()?
+    };
+    Ok(Some(rows_idx.restore(&raw_rows)))
+}
+
 /// For each *same* outcome with X,H in [L,U], the derivative of log
 /// between X and H lies in [1/U,1/L]. Hence log(X/H) is bounded below
 /// by min((X-H)/L, (X-H)/U). Minimize both affine forms over the full
@@ -805,7 +998,7 @@ fn certify(
                         q_div(&scaled, if b.is_negative() { &lo } else { &hi })
                     })
                     .collect::<Result<_>>()?,
-                breakpoints: knots,
+                breakpoints: knots.clone(),
                 log_terms: terms,
             };
             let subset = if rounded || scale == Q::one() {
@@ -824,10 +1017,37 @@ fn certify(
             // complete joint line search before dropping any more legs
             // on a rounded step. Price rounded alternatives only after
             // that line fails, in the same descending scale order.
-            let repriced = (rounded && common.rows != dual.rows).then(|| (units.clone(), dual));
-            let full = (!rounded).then(|| (units.clone(), common));
-            let screened = subset.is_some();
-            let candidates = subset.into_iter().chain(full).chain(repriced);
+            let repriced = (rounded && common.rows != dual.rows).then(|| (units.clone(), dual, false));
+            let full = (!rounded).then(|| (units.clone(), common, false));
+            // When incumbent wealth varies (`held_low != held_high`, e.g. an open holding on
+            // another component), dividing positive-bound cash multipliers uniformly by `hi`
+            // systematically underprices losses at `lo`. Solve the tiny active-scope optimal
+            // bracket dual so the exact `[lo, hi]` interval certifies directly without spinning
+            // through blocked trials.
+            let bracket_dual = if held_low != held_high {
+                let bound_lo = lo.min(&held_low);
+                let bound_hi = hi.max(&held_high);
+                optimal_scaled_dual(domain, &units, held, &held_low, &held_high, &bound_lo, &bound_hi)?.map(|rows| {
+                    (
+                        units.clone(),
+                        FactoredDual {
+                            normalization: Q::zero(),
+                            rows,
+                            breakpoints: knots.clone(),
+                            log_terms: terms,
+                        },
+                        true,
+                    )
+                })
+            } else {
+                None
+            };
+            let candidates = subset
+                .map(|(u, d)| (u, d, true))
+                .into_iter()
+                .chain(full)
+                .chain(repriced)
+                .chain(bracket_dual);
             let checkpoint = |index, candidate, knots| {
                 let mut saved = proofs.checkpoint.lock().expect("trial state");
                 if saved.as_ref().is_none_or(|prev| prev.index < index) {
@@ -837,7 +1057,7 @@ fn certify(
                     });
                 }
             };
-            for (i, (units, mut dual)) in candidates.enumerate().skip(std::mem::take(&mut next_candidate)) {
+            for (i, (units, mut dual, use_endpoints)) in candidates.enumerate().skip(std::mem::take(&mut next_candidate)) {
                 let mut first_mesh = next_knots.is_none();
                 if let Some(knots) = next_knots.take() {
                     dual.breakpoints = knots;
@@ -848,7 +1068,7 @@ fn certify(
                     // as well as its refinements. Keep the same trial index
                     // and checkpoint when skipping that first separation.
                     let first = std::mem::take(&mut first_mesh);
-                    if first && !(screened && i == 0)
+                    if first && !use_endpoints
                         && (blocks_refinement(domain, &units, held, &dual.rows, &held_low, false)?
                             || blocks_refinement(domain, &units, held, &dual.rows, &held_high, true)?)
                     {
@@ -860,7 +1080,7 @@ fn certify(
                         eprintln!("certifying pieces={} scopes={} log_terms={terms} seconds={}", dual.breakpoints.len() - 1, domain.scopes.len(), start.elapsed().as_secs_f64());
                     }
                     let mut gain = verdict_to_result(same_law_lower(domain, &units, held, &dual))?;
-                    let endpoints = !gain.is_positive() && screened && i == 0 && first;
+                    let endpoints = !gain.is_positive() && use_endpoints && first;
                     if endpoints {
                         gain = endpoint_floor(domain, &units, held, &dual.rows)?;
                         if profile { eprintln!("direction_endpoints positive={}", gain.is_positive()); }
