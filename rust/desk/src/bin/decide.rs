@@ -2293,6 +2293,42 @@ fn build_island_search(
                 .flat_map(|b| &b.constraints.laws)
                 .chain(&shared.active_only.laws),
         );
+        let laws = match &scope_origins {
+            Some(origins) => laws.for_origins(origins.clone()),
+            None => laws,
+        };
+        let scoped_conditional: Vec<desk::outcome::observation::ConditionalLaw>;
+        let contingent_ref: &[desk::outcome::observation::ConditionalLaw] = match &scope_origins {
+            Some(origins) => {
+                scoped_conditional = shared
+                    .conditional
+                    .iter()
+                    .filter(|branch| branch.claims.iter().all(|(o, _)| origins.contains(o)))
+                    .cloned()
+                    .collect();
+                &scoped_conditional
+            }
+            None => &shared.conditional,
+        };
+        let scoped_listings: conditional::Listings;
+        let listings_ref: &conditional::Listings = match &scope_origins {
+            Some(origins) => {
+                scoped_listings = shared
+                    .listings
+                    .iter()
+                    .filter_map(|(k, os)| {
+                        let kept: BTreeSet<String> = os
+                            .iter()
+                            .filter(|o| origins.contains(*o))
+                            .cloned()
+                            .collect();
+                        (!kept.is_empty()).then_some((k.clone(), kept))
+                    })
+                    .collect();
+                &scoped_listings
+            }
+            None => &shared.listings,
+        };
         let mut improvement = None;
         let shared_ref = Arc::clone(&shared);
         conditional::publish(
@@ -2301,8 +2337,8 @@ fn build_island_search(
                 scoped: &scoped,
                 bankroll: &bankroll,
                 credal: &laws,
-                contingent: &shared.conditional,
-                listings: &shared.listings,
+                contingent: contingent_ref,
+                listings: listings_ref,
                 admissions: &shared.admissions,
                 selection_limit: shared.selection_limit,
                 replay_refined: shared.replay_refined,
@@ -9268,6 +9304,33 @@ mod tests {
         let book = LawBook::new(std::slice::from_ref(&cross_law), &[]);
         let couplings = book.cross_origin_couplings(&BTreeMap::new());
         assert_eq!(couplings, vec![vec!["kalshi".to_owned(), "polymarket-us".to_owned()]]);
+
+        // LawBook::for_origins must exclude foreign-origin Law::World entries from disjoint islands.
+        let pmus_only_law = Law::World {
+            at: Arc::from([(
+                "polymarket-us".to_owned(),
+                (b"pmus".to_vec(), b"PM-SOLO".to_vec()),
+                Resolution::Determined(Q::one()),
+            )]),
+            lower: q(50, 100),
+            upper: q(60, 100),
+        };
+        let kalshi_only_law = Law::World {
+            at: Arc::from([(
+                "kalshi".to_owned(),
+                (b"kalshi".to_vec(), b"KX-SOLO".to_vec()),
+                Resolution::Determined(Q::one()),
+            )]),
+            lower: q(40, 100),
+            upper: q(50, 100),
+        };
+        let both_laws = [pmus_only_law, kalshi_only_law];
+        let kalshi_book = LawBook::new(&both_laws, &[])
+            .for_origins(["kalshi".to_owned()].into_iter().collect());
+        assert_eq!(kalshi_book.settlement().count(), 1);
+        let coinbase_book = LawBook::new(&both_laws, &[])
+            .for_origins(["coinbase".to_owned()].into_iter().collect());
+        assert_eq!(coinbase_book.settlement().count(), 0);
 
         // Union-Find merges kalshi+polymarket-us into one canonical scope key and keeps coinbase separate.
         let names = ["coinbase", "kalshi", "polymarket-us"];

@@ -231,6 +231,7 @@ pub struct LawBook<'a> {
     index: Arc<Index<'a>>,
     replacement: Option<&'a ConditionalLaw>,
     withdrawn_fills: BTreeSet<Claim<'a>>,
+    scope_origins: Option<Arc<BTreeSet<String>>>,
 }
 
 impl<'a> LawBook<'a> {
@@ -289,7 +290,15 @@ impl<'a> LawBook<'a> {
             index: Arc::new(index),
             replacement: None,
             withdrawn_fills: BTreeSet::new(),
+            scope_origins: None,
         }
+    }
+
+    /// Restrict `settlement()` world laws to an independent island's `origins` so foreign-venue
+    /// `Law::World` entries from `ForecastDelta` or `CredalSet` never leak into a disjoint island.
+    pub fn for_origins(mut self, origins: BTreeSet<String>) -> Self {
+        self.scope_origins = Some(Arc::new(origins));
+        self
     }
 
     pub fn replace(&self, branch: &'a ConditionalLaw) -> Result<Self, String> {
@@ -313,6 +322,7 @@ impl<'a> LawBook<'a> {
             index: self.index.clone(),
             replacement: Some(branch),
             withdrawn_fills,
+            scope_origins: self.scope_origins.clone(),
         })
     }
 
@@ -336,6 +346,11 @@ impl<'a> LawBook<'a> {
             .chain(forecast)
             .chain(tail)
             .filter(|law| {
+                if let (Some(ref origins), Law::World { at, .. }) = (&self.scope_origins, law) {
+                    if !at.iter().all(|(o, _, _)| origins.contains(o)) {
+                        return false;
+                    }
+                }
                 if let (Some(branch), Law::World { at, .. }) = (self.replacement, law) {
                     return !at.iter().any(|(o, k, _)| {
                         branch.claims.iter().any(|(origin, key)| o == origin && k == key)
