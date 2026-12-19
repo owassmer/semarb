@@ -639,55 +639,148 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     .iter()
                     .find(|s| s.get("long").and_then(Value::as_bool) == Some(false))
                     .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing short marketSide"))?;
-                let yes_px = parse_q_value(
-                    ORIGIN,
-                    channel,
-                    "marketSides.long.price",
-                    long_side.get("price").ok_or_else(|| {
-                        DecodeError::new(ORIGIN, channel, "missing long side price")
-                    })?,
-                )?;
-                let no_px = parse_q_value(
-                    ORIGIN,
-                    channel,
-                    "marketSides.short.price",
-                    short_side.get("price").ok_or_else(|| {
-                        DecodeError::new(ORIGIN, channel, "missing short side price")
-                    })?,
-                )?;
+                let long_price_val = long_side.get("price").filter(|v| !v.is_null());
+                let short_price_val = short_side.get("price").filter(|v| !v.is_null());
                 let resolution_side = pr
                     .get("side")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| DecodeError::new(ORIGIN, channel, "resolution missing side"))?;
-                match resolution_side {
-                    "POSITION_RESOLUTION_SIDE_LONG" => {
-                        if yes_px != Q::one() || !no_px.is_zero() {
+                let (yes_px, no_px, stated_determination) = match (long_price_val, short_price_val)
+                {
+                    (Some(lp), Some(sp)) => {
+                        let yes_px =
+                            parse_q_value(ORIGIN, channel, "marketSides.long.price", lp)?;
+                        let no_px =
+                            parse_q_value(ORIGIN, channel, "marketSides.short.price", sp)?;
+                        match resolution_side {
+                            "POSITION_RESOLUTION_SIDE_LONG" => {
+                                if yes_px != Q::one() || !no_px.is_zero() {
+                                    return Err(DecodeError::new(
+                                        ORIGIN,
+                                        channel,
+                                        "POSITION_RESOLUTION_SIDE_LONG contradicts marketSides payout prices",
+                                    ));
+                                }
+                            }
+                            "POSITION_RESOLUTION_SIDE_SHORT" => {
+                                if !yes_px.is_zero() || no_px != Q::one() {
+                                    return Err(DecodeError::new(
+                                        ORIGIN,
+                                        channel,
+                                        "POSITION_RESOLUTION_SIDE_SHORT contradicts marketSides payout prices",
+                                    ));
+                                }
+                            }
+                            "POSITION_RESOLUTION_SIDE_NEUTRAL"
+                            | "POSITION_RESOLUTION_SIDE_UNDEFINED" => {}
+                            other => {
+                                return Err(DecodeError::new(
+                                    ORIGIN,
+                                    channel,
+                                    format!("unexpected PMUS resolution side {other:?}"),
+                                ))
+                            }
+                        }
+                        (yes_px.clone(), no_px, Some(yes_px))
+                    }
+                    (None, None) => {
+                        // When PMUS resolves a losing/closed position before `market.marketSides`
+                        // syncs settlement prices (observed live with `side: POSITION_RESOLUTION_SIDE_UNDEFINED`
+                        // and `status: MARKET_STATUS_OPEN`), never fabricate a market-wide
+                        // `Event::Determination`. Derive the account's exact settled proceeds from
+                        // the wire-stated before/after `cost` and `realized` accounting identity:
+                        // `proceeds = (after.realized - before.realized) + (before.cost - after.cost)`.
+                        match resolution_side {
+                            "POSITION_RESOLUTION_SIDE_UNDEFINED"
+                            | "POSITION_RESOLUTION_SIDE_NEUTRAL" => {}
+                            "POSITION_RESOLUTION_SIDE_LONG"
+                            | "POSITION_RESOLUTION_SIDE_SHORT" => {
+                                return Err(DecodeError::new(
+                                    ORIGIN,
+                                    channel,
+                                    "resolved side without marketSides payout prices",
+                                ));
+                            }
+                            other => {
+                                return Err(DecodeError::new(
+                                    ORIGIN,
+                                    channel,
+                                    format!("unexpected PMUS resolution side {other:?}"),
+                                ));
+                            }
+                        }
+                        if !after_qty.is_zero() {
                             return Err(DecodeError::new(
                                 ORIGIN,
                                 channel,
-                                "POSITION_RESOLUTION_SIDE_LONG contradicts marketSides payout prices",
+                                "unpriced resolution requires zero afterPosition",
                             ));
                         }
-                    }
-                    "POSITION_RESOLUTION_SIDE_SHORT" => {
-                        if !yes_px.is_zero() || no_px != Q::one() {
+                        let parse_money = |obj: &Value, field: &str| -> Result<Q, DecodeError> {
+                            let val = obj
+                                .get(field)
+                                .and_then(|m| m.get("value"))
+                                .filter(|v| !v.is_null())
+                                .ok_or_else(|| {
+                                    DecodeError::new(
+                                        ORIGIN,
+                                        channel,
+                                        format!("unpriced resolution missing {field}.value"),
+                                    )
+                                })?;
+                            parse_q_value(ORIGIN, channel, field, val)
+                        };
+                        let before_cost = parse_money(before, "cost")?;
+                        let after_cost = parse_money(after, "cost")?;
+                        let before_realized = parse_money(before, "realized")?;
+                        let after_realized = parse_money(after, "realized")?;
+                        let proceeds = after_realized
+                            .sub(&before_realized)
+                            .add(&before_cost.sub(&after_cost));
+                        if proceeds.is_negative() {
                             return Err(DecodeError::new(
                                 ORIGIN,
                                 channel,
-                                "POSITION_RESOLUTION_SIDE_SHORT contradicts marketSides payout prices",
+                                "unpriced resolution implies negative proceeds",
                             ));
                         }
+                        if proceeds.is_zero() {
+                            (Q::zero(), Q::zero(), None)
+                        } else {
+                            let abs_net = match &net {
+                                Q::Of { size, .. } => size,
+                                Q::Zero => {
+                                    return Err(DecodeError::new(
+                                        ORIGIN,
+                                        channel,
+                                        "unpriced resolution has positive proceeds on zero net position",
+                                    ));
+                                }
+                            };
+                            let unit_px = proceeds.over(exact::num::Sign::Pos, abs_net);
+                            if unit_px.compare(&Q::one()) == exact::num::Cmp::Greater {
+                                return Err(DecodeError::new(
+                                    ORIGIN,
+                                    channel,
+                                    "unpriced resolution unit payout exceeds $1",
+                                ));
+                            }
+                            if net.is_positive() {
+                                (unit_px, Q::zero(), None)
+                            } else {
+                                (Q::zero(), unit_px, None)
+                            }
+                        }
                     }
-                    "POSITION_RESOLUTION_SIDE_NEUTRAL" => {}
-                    other => {
+                    (Some(_), None) | (None, Some(_)) => {
                         return Err(DecodeError::new(
                             ORIGIN,
                             channel,
-                            format!("unexpected PMUS resolution side {other:?}"),
-                        ))
+                            "resolution states only one marketSide price",
+                        ));
                     }
-                }
+                };
                 let claim_occurrence_id = crate::accounting::identity(&[
                     ORIGIN,
                     account,
@@ -709,22 +802,24 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                         listing: listing(slug),
                         before_quantity: net.clone(),
                         after_quantity: after_qty.clone(),
-                        yes_payout: yes_px.clone(),
+                        yes_payout: yes_px,
                         no_payout: no_px,
                         resolution_side: resolution_side.to_owned(),
                         effective_at: effective_at.clone(),
                         stated_cash_amount: None,
                     })),
                 });
-                events.push(Event::Determination {
-                    listing: listing(slug),
-                    value: yes_px,
-                    unit: usd_per_contract(),
-                    basis: None,
-                    label: "resolved".to_owned(),
-                    preliminary: false,
-                    stated_underlying: None,
-                });
+                if let Some(det_px) = stated_determination {
+                    events.push(Event::Determination {
+                        listing: listing(slug),
+                        value: det_px,
+                        unit: usd_per_contract(),
+                        basis: None,
+                        label: "resolved".to_owned(),
+                        preliminary: false,
+                        stated_underlying: None,
+                    });
+                }
                 events.push(Event::PositionEvidence {
                     origin: ORIGIN.to_owned(),
                     account: account.to_owned(),
@@ -1987,5 +2082,167 @@ mod tests {
         // declared unit and is refused explicitly.
         let bad_eq = br#"{"series":[{"asset":{"assetClass":"ASSET_CLASS_EQUITY","symbol":"usa500"},"currency":"USD","candles":[]}]}"#;
         assert!(crate::declared_frame("polymarket-us", "rest/asset_prices", "", 1, bad_eq).is_err());
+    }
+
+    #[test]
+    fn decodes_pmus_unpriced_losing_resolution_without_fabricating_determination_and_rejects_bad() {
+        // Real live payload from probe-2 receipt 813310571 (losing short position on Iowa-Tenn
+        // Over/Under 27.5): side=POSITION_RESOLUTION_SIDE_UNDEFINED and marketSides omit price.
+        let losing = br#"{
+          "activities": [
+            {
+              "type": "ACTIVITY_TYPE_POSITION_RESOLUTION",
+              "positionResolution": {
+                "marketSlug": "tsc-cfb-iowa-tenn-2026-12-19-total-27pt5",
+                "beforePosition": {
+                  "netPosition": "-1",
+                  "netPositionDecimal": "-0.5200",
+                  "cost": {"value": "0.0780", "currency": "USD"},
+                  "realized": {"value": "0.0000", "currency": "USD"}
+                },
+                "afterPosition": {
+                  "netPosition": "0",
+                  "netPositionDecimal": "0.0000",
+                  "cost": {"value": "0.0000", "currency": "USD"},
+                  "realized": {"value": "-0.0780", "currency": "USD"}
+                },
+                "updateTime": "2026-12-19T20:43:33.547372123Z",
+                "tradeId": "",
+                "side": "POSITION_RESOLUTION_SIDE_UNDEFINED",
+                "market": {
+                  "slug": "tsc-cfb-iowa-tenn-2026-12-19-total-27pt5",
+                  "status": "MARKET_STATUS_OPEN",
+                  "marketSides": [
+                    {"id": "6620652", "description": "Over", "long": true, "tradable": true},
+                    {"id": "6620653", "description": "Under", "long": false, "tradable": true}
+                  ]
+                }
+              }
+            }
+          ]
+        }"#;
+        let evs = decode("rest/activities", "acct", 1, losing).expect("unpriced losing resolution");
+        assert!(
+            !evs.iter().any(|e| matches!(e, Event::Determination { .. })),
+            "must never fabricate a market-wide Determination when marketSides prices are absent"
+        );
+        let claim = evs
+            .iter()
+            .find_map(|e| {
+                if let Event::AccountEvidence {
+                    fact: AccountFact::SettlementClaim(c),
+                    ..
+                } = e
+                {
+                    Some(c)
+                } else {
+                    None
+                }
+            })
+            .expect("SettlementClaim emitted");
+        assert!(claim.yes_payout.is_zero() && claim.no_payout.is_zero());
+        assert_eq!(claim.resolution_side, "POSITION_RESOLUTION_SIDE_UNDEFINED");
+        assert!(claim.after_quantity.is_zero());
+        let pos_posting = evs
+            .iter()
+            .find_map(|e| {
+                if let Event::PositionEvidence {
+                    fact: PositionFact::Posting { quantity, .. },
+                    ..
+                } = e
+                {
+                    Some(quantity)
+                } else {
+                    None
+                }
+            })
+            .expect("position closing posting emitted");
+        assert!(pos_posting.is_positive(), "closing -0.52 short posts +0.52");
+
+        // Positive control: priced winning resolution emits both SettlementClaim and Determination.
+        let winning = br#"{
+          "activities": [
+            {
+              "type": "ACTIVITY_TYPE_POSITION_RESOLUTION",
+              "positionResolution": {
+                "marketSlug": "tsc-cfb-iowa-tenn-2026-12-19-total-51pt5",
+                "beforePosition": {
+                  "netPositionDecimal": "-0.1800",
+                  "cost": {"value": "0.1530", "currency": "USD"},
+                  "realized": {"value": "0.0000", "currency": "USD"}
+                },
+                "afterPosition": {
+                  "netPositionDecimal": "0.0000",
+                  "cost": {"value": "0.0000", "currency": "USD"},
+                  "realized": {"value": "0.0270", "currency": "USD"}
+                },
+                "updateTime": "2026-12-19T20:43:42.050638226Z",
+                "tradeId": "",
+                "side": "POSITION_RESOLUTION_SIDE_SHORT",
+                "market": {
+                  "slug": "tsc-cfb-iowa-tenn-2026-12-19-total-51pt5",
+                  "status": "MARKET_STATUS_RESOLVED",
+                  "marketSides": [
+                    {"id": "6620686", "description": "Over", "price": "0", "long": true, "tradable": true},
+                    {"id": "6620687", "description": "Under", "price": "1", "long": false, "tradable": true}
+                  ]
+                }
+              }
+            }
+          ]
+        }"#;
+        let win_evs = decode("rest/activities", "acct", 1, winning).expect("priced winning resolution");
+        assert!(
+            win_evs.iter().any(|e| matches!(e, Event::Determination { value, .. } if value.is_zero())),
+            "priced SHORT resolution emits Determination(0)"
+        );
+
+        // Adversarial 1: explicit LONG/SHORT side without marketSides prices fails closed.
+        let bad_side = br#"{
+          "activities": [
+            {
+              "type": "ACTIVITY_TYPE_POSITION_RESOLUTION",
+              "positionResolution": {
+                "marketSlug": "s1",
+                "beforePosition": {"netPositionDecimal": "-0.52", "cost": {"value": "0.078"}, "realized": {"value": "0"}},
+                "afterPosition": {"netPositionDecimal": "0", "cost": {"value": "0"}, "realized": {"value": "-0.078"}},
+                "updateTime": "2026-12-19T20:43:33Z",
+                "tradeId": "",
+                "side": "POSITION_RESOLUTION_SIDE_SHORT",
+                "market": {
+                  "marketSides": [
+                    {"long": true},
+                    {"long": false}
+                  ]
+                }
+              }
+            }
+          ]
+        }"#;
+        assert!(decode("rest/activities", "acct", 1, bad_side).is_err());
+
+        // Adversarial 2: unpriced resolution with negative implied proceeds fails closed.
+        let bad_proceeds = br#"{
+          "activities": [
+            {
+              "type": "ACTIVITY_TYPE_POSITION_RESOLUTION",
+              "positionResolution": {
+                "marketSlug": "s1",
+                "beforePosition": {"netPositionDecimal": "-0.52", "cost": {"value": "0.078"}, "realized": {"value": "0"}},
+                "afterPosition": {"netPositionDecimal": "0", "cost": {"value": "0"}, "realized": {"value": "-0.200"}},
+                "updateTime": "2026-12-19T20:43:33Z",
+                "tradeId": "",
+                "side": "POSITION_RESOLUTION_SIDE_UNDEFINED",
+                "market": {
+                  "marketSides": [
+                    {"long": true},
+                    {"long": false}
+                  ]
+                }
+              }
+            }
+          ]
+        }"#;
+        assert!(decode("rest/activities", "acct", 1, bad_proceeds).is_err());
     }
 }
