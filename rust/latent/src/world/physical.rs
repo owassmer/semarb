@@ -114,6 +114,7 @@ pub(super) struct GroupMask {
     pub meta: bool,
 }
 
+#[cfg(test)]
 impl GroupMask {
     #[inline]
     fn contains(self, idx: usize) -> bool {
@@ -131,6 +132,7 @@ impl GroupMask {
 
 /// Whether channel `idx` is an instantaneous flow/return impulse (Hawkes/shot-noise decay toward 0)
 /// rather than a persistent physical state level (conditional EMA).
+#[cfg(test)]
 #[inline]
 pub(super) const fn is_impulse(idx: usize) -> bool {
     matches!(
@@ -153,6 +155,20 @@ pub(super) const fn is_impulse(idx: usize) -> bool {
     )
 }
 
+/// Caching state for discrete venue tick-step resolution per subject (`Anchor64`).
+/// Eliminates scanning `View::venue_terms()` and cloning `Listing` on every `BookUpdates` tick
+/// while invalidating immediately whenever a new `VenueTermDeclared` or listing update arrives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum TickCache {
+    /// Never resolved or invalidated by `ListingDeclared` / `AgreementTerms`.
+    #[default]
+    Unresolved,
+    /// Resolved from `View::resolve_venue_terms` at `tick_terms_len`.
+    FromTerms,
+    /// `View::resolve_venue_terms` had no matching terms at `tick_terms_len`; using ladder fallback if present.
+    NoTerms,
+}
+
 /// Exact `f64` physical reference anchor retained per subject so single-tick offsets, OFI,
 /// depletion, and log-returns are computed with 53-bit significand precision before entering `f32`.
 #[derive(Clone, Default)]
@@ -166,6 +182,12 @@ pub(super) struct Anchor64 {
     pub last_print: Option<f64>,
     pub reported: Option<f64>,
     pub tick_step: Option<f64>,
+    /// Cached `(start, end, step)` price bands when `ResolvedVenueTerms::price_bands` is non-empty.
+    pub tick_bands: Vec<(f64, f64, f64)>,
+    /// `View::venue_terms().len()` when tick metadata was resolved.
+    pub tick_terms_len: usize,
+    /// Cache validity state for `tick_step` / `tick_bands`.
+    pub tick_cache: TickCache,
     pub ex_ante_expiry_ns: Option<u64>,
     pub ended: bool,
     /// Exponentially decayed trade + book-depletion volume per second (for physical fill hazard).
@@ -278,19 +300,107 @@ fn safe_log1p(x: f64) -> f32 {
     x.min(MAX_ASINH_INPUT).ln_1p().elem::<f32>()
 }
 
-/// Resolve the discrete venue tick step in `f64` for `listing` at `price` using `view` venue terms,
-/// falling back to the smallest positive adjacent ladder step when full depth is available.
-pub(super) fn resolve_tick_f64(
-    view: &view::View,
-    origin: &str,
-    listing: &Agreement,
-    price_q: Option<&Q>,
-    bids: Option<&Ladder>,
-    asks: Option<&Ladder>,
-    stamp: Stamp,
-) -> Option<f64> {
-    if let Ok(code) = std::str::from_utf8(listing.id().code()) {
-        let ticks = match PosMag::from_u64(stamp.wall_ns) {
+// classified(wire_fact): exact IEEE-754 binary64 powers of 10 (10^0 .. 10^18) matching view::market::FINEST
+const POW10: [f64; 19] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18,
+];
+
+#[inline]
+fn i64_to_f64(x: i64) -> f64 {
+    let mag = u64_to_f64(x.unsigned_abs());
+    if x < 0 { -mag } else { mag }
+}
+
+#[inline]
+fn pow10_f64(scale: u8) -> f64 {
+    let idx = usize::from(scale);
+    if idx < POW10.len() {
+        POW10[idx]
+    } else {
+        // classified(wire_fact): base-10 decimal radix
+        const TEN: f64 = 10.0;
+        TEN.powi(i32::from(scale))
+    }
+}
+
+/// Visit `(price_f64, qty_f64)` levels of `ladder` best-first with ZERO `Q` / `Arc<[BookLevel]>`
+/// materialization on scaled decimal books (`Ladder::units()`), falling back to `Ladder::iter()`
+/// only for non-decimal `Stated` ladders. Stops immediately when `visit` returns `false`.
+#[inline]
+fn for_each_level_f64(ladder: &Ladder, mut visit: impl FnMut(f64, f64) -> bool) {
+    if let Some((ps, qs, iter)) = ladder.units() {
+        let p_den = pow10_f64(ps);
+        let q_den = pow10_f64(qs);
+        for (p, q) in iter {
+            if !visit(i64_to_f64(p) / p_den, i64_to_f64(q) / q_den) {
+                break;
+            }
+        }
+    } else {
+        for lvl in ladder.iter() {
+            if let (Some(p), Some(q)) = (q_to_f64(&lvl.price), q_to_f64(&lvl.qty)) {
+                if !visit(p, q) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn first_level_f64(ladder: &Ladder) -> Option<(f64, f64)> {
+    let mut out = None;
+    for_each_level_f64(ladder, |p, q| {
+        out = Some((p, q));
+        false
+    });
+    out
+}
+
+/// Resolve minimum positive adjacent ladder price step across standing `bids`/`asks`.
+fn ladder_min_step(bids: Option<&Ladder>, asks: Option<&Ladder>) -> Option<f64> {
+    // classified(measured_machine): scan top 16 ladder levels when inferring fallback tick step
+    const MAX_SCAN_LEVELS: usize = 16;
+    let mut best: Option<f64> = None;
+    for ladder in [bids, asks].into_iter().flatten() {
+        let mut prev: Option<f64> = None;
+        let mut count = 0usize;
+        for_each_level_f64(ladder, |p, _q| {
+            if let Some(last) = prev {
+                let diff = (p - last).abs();
+                if diff > 0.0 && diff.is_finite() {
+                    best = Some(match best {
+                        Some(cur) => cur.min(diff),
+                        None => diff,
+                    });
+                }
+            }
+            prev = Some(p);
+            count += 1;
+            count < MAX_SCAN_LEVELS
+        });
+    }
+    best
+}
+
+/// Inputs needed to resolve or evaluate a cached discrete tick step for one listing.
+pub(super) struct TickQuery<'a> {
+    pub origin: &'a str,
+    pub listing: &'a Agreement,
+    pub price_f64: Option<f64>,
+    pub bids: Option<&'a Ladder>,
+    pub asks: Option<&'a Ladder>,
+    pub stamp: Stamp,
+}
+
+/// Populate `anchor`'s cached tick schedule from `View::resolve_venue_terms` (passing the direct
+/// `Listing` lookup to avoid scanning by code), falling back to adjacent ladder step on miss.
+fn refresh_tick_cache(view: &view::View, query: &TickQuery<'_>, anchor: &mut Anchor64) {
+    let terms_len = view.venue_terms().len();
+    anchor.tick_terms_len = terms_len;
+    if let Ok(code) = std::str::from_utf8(query.listing.id().code()) {
+        let ticks = match PosMag::from_u64(query.stamp.wall_ns) {
             Some(mag) => Int::Of {
                 sign: Sign::Pos,
                 mag,
@@ -302,39 +412,64 @@ pub(super) fn resolve_tick_f64(
             ticks,
             Precision::of(PosMag::one()),
         );
-        if let Ok(terms) = view.resolve_venue_terms(origin, "", code, None, &[], &at) {
-            let tick_q = match price_q {
-                Some(p) => match terms.tick_at(p) {
-                    Some(step) => step,
-                    None => terms.price_tick,
-                },
-                None => terms.price_tick,
-            };
-            if let Some(t) = q_to_f64(&tick_q.to_q()).filter(|v| v.is_finite() && *v > 0.0) {
-                return Some(t);
-            }
-        }
-    }
-    // Fallback to exact minimum positive adjacent price difference on standing full ladders.
-    let mut best: Option<f64> = None;
-    for ladder in [bids, asks].into_iter().flatten() {
-        let mut prev: Option<f64> = None;
-        for lvl in ladder.iter().take(16) {
-            if let Some(p) = q_to_f64(&lvl.price) {
-                if let Some(last) = prev {
-                    let diff = (p - last).abs();
-                    if diff > 0.0 && diff.is_finite() {
-                        best = Some(match best {
-                            Some(cur) => cur.min(diff),
-                            None => diff,
-                        });
+        let direct = view.listing(query.listing);
+        if let Ok(terms) =
+            view.resolve_venue_terms(query.origin, "", code, direct.as_ref(), &[], &at)
+        {
+            let base = q_to_f64(&terms.price_tick.to_q()).filter(|v| v.is_finite() && *v > 0.0);
+            let mut bands = Vec::with_capacity(terms.price_bands.len());
+            for band in &terms.price_bands {
+                if let (Some(lo), Some(hi), Some(step)) = (
+                    q_to_f64(&band.start),
+                    q_to_f64(&band.end),
+                    q_to_f64(&band.step.to_q()),
+                ) {
+                    if lo.is_finite() && hi.is_finite() && step.is_finite() && step > 0.0 {
+                        bands.push((lo, hi, step));
                     }
                 }
-                prev = Some(p);
+            }
+            anchor.tick_step = base;
+            anchor.tick_bands = bands;
+            anchor.tick_cache = TickCache::FromTerms;
+            return;
+        }
+    }
+    anchor.tick_bands.clear();
+    anchor.tick_cache = TickCache::NoTerms;
+    if let Some(step) = ladder_min_step(query.bids, query.asks) {
+        anchor.tick_step = Some(step);
+    }
+}
+
+/// Evaluate the cached discrete tick step for `anchor` at optional reference price `price_f64`,
+/// refreshing the cache ONLY when `TickCache::Unresolved` or `venue_terms().len()` changed.
+pub(super) fn resolve_tick_cached(
+    view: &view::View,
+    query: &TickQuery<'_>,
+    anchor: &mut Anchor64,
+) -> Option<f64> {
+    let terms_len = view.venue_terms().len();
+    if anchor.tick_cache == TickCache::Unresolved || anchor.tick_terms_len != terms_len {
+        refresh_tick_cache(view, query, anchor);
+    } else if anchor.tick_cache == TickCache::NoTerms
+        && anchor.tick_step.is_none()
+        && (query.bids.is_some_and(|l| l.len() > 1) || query.asks.is_some_and(|l| l.len() > 1))
+    {
+        if let Some(step) = ladder_min_step(query.bids, query.asks) {
+            anchor.tick_step = Some(step);
+        }
+    }
+    if !anchor.tick_bands.is_empty() {
+        if let Some(p) = query.price_f64 {
+            for &(lo, hi, step) in &anchor.tick_bands {
+                if p >= lo && p <= hi {
+                    return Some(step);
+                }
             }
         }
     }
-    best
+    anchor.tick_step
 }
 
 /// Effective step for tick-normalized distances: discrete tick if known, else 1 bp of reference price.
@@ -352,33 +487,33 @@ fn microprice_3(bids: &Ladder, asks: &Ladder) -> Option<(f64, f64, f64)> {
     let mut b_qty = 0.0f64;
     let mut b_px_qty = 0.0f64;
     let mut best_bid = None;
-    for lvl in bids.iter().take(MICROPRICE_LEVELS) {
-        let p = q_to_f64(&lvl.price)?;
-        let q = q_to_f64(&lvl.qty)?;
-        if q <= 0.0 {
-            continue;
+    let mut b_seen = 0usize;
+    for_each_level_f64(bids, |p, q| {
+        if q > 0.0 {
+            if best_bid.is_none() {
+                best_bid = Some(p);
+            }
+            b_qty += q;
+            b_px_qty += p * q;
         }
-        if best_bid.is_none() {
-            best_bid = Some(p);
-        }
-        b_qty += q;
-        b_px_qty += p * q;
-    }
+        b_seen += 1;
+        b_seen < MICROPRICE_LEVELS
+    });
     let mut a_qty = 0.0f64;
     let mut a_px_qty = 0.0f64;
     let mut best_ask = None;
-    for lvl in asks.iter().take(MICROPRICE_LEVELS) {
-        let p = q_to_f64(&lvl.price)?;
-        let q = q_to_f64(&lvl.qty)?;
-        if q <= 0.0 {
-            continue;
+    let mut a_seen = 0usize;
+    for_each_level_f64(asks, |p, q| {
+        if q > 0.0 {
+            if best_ask.is_none() {
+                best_ask = Some(p);
+            }
+            a_qty += q;
+            a_px_qty += p * q;
         }
-        if best_ask.is_none() {
-            best_ask = Some(p);
-        }
-        a_qty += q;
-        a_px_qty += p * q;
-    }
+        a_seen += 1;
+        a_seen < MICROPRICE_LEVELS
+    });
     let (bb, ba) = (best_bid?, best_ask?);
     let total = b_qty + a_qty;
     if total <= 0.0 || b_qty <= 0.0 || a_qty <= 0.0 {
@@ -394,30 +529,28 @@ fn microprice_3(bids: &Ladder, asks: &Ladder) -> Option<(f64, f64, f64)> {
 /// Touch-anchored cumulative quantities at `BANDS` distances (in `step` units) from `touch`.
 fn cumulative_bands(ladder: &Ladder, touch: f64, step: f64, is_bid: bool) -> [f64; 6] {
     let mut out = [0.0f64; 6];
-    let max_dist = BANDS[5] * step;
-    for lvl in ladder.iter() {
-        let Some(p) = q_to_f64(&lvl.price) else {
-            continue;
-        };
-        let Some(q) = q_to_f64(&lvl.qty) else {
-            continue;
-        };
+    let limits = BANDS.map(|b| b * step);
+    let max_dist = limits[limits.len() - 1];
+    let mut first_band = 0usize;
+    for_each_level_f64(ladder, |p, q| {
         if q <= 0.0 {
-            continue;
+            return true;
         }
         let dist = if is_bid { touch - p } else { p - touch };
         if dist < 0.0 {
-            continue;
+            return true;
         }
         if dist > max_dist {
-            break;
+            return false;
         }
-        for (slot, &band_ticks) in out.iter_mut().zip(&BANDS) {
-            if dist <= band_ticks * step {
-                *slot += q;
-            }
+        while first_band < limits.len() && dist > limits[first_band] {
+            first_band += 1;
         }
-    }
+        for slot in &mut out[first_band..] {
+            *slot += q;
+        }
+        true
+    });
     out
 }
 
@@ -505,29 +638,33 @@ fn apply_book(
         stamp,
         folded,
     } = input;
-    let best_bid = bids.and_then(|l| l.first());
-    let best_ask = asks.and_then(|l| l.first());
-    let curr_bid = best_bid.as_ref().and_then(|l| q_to_f64(&l.price));
-    let mut curr_bid_qty = 0.0f64;
-    if let Some(v) = best_bid.as_ref().and_then(|l| q_to_f64(&l.qty)) {
-        curr_bid_qty = v;
-    }
-    let curr_ask = best_ask.as_ref().and_then(|l| q_to_f64(&l.price));
-    let mut curr_ask_qty = 0.0f64;
-    if let Some(v) = best_ask.as_ref().and_then(|l| q_to_f64(&l.qty)) {
-        curr_ask_qty = v;
-    }
+    let (curr_bid, curr_bid_qty) = match bids.and_then(first_level_f64) {
+        Some((p, q)) => (Some(p), q),
+        None => (None, 0.0),
+    };
+    let (curr_ask, curr_ask_qty) = match asks.and_then(first_level_f64) {
+        Some((p, q)) => (Some(p), q),
+        None => (None, 0.0),
+    };
 
-    let ref_q = best_bid.as_ref().or(best_ask.as_ref()).map(|l| &l.price);
-    if let Some(t) = resolve_tick_f64(&folded.view, origin, listing, ref_q, bids, asks, stamp) {
-        anchor.tick_step = Some(t);
-    }
+    let active_tick = resolve_tick_cached(
+        &folded.view,
+        &TickQuery {
+            origin,
+            listing,
+            price_f64: curr_bid.or(curr_ask),
+            bids,
+            asks,
+            stamp,
+        },
+        anchor,
+    );
     let ref_px = match (curr_bid, curr_ask) {
         (Some(b), Some(a)) => b.abs().max(a.abs()),
         (Some(x), None) | (None, Some(x)) => x.abs(),
         (None, None) => 1.0,
     };
-    let step = effective_step(anchor.tick_step, ref_px);
+    let step = effective_step(active_tick, ref_px);
 
     let has_book = curr_bid.is_some() || curr_ask.is_some();
     latest[IDX_HAS_BOOK] = f32::from(has_book);
@@ -855,6 +992,7 @@ pub(super) fn apply_event(
         }
         Event::ListingDeclared { listing, .. } => {
             mask.meta = true;
+            anchor.tick_cache = TickCache::Unresolved;
             if let Some(l) = folded.view.listing(listing) {
                 anchor.ex_ante_expiry_ns = l
                     .ex_ante_scheduled_expiry()
@@ -864,6 +1002,7 @@ pub(super) fn apply_event(
         }
         Event::AgreementTerms { agreement, .. } => {
             mask.meta = true;
+            anchor.tick_cache = TickCache::Unresolved;
             if let Some(l) = folded.view.listing(agreement) {
                 anchor.ex_ante_expiry_ns = l
                     .ex_ante_scheduled_expiry()
@@ -1067,6 +1206,84 @@ pub(super) struct DualFilterStep<'a> {
     pub first_sample: bool,
 }
 
+// Contiguous channel-range partition of `0..P` matching `is_impulse` and `GroupMask::contains`
+// identically so `step_dual_filters` executes branchless slice updates strictly over active groups.
+// classified(measured_machine): 5 contiguous impulse sub-slices covering all 15 impulse channels
+const IMPULSE_RANGES: [(usize, usize); 5] = [
+    (IDX_OFI_TOP, IDX_HAS_PRINT),
+    (IDX_BUY_VOL, IDX_PRINT_VS_BID),
+    (IDX_PRINT_RET, IDX_HAS_REPORTED),
+    (IDX_REP_RET, IDX_REP_REV),
+    (IDX_RFQ_PRESSURE, IDX_RFQ_LEGS),
+];
+
+const BOOK_LEVEL_RANGES: [(usize, usize); 1] = [(IDX_HAS_BOOK, IDX_OFI_TOP)];
+// classified(measured_machine): 2 contiguous print level sub-slices around print impulse channels
+const PRINT_LEVEL_RANGES: [(usize, usize); 2] = [
+    (IDX_HAS_PRINT, IDX_BUY_VOL),
+    (IDX_PRINT_VS_BID, IDX_PRINT_RET),
+];
+// classified(measured_machine): 2 contiguous reported level sub-slices around reported return impulses
+const REPORTED_LEVEL_RANGES: [(usize, usize); 2] = [
+    (IDX_HAS_REPORTED, IDX_REP_RET),
+    (IDX_REP_REV, IDX_LIFE_BASE),
+];
+// classified(measured_machine): 2 contiguous lifecycle/RFQ level sub-slices around RFQ impulse channels
+const META_LEVEL_RANGES: [(usize, usize); 2] = [
+    (IDX_LIFE_BASE, IDX_RFQ_PRESSURE),
+    (IDX_RFQ_LEGS, P),
+];
+
+#[derive(Clone, Copy)]
+struct FilterCoeff {
+    d_f: f32,
+    om_d: f32,
+    dt_d: f32,
+}
+
+#[inline]
+fn update_level_ranges(
+    ranges: &[(usize, usize)],
+    latest: &Physical,
+    s: &mut Physical,
+    s2: &mut Physical,
+    g: &mut Physical,
+    c: FilterCoeff,
+) {
+    for &(lo, hi) in ranges {
+        for i in lo..hi {
+            let x = latest[i];
+            let diff = x - s[i];
+            s[i] += c.om_d * diff;
+            s2[i] += c.om_d * (x * x - s2[i]);
+            g[i] = c.d_f * g[i] + c.dt_d * diff;
+        }
+    }
+}
+
+#[inline]
+fn update_active_levels(
+    mask: GroupMask,
+    latest: &Physical,
+    s: &mut Physical,
+    s2: &mut Physical,
+    g: &mut Physical,
+    c: FilterCoeff,
+) {
+    if mask.book {
+        update_level_ranges(&BOOK_LEVEL_RANGES, latest, s, s2, g, c);
+    }
+    if mask.print {
+        update_level_ranges(&PRINT_LEVEL_RANGES, latest, s, s2, g, c);
+    }
+    if mask.reported {
+        update_level_ranges(&REPORTED_LEVEL_RANGES, latest, s, s2, g, c);
+    }
+    if mask.meta {
+        update_level_ranges(&META_LEVEL_RANGES, latest, s, s2, g, c);
+    }
+}
+
 /// Advance continuous-time multi-scale RTRL filters (1st + 2nd moments) AND event-index RTRL filter
 /// (`dt_ev = 1.0` per event so equal-timestamp bursts never stall).
 ///
@@ -1091,48 +1308,63 @@ pub(super) fn step_dual_filters(step: DualFilterStep<'_>, state: DualFilters<'_>
         event_filtered_grad,
     } = state;
     if first_sample {
-        for k in 0..rates.len() {
-            for i in 0..P {
-                let v = if is_impulse(i) { impulses[i] } else { latest[i] };
-                filtered[k][i] = v;
-                filtered_sq[k][i] = v * v;
-                filtered_grad[k][i] = 0.0;
-            }
+        let mut init = *latest;
+        for &(lo, hi) in &IMPULSE_RANGES {
+            init[lo..hi].copy_from_slice(&impulses[lo..hi]);
         }
+        let mut init_sq = [0.0f32; P];
         for i in 0..P {
-            let v = if is_impulse(i) { impulses[i] } else { latest[i] };
-            event_filtered[i] = v;
-            event_filtered_sq[i] = v * v;
-            event_filtered_grad[i] = 0.0;
+            init_sq[i] = init[i] * init[i];
         }
+        for k in 0..rates.len() {
+            filtered[k] = init;
+            filtered_sq[k] = init_sq;
+            filtered_grad[k] = [0.0; P];
+        }
+        *event_filtered = init;
+        *event_filtered_sq = init_sq;
+        *event_filtered_grad = [0.0; P];
         return;
     }
 
     // Continuous-time RTRL exponential filters (dt_s >= 0).
-    for (k, &rate) in rates.iter().enumerate() {
-        let lam = f64::from(rate);
-        let d = (-lam * dt_s).exp();
-        let d_f = d.elem::<f32>();
-        let om_d = (1.0 - d).elem::<f32>();
-        let dt_d = (dt_s * d).elem::<f32>();
-        let s = &mut filtered[k];
-        let s2 = &mut filtered_sq[k];
-        let g = &mut filtered_grad[k];
-        for i in 0..P {
-            if is_impulse(i) {
-                let prev = s[i];
-                let u = impulses[i];
-                s[i] = d_f * prev + u;
-                s2[i] = d_f * s2[i] + u * u;
-                // d/dlambda (exp(-lambda * dt) * prev + u) = d * g_prev - dt * d * prev.
-                g[i] = d_f * g[i] - dt_d * prev;
-            } else if mask.contains(i) {
-                let x = latest[i];
-                let diff = x - s[i];
-                s[i] += om_d * diff;
-                s2[i] += om_d * (x * x - s2[i]);
-                g[i] = d_f * g[i] + dt_d * diff;
+    if dt_s == 0.0 {
+        // When dt_s == 0, d = 1.0, om_d = 0.0, dt_d = 0.0: level channels and gradients are
+        // unchanged; only impulse channels receive instantaneous additions.
+        for k in 0..rates.len() {
+            let s = &mut filtered[k];
+            let s2 = &mut filtered_sq[k];
+            for &(lo, hi) in &IMPULSE_RANGES {
+                for i in lo..hi {
+                    let u = impulses[i];
+                    if u != 0.0 {
+                        s[i] += u;
+                        s2[i] += u * u;
+                    }
+                }
             }
+        }
+    } else {
+        for (k, &rate) in rates.iter().enumerate() {
+            let lam = f64::from(rate);
+            let d = (-lam * dt_s).exp();
+            let d_f = d.elem::<f32>();
+            let om_d = (1.0 - d).elem::<f32>();
+            let dt_d = (dt_s * d).elem::<f32>();
+            let s = &mut filtered[k];
+            let s2 = &mut filtered_sq[k];
+            let g = &mut filtered_grad[k];
+            for &(lo, hi) in &IMPULSE_RANGES {
+                for i in lo..hi {
+                    let prev = s[i];
+                    let u = impulses[i];
+                    s[i] = d_f * prev + u;
+                    s2[i] = d_f * s2[i] + u * u;
+                    // d/dlambda (exp(-lambda * dt) * prev + u) = d * g_prev - dt * d * prev.
+                    g[i] = d_f * g[i] - dt_d * prev;
+                }
+            }
+            update_active_levels(mask, latest, s, s2, g, FilterCoeff { d_f, om_d, dt_d });
         }
     }
 
@@ -1141,21 +1373,27 @@ pub(super) fn step_dual_filters(step: DualFilterStep<'_>, state: DualFilters<'_>
     let d_ev = (-lam_ev).exp();
     let d_ev_f = d_ev.elem::<f32>();
     let om_d_ev = (1.0 - d_ev).elem::<f32>();
-    for i in 0..P {
-        if is_impulse(i) {
+    for &(lo, hi) in &IMPULSE_RANGES {
+        for i in lo..hi {
             let prev = event_filtered[i];
             let u = impulses[i];
             event_filtered[i] = d_ev_f * prev + u;
             event_filtered_sq[i] = d_ev_f * event_filtered_sq[i] + u * u;
             event_filtered_grad[i] = d_ev_f * event_filtered_grad[i] - d_ev_f * prev;
-        } else if mask.contains(i) {
-            let x = latest[i];
-            let diff = x - event_filtered[i];
-            event_filtered[i] += om_d_ev * diff;
-            event_filtered_sq[i] += om_d_ev * (x * x - event_filtered_sq[i]);
-            event_filtered_grad[i] = d_ev_f * event_filtered_grad[i] + d_ev_f * diff;
         }
     }
+    update_active_levels(
+        mask,
+        latest,
+        event_filtered,
+        event_filtered_sq,
+        event_filtered_grad,
+        FilterCoeff {
+            d_f: d_ev_f,
+            om_d: om_d_ev,
+            dt_d: d_ev_f,
+        },
+    );
 }
 
 /// Per-scale variance `max(0, E[x^2] - E[x]^2)` derived from continuous-time 1st & 2nd moments.
@@ -1262,4 +1500,287 @@ pub(super) fn signed_age_log_s(observed_ns: u64, subject_ns: u64) -> ([f32; NUMB
         )
     };
     (age, safe_asinh(delta_s), is_neg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_step_dual_filters(step: DualFilterStep<'_>, state: DualFilters<'_>) {
+        let DualFilterStep {
+            latest,
+            impulses,
+            mask,
+            dt_s,
+            rates,
+            event_rate,
+            first_sample,
+        } = step;
+        let DualFilters {
+            filtered,
+            filtered_sq,
+            filtered_grad,
+            event_filtered,
+            event_filtered_sq,
+            event_filtered_grad,
+        } = state;
+        if first_sample {
+            for k in 0..rates.len() {
+                for i in 0..P {
+                    let v = if is_impulse(i) { impulses[i] } else { latest[i] };
+                    filtered[k][i] = v;
+                    filtered_sq[k][i] = v * v;
+                    filtered_grad[k][i] = 0.0;
+                }
+            }
+            for i in 0..P {
+                let v = if is_impulse(i) { impulses[i] } else { latest[i] };
+                event_filtered[i] = v;
+                event_filtered_sq[i] = v * v;
+                event_filtered_grad[i] = 0.0;
+            }
+            return;
+        }
+        for (k, &rate) in rates.iter().enumerate() {
+            let lam = f64::from(rate);
+            let d = (-lam * dt_s).exp();
+            let d_f = d.elem::<f32>();
+            let om_d = (1.0 - d).elem::<f32>();
+            let dt_d = (dt_s * d).elem::<f32>();
+            let s = &mut filtered[k];
+            let s2 = &mut filtered_sq[k];
+            let g = &mut filtered_grad[k];
+            for i in 0..P {
+                if is_impulse(i) {
+                    let prev = s[i];
+                    let u = impulses[i];
+                    s[i] = d_f * prev + u;
+                    s2[i] = d_f * s2[i] + u * u;
+                    g[i] = d_f * g[i] - dt_d * prev;
+                } else if mask.contains(i) {
+                    let x = latest[i];
+                    let diff = x - s[i];
+                    s[i] += om_d * diff;
+                    s2[i] += om_d * (x * x - s2[i]);
+                    g[i] = d_f * g[i] + dt_d * diff;
+                }
+            }
+        }
+        let lam_ev = f64::from(event_rate);
+        let d_ev = (-lam_ev).exp();
+        let d_ev_f = d_ev.elem::<f32>();
+        let om_d_ev = (1.0 - d_ev).elem::<f32>();
+        for i in 0..P {
+            if is_impulse(i) {
+                let prev = event_filtered[i];
+                let u = impulses[i];
+                event_filtered[i] = d_ev_f * prev + u;
+                event_filtered_sq[i] = d_ev_f * event_filtered_sq[i] + u * u;
+                event_filtered_grad[i] = d_ev_f * event_filtered_grad[i] - d_ev_f * prev;
+            } else if mask.contains(i) {
+                let x = latest[i];
+                let diff = x - event_filtered[i];
+                event_filtered[i] += om_d_ev * diff;
+                event_filtered_sq[i] += om_d_ev * (x * x - event_filtered_sq[i]);
+                event_filtered_grad[i] = d_ev_f * event_filtered_grad[i] + d_ev_f * diff;
+            }
+        }
+    }
+
+    #[test]
+    fn step_dual_filters_is_bit_identical_to_reference_across_all_masks_and_clocks() {
+        // Verify static slice partition covers 0..P exactly once and matches is_impulse/GroupMask.
+        let mut seen = [0u8; P];
+        for &(lo, hi) in &IMPULSE_RANGES {
+            for (i, slot) in seen.iter_mut().enumerate().take(hi).skip(lo) {
+                assert!(is_impulse(i), "channel {i} in IMPULSE_RANGES is not impulse");
+                *slot += 1;
+            }
+        }
+        let groups: [(&[(usize, usize)], GroupMask); 4] = [
+            (&BOOK_LEVEL_RANGES, GroupMask { book: true, ..GroupMask::default() }),
+            (&PRINT_LEVEL_RANGES, GroupMask { print: true, ..GroupMask::default() }),
+            (&REPORTED_LEVEL_RANGES, GroupMask { reported: true, ..GroupMask::default() }),
+            (&META_LEVEL_RANGES, GroupMask { meta: true, ..GroupMask::default() }),
+        ];
+        for (ranges, mask) in groups {
+            for &(lo, hi) in ranges {
+                for (i, slot) in seen.iter_mut().enumerate().take(hi).skip(lo) {
+                    assert!(!is_impulse(i), "channel {i} in level range is impulse");
+                    assert!(mask.contains(i), "channel {i} not in its group mask");
+                    *slot += 1;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&c| c == 1), "slice partition missed or duplicated a channel");
+
+        let rates = [25.0f32, 2.5, 0.25, 0.025, 0.0025, 0.00025];
+        let event_rate = 0.5f32;
+        let mut opt_f = vec![[0.0f32; P]; rates.len()];
+        let mut opt_f2 = vec![[0.0f32; P]; rates.len()];
+        let mut opt_g = vec![[0.0f32; P]; rates.len()];
+        let mut opt_ef = [0.0f32; P];
+        let mut opt_ef2 = [0.0f32; P];
+        let mut opt_eg = [0.0f32; P];
+
+        let mut ref_f = vec![[0.0f32; P]; rates.len()];
+        let mut ref_f2 = vec![[0.0f32; P]; rates.len()];
+        let mut ref_g = vec![[0.0f32; P]; rates.len()];
+        let mut ref_ef = [0.0f32; P];
+        let mut ref_ef2 = [0.0f32; P];
+        let mut ref_eg = [0.0f32; P];
+
+        let dts = [0.0f64, 0.0, 0.001, 0.25, 12.5, 0.0, 3.2];
+        for step_idx in 0..32usize {
+            let mask = GroupMask {
+                book: (step_idx & 1) != 0,
+                print: (step_idx & 2) != 0,
+                reported: (step_idx & 4) != 0,
+                meta: (step_idx & 8) != 0,
+            };
+            let mut latest = [0.0f32; P];
+            let mut impulses = [0.0f32; P];
+            for i in 0..P {
+                let s = f64::from(u32::try_from(step_idx + 1).expect("small"))
+                    * 0.13
+                    + f64::from(u32::try_from(i + 1).expect("small")) * 0.07;
+                latest[i] = (s.sin() * 2.5).elem::<f32>();
+                impulses[i] = if (step_idx + i).is_multiple_of(3) {
+                    (s.cos() * 1.7).elem::<f32>()
+                } else {
+                    0.0
+                };
+            }
+            let dt_s = dts[step_idx % dts.len()];
+            let first_sample = step_idx == 0;
+            step_dual_filters(
+                DualFilterStep {
+                    latest: &latest,
+                    impulses: &impulses,
+                    mask,
+                    dt_s,
+                    rates: &rates,
+                    event_rate,
+                    first_sample,
+                },
+                DualFilters {
+                    filtered: &mut opt_f,
+                    filtered_sq: &mut opt_f2,
+                    filtered_grad: &mut opt_g,
+                    event_filtered: &mut opt_ef,
+                    event_filtered_sq: &mut opt_ef2,
+                    event_filtered_grad: &mut opt_eg,
+                },
+            );
+            reference_step_dual_filters(
+                DualFilterStep {
+                    latest: &latest,
+                    impulses: &impulses,
+                    mask,
+                    dt_s,
+                    rates: &rates,
+                    event_rate,
+                    first_sample,
+                },
+                DualFilters {
+                    filtered: &mut ref_f,
+                    filtered_sq: &mut ref_f2,
+                    filtered_grad: &mut ref_g,
+                    event_filtered: &mut ref_ef,
+                    event_filtered_sq: &mut ref_ef2,
+                    event_filtered_grad: &mut ref_eg,
+                },
+            );
+            for k in 0..rates.len() {
+                for i in 0..P {
+                    assert_eq!((opt_f[k][i] + 0.0).to_bits(), (ref_f[k][i] + 0.0).to_bits(), "f[{k}][{i}] at step {step_idx}");
+                    assert_eq!((opt_f2[k][i] + 0.0).to_bits(), (ref_f2[k][i] + 0.0).to_bits(), "f2[{k}][{i}] at step {step_idx}");
+                    assert_eq!((opt_g[k][i] + 0.0).to_bits(), (ref_g[k][i] + 0.0).to_bits(), "g[{k}][{i}] at step {step_idx}");
+                }
+            }
+            for i in 0..P {
+                assert_eq!((opt_ef[i] + 0.0).to_bits(), (ref_ef[i] + 0.0).to_bits(), "ef[{i}] at step {step_idx}");
+                assert_eq!((opt_ef2[i] + 0.0).to_bits(), (ref_ef2[i] + 0.0).to_bits(), "ef2[{i}] at step {step_idx}");
+                assert_eq!((opt_eg[i] + 0.0).to_bits(), (ref_eg[i] + 0.0).to_bits(), "eg[{i}] at step {step_idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn tick_cache_resolves_ladder_bands_and_invalidates_on_listing_update() {
+        let view = view::View::default();
+        let listing = Agreement::of(Scoped::of(b"test", b"BTC-USD"));
+        let stamp = Stamp {
+            monotonic_ns: 1,
+            wall_ns: 1_700_000_000_000_000_000,
+        };
+        let q_cents = |c: u64| Q::from_u64_ratio(Sign::Pos, c, PosMag::from_u64(100).expect("100"));
+        let raw_bids = vec![
+            exact::schema::BookLevel { price: q_cents(50), qty: Q::from_u64(10) },
+            exact::schema::BookLevel { price: q_cents(49), qty: Q::from_u64(20) },
+        ];
+        let bids = Ladder::from_wire(&raw_bids, true);
+        let mut anchor = Anchor64::default();
+        let step1 = resolve_tick_cached(
+            &view,
+            &TickQuery {
+                origin: "test",
+                listing: &listing,
+                price_f64: Some(0.50),
+                bids: Some(&bids),
+                asks: None,
+                stamp,
+            },
+            &mut anchor,
+        );
+        assert_eq!(anchor.tick_cache, TickCache::NoTerms);
+        assert!(step1.is_some_and(|s| (s - 0.01).abs() < 1e-12));
+
+        // Banded schedule lookup works in O(bands) with zero view scans.
+        anchor.tick_cache = TickCache::FromTerms;
+        anchor.tick_step = Some(0.01);
+        anchor.tick_bands = vec![(0.0, 0.10, 0.001), (0.10, 0.90, 0.01), (0.90, 1.00, 0.001)];
+        assert_eq!(
+            resolve_tick_cached(
+                &view,
+                &TickQuery {
+                    origin: "test",
+                    listing: &listing,
+                    price_f64: Some(0.05),
+                    bids: None,
+                    asks: None,
+                    stamp,
+                },
+                &mut anchor,
+            ),
+            Some(0.001)
+        );
+        assert_eq!(
+            resolve_tick_cached(
+                &view,
+                &TickQuery {
+                    origin: "test",
+                    listing: &listing,
+                    price_f64: Some(0.50),
+                    bids: None,
+                    asks: None,
+                    stamp,
+                },
+                &mut anchor,
+            ),
+            Some(0.01)
+        );
+
+        // ListingDeclared invalidates cache back to Unresolved.
+        let folded = view::Folded::default();
+        let mut latest = [0.0f32; P];
+        let ev = Event::ListingDeclared {
+            listing: listing.clone(),
+            constituting_source: exact::name::Source::of(Scoped::of(b"test", b"catalog")),
+            params: Vec::new(),
+            legs: Vec::new(),
+        };
+        let _ = apply_event(&ev, &Subject::Agreement(listing), stamp, &folded, &mut latest, &mut anchor);
+        assert_eq!(anchor.tick_cache, TickCache::Unresolved);
+    }
 }

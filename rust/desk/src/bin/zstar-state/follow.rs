@@ -45,6 +45,23 @@ pub(super) struct FollowOptions {
     pub prior: Option<PriorOptions>,
     pub until: Option<u64>,
     pub horizons: Vec<u64>,
+    /// Persistent Format-2 text-reading cache directory (avoids redundant CPU DeBERTa passes across restarts).
+    pub readings: Option<PathBuf>,
+    /// Optional governing-text blob store override (defaults to `<tape>/blobs`).
+    pub blobs: Option<PathBuf>,
+    /// Whether to emit scalar `Bid`/`Ask`/`Print`/`Settlement` rows alongside `whole_paid` joint laws.
+    pub scalars: bool,
+    /// When true, wait until split-bus catch-up (`repair`) completes before issuing live forecasts.
+    pub live_only: bool,
+}
+
+fn parse_bool_flag(raw: Option<String>, default: bool, name: &str) -> Result<bool, String> {
+    match raw.as_deref() {
+        None => Ok(default),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(_) => Err(format!("invalid {name} (expected true or false)")),
+    }
 }
 
 impl FollowOptions {
@@ -68,6 +85,10 @@ impl FollowOptions {
             .remove("--until")
             .map(|s| s.parse::<u64>().map_err(|_| "invalid --until"))
             .transpose()?;
+        let readings = fields.remove("--readings").map(PathBuf::from);
+        let blobs = fields.remove("--blobs").map(PathBuf::from);
+        let scalars = parse_bool_flag(fields.remove("--scalars"), true, "--scalars")?;
+        let live_only = parse_bool_flag(fields.remove("--live-only"), false, "--live-only")?;
         let mut path = |name: &str| {
             fields
                 .remove(name)
@@ -85,6 +106,10 @@ impl FollowOptions {
             prior,
             until,
             horizons,
+            readings,
+            blobs,
+            scalars,
+            live_only,
         };
         if !fields.is_empty() {
             return Err(format!("unknown arguments: {:?}", fields.keys()));
@@ -177,14 +202,28 @@ pub(super) struct BusTracker {
 }
 
 impl BusTracker {
+    #[cfg(test)]
     pub(super) fn attach(
         tape: PathBuf,
         ring: &Path,
         learned: Learned,
         prior: Option<Arc<Prior>>,
     ) -> Result<Self, String> {
+        Self::attach_with_blobs(tape, ring, learned, prior, None)
+    }
+
+    pub(super) fn attach_with_blobs(
+        tape: PathBuf,
+        ring: &Path,
+        learned: Learned,
+        prior: Option<Arc<Prior>>,
+        blobs_override: Option<&Path>,
+    ) -> Result<Self, String> {
         let reader = TapeReader::open(&tape).map_err(|e| format!("open tape: {e}"))?;
-        let blobs = reader.blob_store();
+        let blobs = match blobs_override {
+            Some(dir) => tape::blob::BlobStore::new(dir.to_path_buf()),
+            None => reader.blob_store(),
+        };
         let loader = blobs.clone();
         let mut history = History::with_blobs(
             learned,
@@ -429,6 +468,8 @@ struct FollowState {
     snapshots: BTreeMap<(String, Key, Option<u64>), Arc<Observation>>,
     /// Each listing's grid and last print, which a read of a price is stated from.
     grids: super::frame::Grids,
+    scalars: bool,
+    live_only: bool,
 }
 
 impl FollowState {
@@ -498,6 +539,9 @@ impl FollowState {
             match item {
                 Emitted::Action(action, baseline) => {
                     if !serving { continue; }
+                    if !self.scalars && self.exchanges.contains(&action.listing) {
+                        continue;
+                    }
                     let listing = Agreement::of(Scoped::of(&action.listing.0, &action.listing.1));
                     if self.tracker.view().payout_fix(&listing).is_some() { continue; }
                     let observation = self.observe(t.stamp, &action.origin, &listing, Some(action.book_seq))?;
@@ -577,8 +621,23 @@ impl FollowState {
         }
         self.grids.note(t);
         self.snapshots.clear();
+        for ev in t.events() {
+            if let Event::ListingDeclared { listing, .. }
+            | Event::AgreementTerms {
+                agreement: listing, ..
+            } = ev
+            {
+                self.exchanges.remove(&scoped_key(listing.id()));
+            }
+        }
+        let same_tape = self
+            .trainer
+            .lineage()
+            .trained_tape
+            .is_none_or(|trained| trained == self.live_tape);
         for (claim, first) in self.finals.advance(self.tracker.view(), t) {
-            if self.report.model_invalidated_at.is_none()
+            if same_tape
+                && self.report.model_invalidated_at.is_none()
                 && first <= self.model.trained_through
                 && self.model.trained_through < cut
             {
@@ -596,11 +655,6 @@ impl FollowState {
                 self.report.model_invalidated_at = Some(cut);
             }
         }
-        let same_tape = self
-            .trainer
-            .lineage()
-            .trained_tape
-            .is_none_or(|trained| trained == self.live_tape);
         let prospective = if same_tape {
             cut > self.report.trained_through
         } else {
@@ -608,12 +662,14 @@ impl FollowState {
                 .max_maturity_wall_ns
                 .is_some_and(|max_wall| t.stamp.wall_ns > max_wall)
         };
+        let caught_up = !self.live_only || self.tracker.repair.is_none();
         let serving = self.tracker.current
             && prospective
+            && caught_up
             && self.report.model_invalidated_at.is_none();
         self.panel.routes_mut().observe(&applied.receipt, &applied.outcome)?;
         self.orders(t, serving)?;
-        if !serving {
+        if !serving || !self.scalars {
             return Ok(cut);
         }
         let (frame_origin, frame_stream) = match &applied.receipt {
@@ -844,8 +900,11 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
         None => None,
     };
     let prior_digest = prior.as_ref().map(|p| p.digest());
-    let (trainer, checkpoint_sha256) =
+    let (mut trainer, checkpoint_sha256) =
         Trainer::resume(&options.reader, device, &options.checkpoint)?;
+    if let Some(dir) = &options.readings {
+        trainer.keep_readings(dir);
+    }
     let trained_through = trainer
         .lineage()
         .through
@@ -857,11 +916,13 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
     let dfs = trainer.tail_df_base()?;
     let processor = Processor::load(&options.reader).map_err(|e| e.to_string())?;
     // The governing bodies the view retains by digest are read from the followed tape's blob store.
-    let bodies = desk::tape_bodies(
-        TapeReader::open(&options.tape)
+    let blobs = match &options.blobs {
+        Some(dir) => tape::blob::BlobStore::new(dir.clone()),
+        None => TapeReader::open(&options.tape)
             .map_err(|e| format!("open tape: {e}"))?
             .blob_store(),
-    );
+    };
+    let bodies = desk::tape_bodies(blobs);
     let mut panel = observed::Fold::new(options.horizons.clone(), observed::latency::Routes::default())?
         .with_bodies(Arc::clone(&bodies));
     if let Some(prior) = &prior {
@@ -883,7 +944,13 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
         None => Compiler::default(),
     }
     .with_bodies(Some(bodies));
-    let tracker = BusTracker::attach(options.tape.clone(), &options.ring, learned.clone(), prior)?;
+    let tracker = BusTracker::attach_with_blobs(
+        options.tape.clone(),
+        &options.ring,
+        learned.clone(),
+        prior,
+        options.blobs.as_deref(),
+    )?;
     let writer = BufWriter::new(create_file(&options.reads)?);
     let report = FollowReport {
         writer: tracker.writer(),
@@ -913,6 +980,8 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
         exchanges: BTreeSet::new(),
         snapshots: BTreeMap::new(),
         grids: super::frame::Grids::default(),
+        scalars: options.scalars,
+        live_only: options.live_only,
     };
 
     // A previous run on the same recording cannot stop this writer.

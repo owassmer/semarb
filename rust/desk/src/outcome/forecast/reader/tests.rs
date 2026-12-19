@@ -532,3 +532,103 @@ fn repeated_wakes_at_one_cut_consume_every_complete_record_once() -> Result<(), 
     assert!(cold.poll(cut)?.citation == Some(complete));
     Ok(())
 }
+
+#[test]
+fn cross_tape_wall_clock_causal_issue_is_accepted_and_past_or_missing_wall_is_refused()
+-> Result<(), String> {
+    let f = Fixture::new();
+    let evidence_sha256 = BlobStore::for_tape_dir(&f.path)
+        .put(b"cross-tape-h1-graduation-scorecard")
+        .map_err(reason)?;
+    let mut trained_tape = f.model.tape;
+    trained_tape[0] ^= 0xFF;
+    let max_maturity_wall_ns = 1_766_000_000_000_000_000u64;
+    let cross_model = Model {
+        tape: trained_tape,
+        trained_through: 100_000,
+        weights_sha256: f.model.weights_sha256,
+        prior_sha256: None,
+        max_maturity_wall_ns: Some(max_maturity_wall_ns),
+    };
+    let design = Design {
+        model: cross_model.clone(),
+        registered_through: 0,
+        evidence_sha256,
+        origin: f.market.origin.clone(),
+        account: None,
+        basis: f.market.basis,
+        horizon_ns: f.market.horizon_ns,
+        max_age_ns: 60_000_000_000,
+        drift: "1/20".into(),
+        risk_rank: 0,
+    };
+    let design_path = f.path.join("design.json");
+    fs::write(&design_path, serde_json::to_vec(&design).map_err(reason)?).map_err(reason)?;
+
+    // Positive control: strictly prospective cross-tape Issue (wall_ns > max_maturity_wall_ns)
+    // is accepted, activates a live Bound, and leaves Snapshot::trained_through = None so
+    // live-tape dispute cuts <= model.trained_through never cross-invalidate the foreign tape cut.
+    let mut reader = Reader::open(&f.path, f.path.join("forecast"), Some(&design_path))?;
+    let mut w = f.writer();
+    let mut subj = f.market.clone();
+    subj.action_id = action(10);
+    let future_issue = Publication::Issue(Issue {
+        monotonic_ns: 10,
+        wall_ns: Some(max_maturity_wall_ns + 1),
+        evidence: 2,
+        chain: f.chain,
+        model: cross_model.clone(),
+        orders: vec![subj],
+        cells: CELLS.map(|b| (vec![b], "1/4".into())).into(),
+        lineage: vec![vec![f.chain]],
+        missing_sources: vec![0],
+        epistemic: None,
+    });
+    append(&mut w, &future_issue)?;
+    let snap = reader.poll(3)?;
+    assert_eq!(snap.citation.unwrap().questions, 1);
+    // At trials == 0, anytime-valid Calibration starts wide (radius == 1, empty active bounds)
+    // and narrows automatically only as prospective live outcomes arrive.
+    assert_eq!(snap.active.len(), 0);
+    assert_eq!(snap.trained_through, None);
+
+    // Adversarial control 1: cross-tape Issue at wall_ns <= max_maturity_wall_ns is refused.
+    let mut subj_past = f.market.clone();
+    subj_past.action_id = action(11);
+    let past_issue = Publication::Issue(Issue {
+        monotonic_ns: 11,
+        wall_ns: Some(max_maturity_wall_ns),
+        evidence: 4,
+        chain: f.chain,
+        model: cross_model.clone(),
+        orders: vec![subj_past],
+        cells: CELLS.map(|b| (vec![b], "1/4".into())).into(),
+        lineage: vec![vec![f.chain]],
+        missing_sources: vec![0],
+        epistemic: None,
+    });
+    append(&mut w, &past_issue)?;
+    assert!(reader.poll(5).is_err());
+
+    // Adversarial control 2: cross-tape Issue without wall_ns is refused.
+    let f2 = Fixture::new();
+    let mut r2 = f2.open();
+    let mut w2 = f2.writer();
+    let mut subj_none = f2.market.clone();
+    subj_none.action_id = action(12);
+    let missing_wall = Publication::Issue(Issue {
+        monotonic_ns: 12,
+        wall_ns: None,
+        evidence: 2,
+        chain: f2.chain,
+        model: cross_model,
+        orders: vec![subj_none],
+        cells: CELLS.map(|b| (vec![b], "1/4".into())).into(),
+        lineage: vec![vec![f2.chain]],
+        missing_sources: vec![0],
+        epistemic: None,
+    });
+    append(&mut w2, &missing_wall)?;
+    assert!(r2.poll(3).is_err());
+    Ok(())
+}

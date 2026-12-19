@@ -215,7 +215,14 @@ impl Ledger {
                     if self.invalid_models.contains(&issue.model.weights_sha256) {
                         return Err("reissued a withdrawn joint model".into());
                     }
-                    if issue.model.tape != self.tape || issue.chain == [0; 32] {
+                    let same_tape = issue.model.tape == self.tape;
+                    let cross_tape_causal = !same_tape
+                        && issue
+                            .model
+                            .max_maturity_wall_ns
+                            .zip(issue.wall_ns)
+                            .is_some_and(|(max_wall, wall)| wall > max_wall);
+                    if (!same_tape && !cross_tape_causal) || issue.chain == [0; 32] {
                         return Err("joint read belongs to another recording".into());
                     }
                     let design = self.design.as_ref().map(|d| &d.1);
@@ -419,6 +426,7 @@ impl Ledger {
             trained_through: self
                 .design
                 .as_ref()
+                .filter(|(_, plan)| plan.model.tape == self.tape)
                 .map(|(_, plan)| plan.model.trained_through),
         }
     }

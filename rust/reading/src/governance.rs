@@ -3,16 +3,48 @@
 //! detached hidden states or task vocabulary on this path.
 pub mod supervision;
 
-use crate::encoder::{Deberta, Encoder, HIDDEN, MAX_LEN};
+use crate::encoder::{Deberta, Encoder, PreparedDeberta, HIDDEN, MAX_LEN};
 use burn::module::Module;
 use burn::prelude::*;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-// classified(measured_machine): power-of-2 padding buckets up to checkpoint MAX_LEN=4096 prevent repeated CubeCL shape compilation on L4
+// classified(measured_machine): power-of-2 padding buckets up to checkpoint MAX_LEN=4096 prevent repeated CubeCL shape compilation on GPU
 const BUCKETS: [usize; 7] = [64, 128, 256, 512, 1024, 2048, MAX_LEN];
+// classified(measured_machine): 16-token CPU Flex alignment avoids 2x-4x GPU power-of-2 padding waste on CPU with zero JIT overhead
+const CPU_BUCKET_STEP: usize = 16;
 // classified(measured_machine): 4096-token micro-batch budget keeps 12-layer DeBERTa activation VRAM inside 24 GiB L4
 const BATCH_TOKEN_BUDGET: usize = 4096;
+
+#[inline]
+fn is_cpu_flex(device: &Device) -> bool {
+    *device == Device::flex() || *device == Device::flex().autodiff()
+}
+
+/// Bucket length for `len` given target `device` and batch size: exact length for single CPU
+/// passages (zero padding tokens), tight 16-token alignment for CPU batches, and power-of-2
+/// buckets on GPU to avoid CubeCL JIT recompilation.
+#[inline]
+fn bucket_for(len: usize, single_window: bool, cpu_flex: bool) -> Result<usize, String> {
+    if len == 0 || len > MAX_LEN {
+        return Err("a window past the checkpoint's MAX_LEN".into());
+    }
+    if cpu_flex {
+        if single_window {
+            return Ok(len);
+        }
+        let aligned = match len.div_ceil(CPU_BUCKET_STEP).checked_mul(CPU_BUCKET_STEP) {
+            Some(v) => v.min(MAX_LEN),
+            None => MAX_LEN,
+        };
+        return Ok(aligned);
+    }
+    BUCKETS
+        .iter()
+        .copied()
+        .find(|&cap| len <= cap)
+        .ok_or_else(|| "a window past the checkpoint's MAX_LEN".into())
+}
 
 /// One padded batch of encoded windows: `states` is `[rows, padded length, HIDDEN]`, and row `i`
 /// is the window `rows[i].0` of those asked for, whose first `rows[i].1` positions are its tokens.
@@ -24,6 +56,56 @@ pub struct Padded {
 #[derive(Module, Debug)]
 pub struct Reader {
     encoder: Deberta,
+}
+
+/// Pre-packed frozen-weight reader built once via [`Reader::prepare_inference`].
+/// Runs strictly on the non-autodiff device with fused QKV projections, pre-projected/scaled
+/// relative position maps, and exact CPU sequence lengths (no GPU power-of-2 padding on Flex).
+#[derive(Clone, Debug)]
+pub struct PreparedReader {
+    encoder: PreparedDeberta,
+}
+
+impl PreparedReader {
+    pub fn states_padded(&self, windows: &[&[u32]]) -> Result<Vec<Padded>, String> {
+        let cpu_flex = is_cpu_flex(&self.encoder.device());
+        let single = windows.len() == 1;
+        let mut by_bucket: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (window, ids) in windows.iter().enumerate() {
+            if ids.is_empty() {
+                return Err("empty token sequence".into());
+            }
+            let bucket = bucket_for(ids.len(), single, cpu_flex)?;
+            by_bucket.entry(bucket).or_default().push(window);
+        }
+        let mut batches = Vec::new();
+        for (bucket_len, items) in by_bucket {
+            let max_rows = (BATCH_TOKEN_BUDGET / bucket_len).max(1);
+            for sub in items.chunks(max_rows) {
+                let slices: Vec<&[u32]> = sub.iter().map(|&window| windows[window]).collect();
+                let actual_pad = if cpu_flex {
+                    match slices.iter().map(|s| s.len()).max() {
+                        Some(m) => m,
+                        None => bucket_len,
+                    }
+                } else {
+                    bucket_len
+                };
+                let states = self
+                    .encoder
+                    .batch_states_padded(&slices, actual_pad)
+                    .map_err(|e| e.to_string())?;
+                batches.push(Padded {
+                    states,
+                    rows: sub
+                        .iter()
+                        .map(|&window| (window, windows[window].len()))
+                        .collect(),
+                });
+            }
+        }
+        Ok(batches)
+    }
 }
 
 /// A float precision a reader can read at.
@@ -73,6 +155,14 @@ const WHITEN_VAR_EPS: f64 = 1e-4;
 const WHITEN_MAX_INV_STD: f64 = 10.0;
 
 impl Reader {
+    /// Build a frozen-weight [`PreparedReader`] with fused QKV projections and pre-projected
+    /// relative-position tables on the non-autodiff device (zero autodiff tape overhead).
+    pub fn prepare_inference(&self) -> Result<PreparedReader, String> {
+        Ok(PreparedReader {
+            encoder: PreparedDeberta::from_deberta(&self.encoder)?,
+        })
+    }
+
     /// Floating-point precision of this reader's weights (`F32`, `F16`, `BF16`, `Flex32`, `F64`).
     pub fn dtype(&self) -> Result<FloatDType, String> {
         self.encoder.dtype()
@@ -196,16 +286,14 @@ impl Reader {
     /// alone. A batch names the windows its rows are and how many tokens each has; the rows past a
     /// window's length are padding.
     pub fn states_padded(&self, windows: &[&[u32]]) -> Result<Vec<Padded>, String> {
+        let cpu_flex = is_cpu_flex(&self.encoder.device());
+        let single = windows.len() == 1;
         let mut by_bucket: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (window, ids) in windows.iter().enumerate() {
             if ids.is_empty() {
                 return Err("empty token sequence".into());
             }
-            let bucket = BUCKETS
-                .iter()
-                .copied()
-                .find(|&cap| ids.len() <= cap)
-                .ok_or("a window past the checkpoint's MAX_LEN")?;
+            let bucket = bucket_for(ids.len(), single, cpu_flex)?;
             by_bucket.entry(bucket).or_default().push(window);
         }
         let mut batches = Vec::new();
@@ -213,9 +301,17 @@ impl Reader {
             let max_rows = (BATCH_TOKEN_BUDGET / bucket_len).max(1);
             for sub in items.chunks(max_rows) {
                 let slices: Vec<&[u32]> = sub.iter().map(|&window| windows[window]).collect();
+                let actual_pad = if cpu_flex {
+                    match slices.iter().map(|s| s.len()).max() {
+                        Some(m) => m,
+                        None => bucket_len,
+                    }
+                } else {
+                    bucket_len
+                };
                 let states = self
                     .encoder
-                    .batch_states_padded(&slices, bucket_len)
+                    .batch_states_padded(&slices, actual_pad)
                     .map_err(|e| e.to_string())?;
                 batches.push(Padded {
                     states,

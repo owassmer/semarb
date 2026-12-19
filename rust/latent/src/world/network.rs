@@ -23,7 +23,7 @@ use burn::{
 use exact::num::Mag;
 use reading::{
     encoder::{HIDDEN, MAX_LEN},
-    governance::{precision_digest, Reader},
+    governance::{precision_digest, PreparedReader, Reader},
     semantic::model::SemanticHeads,
 };
 use sha2::{Digest as _, Sha256};
@@ -542,11 +542,100 @@ fn whiten_l2_host(vec: &[f32; HIDDEN], mean: &[f32], inv_std: &[f32]) -> [f32; H
     out
 }
 
-/// What codes a subject's statements: precision-bound reader, pooling head, associative reading
-/// cache (`PooledReading`), in-checkpoint whitening moments, and orthonormal-initialized code map.
+/// Compute exact associative `(max_logit: [U, 1], sum_exp: [U, 1], weighted_sum: [U, HIDDEN])`
+/// sufficient statistics for each unique non-empty token sequence in `unique_tokens` using a
+/// pre-packed frozen-weight `PreparedReader` (zero autodiff tape, fused QKV, pre-projected
+/// relative positions, and unpadded CPU lengths).
+fn pool_unique_triples_prepared(
+    reader: &PreparedReader,
+    pool: &Linear,
+    unique_tokens: &[&[u32]],
+    device: &Device,
+) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>), String> {
+    let mut windows = Vec::<&[u32]>::new();
+    let mut of_text = Vec::with_capacity(unique_tokens.len());
+    for tokens in unique_tokens {
+        let first = windows.len();
+        windows.extend(tokens.chunks(MAX_LEN));
+        of_text.push(first..windows.len());
+    }
+    let mut place = vec![None; windows.len()];
+    let (mut maxima, mut sums, mut weighted) = (Vec::new(), Vec::new(), Vec::new());
+    let mut made = 0;
+    for batch in reader.states_padded(&windows)? {
+        let states = if batch.states.dtype() != burn::tensor::DType::F32 {
+            batch.states.cast(reading::governance::FloatDType::F32)
+        } else {
+            batch.states
+        };
+        let [rows, padded, _] = states.dims();
+        let mut unread = vec![0f32; rows * padded];
+        for (row, (window, len)) in batch.rows.iter().enumerate() {
+            unread[row * padded + len..(row + 1) * padded].fill(f32::NEG_INFINITY);
+            place[*window] = Some(made + row);
+        }
+        made += rows;
+        let on = states.device();
+        let unread = Tensor::<3>::from_data(TensorData::new(unread, [rows, padded, 1]), &on);
+        let logits = pool.forward(states.clone()) + unread;
+        let largest = logits.clone().max_dim(1);
+        let weights = (logits - largest.clone()).exp();
+        maxima.push(largest.reshape([rows, 1]));
+        sums.push(weights.clone().sum_dim(1).reshape([rows, 1]));
+        weighted.push((weights * states).sum_dim(1).reshape([rows, HIDDEN]));
+    }
+    let (maxima, sums, weighted) = (
+        Tensor::cat(maxima, 0),
+        Tensor::cat(sums, 0),
+        Tensor::cat(weighted, 0),
+    );
+    let select = |t: &Tensor<2>, at: Vec<i64>| {
+        let len = at.len();
+        t.clone().select(
+            0,
+            Tensor::<1, Int>::from_data(TensorData::new(at, [len]), device),
+        )
+    };
+    let mut text_max = Vec::with_capacity(of_text.len());
+    let mut text_sum = Vec::with_capacity(of_text.len());
+    let mut text_ws = Vec::with_capacity(of_text.len());
+    for range in &of_text {
+        let at: Vec<i64> = range
+            .clone()
+            .map(|w| {
+                place[w]
+                    .map(index_of)
+                    .ok_or_else(|| "a window that was not read".to_owned())
+            })
+            .collect::<Result<_, _>>()?;
+        if at.len() == 1 {
+            text_max.push(select(&maxima, at.clone()));
+            text_sum.push(select(&sums, at.clone()));
+            text_ws.push(select(&weighted, at));
+            continue;
+        }
+        let m = select(&maxima, at.clone());
+        let top = m.clone().max_dim(0);
+        let scale = (m - top.clone()).exp();
+        let z = (select(&sums, at.clone()) * scale.clone()).sum_dim(0);
+        let v = (select(&weighted, at) * scale).sum_dim(0);
+        text_max.push(top);
+        text_sum.push(z);
+        text_ws.push(v);
+    }
+    Ok((
+        Tensor::cat(text_max, 0),
+        Tensor::cat(text_sum, 0),
+        Tensor::cat(text_ws, 0),
+    ))
+}
+
+/// What codes a subject's statements: pre-packed non-autodiff precision-bound reader, pooling
+/// head, associative reading cache (`PooledReading`), in-checkpoint whitening moments, and
+/// orthonormal-initialized code map.
 #[derive(Clone)]
 pub struct Coder {
-    reader: Reader,
+    reader: PreparedReader,
     pool: Linear,
     device: Device,
     held: Arc<std::sync::Mutex<Held>>,
@@ -585,7 +674,7 @@ impl Coder {
     fn read_triples(&self, texts: &[&Text]) -> Result<Vec<PooledReading>, String> {
         let token_slices: Vec<&[u32]> = texts.iter().map(|t| t.tokens.as_slice()).collect();
         let (max_t, sum_t, ws_t) =
-            pool_unique_triples(&self.reader, &self.pool, &token_slices, &self.device, None)?;
+            pool_unique_triples_prepared(&self.reader, &self.pool, &token_slices, &self.device)?;
         let max_v = floats(max_t)?;
         let sum_v = floats(sum_t)?;
         let ws_v = floats(ws_t)?;
@@ -1501,10 +1590,12 @@ impl World {
         {
             return Err("whitening or code map of the wrong shape".into());
         }
+        let pool = self.pool.valid();
+        let device = pool.weight.val().device();
         Ok(Coder {
-            reader: self.reader.clone(),
-            pool: self.pool.clone(),
-            device: self.device(),
+            reader: self.reader.prepare_inference()?,
+            pool,
+            device,
             held: Arc::default(),
             kept,
             reading_mean: Arc::new(reading_mean),

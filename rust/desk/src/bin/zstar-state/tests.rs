@@ -994,12 +994,24 @@ fn follow_options_and_bus_gap_resync_parity() -> Result<(), Box<dyn std::error::
             "out.json",
             "--until",
             "42",
+            "--readings",
+            "readings_dir",
+            "--blobs",
+            "blobs_dir",
+            "--scalars",
+            "false",
+            "--live-only",
+            "true",
         ]
         .map(String::from)
         .into_iter(),
     )?;
     assert_eq!(parsed.until, Some(42));
     assert_eq!(parsed.device, "flex");
+    assert_eq!(parsed.readings, Some(PathBuf::from("readings_dir")));
+    assert_eq!(parsed.blobs, Some(PathBuf::from("blobs_dir")));
+    assert!(!parsed.scalars);
+    assert!(parsed.live_only);
     assert!(follow::FollowOptions::parse(
         ["--ring", "bus.ring", "--prior", "p"]
             .map(String::from)
@@ -1225,6 +1237,10 @@ fn follow_live_bus_matches_offline_serve() -> Result<(), Box<dyn std::error::Err
             prior: None,
             until: Some(offset + 3),
             horizons: vec![1_000_000_000],
+            readings: None,
+            blobs: None,
+            scalars: true,
+            live_only: false,
         })?;
     }
     let follow_bytes = fs::read(root.join("follow.reads"))?;

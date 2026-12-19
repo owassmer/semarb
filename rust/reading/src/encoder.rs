@@ -57,6 +57,9 @@ const MAX_RELATIVE: i32 = 512;
 pub const MAX_LEN: usize = 4096;
 /// Layer norm's epsilon (`layer_norm_eps`).
 const EPS: f32 = 1e-7;
+// classified(wire_fact): transformer self-attention fuses query, key, and value projections (3 * HIDDEN)
+const QKV_PROJECTIONS: usize = 3;
+
 /// The scale of every attention score: √(64 · 3), the head's width times one term for content
 /// and one for each kind of position attention, computed in `f32` as the reference does.
 fn scale() -> f32 {
@@ -192,51 +195,74 @@ fn relative_indices(n: usize) -> Result<(Vec<i64>, Vec<i64>), EncoderError> {
     Ok((c2p, p2c))
 }
 
-/// The gather tables flattened over each row of a `[n, 512]` product of contents and position
-/// projections: at `i · n + j`, the place `i · 512 + table[i, j]` of the pair's bucket. One
-/// selection over a `[n · 512]` row then reads every pair's entry, for every batch row and head
-/// at once, where a gather needs its indices repeated to the whole `[b, heads, n, n]`.
-fn flat_relative_indices(n: usize) -> Result<(Vec<i64>, Vec<i64>), EncoderError> {
+/// Inclusive start row and row count `(lo, width)` of the `RELATIVE_ROWS = 512` relative-position
+/// table actually reachable by a sequence of length `n`. For short passages (`n = 32..64`),
+/// `width` is `63..127` instead of `512` — eliminating 75%–90% of `c2p`/`p2c` GEMM and gather work
+/// with bit-identical output and gradients.
+fn active_relative_span(n: usize) -> Result<(usize, usize), EncoderError> {
+    let length = i32::try_from(n).map_err(|_| EncoderError::Length { length: n })?;
+    let max_b = if length > 1 {
+        bucket(length - 1)?
+    } else {
+        0
+    };
+    let rows = i32::try_from(RELATIVE_ROWS).map_err(|_| EncoderError::Length { length: n })?;
+    let lo_i = (SPAN - max_b).max(0);
+    let hi_i = (SPAN + max_b).min(rows - 1);
+    let lo = usize::try_from(lo_i).map_err(|_| EncoderError::Length { length: n })?;
+    let hi = usize::try_from(hi_i).map_err(|_| EncoderError::Length { length: n })?;
+    Ok((lo, hi - lo + 1))
+}
+
+/// The gather tables flattened over each row of a `[n, width]` windowed product of contents and
+/// active position projections (`[lo..lo + width]`): at `i · n + j`, the place
+/// `i · width + (table[i, j] - lo)` of the pair's bucket. One selection over a `[n · width]` row
+/// reads every pair's entry for every batch row and head at once.
+fn flat_relative_indices(n: usize) -> Result<(usize, usize, Vec<i64>, Vec<i64>), EncoderError> {
+    let (lo, width) = active_relative_span(n)?;
     let (c2p, p2c) = relative_indices(n)?;
-    let rows = i64::try_from(RELATIVE_ROWS).map_err(|_| EncoderError::Length { length: n })?;
+    let lo_i64 = i64::try_from(lo).map_err(|_| EncoderError::Length { length: n })?;
+    let width_i64 = i64::try_from(width).map_err(|_| EncoderError::Length { length: n })?;
     let flat = |mut table: Vec<i64>| -> Result<Vec<i64>, EncoderError> {
         for i in 0..n {
             let base = i64::try_from(i)
                 .map_err(|_| EncoderError::Length { length: n })?
-                .checked_mul(rows)
+                .checked_mul(width_i64)
                 .ok_or(EncoderError::Length { length: n })?;
             for at in &mut table[i * n..(i + 1) * n] {
-                *at += base;
+                *at = (*at - lo_i64) + base;
             }
         }
         Ok(table)
     };
-    Ok((flat(c2p)?, flat(p2c)?))
+    Ok((lo, width, flat(c2p)?, flat(p2c)?))
 }
 
-/// The flat tables on each device a forward ran on, by sequence length: built and uploaded once,
-/// then read by every forward at that length on that device.
-type DeviceTables = Vec<(Device, usize, Tensor<1, Int>, Tensor<1, Int>)>;
+/// The windowed flat tables on each device a forward ran on, by sequence length: built and
+/// uploaded once, then read by every forward at that length on that device.
+type DeviceTables = Vec<(Device, usize, usize, usize, Tensor<1, Int>, Tensor<1, Int>)>;
 
 fn device_relative_indices(
     device: &Device,
     n: usize,
-) -> Result<(Tensor<1, Int>, Tensor<1, Int>), EncoderError> {
+) -> Result<(usize, usize, Tensor<1, Int>, Tensor<1, Int>), EncoderError> {
     static CACHE: OnceLock<Mutex<DeviceTables>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
     let mut guard = match cache.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if let Some((_, _, c2p, p2c)) = guard.iter().find(|(d, m, _, _)| d == device && *m == n) {
-        return Ok((c2p.clone(), p2c.clone()));
+    if let Some((_, _, lo, width, c2p, p2c)) =
+        guard.iter().find(|(d, m, _, _, _, _)| d == device && *m == n)
+    {
+        return Ok((*lo, *width, c2p.clone(), p2c.clone()));
     }
-    let (c2p, p2c) = flat_relative_indices(n)?;
+    let (lo, width, c2p, p2c) = flat_relative_indices(n)?;
     let pairs = n.checked_mul(n).ok_or(EncoderError::Length { length: n })?;
     let on = |table: Vec<i64>| Tensor::<1, Int>::from_data(TensorData::new(table, [pairs]), device);
     let tables = (on(c2p), on(p2c));
-    guard.push((device.clone(), n, tables.0.clone(), tables.1.clone()));
-    Ok(tables)
+    guard.push((device.clone(), n, lo, width, tables.0.clone(), tables.1.clone()));
+    Ok((lo, width, tables.0, tables.1))
 }
 
 /// The relative term of every pair from a `[b, h, n, 512]` product of contents and position
@@ -389,9 +415,10 @@ impl Layer {
         let q = heads(self.query.forward3(h.clone()));
         let k = heads(self.key.forward3(h.clone()));
         let v = heads(self.value.forward3(h.clone()));
-        // The position queries and keys, through the content's own maps (`share_att_key`):
-        // `[1, 12, 512, 64]`, which every batch row's product reads by broadcast.
-        let positions = context.relative.clone().reshape([1, RELATIVE_ROWS, HIDDEN]);
+        // The active position queries and keys, through the content's own maps (`share_att_key`):
+        // `[1, 12, rel_width, 64]`, sliced strictly to the reachable bucket span for length `n`.
+        let rel_width = context.relative.dims()[0];
+        let positions = context.relative.clone().reshape([1, rel_width, HIDDEN]);
         let position_q = heads(self.query.forward3(positions.clone()));
         let position_k = heads(self.key.forward3(positions));
         let attended = if context.chunk_heads == HEADS {
@@ -443,6 +470,260 @@ impl Layer {
         let inner = gelu(self.intermediate.forward3(attention.clone()));
         self.output_norm
             .forward(self.output.forward3(inner).add(attention))
+    }
+}
+
+/// Pre-packed frozen-weight DeBERTa layer for low-latency CPU/GPU inference:
+/// - Fuses `query`/`key`/`value` into one `[HIDDEN, 3 * HIDDEN]` GEMM (`3×` fewer activation reads
+///   and wider `N = 2304` for multi-core SIMD saturation).
+/// - Pre-projects and pre-scales all `RELATIVE_ROWS = 512` position queries and keys ONCE
+///   (`[1, HEADS, HEAD, RELATIVE_ROWS]`), eliminating `14.5 GFLOPs` of redundant position matmuls
+///   on every inference call.
+#[derive(Clone, Debug)]
+struct PreparedLayer {
+    qkv_weight: Tensor<2>,
+    qkv_bias: Tensor<1>,
+    pos_q_t: Tensor<4>,
+    pos_k_t: Tensor<4>,
+    attention_output: Linear,
+    attention_norm: Norm,
+    intermediate: Linear,
+    output: Linear,
+    output_norm: Norm,
+}
+
+struct PreparedContext {
+    rel_lo: usize,
+    rel_width: usize,
+    c2p: Tensor<1, Int>,
+    p2c: Tensor<1, Int>,
+    chunk_heads: usize,
+    attention_bias: Option<Tensor<4>>,
+}
+
+impl PreparedLayer {
+    fn from_layer(layer: &Layer, relative_3d: &Tensor<3>, scale_val: f32) -> Self {
+        let qkv_weight = Tensor::cat(
+            vec![
+                layer.query.weight.val(),
+                layer.key.weight.val(),
+                layer.value.weight.val(),
+            ],
+            1,
+        );
+        let qkv_bias = Tensor::cat(
+            vec![
+                layer.query.bias.val(),
+                layer.key.bias.val(),
+                layer.value.bias.val(),
+            ],
+            0,
+        );
+        let pos_q_t = heads(layer.query.forward3(relative_3d.clone()))
+            .swap_dims(2, 3)
+            .div_scalar(scale_val);
+        let pos_k_t = heads(layer.key.forward3(relative_3d.clone()))
+            .swap_dims(2, 3)
+            .div_scalar(scale_val);
+        Self {
+            qkv_weight,
+            qkv_bias,
+            pos_q_t,
+            pos_k_t,
+            attention_output: layer.attention_output.clone(),
+            attention_norm: layer.attention_norm.clone(),
+            intermediate: layer.intermediate.clone(),
+            output: layer.output.clone(),
+            output_norm: layer.output_norm.clone(),
+        }
+    }
+
+    fn forward(&self, h: Tensor<3>, ctx: &PreparedContext) -> Tensor<3> {
+        let [b, n, _] = h.dims();
+        let scale_val = scale();
+        let qkv = h
+            .clone()
+            .reshape([b * n, HIDDEN])
+            .matmul(self.qkv_weight.clone())
+            .add(self.qkv_bias.clone().unsqueeze::<2>())
+            .reshape([b, n, QKV_PROJECTIONS * HIDDEN]);
+        let q = heads(qkv.clone().narrow(2, 0, HIDDEN));
+        let k = heads(qkv.clone().narrow(2, HIDDEN, HIDDEN));
+        let v = heads(qkv.narrow(2, 2 * HIDDEN, HIDDEN));
+        let pq_t = self.pos_q_t.clone().narrow(3, ctx.rel_lo, ctx.rel_width);
+        let pk_t = self.pos_k_t.clone().narrow(3, ctx.rel_lo, ctx.rel_width);
+        let attended = if ctx.chunk_heads == HEADS {
+            let scores = q
+                .clone()
+                .matmul(k.clone().swap_dims(2, 3).div_scalar(scale_val));
+            let c2p = relative_term(q.matmul(pk_t), &ctx.c2p);
+            let p2c = relative_term(k.matmul(pq_t), &ctx.p2c).swap_dims(2, 3);
+            let mut logits = scores.add(c2p).add(p2c);
+            if let Some(bias) = &ctx.attention_bias {
+                logits = logits.add(bias.clone());
+            }
+            softmax(logits, 3).matmul(v)
+        } else {
+            let chunk = ctx.chunk_heads;
+            let mut parts = Vec::with_capacity(HEADS / chunk);
+            let mut start = 0;
+            while start < HEADS {
+                let qh = q.clone().narrow(1, start, chunk);
+                let kh = k.clone().narrow(1, start, chunk);
+                let scores = qh
+                    .clone()
+                    .matmul(kh.clone().swap_dims(2, 3).div_scalar(scale_val));
+                let c2p = relative_term(
+                    qh.matmul(pk_t.clone().narrow(1, start, chunk)),
+                    &ctx.c2p,
+                );
+                let p2c = relative_term(
+                    kh.matmul(pq_t.clone().narrow(1, start, chunk)),
+                    &ctx.p2c,
+                )
+                .swap_dims(2, 3);
+                let mut logits = scores.add(c2p).add(p2c);
+                if let Some(bias) = &ctx.attention_bias {
+                    logits = logits.add(bias.clone());
+                }
+                parts.push(softmax(logits, 3).matmul(v.clone().narrow(1, start, chunk)));
+                start += chunk;
+            }
+            Tensor::cat(parts, 1)
+        };
+        let attended = attended.swap_dims(1, 2).reshape([b, n, HIDDEN]);
+        let attention = self
+            .attention_norm
+            .forward(self.attention_output.forward3(attended).add(h));
+        let inner = gelu(self.intermediate.forward3(attention.clone()));
+        self.output_norm
+            .forward(self.output.forward3(inner).add(attention))
+    }
+}
+
+/// Frozen-weight inference plan built once from a `valid()` `Deberta` module.
+/// Never carries autodiff state and never modifies serialized `ModuleRecord` fields.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedDeberta {
+    word_embeddings: Tensor<2>,
+    embedding_norm: Norm,
+    layers: Vec<PreparedLayer>,
+    dtype: burn::tensor::FloatDType,
+    device: Device,
+}
+
+impl PreparedDeberta {
+    pub(crate) fn from_deberta(model: &Deberta) -> Result<Self, String> {
+        let valid = model.valid();
+        let dtype = valid.dtype()?;
+        let word_embeddings = valid.word_embeddings.val();
+        let device = word_embeddings.device();
+        let relative = valid
+            .relative_norm
+            .forward(valid.relative_embeddings.val())
+            .reshape([1, RELATIVE_ROWS, HIDDEN]);
+        let scale_val = scale();
+        let layers = valid
+            .layers
+            .iter()
+            .map(|layer| PreparedLayer::from_layer(layer, &relative, scale_val))
+            .collect();
+        Ok(Self {
+            word_embeddings,
+            embedding_norm: valid.embedding_norm,
+            layers,
+            dtype,
+            device,
+        })
+    }
+
+    pub(crate) fn device(&self) -> Device {
+        self.device.clone()
+    }
+
+    pub(crate) fn batch_states_padded(
+        &self,
+        sequences: &[&[u32]],
+        padded_len: usize,
+    ) -> Result<Tensor<3>, EncoderError> {
+        if padded_len == 0 || padded_len > MAX_LEN {
+            return Err(EncoderError::Length { length: padded_len });
+        }
+        let b = sequences.len();
+        if b == 0 {
+            return Err(EncoderError::Length { length: 0 });
+        }
+        let vocabulary = self.word_embeddings.dims()[0];
+        let mut ids = Vec::with_capacity(b * padded_len);
+        let mut has_padding = false;
+        for sequence in sequences {
+            if sequence.is_empty() || sequence.len() > padded_len {
+                return Err(EncoderError::Length {
+                    length: sequence.len(),
+                });
+            }
+            if sequence.len() < padded_len {
+                has_padding = true;
+            }
+            for &id in *sequence {
+                if !matches!(usize::try_from(id), Ok(at) if at < vocabulary) {
+                    return Err(EncoderError::Token { id, vocabulary });
+                }
+                ids.push(i64::from(id));
+            }
+            ids.resize(ids.len() + (padded_len - sequence.len()), 0);
+        }
+        let ids: Tensor<1, Int> =
+            Tensor::from_data(TensorData::new(ids, [b * padded_len]), &self.device);
+        let embedded = self
+            .word_embeddings
+            .clone()
+            .select(0, ids)
+            .reshape([b, padded_len, HIDDEN]);
+        let mut h = self.embedding_norm.forward(embedded);
+        let attention_bias = if has_padding {
+            let pad_bias = if self.dtype == burn::tensor::FloatDType::F16 {
+                PAD_ATTENTION_BIAS_F16
+            } else {
+                PAD_ATTENTION_BIAS
+            };
+            let mut token_mask = Vec::with_capacity(b * padded_len);
+            let mut bias = Vec::with_capacity(b * padded_len);
+            for sequence in sequences {
+                let real = sequence.len();
+                token_mask.resize(token_mask.len() + real, 1.0f32);
+                token_mask.resize(token_mask.len() + (padded_len - real), 0.0f32);
+                bias.resize(bias.len() + real, 0.0f32);
+                bias.resize(bias.len() + (padded_len - real), pad_bias);
+            }
+            let mask =
+                Tensor::<3>::from_data(TensorData::new(token_mask, [b, padded_len, 1]), &self.device)
+                    .cast(self.dtype);
+            h = h.mul(mask);
+            Some(
+                Tensor::<4>::from_data(
+                    TensorData::new(bias, [b, 1, 1, padded_len]),
+                    &self.device,
+                )
+                .cast(self.dtype),
+            )
+        } else {
+            None
+        };
+        let (rel_lo, rel_width, c2p, p2c) = device_relative_indices(&self.device, padded_len)?;
+        let chunk_heads = head_chunk_size(b, padded_len);
+        let ctx = PreparedContext {
+            rel_lo,
+            rel_width,
+            c2p,
+            p2c,
+            chunk_heads,
+            attention_bias,
+        };
+        for layer in &self.layers {
+            h = layer.forward(h, &ctx);
+        }
+        Ok(h)
     }
 }
 
@@ -775,6 +1056,11 @@ impl Encoder {
 }
 
 impl Deberta {
+    /// Device holding the encoder's parameters.
+    pub(crate) fn device(&self) -> Device {
+        self.word_embeddings.val().device()
+    }
+
     /// Vocabulary size from the loaded embedding matrix.
     pub(crate) fn vocabulary(&self) -> usize {
         self.word_embeddings.val().dims()[0]
@@ -900,10 +1186,14 @@ impl Deberta {
         } else {
             None
         };
-        let (c2p, p2c) = device_relative_indices(&device, padded_len)?;
+        let (rel_lo, rel_width, c2p, p2c) = device_relative_indices(&device, padded_len)?;
         let chunk_heads = head_chunk_size(b, padded_len);
+        let relative = self
+            .relative_norm
+            .forward(self.relative_embeddings.val())
+            .narrow(0, rel_lo, rel_width);
         let context = Context {
-            relative: self.relative_norm.forward(self.relative_embeddings.val()),
+            relative,
             c2p,
             p2c,
             chunk_heads,
@@ -1183,7 +1473,11 @@ mod tests {
         let model = &encoder.model;
         // classified(measured_machine): all heads over three rows of 512, then one row of 1,024 in the
         // three-head chunks the encoder reads 4,096 tokens in
-        for (b, n, chunk) in [(3usize, 512usize, head_chunk_size(3, 512)), (1, 1024, 3)] {
+        for (b, n, chunk) in [
+            (2usize, 64usize, head_chunk_size(2, 64)),
+            (3usize, 512usize, head_chunk_size(3, 512)),
+            (1, 1024, 3),
+        ] {
             if tokens.len() < b * n {
                 return Err(format!("{} tokens of real text for {b} rows of {n}", tokens.len()));
             }
@@ -1195,7 +1489,7 @@ mod tests {
             }
             let ids = Tensor::<1, Int>::from_data(TensorData::new(ids, [b * n]), &device);
             let (c2p_table, p2c_table) = relative_indices(n).map_err(|e| format!("{e:?}"))?;
-            let (c2p_flat, p2c_flat) =
+            let (rel_lo, rel_width, c2p_flat, p2c_flat) =
                 device_relative_indices(&device, n).map_err(|e| format!("{e:?}"))?;
             let repeated = |table: &[i64]| -> Tensor<4, Int> {
                 Tensor::<2, Int>::from_data(TensorData::new(table.to_vec(), [n, n]), &device)
@@ -1215,7 +1509,13 @@ mod tests {
                 );
                 let layer = &model.layers[0];
                 let relative = model.relative_norm.forward(model.relative_embeddings.val());
-                let positions = relative.reshape([1, RELATIVE_ROWS, HIDDEN]);
+                let positions = if by_selection {
+                    relative
+                        .narrow(0, rel_lo, rel_width)
+                        .reshape([1, rel_width, HIDDEN])
+                } else {
+                    relative.reshape([1, RELATIVE_ROWS, HIDDEN])
+                };
                 let position_q = heads(layer.query.forward3(positions.clone()));
                 let position_k = heads(layer.key.forward3(positions));
                 let q = heads(layer.query.forward3(h.clone()));
@@ -1279,6 +1579,31 @@ mod tests {
             }
             eprintln!("b={b} n={n} heads a chunk {chunk}: forward equal, gradients equal to rounding");
         }
+        // Also verify PreparedDeberta (fused QKV + pre-projected/scaled pos_q_t/pos_k_t +
+        // windowed relative attention) matches full Deberta on real Kalshi rule text.
+        let prepared = super::PreparedDeberta::from_deberta(model)?;
+        let seq1 = &tokens[..43];
+        let seq2 = &tokens[43..107];
+        let raw_out = model
+            .valid()
+            .batch_states_padded(&[seq1, seq2], 64)
+            .map_err(|e| e.to_string())?
+            .try_into_vec_as::<f32>()
+            .map_err(|e| format!("{e:?}"))?;
+        let prep_out = prepared
+            .batch_states_padded(&[seq1, seq2], 64)
+            .map_err(|e| e.to_string())?
+            .try_into_vec_as::<f32>()
+            .map_err(|e| format!("{e:?}"))?;
+        let max_diff = raw_out
+            .iter()
+            .zip(&prep_out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "PreparedDeberta diverged from Deberta by {max_diff}"
+        );
         Ok(())
     }
 }

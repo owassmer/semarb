@@ -442,7 +442,9 @@ impl Memory {
         let part = self.partitions[stratum].part_mut(place.basis);
         let list = part.lists.get_mut(place.list).ok_or("a place in no list")?;
         for ((s, n), o) in list.sum.iter_mut().zip(new).zip(old) {
-            *s += f64::from(*n) - f64::from(*o);
+            if *n != *o {
+                *s += f64::from(*n) - f64::from(*o);
+            }
         }
         if place.basis == Basis::State {
             let target = nearest(new, &part.centroids, P)
