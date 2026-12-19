@@ -40,10 +40,12 @@ pub struct Design {
 impl Design {
     pub fn validate(&self, tape: Digest) -> Result<(), String> {
         let shift = number(&self.drift)?;
-        if self.model.tape != tape
+        let same_tape = self.model.tape == tape;
+        let cross_tape_causal = !same_tape && self.model.max_maturity_wall_ns.is_some();
+        if (!same_tape && !cross_tape_causal)
             || self.evidence_sha256 == [0; 32]
             || self.model.weights_sha256 == [0; 32]
-            || self.registered_through < self.model.trained_through
+            || (same_tape && self.registered_through < self.model.trained_through)
             || self.origin.is_empty()
             || self.account.as_ref().is_some_and(String::is_empty)
             || self.horizon_ns == 0
@@ -58,8 +60,15 @@ impl Design {
     }
 
     pub fn covers(&self, issue: &Issue, order: &Subject) -> bool {
+        let wall_causal = match (issue.wall_ns, self.model.max_maturity_wall_ns) {
+            (Some(w), Some(max_w)) => w > max_w,
+            (Some(_), None) | (None, Some(_)) | (None, None) => {
+                self.registered_through >= self.model.trained_through
+            }
+        };
         self.model == issue.model
             && issue.evidence > self.registered_through
+            && wall_causal
             && self.origin == order.origin
             && self.horizon_ns == order.horizon_ns
             && self.basis == order.basis
@@ -404,5 +413,101 @@ impl Calibration {
             self.labels.entry(settlement).or_default().push((id, k));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outcome::forecast::{Issue, Model};
+
+    fn sample_design(model_tape: Digest, trained_through: u64, registered_through: u64, max_wall: Option<u64>) -> Design {
+        Design {
+            model: Model {
+                tape: model_tape,
+                trained_through,
+                weights_sha256: [0x11; 32],
+                prior_sha256: None,
+                max_maturity_wall_ns: max_wall,
+            },
+            registered_through,
+            evidence_sha256: [0x22; 32],
+            origin: "polymarket-us".into(),
+            account: None,
+            basis: Basis::Displayed,
+            horizon_ns: 60_000_000_000,
+            max_age_ns: 10_000_000_000,
+            drift: "1/100".into(),
+            risk_rank: 0,
+        }
+    }
+
+    fn sample_subject() -> Subject {
+        Subject {
+            action_id: [0x33; 32],
+            origin: "polymarket-us".into(),
+            listing: (b"pmus".to_vec(), b"btc".to_vec()),
+            book: 10,
+            buy: true,
+            immediate: true,
+            post_only: false,
+            limit: "1/2".into(),
+            quantity: "1".into(),
+            arrival_ns: Some(5_000_000),
+            horizon_ns: 60_000_000_000,
+            basis: Basis::Displayed,
+            one_in: 1,
+            context: None,
+        }
+    }
+
+    #[test]
+    fn cross_tape_design_validation_and_wall_causality() {
+        let train_tape = [0xAA; 32];
+        let live_tape = [0xBB; 32];
+        let max_wall = 1_797_489_432_828_275_174u64;
+
+        // Cross-tape design WITH max_maturity_wall_ns validates even when live registered_through < train cut.
+        let cross_ok = sample_design(train_tape, 33_267_376, 0, Some(max_wall));
+        assert!(cross_ok.validate(live_tape).is_ok());
+
+        // Cross-tape design WITHOUT max_maturity_wall_ns must be refused.
+        let cross_no_wall = sample_design(train_tape, 33_267_376, 0, None);
+        assert!(cross_no_wall.validate(live_tape).is_err());
+
+        // Same-tape design still requires registered_through >= trained_through.
+        let same_bad = sample_design(train_tape, 100, 50, Some(max_wall));
+        assert!(same_bad.validate(train_tape).is_err());
+
+        let subj = sample_subject();
+        let make_issue = |wall_ns: Option<u64>| Issue {
+            monotonic_ns: 1_000,
+            wall_ns,
+            evidence: 10,
+            chain: [0x44; 32],
+            model: cross_ok.model.clone(),
+            orders: vec![subj.clone()],
+            cells: vec![
+                (vec![(true, true)], "1/4".into()),
+                (vec![(true, false)], "1/4".into()),
+                (vec![(false, true)], "1/4".into()),
+                (vec![(false, false)], "1/4".into()),
+            ],
+            lineage: vec![Vec::new()],
+            missing_sources: vec![0],
+            epistemic: None,
+        };
+        assert!(
+            cross_ok.covers(&make_issue(Some(max_wall + 1)), &subj),
+            "strictly future cross-tape issue must be covered"
+        );
+        assert!(
+            !cross_ok.covers(&make_issue(Some(max_wall)), &subj),
+            "overlapping cross-tape wall timestamp must be refused"
+        );
+        assert!(
+            !cross_ok.covers(&make_issue(None), &subj),
+            "cross-tape issue without wall timestamp must be refused"
+        );
     }
 }

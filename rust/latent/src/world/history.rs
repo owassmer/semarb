@@ -38,7 +38,7 @@ use reading::{
 };
 use sha2::{Digest as _, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 use view::{scoped_key, Event, Key, Stamp, Transition, View};
@@ -149,8 +149,8 @@ pub struct History {
     event_rate: f32,
     stamp: Option<Stamp>,
     next: u64,
-    /// Each tracked subject's row, by its key.
-    rows: BTreeMap<Vec<u8>, usize>,
+    /// Each tracked subject's row, by its key (`O(1)` lookup without per-tick tree traversal).
+    rows: HashMap<Vec<u8>, usize>,
     tracks: Vec<Track>,
     /// Observable desk intervention features (`Subject::Intervention`) kept isolated from public tracks.
     intervention_latest: BTreeMap<Vec<u8>, Features>,
@@ -656,6 +656,60 @@ impl History {
                 texts.push(self.inline(source, text.bytes(), processor)?);
             }
         }
+        // Structured-only agreements (spot/futures/options/perpetuals with no inline prose, e.g.
+        // Coinbase BTC-USD, Kraken, OKX, IBKR) synthesize canonical declarative text strictly from
+        // their declared Agreement identity and structured Params so they enter semantic recall
+        // right alongside prose-bearing contracts and Reported streams (zero closed venue lists).
+        if texts.is_empty() {
+            let reg = String::from_utf8_lossy(agreement.id().registry());
+            let code = String::from_utf8_lossy(agreement.id().code());
+            let mut parts = vec![format!("agreement: {reg} {code}")];
+            for p in &params {
+                let q_code = String::from_utf8_lossy(p.quantity.id().code());
+                match &p.value {
+                    ParamValue::Asset { asset } => {
+                        parts.push(format!(
+                            "{q_code}: {}",
+                            String::from_utf8_lossy(asset.id().code())
+                        ));
+                    }
+                    ParamValue::Quantity { quantity } => {
+                        parts.push(format!(
+                            "{q_code}: {} {}",
+                            String::from_utf8_lossy(quantity.id().registry()),
+                            String::from_utf8_lossy(quantity.id().code())
+                        ));
+                    }
+                    ParamValue::Agreement { agreement: parent } => {
+                        parts.push(format!(
+                            "{q_code}: {} {}",
+                            String::from_utf8_lossy(parent.id().registry()),
+                            String::from_utf8_lossy(parent.id().code())
+                        ));
+                    }
+                    ParamValue::Source { source } => {
+                        parts.push(format!(
+                            "{q_code}: {}",
+                            String::from_utf8_lossy(source.id().code())
+                        ));
+                    }
+                    ParamValue::Flag { value: flag } => {
+                        parts.push(format!("{q_code}: {flag}"));
+                    }
+                    ParamValue::Scalar { value: q } => {
+                        if let Ok(num) = value(q) {
+                            parts.push(format!("{q_code}: {num}"));
+                        }
+                    }
+                    ParamValue::Inline { .. }
+                    | ParamValue::Instant { .. }
+                    | ParamValue::Legs { .. } => {}
+                }
+            }
+            let summary = parts.join("; ");
+            let source = Source::of(Scoped::of(b"agreement", agreement.id().registry()));
+            texts.push(self.inline(&source, summary.as_bytes(), processor)?);
+        }
         Ok(Some(texts))
     }
 
@@ -698,139 +752,153 @@ impl History {
         }
         let now = Mag::from_u64(stamp.wall_ns);
         let scales = self.rates.len();
+        let mut key_buf = Vec::new();
         for event in transition.events() {
             for subject in Subject::of_event(event) {
-                let key = subject.key();
+                subject.write_key(&mut key_buf);
+                let row = self.rows.get(key_buf.as_slice()).copied();
                 if let Subject::Reported { quantity, .. } = &subject {
-                    self.reported_by_quantity
-                        .entry(scoped_key(quantity.id()))
-                        .or_default()
-                        .insert(key.clone());
+                    if row.is_none() {
+                        self.reported_by_quantity
+                            .entry(scoped_key(quantity.id()))
+                            .or_default()
+                            .insert(key_buf.clone());
+                    }
                     if let Event::StreamTick { stream_label, .. } = event {
-                        if !stream_label.is_empty() {
+                        if !stream_label.is_empty()
+                            && !self.stream_labels.contains_key(key_buf.as_slice())
+                        {
                             self.stream_labels
-                                .entry(key.clone())
-                                .or_insert_with(|| stream_label.clone());
+                                .insert(key_buf.clone(), stream_label.clone());
                         }
                     }
                 }
-                let row = self.rows.get(&key).copied();
-                let old_wall = row.map(|r| self.tracks[r].wall);
                 if matches!(subject, Subject::Intervention(_)) {
+                    let old_wall = row.map(|r| self.tracks[r].wall);
                     let dt = old_wall.map(|w| since(&now, &Mag::from_u64(w)));
                     let encoded = encode::event(event, &subject, stamp, dt.as_ref(), folded)
                         .map_err(|e| format!("event layout {} overflow", e.kind.index()))?
                         .ok_or("private event has no predictive coordinates")?;
-                    self.intervention_latest.insert(key.clone(), vector(encoded));
+                    self.intervention_latest
+                        .insert(key_buf.clone(), vector(encoded));
                 }
 
-                let (
-                    mut latest,
-                    mut anchor,
-                    mut filtered,
-                    mut filtered_sq,
-                    mut filtered_grad,
-                    mut event_filtered,
-                    mut event_filtered_sq,
-                    mut event_filtered_grad,
-                    samples,
-                    dt_s,
-                    first_sample,
-                ) = match row {
+                match row {
                     Some(r) => {
-                        let prev = &self.tracks[r];
-                        let dt_s = if stamp.wall_ns > prev.wall {
-                            f64::from(float_of(stamp.wall_ns - prev.wall)) * NS_TO_S
+                        let prev_latest = self.tracks[r].latest;
+                        let track = &mut self.tracks[r];
+                        let dt_s = if stamp.wall_ns > track.wall {
+                            f64::from(float_of(stamp.wall_ns - track.wall)) * NS_TO_S
                         } else {
                             0.0
                         };
-                        (
-                            prev.latest,
-                            prev.anchor.clone(),
-                            prev.filtered.clone(),
-                            prev.filtered_sq.clone(),
-                            prev.filtered_grad.clone(),
-                            prev.event_filtered,
-                            prev.event_filtered_sq,
-                            prev.event_filtered_grad,
-                            prev.samples + 1,
-                            dt_s,
-                            false,
-                        )
-                    }
-                    None => (
-                        [0.0; P],
-                        Anchor64::default(),
-                        vec![[0.0; P]; scales],
-                        vec![[0.0; P]; scales],
-                        vec![[0.0; P]; scales],
-                        [0.0; P],
-                        [0.0; P],
-                        [0.0; P],
-                        1,
-                        0.0,
-                        true,
-                    ),
-                };
-
-                let (mask, impulses) =
-                    physical::apply_event(event, &subject, stamp, folded, &mut latest, &mut anchor);
-                physical::step_dual_filters(
-                    DualFilterStep {
-                        latest: &latest,
-                        impulses: &impulses,
-                        mask,
-                        dt_s,
-                        rates: &self.rates,
-                        event_rate: self.event_rate,
-                        first_sample,
-                    },
-                    DualFilters {
-                        filtered: &mut filtered,
-                        filtered_sq: &mut filtered_sq,
-                        filtered_grad: &mut filtered_grad,
-                        event_filtered: &mut event_filtered,
-                        event_filtered_sq: &mut event_filtered_sq,
-                        event_filtered_grad: &mut event_filtered_grad,
-                    },
-                );
-
-                let ended = anchor.ended;
-                let track = Track {
-                    kind: subject.kind(),
-                    wall: stamp.wall_ns,
-                    latest,
-                    anchor,
-                    samples,
-                    filtered,
-                    filtered_sq,
-                    filtered_grad,
-                    event_filtered,
-                    event_filtered_sq,
-                    event_filtered_grad,
-                };
-                match row {
-                    Some(row) => {
-                        self.memory.moved(row, &self.tracks[row].latest, &latest)?;
-                        self.tracks[row] = track;
-                        if ended {
-                            self.memory
-                                .set_ended(row, true, &self.tracks[row].latest)?;
+                        track.wall = stamp.wall_ns;
+                        track.samples += 1;
+                        let (mask, impulses) = physical::apply_event(
+                            event,
+                            &subject,
+                            stamp,
+                            folded,
+                            &mut track.latest,
+                            &mut track.anchor,
+                        );
+                        // Continuous `StreamTick` promotes a Reported subject to live stratum so
+                        // live benchmark/index feeds never get drowned out by historical releases.
+                        if matches!(event, Event::StreamTick { .. }) {
+                            track.anchor.ended = false;
                         }
+                        physical::step_dual_filters(
+                            DualFilterStep {
+                                latest: &track.latest,
+                                impulses: &impulses,
+                                mask,
+                                dt_s,
+                                rates: &self.rates,
+                                event_rate: self.event_rate,
+                                first_sample: false,
+                            },
+                            DualFilters {
+                                filtered: &mut track.filtered,
+                                filtered_sq: &mut track.filtered_sq,
+                                filtered_grad: &mut track.filtered_grad,
+                                event_filtered: &mut track.event_filtered,
+                                event_filtered_sq: &mut track.event_filtered_sq,
+                                event_filtered_grad: &mut track.event_filtered_grad,
+                            },
+                        );
+                        let new_latest = track.latest;
+                        let ended = track.anchor.ended;
+                        self.memory.moved(r, &prev_latest, &new_latest)?;
+                        self.memory.set_ended(r, ended, &new_latest)?;
                     }
                     None => {
-                        let row = self.tracks.len();
-                        self.memory.track(row, subject.kind())?;
+                        let mut latest = [0.0; P];
+                        let mut anchor = Anchor64::default();
+                        let mut filtered = vec![[0.0; P]; scales];
+                        let mut filtered_sq = vec![[0.0; P]; scales];
+                        let mut filtered_grad = vec![[0.0; P]; scales];
+                        let mut event_filtered = [0.0; P];
+                        let mut event_filtered_sq = [0.0; P];
+                        let mut event_filtered_grad = [0.0; P];
+                        let (mask, impulses) = physical::apply_event(
+                            event,
+                            &subject,
+                            stamp,
+                            folded,
+                            &mut latest,
+                            &mut anchor,
+                        );
+                        // One-shot historical `OfficialRelease` enters the ended stratum unless/until
+                        // a continuous `StreamTick` arrives, keeping `STRATUM_LIVE_REPORTED` pure
+                        // for live streaming price-discovery benchmarks (CF Benchmarks, Pyth, etc.).
+                        if matches!(event, Event::OfficialRelease { .. }) {
+                            anchor.ended = true;
+                        }
+                        physical::step_dual_filters(
+                            DualFilterStep {
+                                latest: &latest,
+                                impulses: &impulses,
+                                mask,
+                                dt_s: 0.0,
+                                rates: &self.rates,
+                                event_rate: self.event_rate,
+                                first_sample: true,
+                            },
+                            DualFilters {
+                                filtered: &mut filtered,
+                                filtered_sq: &mut filtered_sq,
+                                filtered_grad: &mut filtered_grad,
+                                event_filtered: &mut event_filtered,
+                                event_filtered_sq: &mut event_filtered_sq,
+                                event_filtered_grad: &mut event_filtered_grad,
+                            },
+                        );
+                        let ended = anchor.ended;
+                        let track = Track {
+                            kind: subject.kind(),
+                            wall: stamp.wall_ns,
+                            latest,
+                            anchor,
+                            samples: 1,
+                            filtered,
+                            filtered_sq,
+                            filtered_grad,
+                            event_filtered,
+                            event_filtered_sq,
+                            event_filtered_grad,
+                        };
+                        let new_row = self.tracks.len();
+                        self.memory.track(new_row, subject.kind())?;
                         if ended {
-                            self.memory.set_ended(row, true, &latest)?;
+                            self.memory.set_ended(new_row, true, &track.latest)?;
                         }
                         if matches!(
                             subject,
                             Subject::Agreement(_) | Subject::Source(_) | Subject::Reported { .. }
                         ) {
-                            self.uncoded.push((subject.clone(), row));
+                            self.uncoded.push((subject.clone(), new_row));
                         }
-                        self.rows.insert(key, row);
+                        self.rows.insert(key_buf.clone(), new_row);
                         self.tracks.push(track);
                     }
                 }

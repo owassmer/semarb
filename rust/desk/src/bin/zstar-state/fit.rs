@@ -517,6 +517,9 @@ pub(super) fn run(options: FitOptions) -> Result<(), String> {
                     if row.example.usable > through {
                         return Err("a training segment with a label from after its end".into());
                     }
+                    if rates.reader == 0.0 && matches!(row.example.target, Target::Reading(_)) {
+                        continue;
+                    }
                     waiting.push(row.example);
                 }
                 let last = segment + 1 == train_segments;

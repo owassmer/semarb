@@ -106,6 +106,8 @@ const MIN_HORIZON_S: f32 = 1e-4;
 const LOG_SCALE_CLAMP: f32 = 15.0;
 // classified(measured_machine): epsilon inside L2 norm of whitened readings preventing division by zero
 const WHITEN_NORM_EPS: f32 = 1e-8;
+// classified(measured_machine): minimum Student-t tail index (> 1.0) guaranteeing strictly finite first moment everywhere
+const TAIL_DF_MIN: f32 = 1.05;
 // classified(measured_machine): randomized prior weight scale factor for out-of-support ensemble diversity
 const RANDOM_PRIOR_SCALE: f64 = 0.15;
 // classified(measured_machine): probability clamp epsilon for unified joint marginal log-probs
@@ -700,6 +702,16 @@ impl Coder {
                         *slot += x * w;
                     }
                 }
+                // L2-normalize the projected 64-d code (preserving exact zero for empty texts)
+                // so step-0 orthonormal recall operates in true cosine [-1, 1] rather than shrinking
+                // expected squared norm by CODE / HIDDEN (1/12).
+                let norm_sq: f64 = code.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                if norm_sq > 0.0 {
+                    let inv_norm = (norm_sq + f64::from(WHITEN_NORM_EPS)).sqrt().recip();
+                    for slot in &mut code {
+                        *slot = (f64::from(*slot) * inv_norm).elem::<f32>();
+                    }
+                }
                 code
             })
             .collect())
@@ -1182,7 +1194,10 @@ impl World {
             fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
                 if D == 2 && !self.skip.contains(&param.id) {
                     let f = self.factor;
-                    param.map(|t| t.mul_scalar(f))
+                    param.map(|t| {
+                        let rg = t.is_require_grad();
+                        Tensor::from_inner(t.inner().mul_scalar(f)).set_require_grad(rg)
+                    })
                 } else {
                     param
                 }
@@ -1213,6 +1228,25 @@ impl World {
         zeros.mask_where(nonzero.expand(unit.dims()), unit)
     }
 
+    /// Differentiable L2 normalization for projected `CODE`-dim text codes (`[n, CODE] -> [n, CODE]`),
+    /// preserving exact zero for empty-text rows so recall operates in true cosine `[-1, 1]`.
+    fn unit_code(&self, raw_code: Tensor<2>) -> Tensor<2> {
+        let nonzero = raw_code
+            .clone()
+            .square()
+            .sum_dim(1)
+            .greater_scalar(0.0);
+        let norm = raw_code
+            .clone()
+            .square()
+            .sum_dim(1)
+            .add_scalar(WHITEN_NORM_EPS)
+            .sqrt();
+        let unit = raw_code / norm;
+        let zeros = Tensor::zeros_like(&unit);
+        zeros.mask_where(nonzero.expand(unit.dims()), unit)
+    }
+
     pub fn decay_rates(&self) -> Result<Vec<f32>, String> {
         floats(softplus(self.log_rates.val()).add_scalar(f32::EPSILON))
     }
@@ -1222,7 +1256,7 @@ impl World {
     }
 
     pub fn tail_df_base(&self) -> Result<Vec<f32>, String> {
-        floats(softplus(self.tail_df.val()).add_scalar(f32::EPSILON))
+        floats(softplus(self.tail_df.val()).add_scalar(TAIL_DF_MIN))
     }
 
     fn device(&self) -> Device {
@@ -1361,7 +1395,7 @@ impl World {
 
         let own_whitened =
             self.whiten_l2(statements.ok_or("neighbours, and no reading of the rows' statements")?);
-        let own_code = self.text_code.forward(own_whitened);
+        let own_code = self.unit_code(self.text_code.forward(own_whitened));
         let q_text =
             own_code.clone().matmul(base_p0) + self.recall_query_text_delta.forward(own_code);
         let queries = self
@@ -1588,11 +1622,23 @@ impl World {
             }),
             &d,
         );
-        let act =
-            self.intervention.forward(own) + self.query.forward(matrix(encoded.into_iter(), &d));
-        let combined = gelu(self.combine.forward(Tensor::cat(vec![z, act], 1)));
+        // Compute survival curve parameters strictly invariant to `horizon_ns` so `S(h)` is
+        // provably monotone across every `0 <= h_1 < h_2 < inf` by construction.
+        let encoded_surv = qs
+            .iter()
+            .map(|q| {
+                let mut q0 = (*q).clone();
+                q0.horizon_ns = 0;
+                q0.encode()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let own_emb = self.intervention.forward(own);
+        let act = own_emb.clone() + self.query.forward(matrix(encoded.into_iter(), &d));
+        let act_surv = own_emb + self.query.forward(matrix(encoded_surv.into_iter(), &d));
+        let combined = gelu(self.combine.forward(Tensor::cat(vec![z.clone(), act], 1)));
+        let combined_surv = gelu(self.combine.forward(Tensor::cat(vec![z, act_surv], 1)));
         let y = self.price_settle_head.forward(combined.clone());
-        let survival_raw = self.survival_head.forward(combined.clone());
+        let survival_raw = self.survival_head.forward(combined_surv);
 
         let mut first = Vec::with_capacity(n);
         let mut second = Vec::with_capacity(n);
@@ -1659,7 +1705,7 @@ impl World {
                 Tensor::<1, Int>::from_data(TensorData::new(measure_idx, [n]), &d),
             )
             .reshape([n, 1]);
-        let alpha = softplus(base_df + y.clone().narrow(1, 3, 1)).add_scalar(f32::EPSILON);
+        let alpha = softplus(base_df + y.clone().narrow(1, 3, 1)).add_scalar(TAIL_DF_MIN);
         let stays = y.narrow(1, 4, 1);
 
         let scalar = Tensor::cat(vec![location, log_scale, odds, alpha, stays], 1);
@@ -2445,7 +2491,7 @@ mod tests {
         let network = first.valid();
         let flex = Device::flex();
         let pooled = pool_texts(&network.reader, &network.pool, &groups, &flex, None)?;
-        let forward = floats(network.text_code.forward(network.whiten_l2(pooled)))?;
+        let forward = floats(network.unit_code(network.text_code.forward(network.whiten_l2(pooled))))?;
         let furthest = forward
             .iter()
             .zip(made.iter().flatten())

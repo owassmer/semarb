@@ -104,29 +104,35 @@ impl Subject {
         }
     }
 
-    /// Storage key (length-prefixed tag + components). Never passed to model weights.
-    pub(crate) fn key(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+    /// Write canonical storage key bytes into `out` without allocating a new `Vec<u8>`.
+    pub(crate) fn write_key(&self, out: &mut Vec<u8>) {
+        out.clear();
         match self {
             Subject::Agreement(agreement) => {
                 out.push(0);
-                put_scoped(&mut out, agreement.id());
+                put_scoped(out, agreement.id());
             }
             Subject::Intervention(listing) => {
                 out.push(1);
-                put_scoped(&mut out, listing.id());
+                put_scoped(out, listing.id());
             }
             Subject::Source(source) => {
                 out.push(2);
-                put_scoped(&mut out, source.id());
+                put_scoped(out, source.id());
             }
             Subject::Reported { party, quantity } => {
                 out.push(3);
-                put_scoped(&mut out, party.id());
-                put_scoped(&mut out, quantity.id());
+                put_scoped(out, party.id());
+                put_scoped(out, quantity.id());
             }
             Subject::Desk => out.push(4),
         }
+    }
+
+    /// Storage key (length-prefixed tag + components). Never passed to model weights.
+    pub(crate) fn key(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.write_key(&mut out);
         out
     }
 }

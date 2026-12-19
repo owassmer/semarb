@@ -811,7 +811,7 @@ fn step2_prep_batched_4cell_adamw_f16_and_whiten_controls() -> Result<(), String
         blocks: 1,
         scales: 2,
         neighbors: 4,
-        probes: 2,
+        probes: 4,
         recall: 8,
     };
 
@@ -1148,5 +1148,373 @@ fn step2_prep_batched_4cell_adamw_f16_and_whiten_controls() -> Result<(), String
     assert_eq!(kept_f16.read, 2);
 
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Stage 2 forensic tightening controls:
+/// 1. Decoupled AdamW weight decay leaves zero-gradient 2D matrices as clean Burn leaf tensors
+///    across multi-step scalar -> Native transitions (no consumed autodiff graph panic).
+/// 2. Horizon-invariant `survival_raw(z, a)` guarantees strict survival monotonicity after training.
+/// 3. Student-t tail floor guarantees `alpha >= 1.05` (strictly finite first moment everywhere).
+/// 4. Structured-only `Subject::Agreement` (zero inline prose) produces canonical declarative text
+///    and unit-norm 64-d `code` (`||code||_2 ~= 1.0`, eliminating 12x JL norm shrinkage).
+/// 5. One-shot `OfficialRelease` lands in ended `Reported` stratum while continuous `StreamTick`
+///    stays live (and promotes ended releases) so live benchmarks never drown in historical releases.
+#[test]
+fn stage2_tighten_controls_weight_decay_survival_alpha_structured_recall_and_reported_strata(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use super::physical::P;
+    let reader_dir = reader_path()?;
+    let dev = super::device("flex")?;
+    let arch = Architecture {
+        width: 32,
+        heads: 4,
+        blocks: 1,
+        scales: 2,
+        neighbors: 4,
+        probes: 4,
+        recall: 8,
+    };
+
+    // --- 1, 2, 3: Weight-decay autodiff safety + trained survival monotonicity + alpha >= 1.05 ---
+    let mut trainer = Trainer::new(&reader_dir, dev.clone(), arch)?;
+    let tape = [0x44u8; 32];
+    let obs = Arc::new(Observation {
+        tape,
+        cut: 5,
+        at: Stamp {
+            wall_ns: 5_000_000_000,
+            monotonic_ns: 5_000_000_000,
+        },
+        listing: (b"kalshi".to_vec(), b"KXBTC-TIGHTEN".to_vec()),
+        origin: "kalshi".into(),
+        book_seq: Some(5),
+        sources: Vec::new(),
+        missing_sources: 0,
+        one_in: 1,
+        bid: Some(0.45),
+        ask: Some(0.47),
+        last_print: Some(0.46),
+        payout_limit: Some(1.0),
+        settlement_scale: Some(1.0),
+        reference_scale: Some(1.0),
+        quotes: [
+            Some(super::Quote {
+                price: cents(45),
+                tick: PosQ::unit_fraction(PosMag::from_u64(100).expect("100")),
+            }),
+            Some(super::Quote {
+                price: cents(47),
+                tick: PosQ::unit_fraction(PosMag::from_u64(100).expect("100")),
+            }),
+            None,
+        ],
+        realized_vol_ticks: 0.5,
+        recent_flow_rate: 3.0,
+        recall_max_sim: 0.9,
+        latest: Arc::new([0.0f32; P]),
+        neighbors: Arc::new(Vec::new()),
+        statements: Vec::new(),
+        declaration: Arc::new([0.0f32; super::history::F]),
+        filtered: Arc::new(vec![[0.0f32; P]; arch.scales]),
+        filtered_std: Arc::new(vec![[0.1f32; P]; arch.scales]),
+        filtered_grad: Arc::new(vec![[0.0f32; P]; arch.scales]),
+        filter_rates: Arc::new(vec![1.0, 0.2]),
+        event_filtered: Arc::new([0.0f32; P]),
+        event_filtered_std: Arc::new([0.1f32; P]),
+        event_filtered_grad: Arc::new([0.0f32; P]),
+        event_rate: 0.5,
+        own: Arc::new([0.0f32; super::history::F]),
+        touch: [0.0f32; super::history::TOUCH],
+    });
+    let act = Intervention {
+        side: Side::Buy,
+        price: cents(45),
+        quantity: Q::from_u64(10),
+        arrival_ns: Some(5_000_000),
+        immediate: false,
+        post_only: true,
+        basis: Basis::TradedThrough,
+        one_in: 1,
+        context: OrderContext::default(),
+    };
+    let rates = Rates {
+        reader: 0.0,
+        heads: 5.0e-3,
+        warmup: 1,
+        clip: Some(1.0),
+        weight_decay: 1.0e-2,
+        min_heads: 5.0e-3,
+        total_steps: None,
+    };
+    // Two steps with NO Native rows (zero gradient on joint_interaction while weight decay runs!)
+    let scalar_and_fill = vec![
+        Example {
+            usable: 10,
+            target: Target::Scalar {
+                query: Query {
+                    observation: Arc::clone(&obs),
+                    measure: Measure::Ask,
+                    horizon_ns: 60_000_000_000,
+                    action: None,
+                },
+                value: 2.0,
+                cell: Some(super::Cell {
+                    value: 2.0,
+                    lo: Some(1.5),
+                    hi: Some(2.5),
+                }),
+            },
+        },
+        Example {
+            usable: 10,
+            target: Target::Fill {
+                query: Query {
+                    observation: Arc::clone(&obs),
+                    measure: Measure::Fill,
+                    horizon_ns: 1_000_000_000,
+                    action: Some(act.clone()),
+                },
+                outcome: FillObservation::Observed {
+                    filled: Q::from_u64(10),
+                },
+            },
+        },
+        Example {
+            usable: 10,
+            target: Target::Fill {
+                query: Query {
+                    observation: Arc::clone(&obs),
+                    measure: Measure::Fill,
+                    horizon_ns: 60_000_000_000,
+                    action: Some(act.clone()),
+                },
+                outcome: FillObservation::Observed { filled: Q::zero() },
+            },
+        },
+    ];
+    trainer.fit(10, &scalar_and_fill, &rates)?;
+    trainer.fit(11, &scalar_and_fill, &rates)?;
+
+    // Step 3 introduces Target::Native — previously panicked with Burn consumed graph tape!
+    let native_dom = Native {
+        scope: vec![Arc::clone(&obs)],
+        outcomes: [(true, true), (true, false), (false, true), (false, false)]
+            .into_iter()
+            .map(|(whole, paid)| {
+                vec![Award {
+                    amount: Some(if paid { Q::one() } else { Q::zero() }),
+                    due_after_ns: None,
+                    asset_matches_quote: true,
+                    terms: Vec::new(),
+                    marginal: Some(MarginalAnchor::OrderPayoff {
+                        intervention: act.clone(),
+                        horizon_ns: 60_000_000_000,
+                        whole,
+                        paid,
+                    }),
+                }]
+            })
+            .collect(),
+    };
+    let native_step = vec![Example {
+        usable: 12,
+        target: Target::Native {
+            domain: native_dom,
+            compatible: vec![true, false, false, false],
+        },
+    }];
+    let st3 = trainer.fit(12, &native_step, &rates)?;
+    assert!(st3.loss.is_finite() && st3.grad_norm.is_finite());
+
+    // After conflicting 1s=Whole / 60s=Empty training, survival MUST remain strictly monotone!
+    let mut eval_obs = (*obs).clone();
+    eval_obs.cut = 20;
+    eval_obs.at = Stamp {
+        wall_ns: 20_000_000_000,
+        monotonic_ns: 20_000_000_000,
+    };
+    let eval_obs = Arc::new(eval_obs);
+    let ests = trainer.predict(&[
+        Query {
+            observation: Arc::clone(&eval_obs),
+            measure: Measure::Fill,
+            horizon_ns: 1_000_000_000,
+            action: Some(act.clone()),
+        },
+        Query {
+            observation: Arc::clone(&eval_obs),
+            measure: Measure::Fill,
+            horizon_ns: 60_000_000_000,
+            action: Some(act.clone()),
+        },
+        Query {
+            observation: Arc::clone(&eval_obs),
+            measure: Measure::Fill,
+            horizon_ns: 3_600_000_000_000,
+            action: Some(act),
+        },
+        Query {
+            observation: Arc::clone(&eval_obs),
+            measure: Measure::Ask,
+            horizon_ns: 60_000_000_000,
+            action: None,
+        },
+    ])?;
+    let (p1, p60, p3600) = (
+        ests[0].fill.ok_or("f1")?,
+        ests[1].fill.ok_or("f60")?,
+        ests[2].fill.ok_or("f3600")?,
+    );
+    assert!(
+        p1[0] + 1e-6 >= p60[0] && p60[0] + 1e-6 >= p3600[0],
+        "p_empty must be non-increasing with horizon: {:?} {:?} {:?}",
+        p1,
+        p60,
+        p3600
+    );
+    assert!(
+        p1[2] <= p60[2] + 1e-6 && p60[2] <= p3600[2] + 1e-6,
+        "p_whole must be non-decreasing with horizon: {:?} {:?} {:?}",
+        p1,
+        p60,
+        p3600
+    );
+
+    // Student-t tail index >= 1.05 everywhere.
+    assert!(
+        ests[3].df.is_some_and(|a| a >= 1.05),
+        "expected Student-t df >= 1.05, got {:?}",
+        ests[3].df
+    );
+    assert!(trainer.tail_df_base()?.iter().all(|&a| a >= 1.05));
+
+    // --- 4 & 5: Structured Agreement declarative text + unit-norm 64-d code + Reported strata ---
+    let proc = Processor::load(&reader_dir)?;
+    let learned = trainer.learned()?;
+    let mut history = History::with_learned(learned)?;
+    let mut folded = Folded::default();
+    let btc_spot = Agreement::of(Scoped::of(b"coinbase", b"BTC-USD"));
+    let cfb_party = Party::of(Scoped::of(b"publisher", b"cfbenchmarks"));
+    let brti_qty = Quantity::of(Scoped::of(b"index", b"BRTI"));
+    let old_qty = Quantity::of(Scoped::of(b"release", b"HISTORICAL-SETTLED"));
+
+    let unit = UnitSpec::of(Dimension::Ratio, Denominator::One, PosQ::one());
+    step_event(
+        &mut folded,
+        &mut history,
+        0,
+        1_000_000_000,
+        Event::ListingDeclared {
+            listing: btc_spot.clone(),
+            constituting_source: Source::of(Scoped::of(b"coinbase", b"products")),
+            params: vec![
+                Param {
+                    quantity: Quantity::of(Scoped::of(b"spec", b"base_asset")),
+                    value: ParamValue::Asset {
+                        asset: Asset::of(Scoped::of(b"asset", b"BTC")),
+                    },
+                },
+                Param {
+                    quantity: Quantity::of(Scoped::of(b"spec", b"quote_asset")),
+                    value: ParamValue::Asset {
+                        asset: Asset::of(Scoped::of(b"asset", b"USD")),
+                    },
+                },
+            ],
+            legs: Vec::new(),
+        },
+    );
+    step_event(
+        &mut folded,
+        &mut history,
+        1,
+        1_000_000_000,
+        Event::OfficialRelease {
+            party: cfb_party.clone(),
+            quantity: old_qty.clone(),
+            period: "2026-12-01".into(),
+            value: Q::from_u64(90000),
+            unit: unit.clone(),
+            revision_seq: 0,
+            published_at: None,
+            valid_at: None,
+        },
+    );
+    step_event(
+        &mut folded,
+        &mut history,
+        2,
+        1_000_000_000,
+        Event::StreamTick {
+            party: cfb_party.clone(),
+            quantity: brti_qty.clone(),
+            stream_label: "Bitcoin Real Time Index".into(),
+            value: Q::from_u64(95000),
+            unit,
+            valid_at: None,
+        },
+    );
+
+    // Observe the structured-only BTC-USD agreement (zero ParamValue::Inline prose!).
+    let obs_spot = history.observe(
+        &folded,
+        &proc,
+        Stamp {
+            wall_ns: 1_000_000_000,
+            monotonic_ns: 1_000_000_000,
+        },
+        "coinbase",
+        &btc_spot,
+        None,
+    )?;
+    assert!(
+        !obs_spot.statements.is_empty(),
+        "structured-only Agreement must synthesize declarative text"
+    );
+    // Unit-norm 64-d text code (eliminating 12x JL norm shrinkage).
+    let codes = trainer
+        .learned()?
+        .coder
+        .codes(&[obs_spot.statements.as_slice()])?;
+    let norm_sq: f32 = codes[0].iter().map(|v| v * v).sum();
+    assert!(
+        (norm_sq - 1.0).abs() < 1e-3,
+        "projected 64-d text code must be unit norm, got norm_sq={norm_sq}"
+    );
+    // Live StreamTick neighbor must be live (ended=false), while one-shot OfficialRelease is ended!
+    let live_reported = obs_spot
+        .neighbors
+        .iter()
+        .find(|n| {
+            n.kind
+                == crate::Subject::Reported {
+                    party: cfb_party.clone(),
+                    quantity: brti_qty.clone(),
+                }
+                .kind()
+                && !n.ended
+        });
+    let ended_reported = obs_spot
+        .neighbors
+        .iter()
+        .find(|n| {
+            n.kind
+                == crate::Subject::Reported {
+                    party: cfb_party.clone(),
+                    quantity: old_qty.clone(),
+                }
+                .kind()
+                && n.ended
+        });
+    assert!(
+        live_reported.is_some(),
+        "live StreamTick Reported subject must enter live stratum (ended=false)"
+    );
+    assert!(
+        ended_reported.is_some(),
+        "one-shot OfficialRelease must enter ended stratum (ended=true)"
+    );
+
     Ok(())
 }
