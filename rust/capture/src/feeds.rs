@@ -1169,6 +1169,45 @@ impl LifecycleKeys {
     }
 }
 
+/// Decide `(full_walk, incremental_history)` for a cursor-paginated endpoint.
+///
+/// Whole-set endpoints (`full_walk_once = false`, e.g. `rest/positions`, `rest/accounts`)
+/// always walk to EOF on every cycle. Append-only history endpoints (`full_walk_once = true`,
+/// `stamp_complete = true`, e.g. PMUS `rest/activities`, Coinbase `rest/fills`) walk to genesis
+/// EOF once on cycle 0 (stamping `FRAME_KIND_HISTORY_COMPLETE`) and then refresh incrementally
+/// on subsequent cycles until overlapping already-recorded head items — eliminating 20-page
+/// genesis re-walks while preserving gap-free coverage across >100-item bursts.
+fn cursor_walk_mode(
+    full_walk_once: bool,
+    stamp_complete: bool,
+    walked_whole: bool,
+) -> (bool, bool) {
+    let full_walk = !full_walk_once || !walked_whole;
+    let incremental_history = stamp_complete && full_walk_once && walked_whole;
+    (full_walk, incremental_history)
+}
+
+/// Content digests of each element in the primary (largest) top-level JSON array of a cursor history page.
+fn cursor_page_item_digests(val: &Value) -> Vec<[u8; 32]> {
+    let Some(obj) = val.as_object() else {
+        return Vec::new();
+    };
+    let Some(items) = obj
+        .values()
+        .filter_map(Value::as_array)
+        .max_by_key(|arr| arr.len())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Ok(bytes) = serde_json::to_vec(item) {
+            out.push(sha256(&bytes));
+        }
+    }
+    out
+}
+
 /// Generic REST acquisition poller driven strictly by [`FeedManifestSpec`] data loaded from
 /// `rows/sources/<origin>.json`. Reuses persistent HTTP/1.1 keep-alive connections, runs in
 /// isolated `LiveDiscovery` vs `HistoryBackfill` lanes, walks cycle-safe cursor/offset/page-token
@@ -1223,6 +1262,8 @@ pub(crate) fn run_rest_manifest_poller(
         }
     }
     let mut walked_whole: Vec<bool> = vec![false; manifest.rest_endpoints.len()];
+    let mut history_head_items: Vec<BTreeMap<String, BTreeSet<[u8; 32]>>> =
+        vec![BTreeMap::new(); manifest.rest_endpoints.len()];
     let mut last_time_window_unix_s: Vec<Option<u64>> = vec![None; manifest.rest_endpoints.len()];
     let linked_lane = manifest.rest_endpoints.iter().all(linked);
     let mut live_keys = LifecycleKeys::default();
@@ -1470,19 +1511,25 @@ pub(crate) fn run_rest_manifest_poller(
                     stamp_complete,
                 } => {
                     for base_path in paths {
-                        let full_walk = *stamp_complete || !*full_walk_once || !walked_whole[ep_idx];
+                        let (full_walk, incremental_history) = cursor_walk_mode(
+                            *full_walk_once,
+                            *stamp_complete,
+                            walked_whole[ep_idx],
+                        );
                         // A walk whose endpoint states a whole set is recorded request by request,
-                        // as a stamped walk is, so the fold knows where it began.
+                        // as a full stamped walk or incremental history refresh is, so the fold
+                        // knows where each walk began and never drops new history pages.
                         let whole_set = ep.states_whole_set.is_some();
-                        let record_walk = *stamp_complete
+                        let record_walk = (*stamp_complete && (full_walk || incremental_history))
                             || (whole_set && full_walk)
-                            || (ep.require_auth && full_walk);
+                            || (ep.require_auth && (full_walk || incremental_history));
                         let history_walk_id =
                             format!("{origin}:{stream_id}:{ep_idx}:{}", clock::now().wall_ns);
                         let mut cursor: Option<String> = None;
                         let mut seen_cursors: BTreeSet<String> = BTreeSet::new();
                         let mut page_num: usize = 0;
                         let mut walk_completed_cleanly = false;
+                        let mut first_page_digests: Vec<[u8; 32]> = Vec::new();
                         let mut wallets=intake::wallets::Roster::new();
                         loop {
                             if stop.is_stopped() {
@@ -1566,6 +1613,21 @@ pub(crate) fn run_rest_manifest_poller(
                             }
                             page_num += 1;
                             handle_page(&body, &val, page_num);
+                            let page_digests = if *stamp_complete && *full_walk_once {
+                                cursor_page_item_digests(&val)
+                            } else {
+                                Vec::new()
+                            };
+                            if page_num == 1 && !page_digests.is_empty() {
+                                first_page_digests = page_digests.clone();
+                            }
+                            let overlapped_prior = incremental_history
+                                && history_head_items[ep_idx]
+                                    .get(&base_path)
+                                    .is_some_and(|prior| {
+                                        !prior.is_empty()
+                                            && page_digests.iter().any(|d| prior.contains(d))
+                                    });
                             let eof_flag = match eof_field.as_deref() {
                                 Some(ef) => val.get(ef).and_then(Value::as_bool) == Some(true),
                                 None => false,
@@ -1620,13 +1682,27 @@ pub(crate) fn run_rest_manifest_poller(
                                 }
                                 break;
                             }
-                            if !full_walk {
+                            if overlapped_prior {
+                                walk_completed_cleanly = true;
+                                break;
+                            }
+                            if !full_walk && !incremental_history {
                                 break;
                             }
                             match next_cursor {
                                 Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
                                 _ => break,
                             }
+                        }
+                        if walk_completed_cleanly
+                            && *stamp_complete
+                            && *full_walk_once
+                            && !first_page_digests.is_empty()
+                        {
+                            history_head_items[ep_idx].insert(
+                                base_path.clone(),
+                                first_page_digests.into_iter().collect(),
+                            );
                         }
                         ep_walk_completed = walk_completed_cleanly;
                         if ep.extract_wallet_uuids && full_walk && ep_walk_completed && !wallets.is_empty(){roster=Some((history_walk_id,wallets));}
@@ -5949,5 +6025,44 @@ mod tests {
 
         // Underflow guard: clock smaller than lookback refuses instead of fabricating from=0.
         assert_eq!(super::apply_time_window("/v1/series", tw, 10, None), None);
+    }
+
+    #[test]
+    fn incremental_history_cursor_walks_genesis_once_then_stops_on_overlap_without_missing_bursts() {
+        // 1. Whole-inventory endpoints (full_walk_once=false, stamp_complete=true like rest/positions
+        //    or rest/accounts) must always run a full walk to EOF on every cycle.
+        assert_eq!(super::cursor_walk_mode(false, true, false), (true, false));
+        assert_eq!(super::cursor_walk_mode(false, true, true), (true, false));
+
+        // 2. Append-only history endpoints (full_walk_once=true, stamp_complete=true like PMUS
+        //    rest/activities and Coinbase rest/fills) run full genesis walk on cycle 0, then switch
+        //    to incremental overlap-checked pagination on cycles 1+.
+        assert_eq!(super::cursor_walk_mode(true, true, false), (true, false));
+        assert_eq!(super::cursor_walk_mode(true, true, true), (false, true));
+
+        // 3. Simulate cycle 0 (3 pages to genesis), cycle 1 (1 new item -> stops on page 1),
+        //    and cycle 2 (2-item burst exceeding page size -> automatically fetches page 2 until overlap).
+        let page = |ids: &[&str]| {
+            serde_json::json!({
+                "activities": ids.iter().map(|id| serde_json::json!({"id": id})).collect::<Vec<_>>()
+            })
+        };
+        let p0_head: std::collections::BTreeSet<[u8; 32]> =
+            super::cursor_page_item_digests(&page(&["a4", "a3"]))
+                .into_iter()
+                .collect();
+        assert_eq!(p0_head.len(), 2);
+
+        // Cycle 1: 1 new fill a5 on page 1 -> a4 overlaps prior head -> 1 page only!
+        let c1_p1 = super::cursor_page_item_digests(&page(&["a5", "a4"]));
+        assert!(c1_p1.iter().any(|d| p0_head.contains(d)));
+        let p1_head: std::collections::BTreeSet<[u8; 32]> = c1_p1.into_iter().collect();
+
+        // Cycle 2: burst of 2 new fills (a7, a6) fills page 1 -> 0 overlap -> must keep paginating
+        // to page 2 (a5, a4) where a5 overlaps p1_head!
+        let c2_p1 = super::cursor_page_item_digests(&page(&["a7", "a6"]));
+        assert!(!c2_p1.iter().any(|d| p1_head.contains(d)));
+        let c2_p2 = super::cursor_page_item_digests(&page(&["a5", "a4"]));
+        assert!(c2_p2.iter().any(|d| p1_head.contains(d)));
     }
 }
