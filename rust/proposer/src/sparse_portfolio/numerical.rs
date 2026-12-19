@@ -12,6 +12,36 @@ type Result<T> = std::result::Result<T, ProposerError>;
 // A rejected basis goes back to exact polishing, even for one ulp.
 // classified(measured_machine): pivot noise relative to one in binary64.
 const NOISE: f64 = 64.0 * f64::EPSILON;
+// classified(measured_machine): relative Harris/EXPAND perturbation ratio against minimum nonzero LP scale.
+const PERTURB_REL: f64 = 1.0e-4;
+// classified(measured_machine): lower bound on Harris perturbation well above binary64 pivot noise (~700x NOISE).
+const PERTURB_MIN: f64 = 1.0e-11;
+// classified(measured_machine): upper bound on Harris perturbation so tiny credal facets are not crossed.
+const PERTURB_MAX: f64 = 1.0e-8;
+// classified(measured_machine): tighter second-pass perturbation factor when a perturbed face misses exact unperturbed recovery.
+const TIGHT_PERTURB_FACTOR: f64 = 1.0e-2;
+// classified(measured_machine): consecutive zero-step pivots before applying deterministic f64 perturbation.
+const STALL_THRESHOLD: usize = 16;
+// classified(measured_machine): transient Bland anti-cycle pivot budget before re-perturbing back to sparse Direction.
+const ANTI_CYCLE_CAP: usize = 512;
+// classified(measured_machine): maximum deterministic Harris perturbation rounds before yielding to exact fallback.
+const MAX_PERTURB_ROUNDS: usize = 3;
+// classified(measured_machine): multiplicative scale bump between successive Harris perturbation rounds.
+const ROUND_SCALE_STEP: f64 = 8.0;
+
+fn perturb_offset(index: usize, round: usize, scale: f64) -> f64 {
+    // classified(measured_machine): Knuth golden-ratio hash constant for deterministic perturbation dispersion.
+    const KNUTH: usize = 2_654_435_761;
+    // classified(measured_machine): odd round salt dispersing successive Harris perturbation rounds.
+    const ROUND_SALT: usize = 1_597_334_677;
+    // classified(measured_machine): 12-bit mask (4095) yielding 4096 distinct perturbation levels.
+    const MASK: usize = 4095;
+    // classified(measured_machine): denominator matching 12-bit mask (4096.0).
+    const SCALE: f64 = 4096.0;
+    let mixed = index.wrapping_mul(KNUTH) ^ round.wrapping_mul(ROUND_SALT);
+    let bucket = u32::try_from(mixed & MASK).expect("12-bit bucket fits u32");
+    scale * (1.0 + f64::from(bucket) / SCALE)
+}
 
 fn magnitude(value: &Mag) -> f64 {
     // classified(wire_fact): exact stores little-endian base 2^64 limbs.
@@ -64,6 +94,9 @@ pub(crate) struct Dictionary {
     checked: Option<std::sync::Arc<Columns>>,
     interrupted: Option<Box<Cycle>>,
     recovering: bool,
+    perturbed: bool,
+    perturb_round: usize,
+    perturb_factor: f64,
 }
 
 #[derive(Clone)]
@@ -72,6 +105,8 @@ struct Cycle {
     period: usize,
     power: usize,
     rule: PivotRule,
+    stall: usize,
+    anti_cycle_pivots: usize,
 }
 
 // Price the steepest reduced cost first and prefer sparse leaving rows on ratio
@@ -240,27 +275,103 @@ impl Dictionary {
         }
     }
 
+    fn rebuild_winners(&mut self, rule: PivotRule) {
+        let leaves = self.reduced.len().next_power_of_two();
+        self.winners.clear();
+        self.winners.resize(2 * leaves, usize::MAX);
+        for (column, &cost) in self.reduced.iter().enumerate() {
+            if cost < -NOISE {
+                self.winners[leaves + column] = column;
+            }
+        }
+        for node in (1..leaves).rev() {
+            self.winners[node] = self.winner(node, rule);
+        }
+    }
+
+    fn perturb_scale(&self, round: usize) -> f64 {
+        let mut min_nz = f64::INFINITY;
+        if self.infeasible.is_empty() {
+            for &rhs in &self.rhs {
+                if rhs > NOISE && rhs < min_nz {
+                    min_nz = rhs;
+                }
+            }
+        } else {
+            let mut is_basic = vec![false; self.reduced.len()];
+            for &col in &self.basic {
+                if let Some(slot) = is_basic.get_mut(col) {
+                    *slot = true;
+                }
+            }
+            for (j, &cost) in self.reduced.iter().enumerate() {
+                if !is_basic[j] && cost > NOISE && cost < min_nz {
+                    min_nz = cost;
+                }
+            }
+        }
+        let base = if min_nz.is_finite() { min_nz } else { 1.0 };
+        let factor = if self.perturb_factor > 0.0 {
+            self.perturb_factor
+        } else {
+            1.0
+        };
+        let mut bump = 1.0;
+        for _ in 1..round {
+            bump *= ROUND_SCALE_STEP;
+        }
+        // classified(measured_machine): clamp Harris perturbation between PERTURB_MIN and PERTURB_MAX.
+        (base * PERTURB_REL * factor * bump).clamp(PERTURB_MIN, PERTURB_MAX)
+    }
+
+    fn perturb_degenerate(&mut self, rule: PivotRule) {
+        self.perturbed = true;
+        self.perturb_round += 1;
+        let round = self.perturb_round;
+        let scale = self.perturb_scale(round);
+        if self.infeasible.is_empty() {
+            for (i, rhs) in self.rhs.iter_mut().enumerate() {
+                if *rhs >= -NOISE && *rhs <= scale {
+                    *rhs += perturb_offset(i, round, scale);
+                }
+            }
+        } else {
+            let mut is_basic = vec![false; self.reduced.len()];
+            for &col in &self.basic {
+                if let Some(slot) = is_basic.get_mut(col) {
+                    *slot = true;
+                }
+            }
+            for (j, cost) in self.reduced.iter_mut().enumerate() {
+                if !is_basic[j] && *cost >= -NOISE && *cost <= scale {
+                    *cost += perturb_offset(j, round, scale);
+                }
+            }
+            self.rebuild_winners(rule);
+        }
+    }
+
     fn optimize(&mut self, rule: PivotRule) -> Result<bool> {
-        // Prefer sparse pivots on ratio ties. On a degenerate rhs=0 cycle, switch
-        // from `Direction` to `AntiCycle` (Bland's smallest-index rule) in f64 before
-        // ever falling back to bigint exact Tableau pivoting; the final basis is still
-        // recovered in exact Q and verified by `check_sparse_lp`.
-        let (mut checkpoint, mut period, mut power, mut active) =
+        // Prefer sparse steepest-cost pivots (`Direction`). On degenerate stalling or a
+        // cycle, apply LP-scale-relative deterministic Harris/EXPAND f64 perturbation FIRST
+        // so sparsity stays intact while breaking rhs=0 / dual=0 ties in O(1) pivots; only
+        // if cycling still occurs, use `AntiCycle` (Bland) transiently until the next
+        // non-degenerate step, re-perturbing up to `MAX_PERTURB_ROUNDS` rather than sticking
+        // in dense Bland fill-in or bouncing prematurely to bigint `Tableau`. Final optimality
+        // is always recovered in exact Q on the unperturbed input and verified by `check_sparse_lp`.
+        let (mut checkpoint, mut period, mut power, mut active, mut stall, mut anti_cycle_pivots) =
             if let Some(saved) = self.interrupted.take() {
-                (saved.checkpoint, saved.period, saved.power, saved.rule)
+                (
+                    saved.checkpoint,
+                    saved.period,
+                    saved.power,
+                    saved.rule,
+                    saved.stall,
+                    saved.anti_cycle_pivots,
+                )
             } else {
-                let leaves = self.reduced.len().next_power_of_two();
-                self.winners.clear();
-                self.winners.resize(2 * leaves, usize::MAX);
-                for (column, &cost) in self.reduced.iter().enumerate() {
-                    if cost < -NOISE {
-                        self.winners[leaves + column] = column;
-                    }
-                }
-                for node in (1..leaves).rev() {
-                    self.winners[node] = self.winner(node, rule);
-                }
-                (self.basic.clone(), 0usize, 1usize, rule)
+                self.rebuild_winners(rule);
+                (self.basic.clone(), 0usize, 1usize, rule, 0usize, 0usize)
             };
         loop {
             if let Err(reason) = check_deadline() {
@@ -271,9 +382,12 @@ impl Dictionary {
                     period,
                     power,
                     rule: active,
+                    stall,
+                    anti_cycle_pivots,
                 }));
                 return Err(reason);
             }
+            let dual_step = !self.infeasible.is_empty();
             let next = if let Some(&(_, i)) = self.infeasible.first() {
                 self.rows[i]
                     .iter()
@@ -316,6 +430,11 @@ impl Dictionary {
             let Some((i, j)) = next else {
                 return Ok(false);
             };
+            let degenerate = if dual_step {
+                self.reduced[j].abs() <= NOISE
+            } else {
+                self.rhs[i] <= NOISE
+            };
             // Screening is optional. After a pass the size of the
             // basis, leave the unresolved component in the funded LP.
             if matches!(active, PivotRule::Screen) && self.pivots >= self.rows.len() {
@@ -324,20 +443,66 @@ impl Dictionary {
             if !self.pivot(i, j, active) {
                 return Ok(false);
             }
-            period += 1;
-            if self.basic == checkpoint {
-                if matches!(active, PivotRule::Direction) {
-                    active = PivotRule::AntiCycle;
-                    let leaves = self.winners.len() / 2;
-                    for node in (1..leaves).rev() {
-                        self.winners[node] = self.winner(node, active);
-                    }
+            if degenerate {
+                stall += 1;
+            } else {
+                stall = 0;
+                // Escape Bland immediately once we leave the degenerate vertex.
+                if matches!(active, PivotRule::AntiCycle) {
+                    active = PivotRule::Direction;
+                    anti_cycle_pivots = 0;
+                    self.rebuild_winners(active);
                     checkpoint.clone_from(&self.basic);
                     period = 0;
                     power = 1;
                     continue;
                 }
-                return Ok(false);
+            }
+            if matches!(active, PivotRule::AntiCycle) {
+                anti_cycle_pivots += 1;
+                if anti_cycle_pivots >= ANTI_CYCLE_CAP {
+                    if self.perturb_round < MAX_PERTURB_ROUNDS {
+                        active = PivotRule::Direction;
+                        anti_cycle_pivots = 0;
+                        stall = 0;
+                        self.perturb_degenerate(active);
+                        self.rebuild_winners(active);
+                        checkpoint.clone_from(&self.basic);
+                        period = 0;
+                        power = 1;
+                        continue;
+                    }
+                    return Ok(false);
+                }
+            }
+            period += 1;
+            let cycled = self.basic == checkpoint;
+            let stalled = matches!(active, PivotRule::Direction)
+                && self.perturb_round < MAX_PERTURB_ROUNDS
+                && stall >= STALL_THRESHOLD;
+            if cycled || stalled {
+                if matches!(active, PivotRule::Direction)
+                    && self.perturb_round < MAX_PERTURB_ROUNDS
+                {
+                    self.perturb_degenerate(active);
+                    checkpoint.clone_from(&self.basic);
+                    period = 0;
+                    power = 1;
+                    stall = 0;
+                    continue;
+                }
+                if cycled && matches!(active, PivotRule::Direction) {
+                    active = PivotRule::AntiCycle;
+                    anti_cycle_pivots = 0;
+                    self.rebuild_winners(active);
+                    checkpoint.clone_from(&self.basic);
+                    period = 0;
+                    power = 1;
+                    continue;
+                }
+                if cycled {
+                    return Ok(false);
+                }
             }
             if period == power {
                 checkpoint.clone_from(&self.basic);
@@ -376,6 +541,11 @@ impl Dictionary {
         native: usize,
     ) -> Result<Option<(Vec<Q>, usize)>> {
         self.pivots = 0;
+        if self.perturbed {
+            let checked = self.checked.take();
+            *self = Self::default();
+            self.checked = checked;
+        }
         if self.rows.is_empty() {
             if !self.select(matrix, b, c, native, PivotRule::Direction)? {
                 return Ok(None);
@@ -419,6 +589,13 @@ impl Dictionary {
         native: usize,
         rule: PivotRule,
     ) -> Result<bool> {
+        if self.perturbed {
+            let checked = self.checked.take();
+            let factor = self.perturb_factor;
+            *self = Self::default();
+            self.checked = checked;
+            self.perturb_factor = factor;
+        }
         if matrix.rows != b.len()
             || matrix.columns != c.len()
             || matrix.columns != native + matrix.rows
@@ -506,7 +683,51 @@ impl Dictionary {
         }
         let mut primal = vec![Q::zero(); matrix.columns];
         let mut dual = vec![Q::zero(); matrix.rows];
-        if !solve_face(quantity, &mut primal)? || !solve_face(price, &mut dual)? {
+        if !solve_face(quantity, &mut primal)? {
+            return Ok(None);
+        }
+        // On massively degenerate cutting-plane LPs (`phase_one`), most non-basic rows carry
+        // zero dual multiplier (`reduced[native + i] <= NOISE`). Solve the exact rational dual
+        // over the strictly active dual support first (dropping zero-multiplier rows so an
+        // r-point Carathéodory support solves an r×r system instead of m×m), falling back to
+        // the full non-basic face if any sub-NOISE dual is genuinely nonzero. All answers are
+        // still independently certified by `check_sparse_lp` below.
+        let mut active_rows = 0usize;
+        let mut support_rows = vec![false; matrix.rows];
+        let mut support_count = 0usize;
+        for i in 0..matrix.rows {
+            if !basic[native + i] {
+                active_rows += 1;
+                if self.reduced.get(native + i).is_some_and(|&rc| rc > NOISE) {
+                    support_rows[i] = true;
+                    support_count += 1;
+                }
+            }
+        }
+        let solved_price = if support_count > 0 && support_count < active_rows {
+            let mut reduced_price = Equations::default();
+            for (&j, (row, rhs)) in &price {
+                let filtered: BTreeMap<usize, Q> = row
+                    .iter()
+                    .filter(|&(&r, _)| support_rows[r])
+                    .map(|(&r, v)| (r, v.clone()))
+                    .collect();
+                if !filtered.is_empty() || !rhs.is_zero() {
+                    reduced_price.insert(j, (filtered, rhs.clone()));
+                }
+            }
+            if solve_face(reduced_price, &mut dual)? {
+                true
+            } else {
+                for v in &mut dual {
+                    *v = Q::zero();
+                }
+                solve_face(price, &mut dual)?
+            }
+        } else {
+            solve_face(price, &mut dual)?
+        };
+        if !solved_price {
             return Ok(None);
         }
         primal[native..].clone_from_slice(b);
@@ -731,41 +952,75 @@ pub(crate) fn checked_face(
     native: usize,
     screening: bool,
 ) -> Result<Option<SparseSolution>> {
-    let mut face = Dictionary::default();
     let rule = if screening {
         PivotRule::Screen
     } else {
         PivotRule::Direction
     };
-    if !face.select(matrix, b, c, native, rule)? {
-        return Ok(None);
+    let factors: &[f64] = if screening {
+        &[1.0]
+    } else {
+        &[1.0, TIGHT_PERTURB_FACTOR]
+    };
+    for &factor in factors {
+        let mut face = Dictionary::default();
+        face.perturb_factor = factor;
+        if !face.select(matrix, b, c, native, rule)? {
+            continue;
+        }
+        if let Some(sol) = face.recover(matrix, b, c, native)? {
+            return Ok(Some(sol));
+        }
+        if !face.perturbed {
+            break;
+        }
     }
-    face.recover(matrix, b, c, native)
+    Ok(None)
 }
 
 type Equations = BTreeMap<usize, (BTreeMap<usize, Q>, Q)>;
 
 // Eliminate only active equalities. Singleton resource and box rows
 // disappear before any elimination on the coupled residual system.
+// Uses Markowitz minimum-column-degree pivoting and short-circuits
+// remaining homogeneous (`rhs == 0`) blocks in O(1); `check_sparse_lp`
+// independently verifies the recovered exact rational solution.
 fn solve_face(mut equations: Equations, out: &mut [Q]) -> Result<bool> {
     let mut stack = Vec::new();
     let mut incidence = vec![BTreeSet::new(); out.len()];
     let mut lengths = BTreeSet::new();
-    for (&i, (row, _)) in &equations {
+    let mut nonzero_rhs = 0usize;
+    for (&i, (row, b)) in &equations {
+        if !b.is_zero() {
+            nonzero_rhs += 1;
+        }
         lengths.insert((row.len(), i));
         for j in row.keys() {
             incidence[*j].insert(i);
         }
     }
     while let Some((_, i)) = lengths.pop_first() {
+        if nonzero_rhs == 0 {
+            break;
+        }
         check_deadline()?;
         let (mut row, rhs) = equations.remove(&i).expect("chosen equation");
+        if !rhs.is_zero() {
+            nonzero_rhs -= 1;
+        }
         for col in row.keys() {
             incidence[*col].remove(&i);
         }
-        let Some((j, scale)) = row.pop_first() else {
+        let Some(&j) = row
+            .keys()
+            .min_by_key(|&&col| (incidence[col].len(), col))
+        else {
+            if rhs.is_zero() {
+                continue;
+            }
             return Ok(false);
         };
+        let scale = row.remove(&j).expect("markowitz pivot column");
         let rhs = q_div(&rhs, &scale)?;
         for value in row.values_mut() {
             *value = q_div(value, &scale)?;
@@ -774,7 +1029,14 @@ fn solve_face(mut equations: Equations, out: &mut [Q]) -> Result<bool> {
             let (other, b) = equations.get_mut(&r).expect("incident equality");
             lengths.remove(&(other.len(), r));
             let k = other.remove(&j).expect("incident coefficient");
+            let was_nz = !b.is_zero();
             *b = b.sub(&k.mul(&rhs));
+            let now_nz = !b.is_zero();
+            if was_nz && !now_nz {
+                nonzero_rhs -= 1;
+            } else if !was_nz && now_nz {
+                nonzero_rhs += 1;
+            }
             for (&col, coefficient) in &row {
                 let entry = other.entry(col).or_insert_with(Q::zero);
                 *entry = entry.sub(&k.mul(coefficient));

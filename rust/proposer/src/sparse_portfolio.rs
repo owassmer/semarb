@@ -1839,4 +1839,166 @@ mod joint_tests {
             exact::certificate::Verdict::Established { checked } if checked.gap.is_zero()
         ));
     }
+
+    #[test]
+    fn dense_480x235_decimal_phase_one_solves_subsecond_without_bigint_tableau() {
+        use exact::num::{PosMag, Sign};
+        let dec = |num: i64| -> Q {
+            if num == 0 {
+                return Q::zero();
+            }
+            let sign = if num < 0 { Sign::Neg } else { Sign::Pos };
+            Q::from_u64_ratio(sign, num.unsigned_abs(), PosMag::from_u64(1000).unwrap())
+        };
+        let t = 480usize;
+        let cuts = 235usize;
+        let native = t + 2;
+        let rows = t + cuts;
+        let columns = native + rows;
+        let mut coefficients = Vec::with_capacity(t * 2 + cuts * (t + 3));
+        let mut b = Vec::with_capacity(rows);
+        for j in 0..t {
+            coefficients.push(SparseCoefficient {
+                row: j,
+                column: j,
+                value: Q::one(),
+            });
+            coefficients.push(SparseCoefficient {
+                row: j,
+                column: native + j,
+                value: Q::one(),
+            });
+            b.push(Q::one());
+        }
+        // Build 235 dense decimal-fraction rhs=0 cuts matching `support.rs:1337-1344`.
+        // Construct cuts so a nontrivial convex combination of cuts 0..16 covers every row
+        // (`sum m_k a_{k,j} >= 0`), giving exact shortfall 0 with genuine Carathéodory support.
+        for k in 0..cuts {
+            let row = t + k;
+            for j in 0..t {
+                let raw = if k < 16 {
+                    // Each of the 16 support cuts is positive on its own slice and mixed
+                    // decimal-fraction elsewhere, with strictly positive equal-weight average.
+                    let phase = i64::try_from((k * 31 + j * 17 + 5) % 41).unwrap() - 16;
+                    if j % 16 == k {
+                        phase + 85
+                    } else {
+                        phase
+                    }
+                } else {
+                    // Non-support dense decimal-fraction cuts mixing negative and positive values.
+                    let v = i64::try_from((k * 37 + j * 13 + 7) % 199).unwrap() - 105;
+                    if v == 0 { 1 } else { v }
+                };
+                if raw != 0 {
+                    coefficients.push(SparseCoefficient {
+                        row,
+                        column: j,
+                        value: dec(raw),
+                    });
+                }
+            }
+            coefficients.push(SparseCoefficient {
+                row,
+                column: t,
+                value: Q::one(),
+            });
+            coefficients.push(SparseCoefficient {
+                row,
+                column: t + 1,
+                value: Q::one().neg(),
+            });
+            coefficients.push(SparseCoefficient {
+                row,
+                column: native + row,
+                value: Q::one(),
+            });
+            b.push(Q::zero());
+        }
+        let mut c = vec![Q::zero(); columns];
+        c[t] = Q::one().neg();
+        c[t + 1] = Q::one();
+        let matrix = SparseMatrix {
+            rows,
+            columns,
+            coefficients,
+        };
+        let mut master = GrowingMaster::default();
+        let started = std::time::Instant::now();
+        let sol = master
+            .solve(&matrix, &b, &c, native)
+            .expect("dense 480x235 decimal phase_one LP must solve cleanly");
+        let elapsed = started.elapsed();
+        assert!(
+            master.repair.is_none(),
+            "dense 480x235 decimal phase_one LP must not latch bigint Tableau (took {elapsed:?})"
+        );
+        assert!(
+            sol.objective.is_zero(),
+            "feasible convex support must establish zero shortfall"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "dense 480x235 decimal phase_one LP took {elapsed:?} (expected < 5s even under parallel opt-level=1 CI load)"
+        );
+        assert!(matches!(
+            check_sparse_lp(&matrix, &b, &c, &sol.primal, &sol.dual),
+            exact::certificate::Verdict::Established { checked } if checked.gap.is_zero()
+        ));
+    }
+
+    #[test]
+    fn tiny_slack_rhs_lp_preserves_exact_face_under_relative_perturbation() {
+        use exact::num::{PosMag, Sign};
+        let tiny = Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(1_000_000).unwrap());
+        let two_tiny = Q::from_u64_ratio(Sign::Pos, 2, PosMag::from_u64(1_000_000).unwrap());
+        // 3 native vars, 2 degenerate rhs=0 rows + 2 tiny-slack (1e-6, 2e-6) binding rows.
+        // An unscaled 1e-7 perturbation distorts the 1e-6 facet; relative scaling keeps it exact.
+        let native = 3usize;
+        let rows = 4usize;
+        let columns = native + rows;
+        let mut coefficients = Vec::new();
+        // Row 0: x0 - x1 + s0 = 0
+        // Row 1: x1 - x2 + s1 = 0
+        // Row 2: x0 + x2 + s2 = 2e-6
+        // Row 3: x0 + s3 = 1e-6
+        let entries = [
+            (0, 0, Q::one()),
+            (0, 1, Q::one().neg()),
+            (0, native, Q::one()),
+            (1, 1, Q::one()),
+            (1, 2, Q::one().neg()),
+            (1, native + 1, Q::one()),
+            (2, 0, Q::one()),
+            (2, 2, Q::one()),
+            (2, native + 2, Q::one()),
+            (3, 0, Q::one()),
+            (3, native + 3, Q::one()),
+        ];
+        for (row, column, value) in entries {
+            coefficients.push(SparseCoefficient { row, column, value });
+        }
+        let b = vec![Q::zero(), Q::zero(), two_tiny, tiny.clone()];
+        let mut c = vec![Q::zero(); columns];
+        c[0] = Q::from_u64(3).neg();
+        c[1] = Q::from_u64(2).neg();
+        c[2] = Q::one().neg();
+        let matrix = SparseMatrix {
+            rows,
+            columns,
+            coefficients,
+        };
+        let mut master = GrowingMaster::default();
+        let sol = master
+            .solve(&matrix, &b, &c, native)
+            .expect("tiny-slack LP must solve cleanly");
+        assert!(master.repair.is_none());
+        assert!(sol.primal[0] == tiny);
+        assert!(sol.primal[1] == tiny);
+        assert!(sol.primal[2] == tiny);
+        assert!(matches!(
+            check_sparse_lp(&matrix, &b, &c, &sol.primal, &sol.dual),
+            exact::certificate::Verdict::Established { checked } if checked.gap.is_zero()
+        ));
+    }
 }
