@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use intake::execution::{
-    scope_key_from_origins, ExerciseId, GrantReady, Issuance, PolicyBinding, PolicyCursor,
-    PolicyOwner,
+    scope_key_from_origins, ExerciseId, GrantReady, Issuance, IssuanceReceipt, PolicyBinding,
+    PolicyCursor, PolicyOwner,
 };
 use serde::Deserialize;
 use tape::blob::{digest_hex, sha256_bytes};
@@ -64,6 +64,7 @@ pub(crate) struct Grants {
     scope_origins: Option<BTreeSet<String>>,
     receipt: Option<Arc<GrantReady>>,
     pub(crate) last_intent: Option<Seq>,
+    pub(crate) last_intent_by_origin: BTreeMap<String, Seq>,
     pub(crate) rights: Option<Arc<crate::orders::prepare::Rights>>,
     // No writer or socket may keep a superseded publication alive.
     active: Arc<()>,
@@ -212,11 +213,41 @@ impl Grants {
         Ok(())
     }
 
+    pub(crate) fn note_intent(&mut self, origin: &str, seq: Seq) {
+        self.last_intent = Some(match self.last_intent {
+            Some(prev) => Seq(prev.0.max(seq.0)),
+            None => seq,
+        });
+        if !origin.is_empty() {
+            let entry = self
+                .last_intent_by_origin
+                .entry(origin.to_owned())
+                .or_insert(seq);
+            if seq.0 > entry.0 {
+                *entry = seq;
+            }
+        }
+    }
+
+    /// Whether any reservation intent overlapping `origins` landed at or after `through`.
+    /// Unscoped legacy decisions (`origins.is_empty()`) fall back to global `last_intent`.
+    pub(crate) fn intent_at_or_after(&self, origins: &BTreeSet<String>, through: u64) -> bool {
+        if origins.is_empty() {
+            return self.last_intent.is_some_and(|intent| intent.0 >= through);
+        }
+        origins.iter().any(|origin| {
+            self.last_intent_by_origin
+                .get(origin)
+                .is_some_and(|intent| intent.0 >= through)
+        })
+    }
+
     pub(crate) fn stage(&mut self, mut next: Self, seq: Seq) -> Option<Box<Self>> {
         next.seq = Some(seq.0);
         if next.bindings.entries.is_empty() {
             let scoped = next.scope_origins.clone();
             next.last_intent = self.last_intent;
+            next.last_intent_by_origin = self.last_intent_by_origin.clone();
             let mut prior = std::mem::replace(self, next);
             let prior_standing = std::mem::take(&mut prior.standing);
             let prior_staged = std::mem::take(&mut prior.staged);
@@ -377,6 +408,7 @@ impl Grants {
         }
         next.receipt = Some(ready);
         next.last_intent = self.last_intent;
+        next.last_intent_by_origin = self.last_intent_by_origin.clone();
         let next_origins = match explicit_origins {
             Some(origins) if !origins.is_empty() => origins,
             Some(_) | None => next.origins(),
@@ -416,7 +448,15 @@ impl Grants {
         if !Arc::ptr_eq(bindings, &next.bindings) {
             return Err("decision_superseded");
         }
-        if self.last_intent.is_some_and(|intent| intent.0 >= ready.through) {
+        if self.intent_at_or_after(&next.origins(), ready.through) {
+            return Err("reservation_after_proof");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_switch_intent(&self, ready: &GrantReady) -> Result<(), &'static str> {
+        let next = self.candidate(ready)?;
+        if self.intent_at_or_after(&next.origins(), ready.through) {
             return Err("reservation_after_proof");
         }
         Ok(())
@@ -719,6 +759,17 @@ impl Publication {
             Some(cursor) => cursor.clone(),
             None => PolicyCursor::for_scope(self.owner.clone(), scope),
         }
+    }
+
+    /// Highest committed `IssuanceReceipt` across every independent scope cursor, used on
+    /// `decide` restart so `attachment.restore` sees the actual latest custody issuance even
+    /// when live per-island decisions never advance scope `""`.
+    pub(crate) fn latest_issuance(&self) -> Option<IssuanceReceipt> {
+        self.cursors
+            .values()
+            .filter_map(|c| c.prior.as_ref())
+            .max_by_key(|r| r.seq)
+            .cloned()
     }
 
     fn commit_scope_entry(
@@ -1054,10 +1105,31 @@ mod tests {
             "independent scopes must carry distinct cryptographic scope digests"
         );
         // BOTH staged decisions survive concurrently in `grants.staged` for parallel `prepare_grant`.
+        // And `latest_issuance()` reports the highest committed seq across scopes even while scope "" has none.
+        assert!(publication.cursor_for("").prior.is_none());
+        let latest = publication.latest_issuance().expect("latest across scopes");
+        assert_eq!(latest.seq, p_seq.0);
         {
-            let guard = publication.grants.lock().expect("grants");
-            assert!(guard.preparation(k_seq.0).is_ok(), "kalshi staged preserved");
+            let mut guard = publication.grants.lock().expect("grants");
+            let (k_bindings, _) = guard.preparation(k_seq.0).expect("kalshi staged preserved");
             assert!(guard.preparation(p_seq.0).is_ok(), "pmus staged preserved");
+            // Disjoint PMUS reservation intent at seq 500 must NOT fence Kalshi activating at through 450.
+            guard.note_intent("polymarket-us", Seq(500));
+            let k_ready = GrantReady {
+                binding: k_bindings.policy().expect("kalshi binding").clone(),
+                seq: k_seq.0,
+                through: 450,
+                orders: 1,
+                ready: vec!["k-1".into()],
+                failed: BTreeMap::new(),
+            };
+            assert_eq!(guard.verify_switch(&k_bindings, &k_ready), Ok(()));
+            // Same-origin Kalshi reservation intent at seq 500 MUST fence Kalshi with reservation_after_proof.
+            guard.note_intent("kalshi", Seq(500));
+            assert_eq!(
+                guard.verify_switch(&k_bindings, &k_ready),
+                Err("reservation_after_proof")
+            );
         }
 
         // Adversarial: a kalshi-scoped cursor cannot smuggle a polymarket-us order or wrong scope_origins.

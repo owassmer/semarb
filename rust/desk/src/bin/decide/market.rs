@@ -211,7 +211,7 @@ pub(super) struct Feed {
     run: u64,
     latest: Option<u64>,
     last_ns: u64,
-    pending: Option<(u64, usize, usize)>,
+    pending: Option<(u64, u64, usize, usize)>,
     schedule: Vec<Arc<Drain>>,
     gaps: Vec<(u64, u64, u64)>,
 }
@@ -539,6 +539,7 @@ impl Feed {
 
     pub(super) fn seal_read(
         &mut self,
+        sealed_cut: u64,
         obs_digest: &[u8; 32],
         wall_ns: u64,
         monotonic_ns: u64,
@@ -550,7 +551,7 @@ impl Feed {
             return Err("market evidence is in the future".into());
         }
         let end = self.source.position();
-        self.pending = Some((end, self.schedule.len(), self.gaps.len()));
+        self.pending = Some((sealed_cut, end, self.schedule.len(), self.gaps.len()));
         Ok(Read {
             schedule: self.schedule.clone(),
             run: self.run,
@@ -579,7 +580,7 @@ impl Feed {
 
     fn finish(&mut self, tally: &Tally, wall_ns: u64, monotonic_ns: u64) -> Read {
         let end = self.source.position();
-        self.pending = Some((end, self.schedule.len(), self.gaps.len()));
+        self.pending = Some((tally.cut, end, self.schedule.len(), self.gaps.len()));
         Read {
             schedule: self.schedule.clone(),
             run: self.run,
@@ -598,13 +599,32 @@ impl Feed {
     // valuation or submission leaves its drains for the next snapshot.
     // Drains arriving during the solve belong to the next decision too.
     pub(super) fn recorded(&mut self) -> Result<(), String> {
-        let (end, drains, gaps) = self
+        let (_, end, drains, gaps) = self
             .pending
             .take()
             .ok_or("recorded decision without a market read")?;
         self.begin = end;
         self.schedule.drain(..drains);
         self.gaps.drain(..gaps);
+        Ok(())
+    }
+
+    /// Idempotent multi-island acknowledgement: multiple independent islands sealed from the
+    /// same cut (or out-of-order across overlapping cuts) advance the market drain boundary
+    /// once when `ack_cut >= pending_cut` without crashing sibling islands.
+    pub(super) fn recorded_cut(&mut self, ack_cut: u64) -> Result<(), String> {
+        let should_advance = match self.pending {
+            Some((pending_cut, _, _, _)) => ack_cut >= pending_cut,
+            None => false,
+        };
+        if !should_advance {
+            return Ok(());
+        }
+        if let Some((_, end, drains, gaps)) = self.pending.take() {
+            self.begin = end;
+            self.schedule.drain(..drains);
+            self.gaps.drain(..gaps);
+        }
         Ok(())
     }
 
@@ -641,3 +661,40 @@ impl Feed {
 #[cfg(test)]
 #[path = "market/recorded.rs"]
 mod recorded;
+
+#[cfg(test)]
+mod multi_island_tests {
+    use super::*;
+    use tape::shm::changes::ChangesWriter;
+
+    #[test]
+    fn recorded_cut_deduplicates_sibling_islands_and_handles_out_of_order_cuts() {
+        let dir = std::env::temp_dir().join(format!("semarb-market-recorded-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let ring = dir.join("market.ring");
+        let _cells = tape::shm::cells::Cells::create(&ring.with_extension("cells"), 77).expect("cells");
+        let _writer = ChangesWriter::create(&ring.with_extension("changes"), 64, 77).expect("changes");
+        let mut feed = Feed::live(&ring, 77, 0).expect("live feed");
+
+        // Cut 100 seals once, then 3 sibling islands (PMUS, Kalshi, Coinbase) ack cut 100.
+        feed.pending = Some((100, 10, 0, 0));
+        feed.recorded_cut(100).expect("island 1 acks cut 100");
+        assert_eq!(feed.begin, 10);
+        assert!(feed.pending.is_none());
+        feed.recorded_cut(100).expect("island 2 same-cut ack must not crash");
+        feed.recorded_cut(100).expect("island 3 same-cut ack must not crash");
+        assert_eq!(feed.begin, 10);
+
+        // Cut 105 seals while a slower island from cut 100 is still finishing.
+        feed.pending = Some((105, 25, 0, 0));
+        feed.recorded_cut(100).expect("stale island from cut 100 must not consume cut 105 pending");
+        assert_eq!(feed.begin, 10, "begin must stay at 10 until cut >= 105 acks");
+        assert!(feed.pending.is_some());
+        feed.recorded_cut(105).expect("island from cut 105 advances begin cleanly");
+        assert_eq!(feed.begin, 25);
+        assert!(feed.pending.is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

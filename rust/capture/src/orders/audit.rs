@@ -340,9 +340,7 @@ impl Auditor {
                     let receipt = intake::execution::GrantReady::decode_activation(
                         &env.record, seq.0, Some((owner.epoch, owner.run)),
                     )?;
-                    if self.grants.last_intent.is_some_and(|intent| intent.0 >= receipt.through) {
-                        return Err("reservation_after_proof".into());
-                    }
+                    self.grants.verify_switch_intent(&receipt)?;
                     self.grants.activate(std::sync::Arc::new(receipt))?;
                 }
                 Record::Frame { .. }
@@ -769,10 +767,11 @@ impl Auditor {
                 // Guard and direct cancels consume no authorization or
                 // funding. Mirror the live reservation fence exactly.
                 if !admitted.cancel || meta.get("decision").is_some_and(|v| !v.is_null()) {
-                    self.grants.last_intent = Some(match self.scan.custody_original_seq(env.seq).map_err(|e| e.to_string())? {
+                    let intent_seq = match self.scan.custody_original_seq(env.seq).map_err(|e| e.to_string())? {
                         Some(original) => original,
                         None => env.seq,
-                    });
+                    };
+                    self.grants.note_intent(origin, intent_seq);
                 }
                 let recorded = meta.get("liquidity").filter(|value| !value.is_null());
                 let reserved = admitted

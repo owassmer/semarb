@@ -180,7 +180,7 @@ impl DecisionGuard<'_> {
         let rewards_digest = core.prediction.rewards.digest();
         let read = core
             .feed
-            .seal_read(&obs_digest, wall_ns, monotonic_ns, live_cells)?;
+            .seal_read(snapshot.cut, &obs_digest, wall_ns, monotonic_ns, live_cells)?;
         let empty = FillEvidence::default();
         let previous = if reset {
             &empty
@@ -359,10 +359,11 @@ impl Handle {
         Ok(())
     }
 
-    /// Acknowledge a durable decision receipt so its pending drain prefix advances cleanly.
-    pub(super) fn recorded(&self) -> Result<(), String> {
+    /// Acknowledge a durable decision receipt so its pending drain prefix advances cleanly
+    /// (idempotent across multiple islands sealed from the same cut).
+    pub(super) fn recorded_cut(&self, ack_cut: u64) -> Result<(), String> {
         let mut paused = self.pause_for_decision()?;
-        paused.core_mut().feed.recorded()
+        paused.core_mut().feed.recorded_cut(ack_cut)
     }
 
     /// Drain all currently queued `<ring>.changes` entries to idle (used on `--until` terminal
@@ -654,7 +655,9 @@ mod tests {
             .seal_decision(&snap, true, stamp.wall_ns, stamp.monotonic_ns, live_read)
             .unwrap();
         assert!(sealed.read.live_cells.is_some());
-        handle.recorded().unwrap();
+        handle.recorded_cut(snap.cut).unwrap();
+        // Sibling island acking the exact same sealed cut must also succeed cleanly.
+        handle.recorded_cut(snap.cut).unwrap();
 
         // After unpausing and draining to idle, the worker catches up to receipt 3 and delta clears.
         handle.drain_to_idle().unwrap();

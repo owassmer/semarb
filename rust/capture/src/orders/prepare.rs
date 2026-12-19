@@ -528,12 +528,15 @@ pub(crate) fn reconcile(folded: &view::Folded, grants: &Shared, changes: &Change
             retry = true;
             continue;
         };
-        let last_intent = active.last_intent;
+        let blocked = match active.scope_ref(seq) {
+            Some(scope) => active.intent_at_or_after(&scope.origins(), folded.view.cut_u64()),
+            None => false,
+        };
         if let Some(scope) = active.scope_mut(seq) {
             if scope.unspent(i)
                 && scope.prepared[i].as_ref().is_some_and(|slot| Arc::ptr_eq(slot, &old))
             {
-                if last_intent.is_some_and(|intent| intent.0 >= folded.view.cut_u64()) {
+                if blocked {
                     (old.notify)();
                     continue;
                 }

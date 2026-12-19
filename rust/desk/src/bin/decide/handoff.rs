@@ -71,8 +71,9 @@ impl Standby {
     }
 }
 
-/// The reload helper takes the same lock before checking the final
-/// checkpoint, so it cannot interrupt a decision between WAL and seed.
+/// The reload helper takes an exclusive lock on the same file before checking the final
+/// checkpoint, so it drains every concurrent per-scope publisher before swapping without
+/// serializing disjoint venue lanes against each other.
 pub(super) fn publishing(tape: &Path) -> Result<File, String> {
     if OWNER.get().is_none() {
         return Err("standby cannot publish".to_owned());
@@ -82,7 +83,7 @@ pub(super) fn publishing(tape: &Path) -> Result<File, String> {
         .append(true)
         .open(tape.join("decision-publish.lock"))
         .map_err(|e| e.to_string())?;
-    file.lock().map_err(|e| e.to_string())?;
+    file.lock_shared().map_err(|e| e.to_string())?;
     Ok(file)
 }
 
@@ -101,5 +102,37 @@ mod tests {
         drop(owner);
         assert!(acquire(&tape).is_ok());
         std::fs::remove_dir_all(tape).expect("cleanup");
+    }
+
+    #[test]
+    fn publishing_allows_concurrent_scope_lanes_while_blocking_exclusive_handoff_lock() {
+        let tape = std::env::temp_dir().join(format!("sa-pub-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&tape).expect("directory");
+        let _ = OWNER.get_or_init(|| {
+            acquire(&tape).expect("acquire owner for shared publishing test")
+        });
+        let lock_path = tape.join("decision-publish.lock");
+        let g1 = publishing(&tape).expect("first shared scope publisher");
+        let g2 = publishing(&tape).expect("second concurrent shared scope publisher");
+        let probe = File::options()
+            .create(true)
+            .append(true)
+            .open(&lock_path)
+            .expect("probe file");
+        assert!(
+            probe.try_lock().is_err(),
+            "exclusive handoff lock must wait while any scope lane is publishing"
+        );
+        drop(g1);
+        assert!(
+            probe.try_lock().is_err(),
+            "exclusive handoff lock must still wait while second scope lane holds shared lock"
+        );
+        drop(g2);
+        probe
+            .try_lock()
+            .expect("exclusive handoff lock succeeds once all concurrent scope lanes finish");
+        drop(probe);
+        let _ = std::fs::remove_dir_all(tape);
     }
 }

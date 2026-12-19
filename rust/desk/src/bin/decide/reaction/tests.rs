@@ -553,12 +553,37 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     for payload in [json!({"body": {}}), json!({"decision":{"cut":2},"cancel_client_order_id":"prior"})] {
         let mut stale = super::replay::Activations::default();
         stale.stage(&intake::execution::PolicyCursor::new(owner.clone()), 8, committed.digest).unwrap();
-        stale.intent(ack.through, &serde_json::to_vec(&payload).unwrap()).unwrap();
+        stale.intent("kalshi", ack.through, &serde_json::to_vec(&payload).unwrap()).unwrap();
         assert!(stale.accept(&frame, 10).is_err());
+    }
+    // Scoped activation: a disjoint-origin intent at ack.through must NOT fence kalshi, while
+    // a same-origin kalshi intent at ack.through MUST fence it.
+    {
+        let k_cursor = intake::execution::PolicyCursor::for_scope(owner.clone(), "kalshi");
+        let k_binding = intake::execution::PolicyBinding::successor_for_scope(
+            &owner,
+            "kalshi",
+            None,
+            committed.digest,
+        )
+        .unwrap();
+        let k_ack = intake::execution::GrantReady { binding: k_binding, ..ack.clone() };
+        let k_frame = k_ack.activation().unwrap();
+        let mut disjoint = super::replay::Activations::default();
+        disjoint.stage(&k_cursor, 8, committed.digest).unwrap();
+        disjoint
+            .intent("polymarket-us", k_ack.through, &serde_json::to_vec(&json!({"body": {}})).unwrap())
+            .unwrap();
+        disjoint.accept(&k_frame, 10).expect("disjoint origin intent must not fence kalshi");
+        let mut same = super::replay::Activations::default();
+        same.stage(&k_cursor, 8, committed.digest).unwrap();
+        same.intent("kalshi", k_ack.through, &serde_json::to_vec(&json!({"body": {}})).unwrap())
+            .unwrap();
+        assert!(same.accept(&k_frame, 10).is_err(), "same origin intent must fence kalshi");
     }
     for payload in [json!({"guard_cancel":true}), json!({"decision":null,"cancel_client_order_id":"prior"}),
         json!({"cancel_order_ids":["prior"]})] {
-        activations.intent(ack.through, &serde_json::to_vec(&payload).unwrap()).unwrap();
+        activations.intent("kalshi", ack.through, &serde_json::to_vec(&payload).unwrap()).unwrap();
     }
     activations.accept(&frame, 10).unwrap();
     assert!(activations.accept(&frame, 11).is_err());

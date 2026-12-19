@@ -4057,6 +4057,13 @@ fn policy_cursor(lane: &Submitter, scope: &str) -> Result<PolicyCursor, String> 
     serde_json::from_str(&reply).map_err(|e| format!("invalid custody cursor: {e}"))
 }
 
+fn latest_issuance(lane: &Submitter) -> Result<Option<intake::execution::IssuanceReceipt>, String> {
+    let reply = lane
+        .send(br#"{"kind":"latest_issuance"}"#)
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(&reply).map_err(|e| format!("invalid latest custody issuance: {e}"))
+}
+
 struct ScopeLaneMailbox {
     pending: Option<ScopeSubmitJob>,
     stopped: bool,
@@ -4084,7 +4091,7 @@ impl ScopeLane {
     }
 }
 
-type RecordedAck = (AccountEquity, Q, String, intake::execution::IssuanceReceipt);
+type RecordedAck = (u64, AccountEquity, Q, String, intake::execution::IssuanceReceipt);
 
 /// Per-scope async submitter hub: each independent island scope (`"polymarket-us"`, `"kalshi"`,
 /// `"ibkr"`, `"coinbase"`, `"kalshi+polymarket-us"`, or `""` in deterministic `--until` mode)
@@ -4389,7 +4396,7 @@ fn scope_submit_loop(
                     .recorded_ledger
                     .lock()
                     .map_err(|_| "submitter recorded lock poisoned")?;
-                acks.push((equity, at_ns, seed.digest, issued));
+                acks.push((job.cut, equity, at_ns, seed.digest, issued));
             }
             Ok(())
         })();
@@ -5034,7 +5041,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         tally.checkpoint.as_ref().map(|c| &c.seed),
     )?;
     let mut attachment = attachment::Attachment::open(&tape, tally.meaning.catalog_epoch()?)?;
-    let initial = policy_cursor(&Submitter::decisions(&tape), "")?;
+    let decisions_lane = Submitter::decisions(&tape);
+    let initial = policy_cursor(&decisions_lane, "")?;
+    let latest_issued = latest_issuance(&decisions_lane)?;
     let owner = initial.owner.clone();
     let mut zstar_tailer = forecasts.map(|reader| reader.attach(&tape, &initial)).transpose()?;
     // decide's own state comes from its last decision's root, or from nothing and the seed prior.
@@ -5043,10 +5052,14 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     pulse.stage(pulse::Stage::Repairing);
     let landing = Instant::now();
     let (carried, mut pending_feed, mut ledger) =
-        match attachment.restore(&ring, &follower, &mut tally, initial.prior.as_ref())? {
+        match attachment.restore(&ring, &follower, &mut tally, latest_issued.as_ref())? {
             Some((feed, ledger, carried)) => (carried, Some(feed), ledger),
             None => (jump::Carried::genesis(seed_prior(&tape, &mut tally)?), None, Ledger::default()),
         };
+    let mut latest_acked_seq = match &latest_issued {
+        Some(receipt) => receipt.seq,
+        None => 0,
+    };
     (follower, _) = jump::land(&tape, &ring, &blobs, &mut tally, carried, &owner, false)?;
     // What the last landing took, and where decide has followed from since.
     let mut landed = jump::Landed { took: landing.elapsed(), at: Instant::now(), cut: tally.cut };
@@ -5210,13 +5223,16 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             wake = ValuationWake::priced(&all);
         }
         let (submitter_idle, recorded_acks) = submit_hub.drain_recorded()?;
-        for (equity, at_ns, digest, issued) in recorded_acks {
+        for (ack_cut, equity, at_ns, digest, issued) in recorded_acks {
             empirical
                 .as_ref()
                 .ok_or("decision ACK without empirical worker")?
-                .recorded()?;
+                .recorded_cut(ack_cut)?;
             ledger.note(&equity, &at_ns);
-            attachment.acknowledge(digest, issued);
+            if issued.seq >= latest_acked_seq {
+                latest_acked_seq = issued.seq;
+                attachment.acknowledge(digest, issued);
+            }
         }
         // A decide the publishers have left behind stands at the stores' newest frontier rather
         // than taking every step to it: a valuation at a trailing ledger clock judges live books
@@ -5836,8 +5852,8 @@ fn decision_history(tape: &Path, through: Option<&PolicyCursor>) -> Result<Recor
             cursors.clear();
             cursors.insert(String::new(), PolicyCursor::new(run_owner));
         }
-        if let Record::OrderIntent { payload, .. } = &env.record {
-            activations.intent(env.seq.0, payload)?;
+        if let Record::OrderIntent { origin, payload, .. } = &env.record {
+            activations.intent(origin, env.seq.0, payload)?;
         }
         if matches!(&env.record, Record::Frame { origin, channel, kind: intake::execution::ACTIVATION_KIND, .. }
             if origin == intake::execution::VERIFIER_ORIGIN && channel == intake::execution::VERIFIER_CHANNEL)

@@ -30,13 +30,14 @@ mod marks;
 pub(crate) struct Activations {
     staged: BTreeMap<u64, (String, intake::execution::PolicyBinding)>,
     last_intent: Option<u64>,
+    last_intent_by_origin: BTreeMap<String, u64>,
     accepted: BTreeMap<u64, intake::execution::GrantReady>,
 }
 
 impl Activations {
     /// Direct cancellations, including guard cancels, do not consume
     /// funding. A cancellation exercising a policy does consume its slot.
-    pub(crate) fn intent(&mut self, seq: u64, payload: &[u8]) -> Result<(), String> {
+    pub(crate) fn intent(&mut self, origin: &str, seq: u64, payload: &[u8]) -> Result<(), String> {
         #[derive(Deserialize)]
         struct Intent {
             decision: Option<serde::de::IgnoredAny>,
@@ -50,7 +51,19 @@ impl Activations {
             || intent.cancel_client_order_id.is_some()
             || intent.cancel_order_ids.is_some_and(|ids| !ids.is_empty()))
         {
-            self.last_intent = Some(seq);
+            self.last_intent = Some(match self.last_intent {
+                Some(prev) => prev.max(seq),
+                None => seq,
+            });
+            if !origin.is_empty() {
+                let entry = self
+                    .last_intent_by_origin
+                    .entry(origin.to_owned())
+                    .or_insert(seq);
+                if seq > *entry {
+                    *entry = seq;
+                }
+            }
         }
         Ok(())
     }
@@ -94,13 +107,22 @@ impl Activations {
             .next()
             .map(|(_, b)| (b.owner.epoch, b.owner.run));
         let grant = intake::execution::GrantReady::decode_activation(record, seq, first_owner)?;
-        let Some((_, (_, binding))) = self.staged.remove_entry(&grant.seq) else {
+        let Some((_, (scope, binding))) = self.staged.remove_entry(&grant.seq) else {
             return Err("activation does not match the staged decision".into());
         };
         if grant.binding != binding {
             return Err("activation does not match the staged decision".into());
         }
-        if self.last_intent.is_some_and(|intent| intent >= grant.through) {
+        let fenced = if scope.is_empty() {
+            self.last_intent.is_some_and(|intent| intent >= grant.through)
+        } else {
+            scope.split('+').any(|origin| {
+                self.last_intent_by_origin
+                    .get(origin)
+                    .is_some_and(|&intent| intent >= grant.through)
+            })
+        };
+        if fenced {
             return Err("activation proof predates a reservation".into());
         }
         self.accepted.insert(grant.seq, grant);

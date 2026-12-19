@@ -632,7 +632,7 @@ fn live_cells_overlay_ahead_of_empirical_drain_replays_byte_identical_and_reject
         .max(1);
     let obs_digest = live_tally.prediction.obs.digest();
     let recorded_read = emp_feed
-        .seal_read(&obs_digest, wall_ns, mono_ns, Some(live_read))
+        .seal_read(live_tally.cut, &obs_digest, wall_ns, mono_ns, Some(live_read))
         .unwrap();
     let cited = serde_json::to_value(&recorded_read).unwrap();
     assert!(cited.get("live_cells").is_some());

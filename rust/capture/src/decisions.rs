@@ -374,6 +374,11 @@ pub(crate) fn serve(
                 Ok(body) => { let _ = pending.reply(true, &body); }
                 Err(error) => { let _ = pending.reply(false, &error.to_string()); }
             }
+        } else if matches!(&header, Ok(h) if h.kind == "latest_issuance") {
+            match serde_json::to_string(&publication.latest_issuance()) {
+                Ok(body) => { let _ = pending.reply(true, &body); }
+                Err(error) => { let _ = pending.reply(false, &error.to_string()); }
+            }
         } else if matches!(header, Ok(h) if h.kind == "prepare_grant") {
             if let Err(error) = tx.try_send(pending) {
                 let pending = match error {

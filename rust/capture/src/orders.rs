@@ -4271,7 +4271,7 @@ fn handle_order(
             }
             let append = writer.append_durable_with_deps(intent, &evidence_seqs);
             if let Ok(env) = &append {
-                current.last_intent = Some(env.seq);
+                current.note_intent(origin, env.seq);
             }
             append
         }
@@ -4317,7 +4317,7 @@ fn handle_order(
             }
             let append = writer.append_durable_with_deps(intent, &evidence_seqs);
             if let Ok(env) = &append {
-                current.last_intent = Some(env.seq);
+                current.note_intent(origin, env.seq);
             }
             append
         }
@@ -4480,9 +4480,13 @@ impl WalWorker {
                 return;
             }
         };
-        if let Some(last) = committed.last() {
+        if !committed.is_empty() {
             if let Ok(mut current) = inbox.grants.lock() {
-                current.last_intent = Some(last.seq);
+                for env in &committed {
+                    if let Record::OrderIntent { origin, .. } = &env.record {
+                        current.note_intent(origin, env.seq);
+                    }
+                }
             }
         }
         for (order, env) in done.orders.into_iter().zip(committed) {
