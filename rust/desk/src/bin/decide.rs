@@ -810,17 +810,38 @@ struct OriginBankrollSnapshot {
     working: Vec<desk::outcome::world::WorkingOrder>,
 }
 
-/// Per-island dirty tracker owned by the `"prepare"` thread: maps bankroll changes, Z* read
-/// changes, semantic updates, series dependencies, and retired islands strictly to the exact
-/// affected origins — zero global dirty flag.
+type IslandSolverCache = (
+    Arc<desk::outcome::joint::FundingState>,
+    Arc<conditional::Selections>,
+);
+
+/// Per-island dirty tracker and warm solver cache owned by the `"prepare"` thread: maps bankroll
+/// changes, Z* read changes, semantic updates, series dependencies, and retired islands strictly
+/// to the exact affected origins, and keeps a dedicated `(FundingState, Selections)` per
+/// `scope_key` so concurrent islands never evict each other's warm geometry/frontier caches.
 #[derive(Default)]
 struct IslandTracker {
     seen_islands: BTreeMap<String, BTreeSet<String>>,
     bankroll_by_origin: BTreeMap<String, OriginBankrollSnapshot>,
     zstar_by_origin: BTreeMap<String, Vec<Arc<desk::outcome::forecast::reader::Bound>>>,
+    caches: BTreeMap<String, IslandSolverCache>,
 }
 
 impl IslandTracker {
+    fn cache_for(&mut self, scope_key: &str) -> IslandSolverCache {
+        let entry = self
+            .caches
+            .entry(scope_key.to_owned())
+            .or_insert_with(|| (Arc::default(), Arc::default()));
+        (Arc::clone(&entry.0), Arc::clone(&entry.1))
+    }
+
+    fn reset(&mut self) {
+        self.caches.clear();
+        self.seen_islands.clear();
+        self.bankroll_by_origin.clear();
+        self.zstar_by_origin.clear();
+    }
     fn diff_bankroll(&mut self, bankroll: &BankrollState, dirty: &mut BTreeSet<String>) {
         let mut next: BTreeMap<String, OriginBankrollSnapshot> = BTreeMap::new();
         for pool in &bankroll.pools {
@@ -2047,6 +2068,8 @@ fn prepare_at_mode(
     });
     match mode {
         DispatchMode::Single => {
+            let funding = Arc::clone(&shared.funding);
+            let admissions = Arc::clone(&shared.admissions);
             let search = build_island_search(
                 shared,
                 scoped,
@@ -2054,10 +2077,15 @@ fn prepare_at_mode(
                 None,
                 menu,
                 change,
+                funding,
+                admissions,
             );
             Ok(Some(PreparedWork::Single(search)))
         }
         DispatchMode::Islands { tracker, reaction_base } => {
+            if fold.reset {
+                tracker.reset();
+            }
             let laws = desk::outcome::joint::LawBook::with_forecast(
                 &shared.credal.laws,
                 &shared.forecast_delta,
@@ -2130,9 +2158,11 @@ fn prepare_at_mode(
                 let island_menu = menu_digest(&island.scoped);
                 let mut island_snap = reaction_base.publication();
                 island_snap.freeze(&island.scoped, island_menu, Arc::clone(&books.clocks))?;
-                // Each island gets its OWN independent `conditional::Change` so a newer tick on
-                // Venue A never interrupts an in-flight search on Venue B.
+                // Each island gets its OWN independent `conditional::Change` and dedicated
+                // `(FundingState, Selections)` warm solver cache so concurrent islands never
+                // interrupt or evict each other's solver geometry/frontier caches.
                 let island_change = Arc::new(conditional::Change::default());
+                let (island_funding, island_admissions) = tracker.cache_for(&island.scope_key);
                 let search = build_island_search(
                     Arc::clone(&shared),
                     island.scoped,
@@ -2140,6 +2170,8 @@ fn prepare_at_mode(
                     Some(island.origins),
                     island_menu,
                     Some(Arc::clone(&island_change)),
+                    island_funding,
+                    island_admissions,
                 );
                 works.push(IslandWork {
                     scope_key: island.scope_key,
@@ -2150,35 +2182,43 @@ fn prepare_at_mode(
             }
             // Any previously active island whose origins disappeared completely emits a scoped
             // Hold on its own `scope_key` so its grants revoke without touching other venues.
-            for (old_scope, old_origins) in &tracker.seen_islands {
-                if old_origins.iter().all(|o| !active_origins.contains(o)) {
-                    let empty_scoped = Scoped {
-                        cut: scoped.cut,
-                        chain: scoped.chain,
-                        menus: Vec::new(),
-                        refusals: BTreeMap::new(),
-                        timing: scoped.timing.clone(),
-                    };
-                    let empty_bankroll = bankroll.for_origins(old_origins);
-                    let hold_menu = menu_digest(&empty_scoped);
-                    let mut hold_snap = reaction_base.publication();
-                    hold_snap.freeze(&empty_scoped, hold_menu, Arc::clone(&books.clocks))?;
-                    let search = build_island_search(
-                        Arc::clone(&shared),
-                        empty_scoped,
-                        empty_bankroll,
-                        Some(old_origins.clone()),
-                        hold_menu,
-                        None,
-                    );
-                    works.push(IslandWork {
-                        scope_key: old_scope.clone(),
-                        search,
-                        snapshot: hold_snap,
-                        change: None,
-                    });
-                }
+            let retired_scopes: Vec<(String, BTreeSet<String>)> = tracker
+                .seen_islands
+                .iter()
+                .filter(|(_, old_origins)| old_origins.iter().all(|o| !active_origins.contains(o)))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (old_scope, old_origins) in retired_scopes {
+                let empty_scoped = Scoped {
+                    cut: scoped.cut,
+                    chain: scoped.chain,
+                    menus: Vec::new(),
+                    refusals: BTreeMap::new(),
+                    timing: scoped.timing.clone(),
+                };
+                let empty_bankroll = bankroll.for_origins(&old_origins);
+                let hold_menu = menu_digest(&empty_scoped);
+                let mut hold_snap = reaction_base.publication();
+                hold_snap.freeze(&empty_scoped, hold_menu, Arc::clone(&books.clocks))?;
+                let (island_funding, island_admissions) = tracker.cache_for(&old_scope);
+                let search = build_island_search(
+                    Arc::clone(&shared),
+                    empty_scoped,
+                    empty_bankroll,
+                    Some(old_origins),
+                    hold_menu,
+                    None,
+                    island_funding,
+                    island_admissions,
+                );
+                works.push(IslandWork {
+                    scope_key: old_scope,
+                    search,
+                    snapshot: hold_snap,
+                    change: None,
+                });
             }
+            tracker.caches.retain(|scope, _| next_seen.contains_key(scope));
             tracker.seen_islands = next_seen;
             Ok(Some(PreparedWork::Islands(works)))
         }
@@ -2247,6 +2287,7 @@ struct SharedPricing {
     concurrent: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_island_search(
     shared: Arc<SharedPricing>,
     scoped: Scoped,
@@ -2254,6 +2295,8 @@ fn build_island_search(
     scope_origins: Option<BTreeSet<String>>,
     menu: [u8; 32],
     change: Option<Arc<conditional::Change>>,
+    funding: Arc<desk::outcome::joint::FundingState>,
+    admissions: Arc<conditional::Selections>,
 ) -> IslandSearch {
     conditional::valuation(shared.concurrent, move |ready| {
         let valid = desk::outcome::credal::OrderRef::validity(
@@ -2333,13 +2376,13 @@ fn build_island_search(
         let shared_ref = Arc::clone(&shared);
         conditional::publish(
             conditional::Pricing {
-                funding: &shared.funding,
+                funding: &funding,
                 scoped: &scoped,
                 bankroll: &bankroll,
                 credal: &laws,
                 contingent: contingent_ref,
                 listings: listings_ref,
-                admissions: &shared.admissions,
+                admissions: &admissions,
                 selection_limit: shared.selection_limit,
                 replay_refined: shared.replay_refined,
                 interrupted_branches: shared.interrupted_branches.clone(),
@@ -2623,7 +2666,7 @@ fn build_island_search(
                     .expiry
                     .filter(|_| shared.concurrent && !decision_timed_out && !decision_refined)
                 {
-                    improvement = shared.funding.refinement(end)?;
+                    improvement = funding.refinement(end)?;
                 }
                 Ok(())
             },
