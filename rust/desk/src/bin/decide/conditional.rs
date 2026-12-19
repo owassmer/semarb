@@ -1166,11 +1166,15 @@ fn run(
 
     // On a live cut (`expiry.is_some() || change.is_some()`), solve the active decision first
     // uncontended so speculative future conditional branches never starve or discard a live
-    // executable decision. Spend remaining budget before `branch_expiry` (and before a newer cut
-    // supersedes this one) on speculative branches, recording unfinished branches in
-    // `interrupted_branches` for exact deterministic replay.
+    // executable decision. Then spend up to `LIVE_BRANCH_BUDGET` (bounded by `branch_expiry`)
+    // solving conditional branches even when active emitted orders or ticks arrived during the
+    // active solve, so resting quotes never turn off pre-armed `orders-reactor` triggers
+    // (CONSTITUTION.md §6.3, §7.1). Unfinished branches record in `interrupted_branches` for
+    // exact deterministic replay.
     let (active, results, repriced) = if input.expiry.is_some() || input.change.is_some() {
         let active_stop = Arc::clone(&auction.stop);
+        let active_certified_early = Arc::new(AtomicBool::new(false));
+        let mark_early = Arc::clone(&active_certified_early);
         let active_priced = input.solve(input.credal, None, None, active_expiry, &auction, |priced| {
             if !priced
                 .decision
@@ -1179,32 +1183,29 @@ fn run(
                 .any(|&i| input.unavailable(&priced.joint.columns[i], None))
             {
                 if !priced.decision.changed.is_empty() {
-                    // A certified executable portfolio is sent now. Repricing its binding
-                    // capital is the next comparison's work, recorded as interrupted here.
+                    // Stop expanding the active solve once a certified executable portfolio
+                    // exists; `auction.stop` is cleared right below so conditional branches run.
+                    mark_early.store(true, Ordering::Release);
                     active_stop.store(true, Ordering::Release);
                 } else if let Some(change) = &input.change {
+                    mark_early.store(true, Ordering::Release);
                     change.certified(&active_stop);
                 }
             }
         })?;
-        let active_qualified = active_priced.decision.tier.is_some()
-            && !active_priced
-                .decision
-                .changed
-                .iter()
-                .any(|&i| input.unavailable(&active_priced.joint.columns[i], None));
-        let active_has_orders = active_qualified && !active_priced.decision.changed.is_empty();
-        // Never hold back already-certified live executable orders to spend tens of seconds
-        // speculating on hundreds of hypothetical future conditional branches. All unrun branch
-        // indices are recorded in `interrupted_branches` for exact deterministic replay.
+        // Clearing our own active early-stop flag lets conditional branch workers run instead
+        // of poisoning `auction.stop` (an external expiry still stops them via `live_branch_expiry`).
+        if active_certified_early.load(Ordering::Acquire)
+            && input.expiry.is_none_or(|end| Instant::now() < end)
+        {
+            auction.stop.store(false, Ordering::Release);
+        }
         let live_branch_expiry = match branch_expiry {
             Some(t) => Some(t),
             None => Some(Instant::now() + LIVE_BRANCH_BUDGET),
         };
         let skip_branches = active_priced.decision.timed_out
-            || active_has_orders
             || auction.stop.load(Ordering::Acquire)
-            || (active_qualified && input.change.as_deref().is_some_and(Change::changed))
             || live_branch_expiry.is_some_and(|t| Instant::now() >= t);
         if skip_branches {
             (Some(active_priced), BTreeMap::new(), BTreeMap::new())
@@ -1218,10 +1219,6 @@ fn run(
                 .min(work.len());
             let (send, answers) = std::sync::mpsc::channel::<Result<Answer, String>>();
             let send = Arc::new(send);
-            if let Some(change) = &input.change {
-                let _ = change.sender.set(Arc::downgrade(&send));
-                change.pending.fetch_or(false, Ordering::AcqRel);
-            }
             let collected = std::thread::scope(|scope| -> Result<Answers, String> {
                 let auction = &auction;
                 for _ in 0..workers {
@@ -1259,10 +1256,10 @@ fn run(
                 drop(send);
                 let out = collect(
                     &answers,
-                    input.change.as_deref(),
+                    None,
                     &auction.stop,
                     live_branch_expiry,
-                    active_qualified,
+                    false,
                 )?;
                 auction.stop.store(true, Ordering::Relaxed);
                 drop(answers);

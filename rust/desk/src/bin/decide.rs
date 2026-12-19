@@ -8303,6 +8303,39 @@ mod tests {
         assert_eq!(preferred.active, 0);
         assert!(preferred.displaced.is_some());
         assert!(preferred.priced.decision.units == preferred.priced.joint.hold);
+
+        // Live mode (`expiry = Some(...)`) with an already-profitable active order MUST still
+        // run conditional branches (never skipping them via `active_has_orders` or poisoned
+        // `auction.stop`), and deterministic replay must reproduce identical branches and orders.
+        let live_preferred = price_with_replay(
+            vec![],
+            BTreeMap::new(),
+            false,
+            Some(Instant::now() + Duration::from_secs(5)),
+            &times,
+            &scoped,
+            &weaker,
+            &competing,
+        );
+        assert!(
+            live_preferred.interrupted.is_empty(),
+            "live mode with profitable active order must not skip conditional branches: {:?}",
+            live_preferred.branches
+        );
+        assert_eq!(live_preferred.requests.len(), 1);
+        assert!(live_preferred.displaced.is_some());
+        let live_replay = price_with_replay(
+            live_preferred.interrupted.clone(),
+            live_preferred.repriced.clone(),
+            live_preferred.priced.decision.timed_out,
+            None,
+            &times,
+            &scoped,
+            &weaker,
+            &competing,
+        );
+        assert_eq!(live_preferred.branches, live_replay.branches);
+        assert!(live_preferred.requests == live_replay.requests);
         assert!(preferred.requests == survivor.requests);
         competing.reverse();
         let permuted = price(vec![], false, &times, &scoped, &weaker, &competing);
