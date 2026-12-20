@@ -294,7 +294,7 @@ impl PricingSnapshot {
             quotes: Arc::new(quotes_of(view)),
             market_listings: listings,
             drivers: Arc::default(),
-            ticks: Arc::new(view.market.stream_ticks().clone()),
+            ticks: Arc::new(filter_pricing_ticks(view.market.stream_ticks())),
             clock_bound_ns: view.clock_bound_ns(),
         })
     }
@@ -642,6 +642,9 @@ impl Projector {
         let moved_series_batches = self.moved_series.len();
         for moved in std::mem::take(&mut self.moved_series) {
             for key in moved.iter() {
+                if !crate::outcome::observation::is_pricing_relevant_series(&key.0, &key.1) {
+                    continue;
+                }
                 if !self.series.contains(key) {
                     self.series.insert(key.clone());
                 }
@@ -1065,51 +1068,74 @@ impl Projector {
         })
     }
 
-    /// Bring the series values to the view's cut: a fresh projection copies them all, a reread
-    /// diffs against retained ticks to report every moved series, and a normal linked step
-    /// re-reads only the series moved since the last step, under every label.
+    /// Bring the pricing-relevant series values to the view's cut: skips unrelated high-cardinality
+    /// telemetry series (e.g. 400k+ sports game-stat ticks) in `O(1)` per `(party, quantity)` while
+    /// keeping 100% of publisher fixing streams, indicative bid/ask quote streams, and option
+    /// IV/forward instrument streams bit-for-bit intact.
     fn step_ticks(&mut self, view: &view::Folded, reread: bool) {
         if self.cut.is_some() && !reread && self.series.is_empty() {
             return;
         }
         let published = view.market.stream_ticks();
-        let ticks = Arc::make_mut(&mut self.ticks);
         if self.cut.is_none() {
-            ticks.clone_from(published);
+            *Arc::make_mut(&mut self.ticks) = filter_pricing_ticks(published);
             return;
         }
         if reread {
+            let next = filter_pricing_ticks(published);
+            let ticks = Arc::make_mut(&mut self.ticks);
             let mut diff = false;
-            for (key, value) in published {
+            for (key, value) in &next {
                 if ticks.get(key) != Some(value) {
                     self.series.insert((key.0.clone(), key.1.clone()));
                     diff = true;
                 }
             }
             for key in ticks.keys() {
-                if !published.contains_key(key) {
+                if !next.contains_key(key) {
                     self.series.insert((key.0.clone(), key.1.clone()));
                     diff = true;
                 }
             }
             if diff {
-                ticks.clone_from(published);
+                *ticks = next;
             }
             return;
         }
+        let mut any_relevant = false;
         for (party, quantity) in &self.series {
+            if crate::outcome::observation::is_pricing_relevant_series(party, quantity) {
+                any_relevant = true;
+                break;
+            }
+        }
+        if !any_relevant {
+            return;
+        }
+        let ticks = Arc::make_mut(&mut self.ticks);
+        for (party, quantity) in &self.series {
+            if !crate::outcome::observation::is_pricing_relevant_series(party, quantity) {
+                continue;
+            }
             let start = (party.clone(), quantity.clone(), String::new());
             let within = |key: &view::state::StreamTickKey| key.0 == *party && key.1 == *quantity;
             let stale: Vec<_> = ticks
                 .range(start.clone()..)
                 .take_while(|(key, _)| within(key))
-                .filter(|(key, _)| !published.contains_key(*key))
+                .filter(|(key, _)| {
+                    !published
+                        .get(*key)
+                        .is_some_and(|v| crate::outcome::observation::is_pricing_relevant_tick(key, v))
+                })
                 .map(|(key, _)| key.clone())
                 .collect();
             for key in stale {
                 ticks.remove(&key);
             }
             for (key, value) in published.range(start..).take_while(|(key, _)| within(key)) {
+                if !crate::outcome::observation::is_pricing_relevant_tick(key, value) {
+                    continue;
+                }
                 if ticks.get(key) != Some(value) {
                     ticks.insert(key.clone(), value.clone());
                 }
@@ -1748,10 +1774,145 @@ impl Projector {
     }
 }
 
+/// Extract only the pricing-relevant subset of `view.market.stream_ticks()` (publisher fixing
+/// streams, indicative bid/ask quote streams, and declared option IV/forward instrument streams),
+/// skipping unrelated high-cardinality venue telemetry such as sports game-stat milestones.
+fn filter_pricing_ticks(
+    published: &BTreeMap<view::state::StreamTickKey, view::StreamTickState>,
+) -> BTreeMap<view::state::StreamTickKey, view::StreamTickState> {
+    let mut out = BTreeMap::new();
+    let mut prev: Option<(&Key, &Key, bool)> = None;
+    for (key, value) in published {
+        let series_relevant = match prev {
+            Some((p, q, ok)) if p == &key.0 && q == &key.1 => ok,
+            _ => {
+                let ok = crate::outcome::observation::is_pricing_relevant_series(&key.0, &key.1);
+                prev = Some((&key.0, &key.1, ok));
+                ok
+            }
+        };
+        if series_relevant && crate::outcome::observation::is_pricing_relevant_tick(key, value) {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    out
+}
+
 /// The course `account` binds under on `listing` at `origin`, as the venue's terms state it.
 fn course_of(view: &view::Folded, origin: &str, listing: &Listing, account: &str, at: &UtcInstant) -> Result<Course, String> {
     let (venue, lot, tick, units, admits_sell) = Fold::venue_for(view, origin, listing, Some(account), at)
         .map_err(|e| format!("book: venue terms: {e}"))?;
     let venue = venue.map_err(|e| format!("book: venue terms: {e}"))?;
     Ok(Course { venue: Arc::new(venue), lot, tick, units, admits_sell, plans: Arc::default() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::{
+        name::{Party, Quantity, Scoped},
+        num::{PosQ, Q},
+        unit::{Denominator, Dimension, UnitSpec},
+    };
+    use view::StreamTickState;
+
+    fn mk_tick(
+        party_reg: &[u8],
+        party_code: &[u8],
+        qty_reg: &[u8],
+        qty_code: &[u8],
+        label: &str,
+        cut: u64,
+    ) -> (view::state::StreamTickKey, StreamTickState) {
+        let party = Party::of(Scoped::of(party_reg, party_code));
+        let quantity = Quantity::of(Scoped::of(qty_reg, qty_code));
+        let key = (
+            scoped_key(party.id()),
+            scoped_key(quantity.id()),
+            label.to_owned(),
+        );
+        let state = StreamTickState {
+            party,
+            quantity,
+            stream_label: label.to_owned(),
+            value: Q::one(),
+            unit: UnitSpec::of(Dimension::Ratio, Denominator::One, PosQ::one()),
+            valid_at: None,
+            cut,
+            stamp: Stamp {
+                wall_ns: cut,
+                monotonic_ns: cut,
+            },
+        };
+        (key, state)
+    }
+
+    #[test]
+    fn pricing_tick_filter_retains_publisher_and_quote_streams_and_excludes_unrelated_telemetry() {
+        let mut published = BTreeMap::new();
+        let (pub_key, pub_tick) = mk_tick(
+            b"publisher",
+            b"cfbenchmarks",
+            b"cfbenchmarks",
+            b"BRTI",
+            "brti",
+            1,
+        );
+        let (bid_key, bid_tick) = mk_tick(
+            b"venue",
+            b"deribit",
+            b"deribit",
+            b"BTC-PERP:bestBid",
+            "BTC-PERP",
+            2,
+        );
+        let (ask_key, ask_tick) = mk_tick(
+            b"venue",
+            b"deribit",
+            b"deribit",
+            b"BTC-PERP:ask",
+            "BTC-PERP",
+            3,
+        );
+        // Adversarial non-pricing telemetry (mimicking 400k+ sports game-stat milestones).
+        let (stat_key, stat_tick) = mk_tick(
+            b"venue",
+            b"kalshi",
+            b"live_data",
+            b"milestone_stat_points",
+            "uuid-1234",
+            4,
+        );
+        // Adversarial mismatched quote label (`lhs != label`).
+        let (bad_quote_key, bad_quote_tick) = mk_tick(
+            b"venue",
+            b"deribit",
+            b"deribit",
+            b"ETH-PERP:bestBid",
+            "BTC-PERP",
+            5,
+        );
+        for (k, v) in [
+            (pub_key.clone(), pub_tick),
+            (bid_key.clone(), bid_tick),
+            (ask_key.clone(), ask_tick),
+            (stat_key.clone(), stat_tick),
+            (bad_quote_key.clone(), bad_quote_tick),
+        ] {
+            published.insert(k, v);
+        }
+        let filtered = filter_pricing_ticks(&published);
+        assert!(filtered.contains_key(&pub_key), "publisher fixing tick must be retained");
+        assert!(filtered.contains_key(&bid_key), "indicative :bestBid quote tick must be retained");
+        assert!(filtered.contains_key(&ask_key), "indicative :ask quote tick must be retained");
+        assert!(
+            !filtered.contains_key(&stat_key),
+            "unrelated venue telemetry tick must be excluded from Projector.ticks"
+        );
+        assert!(
+            !filtered.contains_key(&bad_quote_key),
+            "mismatched quote-label tick must be excluded from Projector.ticks"
+        );
+        assert_eq!(filtered.len(), 3);
+    }
 }

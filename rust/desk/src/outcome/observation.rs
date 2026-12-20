@@ -73,6 +73,23 @@ mod statistic;
 pub use delta::{ForecastDelta, ForecastOutput, SegmentId};
 pub use regions::{ConditionalLaw, FixingRegion, Fixings, Forecast, CELL_PLACES};
 
+/// Exact `(party, quantity)`-level necessary condition for any tick readable through
+/// [`Source::stream_ticks`]: authoritative fixing publisher streams (`party.0 == PUBLISHER`),
+/// indicative bid/ask quote streams (`quote_side`), or option IV/forward instrument streams
+/// (`intake::series_meaning`). Skips unrelated high-cardinality venue telemetry streams (such as
+/// 400k+ sports game-stat milestones) in `O(1)` without copying or indexing them.
+pub(crate) fn is_pricing_relevant_series(party: &Key, quantity: &Key) -> bool {
+    party.0 == PUBLISHER || drivers::is_surface_or_quote_series(party, quantity)
+}
+
+/// Exact tick-level predicate for [`Source::stream_ticks`] consumers.
+pub(crate) fn is_pricing_relevant_tick(
+    key: &view::state::StreamTickKey,
+    tick: &view::StreamTickState,
+) -> bool {
+    key.0 .0 == PUBLISHER || drivers::is_surface_or_quote_tick(key, tick)
+}
+
 /// A published series: its publisher, by its key in the registry of publishers, and the
 /// publisher's own identifier of it. A fixing names its series this way, and so does a tick
 /// relayed under its publisher's name.

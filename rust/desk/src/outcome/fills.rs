@@ -649,7 +649,7 @@ impl Support {
 #[derive(Default)]
 pub struct FillIndex {
     seen: bool,
-    directory: Arc<segments::Directory>,
+    directory: segments::Directory,
     segments: std::collections::HashMap<String, std::collections::HashMap<Key, segments::Cached>>,
     bands: BTreeMap<BandInputs, (Q, Q, Q)>,
 }

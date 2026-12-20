@@ -21,6 +21,17 @@ mod surface;
 pub(super) use surface::Surfaces;
 mod transport;
 
+pub(super) fn is_surface_or_quote_series(party: &Key, quantity: &Key) -> bool {
+    transport::is_quote_stream_quantity(quantity) || Surfaces::has_series_meaning(party, quantity)
+}
+
+pub(super) fn is_surface_or_quote_tick(
+    key: &view::state::StreamTickKey,
+    tick: &view::StreamTickState,
+) -> bool {
+    transport::is_quote_stream_key(key) || Surfaces::subject(tick).is_some()
+}
+
 // classified(wire_fact): the annual IV convention is 365 twenty-four-hour days.
 const YEAR: f64 = 31_536_000.0;
 // classified(estimated_band): annualized 20%-120% cold-start vol envelope before first returns or IV.

@@ -108,52 +108,118 @@ pub(super) fn cold_segment(
     }
 }
 
+// classified(measured_machine): 256 CoW shards isolate FillLaws directory updates across concurrent SearchPool cuts without cloning 200k+ entries
+const DIR_SHARDS: usize = 256;
+// classified(measured_machine): 4096-slot CoW key chunks bound per-cut key-vector CoW copies to 32 KiB
+const DIR_KEY_CHUNK: usize = 4096;
+
 // The key directory survives repricing and changes in row counts. Offsets
 // belong to the current publication alone, so an older search can finish
-// against its own law order even as listing membership changes.
-#[derive(Default, Clone)]
+// against its own law order even as listing membership changes. Sharded CoW
+// storage ensures concurrent SearchPool holds of an older cut never trigger
+// a full 200k-entry directory clone on the next cut.
+#[derive(Clone)]
 pub(super) struct Directory {
-    keys: Vec<Arc<Key>>,
-    positions: BTreeMap<Arc<Key>, Vec<usize>>,
+    len: usize,
+    keys: Vec<Arc<Vec<Arc<Key>>>>,
+    positions: [Arc<HashMap<Arc<Key>, Vec<usize>>>; DIR_SHARDS],
+}
+
+impl Default for Directory {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            keys: Vec::new(),
+            positions: std::array::from_fn(|_| Arc::default()),
+        }
+    }
 }
 
 impl Directory {
+    fn shard_idx(key: &Key) -> usize {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        let mask = u64::try_from(DIR_SHARDS - 1).expect("dir shard mask fits u64");
+        usize::try_from(h.finish() & mask).expect("dir shard index fits usize")
+    }
+
+    fn key_at(&self, slot: usize) -> Option<&Arc<Key>> {
+        self.keys
+            .get(slot / DIR_KEY_CHUNK)
+            .and_then(|chunk| chunk.get(slot % DIR_KEY_CHUNK))
+    }
+
+    fn positions(&self, key: &Key) -> Option<&Vec<usize>> {
+        self.positions[Self::shard_idx(key)].get(key)
+    }
+
     fn retire(&mut self, slot: usize) {
-        let key = self.keys.pop().expect("retiring last native slot");
-        let positions = self.positions.get_mut(&key).expect("published native key");
+        let chunk = self.keys.last_mut().expect("retiring last native chunk");
+        let key = Arc::make_mut(chunk)
+            .pop()
+            .expect("retiring last native slot");
+        if chunk.is_empty() {
+            self.keys.pop();
+        }
+        self.len -= 1;
+        let shard = Arc::make_mut(&mut self.positions[Self::shard_idx(&key)]);
+        let positions = shard.get_mut(&key).expect("published native key");
         assert_eq!(positions.pop(), Some(slot));
         if positions.is_empty() {
-            self.positions.remove(&key);
+            shard.remove(&key);
         }
     }
 
     fn truncate(&mut self, len: usize) {
-        while self.keys.len() > len {
-            self.retire(self.keys.len() - 1);
+        while self.len > len {
+            self.retire(self.len - 1);
         }
     }
 
-    fn bind(shared: &mut Arc<Self>, slot: usize, key: &Key) {
-        if shared.keys.get(slot).is_some_and(|old| old.as_ref() == key) {
+    fn bind(&mut self, slot: usize, key: &Key) {
+        if self.key_at(slot).is_some_and(|old| old.as_ref() == key) {
             return;
         }
-        let directory = Arc::make_mut(shared);
-        let key = Arc::new(key.clone());
-        if let Some(old) = directory.keys.get_mut(slot) {
-            let positions = directory
-                .positions
-                .get_mut(old)
-                .expect("published native key");
+        let new_key = Arc::new(key.clone());
+        let chunk_idx = slot / DIR_KEY_CHUNK;
+        let offset = slot % DIR_KEY_CHUNK;
+        if slot < self.len {
+            let old = {
+                let chunk = Arc::make_mut(&mut self.keys[chunk_idx]);
+                std::mem::replace(&mut chunk[offset], Arc::clone(&new_key))
+            };
+            let old_shard = Arc::make_mut(&mut self.positions[Self::shard_idx(&old)]);
+            let positions = old_shard.get_mut(&old).expect("published native key");
             positions.remove(positions.binary_search(&slot).expect("native slot"));
             if positions.is_empty() {
-                directory.positions.remove(old);
+                old_shard.remove(&old);
             }
-            *old = key.clone();
         } else {
-            directory.keys.push(key.clone());
+            debug_assert_eq!(slot, self.len);
+            if offset == 0 {
+                self.keys.push(Arc::new(Vec::with_capacity(DIR_KEY_CHUNK)));
+            }
+            Arc::make_mut(&mut self.keys[chunk_idx]).push(Arc::clone(&new_key));
+            self.len += 1;
         }
-        let positions = directory.positions.entry(key).or_default();
+        let shard = Arc::make_mut(&mut self.positions[Self::shard_idx(key)]);
+        let positions = shard.entry(new_key).or_default();
         positions.insert(positions.partition_point(|&i| i < slot), slot);
+    }
+
+    #[cfg(test)]
+    fn shared_position_shards(&self, other: &Self) -> usize {
+        self.positions
+            .iter()
+            .zip(&other.positions)
+            .filter(|(a, b)| Arc::ptr_eq(a, b))
+            .count()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.len == 0 && self.positions.iter().all(|s| s.is_empty())
     }
 }
 
@@ -162,7 +228,7 @@ pub struct FillLaws {
     segments: Vec<(usize, Arc<Segment>)>,
     native: Vec<usize>,
     other: Vec<usize>,
-    directory: Arc<Directory>,
+    directory: Directory,
     count: usize,
 }
 
@@ -175,8 +241,8 @@ impl FillLaws {
     }
 
     pub(super) fn publish(&mut self, index: &mut super::FillIndex) {
-        if self.directory.keys.len() > self.native.len() {
-            Arc::make_mut(&mut self.directory).truncate(self.native.len());
+        if self.directory.len > self.native.len() {
+            self.directory.truncate(self.native.len());
         }
         index.directory = self.directory.clone();
     }
@@ -195,8 +261,7 @@ impl FillLaws {
         key: &Key,
     ) -> impl Iterator<Item = (usize, &FillBlock)> {
         self.directory
-            .positions
-            .get(key)
+            .positions(key)
             .into_iter()
             .flatten()
             .map(|&slot| self.block(self.native[slot]))
@@ -229,7 +294,7 @@ impl FillLaws {
             return;
         }
         if let Some(key) = segment.laws.native_key() {
-            Directory::bind(&mut self.directory, self.native.len(), key);
+            self.directory.bind(self.native.len(), key);
             self.native.push(self.segments.len());
         } else {
             self.other.push(self.segments.len());
@@ -409,15 +474,20 @@ mod tests {
         };
         let first = publish(&[&a, &b, &a]);
         let shifted = publish(&[&pair, &a, &b, &a]);
-        assert!(Arc::ptr_eq(&first.directory, &shifted.directory));
+        assert_eq!(first.directory.shared_position_shards(&shifted.directory), DIR_SHARDS);
         assert_eq!(offsets(&shifted, &order), [2, 4]);
         assert_eq!(shifted.other().map(|(i, _)| i).collect::<Vec<_>>(), [0]);
         let revised = publish(&[&b, &a]);
+        // Concurrent hold of `first` must CoW-copy only the 1-2 mutated shards, leaving >= 254 shared.
+        assert!(
+            first.directory.shared_position_shards(&revised.directory) >= DIR_SHARDS - 2,
+            "mutating two keys under concurrent hold must leave untouched shards Arc-shared"
+        );
         assert_eq!(offsets(&revised, &order), [1]);
         assert_eq!(offsets(&revised, &other), [0]);
         assert_eq!(offsets(&first, &order), [0, 2]);
         let empty = publish(&[]);
-        assert!(empty.directory.positions.is_empty());
+        assert!(empty.directory.is_empty());
         assert_eq!(offsets(&publish(&[&a]), &order), [0]);
     }
 }

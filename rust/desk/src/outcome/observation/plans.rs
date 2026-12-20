@@ -54,7 +54,8 @@ struct State {
     revision: Option<Revision>,
     projection: Projection,
     active: Active,
-    awards: BTreeMap<Name, Option<view::terms::MeasuredAward>>,
+    exchange: BTreeSet<Name>,
+    awards: BTreeMap<Name, view::terms::MeasuredAward>,
     rejected: BTreeMap<Name, Refusal>,
     counts: BTreeMap<String, u64>,
 }
@@ -115,6 +116,7 @@ impl State {
                 members.remove(&key.1);
             }
         }
+        self.exchange.remove(key);
         self.awards.remove(key);
         Arc::make_mut(&mut self.active).remove(key);
         if let Some(why) = self.rejected.remove(key) {
@@ -248,8 +250,10 @@ impl Plans {
                     .entry(listing.clone())
                     .or_default()
                     .insert(origin.clone());
-                if !exchange {
-                    state.awards.insert(name, award.cloned());
+                if exchange {
+                    state.exchange.insert(name);
+                } else if let Some(measured) = award {
+                    state.awards.insert(name, measured.clone());
                 }
             }
         }
@@ -268,9 +272,15 @@ impl Plans {
             }
         }
         for name in &dirty {
-            let Some(award) = state.awards.get(name) else {
+            let is_member = state
+                .projection
+                .members
+                .get(&name.1)
+                .is_some_and(|origins| origins.contains(&name.0));
+            if !is_member || state.exchange.contains(name) {
                 continue;
-            };
+            }
+            let award = state.awards.get(name);
             let listing = &name.1;
             let candidates = if incremental {
                 let change = changes.ok_or("missing semantic revision")?;
@@ -284,7 +294,7 @@ impl Plans {
                     None => &[],
                 }
             };
-            let next = pricing::bind(listing, award.as_ref(), candidates).and_then(Plan::compile);
+            let next = pricing::bind(listing, award, candidates).and_then(Plan::compile);
             if let Some(why) = state.rejected.remove(name) {
                 let count = state.counts.get_mut(why).expect("retained refusal");
                 *count -= 1;

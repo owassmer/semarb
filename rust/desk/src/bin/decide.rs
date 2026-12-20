@@ -1877,8 +1877,24 @@ impl Folding {
         }
         let equity = account_equity(&view.view, &bankroll);
         let realized_cash = sleeves.realized_cash(&view.view);
+        let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
         let snapshot = self.projector.advance(view, Arc::new(bankroll), Arc::clone(&self.current), issued)?;
+        if profile {
+            let (proj_books, proj_ticks, proj_claims, proj_roster) = self.projector.audit_counts();
+            log_mem_audit("after_projector", cut, json!({
+                "proj_books": proj_books,
+                "proj_ticks": proj_ticks,
+                "proj_claims": proj_claims,
+                "proj_roster": proj_roster,
+            }));
+        }
         self.update_semantic_snap(view, &snapshot, cut, issued.wall_ns);
+        if profile {
+            log_mem_audit("after_semantic_snap", cut, json!({
+                "sem_declared": self.semantic_snap.declared.len(),
+                "sem_ancestors": self.semantic_snap.ancestors.len(),
+            }));
+        }
         let semantic = Arc::clone(&self.semantic_snap);
         Ok(Some(Fold { snapshot, semantic, custody, ledgers, equity, realized_cash, reset: std::mem::take(&mut self.reset) }))
     }
@@ -2372,23 +2388,9 @@ fn prepare_at_mode(
                 "withdrawn":forecast_delta.removed.len()},
         }));
     }
-    let shared = Arc::new(SharedPricing {
-        funding,
-        credal,
-        forecast_delta,
-        fill_laws,
-        zstar,
-        active_only,
-        anchors,
-        conditional: conditional.to_vec(),
-        listings,
-        admissions,
-        rates,
+    let meta = Arc::new(FinalizeMeta {
         sleeves,
         times,
-        fixings,
-        dependencies,
-        semantic_guards,
         ev_obj,
         system_one,
         incentives,
@@ -2420,6 +2422,26 @@ fn prepare_at_mode(
         issued_at,
         chain,
         cut,
+        menus_secs: (t1 - t0).as_secs_f64(),
+        credal_secs: (refresh + (t1b - t1)).as_secs_f64(),
+        refresh_secs: refresh.as_secs_f64(),
+        t1b,
+    });
+    let shared = Arc::new(SharedPricing {
+        funding,
+        credal,
+        forecast_delta,
+        fill_laws,
+        zstar,
+        active_only,
+        anchors,
+        conditional: conditional.to_vec(),
+        listings,
+        admissions,
+        rates,
+        fixings,
+        dependencies,
+        semantic_guards,
         deadline_monotonic_ns,
         selection_limit,
         replay_refined,
@@ -2427,10 +2449,7 @@ fn prepare_at_mode(
         repriced_branches,
         expiry,
         replay_after,
-        menus_secs: (t1 - t0).as_secs_f64(),
-        credal_secs: (refresh + (t1b - t1)).as_secs_f64(),
-        refresh_secs: refresh.as_secs_f64(),
-        t1b,
+        meta,
     });
     match mode {
         DispatchMode::Single => {
@@ -2597,23 +2616,12 @@ fn prepare_at_mode(
     }
 }
 
-struct SharedPricing {
-    funding: Arc<desk::outcome::joint::FundingState>,
-    credal: Arc<CredalSet>,
-    forecast_delta: desk::outcome::observation::ForecastDelta,
-    fill_laws: desk::outcome::fills::FillLaws,
-    zstar: Vec<Arc<desk::outcome::forecast::reader::Bound>>,
-    active_only: CredalSet,
-    anchors: desk::outcome::reward::Anchors,
-    conditional: Vec<desk::outcome::observation::ConditionalLaw>,
-    listings: conditional::Listings,
-    admissions: Arc<conditional::Selections>,
-    rates: BTreeMap<(String, String, Key), Q>,
+/// Lightweight decision-finalization metadata kept across `submit-<scope>` so heavy search
+/// structures (`FillLaws`, `ForecastDelta`, `Anchors`, `ConditionalLaw`, `Listings`,
+/// `SemanticGuards`, and `Scoped::menus`) drop immediately when `conditional::publish` returns.
+struct FinalizeMeta {
     sleeves: SleeveLedger,
     times: InputTimes,
-    fixings: Arc<Fixings>,
-    dependencies: Arc<BTreeMap<(String, Key), Vec<QuoteGuard>>>,
-    semantic_guards: SemanticGuards,
     ev_obj: Value,
     system_one: Value,
     incentives: Vec<desk::outcome::credal::Accrual>,
@@ -2645,6 +2653,27 @@ struct SharedPricing {
     issued_at: u64,
     chain: [u8; 32],
     cut: u64,
+    menus_secs: f64,
+    credal_secs: f64,
+    refresh_secs: f64,
+    t1b: Instant,
+}
+
+struct SharedPricing {
+    funding: Arc<desk::outcome::joint::FundingState>,
+    credal: Arc<CredalSet>,
+    forecast_delta: desk::outcome::observation::ForecastDelta,
+    fill_laws: desk::outcome::fills::FillLaws,
+    zstar: Vec<Arc<desk::outcome::forecast::reader::Bound>>,
+    active_only: CredalSet,
+    anchors: desk::outcome::reward::Anchors,
+    conditional: Vec<desk::outcome::observation::ConditionalLaw>,
+    listings: conditional::Listings,
+    admissions: Arc<conditional::Selections>,
+    rates: BTreeMap<(String, String, Key), Q>,
+    fixings: Arc<Fixings>,
+    dependencies: Arc<BTreeMap<(String, Key), Vec<QuoteGuard>>>,
+    semantic_guards: SemanticGuards,
     deadline_monotonic_ns: u64,
     selection_limit: Option<usize>,
     replay_refined: bool,
@@ -2652,10 +2681,7 @@ struct SharedPricing {
     repriced_branches: BTreeMap<usize, usize>,
     expiry: Option<Instant>,
     replay_after: Option<usize>,
-    menus_secs: f64,
-    credal_secs: f64,
-    refresh_secs: f64,
-    t1b: Instant,
+    meta: Arc<FinalizeMeta>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2743,7 +2769,7 @@ fn build_island_search(
             }
             None => &shared.listings,
         };
-        let shared_ref = Arc::clone(&shared);
+        let meta_ref = Arc::clone(&shared.meta);
         conditional::publish(
             conditional::Pricing {
                 funding: &funding,
@@ -2758,32 +2784,32 @@ fn build_island_search(
                 interrupted_branches: shared.interrupted_branches.clone(),
                 repriced_branches: shared.repriced_branches.clone(),
                 rates: &shared.rates,
-                sleeves: &shared.sleeves,
+                sleeves: &shared.meta.sleeves,
                 sleeve_of: &sleeve_of,
                 forecast_until: &forecast_until,
                 change,
                 expiry: shared.expiry,
                 replay_after: shared.replay_after,
-                times: &shared.times,
+                times: &shared.meta.times,
                 fixings: &shared.fixings,
                 dependencies: &shared.dependencies,
                 semantic_guards: &shared.semantic_guards,
-                issued: shared.issued,
+                issued: shared.meta.issued,
                 menu,
-                chain: shared.chain,
-                cut: shared.cut,
+                chain: shared.meta.chain,
+                cut: shared.meta.cut,
                 deadline_monotonic_ns: shared.deadline_monotonic_ns,
             },
             |bundle| {
                 let t2 = Instant::now();
-                let shared_fin = Arc::clone(&shared_ref);
-                let scoped_fin = Scoped {
-                    cut: scoped.cut,
-                    chain: scoped.chain,
-                    menus: scoped.menus.clone(),
-                    refusals: scoped.refusals.clone(),
-                    timing: scoped.timing.clone(),
-                };
+                let meta_fin = Arc::clone(&meta_ref);
+                let chosen_acts = decision_acts(
+                    &bundle.priced.joint,
+                    &bundle.priced.decision,
+                    &scoped,
+                );
+                let scopes_len = scoped.menus.len();
+                let menu_stages = scoped.timing.clone();
                 let bankroll_fin = bankroll.clone();
                 let scope_origins_fin = scope_origins.clone();
                 let finalize: FinalizeDecision = Box::new(move |effective_cursor| {
@@ -2802,26 +2828,26 @@ fn build_island_search(
                     let Priced { refined, joint, decision, rates: priced, searches } = priced;
                     let t3 = t2;
                     let mut timing = json!({
-                        "issued_monotonic_ns": shared_fin.issued_at,
+                        "issued_monotonic_ns": meta_fin.issued_at,
                         "active_requests": active,
-                        "menus": shared_fin.menus_secs,
-                        "credal": shared_fin.credal_secs,
-                        "execution_index_refresh": shared_fin.refresh_secs,
-                        "searches": (t2 - shared_fin.t1b).as_secs_f64(),
+                        "menus": meta_fin.menus_secs,
+                        "credal": meta_fin.credal_secs,
+                        "execution_index_refresh": meta_fin.refresh_secs,
+                        "searches": (t2 - meta_fin.t1b).as_secs_f64(),
                         "decide": (t3 - t2).as_secs_f64(),
                         "columns": joint.columns.len(),
                         "scopes_kept": joint.problem.domain.scopes.len(),
-                        "menu_stages": scoped_fin.timing,
-                        "semantic_revision": shared_fin.semantic_revision,
-                        "semantic_revision_claims": shared_fin.semantic_revision_claims,
-                        "semantic_lowered_claims": shared_fin.semantic_lowered_claims,
+                        "menu_stages": menu_stages,
+                        "semantic_revision": meta_fin.semantic_revision,
+                        "semantic_revision_claims": meta_fin.semantic_revision_claims,
+                        "semantic_lowered_claims": meta_fin.semantic_lowered_claims,
                     });
                     let issuance = effective_cursor
                         .map(|cursor| {
                             issue(
                                 cursor,
                                 menu,
-                                shared_fin.issued,
+                                meta_fin.issued,
                                 &mut requests,
                                 &mut sleeve_orders,
                                 &mut branches,
@@ -2834,23 +2860,24 @@ fn build_island_search(
                             .get(&request.client_order_id)
                             .copied()
                             .is_some_and(|v| v);
-                        shared_fin.times.observed_with_age(
+                        meta_fin.times.observed_with_age(
                             request,
-                            shared_fin.issued_at,
+                            meta_fin.issued_at,
                             use_book_age,
                         )
                     })?;
-                    let mut ev_obj = shared_fin.ev_obj.clone();
+                    let mut ev_obj = meta_fin.ev_obj.clone();
                     let mut record = record(
                         &joint,
                         &decision,
-                        &scoped_fin,
+                        scopes_len,
+                        chosen_acts,
                         menu,
-                        shared_fin.chain,
-                        shared_fin.cut,
-                        &shared_fin.cash,
-                        &shared_fin.at_ns,
-                        &shared_fin.rate,
+                        meta_fin.chain,
+                        meta_fin.cut,
+                        &meta_fin.cash,
+                        &meta_fin.at_ns,
+                        &meta_fin.rate,
                         &requests,
                     );
                     record["economics"] = economics(
@@ -2858,9 +2885,9 @@ fn build_island_search(
                         &decision,
                         &bankroll_fin,
                         &requests[..active],
-                        &shared_fin.incentives,
-                        &shared_fin.by_engine,
-                        &shared_fin.amounts,
+                        &meta_fin.incentives,
+                        &meta_fin.by_engine,
+                        &meta_fin.amounts,
                     )?;
                     if refined {
                         ev_obj["refined_active"] = json!(true);
@@ -2901,12 +2928,12 @@ fn build_island_search(
                             &requests,
                             active,
                             &record,
-                            shared_fin.observation_digest,
-                            shared_fin.issued,
+                            meta_fin.observation_digest,
+                            meta_fin.issued,
                         )?;
                         record["order_attribution"] = json!(attribution);
                     }
-                    record["system_one"] = shared_fin.system_one.clone();
+                    record["system_one"] = meta_fin.system_one.clone();
                     if decision.timed_out {
                         ev_obj["search_budget_hit"] = json!(true);
                     }
@@ -2915,22 +2942,22 @@ fn build_island_search(
                     }
                     let halted = Sleeve::ALL
                         .into_iter()
-                        .filter(|&s| !shared_fin.sleeves.is_active(s))
+                        .filter(|&s| !meta_fin.sleeves.is_active(s))
                         .collect::<Vec<_>>();
                     let interrupted = decision.timed_out
                         && requests.is_empty()
                         && record["acts"] == json!([]);
                     let retained_policy = if interrupted && !halted.is_empty() {
-                        shared_fin.sleeves.retained_policy()
+                        meta_fin.sleeves.retained_policy()
                     } else {
                         None
                     };
                     if interrupted && (halted.is_empty() || retained_policy.is_some()) {
                         record["retain_grant"] = json!(true);
                     }
-                    if let Some(read) = &shared_fin.market_read {
+                    if let Some(read) = &meta_fin.market_read {
                         let encoding = Instant::now();
-                        ev_obj["market"] = match &shared_fin.market_blobs {
+                        ev_obj["market"] = match &meta_fin.market_blobs {
                             MarketEvidenceMode::Inline => {
                                 serde_json::to_value(read).map_err(|e| e.to_string())?
                             }
@@ -2980,50 +3007,50 @@ fn build_island_search(
                     record["capital"] = json!({
                         "searches": searches,
                         "rates_per_second": capital,
-                        "ledgers": shared_fin.ledgers,
+                        "ledgers": meta_fin.ledgers,
                         "exposure_refusals": bankroll_fin.refusals,
                     });
                     record["observation"] = json!({
-                        "series": shared_fin.series,
-                        "laws": shared_fin.obs_law_count,
-                        "by_engine": shared_fin.by_engine,
+                        "series": meta_fin.series,
+                        "laws": meta_fin.obs_law_count,
+                        "by_engine": meta_fin.by_engine,
                     });
                     record["fill_laws"] = json!({
-                        "kinds_counted": shared_fin.fill_kinds,
-                        "unmeasured_orders": shared_fin.unmeasured,
-                        "laws": shared_fin.fill_law_count,
+                        "kinds_counted": meta_fin.fill_kinds,
+                        "unmeasured_orders": meta_fin.unmeasured,
+                        "laws": meta_fin.fill_law_count,
                     });
                     record["rewards"] = json!({
-                        "programs": shared_fin.programs,
-                        "kinds_counted": shared_fin.reward_kinds,
-                        "laws": shared_fin.reward_law_count,
+                        "programs": meta_fin.programs,
+                        "kinds_counted": meta_fin.reward_kinds,
+                        "laws": meta_fin.reward_law_count,
                     });
                     record["sleeves"] = json!({
-                        "realized_cash_changes": shared_fin.realized_cash,
-                        "open_lots": shared_fin
+                        "realized_cash_changes": meta_fin.realized_cash,
+                        "open_lots": meta_fin
                             .sleeves
                             .open_lots
                             .values()
                             .map(VecDeque::len)
                             .sum::<usize>(),
-                        "pending_orders": shared_fin.sleeves.pending_orders.len(),
+                        "pending_orders": meta_fin.sleeves.pending_orders.len(),
                         "halted": halted,
                     });
                     if let Some((seq, clients)) = retained_policy {
                         record["sleeves"]["retained_policy"] =
                             json!({"seq": seq, "clients": clients});
                     }
-                    record["zstar"] = json!({"laws": shared_fin.zstar_law_count});
-                    if let Some(cited) = &shared_fin.zstar_history {
+                    record["zstar"] = json!({"laws": meta_fin.zstar_law_count});
+                    if let Some(cited) = &meta_fin.zstar_history {
                         record["zstar"]["history"] = json!(cited);
                     }
                     Ok(Made {
-                        clocks: Arc::clone(&shared_fin.times.clocks),
+                        clocks: Arc::clone(&meta_fin.times.clocks),
                         plan: None,
                         record,
                         requests,
-                        equity: shared_fin.equity.clone(),
-                        at_ns: shared_fin.at_ns.clone(),
+                        equity: meta_fin.equity.clone(),
+                        at_ns: meta_fin.at_ns.clone(),
                         timing,
                     })
                 });
@@ -3447,7 +3474,8 @@ fn economics(
 fn record(
     joint: &Joint,
     decision: &Decision,
-    scoped: &Scoped,
+    scopes_len: usize,
+    columns: Vec<Value>,
     menu: [u8; 32],
     chain: [u8; 32],
     cut: u64,
@@ -3461,7 +3489,6 @@ fn record(
         Some(Tier::CertifiedSurplus) => json!("certified_surplus"),
         Some(Tier::CredalGrowth) => json!("credal_growth"),
     };
-    let columns = decision_acts(joint, decision, scoped);
     let refusals: BTreeMap<&String, &u64> = decision.refusals.iter().collect();
     json!({
         "cut": cut,
@@ -3478,7 +3505,7 @@ fn record(
         "portfolio_upper": decision.portfolio_upper.as_ref().map(ratio),
         "same_law_lower": decision.same_law_lower.as_ref().map(ratio),
         "search_interrupted": decision.timed_out,
-        "scopes": scoped.menus.len(),
+        "scopes": scopes_len,
         "columns_total": joint.columns.len() + joint.projected_columns(),
         "columns_projected": joint.projected_columns(),
         "credal_rows": joint.problem.domain.bounds.len(),
@@ -5891,6 +5918,12 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 .sync(follower.market_mut())
                 .map_err(|e| format!("live cells sync: {e}"))?;
             let t_synced = profile.then(|| refreshing.elapsed().as_secs_f64());
+            if profile {
+                log_mem_audit("after_live_sync", cut, json!({
+                    "market_cells": follower.folded().market.cells().len(),
+                    "market_ticks": follower.folded().market.stream_ticks().len(),
+                }));
+            }
             emp_guard.sync_non_integer_series(follower.market_mut());
             let emp_witnesses = emp_guard.slot_witnesses();
             let ahead = live_cells.witnesses_ahead_of(&emp_witnesses);
@@ -5913,6 +5946,11 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 emp_guard.capture_boundary(cut, observed.wall_ns, observed.monotonic_ns, live_read)
             };
             let t_boundary = profile.then(|| refreshing.elapsed().as_secs_f64());
+            if profile {
+                log_mem_audit("after_boundary", cut, json!({
+                    "ahead_len": ahead_len,
+                }));
+            }
             let (clocks, changed) = folding.observe(
                 follower.market_mut(),
                 cut,
@@ -5922,6 +5960,11 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let t_observe = profile.then(|| refreshing.elapsed().as_secs_f64());
             snapshot.refresh(&follower.folded().market, live_cells, &clocks, &changed)?;
             let refresh = refreshing.elapsed();
+            if profile {
+                log_mem_audit("after_snapshot_refresh", cut, json!({
+                    "changed_slots": changed.len(),
+                }));
+            }
             if profile {
                 eprintln!("refresh_stage {}", json!({
                     "cut": cut,
@@ -5980,6 +6023,11 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                         fold.reset,
                         &mut last_fill_evidence,
                     );
+                    if profile {
+                        log_mem_audit("after_sealed", cut, json!({
+                            "obs_paths": sealed.obs.paths.len(),
+                        }));
+                    }
                     let read = sealed.read.clone();
                     let issue = PricingCut {
                         cut,

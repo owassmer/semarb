@@ -249,7 +249,20 @@ fn lerp(left: f64, right: f64, t: f64) -> f64 {
 }
 
 impl Surfaces {
-    fn subject(tick: &StreamTickState) -> Option<Key> {
+    /// Necessary `(party, quantity)`-level condition for [`Self::subject`]: avoids scanning
+    /// hundreds of thousands of unrelated stream labels (e.g. sports game stats) that carry no
+    /// declared `intake::series_meaning`.
+    pub(super) fn has_series_meaning(party: &Key, quantity: &Key) -> bool {
+        let (Ok(who), Ok(measure)) = (
+            std::str::from_utf8(&party.1),
+            std::str::from_utf8(&quantity.0),
+        ) else {
+            return false;
+        };
+        intake::series_meaning(who, measure).is_some()
+    }
+
+    pub(super) fn subject(tick: &StreamTickState) -> Option<Key> {
         if tick.quantity.id().code() != tick.stream_label.as_bytes() {
             return None;
         }
@@ -283,9 +296,14 @@ impl Surfaces {
         let mut labels = BTreeSet::new();
         for (party, quantity) in sources {
             let source = (party.clone(), quantity.clone());
+            let has_meaning = Self::has_series_meaning(party, quantity);
+            let has_quote_tag = super::transport::is_quote_stream_quantity(quantity);
             let mut previous = Vec::new();
             if let Some(entries) = self.streams.remove(&source) {
                 previous = entries;
+            }
+            if !has_meaning && !has_quote_tag && previous.is_empty() {
+                continue;
             }
             let mut next = Vec::with_capacity(previous.len());
             let mut prev_iter = previous.into_iter().peekable();
@@ -295,11 +313,13 @@ impl Surfaces {
                                    instruments: &mut BTreeMap<Key, BTreeSet<StreamTickKey>>,
                                    labels_out: &mut BTreeSet<Vec<u8>>,
                                    dirty_out: &mut BTreeSet<Key>| {
-                labels_out.insert(vanished_id.2.as_bytes().to_vec());
-                if let Some(set) = labels_map.get_mut(vanished_id.2.as_bytes()) {
-                    set.remove(&vanished_id);
-                    if set.is_empty() {
-                        labels_map.remove(vanished_id.2.as_bytes());
+                if super::transport::is_quote_stream_key(&vanished_id) {
+                    labels_out.insert(vanished_id.2.as_bytes().to_vec());
+                    if let Some(set) = labels_map.get_mut(vanished_id.2.as_bytes()) {
+                        set.remove(&vanished_id);
+                        if set.is_empty() {
+                            labels_map.remove(vanished_id.2.as_bytes());
+                        }
                     }
                 }
                 if let Some(key) = vanished_subject {
@@ -312,71 +332,80 @@ impl Surfaces {
                     dirty_out.insert(key);
                 }
             };
-            let start = (party.clone(), quantity.clone(), String::new());
-            for (id, tick) in ticks
-                .range(start..)
-                .take_while(|((p, q, _), _)| p == party && q == quantity)
-            {
-                while let Some((old_id, _)) = prev_iter.peek() {
-                    match old_id.cmp(id) {
-                        std::cmp::Ordering::Less => {
-                            let (vanished_id, vanished_tick) =
-                                prev_iter.next().expect("peeked stream tick");
-                            remove_vanished(
-                                vanished_id,
-                                vanished_tick.subject,
-                                &mut self.labels,
-                                &mut self.instruments,
-                                &mut labels,
-                                &mut dirty,
-                            );
-                        }
-                        std::cmp::Ordering::Equal | std::cmp::Ordering::Greater => break,
-                    }
-                }
-                if prev_iter.peek().is_some_and(|(old_id, _)| old_id == id) {
-                    let (old_id, old_tick) = prev_iter.next().expect("peeked stream tick");
-                    if old_tick.matches(tick) {
-                        next.push((old_id, old_tick));
+            if has_meaning || has_quote_tag {
+                let start = (party.clone(), quantity.clone(), String::new());
+                for (id, tick) in ticks
+                    .range(start..)
+                    .take_while(|((p, q, _), _)| p == party && q == quantity)
+                {
+                    let is_quote = has_quote_tag && super::transport::is_quote_stream_key(id);
+                    let subject = if has_meaning { Self::subject(tick) } else { None };
+                    if !is_quote && subject.is_none() {
                         continue;
                     }
-                    let subject = Self::subject(tick);
-                    if subject != old_tick.subject {
-                        if let Some(old_key) = old_tick.subject {
-                            if let Some(set) = self.instruments.get_mut(&old_key) {
-                                set.remove(&old_id);
-                                if set.is_empty() {
-                                    self.instruments.remove(&old_key);
-                                }
+                    while let Some((old_id, _)) = prev_iter.peek() {
+                        match old_id.cmp(id) {
+                            std::cmp::Ordering::Less => {
+                                let (vanished_id, vanished_tick) =
+                                    prev_iter.next().expect("peeked stream tick");
+                                remove_vanished(
+                                    vanished_id,
+                                    vanished_tick.subject,
+                                    &mut self.labels,
+                                    &mut self.instruments,
+                                    &mut labels,
+                                    &mut dirty,
+                                );
                             }
-                            dirty.insert(old_key);
+                            std::cmp::Ordering::Equal | std::cmp::Ordering::Greater => break,
                         }
-                        if let Some(new_key) = &subject {
+                    }
+                    if prev_iter.peek().is_some_and(|(old_id, _)| old_id == id) {
+                        let (old_id, old_tick) = prev_iter.next().expect("peeked stream tick");
+                        if old_tick.matches(tick) {
+                            next.push((old_id, old_tick));
+                            continue;
+                        }
+                        if subject != old_tick.subject {
+                            if let Some(old_key) = old_tick.subject {
+                                if let Some(set) = self.instruments.get_mut(&old_key) {
+                                    set.remove(&old_id);
+                                    if set.is_empty() {
+                                        self.instruments.remove(&old_key);
+                                    }
+                                }
+                                dirty.insert(old_key);
+                            }
+                            if let Some(new_key) = &subject {
+                                self.instruments
+                                    .entry(new_key.clone())
+                                    .or_default()
+                                    .insert(old_id.clone());
+                            }
+                        }
+                        if let Some(key) = &subject {
+                            dirty.insert(key.clone());
+                        }
+                        if is_quote {
+                            labels.insert(old_id.2.as_bytes().to_vec());
+                        }
+                        let cached = CachedTick::of(tick, subject);
+                        next.push((old_id, cached));
+                    } else {
+                        if let Some(key) = &subject {
+                            dirty.insert(key.clone());
                             self.instruments
-                                .entry(new_key.clone())
+                                .entry(key.clone())
                                 .or_default()
-                                .insert(old_id.clone());
+                                .insert(id.clone());
                         }
+                        if is_quote {
+                            let label = id.2.as_bytes().to_vec();
+                            labels.insert(label.clone());
+                            self.labels.entry(label).or_default().insert(id.clone());
+                        }
+                        next.push((id.clone(), CachedTick::of(tick, subject)));
                     }
-                    if let Some(key) = &subject {
-                        dirty.insert(key.clone());
-                    }
-                    labels.insert(old_id.2.as_bytes().to_vec());
-                    let cached = CachedTick::of(tick, subject);
-                    next.push((old_id, cached));
-                } else {
-                    let subject = Self::subject(tick);
-                    if let Some(key) = &subject {
-                        dirty.insert(key.clone());
-                        self.instruments
-                            .entry(key.clone())
-                            .or_default()
-                            .insert(id.clone());
-                    }
-                    let label = id.2.as_bytes().to_vec();
-                    labels.insert(label.clone());
-                    self.labels.entry(label).or_default().insert(id.clone());
-                    next.push((id.clone(), CachedTick::of(tick, subject)));
                 }
             }
             for (vanished_id, vanished_tick) in prev_iter {

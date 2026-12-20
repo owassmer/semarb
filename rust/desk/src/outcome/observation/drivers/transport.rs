@@ -465,7 +465,7 @@ fn project(
 }
 
 /// Classify a `:`-delimited quote stream field into bid (`false`) or ask (`true`).
-fn quote_side(qcode: &str, label: &str) -> Option<bool> {
+pub(super) fn quote_side(qcode: &str, label: &str) -> Option<bool> {
     let (lhs, tag) = qcode.rsplit_once(':')?;
     if lhs != label {
         return None;
@@ -475,6 +475,26 @@ fn quote_side(qcode: &str, label: &str) -> Option<bool> {
         "bestAsk" | "ask" => Some(true),
         _ => None,
     }
+}
+
+/// Whether `quantity`'s code carries an indicative quote side tag (necessary condition for
+/// [`quote_side`] without scanning every label under this `(party, quantity)`).
+pub(super) fn is_quote_stream_quantity(quantity: &Key) -> bool {
+    let Ok(qcode) = std::str::from_utf8(&quantity.1) else {
+        return false;
+    };
+    let Some((_, tag)) = qcode.rsplit_once(':') else {
+        return false;
+    };
+    matches!(tag, "bestBid" | "bid" | "bestAsk" | "ask")
+}
+
+/// Whether `id` names an indicative bid/ask quote stream tick readable by [`Market::quotes`].
+pub(super) fn is_quote_stream_key(id: &view::state::StreamTickKey) -> bool {
+    let Ok(qcode) = std::str::from_utf8(&id.1 .1) else {
+        return false;
+    };
+    quote_side(qcode, &id.2).is_some()
 }
 
 impl Market<'_> {
