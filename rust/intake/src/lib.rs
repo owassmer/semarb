@@ -5,15 +5,12 @@
 
 pub mod admission;
 pub mod declarations;
-pub mod bus;
 pub mod clearing;
 pub mod entry;
 pub mod execution;
 pub mod fold;
 pub mod hot_path;
-pub mod lane;
 pub mod guards;
-pub mod ops;
 pub mod forecast;
 pub mod lifecycle;
 pub mod liquidity;

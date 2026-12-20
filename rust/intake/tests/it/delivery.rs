@@ -207,12 +207,9 @@ fn subscription_sequence_is_not_a_listing_sequence() {
     }
 }
 
-/// Recorded depth and controlled subscription changes on one multiplexed
-/// connection. Both exact publishers see every sent command, even though
-/// the market alone owns subscription withdrawals.
+/// Recorded depth and controlled subscription withdrawals on one multiplexed connection.
 #[test]
-fn subscription_withdrawals_join_after_custody_restart() {
-    use intake::{bus::{join::Rows, Publisher}, Plane};
+fn subscription_withdrawals_retire_only_deleted_markets_across_snapshot_resume() {
     use view::Op;
 
     let mut snapshot = fixture(include_str!(
@@ -230,45 +227,33 @@ fn subscription_withdrawals_join_after_custody_restart() {
         }
         request
     };
-    let mut catalog = Publisher::new(Fold::declared().unwrap().for_plane(Plane::Catalog));
-    let mut custody = Publisher::new(Fold::declared_custody().unwrap().for_plane(Plane::Custody));
-    let mut market = Publisher::new(Fold::declared().unwrap().for_plane(Plane::Market));
+    let mut fold = Fold::declared().unwrap();
     for (seq, symbol) in [(1, ticker.clone()), (2, json!("OTHER")), (3, json!("KEEP"))] {
         snapshot["seq"] = json!(seq);
         snapshot["msg"]["market_ticker"] = symbol;
         let env = frame(seq - 1, 7, &snapshot);
-        assert!(market.take(&env).unwrap().unwrap().step.decode_error.is_none());
-        assert!(custody.take(&env).unwrap().is_none());
-        assert!(catalog.take(&env).unwrap().is_none());
+        assert!(fold.take(&env).decode_error.is_none());
     }
-    let mut resumed = Publisher::resume(&custody.snapshot().unwrap(), None).unwrap();
-    assert_eq!(market.fold().market().book_count(), 3);
+    let mut snap = Vec::new();
+    fold.snapshot(&mut snap).unwrap();
+    let mut resumed = Fold::resume(&snap, None).unwrap();
+    assert_eq!(fold.market().book_count(), 3);
     for (seq, action, retired) in [(3, "delete_markets", 2), (4, "delete_markets", 2),
         (5, "add_markets", 0)] {
         let env = sent(seq, action, json!([ticker, "OTHER"]));
-        let observed = market.take(&env).unwrap().unwrap();
-        assert_eq!(observed.step.transition.ops.iter().filter(|op|
+        let observed = fold.take(&env);
+        assert_eq!(observed.transition.ops.iter().filter(|op|
             matches!(op, Op::RetireSubscription { stream_id: 7, .. })).count(), retired);
-        assert_eq!(market.fold().market().book_count(), 1);
-        let published = custody.take(&env).unwrap().unwrap();
-        assert!(resumed.take(&env).unwrap().unwrap() == published);
-        let mut rows = Rows {
-            catalog: Some((*catalog.take(&env).unwrap().unwrap()).clone()),
-            custody: Some((*published).clone()),
-        };
-        assert!(matches!(published.step.transition.ops.as_slice(), [Op::Advance]));
-        assert!(matches!(rows.step().unwrap().transition.ops.as_slice(), [Op::Advance]));
-        // A real ledger discrepancy must still fail the join.
-        rows.custody.as_mut().unwrap().step.transition.ops.push(Op::RetireStreamBooks {
-            origin: "kalshi".into(), stream_id: 7,
-        });
-        assert!(rows.step().is_err());
-        resumed = Publisher::resume(&resumed.snapshot().unwrap(), None).unwrap();
+        assert_eq!(fold.market().book_count(), 1);
+        let resumed_obs = resumed.take(&env);
+        assert!(resumed_obs.transition == observed.transition);
+        snap.clear();
+        resumed.snapshot(&mut snap).unwrap();
+        resumed = Fold::resume(&snap, None).unwrap();
     }
     snapshot["seq"] = json!(4);
     snapshot["msg"]["market_ticker"] = ticker;
-    market.take(&frame(6, 7, &snapshot)).unwrap().unwrap();
-    assert_eq!(market.fold().market().book_count(), 2);
-    assert!(market.fold().market().books().any(|book| book.cut == 2));
-    assert!(custody.snapshot().unwrap() == resumed.snapshot().unwrap());
+    let _ = fold.take(&frame(6, 7, &snapshot));
+    assert_eq!(fold.market().book_count(), 2);
+    assert!(fold.market().books().any(|book| book.cut == 2));
 }

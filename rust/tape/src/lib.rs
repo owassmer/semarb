@@ -20,6 +20,5 @@ pub mod record;
 pub mod retention;
 pub mod segment;
 pub mod sha256;
-pub mod shm;
 pub mod store;
 pub mod submission;

@@ -955,55 +955,23 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
     live_fold
         .load_default_venue_terms()
         .expect("load venue terms for live fold");
-
-    // The live fold is the one publisher. A follower is another process: it holds a world state
-    // of its own, never sees a frame, and takes each step as bytes from the shared ring. Both
-    // begin from the same declared venue terms.
-    let begun = live_fold.folded().clone();
-    let mut publisher = intake::bus::Publisher::new(live_fold);
-    let ring = scratch("live-vs-replay-ring");
-    publisher.ring(&ring, 64 << 20, 1, 0).expect("create the ring");
-    let mut follower =
-        intake::bus::Follower::attach(&ring, intake::bus::Replica::of(begun, None, 0)).expect("attach");
-    let mut followed = Vec::new();
+    let mut live_events = Vec::new();
 
     let mut feed_live = |rec: Record| {
         let env = writer.append(rec).expect("append");
-        let published = publisher.take(&env).expect("fold and publish").expect("a whole fold steps on every receipt");
-        let step = &published.step;
+        let step = live_fold.take(&env);
         assert!(
             step.decode_error.is_none(),
             "live decode error seq={}: {:?}",
             env.seq.0,
             step.decode_error
         );
-        assert_eq!(step.cut(), env.seq.0);
+        assert_eq!(step.cut, env.seq.0);
         assert!(
             !step.transition.ops.is_empty(),
             "a receipt at least advances the cut"
         );
-        match follower.poll() {
-            Ok(intake::bus::Followed::Step(applied)) => {
-                let intake::bus::Applied {
-                    receipt,
-                    outcome: out,
-                    chain,
-                } = *applied;
-                assert!(
-                    out.transition == step.transition,
-                    "the transition at seq {} did not come back equal from the ring",
-                    env.seq.0
-                );
-                // The follower is told what the record was and which input it has now seen.
-                assert_eq!(receipt, intake::bus::Receipt::of(&env.record));
-                assert_eq!(chain, published.chain);
-                followed.push((out.cut, out.events));
-            }
-            Ok(intake::bus::Followed::Level) => panic!("step {} was not on the ring", env.seq.0),
-            Ok(intake::bus::Followed::Gap { from, to }) => panic!("gap {from}..{to}"),
-            Err(stopped) => panic!("follower stopped at seq {}: {stopped:?}", env.seq.0),
-        }
-        assert!(matches!(follower.poll(), Ok(intake::bus::Followed::Level)));
+        live_events.push((step.cut, step.events));
     };
 
     // Real Kalshi balance + fills + order
@@ -1135,9 +1103,8 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
         deadline_monotonic_ns: 999_999_999,
         payload: b"{}".to_vec(),
     });
-    let live_cut = publisher.folded().cut_u64();
+    let live_cut = live_fold.folded().cut_u64();
     writer.close("sealed").expect("close");
-    let _ = fs::remove_file(&ring);
 
     // Fresh cold replay from the sealed zstd tape up to the exact same cut (`live_cut`), plus
     // verifying trailing `Record::Stopped` leaves every domain state coordinate unchanged!
@@ -1159,28 +1126,26 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
         if is_stopped {
             saw_stopped = true;
         }
-        // What the follower was handed for this receipt is what a fold that decodes it returns.
-        if let Some((_, events)) = followed.iter().find(|(cut, _)| *cut == env.seq.0) {
+        if let Some((_, events)) = live_events.iter().find(|(cut, _)| *cut == env.seq.0) {
             assert!(
                 *events == out.events,
-                "the follower's events at seq {} differ from a decoding fold's",
+                "live and replay events at seq {} differ",
                 env.seq.0
             );
         }
     }
-    // Decoding ahead of the fold changes nothing it publishes: the same tape through a fold that
-    // decodes every frame itself, through one that takes the decoders' work, and through one
-    // that takes every reading from the session it handed to a stage ahead of it, publishes the
-    // same transition and the same chain at every step.
+    // Decoding ahead of the fold changes nothing: the same tape through a fold that decodes
+    // every frame itself, through one that takes predecoded work, and through one that takes
+    // sessioned readings produces the exact same transition at every step.
     {
         let declared = || {
             let mut fold = Fold::declared().expect("checked-in declarations");
             fold.load_default_venue_terms().expect("venue terms");
             fold
         };
-        let mut plain = intake::bus::Publisher::new(declared());
-        let mut ahead = intake::bus::Publisher::new(declared());
-        let mut staged = intake::bus::Publisher::new(declared());
+        let mut plain = declared();
+        let mut ahead = declared();
+        let mut staged = declared();
         let mut session = staged.take_session();
         let pool = intake::predecode::Pool::new().expect("decoders");
         let mut reader = TapeReader::open(&dir).expect("open reader");
@@ -1202,33 +1167,29 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
             };
             let made = pending.wait();
             decoded_ahead += usize::from(made.is_some());
-            let taken_ahead = ahead.take_predecoded(&env, made).expect("publish ahead");
+            let taken_ahead = ahead.take_predecoded(&env, made);
             let read = session.take(&env, false, for_session.wait());
-            let taken_staged = staged.take_sessioned(&env, read).expect("publish staged");
+            let taken_staged = staged.take_sessioned(&env, read).expect("staged");
             sessioned += 1;
-            let taken_plain = plain.take(&env).expect("publish plain").expect("a whole fold steps on every receipt");
+            let taken_plain = plain.take(&env);
             assert!(
-                taken_ahead.step.transition == taken_plain.step.transition,
+                taken_ahead.transition == taken_plain.transition,
                 "the transition at seq {} differs when its frame was decoded ahead",
                 env.seq.0
             );
             assert!(
-                taken_staged.step.transition == taken_plain.step.transition,
+                taken_staged.transition == taken_plain.transition,
                 "the transition at seq {} differs when the session read it ahead of the fold",
                 env.seq.0
             );
-            assert_eq!(taken_ahead.chain, taken_plain.chain);
-            assert_eq!(taken_staged.chain, taken_plain.chain);
         }
         assert!(decoded_ahead > 0, "no frame was decoded ahead of the fold");
         assert!(sessioned > 0, "no receipt was read by a handed-over session");
-        assert_eq!(ahead.chain(), plain.chain());
-        assert_eq!(staged.chain(), plain.chain());
     }
     let _ = fs::remove_dir_all(&dir);
     assert!(saw_stopped, "tape must seal with Record::Stopped");
 
-    let lv = publisher.folded();
+    let lv = live_fold.folded();
     let rv = replay_fold.folded();
     assert_eq!(
         live_cut + 1,
@@ -1250,26 +1211,6 @@ fn live_vs_replay_equivalence_on_real_four_venue_tapes() {
     assert_eq!(lv.open_reserves().len(), rv.open_reserves().len());
     assert_eq!(lv.open_reserves().len(), 1);
     assert_eq!(lv.listings().len(), rv.listings().len());
-
-    // The follower equals the live fold at the same cut, coordinate for coordinate.
-    let fv = follower.folded();
-    assert!(!followed.is_empty());
-    assert_eq!(fv.cut_u64(), lv.cut_u64());
-    assert_eq!(fv.accounts().len(), lv.accounts().len());
-    for (k, la) in lv.accounts() {
-        let fa = fv.accounts().get(k).expect("matching follower account");
-        assert!(la.attested_available == fa.attested_available);
-        assert!(la.attested_total_cash == fa.attested_total_cash);
-        assert!(la.attested_net_liquidation == fa.attested_net_liquidation);
-        assert_eq!(la.postings.len(), fa.postings.len());
-        assert_eq!(la.fills.len(), fa.fills.len());
-        assert_eq!(la.orders.len(), fa.orders.len());
-        assert!(lv.check_opening_cash(la) == fv.check_opening_cash(fa));
-    }
-    assert_eq!(fv.open_reserves().len(), lv.open_reserves().len());
-    assert_eq!(fv.listings().len(), lv.listings().len());
-    assert_eq!(fv.forecasts().len(), lv.forecasts().len());
-    assert!(fv.word().is_some() == lv.word().is_some());
 }
 
 /// Move 1 Commit 1 real-data acceptance test:

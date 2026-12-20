@@ -533,35 +533,6 @@ fn restatement(
 }
 
 impl Session {
-    pub(crate) fn catalog() -> Self {
-        Self { plane: SessionPlane::Catalog, ..Self::default() }
-    }
-
-    /// Catalog deliveries that can end a listing. The session owns reader
-    /// bindings, reconnects and subscription filtering. Walk reconciliation
-    /// generates closures and reopenings, neither of which is final.
-    pub(crate) fn catalog_events(&mut self, env: &Envelope) -> Vec<Event> {
-        if !self.reads(env) {
-            return Vec::new();
-        }
-        let delivery = self.take(env, false, None);
-        if let Some(SessionRead { decoded: Ok((events, ..)), .. }) = delivery.read {
-            return events;
-        }
-        if delivery.own == Some(CaptureRecord::CatalogRestatement) {
-            if let Record::Frame {
-                origin, stream_id, account, direction: Direction::In, kind, payload, ..
-            } = &env.record {
-                if !self.closed_streams.get(origin).is_some_and(|ids| ids.contains(stream_id)) {
-                    if let Ok(stated) = restatement(*stream_id, account, *kind, payload, env.seq.0) {
-                        return vec![stated.event];
-                    }
-                }
-            }
-        }
-        Vec::new()
-    }
-
     fn fresh(&self) -> SessionDecoder {
         match &self.standing {
             Some(codecs) => SessionDecoder::with_codecs(codecs.clone()),
@@ -792,9 +763,6 @@ pub struct Fold {
     // Whether `session` was handed to a stage ([`Fold::take_session`]): this fold's own is then
     // empty, and its carried state must take the stage's ([`Fold::carried_with`]).
     session_elsewhere: bool,
-    // The lane that holds this fold's market, when one does ([`Fold::hand_market_to_lane`]): the
-    // fold then applies ledger halves alone and borrows the lane's market to read it.
-    lane: Option<std::sync::Arc<crate::lane::MarketLane>>,
 }
 
 impl Default for Fold {
@@ -927,20 +895,6 @@ fn price_held_order(
     }))
 }
 
-/// Run `read` on the fold's state with its market as it stood before `through`: the lane's,
-/// borrowed once it holds every step before `through`, where a lane holds it.
-fn with_market<R>(
-    folded: &mut Folded,
-    lane: Option<&crate::lane::MarketLane>,
-    through: u64,
-    read: impl FnOnce(&Folded) -> R,
-) -> R {
-    match lane {
-        Some(lane) => lane.lend(through, folded, read),
-        None => read(folded),
-    }
-}
-
 fn apply(folded: &mut Folded, ops: &mut Vec<Op>, cut: u64, stamp: Stamp, event: &Event) {
     folded.apply(cut, stamp, event);
     ops.push(Op::Apply {
@@ -1003,42 +957,6 @@ fn source_header(read: &Event) -> Event {
         *body = None;
     }
     header
-}
-
-/// Apply one op of a transition as the fold that recorded it did, reading from `store` the
-/// body of a source the transition carries as a header.
-/// Return the hydrated event for the outcome consumer. Ordinary ops return
-/// only the empty pointer, so advancing a replica never copies a market event.
-pub(crate) fn apply_recorded(
-    folded: &mut Folded,
-    cut: u64,
-    stamp: Stamp,
-    op: &Op,
-    store: Option<&BlobStore>,
-) -> Result<Option<Box<Event>>, String> {
-    if let Op::Apply {
-        event,
-        sequenced,
-        sending_wall_ns,
-    } = op
-    {
-        if matches!(
-            event,
-            Event::SourceServed {
-                body: None,
-                body_len: Some(_),
-                body_stored: true,
-                ..
-            }
-        ) {
-            let mut whole = Box::new(event.clone());
-            hydrate_source(&mut whole, store)?;
-            folded.apply_delivery(cut, stamp, &whole, *sequenced, *sending_wall_ns);
-            return Ok(Some(whole));
-        }
-    }
-    folded.apply_op(cut, stamp, op);
-    Ok(None)
 }
 
 /// Compact headers promise a body of a particular length. Keep the observed revision even
@@ -1312,7 +1230,6 @@ impl Fold {
             publications:false,
             ops: Vec::new(),
             session_elsewhere: false,
-            lane: None,
         }
     }
 
@@ -1449,29 +1366,6 @@ impl Fold {
         self.blob_store = Some(blob_store);
     }
 
-    /// Hand this fold's market to a lane that applies the market halves of the steps published
-    /// from the receipt `next` on ([`crate::lane::MarketLane`]). The fold then applies each op's
-    /// ledger half alone, and every read of its state that needs the market borrows the lane's,
-    /// once the lane holds every step before the read's cut.
-    ///
-    /// The market itself is the cells' ([`crate::split`]): no step carries a market op, so the lane
-    /// holds a market held elsewhere ([`view::Market::apart`]) and writes only the marks the ledger
-    /// states (an origin's halt, a listing's end). A read that needs the market (the order
-    /// boundary's taking-order depth) finds it apart and reads the book's cell.
-    pub fn hand_market_to_lane(&mut self, next: u64) -> std::sync::Arc<crate::lane::MarketLane> {
-        self.folded.market = view::Market::apart();
-        let lane = std::sync::Arc::new(crate::lane::MarketLane::new(view::Market::apart(), &self.folded.view, next));
-        self.lane = Some(std::sync::Arc::clone(&lane));
-        lane
-    }
-
-    /// Take the market back from its lane: the fold applies both halves of each op again.
-    pub fn take_market_back(&mut self) {
-        if let Some(lane) = self.lane.take() {
-            self.folded.market = lane.take_market();
-        }
-    }
-
     /// The ledger view and the market this fold holds.
     pub fn folded(&self) -> &Folded {
         &self.folded
@@ -1578,7 +1472,6 @@ impl Fold {
             publications,
             ops: _,
             session_elsewhere: _,
-            lane: _,
         } = self;
         Encoded::encode(count, out);
         out.extend_from_slice(session);
@@ -1586,24 +1479,6 @@ impl Fold {
         Encoded::encode(run, out);
         Encoded::encode(history, out);
         Encoded::encode(publications, out);
-    }
-
-    /// The form of what [`Self::snapshot`] writes, in its order: the view and market, then what
-    /// [`Self::carried`] writes ([`view::encoding::Encoded::form`]).
-    pub(crate) fn snapshot_form(form: &mut view::encoding::Form) {
-        use view::encoding::field;
-        form.record(
-            "intake::fold::Fold::snapshot",
-            vec![
-                ("folded", field(|fold: Fold| fold.folded)),
-                ("count", field(|fold: Fold| fold.count)),
-                ("session", field(|fold: Fold| fold.session)),
-                ("closed_streams", field(|fold: Fold| fold.closed_streams)),
-                ("run", field(|fold: Fold| fold.run)),
-                ("history", field(|fold: Fold| fold.history)),
-                ("publications", field(|fold: Fold| fold.publications)),
-            ],
-        );
     }
 
     /// The fold a [`Self::snapshot`] states, reading governing bodies from `blob_store`. Bytes
@@ -1632,26 +1507,11 @@ impl Fold {
             publications: Encoded::decode(input)?,
             ops: Vec::new(),
             session_elsewhere: false,
-            lane: None,
         };
         if fold.session.custody_only != fold.folded.view.is_custody_only() {
             return view::encoding::malformed("snapshot ledger and session disagree on custody retention");
         }
         fold.restore_market_mode();
-        Ok(fold)
-    }
-
-    /// Start from zero under the same retention and reader settings as a carried
-    /// checkpoint. Its dynamic bindings, history and counters belong to the later cut.
-    pub(crate) fn start_from_carried(bytes: &[u8], blobs: Option<BlobStore>) -> Result<Self, Malformed> {
-        let mut input = Input::new(bytes);
-        Count::decode(&mut input)?;
-        let session = Session::decode(&mut input)?;
-        let mut fold = if session.custody_only { Self::custody() } else { Self::new() };
-        fold.blob_store = blobs;
-        fold.select_plane(session.plane);
-        fold.session.standing = session.standing;
-        fold.session.decoder = fold.session.fresh();
         Ok(fold)
     }
 
@@ -1663,49 +1523,8 @@ impl Fold {
         }
     }
 
-    /// Take the carried state [`Self::carried`] wrote into this fold: everything but the ledger
-    /// view and market, which must already stand at the receipt the carried state was written
-    /// at. A restart from a carried checkpoint does this once the stored records through that
-    /// receipt are applied ([`crate::ops::restore`]). The fold then holds its own session, as a
-    /// resumed fold does. Bytes that are not the carried state's whole form are refused, and the
-    /// fold is left as it was.
-    pub(crate) fn resume_carried(&mut self, bytes: &[u8]) -> Result<(), Malformed> {
-        let mut input = Input::new(bytes);
-        let count = Encoded::decode(&mut input)?;
-        let session = Session::decode(&mut input)?;
-        if session.custody_only != self.folded.view.is_custody_only() {
-            return view::encoding::malformed("carried session disagrees with ledger custody retention");
-        }
-        let closed_streams = Encoded::decode(&mut input)?;
-        let run = Encoded::decode(&mut input)?;
-        let history = Encoded::decode(&mut input)?;
-        let publications = Encoded::decode(&mut input)?;
-        if !input.is_empty() {
-            return view::encoding::malformed("bytes after the carried state");
-        }
-        self.count = count;
-        self.session = session;
-        self.restore_market_mode();
-        self.closed_streams = closed_streams;
-        self.run = run;
-        self.history = history;
-        self.publications = publications;
-        self.session_elsewhere = false;
-        Ok(())
-    }
-
     pub fn folded_mut(&mut self) -> &mut Folded {
         &mut self.folded
-    }
-
-    pub(crate) fn count_mut(&mut self) -> &mut Count {
-        &mut self.count
-    }
-
-    /// End the history compiler's session, as a run's start or stop does: a restart from a store
-    /// applies each stored `Began` and `Stopped` this way ([`crate::ops::restore`]).
-    pub(crate) fn end_history_session(&mut self) {
-        self.history.end_session();
     }
 
     pub fn count(&self) -> &Count {
@@ -1825,9 +1644,7 @@ impl Fold {
     where
         F: FnMut(&Event) -> bool,
     {
-        // A forecast or walk completion may borrow the market inside this transition.
-        // Only the preceding step has reached the lane, even after many skipped frames.
-        let market_through = self.folded.view.cut_u64();
+        // Clear ops buffer for the current transition.
         self.ops.clear();
         let mut observations = Vec::new();
         let mut bulletins = Vec::new();
@@ -2150,9 +1967,7 @@ impl Fold {
                                         if let Some((start, path)) = self.history.take_whole_set_start(
                                             *stream_id, origin, account, channel,
                                         ) {
-                                            match with_market(&mut self.folded, self.lane.as_deref(), market_through, |folded| {
-                                                close_absent(folded, origin, channel, &path, &set, start, &decoded)
-                                            }) {
+                                            match close_absent(&self.folded, origin, channel, &path, &set, start, &decoded) {
                                                 Ok(closed) => decoded.extend(closed),
                                                 Err(err) => {
                                                     stats.errors += 1;
@@ -2549,9 +2364,7 @@ impl Fold {
             Record::Forecast { manifest_blob, .. } => {
                 self.count.forecasts += 1;
                 let blobs = self.blob_store.as_ref();
-                match with_market(&mut self.folded, self.lane.as_deref(), market_through, |folded| {
-                    crate::forecast::event(env, folded, blobs)
-                }) {
+                match crate::forecast::event(env, &self.folded, blobs) {
                     Ok(None) => {
                         forecast_receipt = *manifest_blob;
                         advance(&mut self.folded.view, &mut self.ops, cut, stamp);
@@ -2783,8 +2596,7 @@ mod tests {
     /// step's bytes as it was written. A request that does not read states none.
     #[test]
     fn a_history_request_is_stated_on_its_step_as_a_witness() {
-        use view::encoding::{decode_all, Encoded};
-        let mut publisher = crate::bus::Publisher::new(Fold::declared().expect("checked-in declarations"));
+        let mut fold = Fold::declared().expect("checked-in declarations");
         let request = |seq: u64, payload: &[u8]| Envelope {
             seq: Seq(seq),
             stamp: tape::clock::Stamp {
@@ -2802,10 +2614,10 @@ mod tests {
             },
         };
         let asked = br#"{"schema":1,"origin":"kalshi","channel":"rest/markets","base_path":"/trade-api/v2/markets","target":"/trade-api/v2/markets?limit=1000","walk_id":"w","page":1,"cursor":null}"#;
-        let published = publisher.take(&request(0, asked)).expect("published").expect("a whole fold steps on every receipt");
-        assert_eq!(published.step.decode_error, None);
+        let out = fold.take(&request(0, asked));
+        assert_eq!(out.decode_error, None);
         assert_eq!(
-            published.step.requests,
+            out.requests,
             vec![RequestWitness {
                 stream_id: 3,
                 origin: "kalshi".to_owned(),
@@ -2813,14 +2625,10 @@ mod tests {
                 channel: "rest/markets".to_owned(),
             }]
         );
-        let mut bytes = Vec::new();
-        published.step.encode(&mut bytes);
-        let read: crate::bus::Step = decode_all(&bytes).expect("the step reads back");
-        assert!(read == published.step);
         let unnamed = br#"{"schema":1,"origin":"kalshi","base_path":"/trade-api/v2/markets","target":"/x","walk_id":"w","page":1,"cursor":null}"#;
-        let refused = publisher.take(&request(1, unnamed)).expect("published").expect("a whole fold steps on every receipt");
-        assert!(refused.step.decode_error.is_some());
-        assert!(refused.step.requests.is_empty());
+        let refused = fold.take(&request(1, unnamed));
+        assert!(refused.decode_error.is_some());
+        assert!(refused.requests.is_empty());
     }
 
     #[test]

@@ -913,12 +913,24 @@ impl GuardBook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lane::MarketLane;
     use exact::name::{Agreement, Asset, Party, Quantity};
     use exact::num::{PosMag, PosQ, Sign};
     use exact::schema::{BookExtent, BookLevel};
     use exact::unit::{Denominator, Dimension, UnitSpec};
-    use view::{Stamp, View};
+    use view::{Folded, Stamp};
+
+    struct TestMarket {
+        folded: std::cell::RefCell<Folded>,
+        guards: Arc<GuardBook>,
+    }
+
+    impl TestMarket {
+        fn apply(&self, transition: &Transition) {
+            let mut folded = self.folded.borrow_mut();
+            folded.apply_transition(transition);
+            self.guards.check(&folded.market, transition);
+        }
+    }
 
     fn listing(code: &str) -> Agreement {
         Agreement::of(Scoped::of(b"kalshi market", code.as_bytes()))
@@ -980,10 +992,12 @@ mod tests {
         }
     }
 
-    fn lane_with_guards() -> (MarketLane, Arc<GuardBook>, mpsc::Receiver<GuardBreach>) {
-        let lane = MarketLane::new(Market::default(), &View::default(), 0);
+    fn lane_with_guards() -> (TestMarket, Arc<GuardBook>, mpsc::Receiver<GuardBreach>) {
         let (guards, breaches) = GuardBook::new();
-        lane.guard_with(Arc::clone(&guards));
+        let lane = TestMarket {
+            folded: std::cell::RefCell::new(Folded::default()),
+            guards: Arc::clone(&guards),
+        };
         (lane, guards, breaches)
     }
 

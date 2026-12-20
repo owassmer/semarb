@@ -540,13 +540,12 @@ fn plane1_custody_mode_matches_full_fold_on_all_four_venues_while_dropping_unpin
     for (name, origin) in corpora {
         let records = load_records(name);
 
-        // 1. The reference publisher also supplies the chain for the catalog evidence.
-        let mut reference = Fold::declared().expect("checked-in declarations");
-        reference.load_default_venue_terms()
+        // 1. Reference full fold over the recorded multi-venue stream.
+        let mut full = Fold::declared().expect("checked-in declarations");
+        full.load_default_venue_terms()
             .expect("published declarations and their documents");
-        let mut full = intake::bus::Publisher::new(reference);
         for envelope in &records {
-            full.take(envelope).expect("publish the recorded step").expect("full step");
+            let _ = full.take(envelope);
         }
         if let Err(e) = full.view().check_laws() {
             panic!("{name} full check_laws: {e}");
@@ -606,7 +605,7 @@ fn plane1_custody_mode_matches_full_fold_on_all_four_venues_while_dropping_unpin
         // establishes what custody holds, at the cut the catalog actually saw.
         let stamp = records.last().expect("account records").stamp;
         for (issuer, listing) in &account_listings {
-            let Some(pin) = full.view().extract_pin_listing(issuer, listing, full.chain(), None)
+            let Some(pin) = full.view().extract_pin_listing(issuer, listing, [0u8; 32], None)
                 .expect("read the catalog evidence") else { continue };
             let answer = Envelope {
                 seq: tape::record::Seq(custody.view().cut_u64()),

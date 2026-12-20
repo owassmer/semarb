@@ -4,7 +4,7 @@
     "avior": 14,
     "brachium": 23,
     "homam": 1,
-    "liesma": 117,
+    "liesma": 105,
     "marohu": 16,
     "montuno": 13,
     "ukdah": 96
@@ -13,7 +13,7 @@
     "lint_evasion": 28,
     "name_proxy": 18,
     "pipeline_ignorance": 3,
-    "unclassified_number": 232
+    "unclassified_number": 220
   },
   "description": "Remaining canonical-realization proxy violations tracked monotonically toward zero. Entries may only be reduced or removed; delete this file when empty.",
   "entries": [
@@ -336,12 +336,6 @@
       "rule": "unclassified_number"
     },
     {
-      "count": 12,
-      "file": "rust/tape/src/shm.rs",
-      "owner": "liesma",
-      "rule": "unclassified_number"
-    },
-    {
       "count": 5,
       "file": "rust/tape/src/submission.rs",
       "owner": "liesma",
@@ -378,5 +372,5 @@
       "rule": "lint_evasion"
     }
   ],
-  "total_remaining": 281
+  "total_remaining": 269
 }
