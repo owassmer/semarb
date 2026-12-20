@@ -541,6 +541,11 @@ pub fn semgen_for_claims(
         walls_by_clause.entry(&wall.clause).or_default().push((true, idx));
     }
 
+    let mut certified_factor_digests: Vec<Option<[u8; 32]>> = vec![None; relation.factors.len()];
+    let mut credal_factor_digests: Vec<Option<[u8; 32]>> = vec![None; relation.credal_factors.len()];
+    let mut certified_wall_digests: Vec<Option<[u8; 32]>> = vec![None; relation.walls.len()];
+    let mut credal_wall_digests: Vec<Option<[u8; 32]>> = vec![None; relation.credal_walls.len()];
+
     let mut out = BTreeMap::new();
     let mut scratch = Vec::new();
     for row in &relation.claims {
@@ -557,15 +562,28 @@ pub fn semgen_for_claims(
         let mut factor_digests: Vec<[u8; 32]> = Vec::new();
         if let Some(entries) = factors_by_claim.get(&row.claim) {
             for &(credal, idx) in entries {
-                scratch.clear();
-                scratch.push(u8::from(credal));
-                let factor = if credal {
-                    &relation.credal_factors[idx]
+                let slot = if credal {
+                    &mut credal_factor_digests[idx]
                 } else {
-                    &relation.factors[idx]
+                    &mut certified_factor_digests[idx]
                 };
-                factor.encode(&mut scratch);
-                factor_digests.push(Sha256::digest(&scratch).into());
+                let digest = match *slot {
+                    Some(cached) => cached,
+                    None => {
+                        scratch.clear();
+                        scratch.push(u8::from(credal));
+                        let factor = if credal {
+                            &relation.credal_factors[idx]
+                        } else {
+                            &relation.factors[idx]
+                        };
+                        factor.encode(&mut scratch);
+                        let computed: [u8; 32] = Sha256::digest(&scratch).into();
+                        *slot = Some(computed);
+                        computed
+                    }
+                };
+                factor_digests.push(digest);
             }
         }
         factor_digests.sort_unstable();
@@ -578,15 +596,28 @@ pub fn semgen_for_claims(
         let mut wall_digests: Vec<[u8; 32]> = Vec::new();
         if let Some(entries) = walls_by_clause.get(&row.clause) {
             for &(credal, idx) in entries {
-                scratch.clear();
-                scratch.push(u8::from(credal));
-                let wall = if credal {
-                    &relation.credal_walls[idx]
+                let slot = if credal {
+                    &mut credal_wall_digests[idx]
                 } else {
-                    &relation.walls[idx]
+                    &mut certified_wall_digests[idx]
                 };
-                wall.encode(&mut scratch);
-                wall_digests.push(Sha256::digest(&scratch).into());
+                let digest = match *slot {
+                    Some(cached) => cached,
+                    None => {
+                        scratch.clear();
+                        scratch.push(u8::from(credal));
+                        let wall = if credal {
+                            &relation.credal_walls[idx]
+                        } else {
+                            &relation.walls[idx]
+                        };
+                        wall.encode(&mut scratch);
+                        let computed: [u8; 32] = Sha256::digest(&scratch).into();
+                        *slot = Some(computed);
+                        computed
+                    }
+                };
+                wall_digests.push(digest);
             }
         }
         wall_digests.sort_unstable();
@@ -770,5 +801,98 @@ mod tests {
         assert!(moved_uniq.contains(&ck("TZ-UNMEASURED")), "sole pool program change must withhold unmeasured tick-zero");
         assert!(moved_uniq.contains(&ck("TZ-MEASURED-1")), "sole pool program change must withhold measured tick-zero");
         assert!(moved_uniq.contains(&ck("TZ-MEASURED-2")), "sole pool program change must withhold measured tick-zero");
+    }
+
+    #[test]
+    fn semgen_for_claims_caches_factor_and_wall_digests_once_with_exact_parity() {
+        use crate::semantic::egraph::{Allowed, JointFactor, LoweredWall, NormativeOutcome};
+        use exact::amount::ScalarExpr as E;
+        use exact::num::Q;
+        use std::time::Instant;
+
+        let n_claims = 80usize;
+        let n_rows = 400usize;
+        let prog = sample_program(1);
+        let shared_layer = Layer::new("L-SHARED-EVENT");
+        let shared_span = ByteSpan::new(0, 8).unwrap();
+        let shared_clause = ClauseId::new(shared_layer.clone(), shared_span).unwrap();
+        let shared_coord = CoordSpan::new(shared_layer, shared_span).unwrap();
+
+        let mut claims = Vec::with_capacity(n_claims);
+        let mut factor_claims = Vec::with_capacity(n_claims);
+        for i in 0..n_claims {
+            let ck = ClaimKey { registry: "kalshi market".into(), code: format!("KXTEST-{i:03}") };
+            factor_claims.push(ck.clone());
+            claims.push(LoweredClaim {
+                claim: ck,
+                clause: shared_clause.clone(),
+                edge: format!("E-{i}"),
+                construction: Some("c-shared".into()),
+                basis: Some(WallAuthority::Compiled { compiler: "test".into(), evidence: vec!["ev".into()] }),
+                observation: shared_coord.clone(),
+                fixed: Bindings::new(),
+                slots: 0,
+                programs: vec![prog.clone()],
+                reading: LoweredReading::Collapsed { program: prog.clone() },
+                observation_term: None,
+                depends: Depends {
+                    family: [1; 32],
+                    pool: "kalshi".into(),
+                    construction: "c-shared".into(),
+                    ancestors: Vec::new(),
+                    sources: Vec::new(),
+                    tick_zero: false,
+                    ambiguous: false,
+                },
+            });
+        }
+        let rows: Vec<Vec<NormativeOutcome>> = (0..n_rows)
+            .map(|r| {
+                (0..n_claims)
+                    .map(|c| {
+                        if (r + c) % 7 == 0 {
+                            NormativeOutcome::Cash(Q::one())
+                        } else {
+                            NormativeOutcome::Cash(Q::zero())
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let relation = LoweredJointRelation {
+            claims,
+            factors: vec![JointFactor {
+                declared_by: None,
+                claims: factor_claims.clone(),
+                observation: Some(shared_coord.clone()),
+                allowed: Allowed::Rows(rows),
+                authorities: vec![WallAuthority::Compiled { compiler: "test".into(), evidence: vec!["ev".into()] }],
+            }],
+            walls: vec![LoweredWall {
+                clause: shared_clause,
+                edge: "W-0".into(),
+                coords: vec![shared_coord],
+                predicate: E::Const { value: Q::one() },
+                authority: WallAuthority::VenueEnforced { source: "kalshi:excl".into() },
+            }],
+            ..LoweredJointRelation::default()
+        };
+
+        let started = Instant::now();
+        let all = semgen_for_claims(&relation, None);
+        let elapsed = started.elapsed();
+        assert_eq!(all.len(), n_claims);
+        assert!(
+            elapsed.as_secs_f64() < 1.0,
+            "80-claim x 400-row semgen_for_claims should hash each factor once (< 1 s), took {:.3} s",
+            elapsed.as_secs_f64()
+        );
+        // Exact parity check: filtering to 1 claim must produce the identical `(key_hash, state_digest)`.
+        for idx in [0usize, 37, n_claims - 1] {
+            let single_key = factor_claims[idx].clone();
+            let filter = BTreeSet::from([single_key.clone()]);
+            let one = semgen_for_claims(&relation, Some(&filter));
+            assert_eq!(one.get(&single_key), all.get(&single_key));
+        }
     }
 }
