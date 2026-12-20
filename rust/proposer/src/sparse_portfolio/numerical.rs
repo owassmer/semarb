@@ -668,7 +668,45 @@ impl Dictionary {
         mut checked: Option<&mut Option<std::sync::Arc<Columns>>>,
         mut rows_stale: bool,
     ) -> Result<(SparseSolution, Vec<usize>)> {
+        // Pre-index row slices once (`matrix.coefficients` is sorted by `(row, column)`),
+        // so computing `rc = c - A^T dual` touches only nonzero dual rows instead of scanning
+        // all `matrix.coefficients` on every refinement round.
+        let mut row_bounds = vec![(0usize, 0usize); matrix.rows];
+        {
+            let mut pos = 0usize;
+            for (r, slot) in row_bounds.iter_mut().enumerate() {
+                let start = pos;
+                while pos < matrix.coefficients.len() && matrix.coefficients[pos].row == r {
+                    pos += 1;
+                }
+                *slot = (start, pos);
+            }
+        }
+        let compute_rc = |dual: &[Q], is_basic: &[bool]| -> (Vec<Q>, Q) {
+            let mut rc = c.to_vec();
+            for (r, price) in dual.iter().enumerate() {
+                if price.is_zero() {
+                    continue;
+                }
+                let (start, end) = row_bounds[r];
+                for e in &matrix.coefficients[start..end] {
+                    rc[e.column] = rc[e.column].sub(&e.value.mul(price));
+                }
+            }
+            let mut max_d_viol = Q::zero();
+            for (j, cost) in rc.iter().enumerate() {
+                if !is_basic[j] && cost.is_negative() {
+                    let viol = cost.neg();
+                    if crate::qmath::q_gt(&viol, &max_d_viol) {
+                        max_d_viol = viol;
+                    }
+                }
+            }
+            (rc, max_d_viol)
+        };
+
         let mut tried_canonical_slack = false;
+        let mut tried_fresh_f64 = false;
         let mut seen_bases: BTreeSet<Vec<usize>> = BTreeSet::new();
         for gsw_round in 0..MAX_GSW_ROUNDS {
             check_deadline()?;
@@ -701,68 +739,8 @@ impl Dictionary {
                 return Err(invalid("sparse LP basis is singular"));
             };
 
-            if let Some(objective) =
-                verify_solution(matrix, b, c, &primal, &dual, checked.as_deref_mut())?
-            {
-                let basis = self.basic.clone();
-                if rows_stale {
-                    self.reset_preserving_cache(1.0);
-                }
-                return Ok((
-                    SparseSolution {
-                        primal,
-                        dual,
-                        objective,
-                        pivots: self.pivots,
-                    },
-                    basis,
-                ));
-            }
-
-            // If reduced-support `price` missed a sub-NOISE nonzero dual, solve full `price` on
-            // the same basis before taking a zoomed GSW or exact Dixon pivot step.
-            if used_reduced_price {
-                if let Some((full_primal, full_dual, _)) =
-                    self.recover_raw(matrix, b, c, native, false)?
-                {
-                    if let Some(objective) = verify_solution(
-                        matrix,
-                        b,
-                        c,
-                        &full_primal,
-                        &full_dual,
-                        checked.as_deref_mut(),
-                    )? {
-                        let basis = self.basic.clone();
-                        if rows_stale {
-                            self.reset_preserving_cache(1.0);
-                        }
-                        return Ok((
-                            SparseSolution {
-                                primal: full_primal,
-                                dual: full_dual,
-                                objective,
-                                pivots: self.pivots,
-                            },
-                            basis,
-                        ));
-                    }
-                    dual = full_dual;
-                }
-            }
-
-            // If f64 GSW refinement has already run `GSW_EXACT_SWITCH_ROUND` zoomed passes or
-            // revisited a previously seen basis (drifted `self.rows` ping-ponging across a
-            // sub-epsilon facet), switch directly to exact Dixon revised simplex with Bland
-            // anti-cycling so finite exact convergence is guaranteed.
-            let repeated_basis = !seen_bases.insert(self.basic.clone());
-            if !rows_stale && (gsw_round >= GSW_EXACT_SWITCH_ROUND || repeated_basis) {
-                rows_stale = true;
-            }
-
-            // Compute exact primal violations on basic coordinates and exact reduced costs
-            // `rc = c - A^T dual` to zoom sub-epsilon distinctions (e.g. 1 +/- 1e-20) to O(1)
-            // directly inside the current f64 basis dictionary (or certify exact pivots/rays).
+            // Check exact primal feasibility FIRST (< 1 us) before invoking full kernel
+            // `verify_solution` (`check_sparse_primal` + `check_sparse_dual`) or `rc = c - A^T dual`.
             let mut is_basic = vec![false; matrix.columns];
             let mut max_p_viol = Q::zero();
             for &col in &self.basic {
@@ -774,102 +752,65 @@ impl Dictionary {
                     }
                 }
             }
-            let mut rc = c.to_vec();
-            for e in &matrix.coefficients {
-                if !dual[e.row].is_zero() {
-                    rc[e.column] = rc[e.column].sub(&e.value.mul(&dual[e.row]));
-                }
-            }
-            let mut max_d_viol = Q::zero();
-            for (j, cost) in rc.iter().enumerate() {
-                if !is_basic[j] && cost.is_negative() {
-                    let viol = cost.neg();
-                    if crate::qmath::q_gt(&viol, &max_d_viol) {
-                        max_d_viol = viol;
-                    }
-                }
-            }
 
-            if max_p_viol.is_positive() {
-                let mut preferred_leaving = None;
-                if !rows_stale && !self.rows.is_empty() {
-                    // Zoom exact primal values onto `self.rhs` (worst violation -> -1.0) and repair
-                    // primal feasibility via f64 dual simplex from the current basis.
-                    self.infeasible.clear();
-                    for (i, &col) in self.basic.iter().enumerate() {
-                        let scaled = scalar(&q_div(&primal[col], &max_p_viol)?);
-                        // classified(measured_machine): bound zoomed GSW primal values to keep f64 ratios conditioned.
-                        let clamped = scaled.clamp(-GSW_CLAMP, GSW_CLAMP);
-                        self.rhs[i] = clamped;
-                        if clamped < -NOISE {
-                            self.infeasible.insert((col, i));
-                        }
-                    }
-                    if max_d_viol.is_zero() {
-                        let scale_rc = max_abs_scale(&rc);
-                        for j in 0..matrix.columns {
-                            self.reduced[j] = if is_basic[j] {
-                                0.0
-                            } else {
-                                // classified(measured_machine): bound zoomed non-negative reduced costs in GSW dual step.
-                                (scalar(&rc[j]) / scale_rc).clamp(0.0, GSW_CLAMP)
-                            };
-                        }
-                    } else {
-                        self.reduced.fill(0.0);
-                    }
-                    self.perturbed = false;
-                    self.perturb_round = 0;
-                    let before_basic = self.basic.clone();
-                    match self.optimize(PivotRule::Direction)? {
-                        OptOutcome::Optimal => continue,
-                        OptOutcome::Infeasible { leaving } => {
-                            rows_stale = true;
-                            if self.basic != before_basic {
-                                continue;
-                            }
-                            // `self.rows` may have drifted in f64; verify via exact Dixon dual ray.
-                            preferred_leaving = Some(leaving);
-                        }
-                        OptOutcome::Unbounded { .. } | OptOutcome::Stalled => {
-                            rows_stale = true;
-                            if self.basic != before_basic {
-                                continue;
-                            }
-                        }
+            if max_p_viol.is_zero() {
+                let (mut rc, mut max_d_viol) = compute_rc(&dual, &is_basic);
+                // If reduced-support `price` missed a sub-NOISE nonzero dual, solve full `price`
+                // on the same basis before taking a zoomed GSW or exact Dixon pivot step.
+                if used_reduced_price && max_d_viol.is_positive() {
+                    if let Some((_, full_dual, _)) =
+                        self.recover_raw(matrix, b, c, native, false)?
+                    {
+                        let (full_rc, full_d_viol) = compute_rc(&full_dual, &is_basic);
+                        dual = full_dual;
+                        rc = full_rc;
+                        max_d_viol = full_d_viol;
                     }
                 }
-                // Take an exact Dixon dual pivot (Bland anti-cycling) or certify exact Farkas infeasibility.
-                match exact_dual_step(
-                    matrix,
-                    native,
-                    &mut self.basic,
-                    &primal,
-                    &rc,
-                    max_d_viol.is_zero(),
-                    preferred_leaving,
-                )? {
-                    ExactStep::Pivoted => {
-                        self.pivots += 1;
-                        rows_stale = true;
+                if max_d_viol.is_zero() {
+                    if let Some(objective) =
+                        verify_solution(matrix, b, c, &primal, &dual, checked.as_deref_mut())?
+                    {
+                        let basis = self.basic.clone();
+                        if rows_stale {
+                            self.reset_preserving_cache(1.0);
+                        }
+                        return Ok((
+                            SparseSolution {
+                                primal,
+                                dual,
+                                objective,
+                                pivots: self.pivots,
+                            },
+                            basis,
+                        ));
+                    }
+                    return Err(ProposerError::VerificationFailed(
+                        "exact recovered basis failed kernel optimality check".to_owned(),
+                    ));
+                }
+
+                // Before switching to single-step exact Dixon on a drifted warm `GrowingMaster`,
+                // rebuild `self.rows` cleanly from exact `matrix` once so f64 jumps directly to
+                // the optimal face without accumulated elimination drift.
+                let repeated_basis = !seen_bases.insert(self.basic.clone());
+                if !rows_stale && !tried_fresh_f64 && (gsw_round == 1 || repeated_basis) {
+                    tried_fresh_f64 = true;
+                    let saved_basic = self.basic.clone();
+                    self.reset_preserving_cache(1.0);
+                    if self.select_outcome(matrix, b, c, native, PivotRule::Direction)?
+                        == OptOutcome::Optimal
+                        && self.basic != saved_basic
+                    {
                         continue;
                     }
-                    ExactStep::Infeasible => {
-                        return Err(invalid("sparse LP is infeasible"));
-                    }
-                    ExactStep::Singular | ExactStep::Unbounded => {
-                        if !tried_canonical_slack {
-                            tried_canonical_slack = true;
-                            self.basic = (native..native + matrix.rows).collect();
-                            rows_stale = true;
-                            continue;
-                        }
-                        return Err(invalid("sparse LP basis is singular"));
-                    }
+                    self.basic = saved_basic;
+                    rows_stale = true;
                 }
-            }
+                if !rows_stale && (gsw_round >= GSW_EXACT_SWITCH_ROUND || repeated_basis) {
+                    rows_stale = true;
+                }
 
-            if max_d_viol.is_positive() {
                 let mut preferred_entering = None;
                 if !rows_stale && !self.rows.is_empty() {
                     // Zoom exact reduced costs onto `self.reduced` (worst dual violation -> -1.0)
@@ -939,9 +880,112 @@ impl Dictionary {
                 }
             }
 
-            return Err(ProposerError::VerificationFailed(
-                "exact recovered basis failed kernel optimality check".to_owned(),
-            ));
+            // Primal infeasible (`max_p_viol > 0`): skip `verify_solution` completely.
+            let repeated_basis = !seen_bases.insert(self.basic.clone());
+            if !rows_stale && !tried_fresh_f64 && (gsw_round == 1 || repeated_basis) {
+                tried_fresh_f64 = true;
+                let saved_basic = self.basic.clone();
+                self.reset_preserving_cache(1.0);
+                if self.select_outcome(matrix, b, c, native, PivotRule::Direction)?
+                    == OptOutcome::Optimal
+                    && self.basic != saved_basic
+                {
+                    continue;
+                }
+                self.basic = saved_basic;
+                rows_stale = true;
+            }
+            if !rows_stale && (gsw_round >= GSW_EXACT_SWITCH_ROUND || repeated_basis) {
+                rows_stale = true;
+            }
+
+            let mut preferred_leaving = None;
+            let mut exact_rc_opt: Option<(Vec<Q>, bool)> = None;
+            if !rows_stale && !self.rows.is_empty() {
+                let (rc, max_d_viol) = compute_rc(&dual, &is_basic);
+                // Zoom exact primal values onto `self.rhs` (worst violation -> -1.0) and repair
+                // primal feasibility via f64 dual simplex from the current basis.
+                self.infeasible.clear();
+                for (i, &col) in self.basic.iter().enumerate() {
+                    let scaled = scalar(&q_div(&primal[col], &max_p_viol)?);
+                    // classified(measured_machine): bound zoomed GSW primal values to keep f64 ratios conditioned.
+                    let clamped = scaled.clamp(-GSW_CLAMP, GSW_CLAMP);
+                    self.rhs[i] = clamped;
+                    if clamped < -NOISE {
+                        self.infeasible.insert((col, i));
+                    }
+                }
+                if max_d_viol.is_zero() {
+                    let scale_rc = max_abs_scale(&rc);
+                    for j in 0..matrix.columns {
+                        self.reduced[j] = if is_basic[j] {
+                            0.0
+                        } else {
+                            // classified(measured_machine): bound zoomed non-negative reduced costs in GSW dual step.
+                            (scalar(&rc[j]) / scale_rc).clamp(0.0, GSW_CLAMP)
+                        };
+                    }
+                } else {
+                    self.reduced.fill(0.0);
+                }
+                self.perturbed = false;
+                self.perturb_round = 0;
+                let before_basic = self.basic.clone();
+                match self.optimize(PivotRule::Direction)? {
+                    OptOutcome::Optimal => continue,
+                    OptOutcome::Infeasible { leaving } => {
+                        rows_stale = true;
+                        if self.basic != before_basic {
+                            continue;
+                        }
+                        // `self.rows` may have drifted in f64; verify via exact Dixon dual ray.
+                        preferred_leaving = Some(leaving);
+                        exact_rc_opt = Some((rc, max_d_viol.is_zero()));
+                    }
+                    OptOutcome::Unbounded { .. } | OptOutcome::Stalled => {
+                        rows_stale = true;
+                        if self.basic != before_basic {
+                            continue;
+                        }
+                        exact_rc_opt = Some((rc, max_d_viol.is_zero()));
+                    }
+                }
+            }
+            // In exact Dixon primal-repair mode (`rows_stale`), dual Bland Phase I (`c_aux = 0`)
+            // needs zero reduced-cost computation (`dual_feasible = false`) and guarantees finite
+            // primal feasibility or exact Farkas infeasibility.
+            let empty_rc = Vec::new();
+            let (rc_slice, dual_feasible) = match &exact_rc_opt {
+                Some((rc, df)) => (rc.as_slice(), *df),
+                None => (empty_rc.as_slice(), false),
+            };
+            match exact_dual_step(
+                matrix,
+                native,
+                &mut self.basic,
+                &primal,
+                rc_slice,
+                dual_feasible,
+                preferred_leaving,
+            )? {
+                ExactStep::Pivoted => {
+                    self.pivots += 1;
+                    rows_stale = true;
+                    continue;
+                }
+                ExactStep::Infeasible => {
+                    return Err(invalid("sparse LP is infeasible"));
+                }
+                ExactStep::Singular | ExactStep::Unbounded => {
+                    if !tried_canonical_slack {
+                        tried_canonical_slack = true;
+                        self.basic = (native..native + matrix.rows).collect();
+                        rows_stale = true;
+                        continue;
+                    }
+                    return Err(invalid("sparse LP basis is singular"));
+                }
+            }
         }
         Err(ProposerError::VerificationFailed(
             "GSW rational iterative refinement exceeded round budget".to_owned(),
