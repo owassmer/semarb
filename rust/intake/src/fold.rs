@@ -1815,17 +1815,6 @@ impl Fold {
         self.transition(env, |_| true, None, sessioned)
     }
 
-    /// Consume the worker's immutable receipt, never an independently supplied
-    /// envelope. The publication boundary is still the global physical fold.
-    pub fn take_prepared(&mut self, prepared: crate::book_lane::Prepared) -> Result<FoldOutcome, String> {
-        let (env, decoded) = prepared.into_parts();
-        if env.seq.0 != self.folded.view.cut_u64() {
-            return Err(format!("prepared cut {}, expected {}", env.seq.0, self.folded.view.cut_u64()));
-        }
-        let sessioned = self.session.take(&env, decoded.is_some(), None);
-        Ok(self.transition(&env, |_| true, decoded, sessioned))
-    }
-
     fn transition<F>(
         &mut self,
         env: &Envelope,
@@ -2675,7 +2664,10 @@ impl Fold {
         }
         let mut transition = Transition { cut, stamp, ops: std::mem::take(&mut self.ops) };
         if session.plane.holds_market_apart() {
-            crate::split::exact_only(&mut transition);
+            transition.ops.retain(|op| !op.is_market());
+            if transition.ops.is_empty() {
+                transition.ops.push(Op::Advance);
+            }
         }
         FoldOutcome {
             transition,

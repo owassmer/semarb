@@ -37,7 +37,6 @@ use view::encoding::{decode_all, field, variant_field, Encoded, Form, Forms, Inp
 use view::release::Bulletin;
 use view::{Folded, Op, Transition, View};
 
-use crate::book_lane::Prepared;
 use crate::execution::{Issuance, PolicyCursor, ACTIVATION_KIND, VERIFIER_CHANNEL, VERIFIER_ORIGIN};
 use crate::fold::{apply_recorded, Fold, FoldOutcome, LatencyRow, RequestWitness, Route};
 use crate::{ReportablePrint, TradeDelivery};
@@ -1155,16 +1154,6 @@ impl Publisher {
     /// now would be decoded through.
     pub fn codecs(&self) -> &Arc<codec::Codecs> {
         self.fold.codecs()
-    }
-
-    /// Fold one receipt whose books a lane already decoded, and publish its step.
-    pub fn take_prepared(&mut self, prepared: Prepared) -> io::Result<Arc<Published>> {
-        let receipt = Receipt::of(&prepared.envelope().record);
-        let outcome = self
-            .fold
-            .take_prepared(prepared)
-            .map_err(io::Error::other)?;
-        self.publish(receipt, outcome)
     }
 
     fn publish(&mut self, receipt: Receipt, outcome: FoldOutcome) -> io::Result<Arc<Published>> {
