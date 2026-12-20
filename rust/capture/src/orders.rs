@@ -536,6 +536,16 @@ fn verify_cancel(
     verify_cancel_targets(view, origin, account, asset, &targets, specified, declared)
 }
 
+fn current_account_encumbrance(view: &View, origin: &str, account: &str, asset: &Asset) -> Q {
+    let asset_key = view::scoped_key(asset.id());
+    let start = (origin.to_owned(), account.to_owned(), String::new());
+    view.open_reserves()
+        .range(start..)
+        .take_while(|((o, a, _), _)| o == origin && a == account)
+        .filter(|(_, r)| view::scoped_key(r.asset.id()) == asset_key)
+        .fold(Q::zero(), |sum, (_, r)| sum.add(&r.worst_debit))
+}
+
 fn verify_cancel_targets(
     view: &View,
     origin: &str,
@@ -554,21 +564,30 @@ fn verify_cancel_targets(
         });
         let mut clients = std::iter::once(id).chain(alias).filter_map(|client| {
             let key = (origin.to_owned(), account.to_owned(), client.to_owned());
-            view.open_reserves().get(&key)
-                .filter(|r| r.asset == *asset && r.terminal_filled_cut.is_none())
+            view.open_reserves()
+                .get(&key)
+                .filter(|r| r.asset == *asset)
+                .map(|r| (r.client_order_id.as_str(), r.terminal_filled_cut.is_none()))
         });
-        let r = clients.next().ok_or("cancel_post_encumbrance_unproven")?;
-        if clients.next().is_some() || specified.is_some_and(|v| v != r.client_order_id && v != id)
-        {
+        let (client_id, active_unfilled) =
+            clients.next().ok_or("cancel_post_encumbrance_unproven")?;
+        if clients.next().is_some() || specified.is_some_and(|v| v != client_id && v != id) {
             return Err("cancel_target_mismatch");
         }
         // The wire and client aliases of one order name one obligation.
-        if !seen.insert(&r.client_order_id) {
+        if !seen.insert(client_id) {
             return Err("duplicate_cancel_target");
         }
-        let relief = view
-            .derived_post_cancel_encumbrance(origin, account, asset, &r.client_order_id)
-            .ok_or("cancel_post_encumbrance_unproven")?;
+        // An active resting reserve relieves its own debit; an own order that already reached a
+        // terminal fill or closed on WS before the cancel or entry ack arrived yields zero relief
+        // (`post_cancel_encumbrance == existing_enc`), still verified by `#![no_std]`
+        // `exact::certificate::check_cancel_relief` so exposure can never increase.
+        let relief = if active_unfilled {
+            view.derived_post_cancel_encumbrance(origin, account, asset, client_id)
+                .ok_or("cancel_post_encumbrance_unproven")?
+        } else {
+            current_account_encumbrance(view, origin, account, asset)
+        };
         let post = match declared {
             Some(n) => relief.max(n),
             None => relief,
@@ -6303,5 +6322,210 @@ mod tests {
             ),
             Err("missing_order_body")
         ));
+    }
+
+    #[test]
+    fn verify_cancel_targets_admits_zero_debit_post_fill_guard_cancel_and_rejects_forgeries() {
+        use exact::name::{Agreement, Asset, Scoped};
+        use exact::schema::Side;
+        use view::{DispatchOutcome, Event, OrderIntent, Stamp};
+
+        let mut folded = view::Folded::default();
+        let st = Stamp {
+            wall_ns: 1_765_432_800_000_000_000,
+            monotonic_ns: 10_000,
+        };
+        let usd = Asset::of(Scoped::of(b"asset", b"USD"));
+        let eur = Asset::of(Scoped::of(b"asset", b"EUR"));
+        let listing = Agreement::of(Scoped::of(b"polymarket_us market", b"PM-RACE-1"));
+
+        folded.apply(
+            1,
+            st,
+            &Event::BalanceAttested {
+                origin: "polymarket_us".to_owned(),
+                account: "primary".to_owned(),
+                asset: usd.clone(),
+                total_cash: Some(parse_q("100")),
+                available: Some(parse_q("100")),
+                hold: Some(Q::zero()),
+                net_liquidation: Some(parse_q("100")),
+                as_of: None,
+                includes: None,
+                params: Vec::new(),
+            },
+        );
+        // Submit resting order `cid-filled` (reproducing live guard-cancel race `intent=67064290`
+        // where WS `ORDER_STATE_FILLED` beats HTTP `order/entry-receipt`).
+        folded.apply(
+            2,
+            st,
+            &Event::OrderSubmitted {
+                client_order_id: "cid-filled".to_owned(),
+                origin: "polymarket_us".to_owned(),
+                account: "primary".to_owned(),
+                asset: usd.clone(),
+                worst_debit: parse_q("10"),
+                worst_loss: parse_q("10"),
+                order_intent: Some(OrderIntent::BuyLong),
+                listing: Some(listing.clone()),
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
+            },
+        );
+        folded.apply(
+            3,
+            st,
+            &Event::OrderState {
+                origin: "polymarket_us".to_owned(),
+                account: "primary".to_owned(),
+                asset: usd.clone(),
+                listing: listing.clone(),
+                order_id: "ex-filled-1".to_owned(),
+                client_order_id: "cid-filled".to_owned(),
+                side: Side::Buy,
+                intent: OrderIntent::BuyLong,
+                limit: parse_q("0.50"),
+                qty: parse_q("20"),
+                filled: Some(parse_q("20")),
+                terminal: true,
+                status: "ORDER_STATE_FILLED".to_owned(),
+            },
+        );
+        let filled_key = (
+            "polymarket_us".to_owned(),
+            "primary".to_owned(),
+            "cid-filled".to_owned(),
+        );
+        assert!(
+            folded.view.open_reserves()[&filled_key]
+                .terminal_filled_cut
+                .is_some(),
+            "terminal WS fill stamps terminal_filled_cut before balance release"
+        );
+
+        // Positive 1: Zero-debit guard cancel targeting `ex-filled-1` (already terminally filled
+        // on WS while still in `open_reserves`) MUST be admitted with zero relief
+        // (`post == existing_enc <= cash`) and strict `Asset` binding.
+        assert_eq!(
+            verify_cancel_targets(
+                &folded.view,
+                "polymarket_us",
+                "primary",
+                &usd,
+                &["ex-filled-1"],
+                Some("cid-filled"),
+                None,
+            ),
+            Ok(())
+        );
+        // Adversarial 1: Unknown / forged target ID MUST fail closed.
+        assert_eq!(
+            verify_cancel_targets(
+                &folded.view,
+                "polymarket_us",
+                "primary",
+                &usd,
+                &["ex-forged"],
+                Some("cid-filled"),
+                None,
+            ),
+            Err("cancel_post_encumbrance_unproven")
+        );
+        // Adversarial 2: Wrong asset on a tracked filled reserve MUST fail closed.
+        assert_eq!(
+            verify_cancel_targets(
+                &folded.view,
+                "polymarket_us",
+                "primary",
+                &eur,
+                &["ex-filled-1"],
+                Some("cid-filled"),
+                None,
+            ),
+            Err("cancel_post_encumbrance_unproven")
+        );
+        // Adversarial 3: Mismatched `cancel_client_order_id` MUST fail closed.
+        assert_eq!(
+            verify_cancel_targets(
+                &folded.view,
+                "polymarket_us",
+                "primary",
+                &usd,
+                &["ex-filled-1"],
+                Some("cid-other"),
+                None,
+            ),
+            Err("cancel_target_mismatch")
+        );
+        // Adversarial 4: Duplicate target via both client ID and venue alias MUST fail closed.
+        assert_eq!(
+            verify_cancel_targets(
+                &folded.view,
+                "polymarket_us",
+                "primary",
+                &usd,
+                &["cid-filled", "ex-filled-1"],
+                Some("cid-filled"),
+                None,
+            ),
+            Err("duplicate_cancel_target")
+        );
+        // Adversarial 5: Declared post-cancel encumbrance exceeding pool cash MUST fail closed.
+        let over_cash = parse_q("150");
+        assert_eq!(
+            verify_cancel_targets(
+                &folded.view,
+                "polymarket_us",
+                "primary",
+                &usd,
+                &["ex-filled-1"],
+                Some("cid-filled"),
+                Some(&over_cash),
+            ),
+            Err("cancel_relief_refused")
+        );
+        // Adversarial 6: Order already closed & removed from `open_reserves` (`VenueRejected`)
+        // cannot bypass asset binding via un-typed closed IDs.
+        folded.apply(
+            4,
+            st,
+            &Event::OrderSubmitted {
+                client_order_id: "cid-closed".to_owned(),
+                origin: "polymarket_us".to_owned(),
+                account: "primary".to_owned(),
+                asset: usd.clone(),
+                worst_debit: parse_q("5"),
+                worst_loss: parse_q("5"),
+                order_intent: Some(OrderIntent::BuyLong),
+                listing: Some(listing),
+                body_sha256: None,
+                body_bytes: 0,
+                governing_term_sources: Vec::new(),
+            },
+        );
+        folded.apply(
+            5,
+            st,
+            &Event::OrderDispatched {
+                client_order_id: "cid-closed".to_owned(),
+                origin: "polymarket_us".to_owned(),
+                account: "primary".to_owned(),
+                outcome: DispatchOutcome::VenueRejected,
+            },
+        );
+        assert_eq!(
+            verify_cancel_targets(
+                &folded.view,
+                "polymarket_us",
+                "primary",
+                &eur,
+                &["cid-closed"],
+                Some("cid-closed"),
+                None,
+            ),
+            Err("cancel_post_encumbrance_unproven")
+        );
     }
 }
