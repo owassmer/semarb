@@ -1969,33 +1969,13 @@ enum Source {
     Tap,
 }
 
-/// Retention may record omissions for historical readers. A live reader
-/// replacing a tap must receive every receipt of the spilled interval.
-fn read_spill(reader: &mut TapeReader) -> Result<Option<Envelope>, String> {
-    let at = reader.next_seq();
-    let env = reader.read_next().map_err(|err| format!("read spill at {at:?}: {err}"))?;
-    if let Some(ref env) = env {
-        if env.seq != at {
-            return Err(format!("tap spill expected {at:?}, tape supplies {:?}", env.seq));
-        }
-    }
-    Ok(env)
-}
-
-/// A rejoin fences an already sequenced receipt. After the disk thread
-/// publishes it, absence means a hole, never a reason to poll the disk.
-fn published_receipt(tap: &Tap, reader: &mut TapeReader) -> Result<Envelope, String> {
-    let at = reader.next_seq();
-    tap.wait_archived(at).map_err(|err| format!("archive at {at:?}: {err}"))?;
-    read_spill(reader)?
-        .ok_or_else(|| format!("archive published {at:?} but the tape lacks that receipt"))
-}
-
 /// The session stage: read the tape this run found from `from`, then the sequencer's receipts,
 /// each in order through `session`, with the pool decoding ahead the frames that read alone.
-/// Where the tap stopped holding receipts because the fold fell its window behind
-/// ([`Taken::Spilled`]), the stage reads them from the tape, up to what the archive has written,
-/// and rejoins the tap: a fold that falls behind reads the tape instead of holding it in memory.
+/// Because `read_ahead` serves only `SessionPlane::Exact` / `SessionPlane::Catalog` (and
+/// `codec::frame_storage_class` places only `Plane::Market`-only inbound frames into rolling
+/// `seg_*` segments), tape catch-up and spill recovery open `TapeReader::open_at_permanent`
+/// directly — skipping tens of gigabytes of rolling L2 `seg_*.zst` files while advancing
+/// `Staged::Passed` identically past trailing rolling intervals.
 #[allow(clippy::too_many_arguments)]
 fn read_ahead(
     mut session: Session,
@@ -2011,7 +1991,7 @@ fn read_ahead(
     let mut window: VecDeque<(Arc<Envelope>, Pending, bool)> = VecDeque::new();
     let first = tap.first();
     let open = |at: Seq| {
-        TapeReader::open_at(dir, at)
+        TapeReader::open_at_permanent(dir, at)
             .map(Box::new)
             .map_err(|err| format!("open the tape at {at:?}: {err}"))
     };
@@ -2075,17 +2055,29 @@ fn read_ahead(
             match &mut source {
                 Source::Tape { reader, until } => {
                     let at = reader.next_seq();
-                    if until.is_some_and(|until| at >= until) {
-                        source = Source::Tap;
-                        continue;
+                    if let Some(bound) = *until {
+                        if at >= bound {
+                            if passed.is_none_or(|p| p < bound.0) {
+                                passed = Some(bound.0);
+                            }
+                            source = Source::Tap;
+                            continue;
+                        }
                     }
-                    let next = if at >= first {
-                        read_spill(reader)?
-                    } else {
-                        reader.read_next().map_err(|err| format!("read the tape at {at:?}: {err}"))?
-                    };
+                    let next = reader
+                        .read_next()
+                        .map_err(|err| format!("read the tape at {at:?}: {err}"))?;
                     match next {
                         Some(env) => {
+                            if let Some(bound) = *until {
+                                if env.seq >= bound {
+                                    if passed.is_none_or(|p| p < bound.0) {
+                                        passed = Some(bound.0);
+                                    }
+                                    source = Source::Tap;
+                                    continue;
+                                }
+                            }
                             // A frame placed on the market alone is its socket's, never the fold's.
                             if !session.reads(&env) {
                                 passed = Some(env.seq.0 + 1);
@@ -2096,16 +2088,29 @@ fn read_ahead(
                             let pending = pool.submit(Arc::clone(&env), session.codecs());
                             window.push_back((env, pending, live));
                         }
-                        None if at < first => {
-                            return Err(format!(
-                                "the tape ends at {at:?}, before this run's first record {first:?}"
-                            ));
+                        // Level with what the archive has written: rejoin the tap and ensure all
+                        // permanent records before `bound` are flushed before transitioning.
+                        None if until.is_none() => {
+                            let bound = tap.rejoin();
+                            *until = Some(bound);
+                            if bound.0 > 0 {
+                                tap.wait_archived(Seq(bound.0 - 1)).map_err(|err| {
+                                    format!("catalog spill rejoin archive at {}: {err}", bound.0 - 1)
+                                })?;
+                            }
+                            continue;
                         }
-                        // Level with what the archive has written: the tap holds receipts again
-                        // from the sequencer's next, and the tape is read up to it.
-                        None if until.is_none() => *until = Some(tap.rejoin()),
-                        // The archive has yet to write what comes before the tap's rejoin.
-                        None => dry = true,
+                        // Every remaining receipt in `[at, bound)` was skipped by
+                        // `open_at_permanent` because it lives in rolling `seg_*` segments.
+                        None => {
+                            if let Some(bound) = *until {
+                                if passed.is_none_or(|p| p < bound.0) {
+                                    passed = Some(bound.0);
+                                }
+                            }
+                            source = Source::Tap;
+                            continue;
+                        }
                     }
                 }
                 Source::Tap => match tap.try_take() {
@@ -2182,19 +2187,7 @@ fn read_ahead(
                 }
                 Taken::Ended => ended = true,
             },
-            Source::Tape { reader, .. } => {
-                if dry {
-                    let env = published_receipt(&tap, reader)?;
-                    if session.reads(&env) {
-                        let live = env.seq >= first;
-                        let env = Arc::new(env);
-                        let pending = pool.submit(Arc::clone(&env), session.codecs());
-                        window.push_back((env, pending, live));
-                    } else {
-                        passed = Some(env.seq.0 + 1);
-                    }
-                }
-            }
+            Source::Tape { .. } => {}
         }
     }
 }
@@ -2420,5 +2413,125 @@ mod tests {
             change_geometry_for_bus(Some(&prod_1g)),
             Some((tape::shm::cells::LIVE_CHANGES, 1 << 23))
         );
+    }
+
+    #[test]
+    fn read_ahead_skips_rolling_segments_and_passes_trailing_rolling_gap_to_first() {
+        let dir = std::env::temp_dir().join(format!(
+            "semarb-applier-perm-catchup-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Write a pre-existing tape with 1 permanent Began, 50 rolling market frames, 1 permanent
+        // Stopped, and 50 MORE trailing rolling market frames before reopening live so
+        // `open_at_permanent` hits EOF before `tap.first()`.
+        {
+            let seed =
+                TapeWriter::open(&dir, tape::store::TapeConfig::unbounded()).expect("open seed tape");
+            seed.append(Record::Began {
+                run_id: 1,
+                monotonic_clock: tape::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0; 32],
+            })
+            .expect("began");
+            for i in 0..50u64 {
+                seed.append_with_class(
+                    Record::Frame {
+                        stream_id: 1,
+                        origin: "kalshi".to_owned(),
+                        channel: "ws/v2".to_owned(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 0,
+                        payload: format!("{{\"type\":\"orderbook_delta\",\"seq\":{i}}}").into_bytes(),
+                    },
+                    tape::retention::StorageClass::Rolling,
+                )
+                .expect("rolling frame 1");
+            }
+            seed.append(Record::Stopped {
+                reason: "gap".to_owned(),
+            })
+            .expect("stopped");
+            for i in 50..100u64 {
+                seed.append_with_class(
+                    Record::Frame {
+                        stream_id: 1,
+                        origin: "kalshi".to_owned(),
+                        channel: "ws/v2".to_owned(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 0,
+                        payload: format!("{{\"type\":\"orderbook_delta\",\"seq\":{i}}}").into_bytes(),
+                    },
+                    tape::retention::StorageClass::Rolling,
+                )
+                .expect("rolling frame 2");
+            }
+            assert_eq!(seed.next_seq(), Seq(102));
+        }
+
+        let writer =
+            Arc::new(TapeWriter::open_live(&dir, tape::store::TapeConfig::unbounded()).expect("live"));
+        let tap = writer.tap(usize::MAX).expect("tap");
+        assert_eq!(tap.first(), Seq(102));
+        let stop = StopSignal::new();
+        let (tx, rx) = mpsc::sync_channel::<Staged>(64);
+        let pool = Pool::new().expect("pool");
+        let mut fold =
+            Fold::exact_with_blob_store(writer.blob_store()).for_plane(codec::Plane::Catalog);
+        let session = fold.take_session();
+        let dir_clone = dir.clone();
+        let stop_clone = stop.clone();
+        let writer_clone = Arc::clone(&writer);
+        let jh = thread::spawn(move || {
+            read_ahead(
+                session,
+                &pool,
+                &writer_clone,
+                &dir_clone,
+                Seq(0),
+                tap,
+                &tx,
+                None,
+                &stop_clone,
+            )
+        });
+        let mut saw_seqs = Vec::new();
+        let mut saw_passed_first = false;
+        for msg in &rx {
+            match msg {
+                Staged::Receipt { env, .. } => saw_seqs.push(env.seq.0),
+                Staged::Passed(102) => {
+                    saw_passed_first = true;
+                    break;
+                }
+                Staged::Passed(_) | Staged::Nudged => {}
+                Staged::Ended(_) => panic!("read_ahead ended before close"),
+                Staged::Failed(err) => panic!("read_ahead failed: {err}"),
+            }
+        }
+        assert!(saw_passed_first, "must pass trailing rolling gap cleanly up to tap.first()");
+        assert_eq!(
+            saw_seqs,
+            vec![0, 51],
+            "must read permanent catch-up records only, skipping all rolling frames"
+        );
+        writer.close("done").expect("close live writer");
+        for msg in rx {
+            match msg {
+                Staged::Receipt { env, .. } => saw_seqs.push(env.seq.0),
+                Staged::Ended(_) => break,
+                Staged::Failed(err) => panic!("read_ahead failed after close: {err}"),
+                Staged::Passed(_) | Staged::Nudged => {}
+            }
+        }
+        jh.join().expect("join read_ahead").expect("read_ahead ok");
+        assert_eq!(
+            saw_seqs,
+            vec![0, 51, 102],
+            "must seamlessly hand off to live tap after skipping trailing rolling gap"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
