@@ -327,6 +327,7 @@ pub(super) struct CachedScope {
     pub holdings: Vec<usize>,
     pub working: Vec<super::Working>,
     pub refusals: BTreeMap<String, u64>,
+    pub factors: super::layout::Factors,
     pub has_baskets: bool,
 }
 
@@ -343,8 +344,11 @@ pub(super) struct WarmScopes {
     pub marks: std::sync::Weak<()>,
     pub mark_jobs: BTreeSet<usize>,
     pub job_by_book: std::collections::HashMap<(String, Key), Vec<usize>>,
+    pub job_by_listing: std::collections::HashMap<Key, Vec<usize>>,
     pub jobs_by_account: BTreeMap<(String, String), Vec<usize>>,
     pub account_versions: BTreeMap<(String, String), std::sync::Weak<()>>,
+    pub job_books: Vec<Vec<std::sync::Weak<super::LiveBook>>>,
+    pub job_has_factors: Vec<bool>,
     pub numeraire: Key,
     pub anchors_assets: BTreeMap<Key, BTreeSet<Key>>,
     pub anchors_quotes: BTreeMap<(String, Key, bool), Vec<super::super::reward::AnchorQuote>>,

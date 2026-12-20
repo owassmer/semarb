@@ -145,8 +145,10 @@ impl Cache {
                 .collect(),
         };
         let relation = publication.map(Arc::downgrade);
-        let previous = self.0.as_ref().filter(|old| {
-            old.relation.as_ref().zip(relation.as_ref()).is_some_and(|(a, b)| a.ptr_eq(b))
+        let previous = self.0.as_ref().filter(|old| match (&old.relation, &relation) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.ptr_eq(b),
+            (Some(_), None) | (None, Some(_)) => false,
         });
         let rebuilt = !previous.is_some_and(|old| old.public.ptr_eq(&markets.generation) && old.extra == extra);
         if rebuilt {

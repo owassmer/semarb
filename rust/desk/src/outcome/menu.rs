@@ -1730,8 +1730,27 @@ impl Scoped {
             && state.warm.scopes.len() == layout.jobs.len()
             && state.warm.generation.ptr_eq(&markets.generation)
             && relation_matches
-            && state.warm.numeraire == bankroll.numeraire
-            && state.warm.anchors_assets == reward_anchors.assets;
+            && state.warm.numeraire == bankroll.numeraire;
+
+        let job_touches_non_numeraire = |job: &layout::Job| -> bool {
+            job.books.iter().any(|&idx| {
+                let m = markets[idx].as_ref();
+                match &*m.venue {
+                    Venue::Delivery(_, ex) => {
+                        scoped_key(ex.base.id()) != bankroll.numeraire
+                            || scoped_key(ex.quote.id()) != bankroll.numeraire
+                    }
+                    Venue::Claim(_) => {
+                        m.settlement
+                            .as_ref()
+                            .is_some_and(|s| scoped_key(s.asset.id()) != bankroll.numeraire)
+                            || reward_anchors.assets.get(&m.key).is_some_and(|assets| {
+                                assets.iter().any(|a| *a != bankroll.numeraire)
+                            })
+                    }
+                }
+            })
+        };
 
         let prefix = menu_id_prefix(cut, &chain, &bankroll.numeraire);
         let threads = menu_threads();
@@ -1792,6 +1811,26 @@ impl Scoped {
             if anchors_changed {
                 state.warm.anchors_quotes = reward_anchors.quotes.clone();
             }
+            let mut assets_changed = false;
+            for (k, v) in &reward_anchors.assets {
+                if state.warm.anchors_assets.get(k) != Some(v) {
+                    assets_changed = true;
+                    if let Some(jobs) = state.warm.job_by_listing.get(k) {
+                        dirty_jobs.extend(jobs.iter().copied());
+                    }
+                }
+            }
+            for k in state.warm.anchors_assets.keys() {
+                if !reward_anchors.assets.contains_key(k) {
+                    assets_changed = true;
+                    if let Some(jobs) = state.warm.job_by_listing.get(k) {
+                        dirty_jobs.extend(jobs.iter().copied());
+                    }
+                }
+            }
+            if assets_changed {
+                state.warm.anchors_assets = reward_anchors.assets.clone();
+            }
             for &j in &state.warm.exposed_jobs {
                 dirty_jobs.insert(j);
             }
@@ -1803,13 +1842,13 @@ impl Scoped {
                 let job = &layout.jobs[j];
                 let orders = job.working.iter().map(|&i| working[i].clone()).collect();
                 let mut local_refused = BTreeMap::new();
-                let next_entry = match Self::scope_menu(
+                let next_entry = match Self::scope_menu_with_factors(
                     snapshot, bankroll, &layout::Projection { job, lowered, by_claim: &layout.factors },
                     &markets,
                     job.holdings.clone(), orders, &now, cut, &at, chain, &inventory,
                     &reserved, &mut local_refused, reward_anchors, &state.worlds, &state.funding,
                 ) {
-                    Ok(mut menu) => {
+                    Ok((mut menu, factors)) => {
                         cover::offer(&mut menu, &markets, &job.books, &mut local_refused);
                         let has_baskets = !menu.alternatives.baskets().is_empty();
                         books::CachedEntry::Menu(books::CachedScope {
@@ -1818,12 +1857,25 @@ impl Scoped {
                             holdings: menu.holdings,
                             working: menu.working,
                             refusals: local_refused,
+                            factors,
                             has_baskets,
                         })
                     }
                     Err(reason) => books::CachedEntry::Refused(format!("scope: {reason}")),
                 };
                 let prev_entry = std::mem::replace(&mut state.warm.scopes[j], next_entry);
+                if let Some(slot) = state.warm.job_books.get_mut(j) {
+                    *slot = job
+                        .books
+                        .iter()
+                        .map(|&idx| Arc::downgrade(&markets[idx]))
+                        .collect();
+                }
+                if job_touches_non_numeraire(job) {
+                    state.warm.mark_jobs.insert(j);
+                } else {
+                    state.warm.mark_jobs.remove(&j);
+                }
                 match prev_entry {
                     books::CachedEntry::Menu(old) => {
                         for (reason, count) in old.refusals {
@@ -1938,103 +1990,257 @@ impl Scoped {
             }
             menus
         } else {
-            let build = |jobs: &[layout::Job]| {
-                let mut entries = Vec::with_capacity(jobs.len());
-                let mut menus = Vec::with_capacity(jobs.len());
-                let mut refused = BTreeMap::new();
-                for job in jobs {
+            // Canonical per-job pointer reuse across `layout_rebuilt` (membership shift or new
+            // semantic `publication`): preserve exact `(Arc<WorldDomain>, Alternatives)` pointers
+            // for every job whose live books, account funding, non-numeraire marks, reward
+            // anchors, and projected `Factors` are unchanged so `MenuState::publish` keeps
+            // `admitted_batches.unchanged` high without cloning keys across 200k+ jobs.
+            #[derive(PartialEq, Eq, Hash)]
+            enum JobPtrKey {
+                One(*const LiveBook),
+                Many(Vec<*const LiveBook>),
+            }
+            let marks_same = state.warm.marks.ptr_eq(&marks_weak);
+            let can_reuse_jobs = snapshot.solicitations.is_empty()
+                && !state.warm.had_solicitations
+                && state.warm.numeraire == bankroll.numeraire
+                && state.warm.scopes.len() == state.warm.job_books.len()
+                && state.warm.scopes.len() == state.warm.job_has_factors.len();
+            let mut resolved: Vec<Option<books::CachedEntry>> = vec![None; layout.jobs.len()];
+            let mut to_build: Vec<usize> = Vec::new();
+            if can_reuse_jobs && !state.warm.scopes.is_empty() {
+                let mut known_accounts: std::collections::HashSet<(&str, &str)> =
+                    std::collections::HashSet::with_capacity(state.warm.account_versions.len());
+                let mut dirty_accounts: std::collections::HashSet<(&str, &str)> =
+                    std::collections::HashSet::new();
+                for (acct_key, prior) in &state.warm.account_versions {
+                    known_accounts.insert((acct_key.0.as_str(), acct_key.1.as_str()));
+                    let unchanged = match state.funding.account(&acct_key.0, &acct_key.1) {
+                        Some(cur) => prior.ptr_eq(&Arc::downgrade(cur)),
+                        None => false,
+                    };
+                    if !unchanged {
+                        dirty_accounts.insert((acct_key.0.as_str(), acct_key.1.as_str()));
+                    }
+                }
+                let mut dirty_anchor_assets: std::collections::HashSet<&Key> =
+                    std::collections::HashSet::new();
+                for (k, v) in &reward_anchors.assets {
+                    if state.warm.anchors_assets.get(k) != Some(v) {
+                        dirty_anchor_assets.insert(k);
+                    }
+                }
+                for k in state.warm.anchors_assets.keys() {
+                    if !reward_anchors.assets.contains_key(k) {
+                        dirty_anchor_assets.insert(k);
+                    }
+                }
+                let mut dirty_anchor_quotes: std::collections::HashSet<(&str, &Key)> =
+                    std::collections::HashSet::new();
+                for (k, v) in &reward_anchors.quotes {
+                    if state.warm.anchors_quotes.get(k) != Some(v) {
+                        dirty_anchor_quotes.insert((k.0.as_str(), &k.1));
+                    }
+                }
+                for k in state.warm.anchors_quotes.keys() {
+                    if !reward_anchors.quotes.contains_key(k) {
+                        dirty_anchor_quotes.insert((k.0.as_str(), &k.1));
+                    }
+                }
+                let mut prior_by_key: std::collections::HashMap<JobPtrKey, usize> =
+                    std::collections::HashMap::with_capacity(state.warm.scopes.len());
+                for (old_j, books_vec) in state.warm.job_books.iter().enumerate() {
+                    if state.warm.exposed_jobs.contains(&old_j) || books_vec.is_empty() {
+                        continue;
+                    }
+                    if !books_vec.iter().all(|w| w.strong_count() > 0) {
+                        continue;
+                    }
+                    let key = match books_vec.as_slice() {
+                        [only] => JobPtrKey::One(only.as_ptr()),
+                        many => JobPtrKey::Many(many.iter().map(std::sync::Weak::as_ptr).collect()),
+                    };
+                    prior_by_key.insert(key, old_j);
+                }
+                for (j, job) in layout.jobs.iter().enumerate() {
+                    let mut reusable = None;
+                    if job.holdings.is_empty() && job.working.is_empty() && !job.books.is_empty() {
+                        let key = match job.books.as_slice() {
+                            &[only] => JobPtrKey::One(Arc::as_ptr(&markets[only])),
+                            many => JobPtrKey::Many(
+                                many.iter().map(|&idx| Arc::as_ptr(&markets[idx])).collect(),
+                            ),
+                        };
+                        if let Some(&old_j) = prior_by_key.get(&key) {
+                            let mark_ok = marks_same || !state.warm.mark_jobs.contains(&old_j);
+                            let inputs_ok = mark_ok
+                                && job.books.iter().all(|&idx| {
+                                    let m = markets[idx].as_ref();
+                                    !dirty_accounts.contains(&(m.origin.as_str(), m.account.as_str()))
+                                        && !dirty_anchor_assets.contains(&m.key)
+                                        && !dirty_anchor_quotes.contains(&(m.origin.as_str(), &m.key))
+                                        && (known_accounts.contains(&(m.origin.as_str(), m.account.as_str()))
+                                            || state.funding.account(&m.origin, &m.account).is_none())
+                                });
+                            if inputs_ok {
+                                let factors_ok = if relation_matches {
+                                    true
+                                } else {
+                                    let touches_factor = state.warm.job_has_factors[old_j]
+                                        || job
+                                            .books
+                                            .iter()
+                                            .any(|&idx| layout.factors.contains_key(&markets[idx].key));
+                                    if !touches_factor {
+                                        true
+                                    } else {
+                                        match &state.warm.scopes[old_j] {
+                                            books::CachedEntry::Menu(cached) => {
+                                                let projection = layout::Projection {
+                                                    job,
+                                                    lowered,
+                                                    by_claim: &layout.factors,
+                                                };
+                                                match projection.factors(&cached.domain.claims) {
+                                                    Ok(next_factors) => {
+                                                        cached.factors.same(next_factors)
+                                                    }
+                                                    Err(_) => false,
+                                                }
+                                            }
+                                            books::CachedEntry::Refused(_) => false,
+                                        }
+                                    }
+                                };
+                                if factors_ok {
+                                    reusable = Some(state.warm.scopes[old_j].clone());
+                                }
+                            }
+                        }
+                    }
+                    match reusable {
+                        Some(entry) => resolved[j] = Some(entry),
+                        None => to_build.push(j),
+                    }
+                }
+            } else {
+                to_build.extend(0..layout.jobs.len());
+            }
+            let build_indices = |indices: &[usize]| -> Vec<(usize, books::CachedEntry)> {
+                let mut out = Vec::with_capacity(indices.len());
+                for &j in indices {
+                    let job = &layout.jobs[j];
                     let orders = job.working.iter().map(|&i| working[i].clone()).collect();
                     let mut local_refused = BTreeMap::new();
-                    match Self::scope_menu(
+                    let entry = match Self::scope_menu_with_factors(
                         snapshot, bankroll, &layout::Projection { job, lowered, by_claim: &layout.factors },
                         &markets,
                         job.holdings.clone(), orders, &now, cut, &at, chain, &inventory,
                         &reserved, &mut local_refused, reward_anchors, &state.worlds, &state.funding,
                     ) {
-                        Ok(mut menu) => {
+                        Ok((mut menu, factors)) => {
                             cover::offer(&mut menu, &markets, &job.books, &mut local_refused);
-                            for (reason, &count) in &local_refused {
-                                *refused.entry(reason.clone()).or_default() += count;
-                            }
                             let has_baskets = !menu.alternatives.baskets().is_empty();
-                            entries.push(books::CachedEntry::Menu(books::CachedScope {
-                                domain: Arc::clone(&menu.domain),
-                                alternatives: menu.alternatives.clone(),
-                                holdings: menu.holdings.clone(),
-                                working: menu.working.clone(),
+                            books::CachedEntry::Menu(books::CachedScope {
+                                domain: menu.domain,
+                                alternatives: menu.alternatives,
+                                holdings: menu.holdings,
+                                working: menu.working,
                                 refusals: local_refused,
+                                factors,
                                 has_baskets,
-                            }));
-                            menus.push(menu);
+                            })
                         }
-                        Err(reason) => {
-                            let msg = format!("scope: {reason}");
-                            *refused.entry(msg.clone()).or_default() += 1;
-                            entries.push(books::CachedEntry::Refused(msg));
-                        }
-                    }
+                        Err(reason) => books::CachedEntry::Refused(format!("scope: {reason}")),
+                    };
+                    out.push((j, entry));
                 }
-                (entries, menus, refused)
+                out
             };
-            let mut warm_entries = Vec::with_capacity(layout.jobs.len());
-            let mut menus = Vec::with_capacity(layout.jobs.len());
-            let mut scope_refusals = BTreeMap::new();
-            let mut merge = |(entries, batch, counts): (Vec<books::CachedEntry>, Vec<Menu>, BTreeMap<String, u64>)| {
-                warm_entries.extend(entries);
-                menus.extend(batch);
-                for (reason, count) in counts {
-                    *scope_refusals.entry(reason.clone()).or_default() += count;
-                    *refusals.entry(reason).or_default() += count;
-                }
-            };
-            if threads > 1 && layout.jobs.len() >= parallel_threshold {
-                let chunk_size = layout.jobs.len().div_ceil(threads);
+            if threads > 1 && to_build.len() >= parallel_threshold {
+                let chunk_size = to_build.len().div_ceil(threads);
                 std::thread::scope(|scope| {
-                    let workers: Vec<_> = layout
-                        .jobs
+                    let workers: Vec<_> = to_build
                         .chunks(chunk_size)
-                        .map(|chunk| scope.spawn(|| build(chunk)))
+                        .map(|chunk| scope.spawn(|| build_indices(chunk)))
                         .collect();
                     for worker in workers {
-                        merge(worker.join().expect("scope worker"));
+                        for (j, entry) in worker.join().expect("scope worker") {
+                            resolved[j] = Some(entry);
+                        }
                     }
                 });
             } else {
-                merge(build(&layout.jobs));
+                for (j, entry) in build_indices(&to_build) {
+                    resolved[j] = Some(entry);
+                }
+            }
+            let mut warm_entries = Vec::with_capacity(layout.jobs.len());
+            let mut menus = Vec::with_capacity(layout.jobs.len());
+            let mut scope_refusals = BTreeMap::new();
+            for entry in resolved.into_iter().map(|e| e.expect("resolved job entry")) {
+                match &entry {
+                    books::CachedEntry::Menu(cached) => {
+                        for (reason, &count) in &cached.refusals {
+                            *scope_refusals.entry(reason.clone()).or_default() += count;
+                            *refusals.entry(reason.clone()).or_default() += count;
+                        }
+                        let id = compute_menu_id_with_prefix(&prefix, &cached.alternatives);
+                        menus.push(Menu {
+                            id,
+                            cut,
+                            at,
+                            now: now.clone(),
+                            chain,
+                            numeraire: bankroll.numeraire.clone(),
+                            domain: Arc::clone(&cached.domain),
+                            inventory: Arc::clone(&inventory),
+                            reserved_uses: Arc::clone(&reserved),
+                            alternatives: cached.alternatives.clone(),
+                            holdings: cached.holdings.clone(),
+                            working: cached.working.clone(),
+                        });
+                    }
+                    books::CachedEntry::Refused(msg) => {
+                        *scope_refusals.entry(msg.clone()).or_default() += 1;
+                        *refusals.entry(msg.clone()).or_default() += 1;
+                    }
+                }
+                warm_entries.push(entry);
             }
             let generation = markets.generation.clone();
             let exposed_jobs: BTreeSet<usize> = layout.exposed_jobs.iter().copied().collect();
             let mut job_by_book: std::collections::HashMap<(String, Key), Vec<usize>> =
                 std::collections::HashMap::with_capacity(markets.len());
+            let mut job_by_listing: std::collections::HashMap<Key, Vec<usize>> =
+                std::collections::HashMap::with_capacity(markets.len());
             let mut jobs_by_account: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
             let mut mark_jobs: BTreeSet<usize> = BTreeSet::new();
+            let mut job_books: Vec<Vec<std::sync::Weak<LiveBook>>> =
+                Vec::with_capacity(layout.jobs.len());
+            let mut job_has_factors: Vec<bool> = Vec::with_capacity(layout.jobs.len());
             for (j, job) in layout.jobs.iter().enumerate() {
                 let mut job_accounts: BTreeSet<(String, String)> = BTreeSet::new();
+                let mut books_entry = Vec::with_capacity(job.books.len());
+                let mut touches_factor = false;
                 for &idx in &job.books {
                     let m = markets[idx].as_ref();
                     job_by_book
                         .entry((m.origin.clone(), m.key.clone()))
                         .or_default()
                         .push(j);
+                    job_by_listing.entry(m.key.clone()).or_default().push(j);
                     job_accounts.insert((m.origin.clone(), m.account.clone()));
-                    let touches_non_numeraire = match &*m.venue {
-                        Venue::Delivery(_, ex) => {
-                            scoped_key(ex.base.id()) != bankroll.numeraire
-                                || scoped_key(ex.quote.id()) != bankroll.numeraire
-                        }
-                        Venue::Claim(_) => {
-                            m.settlement
-                                .as_ref()
-                                .is_some_and(|s| scoped_key(s.asset.id()) != bankroll.numeraire)
-                                || reward_anchors.assets.get(&m.key).is_some_and(|assets| {
-                                    assets.iter().any(|a| *a != bankroll.numeraire)
-                                })
-                        }
-                    };
-                    if touches_non_numeraire {
-                        mark_jobs.insert(j);
+                    books_entry.push(Arc::downgrade(&markets[idx]));
+                    if layout.factors.contains_key(&m.key) {
+                        touches_factor = true;
                     }
                 }
+                if job_touches_non_numeraire(job) {
+                    mark_jobs.insert(j);
+                }
+                job_books.push(books_entry);
+                job_has_factors.push(touches_factor);
                 for acct in job_accounts {
                     jobs_by_account.entry(acct).or_default().push(j);
                 }
@@ -2069,8 +2275,11 @@ impl Scoped {
                 marks: marks_weak,
                 mark_jobs,
                 job_by_book,
+                job_by_listing,
                 jobs_by_account,
                 account_versions,
+                job_books,
+                job_has_factors,
                 numeraire: bankroll.numeraire.clone(),
                 anchors_assets: reward_anchors.assets.clone(),
                 anchors_quotes: reward_anchors.quotes.clone(),
@@ -2172,6 +2381,7 @@ impl Scoped {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     fn scope_menu(
         snapshot: &PricingSnapshot,
         bankroll: &BankrollState,
@@ -2190,6 +2400,32 @@ impl Scoped {
         worlds: &super::world::WorldCache,
         funding: &scope::Funding,
     ) -> Result<Menu, String> {
+        Self::scope_menu_with_factors(
+            snapshot, bankroll, projection, markets, holdings, working, now, cut, at, chain,
+            inventory, reserved, refusals, reward_anchors, worlds, funding,
+        )
+        .map(|(menu, _)| menu)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scope_menu_with_factors(
+        snapshot: &PricingSnapshot,
+        bankroll: &BankrollState,
+        projection: &layout::Projection<'_>,
+        markets: &[Arc<LiveBook>],
+        holdings: Vec<usize>,
+        working: Vec<BoundWorking>,
+        now: &exact::instant::UtcInstant,
+        cut: u64,
+        at: &Stamp,
+        chain: [u8; 32],
+        inventory: &Arc<PortfolioInventory>,
+        reserved: &Arc<Vec<RouteUse>>,
+        refusals: &mut BTreeMap<String, u64>,
+        reward_anchors: &Anchors,
+        worlds: &super::world::WorldCache,
+        funding: &scope::Funding,
+    ) -> Result<(Menu, layout::Factors), String> {
         // Funding identity governs reuse. Bind current cut, route inventory
         // and reservations on every hit.
         let retained = scope::Inputs::new(
@@ -2201,11 +2437,12 @@ impl Scoped {
                 for (reason, n) in &prior.refusals {
                     *refusals.entry(reason.clone()).or_default() += *n;
                 }
-                return Menu::build(
+                let menu = Menu::build(
                     cut, *at, now.clone(), chain, bankroll.numeraire.clone(),
                     prior.domain.clone(), inventory.clone(), reserved.clone(),
                     prior.alternatives.clone(), holdings, Vec::new(),
-                );
+                )?;
+                return Ok((menu, prior.factors.clone()));
             }
         }
         let mut local = BTreeMap::new();
@@ -2218,9 +2455,9 @@ impl Scoped {
         }
         let (menu, factors) = result?;
         if let Some(inputs) = retained {
-            inputs.publish(&menu, factors, local)?;
+            inputs.publish(&menu, factors.clone(), local)?;
         }
-        Ok(menu)
+        Ok((menu, factors))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3966,6 +4203,224 @@ mod tests {
                 !deep_scoped.refusals.contains_key("quote: exact funding kernel rejected claim order debit"),
                 "$0.99 one-sided complement bid must not emit $1.00 quote debit refusal; refusals={:?}",
                 deep_scoped.refusals,
+            );
+
+            // Regression lock (W2A): unchanged scopes keep exact `Arc<WorldDomain>` pointer
+            // identity across (a) `publication == None`, (b) an unrelated `reward_anchors.assets`
+            // edit, (c) a 1-book membership shift (`layout_rebuilt = true`), and (d) a new
+            // `LoweredJointRelation` publication touching an unrelated listing — while an actual
+            // `anchors_assets` edit on a scope's own listing invalidates and rebuilds it.
+            let mut warm_state = MenuState::default();
+            let mut warm_compiler = Compiler::default().with_bodies(Some(Arc::clone(&bodies)));
+            let rel_v1 = Arc::new(lowered.clone());
+            let mut cut1 = Scoped::construct(
+                &snapshot,
+                &mut warm_compiler,
+                &rel_v1,
+                Some(&rel_v1),
+                [0; 32],
+                &bankroll,
+                &Anchors::default(),
+                stamp,
+                &mut warm_state,
+            )
+            .expect("cut 1");
+            warm_state.require_inputs(&mut cut1, |_, _| Ok(0), |_| {});
+            let dom_before: BTreeMap<Key, Arc<WorldDomain>> = cut1
+                .menus
+                .iter()
+                .map(|m| (m.domain.claims[0].listing.clone(), Arc::clone(&m.domain)))
+                .collect();
+            assert!(dom_before.len() >= 2, "expected multiple menus before shift");
+
+            // Cut 2: new `LoweredJointRelation` Arc (same factors for existing scopes, plus one
+            // unrelated factor) must preserve `Arc<WorldDomain>` for EVERY existing scope,
+            // including the coupled cross-venue scope that carries factors!
+            let mut rel_v2_inner = (*lowered).clone();
+            rel_v2_inner.factors.push(reading::semantic::egraph::JointFactor {
+                declared_by: None,
+                claims: vec![reading::semantic::egraph::ClaimKey {
+                    registry: "kalshi market".into(),
+                    code: "UNRELATED-FACTOR-CLAIM".into(),
+                }],
+                observation: None,
+                allowed: Allowed::Rows(vec![vec![NormativeOutcome::Cash(Q::one())]]),
+                authorities: Vec::new(),
+            });
+            let rel_v2 = Arc::new(rel_v2_inner);
+            let stamp2 = Stamp {
+                wall_ns: stamp.wall_ns + 1_000_000,
+                monotonic_ns: stamp.monotonic_ns + 1_000_000,
+            };
+            let snapshot2 = step(&mut projector, &view, &BTreeSet::new(), &bankroll, stamp2);
+            let mut cut2 = Scoped::construct(
+                &snapshot2,
+                &mut warm_compiler,
+                &rel_v2,
+                Some(&rel_v2),
+                [0; 32],
+                &bankroll,
+                &Anchors::default(),
+                stamp2,
+                &mut warm_state,
+            )
+            .expect("cut 2");
+            warm_state.require_inputs(&mut cut2, |_, _| Ok(0), |_| {});
+            assert!(
+                cut2.menus.iter().all(|m| {
+                    dom_before
+                        .get(&m.domain.claims[0].listing)
+                        .is_some_and(|old| Arc::ptr_eq(old, &m.domain))
+                }),
+                "unrelated semantic publication change must preserve Arc<WorldDomain> even on factor-bearing scopes"
+            );
+
+            // Cut 3: `publication == None` baseline + Cut 4 repeated `publication == None` with
+            // unrelated `anchors_assets` edit must stay warm (`layout_rebuilt == false`).
+            let empty_rel = LoweredJointRelation::default();
+            let stamp3 = Stamp {
+                wall_ns: stamp2.wall_ns + 1_000_000,
+                monotonic_ns: stamp2.monotonic_ns + 1_000_000,
+            };
+            let snapshot3 = step(&mut projector, &view, &BTreeSet::new(), &bankroll, stamp3);
+            let mut cut3 = Scoped::construct(
+                &snapshot3,
+                &mut warm_compiler,
+                &empty_rel,
+                None,
+                [0; 32],
+                &bankroll,
+                &Anchors::default(),
+                stamp3,
+                &mut warm_state,
+            )
+            .expect("cut 3");
+            warm_state.require_inputs(&mut cut3, |_, _| Ok(0), |_| {});
+            let dom_none: BTreeMap<Key, Arc<WorldDomain>> = cut3
+                .menus
+                .iter()
+                .map(|m| (m.domain.claims[0].listing.clone(), Arc::clone(&m.domain)))
+                .collect();
+
+            let mut anchors4 = Anchors::default();
+            anchors4.assets.insert(
+                (b"kalshi market".to_vec(), b"UNRELATED-ANCHOR".to_vec()),
+                BTreeSet::from([(b"currency".to_vec(), b"USD".to_vec())]),
+            );
+            let stamp4 = Stamp {
+                wall_ns: stamp3.wall_ns + 1_000_000,
+                monotonic_ns: stamp3.monotonic_ns + 1_000_000,
+            };
+            let snapshot4 = step(&mut projector, &view, &BTreeSet::new(), &bankroll, stamp4);
+            let mut cut4 = Scoped::construct(
+                &snapshot4,
+                &mut warm_compiler,
+                &empty_rel,
+                None,
+                [0; 32],
+                &bankroll,
+                &anchors4,
+                stamp4,
+                &mut warm_state,
+            )
+            .expect("cut 4");
+            warm_state.require_inputs(&mut cut4, |_, _| Ok(0), |_| {});
+            assert!(
+                cut4.menus.iter().all(|m| {
+                    dom_none
+                        .get(&m.domain.claims[0].listing)
+                        .is_some_and(|old| Arc::ptr_eq(old, &m.domain))
+                }),
+                "publication == None + unrelated anchor asset edit must preserve exact Arc<WorldDomain> pointers"
+            );
+
+            // Cut 5: empty `k_edge`'s book (forcing `directory.rs:145` generation bump &
+            // `layout_rebuilt = true`): canonical per-job reuse must preserve exact pointers for
+            // every remaining unchanged scope AND mark `admitted_batches.unchanged == menus.len()`!
+            let k_edge_empty = Event::BookSnapshot {
+                origin: "kalshi".into(),
+                stream_id: 1,
+                listing: Agreement::of(NameScoped::of(b"kalshi market", b"KXXRPD-26DEC1711-T0.7199")),
+                extent: BookExtent::Full,
+                bids: Vec::new(),
+                asks: Vec::new(),
+                sequence: Some(3),
+            };
+            let stamp5 = Stamp {
+                wall_ns: stamp4.wall_ns + 1_000_000,
+                monotonic_ns: stamp4.monotonic_ns + 1_000_000,
+            };
+            view.apply(cut + 1, stamp5, &k_edge_empty);
+            let slots5: BTreeSet<usize> = (0..view.market.cells().len()).collect();
+            let snapshot5 = step(&mut projector, &view, &slots5, &bankroll, stamp5);
+            let mut cut5 = Scoped::construct(
+                &snapshot5,
+                &mut warm_compiler,
+                &empty_rel,
+                None,
+                [0; 32],
+                &bankroll,
+                &anchors4,
+                stamp5,
+                &mut warm_state,
+            )
+            .expect("cut 5");
+            warm_state.require_inputs(&mut cut5, |_, _| Ok(0), |_| {});
+            assert_eq!(cut5.menus.len() + 1, dom_none.len());
+            assert!(
+                cut5.menus.iter().all(|m| {
+                    dom_none
+                        .get(&m.domain.claims[0].listing)
+                        .is_some_and(|old| Arc::ptr_eq(old, &m.domain))
+                }),
+                "1-book membership shift must reuse exact Arc<WorldDomain> for all unchanged scopes"
+            );
+
+            // Adversarial control (Cut 6): adding a non-numeraire `anchors_assets` entry on one
+            // scope's OWN listing must dirty that scope and register it in `mark_jobs`.
+            let target_listing = cut5.menus[0].domain.claims[0].listing.clone();
+            let mut anchors6 = Anchors {
+                assets: anchors4.assets.clone(),
+                quotes: anchors4.quotes.clone(),
+            };
+            anchors6.assets.insert(
+                target_listing.clone(),
+                BTreeSet::from([(b"currency".to_vec(), b"EUR".to_vec())]),
+            );
+            let stamp6 = Stamp {
+                wall_ns: stamp5.wall_ns + 1_000_000,
+                monotonic_ns: stamp5.monotonic_ns + 1_000_000,
+            };
+            let snapshot6 = step(&mut projector, &view, &BTreeSet::new(), &bankroll, stamp6);
+            let mut cut6 = Scoped::construct(
+                &snapshot6,
+                &mut warm_compiler,
+                &empty_rel,
+                None,
+                [0; 32],
+                &bankroll,
+                &anchors6,
+                stamp6,
+                &mut warm_state,
+            )
+            .expect("cut 6");
+            warm_state.require_inputs(&mut cut6, |_, _| Ok(0), |_| {});
+            let target_jobs = warm_state
+                .warm
+                .job_by_listing
+                .get(&target_listing)
+                .expect("target job indexed");
+            assert!(
+                target_jobs.iter().all(|j| warm_state.warm.mark_jobs.contains(j)),
+                "adding a non-numeraire anchor asset on a warm cut must register job in mark_jobs"
+            );
+            assert!(
+                cut6.menus.iter().skip(1).all(|m| {
+                    dom_none
+                        .get(&m.domain.claims[0].listing)
+                        .is_some_and(|old| Arc::ptr_eq(old, &m.domain))
+                }),
+                "unrelated scopes must remain pointer-identical when one listing's anchor asset changes"
             );
         }
     }

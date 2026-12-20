@@ -113,7 +113,7 @@ pub(super) struct Compiled {
     marks: Weak<()>,
     numeraire: Key,
     rewards: Rewards,
-    factors: layout::Factors,
+    pub factors: layout::Factors,
     pub domain: Arc<WorldDomain>,
     pub alternatives: Alternatives,
     pub refusals: BTreeMap<String, u64>,
