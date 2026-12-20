@@ -2,24 +2,25 @@
 //! as the panel prices orders on it, kept until the venue restates the listing or its terms; and
 //! an observation's quotes on it, exactly: the bid, the ask and the last print, each with the
 //! venue's step there.
-use desk::markout::Grid;
+use crate::markout::Grid;
 use exact::{name::Agreement, num::Q};
 use latent::world::Quote;
 use std::{collections::BTreeMap, sync::Arc};
 use view::{scoped_key, Event, Folded, Key, Transition, View};
 
 #[derive(Default)]
-pub(super) struct Grids {
+pub struct Grids {
     by: BTreeMap<(String, Key), Option<Arc<Grid>>>,
     /// The last print of each listing, exactly.
     prints: BTreeMap<(String, Key), Q>,
     /// Grids that did not resolve, by why.
     pub refused: BTreeMap<String, u64>,
 }
+
 impl Grids {
     /// Take a transition: a restated listing or venue term drops every grid held, and a print is
     /// its listing's last.
-    pub(super) fn note(&mut self, t: &Transition) {
+    pub fn note(&mut self, t: &Transition) {
         for event in t.events() {
             if let Event::ListingDeclared { .. }
             | Event::AgreementTerms { .. }
@@ -39,8 +40,9 @@ impl Grids {
             }
         }
     }
+
     /// The grid `listing` is priced on at `origin`, where it resolves.
-    pub(super) fn of(&mut self, view: &View, origin: &str, listing: &Agreement) -> Option<Arc<Grid>> {
+    pub fn of(&mut self, view: &View, origin: &str, listing: &Agreement) -> Option<Arc<Grid>> {
         let key = (origin.to_owned(), scoped_key(listing.id()));
         if let Some(held) = self.by.get(&key) {
             return held.clone();
@@ -55,10 +57,11 @@ impl Grids {
         self.by.insert(key, grid.clone());
         grid
     }
+
     /// The quotes of `listing` at `origin` as of the book at `book_seq` (its bid and ask) and its
     /// last print, each with the step of its grid there; none where the grid does not resolve or
     /// does not hold the price.
-    pub(super) fn quotes(
+    pub fn quotes(
         &mut self,
         folded: &Folded,
         origin: &str,

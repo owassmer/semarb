@@ -1,11 +1,11 @@
 //! A controlled pair of probability vectors on recorded BTC markets,
 //! public depth interventions and actual determination notices. A tiny
 //! surviving loss is lost if a withdrawn loss is just subtracted.
-use super::*;
+use crate::observed::{latency::Routes, Emitted, Fold, Kind};
 use crate::tests::order_evidence::with_orders;
-use intake::{bus::Receipt, Fold as Intake};
-use observed::{latency::Routes, Emitted, Fold, Kind};
-use std::fs;
+use desk::outcome::forecast::{joint::Panel, Publication, Subject};
+use intake::Fold as Intake;
+use std::{collections::BTreeMap, fs};
 use tape::store::TapeReader;
 
 #[test]
@@ -26,9 +26,7 @@ fn withdrawing_a_large_loss_preserves_every_bit_of_the_surviving_score(
     let mut fills = Vec::new();
     while let Some(env) = tape.read_next()? {
         let out = intake.take(&env);
-        orders
-            .routes_mut()
-            .observe(&Receipt::of(&env.record), &out)?;
+        orders.routes_mut().observe_record(&env.record, &out)?;
         let in_first = env.seq.0 <= through;
         for row in orders.step(intake.folded(), &out.transition)? {
             match row {
@@ -43,16 +41,8 @@ fn withdrawing_a_large_loss_preserves_every_bit_of_the_surviving_score(
                         [eps, 1. - eps, 0., 0.]
                     };
                     let enroll = |book: &mut Panel| {
-                        let q = Pending {
-                            subject: subject.clone(),
-                            point: Some(Point {
-                                p,
-                                baseline: Some([0.25; 4]),
-                            }),
-                            training: None,
-                            table_ref: None,
-                        };
-                        assert!(book.open.insert((subject.action_id, horizon), q).is_none());
+                        book.enroll_test_point(subject.clone(), p, Some([0.25; 4]))
+                            .expect("enroll unique test point");
                     };
                     enroll(&mut panel);
                     enroll(&mut cold);

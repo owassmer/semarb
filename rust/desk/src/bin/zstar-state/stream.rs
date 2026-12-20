@@ -1,31 +1,32 @@
-//! Unified step stream for `zstar-state examples` and `texts`.
+//! Unified direct step stream for `zstar-state examples`, `train`, `serve`, and `texts`.
 //!
-//! Uses either a compatible `ops` store (`intake::ops::Steps`, with `ops::resume_at` checkpoint
-//! fast-start when `--from-cut` is specified and a checkpoint exists at or before it), or streams
-//! directly from raw tape segments via a 4-stage concurrent pipeline matching `capture/src/applier.rs`:
+//! Streams directly from raw tape segments via a 4-stage concurrent pipeline over ONE
+//! `intake::Fold` (zero `intake::bus`, zero `intake::ops`):
 //! 1. `zstar-reader`: zstd decompression + tape framing (`TapeReader::read_next`),
 //! 2. `zstar-session` + `intake::predecode::Pool`: parallel REST page predecoding + WebSocket
 //!    `intake::Session::take` decoding off the fold thread,
-//! 3. Main fold thread: `Publisher::take_sessioned_unpublished` (zero `Event` clones, zero
-//!    synchronous `Step::encode` / SHA-256 blocking `Fold` + `History` + `Sampler`),
-//! 4. `zstar-publish`: background `intake::bus::Publication` linking every step into the exact
-//!    bit-identical publisher chain, queried synchronously via FIFO barrier only on segment seals,
-//!    training boundaries, or live scored emissions.
+//! 3. Main fold thread: `Fold::take_sessioned` (zero `Event` clones, zero synchronous SHA-256
+//!    blocking `Fold` + `History` + `Sampler`),
+//! 4. `zstar-chain`: background deterministic SHA-256 transition chain queried synchronously via
+//!    FIFO barrier only on segment seals, training boundaries, or scored emissions.
 
 use intake::{
-    bus::{Publication, Publisher, Receipt, Replica},
-    ops::{self, Steps},
     predecode::{Pending, Pool},
     Fold, FoldOutcome, Sessioned,
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{mpsc, Arc},
     thread::{self, JoinHandle},
 };
-use tape::{blob::BlobStore, record::Envelope, store::TapeReader};
-use view::Folded;
+use tape::{
+    blob::BlobStore,
+    record::{Envelope, Record},
+    store::TapeReader,
+};
+use view::{encoding::Encoded, Folded, Transition};
 
 // classified(measured_machine): batch size per channel transfer eliminating per-record futex_wake syscalls across DirectPipeline stages
 const CHANNEL_BATCH: usize = 64;
@@ -33,18 +34,15 @@ const CHANNEL_BATCH: usize = 64;
 const READER_QUEUE: usize = 16;
 // classified(measured_machine): bounded batch queue keeping decoded Sessioned frames ahead of Fold/History (~1024 steps)
 const SESSION_QUEUE: usize = 16;
-// classified(measured_machine): bounded batch queue keeping background Publication SHA-256 chain off the main fold thread (~2048 steps)
-const PUBLISH_QUEUE: usize = 32;
+// classified(measured_machine): bounded batch queue keeping background SHA-256 chain hashing off the main fold thread (~2048 steps)
+const CHAIN_QUEUE: usize = 32;
 // classified(measured_machine): predecode lookahead multiple per worker core to keep REST catalog pages saturated
 const PREDECODE_WINDOW_MULT: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SourceMode {
-    /// Prefer a compatible `ops` store if present; otherwise stream directly from `TapeReader`
-    /// (`whole` if `tape/archive` exists, else `retained`).
+    /// Stream directly from `TapeReader` (`whole` if `tape/archive` exists, else `retained`).
     Auto,
-    /// Require an existing compatible `ops` store.
-    Ops,
     /// Stream directly from `TapeReader::open_with_archive` (rehydrating archived segments).
     Whole,
     /// Stream directly from `TapeReader::open` (retained segments only).
@@ -57,12 +55,11 @@ impl SourceMode {
     pub(super) fn parse(name: &str) -> Result<Self, String> {
         match name {
             "auto" => Ok(Self::Auto),
-            "ops" => Ok(Self::Ops),
             "whole" => Ok(Self::Whole),
             "retained" => Ok(Self::Retained),
             "ledger" => Ok(Self::Ledger),
             other => Err(format!(
-                "unsupported --source {other}; expected auto, ops, whole, retained, or ledger"
+                "unsupported --source {other}; expected auto, whole, retained, or ledger"
             )),
         }
     }
@@ -71,10 +68,7 @@ impl SourceMode {
 pub(super) struct OpenedStream {
     pub source: StepSource,
     pub blobs: BlobStore,
-    /// The `ops` store directory when reading from an `ops` store (for `origin::Support` checks).
-    pub ops_dir: Option<PathBuf>,
-    /// Starting cut of the stream (`0` for fresh folds, `checkpoint_cut + 1` when resumed from an
-    /// `ops` checkpoint via `ops::resume_at`).
+    /// Starting cut of the stream (`0` for fresh folds).
     pub start_cut: u64,
     /// Initial chain digest before `start_cut` (`[0; 32]` at cut `0`).
     pub initial_chain: [u8; 32],
@@ -84,44 +78,56 @@ pub(super) struct OpenedStream {
 
 /// One folded step yielded by [`StepSource::next_step`].
 pub(super) struct Stepped {
-    pub receipt: Receipt,
+    pub record: Record,
     pub outcome: FoldOutcome,
-    /// Immediate chain digest when already computed (always `Some` in `Ops` mode or when
-    /// `sync_chain` was requested; `None` in `Direct` mode until committed to `zstar-publish`).
+    /// Immediate chain digest when already computed via [`StepSource::ensure_chain`].
     pub chain: Option<[u8; 32]>,
 }
 
-enum PublishCmd {
-    Batch(Vec<(Receipt, FoldOutcome)>),
-    Chain(mpsc::SyncSender<Result<[u8; 32], String>>),
+enum ChainCmd {
+    Batch(Vec<Transition>),
+    Digest(mpsc::SyncSender<[u8; 32]>),
 }
 
 type EnvBatch = Result<Vec<Arc<Envelope>>, String>;
 type StagedBatch = Result<Vec<(Arc<Envelope>, Sessioned)>, String>;
 
+/// Deterministic step chain commitment linking each folded transition in tape order.
+pub(super) fn extend_chain(prev: [u8; 32], transition: &Transition, buf: &mut Vec<u8>) -> [u8; 32] {
+    buf.clear();
+    transition.encode(buf);
+    Sha256::new()
+        .chain_update(prev)
+        .chain_update(transition.cut.to_le_bytes())
+        .chain_update(transition.stamp.wall_ns.to_le_bytes())
+        .chain_update(transition.stamp.monotonic_ns.to_le_bytes())
+        .chain_update(&*buf)
+        .finalize()
+        .into()
+}
+
 pub(super) struct DirectPipeline {
-    publisher: Box<Publisher>,
+    fold: Box<Fold>,
     staged_rx: Option<mpsc::Receiver<StagedBatch>>,
     staged_buf: VecDeque<(Arc<Envelope>, Sessioned)>,
-    publish_tx: Option<mpsc::SyncSender<PublishCmd>>,
-    publish_buf: Vec<(Receipt, FoldOutcome)>,
+    chain_tx: Option<mpsc::SyncSender<ChainCmd>>,
+    chain_buf: Vec<Transition>,
     reader_handle: Option<JoinHandle<()>>,
     session_handle: Option<JoinHandle<()>>,
-    publish_handle: Option<JoinHandle<()>>,
+    chain_handle: Option<JoinHandle<()>>,
     ended: bool,
 }
 
 impl DirectPipeline {
     fn start(mut reader: TapeReader, blobs: BlobStore) -> Result<Self, String> {
-        let mut publisher = Publisher::new(Fold::with_blob_store(blobs));
-        let mut session = publisher.take_session();
-        let mut publication: Publication = publisher.publication();
+        let mut fold = Fold::with_blob_store(blobs);
+        let mut session = fold.take_session();
         let pool = Pool::new().map_err(|e| format!("predecode pool: {e}"))?;
         let window_cap = pool.width().max(1) * PREDECODE_WINDOW_MULT;
 
         let (env_tx, env_rx) = mpsc::sync_channel::<EnvBatch>(READER_QUEUE);
         let (staged_tx, staged_rx) = mpsc::sync_channel::<StagedBatch>(SESSION_QUEUE);
-        let (publish_tx, publish_rx) = mpsc::sync_channel::<PublishCmd>(PUBLISH_QUEUE);
+        let (chain_tx, chain_rx) = mpsc::sync_channel::<ChainCmd>(CHAIN_QUEUE);
 
         let reader_handle = thread::Builder::new()
             .name("zstar-reader".to_owned())
@@ -207,131 +213,87 @@ impl DirectPipeline {
             })
             .map_err(|e| format!("spawn zstar-session: {e}"))?;
 
-        let publish_handle = thread::Builder::new()
-            .name("zstar-publish".to_owned())
+        let chain_handle = thread::Builder::new()
+            .name("zstar-chain".to_owned())
             .spawn(move || {
-                let mut pub_err: Option<String> = None;
-                for cmd in publish_rx {
+                let mut chain = [0u8; 32];
+                let mut buf = Vec::new();
+                for cmd in chain_rx {
                     match cmd {
-                        PublishCmd::Batch(items) => {
-                            if pub_err.is_none() {
-                                for (receipt, outcome) in items {
-                                    if let Err(err) = publication.publish(receipt, outcome) {
-                                        pub_err = Some(err.to_string());
-                                        break;
-                                    }
-                                }
+                        ChainCmd::Batch(items) => {
+                            for transition in items {
+                                chain = extend_chain(chain, &transition, &mut buf);
                             }
                         }
-                        PublishCmd::Chain(reply) => {
-                            let result = match &pub_err {
-                                Some(err) => Err(err.clone()),
-                                None => Ok(publication.chain()),
-                            };
-                            let _ = reply.send(result);
+                        ChainCmd::Digest(reply) => {
+                            let _ = reply.send(chain);
                         }
                     }
                 }
             })
-            .map_err(|e| format!("spawn zstar-publish: {e}"))?;
+            .map_err(|e| format!("spawn zstar-chain: {e}"))?;
 
         Ok(Self {
-            publisher: Box::new(publisher),
+            fold: Box::new(fold),
             staged_rx: Some(staged_rx),
             staged_buf: VecDeque::with_capacity(CHANNEL_BATCH),
-            publish_tx: Some(publish_tx),
-            publish_buf: Vec::with_capacity(CHANNEL_BATCH),
+            chain_tx: Some(chain_tx),
+            chain_buf: Vec::with_capacity(CHANNEL_BATCH),
             reader_handle: Some(reader_handle),
             session_handle: Some(session_handle),
-            publish_handle: Some(publish_handle),
+            chain_handle: Some(chain_handle),
             ended: false,
         })
     }
 
-    fn flush_publish(&mut self) -> Result<(), String> {
-        if self.publish_buf.is_empty() {
+    fn flush_chain(&mut self) -> Result<(), String> {
+        if self.chain_buf.is_empty() {
             return Ok(());
         }
-        let batch = std::mem::replace(&mut self.publish_buf, Vec::with_capacity(CHANNEL_BATCH));
-        let tx = self
-            .publish_tx
-            .as_ref()
-            .ok_or("publish channel closed")?;
-        tx.send(PublishCmd::Batch(batch))
-            .map_err(|_| "zstar-publish thread exited".to_owned())
+        let batch = std::mem::replace(&mut self.chain_buf, Vec::with_capacity(CHANNEL_BATCH));
+        let tx = self.chain_tx.as_ref().ok_or("chain channel closed")?;
+        tx.send(ChainCmd::Batch(batch))
+            .map_err(|_| "zstar-chain thread exited".to_owned())
     }
 
-    fn send_publish(&mut self, receipt: Receipt, outcome: FoldOutcome) -> Result<(), String> {
-        self.publish_buf.push((receipt, outcome));
-        if self.publish_buf.len() >= CHANNEL_BATCH {
-            self.flush_publish()?;
+    fn send_chain(&mut self, transition: Transition) -> Result<(), String> {
+        self.chain_buf.push(transition);
+        if self.chain_buf.len() >= CHANNEL_BATCH {
+            self.flush_chain()?;
         }
         Ok(())
     }
 
     fn chain(&mut self) -> Result<[u8; 32], String> {
-        self.flush_publish()?;
-        let tx = self
-            .publish_tx
-            .as_ref()
-            .ok_or("publish channel closed")?;
+        self.flush_chain()?;
+        let tx = self.chain_tx.as_ref().ok_or("chain channel closed")?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(PublishCmd::Chain(reply_tx))
-            .map_err(|_| "zstar-publish thread exited".to_owned())?;
+        tx.send(ChainCmd::Digest(reply_tx))
+            .map_err(|_| "zstar-chain thread exited".to_owned())?;
         reply_rx
             .recv()
-            .map_err(|_| "zstar-publish thread stopped before answering chain".to_owned())?
+            .map_err(|_| "zstar-chain thread stopped before answering digest".to_owned())
     }
 }
 
 impl Drop for DirectPipeline {
     fn drop(&mut self) {
-        // Close downstream channels first so reader -> session -> publish wind down cleanly
-        // even on early `--end` exit or error.
         self.staged_rx.take();
-        self.publish_tx.take();
+        self.chain_tx.take();
         if let Some(h) = self.session_handle.take() {
             let _ = h.join();
         }
         if let Some(h) = self.reader_handle.take() {
             let _ = h.join();
         }
-        if let Some(h) = self.publish_handle.take() {
+        if let Some(h) = self.chain_handle.take() {
             let _ = h.join();
         }
     }
 }
 
-/// Clone only the fields consumed by `Step::of` / `Publication::publish` on the rare scored steps
-/// that require the step's chain digest before `commit()` (never called during `examples` or
-/// training prefix).
-fn clone_outcome_for_publish(outcome: &FoldOutcome) -> FoldOutcome {
-    FoldOutcome {
-        trade: outcome.trade,
-        reportable: outcome.reportable,
-        cut: outcome.cut,
-        stamp: outcome.stamp,
-        transition: outcome.transition.clone(),
-        events: Vec::new(),
-        observations: Vec::new(),
-        bulletins: outcome.bulletins.clone(),
-        decode_error: outcome.decode_error.clone(),
-        forecast_receipt: outcome.forecast_receipt,
-        latency: outcome.latency.clone(),
-        routes: outcome.routes.clone(),
-        requests: outcome.requests.clone(),
-        stated_by: outcome.stated_by.clone(),
-        public: outcome.public,
-    }
-}
-
-pub(super) enum StepSource {
-    Ops {
-        steps: Box<Steps>,
-        replica: Box<Replica>,
-        last_chain: [u8; 32],
-    },
-    Direct(Box<DirectPipeline>),
+pub(super) struct StepSource {
+    pipe: Box<DirectPipeline>,
 }
 
 pub(super) fn open_tape_reader(
@@ -355,7 +317,6 @@ pub(super) fn open_tape_reader(
                 TapeReader::open(tape).map_err(|e| e.to_string())?
             }
         }
-        SourceMode::Ops => return Err("open_tape_reader called with SourceMode::Ops".into()),
     };
     Ok(match blobs_override {
         Some(dir) => reader.with_blob_dir(dir.to_path_buf()),
@@ -368,78 +329,7 @@ impl StepSource {
         tape: &Path,
         blobs_override: Option<&Path>,
         mode: SourceMode,
-        from_cut: Option<u64>,
     ) -> Result<OpenedStream, String> {
-        let try_ops = matches!(mode, SourceMode::Auto | SourceMode::Ops);
-        if try_ops {
-            let found = Steps::open(tape).map_err(|e| e.to_string())?;
-            if let Some(steps) = found.steps {
-                let ops_dir = steps.dir().to_path_buf();
-                let blobs = match blobs_override {
-                    Some(dir) => TapeReader::open(tape)
-                        .map_err(|e| e.to_string())?
-                        .with_blob_dir(dir.to_path_buf())
-                        .blob_store(),
-                    None => TapeReader::open(tape)
-                        .map_err(|e| e.to_string())?
-                        .blob_store(),
-                };
-                if let Some(target_cut) = from_cut.filter(|&c| c > 0) {
-                    if let Some(resumed) = ops::resume_at(&ops_dir, Some(blobs.clone()), target_cut)
-                        .map_err(|e| e.to_string())?
-                    {
-                        let start_cut = resumed
-                            .cut
-                            .checked_add(1)
-                            .ok_or("checkpoint cut overflow")?;
-                        let initial_chain = resumed.steps.chain();
-                        let replica = Replica::at(
-                            resumed.publisher.into_folded(),
-                            Some(blobs.clone()),
-                            start_cut,
-                            initial_chain,
-                        );
-                        return Ok(OpenedStream {
-                            source: StepSource::Ops {
-                                steps: Box::new(resumed.steps),
-                                replica: Box::new(replica),
-                                last_chain: initial_chain,
-                            },
-                            blobs,
-                            ops_dir: Some(ops_dir),
-                            start_cut,
-                            initial_chain,
-                            mode_label: format!("ops_checkpoint@{start_cut}"),
-                        });
-                    }
-                }
-                let replica = Replica::new(Some(blobs.clone()));
-                return Ok(OpenedStream {
-                    source: StepSource::Ops {
-                        steps: Box::new(steps),
-                        replica: Box::new(replica),
-                        last_chain: [0; 32],
-                    },
-                    blobs,
-                    ops_dir: Some(ops_dir),
-                    start_cut: 0,
-                    initial_chain: [0; 32],
-                    mode_label: "ops".into(),
-                });
-            }
-            if mode == SourceMode::Ops {
-                let passed: Vec<String> = found
-                    .passed
-                    .iter()
-                    .map(|(dir, why)| format!("{}: {why}", dir.display()))
-                    .collect();
-                return Err(format!(
-                    "{} has no ops store whose records this build reads ({}); use --source auto/whole/retained or ops_archive",
-                    tape.display(),
-                    passed.join("; ")
-                ));
-            }
-        }
         let reader = open_tape_reader(tape, blobs_override, mode)?;
         let blobs = reader.blob_store();
         let pipeline = DirectPipeline::start(reader, blobs.clone())?;
@@ -454,12 +344,12 @@ impl StepSource {
             SourceMode::Whole => "direct_whole".into(),
             SourceMode::Retained => "direct_retained".into(),
             SourceMode::Ledger => "direct_ledger".into(),
-            SourceMode::Ops => "ops".into(),
         };
         Ok(OpenedStream {
-            source: StepSource::Direct(Box::new(pipeline)),
+            source: Self {
+                pipe: Box::new(pipeline),
+            },
             blobs,
-            ops_dir: None,
             start_cut: 0,
             initial_chain: [0; 32],
             mode_label,
@@ -467,121 +357,73 @@ impl StepSource {
     }
 
     pub(super) fn folded(&self) -> &Folded {
-        match self {
-            StepSource::Ops { replica, .. } => replica.folded(),
-            StepSource::Direct(pipe) => pipe.publisher.folded(),
-        }
+        self.pipe.fold.folded()
     }
 
-    pub(super) fn ended_reason(&self) -> Option<&str> {
-        match self {
-            StepSource::Ops { steps, .. } => steps.ended(),
-            StepSource::Direct(_) => None,
-        }
-    }
-
-    /// Read and fold the next step. In `Direct` mode, publishing and SHA-256 chain linking are
-    /// deferred to [`Self::commit`] (or [`Self::ensure_chain`] when a step needs its chain digest
-    /// before `commit`) with zero cloning of `Transition` or `Event`s on the hot path.
+    /// Read and fold the next step. SHA-256 chain linking is deferred to [`Self::commit`]
+    /// (or [`Self::ensure_chain`] when a step needs its chain digest before `commit`).
     pub(super) fn next_step(&mut self) -> Result<Option<Stepped>, String> {
-        match self {
-            StepSource::Ops {
-                steps,
-                replica,
-                last_chain,
-            } => match steps.next_applied(replica).map_err(|e| e.to_string())? {
-                Some(applied) => {
-                    *last_chain = applied.chain;
-                    Ok(Some(Stepped {
-                        receipt: applied.receipt,
-                        outcome: applied.outcome,
-                        chain: Some(applied.chain),
-                    }))
+        if self.pipe.staged_buf.is_empty() {
+            if self.pipe.ended {
+                return Ok(None);
+            }
+            let rx = self
+                .pipe
+                .staged_rx
+                .as_ref()
+                .ok_or("session stage receiver closed")?;
+            match rx.recv() {
+                Ok(Ok(batch)) => {
+                    self.pipe.staged_buf.extend(batch);
                 }
-                None => Ok(None),
-            },
-            StepSource::Direct(pipe) => {
-                if pipe.staged_buf.is_empty() {
-                    if pipe.ended {
-                        return Ok(None);
-                    }
-                    let rx = pipe
-                        .staged_rx
-                        .as_ref()
-                        .ok_or("session stage receiver closed")?;
-                    match rx.recv() {
-                        Ok(Ok(batch)) => {
-                            pipe.staged_buf.extend(batch);
-                        }
-                        Ok(Err(err)) => {
-                            pipe.ended = true;
-                            return Err(err);
-                        }
-                        Err(mpsc::RecvError) => {
-                            pipe.ended = true;
-                            return Ok(None);
-                        }
-                    }
+                Ok(Err(err)) => {
+                    self.pipe.ended = true;
+                    return Err(err);
                 }
-                let Some((env, sessioned)) = pipe.staged_buf.pop_front() else {
-                    pipe.ended = true;
+                Err(mpsc::RecvError) => {
+                    self.pipe.ended = true;
                     return Ok(None);
-                };
-                let (receipt, outcome) = pipe
-                    .publisher
-                    .take_sessioned_unpublished(&env, sessioned)
-                    .map_err(|e| e.to_string())?;
-                Ok(Some(Stepped {
-                    receipt,
-                    outcome,
-                    chain: None,
-                }))
+                }
             }
         }
+        let Some((env, sessioned)) = self.pipe.staged_buf.pop_front() else {
+            self.pipe.ended = true;
+            return Ok(None);
+        };
+        let outcome = self.pipe.fold.take_sessioned(&env, sessioned)?;
+        let record = match Arc::try_unwrap(env) {
+            Ok(owned) => owned.record,
+            Err(shared) => shared.record.clone(),
+        };
+        Ok(Some(Stepped {
+            record,
+            outcome,
+            chain: None,
+        }))
     }
 
-    /// Compute and cache the exact publisher chain through `stepped` immediately (used only on
-    /// resume checks, training-cutoff boundaries, or live scored emissions).
+    /// Compute and cache the exact chain through `stepped` immediately (used only on resume
+    /// checks, training-cutoff boundaries, or live scored emissions).
     pub(super) fn ensure_chain(&mut self, stepped: &mut Stepped) -> Result<[u8; 32], String> {
         if let Some(chain) = stepped.chain {
             return Ok(chain);
         }
-        match self {
-            StepSource::Ops { last_chain, .. } => {
-                stepped.chain = Some(*last_chain);
-                Ok(*last_chain)
-            }
-            StepSource::Direct(pipe) => {
-                pipe.send_publish(
-                    stepped.receipt.clone(),
-                    clone_outcome_for_publish(&stepped.outcome),
-                )?;
-                let chain = pipe.chain()?;
-                stepped.chain = Some(chain);
-                Ok(chain)
-            }
-        }
+        self.pipe.send_chain(stepped.outcome.transition.clone())?;
+        let chain = self.pipe.chain()?;
+        stepped.chain = Some(chain);
+        Ok(chain)
     }
 
-    /// Hand a processed step to the background `Publication` stage (no-op if already published
-    /// synchronously or in `Ops` mode).
+    /// Hand a processed step to the background chain stage (no-op if already hashed).
     pub(super) fn commit(&mut self, stepped: Stepped) -> Result<(), String> {
-        match self {
-            StepSource::Ops { .. } => Ok(()),
-            StepSource::Direct(pipe) => {
-                if stepped.chain.is_some() {
-                    return Ok(());
-                }
-                pipe.send_publish(stepped.receipt, stepped.outcome)
-            }
+        if stepped.chain.is_some() {
+            return Ok(());
         }
+        self.pipe.send_chain(stepped.outcome.transition)
     }
 
-    /// Exact publisher chain digest through the last committed step (FIFO barrier in `Direct` mode).
+    /// Exact chain digest through the last committed step (FIFO barrier).
     pub(super) fn chain(&mut self) -> Result<[u8; 32], String> {
-        match self {
-            StepSource::Ops { last_chain, .. } => Ok(*last_chain),
-            StepSource::Direct(pipe) => pipe.chain(),
-        }
+        self.pipe.chain()
     }
 }

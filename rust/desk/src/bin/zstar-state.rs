@@ -1,22 +1,20 @@
-//! Train, replay, and live-follow the shared state over the canonical receipt stream. This
-//! binary has no writer, order channel, secret, or account-based predictor.
+//! Train, evaluate, and replay the shared state over the canonical receipt stream. This
+//! binary has no writer, order channel, secret, or account-based predictor. Live single-process
+//! serving runs directly in-process via `desk::outcome::forecast::direct::DirectZStar`.
 use desk::markout as observed;
+use desk::outcome::forecast::{
+    direct::series_descriptors,
+    grids as frame, joint,
+    sample::{self, SampleOptions},
+};
 #[path = "zstar-state/benchmark.rs"]
 mod benchmark;
 #[path = "zstar-state/evaluate.rs"]
 mod evaluate;
 #[path = "zstar-state/fit.rs"]
 mod fit;
-#[path = "zstar-state/frame.rs"]
-mod frame;
-#[path = "zstar-state/follow.rs"]
-mod follow;
-#[path = "zstar-state/joint.rs"]
-mod joint;
 #[path = "zstar-state/replay.rs"]
 mod replay;
-#[path = "zstar-state/sample.rs"]
-mod sample;
 #[path = "zstar-state/score.rs"]
 mod score;
 #[path = "zstar-state/stream.rs"]
@@ -114,22 +112,16 @@ struct Options {
     system_one: bool,
     /// Reader precision (`f32` or `f16` for fixed-reader sweeps / examples / serve).
     reader_dtype: latent::world::FloatDType,
-    /// Input source mode (`auto`, `ops`, `whole`, `retained`, `ledger`).
+    /// Input source mode (`auto`, `whole`, `retained`, `ledger`).
     source: stream::SourceMode,
     /// Optional shared blob directory overriding `tape/blobs`.
     blobs: Option<PathBuf>,
     /// Optional starting cut for sharded example generation (warms View/History/SystemOne before
-    /// emitting draws/rows from `from_cut` onward, or fast-starts from `ops::resume_at`).
+    /// emitting draws/rows from `from_cut` onward).
     from_cut: Option<u64>,
     /// Optional starting wall-clock timestamp (ns) before which draws/rows are suppressed while
     /// View/History/SystemOne warm cleanly.
     start_wall_ns: Option<u64>,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SampleOptions {
-    pub(crate) budget: u64,
-    pub(crate) windows: u64,
-    pub(crate) declared_one_in: u64,
 }
 impl Options {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
@@ -385,31 +377,9 @@ fn parse_rates(fields: &mut BTreeMap<String, String>) -> Result<latent::world::R
         total_steps,
     })
 }
-/// Declarative `SeriesDescriptor` table populated directly from `intake::series_meanings()`
-/// (`codec::message::SeriesMeaning`), keeping `rust/latent` strictly free of `codec`/`intake` edges.
-fn series_descriptors() -> Vec<latent::world::SeriesDescriptor> {
-    intake::series_meanings()
-        .iter()
-        .map(|m| latent::world::SeriesDescriptor {
-            publisher: m.publisher.to_owned(),
-            measure: m.measure.to_owned(),
-            roles: m
-                .role
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect(),
-            unit: format!("{:?}", m.unit),
-            subject_registry: m.subject.map(str::to_owned),
-        })
-        .collect()
-}
-
 fn execute() -> Result<(), String> {
     let words = std::env::args().skip(1).collect::<Vec<_>>();
     if let Some((cmd, rest)) = words.split_first() {
-        if cmd == "follow" {
-            return follow::FollowOptions::parse(rest.iter().cloned()).and_then(follow::run);
-        }
         if cmd == "fit" {
             return fit::FitOptions::parse(rest.iter().cloned()).and_then(fit::run);
         }

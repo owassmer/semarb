@@ -17,7 +17,11 @@ use std::{collections::BTreeMap, io::Write, sync::Arc};
 use view::Key;
 
 pub mod calibration;
+pub mod direct;
+pub mod grids;
+pub mod joint;
 pub mod reader;
+pub mod sample;
 
 /// A delivery's first final grade is the one that could have entered
 /// training. Repeating that price does not repair a subsequent dispute.

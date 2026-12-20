@@ -53,7 +53,6 @@ fn markets(tape: &Path) -> Test<(u64, String)> {
         )])?;
     }
     writer.close("completed")?;
-    stored(tape)?;
     Ok((first, ticker))
 }
 

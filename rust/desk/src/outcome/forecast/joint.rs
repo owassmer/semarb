@@ -1,10 +1,7 @@
 //! One question at issue, two later witnesses. An execution notice never
 //! supplies a payment label, and an absent award never supplies a loss.
-use super::{
-    benchmark::count,
-    observed::{self, Action, Baseline, Label, Table},
-};
-use desk::outcome::{
+use crate::markout::{self as observed, Action, Baseline, Label, Table};
+use crate::outcome::{
     forecast::{self, Basis, Digest, Issue, Model, Publication, Subject, CELLS},
     observation::q_f64,
 };
@@ -17,12 +14,15 @@ use std::{
 };
 use view::Key;
 
-#[cfg(test)]
-#[path = "tests/score_revisions.rs"]
-mod score_revisions;
+/// The nearest binary64 value of a count, retaining all its bits until the final addition.
+pub fn count_f64(n: u64) -> f64 {
+    let hi = u32::try_from(n >> u32::BITS).expect("upper half of a u64");
+    let lo = u32::try_from(n & u64::from(u32::MAX)).expect("lower half of a u64");
+    f64::from(hi) * (f64::from(u32::MAX) + 1.) + f64::from(lo)
+}
 
-#[derive(Default, Serialize)]
-pub(super) struct Scores {
+#[derive(Default, Clone, Serialize)]
+pub struct Scores {
     pub issued: u64,
     pub censored: u64,
     pub unresolved_awards: u64,
@@ -31,22 +31,23 @@ pub(super) struct Scores {
     pub by_question: BTreeMap<String, Score>,
 }
 
-#[derive(Default, Serialize)]
-pub(super) struct Score {
-    cells: [u64; 4],
-    weighted_trials: f64,
-    brier_sum: f64,
-    finite_log_loss: f64,
-    zero_likelihood: u64,
-    paired_trials: f64,
-    paired_model_brier: f64,
-    paired_table_brier: f64,
+#[derive(Default, Clone, Serialize)]
+pub struct Score {
+    pub cells: [u64; 4],
+    pub weighted_trials: f64,
+    pub brier_sum: f64,
+    pub finite_log_loss: f64,
+    pub zero_likelihood: u64,
+    pub paired_trials: f64,
+    pub paired_model_brier: f64,
+    pub paired_table_brier: f64,
 }
 
 struct Point {
     p: [f64; 4],
     baseline: Option<[f64; 4]>,
 }
+
 fn group(subject: &Subject) -> String {
     format!(
         "{} {:?} buy={} immediate={} post_only={} horizon_ns={}",
@@ -62,7 +63,7 @@ fn group(subject: &Subject) -> String {
 impl Point {
     fn score(&self, subject: &Subject, outcome: usize, row: &mut Score) {
         row.cells[outcome] += 1;
-        let weight = count(subject.one_in);
+        let weight = count_f64(subject.one_in);
         let brier = |p: &[f64; 4]| {
             p.iter()
                 .enumerate()
@@ -83,6 +84,7 @@ impl Point {
         }
     }
 }
+
 struct Pending {
     subject: Subject,
     // Only training needs the historical state. Evaluation can retain
@@ -93,12 +95,14 @@ struct Pending {
     /// graduation evaluation inside Format-6 example sets.
     table_ref: Option<Reference>,
 }
+
 struct Filled {
     question: Pending,
     fill: Digest,
     whole: bool,
     usable: u64,
 }
+
 struct Applied {
     key: Key,
     rows: Vec<Filled>,
@@ -106,7 +110,7 @@ struct Applied {
 }
 
 #[derive(Default)]
-pub(super) struct Panel {
+pub struct Panel {
     open: BTreeMap<(Digest, u64), Pending>,
     held: BTreeMap<Key, Vec<Filled>>,
     applied: BTreeMap<Digest, Applied>,
@@ -116,7 +120,7 @@ pub(super) struct Panel {
     pub scores: Scores,
 }
 
-pub(super) struct AtIssue<'a> {
+pub struct AtIssue<'a> {
     pub action: &'a Action,
     pub observation: &'a Arc<Observation>,
     pub baseline: &'a Baseline,
@@ -129,6 +133,27 @@ pub(super) struct AtIssue<'a> {
 }
 
 impl Panel {
+    /// Enroll a controlled test point directly without invoking a neural model.
+    #[doc(hidden)]
+    pub fn enroll_test_point(
+        &mut self,
+        subject: Subject,
+        p: [f64; 4],
+        baseline: Option<[f64; 4]>,
+    ) -> Result<(), String> {
+        let key = (subject.action_id, subject.horizon_ns);
+        let q = Pending {
+            subject,
+            training: None,
+            point: Some(Point { p, baseline }),
+            table_ref: None,
+        };
+        if self.open.insert(key, q).is_some() {
+            return Err("repeated test joint intervention".into());
+        }
+        Ok(())
+    }
+
     fn withdraw_scores(&mut self, notice: &Digest, groups: BTreeSet<String>) -> Result<(), String> {
         for name in groups {
             let trials = self
@@ -199,7 +224,7 @@ impl Panel {
                 .filter(|cell| cell.determinations > 0)
                 .map(|cell| {
                     let probs: [f64; 4] = std::array::from_fn(|i| {
-                        q_f64(&cell.joint[i]) / count(cell.determinations)
+                        q_f64(&cell.joint[i]) / count_f64(cell.determinations)
                     });
                     (probs, cell.determinations)
                 });

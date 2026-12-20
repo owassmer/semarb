@@ -29,8 +29,16 @@ use view::{scoped_key, Event, Key, Op, Transition};
 // classified(wire_fact): nanoseconds in an hour, the unit budgets are stated per
 const HOUR_NS: u128 = 3_600_000_000_000;
 
+/// Configuration for hourly stratified sampling (`latent/HORIZONS.md`, section 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampleOptions {
+    pub budget: u64,
+    pub windows: u64,
+    pub declared_one_in: u64,
+}
+
 /// One draw: a book to read, at a horizon, with its chance.
-pub(super) struct Draw {
+pub struct Draw {
     pub origin: String,
     pub listing: Agreement,
     pub horizon: u64,
@@ -38,8 +46,8 @@ pub(super) struct Draw {
 }
 
 /// What sampling did, as the report states it.
-#[derive(Default, serde::Serialize)]
-pub(super) struct Census {
+#[derive(Default, Clone, serde::Serialize)]
+pub struct Census {
     /// Per horizon: ticks observed, ticks passed over by a later one at one transition, ticks
     /// that waited a transition for another clock's, and books drawn.
     pub ticks: BTreeMap<u64, u64>,
@@ -66,8 +74,8 @@ pub(super) struct Census {
 /// Books not admitted for one reason: each book once, under the reason it was first not admitted;
 /// those admitted later, with the time from first not admitted to admitted, in all and at most;
 /// and the codes of the first few.
-#[derive(Default, serde::Serialize)]
-pub(super) struct Excluded {
+#[derive(Default, Clone, serde::Serialize)]
+pub struct Excluded {
     pub books: u64,
     pub admitted_later: u64,
     pub waited_ns: u128,
@@ -214,7 +222,7 @@ fn note(census: &mut Census, origin: &str, standing: &mut Standing, verdict: &Re
     }
 }
 
-pub(super) struct Sampler {
+pub struct Sampler {
     seed: [u8; 32],
     budget: u64,
     declared_one_in: u64,
@@ -262,7 +270,7 @@ impl Sampler {
     /// `horizons` ascending; `budget` books an hour of tape per stratum and horizon; `windows`
     /// ticks per horizon length; a declaration read at tick zero with chance one in
     /// `declared_one_in`. `seed` names the tape.
-    pub(super) fn new(
+    pub fn new(
         seed: [u8; 32],
         horizons: &[u64],
         budget: u64,
@@ -306,7 +314,7 @@ impl Sampler {
     }
     /// A run began or ended at `cut`: its books are gone, and the clocks are laid again at the next
     /// run's first transition, under the name of the run that cut begins.
-    pub(super) fn interrupt(&mut self, cut: u64) {
+    pub fn interrupt(&mut self, cut: u64) {
         self.books.clear();
         self.run = cut;
         self.laid = false;
@@ -326,7 +334,7 @@ impl Sampler {
             .ok_or_else(|| "a tick past the clock's range".to_owned())
     }
     /// Whether a declaration of `listing` is read at tick zero, with its chance.
-    pub(super) fn declared(&mut self, listing: &Key) -> Option<u64> {
+    pub fn declared(&mut self, listing: &Key) -> Option<u64> {
         self.census.declarations += 1;
         let draw = digest_u64(&[&self.seed, &listing.0, &listing.1, b"declared"]);
         if draw.is_multiple_of(self.declared_one_in) {
@@ -385,7 +393,7 @@ impl Sampler {
     /// Track standing books, retirements, and admissibility invalidation signals WITHOUT firing
     /// ticks or running `admit` recounts (used during warmup prior to `--start-wall-ns` so
     /// 60,000-book `resolve_venue_terms` recounts never burn CPU when no rows are emitted).
-    pub(super) fn observe_books(&mut self, t: &Transition) {
+    pub fn observe_books(&mut self, t: &Transition) {
         let now = t.stamp.monotonic_ns;
         for op in &t.ops {
             if let Op::RetireSessionBooks = op {
@@ -545,7 +553,7 @@ impl Sampler {
     /// asks for.
     /// `admit` says whether a request labels a standing book, and if not why
     /// (`markout::Fold::labelable`).
-    pub(super) fn step(
+    pub fn step(
         &mut self,
         t: &Transition,
         admit: &mut dyn FnMut(&str, &Agreement) -> Result<(), String>,

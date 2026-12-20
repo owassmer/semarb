@@ -538,6 +538,12 @@ impl History {
         const KIND_AGREEMENT: usize = 0;
         // classified(wire_fact): Subject::Reported::kind() == 3
         const KIND_REPORTED: usize = 3;
+        // classified(measured_machine): bounded token-memoization cache ceiling (~10 MB) for multi-day live uptime
+        const MAX_CACHED_SOURCES: usize = 32_768;
+
+        if self.sources.len() > MAX_CACHED_SOURCES {
+            self.sources.clear();
+        }
 
         let mut ended_agreements: Vec<(u64, usize)> = Vec::new();
         let mut to_evict: Vec<usize> = Vec::new();

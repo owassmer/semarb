@@ -6,8 +6,8 @@ use super::{
     Options,
 };
 use super::stream::StepSource;
-use intake::bus::Receipt;
 use latent::world::{Basis, FloatDType, Intervention};
+use tape::record::Record;
 #[path = "actions.rs"]
 mod actions;
 #[path = "origin.rs"]
@@ -1442,19 +1442,14 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
         prior_sha256: prior_digest,
         ..Report::default()
     };
-    // Open the tape either from an existing compatible ops store (using `ops::resume_at` when
-    // `--from-cut` matches a store checkpoint) OR directly via predecoded `TapeReader` streaming
-    // (zero 500 GB duplicate ops copy on disk, bit-identical publisher chain).
-    let mut opened = StepSource::open(
-        &options.tape,
-        options.blobs.as_deref(),
-        options.source,
-        options.from_cut,
-    )?;
+    // Stream directly from raw tape segments via predecoded `TapeReader` streaming
+    // (zero duplicate ops copy on disk).
+    let mut opened = StepSource::open(&options.tape, options.blobs.as_deref(), options.source)?;
     eprintln!(
         "zstar-state: stream mode={} start_cut={}",
         opened.mode_label, opened.start_cut
     );
+    let tape_epoch = desk::source_epoch(&options.tape)?;
     let mut support = None;
     let resume = if options.through.is_some() || options.rows.is_some() {
         options.resume.as_ref()
@@ -1480,13 +1475,21 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
                 report.prefix_sha256 = Some(trainer.lineage().prefix);
                 report.steps = trainer.lineage().steps;
             }
-            if options.rows.is_some() {
-                if let Some(ops_dir) = &opened.ops_dir {
-                    let checked = origin::Support::read(ops_dir, trainer.lineage(), options.end)?;
-                    options.end = Some(checked.through);
-                    report.recoded_after_withdrawal_at = checked.revised_at;
-                    support = Some(checked);
-                }
+            let same_tape = trainer
+                .lineage()
+                .trained_tape
+                .is_none_or(|trained| trained == tape_epoch);
+            if options.rows.is_some() && same_tape {
+                let checked = origin::Support::read(
+                    &options.tape,
+                    options.blobs.as_deref(),
+                    options.source,
+                    trainer.lineage(),
+                    options.end,
+                )?;
+                options.end = Some(checked.through);
+                report.recoded_after_withdrawal_at = checked.revised_at;
+                support = Some(checked);
             }
             if report.recoded_after_withdrawal_at.is_some()
                 || refit.as_ref().is_some_and(|changes| changes.inherited(c))
@@ -1712,9 +1715,6 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
             None
         };
         let Some(mut stepped) = opened.source.next_step()? else {
-            if let Some(why) = opened.source.ended_reason() {
-                return Err(format!("the tape's store stops before its end: {why}"));
-            }
             match run.options.end {
                 Some(_) => return Err("end of recording before requested cut".into()),
                 None => break,
@@ -1755,7 +1755,7 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
         if out.stamp.wall_ns >= begin {
             run.report.evidence_ns = run.report.evidence_ns.max(out.stamp.wall_ns - begin);
         }
-        if matches!(stepped.receipt, Receipt::Began { .. } | Receipt::Stopped { .. }) {
+        if matches!(stepped.record, Record::Began { .. } | Record::Stopped { .. }) {
             if seq > 0 {
                 run.report.gaps += 1;
             }
@@ -1772,15 +1772,15 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
                 .or_default() += 1;
             unreadable_declaration(seq, &error.channel, error)?;
         }
-        let (origin, stream) = if let Receipt::Frame {
+        let (origin, stream) = if let Record::Frame {
             origin, stream_id, ..
-        } = &stepped.receipt
+        } = &stepped.record
         {
             (Some(origin.as_str()), Some(*stream_id))
         } else {
             (None, None)
         };
-        run.panel.routes_mut().observe(&stepped.receipt, out)?;
+        run.panel.routes_mut().observe_record(&stepped.record, out)?;
         let emit = run.options.from_cut.is_none_or(|from| seq >= from)
             && run
                 .options

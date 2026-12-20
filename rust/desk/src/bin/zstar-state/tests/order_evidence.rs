@@ -125,7 +125,6 @@ fn order_path(root: &Path, dispute: Option<Conflict>) -> Test<(u64, u64)> {
         end = writer.next_seq().0 - 1;
     }
     writer.close("complete")?;
-    stored(&tape)?;
     Ok((through, end))
 }
 
@@ -290,69 +289,52 @@ fn compare_order_paths(dispute: Option<Conflict>) -> Test<()> {
             .any(|score| score.get("fill").is_some()));
     }
     consume(&tape, root.join("serve.reads"), &baseline)?;
-    let capacity = ring_holding(&tape)?;
-    fs::remove_dir_all(tape.join(intake::ops::DIR))?;
-    split_stores(&tape, end, end)?;
-    let timely = root.join("timely.ring");
-    let late = root.join("late.ring");
+    // Verify in-process `DirectZStar` over ONE canonical `intake::Fold` produces bit-identical
+    // `Publication` rows, `Citation` counts, retractions, and model invalidation compared to
+    // offline `serve` — with zero duplicate `View`, zero SHM ring, and zero spool file.
+    let tape_id = desk::source_epoch(&tape)?;
     let mut raw = TapeReader::open(&tape)?;
-    let mut live = intake::bus::join::Publishers::new(raw.blob_store());
-    let mut repaired = intake::bus::join::Publishers::new(raw.blob_store());
-    live.ring(&timely, capacity, 1, 0)?;
-    while let Some(env) = raw.read_next()? {
-        if env.seq.0 == end {
-            repaired.ring(&late, capacity, 1, end)?;
-        }
-        live.take(&env)?;
-        repaired.take(&env)?;
-    }
-    for (ring, name) in [(timely, "timely"), (late, "repaired")] {
-        follow::run(follow::FollowOptions {
-            ring,
-            tape: tape.clone(),
-            reader: reader.clone(),
-            checkpoint: root.join("world.pack"),
-            reads: root.join(format!("{name}.reads")),
-            report: root.join(format!("{name}.json")),
-            device: "flex".into(),
-            prior: None,
-            until: Some(end),
-            horizons: vec![1_000_000_000],
-            readings: None,
-            blobs: None,
-            scalars: true,
-            live_only: false,
-            sample: None,
-        })?;
-    }
-    let arrived = fs::read(root.join("timely.reads"))?;
-    assert!(
-        arrived == fs::read(root.join("repaired.reads"))?,
-        "repair changed a forecast"
+    let blobs = raw.blob_store();
+    let mut direct_cfg = desk::outcome::forecast::direct::DirectZStarConfig::default_live(
+        tape_id,
+        reader.clone(),
+        root.join("world.pack"),
     );
-    let live = publications(&arrived)?;
-    for name in ["timely.reads", "repaired.reads"] {
-        consume(&tape, root.join(name), &live)?;
+    direct_cfg.horizons_ns = vec![1_000_000_000];
+    direct_cfg.sample = None;
+    direct_cfg.evict_every_steps = 8;
+    let mut direct = desk::outcome::forecast::direct::DirectZStar::open(direct_cfg, blobs.clone())?;
+    let mut fold = Intake::with_blob_store(blobs);
+    let mut chain = [0u8; 32];
+    let mut chain_buf = Vec::new();
+    let mut live = Vec::new();
+    while let Some(env) = raw.read_next()? {
+        let out = fold.take(&env);
+        chain = crate::stream::extend_chain(chain, &out.transition, &mut chain_buf);
+        let emitted = direct.observe_step(&env, fold.folded(), &out, chain, true)?;
+        live.extend(emitted);
+        if env.seq.0 == end {
+            break;
+        }
     }
     assert_eq!(baseline.len(), live.len());
-    for (mut a, b) in baseline.into_iter().zip(live) {
-        if let (Publication::Issue(full), Publication::Issue(split)) = (&mut a, &b) {
-            assert!(split.evidence > through);
-            assert_eq!(split.model.trained_through, through);
-            assert_eq!(split.cells.len(), 4);
-            assert!(split.orders.iter().all(|o| o.basis != Basis::Venue));
-            split.read(exact::num::Q::one())?;
-            assert_ne!(split.chain, [0; 32]);
-            // An archive step and the pair of exact heads plus market
-            // evidence have different commitments to the same observations.
-            full.chain = split.chain;
+    for (a, b) in baseline.into_iter().zip(live) {
+        if let Publication::Issue(direct_issue) = &b {
+            assert!(direct_issue.evidence > through);
+            assert_eq!(direct_issue.model.trained_through, through);
+            assert_eq!(direct_issue.cells.len(), 4);
+            assert!(direct_issue.orders.iter().all(|o| o.basis != Basis::Venue));
+            direct_issue.read(exact::num::Q::one())?;
+            assert_ne!(direct_issue.chain, [0; 32]);
         }
         assert!(
             serde_json::to_vec(&a)? == serde_json::to_vec(&b)?,
-            "reader disagreement at {}",
+            "DirectZStar disagreement at {}",
             b.evidence()
         );
     }
+    assert!(direct.citation().is_some());
+    assert!(direct.report().steps > 0);
     fs::remove_dir_all(root)?;
     Ok(())
 }

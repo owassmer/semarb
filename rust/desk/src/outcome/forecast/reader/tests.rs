@@ -336,12 +336,6 @@ fn withdrawal_invalidates_just_the_dependent_calibration() -> Result<(), String>
     assert_eq!(before.active.len(), 2);
     assert!(Arc::ptr_eq(&before.active, &reader.poll(n + 2)?.active));
     assert!(f.open().poll(n + 2)?.active.is_empty());
-    // The worker must hold the old index until the next request. The
-    // decision loop can exchange roots without destroying the old cohort.
-    let mut background = open();
-    background.resume(before.citation.unwrap())?;
-    let mut live = Live::start(background)?;
-    let retired = Arc::downgrade(&live.current().active);
     let untouched = before.active.iter().find(|b| b.receipt == n + 1).unwrap();
     // The publication still cites the original bound. The receipt fold
     // has already withdrawn one outcome used exclusively by the other stratum.
@@ -393,18 +387,6 @@ fn withdrawal_invalidates_just_the_dependent_calibration() -> Result<(), String>
     assert_eq!(after.active.len(), 1);
     assert!(Arc::ptr_eq(untouched, &after.active[0]));
     let cited = after.citation.unwrap();
-    let poll = |live: &mut Live| -> Result<(), String> {
-        live.request.try_send(n + 3).map_err(reason)?;
-        live.current = live.answer.recv().map_err(reason)??;
-        assert!(live.current().citation == Some(cited));
-        Ok(())
-    };
-    poll(&mut live)?;
-    assert!(retired.upgrade().is_some());
-    let held = Arc::clone(&live.current().active);
-    poll(&mut live)?;
-    assert!(retired.upgrade().is_none());
-    assert!(Arc::ptr_eq(&held, &live.current().active));
     let mut cold = Replay::open(&f.path)?;
     let rebuilt = cold.restore(&record(cited), n + 3)?.unwrap();
     assert_eq!(rebuilt.active.len(), 1);
@@ -482,56 +464,107 @@ fn model_withdrawals_are_bound_to_one_authenticated_training_prefix() -> Result<
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn repeated_wakes_at_one_cut_consume_every_complete_record_once() -> Result<(), String> {
-    use std::time::{Duration, Instant};
+fn in_memory_direct_ledger_matches_snapshot_applicable_and_book_freshness() -> Result<(), String> {
     let f = Fixture::new();
-    let mut live = Live::start(f.open())?;
-    let mut w = f.writer();
-    let count = 137;
-    let cut = count + 2;
-    let drain = |live: &mut Live| -> Result<bool, String> {
-        let finish = Instant::now() + Duration::from_secs(10);
-        let mut changed = false;
-        loop {
-            changed |= live.refresh(cut)?;
-            if !live.pending() {
-                return Ok(changed);
-            }
-            assert!(
-                Instant::now() < finish,
-                "timed out draining the joint spool"
-            );
-            std::thread::yield_now();
-        }
-    };
-    assert!(!drain(&mut live)?);
-    for n in 1..=count {
-        append(&mut w, &f.issue(n))?;
+    let blobs = BlobStore::for_tape_dir(&f.path);
+    let source =
+        include_bytes!("../../../../../reading/tests/fixtures/kalshi_kxhighny_settled.json");
+    let page: Value = serde_json::from_slice(source).map_err(reason)?;
+    let mut events = BTreeMap::new();
+    for market in page["markets"].as_array().unwrap() {
+        events
+            .entry(market["event_ticker"].as_str().unwrap())
+            .or_insert(market);
     }
-    let mut last = Vec::new();
-    append(
-        &mut last,
-        &Publication::Censored {
-            action: action(1),
-            horizon_ns: 1,
-            evidence: count + 1,
-            label: f.chain,
-        },
-    )?;
-    w.write_all(&last[..last.len() - 1]).map_err(reason)?;
-    assert!(drain(&mut live)?);
-    let issued = live.current().citation.unwrap();
-    assert_eq!((issued.questions, issued.censored), (count, 0));
-    w.write_all(&last[last.len() - 1..]).map_err(reason)?;
-    assert!(drain(&mut live)?);
-    let complete = live.current().citation.unwrap();
-    assert_eq!((complete.questions, complete.censored), (count, 1));
-    assert!(!drain(&mut live)?);
-    let mut cold = f.open();
-    cold.resume(complete)?;
-    assert!(cold.poll(cut)?.citation == Some(complete));
+    let design = Design {
+        model: f.model.clone(),
+        registered_through: 0,
+        evidence_sha256: blobs.put(source).map_err(reason)?,
+        origin: f.market.origin.clone(),
+        account: None,
+        basis: Basis::Displayed,
+        horizon_ns: f.market.horizon_ns,
+        route_rtt: false,
+        max_age_ns: 1000,
+        drift: "1/100".into(),
+        risk_rank: 0,
+    };
+    let mut ledger = Ledger::in_memory(f.model.tape, BlobStore::new(f.path.join("unused")));
+    ledger.authorize_designs(&blobs, vec![design.clone()])?;
+
+    let issue = |n, listing: &[u8], buy: bool| {
+        let Publication::Issue(mut row) = f.issue(n) else {
+            unreachable!()
+        };
+        row.orders[0].listing.1 = listing.to_vec();
+        row.orders[0].buy = buy;
+        row.cells = CELLS
+            .map(|bits| (vec![bits], if bits.1 { "1/12" } else { "5/12" }.into()))
+            .into();
+        Publication::Issue(row)
+    };
+    let mut n = 1;
+    let mut rows = Vec::new();
+    for (i, market) in events.values().enumerate() {
+        let ticker = market["ticker"].as_str().unwrap();
+        let paid = match market["result"].as_str().unwrap() {
+            "yes" => true,
+            "no" => false,
+            result => return Err(format!("unexpected result {result}")),
+        };
+        let settlement = tape::blob::sha256_bytes(&serde_json::to_vec(market).map_err(reason)?);
+        rows.push(issue(n, ticker.as_bytes(), i % 2 == 0));
+        rows.push(outcome(n, n + 1, settlement, i % 4 < 2, paid));
+        n += 2;
+    }
+    let listing = f.market.listing.1.as_slice();
+    rows.push(issue(n, listing, true));
+    rows.push(issue(n + 1, listing, false));
+    ledger.apply_direct(n + 2, rows)?;
+
+    let mut folded = Folded::default();
+    let at = |t| view::Stamp {
+        wall_ns: t,
+        monotonic_ns: t,
+    };
+    folded.apply(1, at(1), &f.book);
+    folded.view.advance(n + 2, at(n + 2));
+    let clean = Disputes::default();
+    let first_market = events.values().next().ok_or("missing recorded market")?;
+    let claim = (
+        f.market.listing.0.clone(),
+        first_market["ticker"].as_str().unwrap().as_bytes().to_vec(),
+    );
+    let localized = Disputes(BTreeMap::from([(claim.clone(), (2, n + 2))]));
+    let inherited = Disputes(BTreeMap::from([(claim, (0, n + 2))]));
+
+    assert_eq!(ledger.active_bounds(&folded, n + 2, n - 1, &clean).len(), 0);
+    assert_eq!(ledger.active_bounds(&folded, n + 2, n, &clean).len(), 1);
+    assert_eq!(ledger.active_bounds(&folded, n + 2, n + 1, &clean).len(), 2);
+    assert_eq!(
+        ledger.active_bounds(&folded, n + 2, n + 1, &localized).len(),
+        1
+    );
+    assert_eq!(
+        ledger.active_bounds(&folded, n + 2, n + 1, &inherited).len(),
+        0
+    );
+    assert_eq!(
+        ledger
+            .active_bounds(&folded, n + 2, n + design.max_age_ns, &clean)
+            .len(),
+        1
+    );
+    assert_eq!(
+        ledger
+            .active_bounds(&folded, n + 2, n + design.max_age_ns + 1, &clean)
+            .len(),
+        0
+    );
+    // Advancing the book retires all stale bounds bound to book cut 1.
+    folded.apply(n + 3, at(n + 3), &f.book);
+    assert_eq!(ledger.active_bounds(&folded, n + 4, n + 1, &clean).len(), 0);
     Ok(())
 }
 

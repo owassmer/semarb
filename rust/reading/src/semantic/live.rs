@@ -4336,27 +4336,36 @@ impl SystemOne {
     }
 
     fn rebind(&mut self, claim: ClaimId, binding: Binding) -> Result<(), String> {
-        let listed = self.listings.get_mut(&claim).ok_or("missing publication reader")?;
-        let previous = std::mem::replace(&mut listed.binding, binding);
-        let changed = previous.declared != listed.binding.declared
-            || previous.non_negative_domain != listed.binding.non_negative_domain;
-        let fixing_changed = previous.fixing != listed.binding.fixing;
+        let (clause, changed, fixing_changed, unchanged_rest) = {
+            let listed = self
+                .listings
+                .get_mut(&claim)
+                .ok_or("missing publication reader")?;
+            let previous = std::mem::replace(&mut listed.binding, binding);
+            let changed = previous.declared != listed.binding.declared
+                || previous.non_negative_domain != listed.binding.non_negative_domain;
+            let fixing_changed = previous.fixing != listed.binding.fixing;
+            let unchanged_rest = previous.combination == listed.binding.combination
+                && (self.reader.is_none() || previous.governing == listed.binding.governing);
+            (listed.read.clause()?, changed, fixing_changed, unchanged_rest)
+        };
+        let mut touched = BTreeSet::from([clause.clone()]);
         // A source can change the named observation while leaving every
-        // payout program intact. Restate so `fixed_on` and cross-venue
-        // `CoordinateUnify` / cross-horizon `SemanticWall` edges emit immediately.
+        // payout program intact. Detach any stale fixing anchor and restate so
+        // `fixed_on` and cross-venue `CoordinateUnify` / `SemanticWall` edges stay exact.
         if fixing_changed {
+            if self.detach_fixing_anchor(claim) {
+                let mut incident = BTreeSet::from([clause.clone()]);
+                self.graph.connected(&mut incident);
+                touched.extend(incident);
+            }
             self.fixing_dirty.insert(claim);
-            self.graph.restore_changed(BTreeSet::from([listed.read.clause()?]));
+            self.graph.restore_changed(BTreeSet::from([clause]));
         }
-        if !changed
-            && !fixing_changed
-            && previous.combination == listed.binding.combination
-            && (self.reader.is_none() || previous.governing == listed.binding.governing)
-        {
+        if !changed && !fixing_changed && unchanged_rest {
             return Ok(());
         }
-        let mut touched = BTreeSet::from([listed.read.clause()?]);
-        if changed && listed.determined.is_some() {
+        if changed && self.listings.get(&claim).is_some_and(|l| l.determined.is_some()) {
             self.validate_declaration(claim, &mut touched)?;
         }
         self.restate(&touched)
@@ -5502,15 +5511,8 @@ impl SystemOne {
         Verbatim { key: Arc::from(hex(&d)), signature, reused: false }
     }
 
-    /// An anchor leaving its class invalidates every edge to the old span.
-    fn detach_anchor(&mut self, claim: ClaimId) -> bool {
-        let mut removed = false;
-        if let Some(key) = self.verbatim_of.remove(&claim) {
-            if self.verbatim.get(&key) == Some(&claim) {
-                self.verbatim.remove(&key);
-                removed = true;
-            }
-        }
+    /// Detach a claim's fixing anchor state (preserving verbatim text anchoring).
+    fn detach_fixing_anchor(&mut self, claim: ClaimId) -> bool {
         self.fixing_basis.remove(&claim);
         if let Some(key) = self.fixing_of.remove(&claim) {
             if self.fixed_on.get(&key) == Some(&claim) {
@@ -5523,10 +5525,22 @@ impl SystemOne {
                         }
                     }
                 }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// An anchor leaving its class invalidates every edge to the old span.
+    fn detach_anchor(&mut self, claim: ClaimId) -> bool {
+        let mut removed = false;
+        if let Some(key) = self.verbatim_of.remove(&claim) {
+            if self.verbatim.get(&key) == Some(&claim) {
+                self.verbatim.remove(&key);
                 removed = true;
             }
         }
-        removed
+        removed | self.detach_fixing_anchor(claim)
     }
 
     /// Re-deduplicate shared `Arc<str>` allocations after restoring from a Meaning root.
@@ -6919,6 +6933,223 @@ mod tests {
         let fwd_places: Vec<_> = forward.placements()?.into_iter().map(|p| (p.claim.clone(), p.construction.to_owned(), p.determined)).collect();
         let rev_places: Vec<_> = reversed.placements()?.into_iter().map(|p| (p.claim.clone(), p.construction.to_owned(), p.determined)).collect();
         assert!(fwd_places == rev_places);
+        Ok(())
+    }
+
+    #[test]
+    fn rebind_fixing_anchor_restates_and_unifies_cross_venue_peers() -> Result<(), String> {
+        use crate::semantic::observed::ReadFixing;
+        use exact::name::{Agreement, Quantity, Scoped, Source};
+        use exact::schema::{Param, ParamValue};
+        use view::terms::{Fixing, PublishedSeries};
+
+        let mut folded = view::Folded::default();
+        let mut one = SystemOne::new("rebind-fixing-test")?;
+        let mut apply = |events: &[Event]| -> Result<(), String> {
+            let seq = folded.cut_u64();
+            let stamp = view::Stamp {
+                monotonic_ns: seq,
+                wall_ns: 1_797_134_400_000_000_000 + seq,
+            };
+            for ev in events {
+                folded.apply(seq, stamp, ev);
+            }
+            one.apply_transition(&folded.view, events)
+        };
+        let dir = codec::terms::locate_sources_dir().expect("rows/sources");
+        for f in codec::provenance::load_scoped_bundle(&dir, |_| false)
+            .expect("declarations")
+            .frames
+        {
+            apply(&codec::declared_frame(&f.origin, &f.channel, "", 1, &f.payload).expect("frame"))?;
+        }
+
+        // Declare two distinct-venue binary threshold claims on BTC strike 100000 with distinct
+        // verbatim text so they can unify ONLY through their shared fixing anchor.
+        let src_a = Source::of(Scoped::of(b"venue-a", b"catalog"));
+        let src_b = Source::of(Scoped::of(b"venue-b", b"catalog"));
+        let claim_a_ag = Agreement::of(Scoped::of(b"venue-a", b"BTC-A-100K"));
+        let claim_b_ag = Agreement::of(Scoped::of(b"venue-b", b"BTC-B-100K"));
+        let make_listing = |ag: &Agreement, src: &Source, text: &[u8]| Event::ListingDeclared {
+            listing: ag.clone(),
+            constituting_source: src.clone(),
+            params: vec![
+                Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"rules_primary")),
+                    value: ParamValue::Inline {
+                        source: src.clone(),
+                        text: exact::text::Text::from_bytes(text),
+                    },
+                },
+                Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"floor strike")),
+                    value: ParamValue::Scalar {
+                        value: Q::from_u64(100_000),
+                    },
+                },
+            ],
+            legs: Vec::new(),
+        };
+        apply(&[
+            make_listing(&claim_a_ag, &src_a, b"Venue A: BTC index at least 100000"),
+            make_listing(&claim_b_ag, &src_b, b"Venue B: Bitcoin benchmark >= 100000"),
+        ])?;
+
+        let id_a = one
+            .claims
+            .get(&ClaimKey {
+                registry: "venue-a".into(),
+                code: "BTC-A-100K".into(),
+            })
+            .ok_or("claim a interned")?;
+        let id_b = one
+            .claims
+            .get(&ClaimKey {
+                registry: "venue-b".into(),
+                code: "BTC-B-100K".into(),
+            })
+            .ok_or("claim b interned")?;
+
+        let evidence_doc = Document::inline(&ParamValue::Inline {
+            source: src_a.clone(),
+            text: exact::text::Text::from_bytes(b"Venue A: BTC index at least 100000"),
+        })
+        .ok_or("inline doc")?;
+        let evidence = vec![PassageText::Verbatim(
+            evidence_doc.passage(0..10).map_err(|e| format!("{e:?}"))?,
+        )];
+        let cond = E::IfLe {
+            a: Box::new(E::Const {
+                value: Q::from_u64(100_000),
+            }),
+            b: Box::new(E::Input {
+                name: "underlying".into(),
+            }),
+            when_le: Box::new(E::Const { value: Q::one() }),
+            otherwise: Box::new(E::Const { value: Q::zero() }),
+        };
+        let shared_prog = Program::new(Graph {
+            requirements: vec![Requirement {
+                obligation: "yes".into(),
+                when: cond.clone(),
+                evidence: evidence.clone(),
+            }],
+            flows: vec![Flow {
+                key: FlowKey {
+                    obligation: "yes".into(),
+                    asset: (b"asset".to_vec(), b"USD".to_vec()),
+                    observation: Clock::Event("determination".into()),
+                    due: Clock::Event("settlement".into()),
+                },
+                when: cond,
+                amount: E::Const { value: Q::one() },
+                evidence,
+            }],
+        });
+        let auth = WallAuthority::VenueEnforced {
+            source: "test-terms".into(),
+        };
+        let apply_binding =
+            |one: &mut SystemOne,
+             cid: ClaimId,
+             declared: Option<(Program, WallAuthority)>,
+             fixing: Option<Box<ReadFixing>>|
+             -> Result<(), String> {
+                let (governing, documents, evidence, combination) = {
+                    let b = &mut one.listings.get_mut(&cid).ok_or("listed")?.binding;
+                    (
+                        b.governing.clone(),
+                        std::mem::take(&mut b.documents),
+                        b.evidence.clone(),
+                        b.combination.clone(),
+                    )
+                };
+                one.rebind(
+                    cid,
+                    Binding {
+                        fixing,
+                        non_negative_domain: Some("test-terms".into()),
+                        declared,
+                        governing,
+                        documents,
+                        evidence,
+                        combination,
+                    },
+                )
+            };
+
+        for cid in [id_a, id_b] {
+            apply_binding(
+                &mut one,
+                cid,
+                Some((shared_prog.clone(), auth.clone())),
+                None,
+            )?;
+        }
+
+        // Before fixing binds, distinct-venue claims have ZERO joint factor coupling.
+        assert!(
+            !one.lowered()?
+                .factors
+                .iter()
+                .any(|f| f.claims.len() >= 2),
+            "unfixed distinct-venue claims must not couple prematurely"
+        );
+
+        // Now bind both claims via `rebind` (changing ONLY `binding.fixing`, identical `declared`!)
+        // to the exact same CF Benchmarks BRTI fixing.
+        let shared_fixing = Box::new(ReadFixing {
+            fixing: Fixing {
+                series: PublishedSeries {
+                    publisher: (b"party".to_vec(), b"cfbenchmarks".to_vec()),
+                    id: "BRTI".into(),
+                },
+                operators: Vec::new(),
+            },
+            basis: Some(auth.clone()),
+        });
+        apply_binding(
+            &mut one,
+            id_a,
+            Some((shared_prog.clone(), auth.clone())),
+            Some(shared_fixing.clone()),
+        )?;
+        apply_binding(
+            &mut one,
+            id_b,
+            Some((shared_prog.clone(), auth.clone())),
+            Some(shared_fixing),
+        )?;
+
+        // `rebind` must immediately restate, register `fixed_on`, and emit the certified
+        // cross-venue joint factor unifying both claims on the shared fixing!
+        let lowered = one.lowered()?;
+        let coupled = lowered.factors.iter().any(|f| {
+            let codes: BTreeSet<&str> = f.claims.iter().map(|c| c.code.as_str()).collect();
+            codes.contains("BTC-A-100K") && codes.contains("BTC-B-100K")
+        });
+        assert!(
+            coupled,
+            "rebind with updated binding.fixing must immediately emit cross-venue joint factor"
+        );
+
+        // Adversarial/detachment control: clearing `id_a`'s fixing via `rebind` must detach the
+        // old fixing anchor cleanly and dissolve the cross-venue factor.
+        apply_binding(
+            &mut one,
+            id_a,
+            Some((shared_prog, auth)),
+            None,
+        )?;
+        let after_clear = one.lowered()?;
+        let still_coupled = after_clear.factors.iter().any(|f| {
+            let codes: BTreeSet<&str> = f.claims.iter().map(|c| c.code.as_str()).collect();
+            codes.contains("BTC-A-100K") && codes.contains("BTC-B-100K")
+        });
+        assert!(
+            !still_coupled,
+            "clearing binding.fixing via rebind must detach old fixing anchor cleanly"
+        );
         Ok(())
     }
 }

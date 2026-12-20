@@ -8,6 +8,7 @@ use crate::outcome::{
         Digest, Disputes, Issue, Publication,
     },
 };
+use exact::name::{Agreement, Scoped};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -16,7 +17,7 @@ use std::{
     io::{BufReader, Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc},
+    sync::Arc,
 };
 use tape::blob::BlobStore;
 
@@ -145,7 +146,7 @@ enum DesignPayload {
     Many(Vec<Design>),
 }
 
-struct Ledger {
+pub(crate) struct Ledger {
     tape: Digest,
     store: BlobStore,
     designs: Option<(Digest, Vec<Design>)>,
@@ -160,11 +161,40 @@ struct Ledger {
     dependents: BTreeMap<Stratum, BTreeSet<(u64, Id)>>,
 }
 
+fn validate_designs(tape: Digest, blobs: &BlobStore, list: &[Design]) -> Result<(), String> {
+    if list.is_empty() {
+        return Err("empty order transport design list".into());
+    }
+    let mut seen_ranks = BTreeSet::new();
+    let mut seen_scopes = BTreeSet::new();
+    for design in list {
+        design.validate(tape)?;
+        if !seen_ranks.insert(design.risk_rank) {
+            return Err("duplicate risk_rank across authorized transport designs".into());
+        }
+        if !seen_scopes.insert((
+            design.origin.clone(),
+            design.basis,
+            design.route_rtt,
+            design.horizon_ns,
+        )) {
+            return Err("overlapping (origin, basis, horizon) transport designs".into());
+        }
+        let proof = blobs
+            .get_verified(&design.evidence_sha256)
+            .map_err(reason)?;
+        if proof.is_empty() {
+            return Err("empty intervention stability evidence".into());
+        }
+    }
+    Ok(())
+}
+
 impl Ledger {
-    fn new(tape: &Path) -> Result<Self, String> {
-        Ok(Self {
-            tape: crate::source_epoch(tape)?,
-            store: BlobStore::new(tape.join("joint-order-evidence")),
+    pub(crate) fn in_memory(tape: Digest, store: BlobStore) -> Self {
+        Self {
+            tape,
+            store,
             designs: None,
             calibration: Calibration::default(),
             citation: None,
@@ -175,7 +205,26 @@ impl Ledger {
             withdrawn: BTreeSet::new(),
             invalid_models: BTreeSet::new(),
             dependents: BTreeMap::new(),
-        })
+        }
+    }
+
+    fn new(tape: &Path) -> Result<Self, String> {
+        Ok(Self::in_memory(
+            crate::source_epoch(tape)?,
+            BlobStore::new(tape.join("joint-order-evidence")),
+        ))
+    }
+
+    pub(crate) fn authorize_designs(
+        &mut self,
+        blobs: &BlobStore,
+        list: Vec<Design>,
+    ) -> Result<Digest, String> {
+        validate_designs(self.tape, blobs, &list)?;
+        let bytes = serde_json::to_vec(&list).map_err(reason)?;
+        let id: Digest = Sha256::digest(&bytes).into();
+        self.designs = Some((id, list));
+        Ok(id)
     }
 
     fn authorize(&mut self, tape: &Path, id: Digest, bytes: &[u8]) -> Result<(), String> {
@@ -184,34 +233,103 @@ impl Ledger {
             DesignPayload::One(d) => vec![*d],
             DesignPayload::Many(v) => v,
         };
-        if list.is_empty() {
-            return Err("empty order transport design list".into());
-        }
         let blobs = BlobStore::for_tape_dir(tape);
-        let mut seen_ranks = BTreeSet::new();
-        let mut seen_scopes = BTreeSet::new();
-        for design in &list {
-            design.validate(self.tape)?;
-            if !seen_ranks.insert(design.risk_rank) {
-                return Err("duplicate risk_rank across authorized transport designs".into());
-            }
-            if !seen_scopes.insert((
-                design.origin.clone(),
-                design.basis,
-                design.route_rtt,
-                design.horizon_ns,
-            )) {
-                return Err("overlapping (origin, basis, horizon) transport designs".into());
-            }
-            let proof = blobs
-                .get_verified(&design.evidence_sha256)
-                .map_err(reason)?;
-            if proof.is_empty() {
-                return Err("empty intervention stability evidence".into());
-            }
-        }
+        validate_designs(self.tape, &blobs, &list)?;
         self.designs = Some((id, list));
         Ok(())
+    }
+
+    /// Apply one step's emitted `Publication` rows directly in memory (zero spool file, zero
+    /// disk writes per step) while enforcing the exact same causal, calibration, and dispute
+    /// invariants as the persistent spool ledger.
+    pub(crate) fn apply_direct(
+        &mut self,
+        through: u64,
+        records: Vec<Publication>,
+    ) -> Result<(), String> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let count = u64::try_from(records.len()).map_err(|_| "direct batch overflow")?;
+        let end = match self.citation {
+            Some(c) => c
+                .end
+                .checked_add(count)
+                .ok_or("direct batch counter overflow")?,
+            None => count,
+        };
+        let payload = serde_json::to_vec(&records).map_err(reason)?;
+        let source: Digest = Sha256::digest(&payload).into();
+        let batch = Batch {
+            tape: self.tape,
+            previous: self.citation.map(|c| c.head),
+            design: self.designs.as_ref().map(|d| d.0),
+            through,
+            end,
+            source,
+            records,
+        };
+        let head: Digest = Sha256::digest(serde_json::to_vec(&batch).map_err(reason)?).into();
+        self.record(head, batch)
+    }
+
+    pub(crate) fn citation(&self) -> Option<Citation> {
+        self.citation
+    }
+
+    fn trained_through(&self) -> Option<u64> {
+        self.designs.as_ref().and_then(|(_, list)| {
+            list.iter()
+                .filter(|plan| plan.model.tape == self.tape)
+                .map(|plan| plan.model.trained_through)
+                .max()
+        })
+    }
+
+    /// Return all currently active, non-disputed, unfixed, book-matched, time-valid bounds
+    /// directly against ONE canonical [`view::Folded`] at exclusive `cut`.
+    pub(crate) fn active_bounds(
+        &self,
+        folded: &view::Folded,
+        cut: u64,
+        now_ns: u64,
+        disputes: &Disputes,
+    ) -> Vec<Arc<Bound>> {
+        if self
+            .trained_through()
+            .is_some_and(|trained| disputes.affects(trained))
+        {
+            return Vec::new();
+        }
+        let mut ready = Vec::new();
+        for bound in self.active.values() {
+            if disputes.disputed(&bound.support)
+                || bound.receipt >= cut
+                || now_ns < bound.issued
+                || now_ns >= bound.until
+            {
+                continue;
+            }
+            let listing = Agreement::of(Scoped::of(
+                &bound.order.listing.0,
+                &bound.order.listing.1,
+            ));
+            if folded.view.payout_fix(&listing).is_some() {
+                continue;
+            }
+            let book_matches = match folded.market.book(&bound.order.origin, &listing) {
+                Some(b) => b.cut == bound.book,
+                None => folded
+                    .market
+                    .top(&bound.order.origin, &listing)
+                    .is_some_and(|t| t.cut == bound.book),
+            };
+            if !book_matches {
+                continue;
+            }
+            ready.push(Arc::clone(bound));
+        }
+        ready
     }
 
     fn design_for(&self, issue: &Issue) -> Option<&Design> {
@@ -470,19 +588,11 @@ impl Ledger {
         }
     }
 
-    fn snapshot(&self) -> Snapshot {
+    pub(crate) fn snapshot(&self) -> Snapshot {
         Snapshot {
             citation: self.citation,
             active: self.active.values().cloned().collect(),
-            trained_through: self
-                .designs
-                .as_ref()
-                .and_then(|(_, list)| {
-                    list.iter()
-                        .filter(|plan| plan.model.tape == self.tape)
-                        .map(|plan| plan.model.trained_through)
-                        .max()
-                }),
+            trained_through: self.trained_through(),
         }
     }
 }
@@ -520,6 +630,7 @@ impl Reader {
     // A crash can leave a complete future question in the spool. Re-read
     // the original frames up to each cited boundary, restoring both the
     // accepted rows and every outstanding question before accepting more.
+    #[cfg(test)]
     fn resume(&mut self, wanted: Citation) -> Result<(), String> {
         let mut pending = Vec::new();
         let mut next = Some(wanted.head);
@@ -539,47 +650,6 @@ impl Reader {
             return Err("forecast history census differs at restart".into());
         }
         Ok(())
-    }
-
-    pub fn attach(
-        mut self,
-        tape: &Path,
-        cursor: &intake::execution::PolicyCursor,
-    ) -> Result<Live, String> {
-        if let Some(prior) = &cursor.prior {
-            use tape::{
-                record::{Record, Seq, ECONOMIC_INLINE_SCHEMA},
-                store::TapeReader,
-            };
-            let mut input = TapeReader::open_at_custody(tape, Seq(prior.seq)).map_err(reason)?;
-            let env = input
-                .read_next()
-                .map_err(reason)?
-                .ok_or("missing prior decision")?;
-            let Record::EconomicDecision {
-                cut,
-                schema,
-                payload,
-            } = env.record
-            else {
-                return Err("forecast checkpoint does not cite a decision".into());
-            };
-            if env.seq.0 != prior.seq
-                || tape::blob::sha256_bytes(&payload) != prior.digest
-                || schema != ECONOMIC_INLINE_SCHEMA
-            {
-                return Err("mismatched prior forecast decision".into());
-            }
-            let record: serde_json::Value = serde_json::from_slice(&payload).map_err(reason)?;
-            if let Some(value) = record["zstar"].get("history") {
-                let wanted: Citation = serde_json::from_value(value.clone()).map_err(reason)?;
-                if wanted.through > cut.0 {
-                    return Err("prior forecast history extends beyond the decision".into());
-                }
-                self.resume(wanted)?;
-            }
-        }
-        Live::start(self)
     }
 
     fn scan(&mut self, boundary: Option<u64>) -> Result<(), String> {
@@ -765,117 +835,6 @@ impl Replay {
         }
         self.current = self.ledger.snapshot();
         Ok(Some(&self.current))
-    }
-}
-
-/// Parsing, validation, calibration and fsync run on the spool reader.
-/// The ledger loop only exchanges immutable publications with it.
-pub struct Live {
-    request: mpsc::SyncSender<u64>,
-    answer: mpsc::Receiver<Result<Snapshot, String>>,
-    current: Snapshot,
-    through: Option<u64>,
-    working: bool,
-    dirty: bool,
-    #[cfg(target_os = "linux")]
-    watch: std::os::fd::OwnedFd,
-}
-
-impl Live {
-    pub fn start(mut reader: Reader) -> Result<Self, String> {
-        #[cfg(target_os = "linux")]
-        let watch = {
-            use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
-            let watch =
-                inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).map_err(reason)?;
-            inotify::add_watch(
-                &watch,
-                &reader.path,
-                WatchFlags::MODIFY | WatchFlags::MOVE_SELF | WatchFlags::DELETE_SELF,
-            )
-            .map_err(reason)?;
-            watch
-        };
-        let current = reader.current.clone();
-        let (request, tasks) = mpsc::sync_channel(1);
-        let (publish, answer) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("order-forecasts".into())
-            .spawn(move || {
-                // The next request acknowledges replacement of the prior
-                // index. Retain a reference until then so destroying an
-                // entire expired cohort never falls to the decision loop.
-                let mut retired = None;
-                for cut in tasks {
-                    drop(retired.replace(reader.current.clone()));
-                    let next = reader.poll(cut).cloned();
-                    let failed = next.is_err();
-                    if publish.send(next).is_err() || failed {
-                        break;
-                    }
-                }
-            })
-            .map_err(reason)?;
-        Ok(Self {
-            request,
-            answer,
-            current,
-            through: None,
-            working: false,
-            dirty: true,
-            #[cfg(target_os = "linux")]
-            watch,
-        })
-    }
-
-    pub fn refresh(&mut self, cut: u64) -> Result<bool, String> {
-        #[cfg(target_os = "linux")]
-        {
-            // classified(wire_fact): inotify event with space for a pathname.
-            let mut space = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
-            let mut events = rustix::fs::inotify::Reader::new(&self.watch, &mut space);
-            loop {
-                match events.next() {
-                    // Wakes only request a scan. The worker reads every
-                    // complete record from its byte cursor, so a busy file
-                    // cannot keep this thread draining notifications.
-                    Ok(_) => {
-                        self.dirty = true;
-                        break;
-                    }
-                    Err(rustix::io::Errno::AGAIN) => break,
-                    Err(rustix::io::Errno::INTR) => continue,
-                    Err(e) => return Err(reason(e)),
-                }
-            }
-        }
-        let mut changed = false;
-        if self.working {
-            match self.answer.try_recv() {
-                Ok(result) => {
-                    let next = result?;
-                    changed = self.current.citation != next.citation;
-                    self.current = next;
-                    self.working = false;
-                }
-                Err(mpsc::TryRecvError::Empty) => return Ok(false),
-                Err(mpsc::TryRecvError::Disconnected) => return Err("order reader stopped".into()),
-            }
-        }
-        if self.through != Some(cut) || self.dirty {
-            self.request.try_send(cut).map_err(reason)?;
-            self.working = true;
-            self.dirty = false;
-            self.through = Some(cut);
-        }
-        Ok(changed)
-    }
-
-    pub fn current(&self) -> &Snapshot {
-        &self.current
-    }
-    pub fn pending(&self) -> bool {
-        self.working || self.dirty
     }
 }
 
