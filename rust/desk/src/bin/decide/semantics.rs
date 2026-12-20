@@ -22,7 +22,10 @@ use std::{
     collections::VecDeque,
     os::unix::net::UnixStream,
     path::Path,
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    sync::{
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
+        Arc,
+    },
     time::Duration,
 };
 use view::{
@@ -65,6 +68,13 @@ pub(super) struct Held {
     /// Every change through this cut is withheld.
     applied: u64,
     revision: u64,
+    /// Revision handed to the previous priced cut so multiple intermediate `rebase()` / `withhold()`
+    /// hops compose into one incremental `Delta` (`parent == Some(priced_rev)`) instead of forcing
+    /// a full 200k-market `forecast_marginals` reset.
+    priced_rev: Option<u64>,
+    pending_changed_claims: BTreeSet<ClaimKey>,
+    pending_reset: bool,
+    last_priced_delta: Option<Arc<reading::semantic::publication::Delta>>,
 }
 
 fn keys_after<'a>(census: &DecisionCensus, changes: impl Iterator<Item = &'a (u64, Change)>) -> Vec<Key> {
@@ -99,6 +109,10 @@ impl Held {
             claims: BTreeSet::new(),
             applied: 0,
             revision,
+            priced_rev: None,
+            pending_changed_claims: BTreeSet::new(),
+            pending_reset: true,
+            last_priced_delta: None,
         })
     }
 
@@ -119,7 +133,20 @@ impl Held {
         } else {
             Publication::attach(revision, revision, depends::without(base.snapshot(), &withheld))?
         };
-        Ok(Held { next, census, index, mirror, withheld, claims, applied, revision })
+        Ok(Held {
+            next,
+            census,
+            index,
+            mirror,
+            withheld,
+            claims,
+            applied,
+            revision,
+            priced_rev: None,
+            pending_changed_claims: BTreeSet::new(),
+            pending_reset: true,
+            last_priced_delta: None,
+        })
     }
 
     /// Hold `base` instead, verified through `next`: the publication this one's base became by
@@ -166,6 +193,8 @@ impl Held {
                 }
                 self.revision = to;
             }
+            self.pending_changed_claims
+                .extend(self.mirror.delta().changed_claims.iter().cloned());
         }
         self.applied = changes.back().map(|(cut, _)| *cut).filter(|cut| *cut > next).into_iter().fold(next, u64::max);
         self.next = next;
@@ -196,7 +225,34 @@ impl Held {
         self.mirror.advance(self.revision, to, to, &more, LoweredJointRelation::default())?;
         self.revision = to;
         self.withheld.extend(more);
+        self.pending_changed_claims
+            .extend(self.mirror.delta().changed_claims.iter().cloned());
         Ok(())
+    }
+
+    /// Materialize the composed incremental `Delta` since the previous priced cut so multi-hop
+    /// `rebase()` + `withhold()` sequences preserve `parent == Some(last_priced_rev)`.
+    pub(super) fn take_priced_delta(&mut self) -> &Arc<reading::semantic::publication::Delta> {
+        let cur = self.mirror.delta();
+        let delta = if !self.pending_reset {
+            match self.priced_rev {
+                Some(prev) if cur.revision == prev || cur.parent == Some(prev) => Arc::clone(cur),
+                Some(prev) => {
+                    let mut composed = (**cur).clone();
+                    composed.parent = Some(prev);
+                    composed.changed_claims = std::mem::take(&mut self.pending_changed_claims);
+                    composed.lowered_claims = cur.lowered_claims;
+                    Arc::new(composed)
+                }
+                None => Arc::clone(cur),
+            }
+        } else {
+            Arc::clone(cur)
+        };
+        self.priced_rev = Some(cur.revision);
+        self.pending_changed_claims.clear();
+        self.pending_reset = false;
+        self.last_priced_delta.insert(delta)
     }
 
     /// The receipt the held publication is next to take.
@@ -238,6 +294,14 @@ pub(super) struct ReconstructReader {
     pub(super) reader: Box<SystemOne>,
     pub(super) projection: Option<Box<Publication>>,
 }
+
+pub(super) type PricedMeaning<'a> = (
+    &'a Publication,
+    &'a Arc<reading::semantic::publication::Delta>,
+    &'a DecisionCensus,
+    Option<u64>,
+    usize,
+);
 
 pub(super) enum Meaning {
     Reconstruct {
@@ -452,12 +516,14 @@ impl Meaning {
     }
 
     /// The publication a valuation at `cut` prices from, less what `changes` after it can move:
-    /// its rows, its census, the receipt it is next to take (`None` for the blank publication),
-    /// and how many claims it withholds.
-    pub(super) fn priced(&mut self, cut: u64, changes: &Changes) -> Result<(&Publication, &DecisionCensus, Option<u64>, usize), String> {
+    /// its rows, its composed incremental delta since the prior priced cut, its census, the receipt
+    /// it is next to take (`None` for the blank publication), and how many claims it withholds.
+    pub(super) fn priced(&mut self, cut: u64, changes: &Changes) -> Result<PricedMeaning<'_>, String> {
         match self {
             Self::Reconstruct { blank, selected: Selection::Blank, .. } => {
-                Ok((&blank.mirror, &blank.census, None, 0))
+                let _ = blank.take_priced_delta();
+                let delta = blank.last_priced_delta.as_ref().expect("priced delta");
+                Ok((&blank.mirror, delta, &blank.census, None, 0))
             }
             Self::Reconstruct { pinned, selected: Selection::Pinned(reader_key, next), next_rev, .. } => {
                 let held = pinned
@@ -466,7 +532,9 @@ impl Meaning {
                     .ok_or("the publication a recorded valuation priced from is not pinned")?;
                 held.withhold(changes, next_rev)?;
                 let withheld = held.withheld_claims();
-                Ok((&held.mirror, &held.census, Some(held.next), withheld))
+                let _ = held.take_priced_delta();
+                let delta = held.last_priced_delta.as_ref().expect("priced delta");
+                Ok((&held.mirror, delta, &held.census, Some(held.next), withheld))
             }
             Self::Reconstruct { readers, held, selected: Selection::Live, next_rev, .. } => {
                 let entry = readers
@@ -485,15 +553,27 @@ impl Meaning {
                 let held = held.insert(Box::new(fresh));
                 held.withhold(changes, next_rev)?;
                 let withheld = held.withheld_claims();
-                Ok((&held.mirror, &held.census, Some(held.next), withheld))
+                let _ = held.take_priced_delta();
+                let delta = held.last_priced_delta.as_ref().expect("priced delta");
+                Ok((&held.mirror, delta, &held.census, Some(held.next), withheld))
             }
             Self::Catalog(subscription) => match subscription.held.as_deref_mut() {
                 Some(held) => {
                     held.withhold(changes, &mut subscription.next_rev)?;
                     let withheld = held.withheld_claims();
-                    Ok((&held.mirror, &held.census, Some(held.next), withheld))
+                    let _ = held.take_priced_delta();
+                    let delta = held.last_priced_delta.as_ref().expect("priced delta");
+                    Ok((&held.mirror, delta, &held.census, Some(held.next), withheld))
                 }
-                None => Ok((&subscription.blank.mirror, &subscription.blank.census, None, 0)),
+                None => {
+                    let _ = subscription.blank.take_priced_delta();
+                    let delta = subscription
+                        .blank
+                        .last_priced_delta
+                        .as_ref()
+                        .expect("priced delta");
+                    Ok((&subscription.blank.mirror, delta, &subscription.blank.census, None, 0))
+                }
             },
         }
     }
@@ -961,13 +1041,13 @@ pub(super) fn verify_recorded_catalog(
     assert!(subscription.held.is_none());
     assert!(tally.semantics_ready(1)?.is_ready());
     let blank_rev = {
-        let (blank_pub, blank_census, blank_next, blank_withheld) =
+        let (blank_pub, blank_delta, blank_census, blank_next, blank_withheld) =
             tally.meaning.priced(1, &tally.changes)?;
         assert_eq!(blank_next, None);
         assert_eq!(blank_withheld, 0);
         assert!(blank_pub.snapshot().claims.is_empty());
         assert_eq!(blank_census.listings, 0);
-        blank_pub.delta().revision
+        blank_delta.revision
     };
     let Meaning::Catalog(subscription) = &mut tally.meaning else {
         return Err("expected a live subscription".into());
@@ -1050,7 +1130,7 @@ pub(super) fn verify_recorded_catalog(
         let ready = tally.semantics_ready(final_cut)?;
         assert!(ready.is_ready() && ready.updated());
         let (meaning, changes) = (&mut tally.meaning, &tally.changes);
-        let (held, _, next, _) = meaning.priced(final_cut, changes)?;
+        let (held, _, _, next, _) = meaning.priced(final_cut, changes)?;
         assert_eq!(next, Some(through));
         if through == 1 {
             assert_ne!(held.delta().revision, blank_rev, "blank -> held must advance revision");
@@ -1077,7 +1157,7 @@ pub(super) fn verify_recorded_catalog(
             "{claim:?} moved after the opening and was not withheld");
     }
     let (meaning, changes) = (&mut tally.meaning, &tally.changes);
-    let (projection, census, next, withheld) = meaning.priced(final_cut, changes)?;
+    let (projection, _, census, next, withheld) = meaning.priced(final_cut, changes)?;
     assert_eq!((next, withheld), (Some(final_cut), 0));
     assert!(census == book.one.decision_census());
     assert!(canonical(projection.snapshot()) == canonical(&book.one.lowered()?));
@@ -1308,10 +1388,10 @@ mod tests {
         let mut changes = Changes::new();
 
         // Consecutive blank valuations share the same revision (incremental fast path).
-        let (p0, _, cut0, w0) = meaning.priced(50, &changes).expect("blank 1");
+        let (p0, _, _, cut0, w0) = meaning.priced(50, &changes).expect("blank 1");
         assert_eq!((cut0, w0), (None, 0));
         let rev_blank_0 = p0.delta().revision;
-        let (p1, _, cut1, _) = meaning.priced(60, &changes).expect("blank 2");
+        let (p1, _, _, cut1, _) = meaning.priced(60, &changes).expect("blank 2");
         assert_eq!(cut1, None);
         assert_eq!(p1.delta().revision, rev_blank_0);
 
@@ -1325,7 +1405,7 @@ mod tests {
             assert!(sub.poll(100, 0).expect("poll 100"));
             sub.accept_verified(&mut changes).expect("accept 100");
         }
-        let (p2, _, cut2, _) = meaning.priced(100, &changes).expect("held 100");
+        let (p2, _, _, cut2, _) = meaning.priced(100, &changes).expect("held 100");
         assert_eq!(cut2, Some(100));
         let rev_held_1 = p2.delta().revision;
         assert!(rev_held_1 > rev_blank_0);
@@ -1337,13 +1417,13 @@ mod tests {
             sub.jumped(&[(500, [0x22; 32])], 500, [0x22; 32]).expect("jump to 500");
             assert!(sub.held.is_none());
         }
-        let (p3, _, cut3, _) = meaning.priced(500, &changes).expect("post-jump blank 1");
+        let (p3, _, _, cut3, _) = meaning.priced(500, &changes).expect("post-jump blank 1");
         assert_eq!(cut3, None);
         let rev_blank_1 = p3.delta().revision;
         assert!(rev_blank_1 > rev_held_1);
         assert_eq!(p3.delta().parent, None);
         // Consecutive post-jump blank reads reuse rev_blank_1 cleanly.
-        let (p4, _, cut4, _) = meaning.priced(505, &changes).expect("post-jump blank 2");
+        let (p4, _, _, cut4, _) = meaning.priced(505, &changes).expect("post-jump blank 2");
         assert_eq!(cut4, None);
         assert_eq!(p4.delta().revision, rev_blank_1);
 
@@ -1355,7 +1435,7 @@ mod tests {
             assert!(sub.poll(500, 500).expect("poll 500"));
             sub.accept_verified(&mut changes).expect("accept 500");
         }
-        let (p5, _, cut5, _) = meaning.priced(505, &changes).expect("held 500");
+        let (p5, _, _, cut5, _) = meaning.priced(505, &changes).expect("held 500");
         assert_eq!(cut5, Some(500));
         assert!(p5.delta().revision > rev_blank_1);
         assert_eq!(p5.delta().parent, None);
@@ -1607,7 +1687,6 @@ mod tests {
     fn held_shares_base_arc_when_unwithheld_and_copy_on_writes_on_withholding() {
         use reading::semantic::egraph::{CoordSpan, Layer, LoweredClaim, LoweredReading};
         use reading::semantic::graph::ByteSpan;
-        use std::sync::Arc;
 
         let layer_a = Layer::new("held-share-a");
         let layer_b = Layer::new("held-share-b");
@@ -1659,6 +1738,10 @@ mod tests {
             Arc::ptr_eq(held.mirror.snapshot(), base.snapshot()),
             "Held::new with empty withheld set must share base Arc without deep-cloning"
         );
+        // First priced cut establishes `priced_rev = Some(1)` with `parent = None`.
+        let first_delta = Arc::clone(held.take_priced_delta());
+        assert_eq!(first_delta.revision, 1);
+        assert_eq!(first_delta.parent, None);
 
         // Rebase onto an incremental base advance while withheld remains empty: still shares Arc!
         let scope_b = BTreeSet::from([clause_b.clone()]);
@@ -1683,7 +1766,10 @@ mod tests {
         assert_eq!(held.mirror.delta().revision, 2);
         assert!(held.mirror.delta().changed_claims.contains(&claim_b));
 
-        // Now withhold `claim_a` via a post-cut change: Held copy-on-writes cleanly while base stays intact.
+        // Now withhold `claim_a` via a post-cut change (a SECOND hop before the next priced cut):
+        // Held copy-on-writes cleanly while base stays intact, and `take_priced_delta()` MUST
+        // compose hops `1 -> 2 -> 3` into `parent = Some(1), revision = 3` containing BOTH
+        // `claim_a` and `claim_b` so downstream `Plans`/`Engine` stay incremental (`reset = false`)!
         let mut changes = Changes::new();
         changes.push_back((12, Change::Keys(vec![Key::Listing(claim_a.clone())])));
         held.withhold(&changes, &mut rev).unwrap();
@@ -1691,5 +1777,21 @@ mod tests {
         assert_eq!(held.mirror.snapshot().claims.len(), 1);
         assert_eq!(held.mirror.snapshot().claims[0].claim, claim_b);
         assert_eq!(base.snapshot().claims.len(), 2, "base publication must remain unmodified");
+
+        let composed = Arc::clone(held.take_priced_delta());
+        assert_eq!(composed.parent, Some(1), "multi-hop rebase+withhold must preserve parent=Some(1)");
+        assert_eq!(composed.revision, 3);
+        assert!(composed.changed_claims.contains(&claim_a));
+        assert!(composed.changed_claims.contains(&claim_b));
+
+        // Idempotent next cut with no semantic change stays at revision 3.
+        let steady = Arc::clone(held.take_priced_delta());
+        assert_eq!(steady.revision, 3);
+
+        // Adversarial: full rebuild (`changed = None`) MUST emit `parent = None` to force reset.
+        held.rebase(&base, None, 12, DecisionCensus::default(), &empty, &mut rev)
+            .unwrap();
+        let rebuilt = Arc::clone(held.take_priced_delta());
+        assert_eq!(rebuilt.parent, None, "full rebuild rebase must reset parent to None");
     }
 }

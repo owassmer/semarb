@@ -3779,7 +3779,8 @@ impl Tally {
         let digest = self.digest_with_routes(&routes);
         let before = Instant::now();
         let pin = self.meaning.document_pin();
-        let (publication, census, published, withheld) = self.meaning.priced(self.cut, &self.changes)?;
+        let (publication, semantic_delta, census, published, withheld) =
+            self.meaning.priced(self.cut, &self.changes)?;
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
             eprintln!("meaning {}", json!({
                 "cut": self.cut, "seconds": before.elapsed().as_secs_f64(), "work": publication.profile(),
@@ -3806,7 +3807,7 @@ impl Tally {
             semantic_publication: published,
             seed_digest: self.seed_digest,
             lowered,
-            semantic_delta: publication.delta(),
+            semantic_delta: semantic_delta.as_ref(),
             census,
             totals: publication.totals().clone(),
             obs: &self.prediction.obs,
@@ -3828,7 +3829,8 @@ impl Tally {
         let routes = self.prediction.round_trips();
         let digest = self.digest_with_routes(&routes);
         let pin = self.meaning.document_pin();
-        let (publication, census, published, withheld) = self.meaning.priced(self.cut, &self.changes)?;
+        let (publication, semantic_delta, census, published, withheld) =
+            self.meaning.priced(self.cut, &self.changes)?;
         let semantic_origin = census.origin_cut;
         let semantic_evict_ended = census.evict_ended;
         let census = Self::census(census, pin, withheld);
@@ -3845,7 +3847,7 @@ impl Tally {
             semantic_publication: published,
             seed_digest: self.seed_digest,
             lowered,
-            semantic_delta: Arc::clone(publication.delta()),
+            semantic_delta: Arc::clone(semantic_delta),
             census,
             totals: publication.totals().clone(),
             obs: self.prediction.obs.pricing_snapshot(),
@@ -3872,7 +3874,8 @@ impl Tally {
             &sealed.rewards_digest,
         );
         let pin = self.meaning.document_pin();
-        let (publication, census, published, withheld) = self.meaning.priced(self.cut, &self.changes)?;
+        let (publication, semantic_delta, census, published, withheld) =
+            self.meaning.priced(self.cut, &self.changes)?;
         let semantic_origin = census.origin_cut;
         let semantic_evict_ended = census.evict_ended;
         let census = Self::census(census, pin, withheld);
@@ -3888,7 +3891,7 @@ impl Tally {
             semantic_publication: published,
             seed_digest: self.seed_digest,
             lowered,
-            semantic_delta: Arc::clone(publication.delta()),
+            semantic_delta: Arc::clone(semantic_delta),
             census,
             totals: publication.totals().clone(),
             obs: sealed.obs,
