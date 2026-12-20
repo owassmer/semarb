@@ -322,6 +322,7 @@ fn compare_order_paths(dispute: Option<Conflict>) -> Test<()> {
             blobs: None,
             scalars: true,
             live_only: false,
+            sample: None,
         })?;
     }
     let arrived = fs::read(root.join("timely.reads"))?;

@@ -125,11 +125,11 @@ struct Options {
     /// View/History/SystemOne warm cleanly.
     start_wall_ns: Option<u64>,
 }
-#[derive(Clone, Copy)]
-struct SampleOptions {
-    budget: u64,
-    windows: u64,
-    declared_one_in: u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SampleOptions {
+    pub(crate) budget: u64,
+    pub(crate) windows: u64,
+    pub(crate) declared_one_in: u64,
 }
 impl Options {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {

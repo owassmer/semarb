@@ -2,7 +2,13 @@
 //! Advance the market decoder in tape order through the proved frontier.
 //! The same causal history consumes live and repaired receipts exactly once.
 
-use super::{joint, observed::{self, Emitted}, score::label, PriorOptions};
+use super::{
+    joint,
+    observed::{self, Emitted},
+    sample::Sampler,
+    score::label,
+    PriorOptions, SampleOptions,
+};
 use desk::outcome::forecast::{self, Model, Publication};
 use exact::name::Scoped;
 use exact::name::Agreement;
@@ -53,6 +59,10 @@ pub(super) struct FollowOptions {
     pub scalars: bool,
     /// When true, wait until split-bus catch-up (`repair`) completes before issuing live forecasts.
     pub live_only: bool,
+    /// Optional hourly counterfactual sampling budget (`--budget` / `--windows` / `--declared-one-in`).
+    /// When set, `follow` switches `observed::Fold` to `Fold::on_request` + `Sampler` so live
+    /// counterfactual issuance stays bounded on batch CPU cores at 29k+ receipts/s.
+    pub sample: Option<SampleOptions>,
 }
 
 fn parse_bool_flag(raw: Option<String>, default: bool, name: &str) -> Result<bool, String> {
@@ -89,6 +99,22 @@ impl FollowOptions {
         let blobs = fields.remove("--blobs").map(PathBuf::from);
         let scalars = parse_bool_flag(fields.remove("--scalars"), true, "--scalars")?;
         let live_only = parse_bool_flag(fields.remove("--live-only"), false, "--live-only")?;
+        let optional = |m: &mut BTreeMap<String, String>, key: &str, default: &str| match m.remove(key) {
+            Some(x) => x,
+            None => default.into(),
+        };
+        let sample = match fields.remove("--budget") {
+            Some(budget) => Some(SampleOptions {
+                budget: budget.parse().map_err(|_| "invalid --budget")?,
+                windows: optional(&mut fields, "--windows", "8")
+                    .parse()
+                    .map_err(|_| "invalid --windows")?,
+                declared_one_in: optional(&mut fields, "--declared-one-in", "64")
+                    .parse()
+                    .map_err(|_| "invalid --declared-one-in")?,
+            }),
+            None => None,
+        };
         let mut path = |name: &str| {
             fields
                 .remove(name)
@@ -110,6 +136,7 @@ impl FollowOptions {
             blobs,
             scalars,
             live_only,
+            sample,
         };
         if !fields.is_empty() {
             return Err(format!("unknown arguments: {:?}", fields.keys()));
@@ -456,6 +483,7 @@ struct FollowState {
     trainer: Trainer,
     model: Model,
     panel: observed::Fold,
+    sampler: Option<Sampler>,
     table: observed::Table,
     joint: joint::Panel,
     processor: Processor,
@@ -523,28 +551,34 @@ impl FollowState {
         Ok(obs)
     }
 
-    // Use the same order interventions, execution evidence and settlement
-    // notices as training. Past observations update the panel and counts
-    // without issuing a prediction for a receipt the weights already saw.
-    fn orders(&mut self, t: &view::Transition, serving: bool) -> Result<(), String> {
-        let before = self.report.issued_to_file;
+    fn absorb_items(
+        &mut self,
+        items: Vec<Emitted>,
+        t: &view::Transition,
+        serving: bool,
+    ) -> Result<(), String> {
         let publish = |writer: &mut BufWriter<File>, report: &mut FollowReport, row: &Publication| {
             forecast::append(writer, row)?;
             report.issued_to_file += 1;
             report.predictions += u64::from(matches!(row, Publication::Issue(_)));
             Ok(())
         };
-        for item in self.panel.step(self.tracker.folded(), t)? {
+        for item in items {
             self.table.observe(&item);
             match item {
                 Emitted::Action(action, baseline) => {
-                    if !serving { continue; }
+                    if !serving {
+                        continue;
+                    }
                     if !self.scalars && self.exchanges.contains(&action.listing) {
                         continue;
                     }
                     let listing = Agreement::of(Scoped::of(&action.listing.0, &action.listing.1));
-                    if self.tracker.view().payout_fix(&listing).is_some() { continue; }
-                    let observation = self.observe(t.stamp, &action.origin, &listing, Some(action.book_seq))?;
+                    if self.tracker.view().payout_fix(&listing).is_some() {
+                        continue;
+                    }
+                    let observation =
+                        self.observe(t.stamp, &action.origin, &listing, Some(action.book_seq))?;
                     if baseline.bid.as_ref().map(value).transpose()? != observation.bid
                         || baseline.ask.as_ref().map(value).transpose()? != observation.ask
                     {
@@ -578,24 +612,72 @@ impl FollowState {
                             recent_flow_rate: self.tracker.history.recent_flow_rate(&listing),
                         },
                     );
-                    self.joint.register(joint::AtIssue {
-                        action: &action,
-                        observation: &observation,
-                        baseline: &baseline,
-                        table: &self.table,
-                        model: Some((&self.trainer, self.model.clone())),
-                        // The split heads alone do not identify intervening market frames.
-                        chain: self.tracker.market_chain,
-                        training: false,
-                        context: Some(order_ctx),
-                        ex_ante_tte_ns: self.tracker.history.ex_ante_tte_ns(&listing, t.stamp.wall_ns),
-                    }, |row| publish(&mut self.writer, &mut self.report, row))?;
+                    self.joint.register(
+                        joint::AtIssue {
+                            action: &action,
+                            observation: &observation,
+                            baseline: &baseline,
+                            table: &self.table,
+                            model: Some((&self.trainer, self.model.clone())),
+                            // The split heads alone do not identify intervening market frames.
+                            chain: self.tracker.market_chain,
+                            training: false,
+                            context: Some(order_ctx),
+                            ex_ante_tte_ns: self
+                                .tracker
+                                .history
+                                .ex_ante_tte_ns(&listing, t.stamp.wall_ns),
+                        },
+                        |row| publish(&mut self.writer, &mut self.report, row),
+                    )?;
                 }
                 Emitted::Label(label) => {
                     if !label.change {
-                        let examples = self.joint.observe(&label, |row| publish(&mut self.writer, &mut self.report, row))?;
+                        let examples = self.joint.observe(&label, |row| {
+                            publish(&mut self.writer, &mut self.report, row)
+                        })?;
                         if !examples.is_empty() {
                             return Err("training label in a frozen live prediction".into());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Use the same order interventions, execution evidence and settlement
+    // notices as training. Past observations update the panel and counts
+    // without issuing a prediction for a receipt the weights already saw.
+    fn orders(&mut self, t: &view::Transition, serving: bool) -> Result<(), String> {
+        let before = self.report.issued_to_file;
+        let stepped = self.panel.step(self.tracker.folded(), t)?;
+        self.absorb_items(stepped, t, serving)?;
+        if let Some(sampler) = &mut self.sampler {
+            if !serving {
+                sampler.observe_books(t);
+            } else {
+                let folded = self.tracker.folded();
+                let panel = &mut self.panel;
+                let draws = sampler
+                    .step(t, &mut |origin, listing| panel.labelable(folded, origin, listing))?;
+                for draw in draws {
+                    let issued = self.panel.request(
+                        self.tracker.folded(),
+                        t,
+                        &draw.origin,
+                        &draw.listing,
+                        &[draw.horizon],
+                        draw.one_in,
+                    );
+                    match issued {
+                        Ok(rows) => self.absorb_items(rows, t, serving)?,
+                        Err(reason) => {
+                            *self
+                                .report
+                                .support_errors
+                                .entry(format!("{}: {reason}", draw.origin))
+                                .or_default() += 1;
                         }
                     }
                 }
@@ -669,6 +751,19 @@ impl FollowState {
             && caught_up
             && self.report.model_invalidated_at.is_none();
         self.panel.routes_mut().observe(&applied.receipt, &applied.outcome)?;
+        if matches!(applied.receipt, Receipt::Began { .. } | Receipt::Stopped { .. }) {
+            let interrupted = self.panel.interrupt(cut);
+            if !interrupted.is_empty() {
+                let before = self.report.issued_to_file;
+                self.absorb_items(interrupted, t, false)?;
+                if self.report.issued_to_file != before {
+                    self.writer.flush().map_err(|e| e.to_string())?;
+                }
+            }
+            if let Some(sampler) = &mut self.sampler {
+                sampler.interrupt(cut);
+            }
+        }
         self.orders(t, serving)?;
         if !serving || !self.scalars {
             return Ok(cut);
@@ -924,8 +1019,35 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
             .blob_store(),
     };
     let bodies = desk::tape_bodies(blobs);
-    let mut panel = observed::Fold::new(options.horizons.clone(), observed::latency::Routes::default())?
-        .with_bodies(Arc::clone(&bodies));
+    let mut panel = match options.sample {
+        Some(_) => observed::Fold::on_request(
+            options.horizons.clone(),
+            observed::latency::Routes::default(),
+        )?,
+        None => observed::Fold::new(
+            options.horizons.clone(),
+            observed::latency::Routes::default(),
+        )?,
+    }
+    .fills_alone()
+    .with_bodies(Arc::clone(&bodies));
+    let sampler = match options.sample {
+        Some(sample) => {
+            let name = options
+                .tape
+                .file_name()
+                .ok_or("a tape path with no name")?
+                .as_encoded_bytes();
+            Some(Sampler::new(
+                Sha256::digest(name).into(),
+                &options.horizons,
+                sample.budget,
+                sample.windows,
+                sample.declared_one_in,
+            )?)
+        }
+        None => None,
+    };
     if let Some(prior) = &prior {
         panel.use_prior(Arc::clone(prior));
     }
@@ -970,6 +1092,7 @@ pub(super) fn run(options: FollowOptions) -> Result<(), String> {
         trainer,
         model,
         panel,
+        sampler,
         table: observed::Table::default(),
         joint: joint::Panel::default(),
         processor,

@@ -2,7 +2,7 @@
 pub(super) mod order_evidence;
 #[path = "tests/revisions.rs"]
 mod revisions;
-use super::{follow, replay, Options};
+use super::{follow, replay, Options, SampleOptions};
 use intake::{bus::Publisher, Fold as Intake};
 use view::encoding::Encoded as _;
 use serde_json::Value;
@@ -1002,6 +1002,12 @@ fn follow_options_and_bus_gap_resync_parity() -> Result<(), Box<dyn std::error::
             "false",
             "--live-only",
             "true",
+            "--budget",
+            "256",
+            "--windows",
+            "4",
+            "--declared-one-in",
+            "32",
         ]
         .map(String::from)
         .into_iter(),
@@ -1012,6 +1018,14 @@ fn follow_options_and_bus_gap_resync_parity() -> Result<(), Box<dyn std::error::
     assert_eq!(parsed.blobs, Some(PathBuf::from("blobs_dir")));
     assert!(!parsed.scalars);
     assert!(parsed.live_only);
+    assert_eq!(
+        parsed.sample,
+        Some(SampleOptions {
+            budget: 256,
+            windows: 4,
+            declared_one_in: 32,
+        })
+    );
     assert!(follow::FollowOptions::parse(
         ["--ring", "bus.ring", "--prior", "p"]
             .map(String::from)
@@ -1241,6 +1255,7 @@ fn follow_live_bus_matches_offline_serve() -> Result<(), Box<dyn std::error::Err
             blobs: None,
             scalars: true,
             live_only: false,
+            sample: None,
         })?;
     }
     let follow_bytes = fs::read(root.join("follow.reads"))?;
@@ -1256,6 +1271,31 @@ fn follow_live_bus_matches_offline_serve() -> Result<(), Box<dyn std::error::Err
         assert_eq!(follow_read["body"][name], serve_read["body"][name]);
     }
     assert_eq!(follow_read["chain"], serde_json::json!(expected_chain.unwrap()));
+    // Verify bounded live production mode (`Fold::on_request().fills_alone()` + `Sampler` +
+    // `--scalars false --live-only true`) runs cleanly without issuing per-book scalar churn.
+    follow::run(follow::FollowOptions {
+        ring: root.join("live.ring"),
+        tape: tape_dir.clone(),
+        reader: reader.clone(),
+        checkpoint: root.join("world.pack"),
+        reads: root.join("sampled.reads"),
+        report: root.join("sampled.json"),
+        device: "flex".into(),
+        prior: None,
+        until: Some(offset + 3),
+        horizons: vec![1_000_000_000],
+        readings: None,
+        blobs: None,
+        scalars: false,
+        live_only: true,
+        sample: Some(SampleOptions {
+            budget: 256,
+            windows: 4,
+            declared_one_in: 1,
+        }),
+    })?;
+    let sampled_report: Value = serde_json::from_slice(&fs::read(root.join("sampled.json"))?)?;
+    assert_eq!(sampled_report["steps"], offset + 4);
     fs::remove_dir_all(root)?;
     Ok(())
 }
