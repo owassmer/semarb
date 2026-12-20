@@ -226,6 +226,11 @@ pub struct QuoteTicket {
 }
 
 impl PricingSnapshot {
+    /// Keys of projected books whose entry changed since the previous snapshot.
+    pub fn changed_keys(&self) -> impl Iterator<Item = &Name> + '_ {
+        self.changed.keys()
+    }
+
     /// The tradable projection of `view` read cold: every slot observed at once and stepped
     /// once. A projection stepped drain by drain to the same cut prices exactly as this does.
     pub fn cold(view: &view::Folded, bankroll: Arc<BankrollState>, at: Stamp) -> Result<Self, String> {
@@ -566,6 +571,7 @@ pub struct Projector {
     solicited: BTreeMap<Name, Result<Arc<Resolution>, String>>,
     depth: view::liquidity::DepthIndex,
     pools: Vec<(String, String, Key, exact::num::Q, exact::num::Q)>,
+    prev_exposed: BTreeSet<Name>,
     roster: BTreeMap<Name, (exact::name::Agreement, Vec<Option<view::liquidity::OrderReach>>)>,
     by_origin: BTreeMap<String, BTreeSet<Name>>,
     retry: BTreeSet<Name>,
@@ -939,10 +945,10 @@ impl Projector {
                 }
             }
         }
-        let pools_moved = self.pools_moved(&bankroll);
+        let moved_origins = self.moved_pool_origins(&bankroll);
         let claims = self.claims(view, &mut resolver, &exposed, &resolve, &bankroll, &utc, &holders_by_origin);
         let solicitations = self.solicitations(view, &mut resolver, &acting, &resolve, &bankroll, &utc, &holders_by_origin);
-        let inventory = self.inventory(view, &dirty_slots, &exposed, pools_moved, &bankroll, &utc)?;
+        let inventory = self.inventory(view, &dirty_slots, &exposed, &moved_origins, &bankroll, &utc)?;
         self.cut = Some(view.cut_u64());
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
             eprintln!(
@@ -1030,13 +1036,40 @@ impl Projector {
         }
     }
 
-    /// Whether any pool's spendable cash moved since the last step: every reach reads it.
-    fn pools_moved(&mut self, bankroll: &BankrollState) -> bool {
-        let pools: Vec<_> = bankroll.pools.iter()
-            .map(|p| (p.origin.clone(), p.account.clone(), p.asset.clone(), p.available_cash.clone(), p.maintenance_floor.clone()))
+    /// Origins whose spendable pool state moved since the last step: only books at those origins
+    /// need reach recomputation instead of rescanning every unrelated venue's books.
+    fn moved_pool_origins(&mut self, bankroll: &BankrollState) -> BTreeSet<String> {
+        type PoolRow = (String, String, Key, exact::num::Q, exact::num::Q);
+        let pools: Vec<PoolRow> = bankroll
+            .pools
+            .iter()
+            .map(|p| {
+                (
+                    p.origin.clone(),
+                    p.account.clone(),
+                    p.asset.clone(),
+                    p.available_cash.clone(),
+                    p.maintenance_floor.clone(),
+                )
+            })
             .collect();
-        let moved = pools != self.pools;
-        self.pools = pools;
+        let mut moved = BTreeSet::new();
+        if pools != self.pools {
+            let mut old_by: BTreeMap<&str, Vec<&PoolRow>> = BTreeMap::new();
+            for row in &self.pools {
+                old_by.entry(row.0.as_str()).or_default().push(row);
+            }
+            let mut new_by: BTreeMap<&str, Vec<&PoolRow>> = BTreeMap::new();
+            for row in &pools {
+                new_by.entry(row.0.as_str()).or_default().push(row);
+            }
+            for origin in old_by.keys().chain(new_by.keys()) {
+                if old_by.get(origin) != new_by.get(origin) {
+                    moved.insert((*origin).to_owned());
+                }
+            }
+            self.pools = pools;
+        }
         moved
     }
 
@@ -1141,23 +1174,42 @@ impl Projector {
         Arc::new(out)
     }
 
-    /// The inventory at the step's cut: the reach of every projected book whose entry changed
-    /// (every one, where a pool's cash moved), folded into the depth index with the slots
-    /// published since the last step.
+    /// The inventory at the step's cut: the reach of every projected book whose entry changed,
+    /// whose held/working exposure flipped, or whose own origin's spendable pool cash moved,
+    /// folded into the depth index with the slots published since the last step.
     fn inventory(
         &mut self,
         view: &view::Folded,
         slots: &BTreeSet<usize>,
         exposed: &BTreeSet<Name>,
-        pools_moved: bool,
+        moved_origins: &BTreeSet<String>,
         bankroll: &BankrollState,
         utc: &UtcInstant,
     ) -> Result<ProjectedInventory, String> {
-        let names: Vec<Name> = if pools_moved {
-            self.books.keys().chain(self.roster.keys()).cloned().collect::<BTreeSet<_>>().into_iter().collect()
-        } else {
+        let names: Vec<Name> = if moved_origins.is_empty() && *exposed == self.prev_exposed {
             self.changed.keys().cloned().collect()
+        } else {
+            let mut set: BTreeSet<Name> = self.changed.keys().cloned().collect();
+            for name in exposed.symmetric_difference(&self.prev_exposed) {
+                set.insert(name.clone());
+            }
+            for origin in moved_origins {
+                if let Some(active) = self.by_origin.get(origin) {
+                    set.extend(active.iter().cloned());
+                }
+                let first = (origin.clone(), Key::default());
+                for name in self
+                    .roster
+                    .range(first..)
+                    .map(|(name, _)| name)
+                    .take_while(|name| name.0 == *origin)
+                {
+                    set.insert(name.clone());
+                }
+            }
+            set.into_iter().collect()
         };
+        self.prev_exposed = exposed.clone();
         let mut changes = Vec::new();
         for name in names {
             let reaches = match self.books.get(&name) {

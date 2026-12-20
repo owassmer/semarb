@@ -1145,68 +1145,62 @@ fn instant_u64_ns(instant: &exact::instant::UtcInstant) -> Option<u64> {
     }
 }
 
-fn build_semantic_ledger_snap(
+type SemanticByListing = std::collections::HashMap<Key, BTreeSet<String>>;
+type SemanticByAncestor = std::collections::HashMap<Vec<u8>, BTreeSet<(String, Key)>>;
+
+fn refresh_semantic_listing(
     view: &Folded,
-    snapshot: &PricingSnapshot,
-    wall_ns: u64,
-) -> Arc<SemanticLedgerSnap> {
-    let mut snap = SemanticLedgerSnap::default();
-    let mut active: BTreeSet<(&str, Key)> = BTreeSet::new();
-    for cell in view.market.cells() {
-        let has_depth = cell
-            .book
-            .as_ref()
-            .is_some_and(|b| !b.bids.is_empty() || !b.asks.is_empty());
-        if !has_depth {
-            continue;
-        }
-        let listing_key = view::scoped_key(cell.listing.id());
-        let name = (cell.origin.clone(), listing_key.clone());
-        if snapshot.listing(&name).is_some() {
-            active.insert((cell.origin.as_str(), listing_key));
-        }
+    resolver: &mut view::ListingResolver<'_>,
+    snap: &mut SemanticLedgerSnap,
+    by_listing: &mut SemanticByListing,
+    by_ancestor: &mut SemanticByAncestor,
+    origin: String,
+    listing_key: Key,
+) {
+    let ag = Agreement::of(Name::of(&listing_key.0, &listing_key.1));
+    let decl_key = view::declaration_key(b'L', ag.id());
+    if let Some(&d) = view.view.last_declared(&decl_key) {
+        snap.declared.insert(decl_key, d);
+    } else {
+        snap.declared.remove(&decl_key);
     }
-    for holding in &snapshot.bankroll.holdings {
-        active.insert((holding.origin.as_str(), holding.holding.listing.clone()));
-    }
-    for working in &snapshot.bankroll.working_orders {
-        active.insert((working.origin.as_str(), view::scoped_key(working.listing.id())));
-    }
-    for ((origin, _), rfq) in view.view.open_rfqs() {
-        active.insert((origin.as_str(), view::scoped_key(rfq.listing.id())));
-    }
-    let mut resolver = view.view.listing_resolver();
-    for (origin, listing_key) in active {
-        let ag = Agreement::of(Name::of(&listing_key.0, &listing_key.1));
-        let decl_key = view::declaration_key(b'L', ag.id());
-        if let Some(&d) = view.view.last_declared(&decl_key) {
-            snap.declared.insert(decl_key, d);
-        }
-        if let Some((_, lineage)) = resolver.listing_with_lineage(&ag) {
-            let mut anc_keys = Vec::new();
-            for anc in lineage.into_iter().skip(1) {
-                let anc_ag = Agreement::of(Name::of(&anc.0, &anc.1));
-                let ak = view::declaration_key(b'A', anc_ag.id());
-                if let Some(&ad) = view.view.last_declared(&ak) {
-                    snap.declared.insert(ak.clone(), ad);
-                    anc_keys.push(ak);
+    by_listing
+        .entry(listing_key.clone())
+        .or_default()
+        .insert(origin.clone());
+    let map_key = (origin, listing_key);
+    if let Some(old_ancs) = snap.ancestors.remove(&map_key) {
+        for ak in old_ancs {
+            if let Some(children) = by_ancestor.get_mut(&ak) {
+                children.remove(&map_key);
+                if children.is_empty() {
+                    by_ancestor.remove(&ak);
                 }
             }
-            if !anc_keys.is_empty() {
-                snap.ancestors.insert((origin.to_owned(), listing_key), anc_keys);
-            }
         }
     }
-    for (skey, lineage) in view.view.source_lineages() {
-        if let view::SourceResolution::Active { version, .. } = lineage.resolution() {
-            let bytes = version.digest.bytes();
-            let mut sha = [0u8; 32];
-            if bytes.len() == sha.len() {
-                sha.copy_from_slice(bytes);
-                snap.sources.insert(skey.clone(), sha);
+    if let Some((_, lineage)) = resolver.listing_with_lineage(&ag) {
+        let mut anc_keys = Vec::new();
+        for anc in lineage.into_iter().skip(1) {
+            let anc_ag = Agreement::of(Name::of(&anc.0, &anc.1));
+            let ak = view::declaration_key(b'A', anc_ag.id());
+            if let Some(&ad) = view.view.last_declared(&ak) {
+                snap.declared.insert(ak.clone(), ad);
+                by_ancestor
+                    .entry(ak.clone())
+                    .or_default()
+                    .insert(map_key.clone());
+                anc_keys.push(ak);
             }
         }
+        if !anc_keys.is_empty() {
+            snap.ancestors.insert(map_key, anc_keys);
+        }
     }
+}
+
+fn collect_future_structural(view: &Folded, wall_ns: u64) -> Vec<view::VenueTermRecord> {
+    let mut out = Vec::new();
     for term in view.view.all_structural_venue_terms() {
         if matches!(
             term.rule,
@@ -1218,10 +1212,77 @@ fn build_semantic_ledger_snap(
             .filter_map(instant_u64_ns)
             .any(|b| b > wall_ns)
         {
-            snap.future_structural.push(term.clone());
+            out.push(term.clone());
         }
     }
-    Arc::new(snap)
+    out
+}
+
+fn build_semantic_ledger_snap_indexed(
+    view: &Folded,
+    snapshot: &PricingSnapshot,
+    wall_ns: u64,
+) -> (Arc<SemanticLedgerSnap>, SemanticByListing, SemanticByAncestor) {
+    let mut snap = SemanticLedgerSnap::default();
+    let mut by_listing = SemanticByListing::new();
+    let mut by_ancestor = SemanticByAncestor::new();
+    let mut active: BTreeSet<(String, Key)> = BTreeSet::new();
+    for cell in view.market.cells() {
+        let has_depth = cell
+            .book
+            .as_ref()
+            .is_some_and(|b| !b.bids.is_empty() || !b.asks.is_empty());
+        if !has_depth {
+            continue;
+        }
+        let listing_key = view::scoped_key(cell.listing.id());
+        let name = (cell.origin.clone(), listing_key.clone());
+        if snapshot.listing(&name).is_some() {
+            active.insert(name);
+        }
+    }
+    for holding in &snapshot.bankroll.holdings {
+        active.insert((holding.origin.clone(), holding.holding.listing.clone()));
+    }
+    for working in &snapshot.bankroll.working_orders {
+        active.insert((working.origin.clone(), view::scoped_key(working.listing.id())));
+    }
+    for ((origin, _), rfq) in view.view.open_rfqs() {
+        active.insert((origin.clone(), view::scoped_key(rfq.listing.id())));
+    }
+    let mut resolver = view.view.listing_resolver();
+    for (origin, listing_key) in active {
+        refresh_semantic_listing(
+            view,
+            &mut resolver,
+            &mut snap,
+            &mut by_listing,
+            &mut by_ancestor,
+            origin,
+            listing_key,
+        );
+    }
+    for (skey, lineage) in view.view.source_lineages() {
+        if let view::SourceResolution::Active { version, .. } = lineage.resolution() {
+            let bytes = version.digest.bytes();
+            let mut sha = [0u8; 32];
+            if bytes.len() == sha.len() {
+                sha.copy_from_slice(bytes);
+                snap.sources.insert(skey.clone(), sha);
+            }
+        }
+    }
+    snap.future_structural = collect_future_structural(view, wall_ns);
+    (Arc::new(snap), by_listing, by_ancestor)
+}
+
+#[cfg(test)]
+fn build_semantic_ledger_snap(
+    view: &Folded,
+    snapshot: &PricingSnapshot,
+    wall_ns: u64,
+) -> Arc<SemanticLedgerSnap> {
+    build_semantic_ledger_snap_indexed(view, snapshot, wall_ns).0
 }
 
 fn next_term_boundary_from(
@@ -1440,6 +1501,8 @@ struct Folding {
     semantic_cut: u64,
     semantic_dirty_slots: BTreeSet<usize>,
     semantic_snap: Arc<SemanticLedgerSnap>,
+    semantic_by_listing: SemanticByListing,
+    semantic_by_ancestor: SemanticByAncestor,
     /// The market was reset since the last snapshot: the worker starts its caches afresh.
     reset: bool,
 }
@@ -1505,6 +1568,189 @@ impl Folding {
         self.projector.ready()
     }
 
+    /// Maintain [`Self::semantic_snap`] incrementally across ledger cuts in `O(|Δ|)` via
+    /// `view.menu_changes_since(self.semantic_cut)` + `snapshot.changed` instead of scanning all
+    /// market cells and resolving 200k+ lineages from scratch on every cut increment.
+    fn update_semantic_snap(
+        &mut self,
+        view: &Folded,
+        snapshot: &PricingSnapshot,
+        cut: u64,
+        wall_ns: u64,
+    ) {
+        let changes = if self.semantic_cut == 0 {
+            None
+        } else if self.semantic_cut == cut {
+            Some(None)
+        } else {
+            view.view.menu_changes_since(self.semantic_cut).map(Some)
+        };
+        let Some(changes) = changes else {
+            let (snap, by_listing, by_ancestor) =
+                build_semantic_ledger_snap_indexed(view, snapshot, wall_ns);
+            self.semantic_snap = snap;
+            self.semantic_by_listing = by_listing;
+            self.semantic_by_ancestor = by_ancestor;
+            self.semantic_cut = cut;
+            self.semantic_dirty_slots.clear();
+            return;
+        };
+
+        let mut to_refresh: BTreeSet<(String, Key)> = BTreeSet::new();
+        let dirty = std::mem::take(&mut self.semantic_dirty_slots);
+        let cells = view.market.cells();
+        for slot in dirty {
+            let Some(cell) = cells.get(slot) else { continue };
+            let has_depth = cell
+                .book
+                .as_ref()
+                .is_some_and(|b| !b.bids.is_empty() || !b.asks.is_empty());
+            if !has_depth {
+                continue;
+            }
+            let decl_key = view::declaration_key(b'L', cell.listing.id());
+            if !self.semantic_snap.declared.contains_key(&decl_key) {
+                let name = (cell.origin.clone(), view::scoped_key(cell.listing.id()));
+                if snapshot.listing(&name).is_some() {
+                    to_refresh.insert(name);
+                }
+            }
+        }
+        for name in snapshot.changed_keys() {
+            let ag = Agreement::of(Name::of(&name.1 .0, &name.1 .1));
+            let decl_key = view::declaration_key(b'L', ag.id());
+            if !self.semantic_snap.declared.contains_key(&decl_key) && snapshot.listing(name).is_some() {
+                to_refresh.insert(name.clone());
+            }
+        }
+        for holding in &snapshot.bankroll.holdings {
+            let name = (holding.origin.clone(), holding.holding.listing.clone());
+            let ag = Agreement::of(Name::of(&name.1 .0, &name.1 .1));
+            let decl_key = view::declaration_key(b'L', ag.id());
+            if !self.semantic_snap.declared.contains_key(&decl_key) {
+                to_refresh.insert(name);
+            }
+        }
+        for working in &snapshot.bankroll.working_orders {
+            let listing_key = view::scoped_key(working.listing.id());
+            let decl_key = view::declaration_key(b'L', working.listing.id());
+            if !self.semantic_snap.declared.contains_key(&decl_key) {
+                to_refresh.insert((working.origin.clone(), listing_key));
+            }
+        }
+        for ((origin, _), rfq) in view.view.open_rfqs() {
+            let listing_key = view::scoped_key(rfq.listing.id());
+            let decl_key = view::declaration_key(b'L', rfq.listing.id());
+            if !self.semantic_snap.declared.contains_key(&decl_key) {
+                to_refresh.insert((origin.clone(), listing_key));
+            }
+        }
+
+        let mut agreement_digests: Vec<Vec<u8>> = Vec::new();
+        let mut changed_sources: Vec<Key> = Vec::new();
+        if let Some(changes) = changes {
+            for key in &changes.listings {
+                if let Some(origins) = self.semantic_by_listing.get(key) {
+                    for origin in origins {
+                        to_refresh.insert((origin.clone(), key.clone()));
+                    }
+                }
+                for name in snapshot.index.names_for_listing(key) {
+                    if snapshot.listing(name).is_some() {
+                        to_refresh.insert(name.clone());
+                    }
+                }
+            }
+            for anc_key in &changes.agreements {
+                let anc_ag = Agreement::of(Name::of(&anc_key.0, &anc_key.1));
+                let ak = view::declaration_key(b'A', anc_ag.id());
+                if self.semantic_snap.declared.contains_key(&ak) {
+                    agreement_digests.push(ak.clone());
+                }
+                if let Some(children) = self.semantic_by_ancestor.get(&ak) {
+                    to_refresh.extend(children.iter().cloned());
+                }
+            }
+            changed_sources.extend(changes.sources.iter().cloned());
+        }
+
+        let next_future = if self.semantic_cut != cut
+            || self.semantic_snap.future_structural.iter().any(|t| {
+                t.effective_from
+                    .iter()
+                    .chain(&t.effective_until)
+                    .filter_map(instant_u64_ns)
+                    .any(|b| b <= wall_ns)
+            }) {
+            let candidate = collect_future_structural(view, wall_ns);
+            (candidate != self.semantic_snap.future_structural).then_some(candidate)
+        } else {
+            None
+        };
+
+        if !to_refresh.is_empty()
+            || !agreement_digests.is_empty()
+            || !changed_sources.is_empty()
+            || next_future.is_some()
+        {
+            let snap = Arc::make_mut(&mut self.semantic_snap);
+            if !to_refresh.is_empty() {
+                let mut resolver = view.view.listing_resolver();
+                for (origin, listing_key) in to_refresh {
+                    refresh_semantic_listing(
+                        view,
+                        &mut resolver,
+                        snap,
+                        &mut self.semantic_by_listing,
+                        &mut self.semantic_by_ancestor,
+                        origin,
+                        listing_key,
+                    );
+                }
+            }
+            for ak in agreement_digests {
+                if let Some(&ad) = view.view.last_declared(&ak) {
+                    snap.declared.insert(ak, ad);
+                } else {
+                    snap.declared.remove(&ak);
+                }
+            }
+            for skey in changed_sources {
+                let digest = view
+                    .view
+                    .source_lineages()
+                    .get(&skey)
+                    .and_then(|lineage| match lineage.resolution() {
+                        view::SourceResolution::Active { version, .. } => {
+                            let bytes = version.digest.bytes();
+                            let mut sha = [0u8; 32];
+                            if bytes.len() == sha.len() {
+                                sha.copy_from_slice(bytes);
+                                Some(sha)
+                            } else {
+                                None
+                            }
+                        }
+                        view::SourceResolution::Unacquired
+                        | view::SourceResolution::NormativeConflict { .. }
+                        | view::SourceResolution::Unavailable { .. } => None,
+                    });
+                match digest {
+                    Some(sha) => {
+                        snap.sources.insert(skey, sha);
+                    }
+                    None => {
+                        snap.sources.remove(&skey);
+                    }
+                }
+            }
+            if let Some(future) = next_future {
+                snap.future_structural = future;
+            }
+        }
+        self.semantic_cut = cut;
+    }
+
     /// Everything the pricing worker reads at the view's cut, for a market read at `issued`.
     /// `None` where no pool is funded: there is nothing to decide with.
     fn freeze(&mut self, view: &Folded, compiler: &mut Compiler, issued: view::Stamp, sleeves: &SleeveLedger) -> Result<Option<Fold>, String> {
@@ -1521,57 +1767,7 @@ impl Folding {
         let equity = account_equity(&view.view, &bankroll);
         let realized_cash = sleeves.realized_cash(&view.view);
         let snapshot = self.projector.advance(view, Arc::new(bankroll), Arc::clone(&self.current), issued)?;
-        if self.semantic_cut == 0 || self.semantic_cut != cut {
-            self.semantic_snap = build_semantic_ledger_snap(view, &snapshot, issued.wall_ns);
-            self.semantic_cut = cut;
-            self.semantic_dirty_slots.clear();
-        } else if !self.semantic_dirty_slots.is_empty() {
-            let dirty = std::mem::take(&mut self.semantic_dirty_slots);
-            let mut missing: Vec<(String, Key)> = Vec::new();
-            let cells = view.market.cells();
-            for slot in dirty {
-                let Some(cell) = cells.get(slot) else { continue };
-                let has_depth = cell
-                    .book
-                    .as_ref()
-                    .is_some_and(|b| !b.bids.is_empty() || !b.asks.is_empty());
-                if !has_depth {
-                    continue;
-                }
-                let decl_key = view::declaration_key(b'L', cell.listing.id());
-                if !self.semantic_snap.declared.contains_key(&decl_key) {
-                    let name = (cell.origin.clone(), view::scoped_key(cell.listing.id()));
-                    if snapshot.listing(&name).is_some() {
-                        missing.push(name);
-                    }
-                }
-            }
-            if !missing.is_empty() {
-                let snap = Arc::make_mut(&mut self.semantic_snap);
-                let mut resolver = view.view.listing_resolver();
-                for (origin, listing_key) in missing {
-                    let ag = Agreement::of(Name::of(&listing_key.0, &listing_key.1));
-                    let decl_key = view::declaration_key(b'L', ag.id());
-                    if let Some(&d) = view.view.last_declared(&decl_key) {
-                        snap.declared.insert(decl_key, d);
-                    }
-                    if let Some((_, lineage)) = resolver.listing_with_lineage(&ag) {
-                        let mut anc_keys = Vec::new();
-                        for anc in lineage.into_iter().skip(1) {
-                            let anc_ag = Agreement::of(Name::of(&anc.0, &anc.1));
-                            let ak = view::declaration_key(b'A', anc_ag.id());
-                            if let Some(&ad) = view.view.last_declared(&ak) {
-                                snap.declared.insert(ak.clone(), ad);
-                                anc_keys.push(ak);
-                            }
-                        }
-                        if !anc_keys.is_empty() {
-                            snap.ancestors.insert((origin, listing_key), anc_keys);
-                        }
-                    }
-                }
-            }
-        }
+        self.update_semantic_snap(view, &snapshot, cut, issued.wall_ns);
         let semantic = Arc::clone(&self.semantic_snap);
         Ok(Some(Fold { snapshot, semantic, custody, ledgers, equity, realized_cash, reset: std::mem::take(&mut self.reset) }))
     }
@@ -9378,5 +9574,160 @@ mod tests {
                 .into_iter()
                 .collect()
         );
+    }
+
+    #[test]
+    fn incremental_semantic_ledger_snap_matches_cold_across_declaration_parent_and_source_updates() {
+        use view::Event;
+        let mut folded = Folded::default();
+        let q = |n: u64, d: u64| {
+            Q::from_u64_ratio(
+                exact::num::Sign::Pos,
+                n,
+                exact::num::PosMag::from_u64(d).expect("positive denominator"),
+            )
+        };
+        let stamp = |cut: u64| view::Stamp {
+            wall_ns: 1_700_000_000_000_000_000 + cut * 1_000_000_000,
+            monotonic_ns: 1_000_000_000 + cut * 1_000_000_000,
+        };
+        let parent = Agreement::of(Name::of(b"kalshi event", b"EV-1"));
+        let listing = Agreement::of(Name::of(b"kalshi market", b"MK-1"));
+        let src = exact::name::Source::of(Name::of(b"source", b"RULE-1"));
+        let param_str = |k: &[u8], v: &[u8]| exact::schema::Param {
+            quantity: exact::name::Quantity::of(Name::of(b"parameter", k)),
+            value: exact::schema::ParamValue::Inline {
+                source: src.clone(),
+                text: exact::text::Text::from_bytes(v),
+            },
+        };
+        let parent_param = exact::schema::Param {
+            quantity: exact::name::Quantity::of(Name::of(b"parameter", b"parent")),
+            value: exact::schema::ParamValue::Agreement {
+                agreement: parent.clone(),
+            },
+        };
+        folded.apply(
+            1,
+            stamp(1),
+            &Event::AgreementTerms {
+                agreement: parent.clone(),
+                params: vec![param_str(b"title", b"v1")],
+            },
+        );
+        folded.apply(
+            2,
+            stamp(2),
+            &Event::ListingDeclared {
+                listing: listing.clone(),
+                constituting_source: src.clone(),
+                params: vec![parent_param.clone(), param_str(b"rules_primary", b"v1")],
+                legs: Vec::new(),
+            },
+        );
+        folded.apply(
+            3,
+            stamp(3),
+            &Event::SourceServed {
+                source: src.clone(),
+                digest: exact::schema::Digest::from_bytes(&[0x11; 32]).expect("32 bytes"),
+                version_tag: None,
+                published_at: None,
+                effective_at: None,
+                supersedes: None,
+                content_type: None,
+                body: None,
+                body_len: Some(10),
+                body_stored: true,
+            },
+        );
+        folded.apply(
+            4,
+            stamp(4),
+            &Event::BookSnapshot {
+                origin: "kalshi".into(),
+                stream_id: 1,
+                listing: listing.clone(),
+                extent: exact::schema::BookExtent::Full,
+                bids: vec![exact::schema::BookLevel {
+                    price: q(50, 100),
+                    qty: Q::from_u64(10),
+                }],
+                asks: Vec::new(),
+                sequence: Some(1),
+            },
+        );
+
+        let mut folding = Folding::default();
+        let snap1 = PricingSnapshot::of_market(&folded).expect("snap1");
+        folding.update_semantic_snap(&folded, &snap1, folded.cut_u64(), stamp(4).wall_ns);
+        let cold1 = build_semantic_ledger_snap(&folded, &snap1, stamp(4).wall_ns);
+        assert_eq!(folding.semantic_snap.declared, cold1.declared);
+        assert_eq!(folding.semantic_snap.ancestors, cold1.ancestors);
+        assert_eq!(folding.semantic_snap.sources, cold1.sources);
+        let ptr_before = Arc::clone(&folding.semantic_snap);
+
+        // Unrelated cut advance with zero declaration/source/term changes preserves Arc::ptr_eq!
+        folded.apply(
+            5,
+            stamp(5),
+            &Event::ClockReading {
+                authority: exact::name::Party::of(Name::of(b"clock", b"ntp")),
+                server_utc: view::terms::utc_from_wall_ns(stamp(5).wall_ns),
+                offset_ns: Some(0),
+                uncertainty_ns: Some(1_000),
+            },
+        );
+        let snap2 = PricingSnapshot::of_market(&folded).expect("snap2");
+        folding.update_semantic_snap(&folded, &snap2, folded.cut_u64(), stamp(5).wall_ns);
+        assert!(
+            Arc::ptr_eq(&ptr_before, &folding.semantic_snap),
+            "unchanged ledger cut must preserve SemanticLedgerSnap Arc without rebuilding"
+        );
+
+        // Mutate parent agreement, listing declaration, and source digest: incremental update
+        // must match cold rebuild bit-for-bit on all three maps.
+        folded.apply(
+            6,
+            stamp(6),
+            &Event::AgreementTerms {
+                agreement: parent,
+                params: vec![param_str(b"title", b"v2")],
+            },
+        );
+        folded.apply(
+            7,
+            stamp(7),
+            &Event::ListingDeclared {
+                listing: listing.clone(),
+                constituting_source: src.clone(),
+                params: vec![parent_param, param_str(b"rules_primary", b"v2")],
+                legs: Vec::new(),
+            },
+        );
+        folded.apply(
+            8,
+            stamp(8),
+            &Event::SourceServed {
+                source: src,
+                digest: exact::schema::Digest::from_bytes(&[0x22; 32]).expect("32 bytes"),
+                version_tag: None,
+                published_at: None,
+                effective_at: None,
+                supersedes: None,
+                content_type: None,
+                body: None,
+                body_len: Some(12),
+                body_stored: true,
+            },
+        );
+        let snap3 = PricingSnapshot::of_market(&folded).expect("snap3");
+        folding.update_semantic_snap(&folded, &snap3, folded.cut_u64(), stamp(8).wall_ns);
+        let cold3 = build_semantic_ledger_snap(&folded, &snap3, stamp(8).wall_ns);
+        assert_eq!(folding.semantic_snap.declared, cold3.declared);
+        assert_eq!(folding.semantic_snap.ancestors, cold3.ancestors);
+        assert_eq!(folding.semantic_snap.sources, cold3.sources);
+        assert_ne!(folding.semantic_snap.declared, cold1.declared);
+        assert_ne!(folding.semantic_snap.sources, cold1.sources);
     }
 }

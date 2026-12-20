@@ -177,7 +177,7 @@ impl BookIndex {
     }
 
     /// Every projected book matching `listing` (across all origins).
-    pub(in crate::outcome) fn names_for_listing<'a>(
+    pub fn names_for_listing<'a>(
         &'a self,
         listing: &Key,
     ) -> impl Iterator<Item = &'a Name> + 'a {
