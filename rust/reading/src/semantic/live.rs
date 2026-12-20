@@ -3118,6 +3118,12 @@ impl SystemOne {
         self.observed.diagnose_groups()
     }
 
+    /// True when `view`'s latest wall timestamp crosses an active declared term boundary.
+    pub(crate) fn term_clock_crosses(&self, view: &View) -> bool {
+        view.last_stamp()
+            .is_some_and(|stamp| self.term_clock.crosses(stamp.wall_ns))
+    }
+
     /// Fold every event of one transition, already applied to `view`, and restate each clause
     /// they touch once, at the end. A venue serves an hour's ladder and its determinations in
     /// one frame; restating every listing of it after each event costs the square of its size.

@@ -241,6 +241,21 @@ fn incident<'a>(
 }
 
 impl Delta {
+    /// Zero-copy view of this delta at the same revision with empty `changed_claims`, for
+    /// consumers invoking incremental passes on a non-semantic cut.
+    pub fn unchanged(&self) -> Self {
+        Self {
+            parent: Some(self.revision),
+            revision: self.revision,
+            changed_claims: BTreeSet::new(),
+            lowered_claims: self.lowered_claims,
+            relation: Arc::clone(&self.relation),
+            claims: Arc::clone(&self.claims),
+            factors: Arc::clone(&self.factors),
+            credal_factors: Arc::clone(&self.credal_factors),
+        }
+    }
+
     /// Every incident factor in the same order as a full valuation.
     pub fn factors(&self, key: &view::Key) -> impl Iterator<Item = &JointFactor> {
         incident(&self.factors, &self.relation.factors, key).chain(incident(

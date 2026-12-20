@@ -23,6 +23,7 @@
 pub(crate) mod claim_table;
 pub mod depends;
 pub mod determination;
+pub mod direct;
 pub mod egraph;
 pub mod execution;
 pub mod family;
@@ -40,5 +41,6 @@ pub mod model;
 pub mod publication;
 pub mod relation;
 pub mod root;
+pub mod semgen;
 pub mod shard;
 pub mod wire;
