@@ -505,6 +505,17 @@ fn same_claim(left: &super::ClaimEntry, right: &super::ClaimEntry) -> bool {
 
 impl MenuState {
     /// The first unprocessed monotonic book boundary and UTC lifecycle change.
+    /// Lightweight collection-size counts for `SEMARB_DESK_PROFILE` memory audits:
+    /// `(warm_scopes, world_grids, prior_domains, slot_names)`.
+    pub fn audit_counts(&self) -> (usize, Option<usize>, usize, usize) {
+        (
+            self.warm.scopes.len(),
+            self.worlds.grid_count(),
+            self.prior.len(),
+            self.names.len(),
+        )
+    }
+
     pub fn next_deadline(&self) -> (Option<u64>, Option<u64>) {
         self.directory.next_deadline()
     }

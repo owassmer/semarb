@@ -148,6 +148,13 @@ pub struct RewardIndex {
 }
 
 impl RewardIndex {
+    /// Lightweight collection-size counts for `SEMARB_DESK_PROFILE` memory audits:
+    /// `(scored_listings, anchor_pairs, order_owners)`.
+    pub fn audit_counts(&self) -> (usize, usize, usize) {
+        let scores: usize = self.scores.values().map(std::collections::HashMap::len).sum();
+        (scores, self.anchors.len(), self.owners.len())
+    }
+
     fn win_insert(&mut self, slot: usize, alt: usize) {
         self.winning.entry(slot).or_default().insert(alt);
         self.jobs_dirty = true;

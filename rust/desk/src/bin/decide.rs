@@ -828,6 +828,10 @@ struct IslandTracker {
 }
 
 impl IslandTracker {
+    fn cache_count(&self) -> usize {
+        self.caches.len()
+    }
+
     fn cache_for(&mut self, scope_key: &str) -> IslandSolverCache {
         let entry = self
             .caches
@@ -1149,6 +1153,10 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> ShardedMap<K, V> {
     fn insert(&mut self, key: K, value: V) {
         let idx = Self::shard_idx(&key);
         Arc::make_mut(&mut self.0[idx]).insert(key, value);
+    }
+
+    fn len(&self) -> usize {
+        self.0.iter().map(|shard| shard.len()).sum()
     }
 
     fn remove<Q>(&mut self, key: &Q) -> Option<V>
@@ -1971,6 +1979,45 @@ fn prepare_islands_at(
     }
 }
 
+fn log_mem_audit(stage: &str, cut: u64, counts: Value) {
+    // classified(wire_fact): Linux procfs `/proc/self/status` reports memory fields in KiB (1024 KiB = 1 MiB)
+    const KIB_PER_MIB: u64 = 1024;
+    let mut rss_anon_mib: Option<u64> = None;
+    let mut rss_shmem_mib: Option<u64> = None;
+    let mut vm_size_mib: Option<u64> = None;
+    if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
+        for line in text.lines() {
+            let Some((label, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let Some(tok) = rest.split_whitespace().next() else {
+                continue;
+            };
+            let Ok(kib) = tok.parse::<u64>() else {
+                continue;
+            };
+            let mib = kib / KIB_PER_MIB;
+            match label.trim() {
+                "RssAnon" => rss_anon_mib = Some(mib),
+                "RssShmem" => rss_shmem_mib = Some(mib),
+                "VmSize" => vm_size_mib = Some(mib),
+                _ => {}
+            }
+        }
+    }
+    eprintln!(
+        "mem_audit {}",
+        json!({
+            "stage": stage,
+            "cut": cut,
+            "rss_anon_mib": rss_anon_mib,
+            "rss_shmem_mib": rss_shmem_mib,
+            "vm_size_mib": vm_size_mib,
+            "counts": counts,
+        })
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_at_mode(
     fold: &Fold,
@@ -2029,6 +2076,17 @@ fn prepare_at_mode(
     let t_menu = Instant::now();
     let mut scoped = Scoped::from_snapshot(snapshot, compiler, lowered, chain, &bankroll, &anchors, issued, &mut state.menus)?;
     let t1 = Instant::now();
+    let profile_mem = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
+    if profile_mem {
+        let (warm_scopes, world_grids, prior_domains, slot_names) = state.menus.audit_counts();
+        log_mem_audit("after_menus", cut, json!({
+            "scoped_menus": scoped.menus.len(),
+            "warm_scopes": warm_scopes,
+            "world_grids": world_grids,
+            "prior_domains": prior_domains,
+            "slot_names": slot_names,
+        }));
+    }
     // `K`: the observation head over published fixing series (CF Benchmarks, etc.), the second
     // source of the desk's risk (`source_risk(1)`).
     let Forecast {
@@ -2042,6 +2100,14 @@ fn prepare_at_mode(
         lowered, &scoped, issued, kinds, snapshot, (cut, Some(custody)), state.menus.delta(), evidence.semantic_delta,
     )?;
     let t_observed = Instant::now();
+    if profile_mem {
+        log_mem_audit("after_forecast", cut, json!({
+            "forecast_segs": forecast_delta.segments().len(),
+            "forecast_replaced": forecast_delta.replacements.len(),
+            "conditional": conditional.len(),
+            "fixings": fixings.len(),
+        }));
+    }
     state.forecast_deadline = forecast_delta.next_deadline();
     for (reason, n) in obs_refused {
         *scoped.refusals.entry(reason).or_default() += n;
@@ -2160,6 +2226,14 @@ fn prepare_at_mode(
         *scoped.refusals.entry(reason).or_default() += n;
     }
     let fill_law_count = fill_laws.law_count();
+    if profile_mem {
+        let (fill_segs, fill_bands) = state.fills.audit_counts();
+        log_mem_audit("after_fills", cut, json!({
+            "fill_laws": fill_law_count,
+            "fill_segs": fill_segs,
+            "fill_bands": fill_bands,
+        }));
+    }
 
     // Latent reads and incentives are contemporaneous. Only the settlement
     // and fill prefix can be conditioned on a future observation.
@@ -2248,6 +2322,18 @@ fn prepare_at_mode(
     let programs = rewards.programs();
     let reward_kinds = rewards.kinds().len();
     let t1b = Instant::now();
+    if profile_mem {
+        let (reward_scores, reward_anchors, reward_owners) = state.rewards.audit_counts();
+        log_mem_audit("after_rewards", cut, json!({
+            "reward_laws": reward_law_count,
+            "reward_scores": reward_scores,
+            "reward_anchors": reward_anchors,
+            "reward_owners": reward_owners,
+            "sem_declared": fold.semantic.declared.len(),
+            "sem_ancestors": fold.semantic.ancestors.len(),
+            "lowered_claims": semantic_lowered_claims,
+        }));
+    }
     if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
         eprintln!(
             "decision {cut} menu {:?} pricing {:?} fills {fill_law_count} rewards {reward_law_count} observations {obs_law_count} latent {zstar_law_count}",
@@ -2500,6 +2586,12 @@ fn prepare_at_mode(
             }
             tracker.caches.retain(|scope, _| next_seen.contains_key(scope));
             tracker.seen_islands = next_seen;
+            if profile_mem {
+                log_mem_audit("after_islands", cut, json!({
+                    "works": works.len(),
+                    "island_caches": tracker.cache_count(),
+                }));
+            }
             Ok(Some(PreparedWork::Islands(works)))
         }
     }
@@ -4245,6 +4337,13 @@ impl SearchPool {
         Ok(())
     }
 
+    fn counts(&self) -> Option<(usize, usize)> {
+        match self.queue.0.lock() {
+            Ok(q) => Some((q.running.len(), q.pending.len())),
+            Err(_) => None,
+        }
+    }
+
     fn idle(&self) -> bool {
         match self.queue.0.lock() {
             Ok(q) => q.running.is_empty() && q.pending.is_empty(),
@@ -4341,6 +4440,7 @@ impl PricingJob {
         drop(fold);
         let decided = match prepared {
             Ok(PreparedWork::Islands(works)) => {
+                let work_count = works.len();
                 let mut res = Ok(false);
                 for work in works {
                     if let Err(err) = searches.enqueue(SearchTask {
@@ -4354,6 +4454,14 @@ impl PricingJob {
                         res = Err(err);
                         break;
                     }
+                }
+                if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+                    let counts = searches.counts();
+                    log_mem_audit("after_enqueue", cut, json!({
+                        "enqueued": work_count,
+                        "search_running": counts.map(|(r, _)| r),
+                        "search_pending": counts.map(|(_, p)| p),
+                    }));
                 }
                 res
             }
@@ -5343,7 +5451,16 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     // restore. Authority still comes exclusively from recorded decisions.
     let mut follower = Follower::attach(&ring, Replica::new(blobs.clone()))
         .map_err(|e| format!("ring: {e}"))?;
-    let reactor = reaction::Handle::start(&tape, &ring, follower.writer())?;
+    let decisions_lane = Submitter::decisions(&tape);
+    let initial = policy_cursor(&decisions_lane, "")?;
+    let latest_issued = latest_issuance(&decisions_lane)?;
+    let owner = initial.owner.clone();
+    let began_seq = if owner.run == follower.writer() {
+        owner.epoch
+    } else {
+        0
+    };
+    let reactor = reaction::Handle::start(&tape, &ring, follower.writer(), began_seq)?;
     let mut snapshot = reactor.snapshot(&ring)?;
     // The fold thread's half of the economy. The pricing worker owns the other half.
     let mut folding = Folding::default();
@@ -5369,10 +5486,6 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         tally.checkpoint.as_ref().map(|c| &c.seed),
     )?;
     let mut attachment = attachment::Attachment::open(&tape, tally.meaning.catalog_epoch()?)?;
-    let decisions_lane = Submitter::decisions(&tape);
-    let initial = policy_cursor(&decisions_lane, "")?;
-    let latest_issued = latest_issuance(&decisions_lane)?;
-    let owner = initial.owner.clone();
     let mut zstar_tailer = forecasts.map(|reader| reader.attach(&tape, &initial)).transpose()?;
     // decide's own state comes from its last decision's root, or from nothing and the seed prior.
     // The planes come from their stores at the newest frontier either way: nothing recorded is
@@ -5395,6 +5508,13 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         Some(feed) => format!(" market {}/{}", feed.source.run(), feed.source.position()),
         None => String::new(),
     });
+    if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+        log_mem_audit("attached", tally.cut, json!({
+            "market_cells": follower.folded().market.cells().len(),
+            "market_ticks": follower.folded().market.stream_ticks().len(),
+            "began_seq": began_seq,
+        }));
+    }
     let mut empirical: Option<empirical::Handle> = None;
     let mut live_cells: Option<intake::markets::LiveCellsReader> = None;
     let mut chain = follower.chain().ok_or("a landed follower without its chain")?;
@@ -5656,6 +5776,12 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 }
                 live_cells = Some(reader);
                 tally.reread_market = true;
+                if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+                    log_mem_audit("empirical_started", tally.cut, json!({
+                        "market_cells": follower.folded().market.cells().len(),
+                        "market_ticks": follower.folded().market.stream_ticks().len(),
+                    }));
+                }
                 empirical.insert(handle)
             }
         };
@@ -5834,6 +5960,21 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             };
             match frozen {
                 Ok(Some((fold, boundary))) => {
+                    if profile {
+                        let (proj_books, proj_ticks, proj_claims, proj_roster) =
+                            folding.projector.audit_counts();
+                        let counts = search_pool.counts();
+                        log_mem_audit("after_freeze", cut, json!({
+                            "proj_books": proj_books,
+                            "proj_ticks": proj_ticks,
+                            "proj_claims": proj_claims,
+                            "proj_roster": proj_roster,
+                            "sem_declared": fold.semantic.declared.len(),
+                            "sem_ancestors": fold.semantic.ancestors.len(),
+                            "search_running": counts.map(|(r, _)| r),
+                            "search_pending": counts.map(|(_, p)| p),
+                        }));
+                    }
                     let sealed = boundary.into_sealed(
                         &fold.snapshot,
                         fold.reset,

@@ -163,7 +163,12 @@ pub(super) struct Handle {
 }
 
 impl Handle {
-    pub(super) fn start(tape: &Path, ring: &Path, writer: u64) -> Result<Self, String> {
+    pub(super) fn start(
+        tape: &Path,
+        ring: &Path,
+        writer: u64,
+        began_seq: u64,
+    ) -> Result<Self, String> {
         let cells = CellsReader::open(&ring.with_extension("cells")).map_err(|e| e.to_string())?;
         let feed =
             ChangesReader::open(&ring.with_extension("changes")).map_err(|e| e.to_string())?;
@@ -171,7 +176,7 @@ impl Handle {
             return Err("ledger, feed and cell writers disagree".into());
         }
         let current = Arc::new(AtomicU64::new(0));
-        let (tracker, audit) = wire::Tracker::start(feed.run(), tape)?;
+        let (tracker, audit) = wire::Tracker::start(feed.run(), began_seq, tape)?;
         Ok(Self {
             scope: String::new(),
             staged: 0,

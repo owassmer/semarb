@@ -654,6 +654,15 @@ pub struct FillIndex {
     bands: BTreeMap<BandInputs, (Q, Q, Q)>,
 }
 
+impl FillIndex {
+    /// Lightweight collection-size counts for `SEMARB_DESK_PROFILE` memory audits:
+    /// `(cached_segments, band_entries)`.
+    pub fn audit_counts(&self) -> (usize, usize) {
+        let segs: usize = self.segments.values().map(std::collections::HashMap::len).sum();
+        (segs, self.bands.len())
+    }
+}
+
 /// Every fill law of the scope's menus, from what `reads` states of the market at one cut. The
 /// live fold and a cut's owned [`FillEvidence`] read through the same function, so the worker
 /// prices exactly what the fold would. `now` replaces each menu's instant for a cold IOC's age,

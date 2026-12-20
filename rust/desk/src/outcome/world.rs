@@ -361,6 +361,13 @@ impl WorldCache {
         Ok(domain)
     }
 
+    pub fn grid_count(&self) -> Option<usize> {
+        match self.grids.read() {
+            Ok(grids) => Some(grids.len()),
+            Err(_) => None,
+        }
+    }
+
     // Called after all builders join, while the current cut owns its grids.
     pub(super) fn retain_live(&mut self) -> Result<(), String> {
         self.grids.get_mut().map_err(|_| "world cache poisoned")?

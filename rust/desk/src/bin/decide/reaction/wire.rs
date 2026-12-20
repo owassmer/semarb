@@ -220,7 +220,11 @@ impl Tracker {
         Self(channel().0)
     }
 
-    pub(super) fn start(run: u64, tape: &Path) -> Result<(Self, JoinHandle<()>), String> {
+    pub(super) fn start(
+        run: u64,
+        began_seq: u64,
+        tape: &Path,
+    ) -> Result<(Self, JoinHandle<()>), String> {
         let (tx, rx) = channel();
         let path = tape.to_owned();
         let thread = thread::Builder::new()
@@ -248,14 +252,16 @@ impl Tracker {
                                 state.legs.insert(id, leg);
                             }
                             if !state.legs.is_empty() {
-                                if let Err(reason) = read(&mut reader, &path, &mut state) {
+                                if let Err(reason) = read(&mut reader, &path, began_seq, &mut state)
+                                {
                                     eprintln!("order transport evidence: {reason}");
                                 }
                             }
                         }
                         Event::Stop => {
                             if !state.legs.is_empty() {
-                                if let Err(reason) = read(&mut reader, &path, &mut state) {
+                                if let Err(reason) = read(&mut reader, &path, began_seq, &mut state)
+                                {
                                     eprintln!("order transport evidence: {reason}");
                                 }
                             }
@@ -323,12 +329,14 @@ impl Tracker {
 fn read(
     reader: &mut Option<TapeReader>,
     path: &Path,
+    began_seq: u64,
     state: &mut Conversion,
 ) -> Result<(), String> {
     let reader = match reader {
         Some(reader) => reader,
         None => reader.insert(
-            TapeReader::open_at_custody(path, tape::record::Seq(0)).map_err(|e| e.to_string())?,
+            TapeReader::open_at_custody(path, tape::record::Seq(began_seq))
+                .map_err(|e| e.to_string())?,
         ),
     };
     while let Some(env) = reader.read_next().map_err(|e| e.to_string())? {
@@ -414,19 +422,19 @@ mod tests {
                 response_monotonic_ns: None,
             });
         }
-        read(&mut reader, &path, &mut state).unwrap();
+        read(&mut reader, &path, 0, &mut state).unwrap();
         assert_eq!(state.summary()["conversion"], "0/3");
         let mut wrong = receipts[0].clone();
         wrong.intent_seq = receipts[1].intent_seq;
         let env = writer.append_durable(wrong.into_frame().unwrap()).unwrap();
-        assert!(read(&mut reader, &path, &mut state).is_err());
+        assert!(read(&mut reader, &path, 0, &mut state).is_err());
         assert_eq!(state.summary()["transport_legs"], 0);
         assert!(env.seq.0 > receipts[1].intent_seq);
         for (i, receipt) in receipts.into_iter().enumerate() {
             writer
                 .append_durable(receipt.into_frame().unwrap())
                 .unwrap();
-            read(&mut reader, &path, &mut state).unwrap();
+            read(&mut reader, &path, 0, &mut state).unwrap();
             assert_eq!(
                 state.summary()["all_legs_flushed_in_time"],
                 usize::from(i >= 1)
@@ -561,7 +569,117 @@ mod tests {
             },
         );
         let mut reader = None;
-        read(&mut reader, &path, &mut state).unwrap();
+        read(&mut reader, &path, 0, &mut state).unwrap();
+        assert_eq!(state.summary()["conversion"], "1/1");
+        assert_eq!(state.summary()["intent_legs"], 1);
+        assert_eq!(state.summary()["transport_legs"], 1);
+        drop(reader);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn order_transport_seeks_directly_to_began_seq_skipping_prior_runs_custody_files() {
+        let path = std::env::temp_dir().join(format!(
+            "wire-seek-began-{}-{}",
+            std::process::id(),
+            tape::clock::now().monotonic_ns
+        ));
+        // Run 1 seals custody_00000000.zst with an earlier run's Began + intent.
+        {
+            let writer = TapeWriter::open(&path, TapeConfig::unbounded()).unwrap();
+            writer.activate_custody_lane().unwrap();
+            writer
+                .append_durable(Record::Began {
+                    run_id: 1,
+                    monotonic_clock: "test".into(),
+                    binary_sha256: [0; 32],
+                })
+                .unwrap();
+            writer
+                .append_durable(Record::OrderIntent {
+                    client_order_id: "ord-run1".into(),
+                    origin: "kalshi".into(),
+                    account: "acct".into(),
+                    asset: "USD".into(),
+                    worst_debit: "1".into(),
+                    worst_loss: "1".into(),
+                    deadline_monotonic_ns: 100,
+                    payload: vec![],
+                })
+                .unwrap();
+            writer.close("end run 1").unwrap();
+        }
+        // Run 2 starts in a fresh sealed custody segment (`custody_00000001.zst`).
+        let began2_seq = {
+            let writer = TapeWriter::open(&path, TapeConfig::unbounded()).unwrap();
+            writer.activate_custody_lane().unwrap();
+            let began2 = writer
+                .append_durable(Record::Began {
+                    run_id: 2,
+                    monotonic_clock: "test".into(),
+                    binary_sha256: [0; 32],
+                })
+                .unwrap();
+            let intent2 = writer
+                .append_durable(Record::OrderIntent {
+                    client_order_id: "ord-run2".into(),
+                    origin: "kalshi".into(),
+                    account: "acct".into(),
+                    asset: "USD".into(),
+                    worst_debit: "1".into(),
+                    worst_loss: "1".into(),
+                    deadline_monotonic_ns: 100,
+                    payload: vec![],
+                })
+                .unwrap();
+            let receipt2 = transport::Receipt {
+                schema: 1,
+                intent_seq: intent2.seq.0,
+                run_id: 2,
+                origin: "kalshi".into(),
+                account: "acct".into(),
+                client_order_id: "ord-run2".into(),
+                transmission: None,
+                write_start_monotonic_ns: 40,
+                write_end_monotonic_ns: 80,
+                write_outcome: WriteOutcome::Flushed,
+                response_monotonic_ns: None,
+            };
+            writer
+                .append_durable(receipt2.into_frame().unwrap())
+                .unwrap();
+            writer.close("end run 2").unwrap();
+            began2.seq.0
+        };
+        assert!(began2_seq > 0, "run 2 Began must follow run 1 records");
+        // Physically remove Run 1's sealed custody segment so any O(N) seq-0 scan fails loudly.
+        let run1_custody = path.join("custody_00000000.zst");
+        assert!(run1_custody.exists(), "expected custody_00000000.zst from run 1");
+        std::fs::remove_file(&run1_custody).unwrap();
+
+        let mut state = Conversion {
+            run: 2,
+            ..Conversion::default()
+        };
+        state.opportunities.insert(
+            ([3; 32], 0),
+            Opportunity {
+                future: false,
+                ids: vec!["ord-run2".into()],
+            },
+        );
+        state.legs.insert(
+            "ord-run2".into(),
+            Leg {
+                origin: "kalshi".into(),
+                deadline: 100,
+                trigger: Some((20, 30)),
+                crossing_ns: 10,
+                ..Leg::default()
+            },
+        );
+        let mut reader = None;
+        read(&mut reader, &path, began2_seq, &mut state).unwrap();
         assert_eq!(state.summary()["conversion"], "1/1");
         assert_eq!(state.summary()["intent_legs"], 1);
         assert_eq!(state.summary()["transport_legs"], 1);

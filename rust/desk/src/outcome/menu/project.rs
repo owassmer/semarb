@@ -592,6 +592,17 @@ pub struct Projector {
 }
 
 impl Projector {
+    /// Lightweight collection-size counts for `SEMARB_DESK_PROFILE` memory audits:
+    /// `(books, ticks, claims, roster)`.
+    pub fn audit_counts(&self) -> (usize, usize, usize, usize) {
+        (
+            self.books.len(),
+            self.ticks.len(),
+            self.claims.len(),
+            self.roster.len(),
+        )
+    }
+
     /// Take the market slots one drain published and the series whose clock it moved. Taken on
     /// every drain, whether or not the worker is busy, so no step loses a change.
     pub fn observe(&mut self, slots: &BTreeSet<usize>, clocks: &view::market::MarketClocks) {
