@@ -1220,16 +1220,6 @@ impl Observed {
         TickWatch { known, waits, lagging, endpoints, constructions, mentioned }
     }
 
-    /// Whether `claim`'s group is one of its issuer's ambiguous groups: one whose window is read
-    /// from the windows its issuer's other groups identify, and moves when one of those does.
-    pub(super) fn ambiguous_listing(&self, claim: ClaimId) -> bool {
-        let Some(stated) = self.listings.get(&claim) else { return false };
-        let key = stated.group_key();
-        self.groups.get(key).is_some_and(|group| {
-            self.ambiguous.get(&group.pool).is_some_and(|keys| keys.contains(key))
-        })
-    }
-
     fn register_document(&mut self, doc: &Arc<super::native::DocumentProposals>) {
         let id = doc.digest;
         if self.doc_refs.contains_key(&id) {

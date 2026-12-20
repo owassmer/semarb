@@ -20,8 +20,8 @@ use crate::semantic::egraph::{
     Allowed, ClaimKey, ClauseId, CoordSpan, CredalAlternative, JointFactor, LoweredClaim,
     LoweredJointRelation, LoweredReading, LoweredWall, NormativeOutcome, Unlowered, WallAuthority,
 };
-use crate::semantic::graph::ByteSpan;
 use crate::semantic::depends::Depends;
+use crate::semantic::graph::ByteSpan;
 use crate::semantic::live::{DecisionCensus, SystemOne};
 use crate::semantic::observed::{ReadFixing, TickWatch};
 
@@ -69,7 +69,7 @@ encoded_record!(LoweredClaim {
     observation_term,
     depends,
 });
-encoded_record!(Depends { family, pool, construction, ancestors, sources, tick_zero, ambiguous });
+encoded_record!(Depends { ancestors, sources });
 encoded_record!(JointFactor { declared_by, claims, observation, allowed, authorities });
 encoded_record!(LoweredWall { clause, edge, coords, predicate, authority });
 encoded_choice!(Unlowered {

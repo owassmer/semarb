@@ -65,14 +65,8 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
     ("capture", "tape"),
     ("capture", "view"),
     ("capture", "wire"),
-    ("catalog", "exact"),
-    ("catalog", "intake"),
-    ("catalog", "reading"),
-    ("catalog", "tape"),
-    ("catalog", "view"),
     ("codec", "exact"),
     ("codec", "view"),
-    ("desk", "catalog"),
     ("desk", "exact"),
     ("desk", "intake"),
     ("desk", "latent"),
@@ -90,6 +84,14 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
     ("proposer", "exact"),
     ("reading", "exact"),
     ("reading", "view"),
+    ("runtime", "capture"),
+    ("runtime", "codec"),
+    ("runtime", "desk"),
+    ("runtime", "intake"),
+    ("runtime", "reading"),
+    ("runtime", "tape"),
+    ("runtime", "view"),
+    ("runtime", "wire"),
     ("view", "exact"),
 ];
 
@@ -790,7 +792,7 @@ const FORBIDDEN_NETWORK_CRATES: &[&str] = &[
 /// Workspace crates that must remain strictly network/socket-free (only `wire` and `capture`
 /// may touch sockets/TLS/HTTP).
 const NON_NETWORK_CRATES: &[&str] = &[
-    "exact", "proposer", "view", "catalog", "desk", "latent", "reading", "codec", "intake", "tape",
+    "exact", "proposer", "view", "desk", "latent", "reading", "codec", "intake", "tape",
 ];
 
 /// Hold a workspace's packages to `ALLOWED_WORKSPACE_EDGES`: every normal or build dependency of
@@ -1023,6 +1025,7 @@ fn build_release_binaries(
         "executables": executables,
         "capture_sha256": sha256_file(&release_dir.join("capture"))?,
         "desk_sha256": sha256_file(&release_dir.join("desk"))?,
+        "semarb_sha256": sha256_file(&release_dir.join("semarb"))?,
         "supervisor_sha256": sha256_file(&paths.repo_root.join("deploy/start_capture.py"))?,
     }))
 }

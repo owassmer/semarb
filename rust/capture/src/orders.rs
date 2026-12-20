@@ -2401,18 +2401,17 @@ fn check_order_account<'a>(
     Ok(())
 }
 
-/// Direct-byte custody admission equivalent to [`admit_with_overlay_and_cell`] for live
+/// Direct-byte custody admission equivalent to [`admit_with_overlay`] for live
 /// [`PreparedSubmission`] requests, avoiding intermediate `serde_json::Value` trees and redundant
 /// wire-body re-decoding while enforcing identical conservation, funding, shard, lifecycle,
 /// displayed-liquidity, and destination invariants.
-fn admit_prepared_with_overlay_and_cell(
+fn admit_prepared_with_overlay(
     folded: &view::Folded,
     overlay: &[PendingIntent],
     prep: &PreparedSubmission,
     local: &Local,
-    cell: Option<(u32, &tape::shm::cells::CellRead)>,
 ) -> Result<Admitted, Refusal> {
-    check_admission(folded, overlay, prep, local, cell, None)
+    check_admission(folded, overlay, prep, local, None)
 }
 
 fn check_admission(
@@ -2420,7 +2419,6 @@ fn check_admission(
     overlay: &[PendingIntent],
     prep: &PreparedSubmission,
     local: &Local,
-    cell: Option<(u32, &tape::shm::cells::CellRead)>,
     binding: Option<&mut Option<intake::liquidity::PreparedBook>>,
 ) -> Result<Admitted, Refusal> {
     let view = &folded.view;
@@ -2591,13 +2589,6 @@ fn check_admission(
             *book = Some(intake::liquidity::PreparedBook::bind(folded, origin, wire, &now_utc)
                 .map_err(|why| Refusal::recorded(account, why))?);
             (None, None)
-        } else if let Some((slot, cell_read)) = cell {
-            match intake::liquidity::admit_wire_liquidity_from_cell_decoded(
-                folded, origin, wire, &now_utc, slot, cell_read, &extra_liq,
-            ) {
-                Ok((admission, witness)) => (Some(admission), witness),
-                Err(reason) => return Err(Refusal::recorded(account, &reason)),
-            }
         } else {
             match intake::liquidity::admit_wire_liquidity_with_overlay_decoded(
                 folded, origin, wire, &now_utc, &extra_liq,
@@ -2903,19 +2894,6 @@ pub fn admit_with_overlay(
     req: &Value,
     local: &Local,
 ) -> Result<Admitted, Refusal> {
-    admit_with_overlay_and_cell(folded, overlay, req, local, None)
-}
-
-/// Like [`admit_with_overlay`], optionally verifying taking-order displayed liquidity directly
-/// against a Plane 2 shared-memory book cell `(slot, CellRead)` when `folded` is a Plane 1 Custody
-/// fold (`folded.market.is_apart()`). Passive `post_only` orders and cancels require no cell.
-pub fn admit_with_overlay_and_cell(
-    folded: &view::Folded,
-    overlay: &[PendingIntent],
-    req: &Value,
-    local: &Local,
-    cell: Option<(u32, &tape::shm::cells::CellRead)>,
-) -> Result<Admitted, Refusal> {
     let view = &folded.view;
     let active_overlay = || overlay.iter().filter(|intent| intent.seq >= view.cut_u64());
     let Some(client_order_id) = req["client_order_id"].as_str().filter(|s| !s.is_empty()) else {
@@ -3141,33 +3119,16 @@ pub fn admit_with_overlay_and_cell(
                     ))
                 })
                 .collect();
-        if let Some((slot, cell_read)) = cell {
-            match intake::liquidity::admit_wire_liquidity_from_cell(
-                folded,
-                origin,
-                body,
-                &now_utc,
-                slot,
-                cell_read,
-                &extra_liq,
-            ) {
-                Ok((admission, witness)) => (Some(admission), witness),
-                Err(reason) => {
-                    return Err(Refusal::recorded(account, &reason));
-                }
-            }
-        } else {
-            match intake::liquidity::admit_wire_liquidity_with_overlay(
-                folded,
-                origin,
-                body,
-                &now_utc,
-                &extra_liq,
-            ) {
-                Ok(admission) => (Some(admission), None),
-                Err(reason) => {
-                    return Err(Refusal::recorded(account, &reason));
-                }
+        match intake::liquidity::admit_wire_liquidity_with_overlay(
+            folded,
+            origin,
+            body,
+            &now_utc,
+            &extra_liq,
+        ) {
+            Ok(admission) => (Some(admission), None),
+            Err(reason) => {
+                return Err(Refusal::recorded(account, &reason));
             }
         }
     };
@@ -3459,12 +3420,11 @@ fn handle_order(
                     if request.decision.is_some() {
                         prep.authorized = Some(Arc::clone(&request));
                     }
-                    let admitted = admit_prepared_with_overlay_and_cell(
+                    let admitted = admit_prepared_with_overlay(
                         folded,
                         overlay,
                         &prep,
                         &local,
-                        None,
                     )?;
                     if prior.is_some_and(|old| {
                         old.account != admitted.account
@@ -3481,12 +3441,11 @@ fn handle_order(
                 }
                 #[cfg(test)]
                 Asked::Wire(wire) => {
-                    let admitted = admit_with_overlay_and_cell(
+                    let admitted = admit_with_overlay(
                         folded,
                         overlay,
                         &wire,
                         &local,
-                        None,
                     )?;
                     Ok((HandledSubmission::Wire(wire), admitted))
                 }

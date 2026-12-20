@@ -1,0 +1,29 @@
+# Thin ONE-View top-level wiring crate (`semarb`): composes `capture`, `DirectSystemOne`,
+# `desk::Engine`, and in-process `BranchReactor` / `GuardBook` over ONE canonical `view::Folded`
+# while preserving 100% of `GRAPH_CONTROLS` crate-isolation boundaries (`capture` never links
+# `desk`/`reading`/`proposer`/`latent`; `desk` never links `capture`/`wire`; `exact` depends on
+# nothing). Contains zero solvency, capital, payoff, or pricing math.
+[package]
+name = "runtime"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "semarb"
+path = "src/main.rs"
+
+[dependencies]
+capture = { path = "../capture" }
+codec = { path = "../codec" }
+desk = { path = "../desk" }
+intake = { path = "../intake" }
+mimalloc = "0.1.52"
+reading = { path = "../reading", default-features = false }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tape = { path = "../tape" }
+view = { path = "../view" }
+wire = { path = "../wire" }
+
+[lints]
+workspace = true

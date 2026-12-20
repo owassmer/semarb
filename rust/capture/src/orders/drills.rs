@@ -2623,7 +2623,6 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
         let out = fold.take(&env);
         assert!(out.decode_error.is_none(), "{:?}", out.decode_error);
     }
-    let cell = None;
     let folded = fold.folded();
     let cut = folded.view.cut_u64();
     let now = tape::clock::now();
@@ -2716,12 +2715,12 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
 
     // 1. Order 1 crosses 100 of 120 displayed ask depth at 0.50 ($52.00 worst debit).
     let req1 = make_req("ord-1", "100.00", "0.5000", "52.00");
-    let adm1 = super::admit_with_overlay_and_cell(folded, &overlay, &req1, &local, cell).expect("ord-1 admitted");
+    let adm1 = super::admit_with_overlay(folded, &overlay, &req1, &local).expect("ord-1 admitted");
     assert_eq!(adm1.cut, cut);
     commit_admitted(&writer, &mut overlay, &req1, adm1);
 
     // Duplicate ID against pending overlay is refused without waiting on the fold.
-    let Err(dup) = super::admit_with_overlay_and_cell(folded, &overlay, &req1, &local, cell) else {
+    let Err(dup) = super::admit_with_overlay(folded, &overlay, &req1, &local) else {
         panic!("duplicate must be refused");
     };
     assert_eq!(dup.reason, "duplicate_client_order_id");
@@ -2729,20 +2728,20 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
     // 2. Trying to cross 30 contracts at 0.50 (only 20 remain) fails liquidity even though $16
     //    fits inside the $48 remaining cash.
     let req_depth = make_req("ord-depth", "30.00", "0.5000", "16.00");
-    let Err(depth_err) = super::admit_with_overlay_and_cell(folded, &overlay, &req_depth, &local, cell) else {
+    let Err(depth_err) = super::admit_with_overlay(folded, &overlay, &req_depth, &local) else {
         panic!("depth exceeded");
     };
     assert_eq!(depth_err.reason, "liquidity_capacity_exceeded");
 
     // 3. Order 2 crosses the remaining 20 contracts at 0.50 ($11.00 debit; total $63 <= $100).
     let req2 = make_req("ord-2", "20.00", "0.5000", "11.00");
-    let adm2 = super::admit_with_overlay_and_cell(folded, &overlay, &req2, &local, cell).expect("ord-2 admitted");
+    let adm2 = super::admit_with_overlay(folded, &overlay, &req2, &local).expect("ord-2 admitted");
     assert_eq!(adm2.cut, cut);
     commit_admitted(&writer, &mut overlay, &req2, adm2);
 
     // 4. Passive bid at 0.48 ($40.00 debit; total $103 > $100) fails pool buying power.
     let req_over = make_req("ord-over", "80.00", "0.4800", "40.00");
-    let Err(cash_err) = super::admit_with_overlay_and_cell(folded, &overlay, &req_over, &local, cell) else {
+    let Err(cash_err) = super::admit_with_overlay(folded, &overlay, &req_over, &local) else {
         panic!("cash exceeded");
     };
     assert_eq!(cash_err.reason, "insufficient_buying_power");
@@ -2751,11 +2750,11 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
     //    until Order 3 receives VenueRejected.
     let req_rej = make_req("ord-rej", "60.00", "0.4800", "30.00");
     let adm_rej =
-        super::admit_with_overlay_and_cell(folded, &overlay, &req_rej, &local, cell).expect("ord-rej admitted");
+        super::admit_with_overlay(folded, &overlay, &req_rej, &local).expect("ord-rej admitted");
     commit_admitted(&writer, &mut overlay, &req_rej, adm_rej);
 
     let req4 = make_req("ord-after-rej", "20.00", "0.4800", "10.00");
-    let Err(blocked) = super::admit_with_overlay_and_cell(folded, &overlay, &req4, &local, cell) else {
+    let Err(blocked) = super::admit_with_overlay(folded, &overlay, &req4, &local) else {
         panic!("blocked while ord-rej is pending");
     };
     assert_eq!(blocked.reason, "insufficient_buying_power");
@@ -2778,13 +2777,13 @@ fn pending_intent_overlay_prevents_double_spend_and_matches_auditor_without_wait
     );
 
     // Rejected ID still cannot be reused, while its cash headroom is freed for ord-after-rej.
-    let Err(dup_rej) = super::admit_with_overlay_and_cell(folded, &overlay, &req_rej, &local, cell) else {
+    let Err(dup_rej) = super::admit_with_overlay(folded, &overlay, &req_rej, &local) else {
         panic!("rejected id cannot be reused");
     };
     assert_eq!(dup_rej.reason, "duplicate_client_order_id");
 
     let adm4 =
-        super::admit_with_overlay_and_cell(folded, &overlay, &req4, &local, cell).expect("ord-after-rej admitted");
+        super::admit_with_overlay(folded, &overlay, &req4, &local).expect("ord-after-rej admitted");
     commit_admitted(&writer, &mut overlay, &req4, adm4);
     writer.close("overlay-drill").expect("close");
 
@@ -4934,7 +4933,7 @@ mod one_view_execution_drills {
 
     /// Locking positive + adversarial drill for the pure ONE-`View` execution pipeline:
     /// `DecisionBook::publish` -> `LocalOrderSender` (zero binary encode/decode, zero Unix
-    /// socket IPC, zero SHM `CellsReader`) -> `admit_prepared_with_overlay_and_cell(..., None)`
+    /// socket IPC, zero SHM `CellsReader`) -> `admit_prepared_with_overlay(...)`
     /// verifying BOTH a Taking order (`post_only: false`, checked directly against in-memory
     /// `folded.market` L2 depth) AND a PassiveQuote (`post_only: true`), then auditing every
     /// order via cold `Auditor::open` (`Verdict::Supported`) and catching tampered decisions,
@@ -5060,10 +5059,6 @@ mod one_view_execution_drills {
                             .as_str()
                             .expect("order count")
                             .to_owned();
-                        let price = parsed["price"]
-                            .as_str()
-                            .expect("order price")
-                            .to_owned();
                         let remaining = if parsed["time_in_force"].as_str()
                             == Some("immediate_or_cancel")
                         {
@@ -5072,13 +5067,12 @@ mod one_view_execution_drills {
                             count
                         };
                         wire_seen_srv.lock().unwrap().push(cid.clone());
+                        // Real Kalshi V2 CreateOrderV2Response omits ticker and price when 0 filled.
                         let payload = json!({
                             "order_id": format!("ex-{cid}"),
                             "client_order_id": cid,
-                            "ticker": "KXKA",
                             "fill_count": "0.00",
                             "remaining_count": remaining,
-                            "average_fill_price": price,
                             "ts_ms": 1797478000000u64
                         })
                         .to_string();
@@ -5494,7 +5488,7 @@ mod one_view_execution_drills {
 mod order_fast_path_drills {
     use super::*;
     use crate::orders::{
-        admit_prepared_with_overlay_and_cell, admit_with_overlay_and_cell, audit,
+        admit_prepared_with_overlay, admit_with_overlay, audit,
         prepare_request_bytes, wire_request, write_guard_cancel_wal_bytes,
         write_prepared_wal_bytes, Local,
     };
@@ -5652,7 +5646,7 @@ mod order_fast_path_drills {
         // 1. Exact parity between direct-byte fast path and legacy `serde_json::Value` path.
         let legacy_val = wire_request(&folded, &req, &local).expect("legacy wire_request");
         let legacy_admitted =
-            admit_with_overlay_and_cell(&folded, &[], &legacy_val, &local, None)
+            admit_with_overlay(&folded, &[], &legacy_val, &local)
                 .expect("legacy admit");
         let prep = prepare_request_bytes(&folded, &req, &local).expect("direct-byte prepare");
         let mut attempt = prep.clone();
@@ -5660,7 +5654,7 @@ mod order_fast_path_drills {
         assert!(std::sync::Arc::ptr_eq(&attempt.prepared, &prep.prepared));
         assert_eq!(prep.deadline_monotonic_ns, req.deadline_monotonic_ns);
         let fast_admitted =
-            admit_prepared_with_overlay_and_cell(&folded, &[], &prep, &local, None)
+            admit_prepared_with_overlay(&folded, &[], &prep, &local)
                 .expect("direct-byte admit");
 
         // The very same debit must constrain its sibling on either side
@@ -5679,7 +5673,7 @@ mod order_fast_path_drills {
             released: false, acted: false,
         };
         let check = |v: &view::Folded, other: &crate::orders::PendingIntent| {
-            admit_prepared_with_overlay_and_cell(v, std::slice::from_ref(other), &prep, &local, None)
+            admit_prepared_with_overlay(v, std::slice::from_ref(other), &prep, &local)
                 .map(|admitted| v.view.funding_revision("kalshi", &admitted.account).unwrap())
         };
         assert!(matches!(check(&replica, &sibling), Err(err) if err.reason == "insufficient_buying_power"));
@@ -5747,7 +5741,7 @@ mod order_fast_path_drills {
             let t0 = Instant::now();
             let v = wire_request(&folded, &req, &local).expect("legacy prep");
             let _adm =
-                admit_with_overlay_and_cell(&folded, &[], &v, &local, None).expect("legacy admit");
+                admit_with_overlay(&folded, &[], &v, &local).expect("legacy admit");
             let body_bytes = v["body"].to_string().into_bytes();
             std::hint::black_box(&body_bytes);
             legacy_enter_ns.push(t0.elapsed().as_nanos());
@@ -5758,7 +5752,7 @@ mod order_fast_path_drills {
         for _ in 0..200 {
             let t0 = Instant::now();
             let p = prepare_request_bytes(&folded, &req, &local).expect("prep");
-            let adm = admit_prepared_with_overlay_and_cell(&folded, &[], &p, &local, None)
+            let adm = admit_prepared_with_overlay(&folded, &[], &p, &local)
                 .expect("admit");
             let wal = write_prepared_wal_bytes(
                 &p,

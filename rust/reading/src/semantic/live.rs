@@ -2813,11 +2813,7 @@ impl SystemOne {
         }
     }
 
-    /// What `claim`'s meaning rests on, as this fold holds it ([`Depends`]): its family, pool and
-    /// construction, every agreement it is declared under (its declared parents and the ancestors
-    /// it inherits terms from), every source its reading binds, and whether it reads its issuer's
-    /// programs at tick zero or its group's window from its issuer's identified windows. Each
-    /// moves only where the listing is restated, so a published row states it as the fold does.
+    /// Governing ancestors and external sources that `claim`'s reading binds (for `SemanticGuard`).
     fn depends_of(&self, claim: &ClaimKey) -> Depends {
         let Some(id) = self.claims.get(claim) else {
             return Depends::default();
@@ -2826,20 +2822,22 @@ impl SystemOne {
             return Depends::default();
         };
         let read = &listed.read;
-        let mut ancestors: Vec<view::Key> = read.parents.iter()
+        let mut ancestors: Vec<view::Key> = read
+            .parents
+            .iter()
             .map(|(registry, code)| (registry.as_bytes().to_vec(), code.as_bytes().to_vec()))
             .collect();
-        ancestors.extend(self.hidden.get(&id).into_iter().flat_map(|hidden| hidden.iter().cloned()));
+        ancestors.extend(
+            self.hidden
+                .get(&id)
+                .into_iter()
+                .flat_map(|hidden| hidden.iter().cloned()),
+        );
         ancestors.sort();
         ancestors.dedup();
         Depends {
-            family: family_digest(&read.pool, &read.terms),
-            pool: read.pool.as_ref().to_owned(),
-            construction: listed.construction.as_ref().clone(),
             ancestors,
             sources: read.dependencies.clone(),
-            tick_zero: self.at_tick_zero.contains_key(&id),
-            ambiguous: self.observed.ambiguous_listing(id),
         }
     }
 

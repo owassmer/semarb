@@ -982,8 +982,7 @@ pub struct LoweredClaim {
     /// The fixing it pays on, where the fold reads one: the published series and the operators
     /// its venue's recorded values reproduce (`observed`). Stated by the fold at lowering.
     pub observation_term: Option<crate::semantic::observed::ReadFixing>,
-    /// What its meaning rests on, by the keys an event of evidence names
-    /// ([`crate::semantic::depends`]). Stated by the fold at lowering.
+    /// Governing ancestors and external sources bound into this reading (`SemanticGuard` provenance).
     pub depends: crate::semantic::depends::Depends,
 }
 

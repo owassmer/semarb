@@ -19,12 +19,12 @@ members = [
     "wire",
     "codec",
     "capture",
-    "catalog",
     "intake",
     "desk",
     "latent",
     "proposer",
     "reading",
+    "runtime",
     "evidence",
     "xtask",
 ]

@@ -69,11 +69,23 @@ fn event_touches_system_one(event: &Event) -> bool {
     }
 }
 
+/// Incremental `SemGen` digest update drained in `O(|Delta|)` from [`DirectSystemOne`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SemGenDelta {
+    pub cut: u64,
+    pub upserts: Vec<(u64, u64)>,
+    pub removals: Vec<u64>,
+}
+
 /// Single in-process System One engine bound directly to ONE canonical [`View`].
 pub struct DirectSystemOne {
     one: SystemOne,
     publication: Publication,
     cut: u64,
+    last_semgen_rev: u64,
+    semgens: BTreeMap<u64, u64>,
+    pending_upserts: BTreeMap<u64, u64>,
+    pending_removals: BTreeSet<u64>,
 }
 
 impl DirectSystemOne {
@@ -86,10 +98,19 @@ impl DirectSystemOne {
             one.boot_from_view(view, cut)?;
         }
         let publication = Publication::start(&mut one)?;
+        let last_semgen_rev = publication.delta().revision;
+        let semgens: BTreeMap<u64, u64> = semgen_for_claims(publication.snapshot(), None)
+            .into_values()
+            .collect();
+        let pending_upserts = semgens.clone();
         Ok(Self {
             one,
             publication,
             cut,
+            last_semgen_rev,
+            semgens,
+            pending_upserts,
+            pending_removals: BTreeSet::new(),
         })
     }
 
@@ -110,6 +131,23 @@ impl DirectSystemOne {
         self.one.apply_transition(view, events.iter())?;
         let changed = self.publication.update(&mut self.one)?;
         self.cut = cut;
+        let rev = self.publication.delta().revision;
+        if rev != self.last_semgen_rev {
+            self.last_semgen_rev = rev;
+            let (upserts, removals) = self
+                .publication
+                .semgens_for_changed(&self.publication.delta().changed_claims);
+            for key_hash in removals {
+                self.semgens.remove(&key_hash);
+                self.pending_upserts.remove(&key_hash);
+                self.pending_removals.insert(key_hash);
+            }
+            for (key_hash, digest) in upserts {
+                self.semgens.insert(key_hash, digest);
+                self.pending_removals.remove(&key_hash);
+                self.pending_upserts.insert(key_hash, digest);
+            }
+        }
         Ok(changed)
     }
 
@@ -121,6 +159,31 @@ impl DirectSystemOne {
             delta: Arc::clone(self.publication.delta()),
             census: self.one.decision_census().clone(),
         }
+    }
+
+    /// Incrementally maintained `SemGen` table (`key_hash -> state_digest`) updated in `O(|Delta|)`
+    /// on every semantic revision — bit-identical to `semgen_for_claims(snapshot, None)`.
+    pub fn semgens_table(&self) -> &BTreeMap<u64, u64> {
+        &self.semgens
+    }
+
+    /// Drain pending incremental `(upserts, removals)` since the last call, returning `None` when
+    /// no claim's `SemGen` changed.
+    pub fn take_semgen_delta(&mut self) -> Option<SemGenDelta> {
+        if self.pending_upserts.is_empty() && self.pending_removals.is_empty() {
+            return None;
+        }
+        let upserts: Vec<(u64, u64)> = std::mem::take(&mut self.pending_upserts)
+            .into_iter()
+            .collect();
+        let removals: Vec<u64> = std::mem::take(&mut self.pending_removals)
+            .into_iter()
+            .collect();
+        Some(SemGenDelta {
+            cut: self.cut,
+            upserts,
+            removals,
+        })
     }
 
     /// Compute content-derived `(key_hash, state_digest)` pairs for `filter` (or all claims)
@@ -239,6 +302,18 @@ mod tests {
         );
         let semgens = direct.semgens_for_claims(None);
         assert_eq!(semgens.len(), snap.lowered.claims.len());
+        let expected_table: BTreeMap<u64, u64> = semgens.values().copied().collect();
+        assert_eq!(
+            direct.semgens_table(),
+            &expected_table,
+            "incremental O(|Delta|) SemGen table must match full semgen_for_claims bit-for-bit"
+        );
+        let delta = direct
+            .take_semgen_delta()
+            .expect("initial declarations must populate pending semgen delta");
+        assert_eq!(delta.upserts.len(), expected_table.len());
+        assert!(delta.removals.is_empty());
+        assert!(direct.take_semgen_delta().is_none());
 
         // Cold parity: opening a fresh DirectSystemOne on the exact same View yields identical
         // lowered claims, factors, credal_factors, and semgen digests (`withheld == 0` by construction).

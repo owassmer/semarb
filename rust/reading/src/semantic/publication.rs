@@ -7,6 +7,7 @@ use super::{
         LoweredReading,
     },
     live::SystemOne,
+    semgen::{claim_semgen, factor_digest, semgen_key_hash, wall_digest},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -564,6 +565,63 @@ impl Publication {
         claim_slots.len()
     }
 
+    /// Compute `(key_hash, state_digest)` for one claim strictly from the reverse incidence
+    /// indexes in `O(degree(claim))`, producing bit-identical results to `semgen_for_claims`.
+    pub fn semgen_for_claim(&self, claim: &ClaimKey) -> Option<(u64, u64)> {
+        let kept = self.snapshot();
+        let key = listing_key(claim);
+        let row = self
+            .delta
+            .claims
+            .get(&Owner::Listing(key.clone()))?
+            .iter()
+            .rev()
+            .map(|&slot| &kept.claims[slot])
+            .find(|row| &row.claim == claim)?;
+        let mut scratch = Vec::new();
+        let mut factor_digests = Vec::new();
+        for factor in incident(&self.delta.factors, &kept.factors, &key) {
+            if factor.claims.contains(claim) {
+                factor_digests.push(factor_digest(false, factor, &mut scratch));
+            }
+        }
+        for factor in incident(&self.delta.credal_factors, &kept.credal_factors, &key) {
+            if factor.claims.contains(claim) {
+                factor_digests.push(factor_digest(true, factor, &mut scratch));
+            }
+        }
+        let mut wall_digests = Vec::new();
+        for &slot in self.walls.get(&row.clause).into_iter().flatten() {
+            wall_digests.push(wall_digest(false, &kept.walls[slot], &mut scratch));
+        }
+        for &slot in self.credal_walls.get(&row.clause).into_iter().flatten() {
+            wall_digests.push(wall_digest(true, &kept.credal_walls[slot], &mut scratch));
+        }
+        Some(claim_semgen(
+            row,
+            &mut factor_digests,
+            &mut wall_digests,
+            &mut scratch,
+        ))
+    }
+
+    /// Compute incremental `(upserts, removals)` `SemGen` digest updates strictly over `claims` in
+    /// `O(|claims| * degree)`.
+    pub fn semgens_for_changed(
+        &self,
+        claims: &BTreeSet<ClaimKey>,
+    ) -> (Vec<(u64, u64)>, Vec<u64>) {
+        let mut upserts = Vec::new();
+        let mut removals = Vec::new();
+        for claim in claims {
+            match self.semgen_for_claim(claim) {
+                Some(pair) => upserts.push(pair),
+                None => removals.push(semgen_key_hash(&claim.registry, &claim.code)),
+            }
+        }
+        (upserts, removals)
+    }
+
     /// Project a closed component directly from the publication. A joint row
     /// can be indexed by several members and must be emitted exactly once.
     pub fn project(&self, scope: &BTreeSet<ClauseId>) -> LoweredJointRelation {
@@ -765,7 +823,15 @@ impl Publication {
             scope,
             incoming.walls,
             |w| vec![w.clause.clone()],
-            |_, _| {},
+            |w, _| {
+                for &slot in claims_index
+                    .get(&Owner::Declaration(w.clause.clone()))
+                    .into_iter()
+                    .flatten()
+                {
+                    changed.insert(kept.claims[slot].claim.clone());
+                }
+            },
             &mut self.rows,
         );
         patch(
@@ -774,7 +840,15 @@ impl Publication {
             scope,
             incoming.credal_walls,
             |w| vec![w.clause.clone()],
-            |_, _| {},
+            |w, _| {
+                for &slot in claims_index
+                    .get(&Owner::Declaration(w.clause.clone()))
+                    .into_iter()
+                    .flatten()
+                {
+                    changed.insert(kept.claims[slot].claim.clone());
+                }
+            },
             &mut self.rows,
         );
         patch(

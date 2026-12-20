@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::egraph::{ClaimKey, ClauseId, LoweredJointRelation};
+use super::egraph::{ClaimKey, ClauseId, JointFactor, LoweredClaim, LoweredJointRelation, LoweredWall};
 
 fn sha256_nonzero_u64(digest: &[u8; 32]) -> u64 {
     const PREFIX_BYTES: usize = std::mem::size_of::<u64>();
@@ -17,6 +17,66 @@ fn sha256_nonzero_u64(digest: &[u8; 32]) -> u64 {
     } else {
         value
     }
+}
+
+pub(crate) fn factor_digest(credal: bool, factor: &JointFactor, scratch: &mut Vec<u8>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    use view::encoding::Encoded as _;
+    scratch.clear();
+    scratch.push(u8::from(credal));
+    factor.encode(scratch);
+    Sha256::digest(scratch).into()
+}
+
+pub(crate) fn wall_digest(credal: bool, wall: &LoweredWall, scratch: &mut Vec<u8>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    use view::encoding::Encoded as _;
+    scratch.clear();
+    scratch.push(u8::from(credal));
+    wall.encode(scratch);
+    Sha256::digest(scratch).into()
+}
+
+/// Single canonical `SemGen` state hash for one [`LoweredClaim`] given its incident factor and
+/// clause wall digests (sorted & deduplicated in-place).
+pub(crate) fn claim_semgen(
+    row: &LoweredClaim,
+    factor_digests: &mut Vec<[u8; 32]>,
+    wall_digests: &mut Vec<[u8; 32]>,
+    scratch: &mut Vec<u8>,
+) -> (u64, u64) {
+    use sha2::{Digest, Sha256};
+    use view::encoding::Encoded as _;
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"semarb/semgen/state/v1");
+    scratch.clear();
+    row.encode(scratch);
+    hasher.update((u64::try_from(scratch.len()).expect("claim bytes fit u64")).to_le_bytes());
+    hasher.update(scratch);
+
+    factor_digests.sort_unstable();
+    factor_digests.dedup();
+    hasher.update(
+        (u64::try_from(factor_digests.len()).expect("factor count fits u64")).to_le_bytes(),
+    );
+    for fd in factor_digests.iter() {
+        hasher.update(fd);
+    }
+
+    wall_digests.sort_unstable();
+    wall_digests.dedup();
+    hasher.update(
+        (u64::try_from(wall_digests.len()).expect("wall count fits u64")).to_le_bytes(),
+    );
+    for wd in wall_digests.iter() {
+        hasher.update(wd);
+    }
+
+    let digest: [u8; 32] = hasher.finalize().into();
+    let key_hash = semgen_key_hash(&row.claim.registry, &row.claim.code);
+    let state_digest = sha256_nonzero_u64(&digest);
+    (key_hash, state_digest)
 }
 
 /// Deterministic 64-bit `SemGen` slot key hash for a claim (`(registry, code)`).
@@ -44,9 +104,6 @@ pub fn semgen_for_claims(
     relation: &LoweredJointRelation,
     filter: Option<&BTreeSet<ClaimKey>>,
 ) -> BTreeMap<ClaimKey, (u64, u64)> {
-    use sha2::{Digest, Sha256};
-    use view::encoding::Encoded as _;
-
     let mut factors_by_claim: HashMap<&ClaimKey, Vec<(bool, usize)>> = HashMap::new();
     for (idx, factor) in relation.factors.iter().enumerate() {
         for claim in &factor.claims {
@@ -79,18 +136,13 @@ pub fn semgen_for_claims(
 
     let mut out = BTreeMap::new();
     let mut scratch = Vec::new();
+    let mut factor_digests = Vec::new();
+    let mut wall_digests = Vec::new();
     for row in &relation.claims {
         if filter.is_some_and(|wanted| !wanted.contains(&row.claim)) {
             continue;
         }
-        let mut hasher = Sha256::new();
-        hasher.update(b"semarb/semgen/state/v1");
-        scratch.clear();
-        row.encode(&mut scratch);
-        hasher.update((u64::try_from(scratch.len()).expect("claim bytes fit u64")).to_le_bytes());
-        hasher.update(&scratch);
-
-        let mut factor_digests: Vec<[u8; 32]> = Vec::new();
+        factor_digests.clear();
         if let Some(entries) = factors_by_claim.get(&row.claim) {
             for &(credal, idx) in entries {
                 let slot = if credal {
@@ -101,15 +153,12 @@ pub fn semgen_for_claims(
                 let digest = match *slot {
                     Some(cached) => cached,
                     None => {
-                        scratch.clear();
-                        scratch.push(u8::from(credal));
                         let factor = if credal {
                             &relation.credal_factors[idx]
                         } else {
                             &relation.factors[idx]
                         };
-                        factor.encode(&mut scratch);
-                        let computed: [u8; 32] = Sha256::digest(&scratch).into();
+                        let computed = factor_digest(credal, factor, &mut scratch);
                         *slot = Some(computed);
                         computed
                     }
@@ -117,16 +166,8 @@ pub fn semgen_for_claims(
                 factor_digests.push(digest);
             }
         }
-        factor_digests.sort_unstable();
-        factor_digests.dedup();
-        hasher.update(
-            (u64::try_from(factor_digests.len()).expect("factor count fits u64")).to_le_bytes(),
-        );
-        for fd in &factor_digests {
-            hasher.update(fd);
-        }
 
-        let mut wall_digests: Vec<[u8; 32]> = Vec::new();
+        wall_digests.clear();
         if let Some(entries) = walls_by_clause.get(&row.clause) {
             for &(credal, idx) in entries {
                 let slot = if credal {
@@ -137,15 +178,12 @@ pub fn semgen_for_claims(
                 let digest = match *slot {
                     Some(cached) => cached,
                     None => {
-                        scratch.clear();
-                        scratch.push(u8::from(credal));
                         let wall = if credal {
                             &relation.credal_walls[idx]
                         } else {
                             &relation.walls[idx]
                         };
-                        wall.encode(&mut scratch);
-                        let computed: [u8; 32] = Sha256::digest(&scratch).into();
+                        let computed = wall_digest(credal, wall, &mut scratch);
                         *slot = Some(computed);
                         computed
                     }
@@ -153,19 +191,9 @@ pub fn semgen_for_claims(
                 wall_digests.push(digest);
             }
         }
-        wall_digests.sort_unstable();
-        wall_digests.dedup();
-        hasher.update(
-            (u64::try_from(wall_digests.len()).expect("wall count fits u64")).to_le_bytes(),
-        );
-        for wd in &wall_digests {
-            hasher.update(wd);
-        }
 
-        let digest: [u8; 32] = hasher.finalize().into();
-        let key_hash = semgen_key_hash(&row.claim.registry, &row.claim.code);
-        let state_digest = sha256_nonzero_u64(&digest);
-        out.insert(row.claim.clone(), (key_hash, state_digest));
+        let pair = claim_semgen(row, &mut factor_digests, &mut wall_digests, &mut scratch);
+        out.insert(row.claim.clone(), pair);
     }
     out
 }

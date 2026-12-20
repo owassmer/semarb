@@ -10,9 +10,9 @@
 //! path nothing and is independent of it.
 //!
 //! An order that cites the decision it comes from ([`view::DecisionRef`]) cites the state the
-//! decision was made on by its cut and the bus chain's digest through that cut. The auditor's
-//! fold publishes as capture's does ([`intake::bus::Publisher`]), so it has the tape's own chain
-//! at that cut, and a decision that cites another is a contradiction.
+//! decision was made on by its cut and the permanent-record chain's digest through that cut. The
+//! auditor's fold hashes permanent records identically to ONE-`View` capture, so it has the tape's
+//! own chain at that cut, and a decision that cites another is a contradiction.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -27,7 +27,7 @@ use tape::blob::BlobStore;
 use tape::record::{Envelope, Record, Seq};
 use tape::store::TapeReader;
 
-use super::{admit_with_overlay_and_cell, note_pending_outcome, Local, PendingIntent};
+use super::{admit_with_overlay, note_pending_outcome, Local, PendingIntent};
 use crate::applier::Undecoded;
 
 mod releases;
@@ -627,7 +627,7 @@ impl Auditor {
             .cloned()
             .collect();
         let verdict = match (
-            admit_with_overlay_and_cell(folded, &overlay, &request, &local, None),
+            admit_with_overlay(folded, &overlay, &request, &local),
             self.dispatch_gaps.of(origin).or_else(|| undecoded.of(origin)),
         ) {
             (Err(refusal), _) => Verdict::Contradicted(refusal.reason),
