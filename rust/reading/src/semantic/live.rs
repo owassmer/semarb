@@ -81,6 +81,14 @@ use crate::source_text::{PassageText, SourceText};
 
 /// An agreement a listing is declared under, by registry and code.
 type Parent = (String, String);
+/// Parent-evidence kind key: `(issuer pool, parent registry, parent ancestor+source scope)`.
+/// Scoping by each parent's own proper ancestors and cited governing sources ensures that
+/// disagreements in one multi-metric series or product family refute ONLY that scoped kind
+/// instead of poisoning unrelated series across the entire exchange.
+type ParentKind = (Arc<str>, String, String);
+/// Specific scoped parent container `(issuer pool, parent, parent ancestor+source scope)` for
+/// sibling settlement counts (`stated_under`) and canonical parent-unification anchors (`anchors`).
+type ScopedParent = (Arc<str>, Parent, String);
 // The same symbolic field can be inherited by thousands of otherwise
 // different declarations. Scope fields own the shared strings. All uses
 // still compare both strings, including on a hash collision.
@@ -319,6 +327,9 @@ struct Read {
     terms_hash: u64,
     /// The agreements it is declared under, sorted.
     parents: Vec<Parent>,
+    /// Per-parent ancestor+source scope parallel to `parents`, isolating unrelated series/product
+    /// lines within one issuer pool without closed venue enumerations.
+    parent_scopes: Vec<String>,
     // Receiving an agreement may discharge the last obligation without
     // changing any field used by the text reader.
     references_closed: bool,
@@ -499,6 +510,42 @@ impl Read {
     fn clause(&self) -> Result<ClauseId, String> {
         ClauseId::new(self.layer(), ByteSpan::new(0, self.text.len())?)
     }
+
+    fn parent_entries(&self) -> impl Iterator<Item = (&Parent, &str)> {
+        self.parents
+            .iter()
+            .zip(self.parent_scopes.iter().map(String::as_str))
+    }
+
+    fn scope_of(&self, parent: &Parent) -> Option<&str> {
+        self.parents
+            .iter()
+            .position(|p| p == parent)
+            .and_then(|idx| self.parent_scopes.get(idx).map(String::as_str))
+    }
+}
+
+fn compute_parent_scope(
+    view: &View,
+    parent: &Parent,
+    sources: &[(String, String)],
+) -> String {
+    let agreement = exact::name::Agreement::of(exact::name::Scoped::of(
+        parent.0.as_bytes(),
+        parent.1.as_bytes(),
+    ));
+    let mut parts: Vec<String> = Vec::new();
+    for ancestor in view.agreement_lineage(&agreement).into_iter().skip(1) {
+        if let Ok((reg, code)) = scoped(ancestor.id()) {
+            parts.push(format!("a:{reg}={code}"));
+        }
+    }
+    for (reg, code) in sources {
+        parts.push(format!("s:{reg}={code}"));
+    }
+    parts.sort_unstable();
+    parts.dedup();
+    parts.join("|")
 }
 
 /// The digest of a listing's form: its construction and the agreements it is declared under.
@@ -748,6 +795,10 @@ fn read(
     terms.hash(&mut selector);
     parents.sort();
     parents.dedup();
+    let parent_scopes: Vec<String> = parents
+        .iter()
+        .map(|parent| compute_parent_scope(view, parent, &sources))
+        .collect();
     texts.sort();
     texts.dedup();
     if texts.is_empty() {
@@ -807,6 +858,7 @@ fn read(
         terms: terms.into(),
         terms_hash: selector.finish(),
         parents,
+        parent_scopes,
         references_closed: listing.obligations.is_empty(),
         layer: digest(text.as_bytes()),
         text,
@@ -1278,8 +1330,12 @@ impl Listed {
     }
 }
 
-fn parent_kind(pool: &str, parent: &str) -> String {
-    format!("listings of {pool} under one {parent} read one observation")
+fn parent_kind(pool: &str, parent: &str, scope: &str) -> String {
+    if scope.is_empty() {
+        format!("listings of {pool} under one {parent} read one observation")
+    } else {
+        format!("listings of {pool} ({scope}) under one {parent} read one observation")
+    }
 }
 
 fn construction_kind(name: &str) -> String {
@@ -1855,22 +1911,22 @@ pub struct SystemOne {
     /// What each of those observations was computed from beyond the listing's fixed texts
     /// ([`SystemOne::verbatim_signature`]): a realignment that leaves it as it was moves nothing.
     verbatim_signed: BTreeMap<ClaimId, SignedText>,
-    anchors: BTreeMap<(Arc<str>, Parent), ClaimId>,
-    /// For each issuer and kind of agreement: settled pairs under one agreement, and how many
-    /// stated two values.
-    counts: BTreeMap<(Arc<str>, String), (u64, u64)>,
+    anchors: BTreeMap<ScopedParent, ClaimId>,
+    /// For each issuer, parent registry, and ancestor+source scope: settled sibling pairs under
+    /// one parent, and how many stated two values.
+    counts: BTreeMap<ParentKind, (u64, u64)>,
     changed_trials: BTreeSet<String>,
     // A learned fixing is stated beside the graph. Its authority can
     // change even when a lone claim has no unification edge to update.
     changed_terms: BTreeSet<ClaimId>,
-    changed_parents: BTreeSet<(Arc<str>, String)>,
+    changed_parents: BTreeSet<ParentKind>,
     changed_pools: BTreeSet<Arc<str>>,
-    /// Under each (issuer, agreement): how many of its listings are settled, and how many stated
-    /// each value.
-    stated_under: BTreeMap<(Arc<str>, Parent), ParentValueCounts>,
-    /// The listings of each issuer and kind of agreement, so a kind refuted or newly supported
-    /// restates its unifications.
-    kinds: BTreeMap<(Arc<str>, String), BTreeSet<ClaimId>>,
+    /// Under each `(issuer, parent, scope)`: how many of its listings are settled, and how many
+    /// stated each value.
+    stated_under: BTreeMap<ScopedParent, ParentValueCounts>,
+    /// The listings of each `(issuer, parent registry, scope)`, so a kind refuted or newly
+    /// supported restates its unifications.
+    kinds: BTreeMap<ParentKind, BTreeSet<ClaimId>>,
     untried: BTreeMap<ClaimId, Untried>,
     /// Each family's active pairings and independent outcome names.
     families: HashMap<FamilyKey, Family>,
@@ -2509,7 +2565,7 @@ impl SystemOne {
         }
         for kind in std::mem::take(&mut self.changed_parents) {
             if let Some(value) = self.counts.get(&kind) {
-                counts.insert(parent_kind(&kind.0, &kind.1), *value);
+                counts.insert(parent_kind(&kind.0, &kind.1, &kind.2), *value);
             }
         }
         Ok(super::publication::Patch { scope, replacement, counts })
@@ -3333,8 +3389,8 @@ impl SystemOne {
                 self.by_clause.remove(&clause);
             }
         }
-        for p in &previous.read.parents {
-            let anchor = (Arc::clone(&previous.read.pool), p.clone());
+        for (p, scope) in previous.read.parent_entries() {
+            let anchor = (Arc::clone(&previous.read.pool), p.clone(), scope.to_owned());
             if self.anchors.get(&anchor) == Some(&claim) {
                 self.anchors.remove(&anchor);
                 for other in self.under.get(p).into_iter().flatten() {
@@ -3342,7 +3398,9 @@ impl SystemOne {
                         continue;
                     }
                     if let Some(sibling) = self.listings.get(other) {
-                        if sibling.read.pool == previous.read.pool {
+                        if sibling.read.pool == previous.read.pool
+                            && sibling.read.scope_of(p) == Some(scope)
+                        {
                             touched.insert(sibling.read.clause()?);
                         }
                     }
@@ -3354,7 +3412,7 @@ impl SystemOne {
                     self.under.remove(p);
                 }
             }
-            let kind_key = (Arc::clone(&previous.read.pool), p.0.clone());
+            let kind_key = (Arc::clone(&previous.read.pool), p.0.clone(), scope.to_owned());
             if let Some(set) = self.kinds.get_mut(&kind_key) {
                 set.remove(&claim);
                 if set.is_empty() {
@@ -3432,7 +3490,11 @@ impl SystemOne {
         listed.binding.documents.shrink_to_fit();
         let clause = listed.read.clause()?;
         let pool = Arc::clone(&listed.read.pool);
-        let parents = listed.read.parents.clone();
+        let parents: Vec<(Parent, String)> = listed
+            .read
+            .parent_entries()
+            .map(|(p, scope)| (p.clone(), scope.to_owned()))
+            .collect();
         let mut touched = BTreeSet::from([clause.clone()]);
         if self.detach_anchor(claim) {
             if let Some(later) = &mut self.deferred {
@@ -3443,8 +3505,8 @@ impl SystemOne {
                 touched.extend(incident);
             }
         }
-        for p in &parents {
-            let anchor = (Arc::clone(&pool), p.clone());
+        for (p, scope) in &parents {
+            let anchor = (Arc::clone(&pool), p.clone(), scope.clone());
             if self.anchors.get(&anchor) == Some(&claim) {
                 self.anchors.remove(&anchor);
                 for other in self.under.get(p).into_iter().flatten() {
@@ -3452,7 +3514,9 @@ impl SystemOne {
                         continue;
                     }
                     if let Some(sibling) = self.listings.get(other) {
-                        if sibling.read.pool == pool {
+                        if sibling.read.pool == pool
+                            && sibling.read.scope_of(p) == Some(scope.as_str())
+                        {
                             touched.insert(sibling.read.clause()?);
                         }
                     }
@@ -4038,8 +4102,8 @@ impl SystemOne {
                 let delta = self.aligned.remove(&key, &claim)?;
                 touched.extend(self.realigned(&key, &delta)?);
             }
-            for p in &previous.read.parents {
-                let anchor = (Arc::clone(&previous.read.pool), p.clone());
+            for (p, scope) in previous.read.parent_entries() {
+                let anchor = (Arc::clone(&previous.read.pool), p.clone(), scope.to_owned());
                 if self.anchors.get(&anchor) == Some(&claim) {
                     self.anchors.remove(&anchor);
                     for other in self.under.get(p).into_iter().flatten() {
@@ -4047,7 +4111,9 @@ impl SystemOne {
                             continue;
                         }
                         if let Some(sibling) = self.listings.get(other) {
-                            if sibling.read.pool == previous.read.pool {
+                            if sibling.read.pool == previous.read.pool
+                                && sibling.read.scope_of(p) == Some(scope)
+                            {
                                 touched.insert(sibling.read.clause()?);
                             }
                         }
@@ -4056,7 +4122,7 @@ impl SystemOne {
                 if let Some(set) = self.under.get_mut(p) {
                     set.remove(&claim);
                 }
-                if let Some(set) = self.kinds.get_mut(&(Arc::clone(&previous.read.pool), p.0.clone())) {
+                if let Some(set) = self.kinds.get_mut(&(Arc::clone(&previous.read.pool), p.0.clone(), scope.to_owned())) {
                     set.remove(&claim);
                 }
             }
@@ -4132,10 +4198,10 @@ impl SystemOne {
                 self.combinations_by_leg.entry(leg).or_default().insert(claim);
             }
             touched.insert(clause);
-            for p in &read.parents {
+            for (p, scope) in read.parent_entries() {
                 self.under.entry(p.clone()).or_default().insert(claim);
                 self.kinds
-                    .entry((Arc::clone(&read.pool), p.0.clone()))
+                    .entry((Arc::clone(&read.pool), p.0.clone(), scope.to_owned()))
                     .or_default()
                     .insert(claim);
             }
@@ -4553,9 +4619,9 @@ impl SystemOne {
         add: bool,
         touched: &mut BTreeSet<ClauseId>,
     ) -> Result<(), String> {
-        for parent in &read.parents {
-            let kind = (read.pool.clone(), parent.0.clone());
-            let key = (read.pool.clone(), parent.clone());
+        for (parent, scope) in read.parent_entries() {
+            let kind = (read.pool.clone(), parent.0.clone(), scope.to_owned());
+            let key = (read.pool.clone(), parent.clone(), scope.to_owned());
             let (total, values) = self.stated_under.entry(key.clone()).or_default();
             let same = values.entry(stated.to_owned()).or_default();
             let counts = self.counts.entry(kind.clone()).or_default();
@@ -4582,7 +4648,7 @@ impl SystemOne {
                 if (before.1 > 0) != (counts.1 > 0) {
                     super::publication::adjust(&mut self.decision.refuted_kinds, 1, counts.1 > 0);
                 }
-                self.authority_counts.insert(parent_kind(&kind.0, &kind.1), *counts);
+                self.authority_counts.insert(parent_kind(&kind.0, &kind.1, &kind.2), *counts);
                 self.changed_parents.insert(kind.clone());
             }
             if supported(before) != supported(*counts) {
@@ -5557,14 +5623,14 @@ impl SystemOne {
         // unifications. Within one cut, declaration order carries no evidence.
         // Keep that witness until withdrawn so later pages need no rewrites.
         let listed = self.listings.get(&claim).ok_or("a listing just read")?;
-        for p in &listed.read.parents {
-            let Some(&(pairs, disagreements)) = self.counts.get(&(Arc::clone(&listed.read.pool), p.0.clone())) else {
+        for (p, scope) in listed.read.parent_entries() {
+            let Some(&(pairs, disagreements)) = self.counts.get(&(Arc::clone(&listed.read.pool), p.0.clone(), scope.to_owned())) else {
                 continue;
             };
             if pairs == 0 || disagreements > 0 {
                 continue;
             }
-            let anchor = match self.anchors.entry((Arc::clone(&listed.read.pool), p.clone())) {
+            let anchor = match self.anchors.entry((Arc::clone(&listed.read.pool), p.clone(), scope.to_owned())) {
                 std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     // A declared leg function has no text observation. Its
@@ -5580,7 +5646,9 @@ impl SystemOne {
                         .filter(|member| {
                             !(self.evict_ended && self.ended.contains(*member))
                                 && self.listings.get(*member).is_some_and(|l| {
-                                    l.read.pool == listed.read.pool && l.binding.combination.is_none()
+                                    l.read.pool == listed.read.pool
+                                        && l.binding.combination.is_none()
+                                        && l.read.scope_of(p) == Some(scope)
                                 })
                         })
                         .min_by(|&&a, &&b| self.claims.key(a).cmp(self.claims.key(b)))
@@ -5611,7 +5679,7 @@ impl SystemOne {
                     right: observation.clone(),
                     authority: WallAuthority::Inferred {
                         reader_version: self.version.clone(),
-                        kind: parent_kind(&listed.read.pool, &p.0),
+                        kind: parent_kind(&listed.read.pool, &p.0, scope),
                         pairs,
                         disagreements,
                     },

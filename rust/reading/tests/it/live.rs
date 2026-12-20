@@ -4120,3 +4120,142 @@ fn teach_without_keeping_matches_kept_taught_counts_on_real_fixture() -> Result<
     same_relation(&unkept.lowered()?, &kept.lowered()?)?;
     Ok(())
 }
+
+#[test]
+fn multi_metric_series_disagreement_refutes_only_its_scoped_parent_kind() -> Result<(), String> {
+    use exact::name::{Agreement, Quantity, Scoped};
+    use exact::schema::{Param, ParamValue};
+    use view::Event;
+
+    let base_reply: Value = serde_json::from_str(REPLY).map_err(|e| e.to_string())?;
+    let base_markets = base_reply["markets"]
+        .as_array()
+        .ok_or("REPLY missing markets")?;
+    let mut all_markets = base_markets.clone();
+    let kxhighny_events: BTreeSet<String> = base_markets
+        .iter()
+        .filter_map(|m| m["event_ticker"].as_str().map(str::to_owned))
+        .collect();
+
+    // Clone two real Kalshi markets into a separate multi-metric series `KXMULTI` under the exact
+    // same `kalshi` issuer pool (with distinct rules text so verbatim observation never merges
+    // them with KXHIGHNY), where siblings under one `kalshi event` state DIFFERENT underlying
+    // values ("10" vs "99") — reproducing the live `refuted_kinds` scenario.
+    let mut multi_a = base_markets[0].clone();
+    multi_a["event_ticker"] = json!("KXMULTI-26DEC19");
+    multi_a["ticker"] = json!("KXMULTI-26DEC19-A");
+    multi_a["rules_primary"] = json!("If Team Alpha scores above 15 on Dec 19, 2026, resolve Yes.");
+    multi_a["expiration_value"] = json!("10");
+    let mut multi_b = base_markets[1].clone();
+    multi_b["event_ticker"] = json!("KXMULTI-26DEC19");
+    multi_b["ticker"] = json!("KXMULTI-26DEC19-B");
+    multi_b["rules_primary"] = json!("If total yards are between 80 and 120 on Dec 19, 2026, resolve Yes.");
+    multi_b["expiration_value"] = json!("99");
+    // Open second multi-metric event whose siblings must NOT unify via parent evidence.
+    let mut multi_open_a = base_markets[0].clone();
+    multi_open_a["event_ticker"] = json!("KXMULTI-26DEC20");
+    multi_open_a["ticker"] = json!("KXMULTI-26DEC20-A");
+    multi_open_a["rules_primary"] = json!("If Team Alpha scores above 15 on Dec 20, 2026, resolve Yes.");
+    multi_open_a["status"] = json!("active");
+    multi_open_a["result"] = json!("");
+    multi_open_a["expiration_value"] = json!("");
+    multi_open_a["settlement_value_dollars"] = Value::Null;
+    let mut multi_open_b = base_markets[1].clone();
+    multi_open_b["event_ticker"] = json!("KXMULTI-26DEC20");
+    multi_open_b["ticker"] = json!("KXMULTI-26DEC20-B");
+    multi_open_b["rules_primary"] = json!("If total yards are between 80 and 120 on Dec 20, 2026, resolve Yes.");
+    multi_open_b["status"] = json!("active");
+    multi_open_b["result"] = json!("");
+    multi_open_b["expiration_value"] = json!("");
+    multi_open_b["settlement_value_dollars"] = Value::Null;
+
+    all_markets.extend([multi_a, multi_b, multi_open_a, multi_open_b]);
+    let combined_reply = serde_json::to_vec(&json!({ "markets": all_markets }))
+        .map_err(|e| e.to_string())?;
+
+    let link_event = |event_code: &str, series_code: &str| Event::AgreementTerms {
+        agreement: Agreement::of(Scoped::of(b"kalshi event", event_code.as_bytes())),
+        params: vec![Param {
+            quantity: Quantity::of(Scoped::of(b"parameter", b"series")),
+            value: ParamValue::Agreement {
+                agreement: Agreement::of(Scoped::of(b"kalshi series", series_code.as_bytes())),
+            },
+        }],
+    };
+    let mut links: Vec<Event> = kxhighny_events
+        .iter()
+        .map(|ev| link_event(ev, "KXHIGHNY"))
+        .collect();
+    links.push(link_event("KXMULTI-26DEC19", "KXMULTI"));
+    links.push(link_event("KXMULTI-26DEC20", "KXMULTI"));
+
+    let run = |links_first: bool| -> Result<SystemOne, String> {
+        let (mut view, mut one) = folded_on(&[]);
+        let apply_links = |view: &mut view::Folded, one: &mut SystemOne| -> Result<(), String> {
+            let seq = view.cut_u64();
+            let stamp = Stamp {
+                monotonic_ns: seq,
+                wall_ns: 1_797_134_400_000_000_000,
+            };
+            for ev in &links {
+                view.apply(seq, stamp, ev);
+            }
+            one.apply_transition(view, &links)
+        };
+        if links_first {
+            apply_links(&mut view, &mut one)?;
+            frame(&mut view, &mut one, "kalshi", "rest/markets", &combined_reply);
+        } else {
+            frame(&mut view, &mut one, "kalshi", "rest/markets", &combined_reply);
+            apply_links(&mut view, &mut one)?;
+        }
+        Ok(one)
+    };
+
+    let before_order = run(true)?;
+    let after_order = run(false)?;
+    assert_eq!(
+        before_order.census().refuted_kinds,
+        1,
+        "only KXMULTI's scoped event kind may be refuted"
+    );
+    assert_eq!(after_order.census().refuted_kinds, 1);
+
+    let lowered_before = before_order.lowered()?;
+    let lowered_after = after_order.lowered()?;
+    same_relation(&lowered_before, &lowered_after)?;
+
+    // Positive control: KXHIGHNY still produces its parent-unified credal factors across every day
+    // (joining buckets and tails under one event with zero disagreements).
+    let kxhighny_parent_factors: Vec<_> = lowered_before
+        .credal_factors
+        .iter()
+        .filter(|f| {
+            f.observation.is_none()
+                && f.claims.iter().all(|c| c.code.split('-').next() == Some("KXHIGHNY"))
+                && f.authorities.iter().any(|a| {
+                    matches!(a, WallAuthority::Inferred { pairs, disagreements: 0, .. } if *pairs > 0)
+                })
+        })
+        .collect();
+    assert_eq!(
+        kxhighny_parent_factors.len(),
+        kxhighny_events.len(),
+        "KXMULTI disagreement must NOT poison KXHIGHNY's parent-unified credal factors"
+    );
+
+    // Adversarial control: KXMULTI emits ZERO parent-unified credal factors.
+    let kxmulti_parent_factors = lowered_before
+        .credal_factors
+        .iter()
+        .filter(|f| {
+            f.observation.is_none()
+                && f.claims.iter().any(|c| c.code.split('-').next() == Some("KXMULTI"))
+        })
+        .count();
+    assert_eq!(
+        kxmulti_parent_factors, 0,
+        "refuted KXMULTI scoped kind must emit zero parent-unified credal factors"
+    );
+    Ok(())
+}

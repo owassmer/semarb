@@ -114,7 +114,7 @@ impl Encoded for FamilyKey {
 encoded_record!(Listed { read, written, construction, form, determined, binding });
 encoded_record!(Occurrences { declarations, written });
 encoded_record!(PendingRestatement { touched, anchors, purge });
-encoded_record!(Read { claim, pool, terms, terms_hash, parents, references_closed, text, texts, layer, scalars, numerals, sources, dependencies, legs, fields, scalar_fields, roles, text_spans });
+encoded_record!(Read { claim, pool, terms, terms_hash, parents, parent_scopes, references_closed, text, texts, layer, scalars, numerals, sources, dependencies, legs, fields, scalar_fields, roles, text_spans });
 encoded_record!(ScalarRun { ordered, sorted, ids });
 encoded_record!(ScopeGroup { context, members });
 encoded_record!(ScopeIndex { fields, ordered, codes, memberships, identifiers, groups, next });
