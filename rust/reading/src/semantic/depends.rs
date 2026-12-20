@@ -214,11 +214,18 @@ fn hashed(key: &Key) -> u64 {
 pub struct Index {
     /// Each claim row: its claim, its clause and what it rests on.
     rows: Vec<(ClaimKey, ClauseId, Depends)>,
-    /// True when `!d.tick_zero` and this construction carries a program not shared by any other
-    /// non-tick-zero construction in `d.pool` (so altering it can shift `pool_programs`).
+    /// True when this claim belongs to an induced non-tick-zero construction (`construction.is_some()`)
+    /// carrying a program not shared by any other induced construction in `d.pool` (so removing
+    /// the construction or refuting its program can shift `pool_programs`).
     unique_pool_program: Vec<bool>,
-    /// True when this claim currently carries multiple candidate programs (narrowing on settlement
-    /// can shift `pool_programs`).
+    /// True when `unique_pool_program` holds AND altering this single listing can empty or
+    /// dirty its construction's `source_owner` (`construction_members <= 1 || !d.sources.is_empty()`).
+    unique_pool_program_listing: Vec<bool>,
+    /// True when `unique_pool_program` holds AND re-aligning this single family can empty or
+    /// dirty its construction's `source_owner` (`construction_families <= 1 || !d.sources.is_empty()`).
+    unique_pool_program_family: Vec<bool>,
+    /// True when this induced non-tick-zero claim currently carries multiple candidate programs
+    /// (narrowing on settlement can shift `pool_programs`).
     multi_program: Vec<bool>,
     /// True when this claim's observation fixing is already `WallAuthority::Compiled` (its group
     /// is already uniquely identified in `observed.identified[pool]`).
@@ -244,13 +251,22 @@ impl Index {
                 groups.push(members);
             }
         };
-        // Count how many distinct non-tick-zero constructions in each pool hold each program,
-        // so normal listing/declaration/settlement events on common programs never blast
-        // `Key::TickZero(pool)` across the entire issuer universe.
+        // Count how many distinct *induced* non-tick-zero constructions (`row.construction.is_some()`)
+        // in each pool hold each program (`pool_programs` never contains declared claims with
+        // `construction == None`), and how many claims belong to each construction.
         let mut program_constructions: HashMap<(&str, [u8; 32]), BTreeSet<&str>> =
             HashMap::new();
+        let mut construction_members: HashMap<(&str, &str), usize> = HashMap::new();
+        let mut construction_families: HashMap<(&str, &str), BTreeSet<[u8; 32]>> = HashMap::new();
         for row in &relation.claims {
-            if !row.depends.tick_zero {
+            if row.construction.is_some() && !row.depends.tick_zero {
+                *construction_members
+                    .entry((row.depends.pool.as_str(), row.depends.construction.as_str()))
+                    .or_default() += 1;
+                construction_families
+                    .entry((row.depends.pool.as_str(), row.depends.construction.as_str()))
+                    .or_default()
+                    .insert(row.depends.family);
                 for prog in &row.programs {
                     program_constructions
                         .entry((row.depends.pool.as_str(), *prog.id()))
@@ -293,18 +309,33 @@ impl Index {
                 by_class.entry(class).or_default().push(slot);
             }
             by_observation.entry(&row.observation).or_default().push(slot);
-            let unique_prog = !d.tick_zero
+            let induced = row.construction.is_some() && !d.tick_zero;
+            let unique_prog = induced
                 && row.programs.iter().any(|prog| {
                     program_constructions
                         .get(&(d.pool.as_str(), *prog.id()))
                         .is_none_or(|cs| cs.len() <= 1)
                 });
-            let multi_prog = !d.tick_zero && row.programs.len() > 1;
+            let sole_member_or_sourced = construction_members
+                .get(&(d.pool.as_str(), d.construction.as_str()))
+                .is_none_or(|&n| n <= 1)
+                || !d.sources.is_empty();
+            let sole_family_or_sourced = construction_families
+                .get(&(d.pool.as_str(), d.construction.as_str()))
+                .is_none_or(|fs| fs.len() <= 1)
+                || !d.sources.is_empty();
+            let multi_prog = induced && row.programs.len() > 1;
             let compiled = row
                 .observation_term
                 .as_ref()
                 .is_some_and(|obs| obs.basis.as_ref().is_some_and(WallAuthority::certified));
             index.unique_pool_program.push(unique_prog);
+            index
+                .unique_pool_program_listing
+                .push(unique_prog && sole_member_or_sourced);
+            index
+                .unique_pool_program_family
+                .push(unique_prog && sole_family_or_sourced);
             index.multi_program.push(multi_prog);
             index.compiled_obs.push(compiled);
             index.rows.push((row.claim.clone(), row.clause.clone(), d.clone()));
@@ -356,7 +387,7 @@ impl Index {
                         let d = &rows[slot].2;
                         keys.push(Key::Family(d.family));
                         keys.push(Key::Construction(d.construction.clone()));
-                        if self.unique_pool_program[slot] {
+                        if self.unique_pool_program_listing[slot] {
                             keys.push(Key::TickZero(d.pool.clone()));
                         }
                     }
@@ -375,7 +406,7 @@ impl Index {
                 Key::Family(_) => {
                     for &slot in self.by_key.get(&hashed(&key)).into_iter().flatten() {
                         mark(slot, &mut marked, &mut pending);
-                        if self.unique_pool_program[slot] {
+                        if self.unique_pool_program_family[slot] {
                             keys.push(Key::TickZero(rows[slot].2.pool.clone()));
                         }
                     }
@@ -383,8 +414,13 @@ impl Index {
                 Key::Construction(_) => {
                     for &slot in self.by_key.get(&hashed(&key)).into_iter().flatten() {
                         mark(slot, &mut marked, &mut pending);
-                        if !self.compiled_obs[slot] {
-                            keys.push(Key::Ambiguous(rows[slot].2.pool.clone()));
+                        // Non-determination listing/construction changes can only raise
+                        // `observed.identified[pool]` (revisiting `self.ambiguous[pool]`) when
+                        // this construction's group is itself ambiguous (`survivors.len() > 1`,
+                        // e.g. a governing document narrowing its candidate windows).
+                        let d = &rows[slot].2;
+                        if d.ambiguous {
+                            keys.push(Key::Ambiguous(d.pool.clone()));
                         }
                     }
                 }
@@ -795,12 +831,96 @@ mod tests {
         assert!(moved_unknown.contains(&ck("AMB-1")), "post-cut determination must withhold ambiguous pool");
 
         // 5. Adversarial soundness: ListingDeclared on UNIQUE-C MUST still withhold ALL pool
-        //    tick-zero claims because altering the sole construction of a program shifts `pool_programs`.
+        //    tick-zero claims because altering the sole member of a unique-program construction shifts `pool_programs`.
         let (moved_uniq, _) = index.moved(&[Key::Listing(ck("UNIQUE-C"))]);
         assert!(moved_uniq.contains(&ck("UNIQUE-C")));
         assert!(moved_uniq.contains(&ck("TZ-UNMEASURED")), "sole pool program change must withhold unmeasured tick-zero");
         assert!(moved_uniq.contains(&ck("TZ-MEASURED-1")), "sole pool program change must withhold measured tick-zero");
         assert!(moved_uniq.contains(&ck("TZ-MEASURED-2")), "sole pool program change must withhold measured tick-zero");
+    }
+
+    #[test]
+    fn declared_claims_multi_member_constructions_and_non_observed_listings_do_not_blast_pool() {
+        let shared = sample_program(1);
+        let declared_unique = sample_program(2);
+        let multi_unique = sample_program(3);
+        let make = |code: &str,
+                    fam: u8,
+                    constr: Option<&str>,
+                    dep_constr: &str,
+                    progs: Vec<Program>,
+                    tz: bool,
+                    amb: bool,
+                    obs: Option<ReadFixing>| {
+            let layer_name = format!("L-{code}");
+            let layer = Layer::new(&layer_name);
+            let span = ByteSpan::new(0, 4).unwrap();
+            LoweredClaim {
+                claim: ClaimKey { registry: "kalshi market".into(), code: code.into() },
+                clause: ClauseId::new(layer.clone(), span).unwrap(),
+                edge: format!("E-{code}"),
+                construction: constr.map(str::to_owned),
+                basis: Some(WallAuthority::Inferred {
+                    reader_version: "v1".into(),
+                    kind: "k".into(),
+                    pairs: 5,
+                    disagreements: 0,
+                }),
+                observation: CoordSpan::new(layer, span).unwrap(),
+                fixed: Bindings::new(),
+                slots: 0,
+                programs: progs.clone(),
+                reading: LoweredReading::Collapsed { program: progs[0].clone() },
+                observation_term: obs,
+                depends: Depends {
+                    family: [fam; 32],
+                    pool: "kalshi".into(),
+                    construction: dep_constr.into(),
+                    ancestors: Vec::new(),
+                    sources: Vec::new(),
+                    tick_zero: tz,
+                    ambiguous: amb,
+                },
+            }
+        };
+        let relation = LoweredJointRelation {
+            claims: vec![
+                // Declared claim (`construction: None`) with a unique program & no observation.
+                make("DECL-UNIQUE", 1, None, "c-decl", vec![declared_unique], false, false, None),
+                // Multi-member induced unique-program construction (2 members, no external sources, no obs).
+                make("MULTI-1", 2, Some("c-multi"), "c-multi", vec![multi_unique.clone()], false, false, None),
+                make("MULTI-2", 3, Some("c-multi"), "c-multi", vec![multi_unique], false, false, None),
+                // Measured tick-zero and ambiguous pool targets that must NOT be blasted.
+                make("TZ-OPEN", 4, Some("c-tz"), "c-tz", vec![shared.clone()], true, false, None),
+                make("AMB-OPEN", 5, Some("c-amb"), "c-amb", vec![shared], false, true, Some(sample_fixing(false))),
+            ],
+            ..LoweredJointRelation::default()
+        };
+        let index = Index::of(&relation);
+        let ck = |code: &str| ClaimKey { registry: "kalshi market".into(), code: code.into() };
+
+        // 1. Declared claim (`construction: None`) never enters `pool_programs` and has no observed group.
+        let (m_decl, _) = index.moved(&[Key::Listing(ck("DECL-UNIQUE"))]);
+        assert!(m_decl.contains(&ck("DECL-UNIQUE")));
+        assert!(!m_decl.contains(&ck("TZ-OPEN")), "declared claim must not blast pool tick-zero");
+        assert!(!m_decl.contains(&ck("AMB-OPEN")), "non-observed declared claim must not blast pool ambiguous");
+
+        // 2. Listing event on one member of a 2-member unique-program construction cannot empty it
+        //    and has no observed group -> must withhold only its construction, never TZ-OPEN or AMB-OPEN.
+        let (m_multi, _) = index.moved(&[Key::Listing(ck("MULTI-1"))]);
+        assert!(m_multi.contains(&ck("MULTI-1")));
+        assert!(m_multi.contains(&ck("MULTI-2")));
+        assert!(!m_multi.contains(&ck("TZ-OPEN")), "multi-member listing must not blast pool tick-zero");
+        assert!(!m_multi.contains(&ck("AMB-OPEN")), "non-observed construction must not blast pool ambiguous");
+
+        // 3. Adversarial soundness: a Determination on MULTI-1 CAN refute `c-multi`'s unique induced
+        //    program -> MUST still withhold TZ-OPEN!
+        let (m_multi_det, _) = index.moved(&[Key::Determination {
+            claim: ck("MULTI-1"),
+            family: Some([2; 32]),
+            pool: Some("kalshi".into()),
+        }]);
+        assert!(m_multi_det.contains(&ck("TZ-OPEN")), "determination on unique induced construction must withhold pool tick-zero");
     }
 
     #[test]
