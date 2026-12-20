@@ -1313,47 +1313,185 @@ enum SeedDist {
     },
 }
 
-fn expand_seed_dists(dists: Vec<SeedDist>, weights: &[Q]) -> Support {
+type ProjectedAtomPoint = (Vec<usize>, Vec<Vec<bool>>, Q);
+
+fn project_support_group(base: &Support, comp: &[usize]) -> Vec<ProjectedAtomPoint> {
     let mut merged: BTreeMap<(Vec<usize>, Vec<Vec<bool>>), Q> = BTreeMap::new();
-    for (dist, price) in dists.into_iter().zip(weights) {
-        if !price.is_negative() {
+    for (pt, mass) in base.points.iter().zip(&base.masses) {
+        if !mass.is_positive() {
             continue;
         }
-        let lambda = price.neg();
-        match dist {
-            SeedDist::Point(pt) => {
-                let entry = merged
-                    .entry((pt.worlds, pt.fills))
-                    .or_insert_with(Q::zero);
-                *entry = entry.add(&lambda);
+        let worlds: Vec<usize> = comp.iter().map(|&s| pt.worlds[s]).collect();
+        let fills: Vec<Vec<bool>> = comp.iter().map(|&s| pt.fills[s].clone()).collect();
+        let entry = merged.entry((worlds, fills)).or_insert_with(Q::zero);
+        *entry = entry.add(mass);
+    }
+    merged
+        .into_iter()
+        .filter(|(_, m)| m.is_positive())
+        .map(|((w, f), m)| (w, f, m))
+        .collect()
+}
+
+/// Reconstruct an exact feasible `Support` from `phase_one`'s active convex mixture without
+/// taking a Cartesian product `|active_cuts| * |μ_0|` across all scopes.
+///
+/// In `FactoredDomain`, single-scope `scope.terms` depend strictly on 1-scope marginals by
+/// linearity of expectation, while `d.atoms` couple only scopes within the same atom-connected
+/// component. Projecting the mixture onto each atom-connected component independently and
+/// coupling the exact component marginals on `[0, 1]` preserves every row expectation in
+/// `d.bounds` with 100% rational equality while collapsing support cardinality from
+/// `O(|active_cuts| * |μ_0|)` to `O(1 + sum_g (|supp_g| - 1))`.
+fn expand_seed_dists(
+    d: &FactoredDomain,
+    contact: FactoredPoint,
+    dists: Vec<SeedDist>,
+    weights: &[Q],
+) -> Result<Support> {
+    let n_scopes = d.scopes.len();
+    if n_scopes == 0 {
+        return Ok(Support {
+            points: vec![contact],
+            masses: vec![Q::one()],
+        });
+    }
+    let mut active: Vec<(SeedDist, Q)> = Vec::new();
+    for (dist, price) in dists.into_iter().zip(weights) {
+        if price.is_negative() {
+            active.push((dist, price.neg()));
+        }
+    }
+    if active.is_empty() {
+        return Err(invalid("phase_one produced empty active support"));
+    }
+    // Partition `0..n_scopes` strictly by `d.atoms` (ignoring linear `scope.terms` row sharing).
+    let mut parent: Vec<usize> = (0..n_scopes).collect();
+    for atom in &d.atoms {
+        if let Some((first, rest)) = atom.tests.split_first() {
+            for test in rest {
+                let a = root(&mut parent, first.scope);
+                let b = root(&mut parent, test.scope);
+                parent[b] = a;
             }
-            SeedDist::Mixed { base, overrides } => {
-                for (pt, mass) in base.points.iter().zip(&base.masses) {
-                    let w = lambda.mul(mass);
-                    if w.is_zero() {
-                        continue;
-                    }
-                    let mut worlds = pt.worlds.clone();
-                    let mut fills = pt.fills.clone();
-                    for (s, ow, of) in &overrides {
-                        worlds[*s] = *ow;
-                        fills[*s].clone_from(of);
-                    }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for s in 0..n_scopes {
+        groups.entry(root(&mut parent, s)).or_default().push(s);
+    }
+
+    let mut parts: Vec<Marginal> = Vec::with_capacity(groups.len());
+    for comp in groups.into_values() {
+        check_deadline()?;
+        let mut merged: BTreeMap<(Vec<usize>, Vec<Vec<bool>>), Q> = BTreeMap::new();
+        let mut untouched_base: Option<(Arc<Support>, Q)> = None;
+        let mut cached_proj: Option<(Arc<Support>, Vec<ProjectedAtomPoint>)> = None;
+
+        for (dist, lambda) in &active {
+            match dist {
+                SeedDist::Point(pt) => {
+                    let worlds: Vec<usize> = comp.iter().map(|&s| pt.worlds[s]).collect();
+                    let fills: Vec<Vec<bool>> = comp.iter().map(|&s| pt.fills[s].clone()).collect();
                     let entry = merged.entry((worlds, fills)).or_insert_with(Q::zero);
-                    *entry = entry.add(&w);
+                    *entry = entry.add(lambda);
+                }
+                SeedDist::Mixed { base, overrides } => {
+                    let mut local_ov: Vec<(usize, usize, &Vec<bool>)> = Vec::new();
+                    for (s, ow, of) in overrides {
+                        if let Ok(pos) = comp.binary_search(s) {
+                            local_ov.push((pos, *ow, of));
+                        }
+                    }
+                    if local_ov.is_empty() {
+                        match &mut untouched_base {
+                            Some((prev_base, acc)) if Arc::ptr_eq(prev_base, base) => {
+                                *acc = acc.add(lambda);
+                            }
+                            Some(_) => {
+                                let proj = project_support_group(base, &comp);
+                                for (bw, bf, bm) in proj {
+                                    let w = lambda.mul(&bm);
+                                    if w.is_positive() {
+                                        let entry = merged.entry((bw, bf)).or_insert_with(Q::zero);
+                                        *entry = entry.add(&w);
+                                    }
+                                }
+                            }
+                            None => {
+                                untouched_base = Some((Arc::clone(base), lambda.clone()));
+                            }
+                        }
+                    } else if local_ov.len() == comp.len() {
+                        let mut worlds = vec![0usize; comp.len()];
+                        let mut fills = vec![Vec::new(); comp.len()];
+                        for (pos, ow, of) in local_ov {
+                            worlds[pos] = ow;
+                            fills[pos].clone_from(of);
+                        }
+                        let entry = merged.entry((worlds, fills)).or_insert_with(Q::zero);
+                        *entry = entry.add(lambda);
+                    } else {
+                        let proj_ref = match &cached_proj {
+                            Some((prev_base, _)) if Arc::ptr_eq(prev_base, base) => None,
+                            Some(_) | None => Some(project_support_group(base, &comp)),
+                        };
+                        if let Some(proj) = proj_ref {
+                            cached_proj = Some((Arc::clone(base), proj));
+                        }
+                        let (_, proj) = cached_proj.as_ref().expect("populated above");
+                        for (bw, bf, bm) in proj {
+                            let w = lambda.mul(bm);
+                            if !w.is_positive() {
+                                continue;
+                            }
+                            let mut worlds = bw.clone();
+                            let mut fills = bf.clone();
+                            for &(pos, ow, of) in &local_ov {
+                                worlds[pos] = ow;
+                                fills[pos].clone_from(of);
+                            }
+                            let entry = merged.entry((worlds, fills)).or_insert_with(Q::zero);
+                            *entry = entry.add(&w);
+                        }
+                    }
                 }
             }
         }
-    }
-    let mut points = Vec::with_capacity(merged.len());
-    let mut masses = Vec::with_capacity(merged.len());
-    for ((worlds, fills), mass) in merged {
-        if mass.is_positive() {
-            points.push(FactoredPoint { worlds, fills });
-            masses.push(mass);
+        if let Some((base, acc)) = untouched_base {
+            if acc.is_positive() {
+                let proj_ref = match &cached_proj {
+                    Some((prev_base, _)) if Arc::ptr_eq(prev_base, &base) => None,
+                    Some(_) | None => Some(project_support_group(&base, &comp)),
+                };
+                if let Some(proj) = proj_ref {
+                    cached_proj = Some((base, proj));
+                }
+                let (_, proj) = cached_proj.as_ref().expect("populated above");
+                for (bw, bf, bm) in proj {
+                    let w = acc.mul(bm);
+                    if w.is_positive() {
+                        let entry = merged.entry((bw.clone(), bf.clone())).or_insert_with(Q::zero);
+                        *entry = entry.add(&w);
+                    }
+                }
+            }
         }
+        let mut points = Vec::with_capacity(merged.len());
+        let mut masses = Vec::with_capacity(merged.len());
+        for ((worlds, fills), mass) in merged {
+            if mass.is_positive() {
+                points.push(FactoredPoint { worlds, fills });
+                masses.push(mass);
+            }
+        }
+        parts.push(Marginal {
+            scopes: comp,
+            support: Support { points, masses },
+            cursor: 0,
+            end: Q::zero(),
+        });
     }
-    Support { points, masses }
+    couple(contact, parts)
 }
 
 /// Exact outer-relaxation LP including `d.atoms` (Fréchet upper / Boole lower bounds in
@@ -1714,14 +1852,15 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
             );
         }
         if shortfall.is_zero() {
-            let support = expand_seed_dists(dists, &lp.dual[t..]);
+            let support = expand_seed_dists(d, contact, dists, &lp.dual[t..])?;
             if profile {
                 eprintln!(
-                    "phase_one scopes={} rows={} atoms={} path=cutting_plane_witness iters={iter} active={t} cuts={} seconds={:.3}",
+                    "phase_one scopes={} rows={} atoms={} path=cutting_plane_witness iters={iter} active={t} cuts={} support_points={} seconds={:.3}",
                     d.scopes.len(),
                     d.bounds.len(),
                     d.atoms.len(),
                     values.len(),
+                    support.points.len(),
                     began.elapsed().as_secs_f64()
                 );
             }
@@ -1880,6 +2019,11 @@ mod phase_one_tests {
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "160-scope coupled phase_one took {elapsed:?} (expected < 2s)"
+        );
+        assert!(
+            support.points.len() <= 800,
+            "expanded Support must stay compact (<= 800 points, never cuts*|μ_0| explosion), got {}",
+            support.points.len()
         );
         assert!(
             meets_rows(&domain, &support).expect("meets_rows must succeed"),
