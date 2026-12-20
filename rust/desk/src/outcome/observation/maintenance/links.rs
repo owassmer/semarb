@@ -30,7 +30,7 @@ pub(super) struct Links {
     target_slots: BTreeMap<Key, Vec<usize>>,
     by_source: BTreeMap<Key, BTreeSet<usize>>,
     by_label: BTreeMap<Vec<u8>, BTreeSet<Key>>,
-    domains: BTreeMap<Name, Arc<WorldDomain>>,
+    domains: BTreeMap<Name, (Arc<WorldDomain>, cross::DomainCache)>,
     incident: BTreeMap<Name, BTreeSet<Name>>,
     projected: BTreeMap<Name, BTreeMap<Name, Vec<Name>>>,
 }
@@ -198,7 +198,7 @@ impl Links {
             }
         }
         for id in &dirty {
-            if let Some(old) = self.domains.remove(id) {
+            if let Some((old, _)) = self.domains.remove(id) {
                 for claim in &old.claims {
                     changed.insert((claim.origin.clone(), claim.listing.clone()));
                     unlink(
@@ -239,7 +239,8 @@ impl Links {
                     .or_default()
                     .insert(id.clone());
             }
-            self.domains.insert(id.clone(), domain.clone());
+            let cache = cross::DomainCache::new(domain);
+            self.domains.insert(id.clone(), (domain.clone(), cache));
             dirty.insert(id);
         }
         dirty
@@ -266,7 +267,7 @@ impl Links {
         // A structural revision can alter a conditional projection even
         // when the current marginal happens to be unchanged.
         for id in &dirty {
-            if let Some(domain) = self.domains.get(id) {
+            if let Some((domain, _)) = self.domains.get(id) {
                 changed.extend(
                     domain
                         .claims
@@ -297,21 +298,16 @@ impl Links {
             }
         }
         let mut affected = BTreeSet::new();
+        let mut transported =
+            market.transport_batch(&targets, &self.factors, &snapshot.projection);
         for key in targets {
             let id = SegmentId::Transport(key.clone());
             if let Some(old) = prior.block(&id) {
                 affected.extend(old.guards.keys().cloned());
             }
-            let next = self
-                .factors
-                .get(&key)
-                .filter(|_| snapshot.projection.members.contains_key(&key))
-                .map(|factors| {
-                    let mut output = Block::default();
-                    market.transport(&key, factors, &snapshot.projection, &mut output);
-                    affected.extend(output.guards.keys().cloned());
-                    output
-                });
+            let next = transported.remove(&key).inspect(|output| {
+                affected.extend(output.guards.keys().cloned());
+            });
             updates.insert(id, next);
         }
         for id in updates.keys() {
@@ -327,7 +323,7 @@ impl Links {
         for id in dirty {
             let output_id = SegmentId::Projection(id.clone());
             let old = self.projected.remove(&id);
-            let Some(domain) = self.domains.get(&id) else {
+            let Some((domain, cache)) = self.domains.get(&id) else {
                 if let Some(previous) = old {
                     changed.extend(previous.into_keys());
                 }
@@ -360,11 +356,13 @@ impl Links {
                 }
             }
             let mut output = Block::default();
-            let (rows, links) = cross::project(
+            let (rows, links) = cross::project_cached(
                 domain,
+                cache,
                 refs.into_iter(),
                 &guards,
                 &mut output.guards,
+                true,
                 |why| *output.refusals.entry(why.to_owned()).or_default() += 1,
             );
             output.laws = rows;
@@ -420,11 +418,14 @@ impl Links {
             let mut projected = Vec::new();
             for &id in &domains {
                 empty_out.clear();
-                let (rows, links) = cross::project(
-                    &self.domains[id],
+                let (domain, cache) = &self.domains[id];
+                let (rows, links) = cross::project_cached(
+                    domain,
+                    cache,
                     template.credal.laws.iter(),
                     &empty_guards,
                     &mut empty_out,
+                    false,
                     |why| *refusals.entry(why.to_owned()).or_default() += 1,
                 );
                 covered.extend(links.into_values().flatten());
@@ -461,11 +462,14 @@ impl Links {
         // consequence that had no informative bound at the original cut.
         let mut projected = Vec::new();
         for id in domains {
-            let (rows, links) = cross::project(
-                &self.domains[id],
+            let (domain, cache) = &self.domains[id];
+            let (rows, links) = cross::project_cached(
+                domain,
+                cache,
                 credal.laws.iter(),
                 &BTreeMap::new(),
                 &mut BTreeMap::new(),
+                false,
                 |why| *refusals.entry(why.to_owned()).or_default() += 1,
             );
             covered.extend(links.into_values().flatten());
@@ -517,13 +521,16 @@ mod tests {
             .or_default()
             .insert(source.clone());
         for void in [false, true] {
-            let domain = WorldDomain::compile(
-                vec![claim("observed", false), claim("linked", void)],
-                std::slice::from_ref(&factor),
-                &[],
-            )
-            .unwrap();
-            links.domains.insert(source.clone(), Arc::new(domain));
+            let domain = Arc::new(
+                WorldDomain::compile(
+                    vec![claim("observed", false), claim("linked", void)],
+                    std::slice::from_ref(&factor),
+                    &[],
+                )
+                .unwrap(),
+            );
+            let cache = cross::DomainCache::new(&domain);
+            links.domains.insert(source.clone(), (domain, cache));
             let mut branch = ConditionalLaw {
                 claims: vec![source.clone()],
                 guards: vec![],

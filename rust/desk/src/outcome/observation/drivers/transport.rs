@@ -42,8 +42,163 @@ impl Indication {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SrcRow {
+    Void,
+    Zero,
+    Pos,
+    Wild,
+}
+
+struct SourceColumn {
+    full: Q,
+    rows: Vec<SrcRow>,
+}
+
+fn prepare_source_column(rows: &[Vec<NormativeOutcome>], i: usize) -> Result<SourceColumn, &'static str> {
+    let mut full: Option<&Q> = None;
+    let mut zero = false;
+    let mut classes = Vec::with_capacity(rows.len());
+    for row in rows {
+        let src = row.get(i).ok_or("short source row")?;
+        let class = match src {
+            NormativeOutcome::Void => SrcRow::Void,
+            NormativeOutcome::Cash(q) => {
+                if q.is_zero() {
+                    zero = true;
+                    SrcRow::Zero
+                } else if q.is_positive() && full.is_none_or(|prior| prior == q) {
+                    full = Some(q);
+                    SrcRow::Pos
+                } else {
+                    return Err("market quote requires declared conversion for graded cash");
+                }
+            }
+            NormativeOutcome::Undefined | NormativeOutcome::Review => SrcRow::Wild,
+        };
+        classes.push(class);
+    }
+    let full = full
+        .filter(|_| zero)
+        .ok_or("no two cash endpoints in quoted relation")?
+        .clone();
+    Ok(SourceColumn {
+        full,
+        rows: classes,
+    })
+}
+
+struct PairOutcome {
+    outcome: Resolution,
+    allowed: [bool; 2],
+    excluded: [bool; 2],
+}
+
+/// Single `O(|rows|)` sweep computing exact `(allowed[2], excluded[2])` for every distinct target
+/// resolution in column `j`, algebraically identical to scanning `rows` per target outcome.
+fn pair_outcomes(
+    rows: &[Vec<NormativeOutcome>],
+    src: &SourceColumn,
+    j: usize,
+) -> Result<Vec<PairOutcome>, &'static str> {
+    let mut outcomes: Vec<Resolution> = Vec::new();
+    let mut seen_outcome: Vec<[bool; 2]> = Vec::new();
+    let mut wild_dst = [false; 2];
+    let mut first_dst: [Option<usize>; 2] = [None; 2];
+    let mut multi_dst = [false; 2];
+
+    for (row, &src_class) in rows.iter().zip(&src.rows) {
+        let dst = row.get(j).ok_or("short target row")?;
+        let dst_idx = match resolution_of(dst) {
+            Some(res) => {
+                let idx = match outcomes.iter().position(|o| o == &res) {
+                    Some(pos) => pos,
+                    None => {
+                        let pos = outcomes.len();
+                        outcomes.push(res);
+                        seen_outcome.push([false; 2]);
+                        pos
+                    }
+                };
+                Some(idx)
+            }
+            None => None,
+        };
+        let active_paid: [bool; 2] = match src_class {
+            SrcRow::Void => [false, false],
+            SrcRow::Zero => [true, false],
+            SrcRow::Pos => [false, true],
+            SrcRow::Wild => [true, true],
+        };
+        for paid in [0usize, 1usize] {
+            if !active_paid[paid] {
+                continue;
+            }
+            match dst_idx {
+                Some(idx) => {
+                    seen_outcome[idx][paid] = true;
+                    match first_dst[paid] {
+                        None => first_dst[paid] = Some(idx),
+                        Some(first) if first != idx => multi_dst[paid] = true,
+                        Some(_) => {}
+                    }
+                }
+                None => wild_dst[paid] = true,
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(outcomes.len());
+    for (idx, outcome) in outcomes.into_iter().enumerate() {
+        let mut allowed = [false; 2];
+        let mut excluded = [false; 2];
+        for paid in [0usize, 1usize] {
+            allowed[paid] = wild_dst[paid] || seen_outcome[idx][paid];
+            excluded[paid] = wild_dst[paid]
+                || multi_dst[paid]
+                || first_dst[paid].is_some_and(|first| first != idx);
+        }
+        out.push(PairOutcome {
+            outcome,
+            allowed,
+            excluded,
+        });
+    }
+    Ok(out)
+}
+
+fn project_from_pair(
+    outcomes: &[PairOutcome],
+    full: &Q,
+    price: &Indication,
+    error: f64,
+) -> Result<Vec<(Resolution, Q, Q)>, &'static str> {
+    let (lo, hi) = price
+        .price(full, error)
+        .ok_or("public quote outside settlement unit")?;
+    let floor = |outside: [bool; 2]| match outside {
+        [true, true] => 0.0,
+        [false, true] => 1.0 - hi,
+        [true, false] => lo,
+        [false, false] => 1.0 - super::QUOTE_EXECUTION_BUFFER - error,
+    };
+    let mut projected = Vec::new();
+    for item in outcomes {
+        if item.allowed == [true, true] && item.excluded == [true, true] {
+            continue;
+        }
+        let lower = down(floor(item.excluded).max(0.0));
+        let upper = up((1.0 - floor(item.allowed)).min(1.0));
+        if lower.is_positive() || upper != Q::one() {
+            projected.push((item.outcome.clone(), lower, upper));
+        }
+    }
+    Ok(projected)
+}
+
 /// Return all target resolutions forced (or excluded) by the low and high
 /// source grades, including non-bijective rows and explicit refund states.
+#[cfg(test)]
 fn project(
     rows: &[Vec<NormativeOutcome>],
     i: usize,
@@ -237,35 +392,50 @@ impl Market<'_> {
         quotes
     }
 
-    pub(in crate::outcome::observation) fn transport(
+    /// Transport public quote indications across all dirty `targets` in one batch: fetches
+    /// `self.quotes` once across the union of all participating claims and sweeps each unique
+    /// `(factor, quoted_source_i, active_target_j)` pair in `O(|rows|)` instead of `O(K^3 + K^2 R)`.
+    pub(in crate::outcome::observation) fn transport_batch(
         &self,
-        target_key: &Key,
-        factors: &[std::sync::Arc<JointFactor>],
+        targets: &BTreeSet<Key>,
+        factors_by_target: &BTreeMap<Key, Vec<std::sync::Arc<JointFactor>>>,
         index: &Projection,
-        output: &mut super::super::delta::Block,
-    ) {
-        let super::super::delta::Block {
-            laws,
-            guards: dependencies,
-            engines,
-            refusals,
-            ..
-        } = output;
-        let mut refuse = |why: &str| *refusals.entry(why.to_owned()).or_default() += 1;
+    ) -> BTreeMap<Key, super::super::delta::Block> {
         let active = &index.members;
-        let needed = factors
+        let mut active_targets: BTreeSet<Key> = BTreeSet::new();
+        let mut unique_factors: Vec<&JointFactor> = Vec::new();
+        let mut seen_ptrs: std::collections::HashSet<*const JointFactor> =
+            std::collections::HashSet::new();
+        let mut needed: BTreeSet<Key> = BTreeSet::new();
+        for key in targets {
+            if !active.contains_key(key) {
+                continue;
+            }
+            let Some(factors) = factors_by_target.get(key) else {
+                continue;
+            };
+            active_targets.insert(key.clone());
+            for factor in factors {
+                let ptr = std::sync::Arc::as_ptr(factor);
+                if seen_ptrs.insert(ptr) {
+                    unique_factors.push(factor.as_ref());
+                    for c in &factor.claims {
+                        needed.insert(claim_key(c));
+                    }
+                }
+            }
+        }
+        let mut blocks: BTreeMap<Key, super::super::delta::Block> = active_targets
             .iter()
-            .filter(|factor| {
-                factor
-                    .claims
-                    .iter()
-                    .any(|c| active.contains_key(&claim_key(c)))
-            })
-            .flat_map(|factor| factor.claims.iter().map(claim_key))
+            .map(|k| (k.clone(), super::super::delta::Block::default()))
             .collect();
+        if unique_factors.is_empty() {
+            return blocks;
+        }
         let sources = self.quotes(&needed);
-        let mut unique = BTreeSet::new();
-        for factor in factors {
+        type EngineTarget = (String, (String, Key));
+        let mut uniques: BTreeMap<Key, BTreeSet<EngineTarget>> = BTreeMap::new();
+        for factor in unique_factors {
             let Allowed::Rows(rows) = &factor.allowed else {
                 continue;
             };
@@ -284,49 +454,99 @@ impl Market<'_> {
                     error += super::measurement_error(*disagreements, *pairs);
                 }
             }
-            if error >= 1.0 {
-                refuse("unreliable public quote relation");
+            let mut target_cols: Vec<(usize, Key, &BTreeSet<String>)> = Vec::new();
+            for (j, target) in factor.claims.iter().enumerate() {
+                let key = claim_key(target);
+                if !active_targets.contains(&key) {
+                    continue;
+                }
+                if let Some(origins) = active.get(&key) {
+                    target_cols.push((j, key, origins));
+                }
+            }
+            if target_cols.is_empty() {
                 continue;
             }
+            if error >= 1.0 {
+                let mut refused_keys = BTreeSet::new();
+                for (_, key, _) in &target_cols {
+                    if refused_keys.insert(key) {
+                        if let Some(block) = blocks.get_mut(key) {
+                            *block
+                                .refusals
+                                .entry("unreliable public quote relation".to_owned())
+                                .or_default() += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut source_cols: Vec<(usize, &[Indication])> = Vec::new();
             for (i, source) in factor.claims.iter().enumerate() {
-                let Some(books) = sources.get(&claim_key(source)) else {
-                    continue;
-                };
-                for (j, target) in factor.claims.iter().enumerate() {
-                    if source == target {
+                if let Some(books) = sources.get(&claim_key(source)) {
+                    source_cols.push((i, books.as_slice()));
+                }
+            }
+            if source_cols.is_empty() {
+                continue;
+            }
+            for (i, books) in source_cols {
+                let prepared_src = prepare_source_column(rows, i);
+                for &(j, ref target_key, origins) in &target_cols {
+                    if factor.claims[i] == factor.claims[j] {
                         continue;
                     }
-                    let key = claim_key(target);
-                    if key != *target_key {
-                        continue;
-                    }
-                    let Some(origins) = active.get(&key) else {
+                    let Some(block) = blocks.get_mut(target_key) else {
                         continue;
                     };
+                    let src_col = match &prepared_src {
+                        Ok(col) => col,
+                        Err(why) => {
+                            *block.refusals.entry((*why).to_owned()).or_default() +=
+                                u64::try_from(books.len()).expect("quote count fits u64");
+                            continue;
+                        }
+                    };
+                    let pair = match pair_outcomes(rows, src_col, j) {
+                        Ok(pair) => pair,
+                        Err(why) => {
+                            *block.refusals.entry(why.to_owned()).or_default() +=
+                                u64::try_from(books.len()).expect("quote count fits u64");
+                            continue;
+                        }
+                    };
+                    let target_unique = uniques.entry(target_key.clone()).or_default();
                     for quote in books {
-                        let bounds = match project(rows, i, j, quote, error) {
+                        let bounds = match project_from_pair(&pair, &src_col.full, quote, error) {
                             Ok(bounds) => bounds,
                             Err(why) => {
-                                refuse(why);
+                                *block.refusals.entry(why.to_owned()).or_default() += 1;
                                 continue;
                             }
                         };
                         for origin in origins {
                             for (outcome, lower, upper) in &bounds {
                                 if lower.compare(upper) == Cmp::Greater {
-                                    refuse("contradictory market relation");
+                                    *block
+                                        .refusals
+                                        .entry("contradictory market relation".to_owned())
+                                        .or_default() += 1;
                                     continue;
                                 }
-                                let target = (origin.clone(), key.clone());
-                                unique.insert((quote.engine.clone(), target.clone()));
-                                let guards = dependencies.entry(target).or_default();
+                                let target = (origin.clone(), target_key.clone());
+                                target_unique.insert((quote.engine.clone(), target.clone()));
+                                let guards = block.guards.entry(target).or_default();
                                 for guard in &quote.guards {
                                     if !guards.contains(guard) {
                                         guards.push(guard.clone());
                                     }
                                 }
-                                laws.push(Law::World {
-                                    at: std::sync::Arc::from([(origin.clone(), key.clone(), outcome.clone())]),
+                                block.laws.push(Law::World {
+                                    at: std::sync::Arc::from([(
+                                        origin.clone(),
+                                        target_key.clone(),
+                                        outcome.clone(),
+                                    )]),
                                     lower: lower.clone(),
                                     upper: upper.clone(),
                                 });
@@ -336,9 +556,14 @@ impl Market<'_> {
                 }
             }
         }
-        for (engine, _) in unique {
-            *engines.entry(format!("{engine} cross-claim")).or_default() += 1;
+        for (key, unique) in uniques {
+            if let Some(block) = blocks.get_mut(&key) {
+                for (engine, _) in unique {
+                    *block.engines.entry(format!("{engine} cross-claim")).or_default() += 1;
+                }
+            }
         }
+        blocks
     }
 }
 
@@ -398,5 +623,33 @@ mod tests {
         assert!(high(&rows).unwrap().1.is_zero());
         rows.push(vec![yes, NormativeOutcome::Review]);
         assert!(high(&rows).is_none());
+
+        // Verify O(|rows|) single-sweep `pair_outcomes` + `project_from_pair` matches reference
+        // `project` bit-for-bit across complement, void, review wildcard, and multi-outcome rows.
+        let half = NormativeOutcome::Cash(intake::forecast::number("1/2").unwrap());
+        let cases = [
+            vec![
+                vec![NormativeOutcome::Cash(Q::one()), NormativeOutcome::Cash(Q::zero())],
+                vec![NormativeOutcome::Cash(Q::zero()), NormativeOutcome::Cash(Q::one())],
+            ],
+            vec![
+                vec![NormativeOutcome::Cash(Q::one()), NormativeOutcome::Cash(Q::zero())],
+                vec![NormativeOutcome::Cash(Q::zero()), NormativeOutcome::Cash(Q::one())],
+                vec![NormativeOutcome::Cash(Q::zero()), NormativeOutcome::Void],
+                vec![NormativeOutcome::Void, NormativeOutcome::Cash(Q::one())],
+            ],
+            vec![
+                vec![NormativeOutcome::Cash(Q::one()), NormativeOutcome::Cash(Q::zero())],
+                vec![NormativeOutcome::Cash(Q::zero()), NormativeOutcome::Review],
+                vec![NormativeOutcome::Undefined, half],
+            ],
+        ];
+        for case_rows in &cases {
+            let expected = project(case_rows, 0, 1, quote, 0.0);
+            let src = prepare_source_column(case_rows, 0).expect("valid binary source");
+            let pair = pair_outcomes(case_rows, &src, 1).expect("pair outcomes");
+            let got = project_from_pair(&pair, &src.full, quote, 0.0);
+            assert!(got == expected, "fast O(|rows|) transport must match reference bit-for-bit");
+        }
     }
 }
