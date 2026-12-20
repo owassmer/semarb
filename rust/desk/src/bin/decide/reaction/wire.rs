@@ -327,9 +327,9 @@ fn read(
 ) -> Result<(), String> {
     let reader = match reader {
         Some(reader) => reader,
-        None => {
-            reader.insert(TapeReader::open_with_rolling_limit(path, 0).map_err(|e| e.to_string())?)
-        }
+        None => reader.insert(
+            TapeReader::open_at_custody(path, tape::record::Seq(0)).map_err(|e| e.to_string())?,
+        ),
     };
     while let Some(env) = reader.read_next().map_err(|e| e.to_string())? {
         state.take(&env)?;
@@ -441,6 +441,131 @@ mod tests {
         }));
         drop(reader);
         drop(writer);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn order_transport_reads_custody_lane_only_skipping_ledger_and_rolling_segments() {
+        use tape::retention::StorageClass;
+        let path = std::env::temp_dir().join(format!(
+            "wire-custody-only-{}-{}",
+            std::process::id(),
+            tape::clock::now().monotonic_ns
+        ));
+        let writer = TapeWriter::open(&path, TapeConfig::unbounded()).unwrap();
+        writer.activate_custody_lane().unwrap();
+        writer
+            .append_durable(Record::Began {
+                run_id: 9,
+                monotonic_clock: "test".into(),
+                binary_sha256: [0; 32],
+            })
+            .unwrap();
+        // Write both a permanent catalog frame (`ledger_*.zst`) and a rolling market frame
+        // (`seg_*.zst`), then physically delete them on disk after sealing so any reader that
+        // touches non-custody stores fails loudly.
+        writer
+            .append_with_class(
+                Record::Frame {
+                    origin: "kalshi".into(),
+                    channel: "rest/markets".into(),
+                    account: String::new(),
+                    stream_id: 0,
+                    direction: tape::record::Direction::In,
+                    kind: 0,
+                    payload: b"{}".to_vec(),
+                },
+                StorageClass::Permanent,
+            )
+            .unwrap();
+        writer
+            .append_with_class(
+                Record::Frame {
+                    origin: "kalshi".into(),
+                    channel: "ws/book".into(),
+                    account: String::new(),
+                    stream_id: 1,
+                    direction: tape::record::Direction::In,
+                    kind: 0,
+                    payload: b"{}".to_vec(),
+                },
+                StorageClass::Rolling,
+            )
+            .unwrap();
+        let intent = writer
+            .append_durable(Record::OrderIntent {
+                client_order_id: "ord-custody".into(),
+                origin: "kalshi".into(),
+                account: "acct".into(),
+                asset: "USD".into(),
+                worst_debit: "1".into(),
+                worst_loss: "1".into(),
+                deadline_monotonic_ns: 100,
+                payload: vec![],
+            })
+            .unwrap();
+        let receipt = transport::Receipt {
+            schema: 1,
+            intent_seq: intent.seq.0,
+            run_id: 9,
+            origin: "kalshi".into(),
+            account: "acct".into(),
+            client_order_id: "ord-custody".into(),
+            transmission: None,
+            write_start_monotonic_ns: 40,
+            write_end_monotonic_ns: 80,
+            write_outcome: WriteOutcome::Flushed,
+            response_monotonic_ns: None,
+        };
+        writer
+            .append_durable(receipt.into_frame().unwrap())
+            .unwrap();
+        drop(writer);
+
+        let mut deleted_non_custody = 0usize;
+        for entry in std::fs::read_dir(&path).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().and_then(|e| e.to_str()) == Some("zst") {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name.split('_').next() != Some("custody") {
+                        std::fs::remove_file(&p).unwrap();
+                        deleted_non_custody += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            deleted_non_custody >= 2,
+            "test must physically delete both ledger_*.zst and seg_*.zst (deleted={deleted_non_custody})"
+        );
+
+        let mut state = Conversion {
+            run: 9,
+            ..Conversion::default()
+        };
+        state.opportunities.insert(
+            ([2; 32], 0),
+            Opportunity {
+                future: false,
+                ids: vec!["ord-custody".into()],
+            },
+        );
+        state.legs.insert(
+            "ord-custody".into(),
+            Leg {
+                origin: "kalshi".into(),
+                deadline: 100,
+                trigger: Some((20, 30)),
+                crossing_ns: 10,
+                ..Leg::default()
+            },
+        );
+        let mut reader = None;
+        read(&mut reader, &path, &mut state).unwrap();
+        assert_eq!(state.summary()["conversion"], "1/1");
+        assert_eq!(state.summary()["intent_legs"], 1);
+        assert_eq!(state.summary()["transport_legs"], 1);
+        drop(reader);
         std::fs::remove_dir_all(path).unwrap();
     }
 }

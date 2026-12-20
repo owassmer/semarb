@@ -5338,9 +5338,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
     if standby_socket.is_none() {
         handoff::own(&tape)?;
     }
-    let blobs = TapeReader::open(&tape)
-        .map_err(|e| format!("open tape: {e}"))?
-        .blob_store();
+    let blobs = tape::blob::BlobStore::for_tape_dir(&tape);
     // Start following publications before a potentially long checkpoint
     // restore. Authority still comes exclusively from recorded decisions.
     let mut follower = Follower::attach(&ring, Replica::new(blobs.clone()))

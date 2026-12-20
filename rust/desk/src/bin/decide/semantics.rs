@@ -1021,7 +1021,7 @@ pub(super) fn verify_recorded_catalog(
     use std::time::Instant;
 
     let socket = UnixListener::bind(tape.join("catalog")).map_err(|e| e.to_string())?;
-    let blobs = tape::store::TapeReader::open(tape).map_err(|e| e.to_string())?.blob_store();
+    let blobs = tape::blob::BlobStore::for_tape_dir(tape);
     let catalog = intake::ops::plane_ring(ring, intake::Plane::Catalog);
     let mut prefix = Follower::attach(&catalog, Replica::new_for(Some(intake::Plane::Catalog), Some(blobs.clone()))).map_err(|e| e.to_string())?;
     let mut book = Book::open(tape, desk::tape_bodies(blobs))?;
@@ -1200,7 +1200,7 @@ pub(super) fn verify_checkpoint_boot_catalog(
     use std::time::Instant;
 
     let socket = UnixListener::bind(tape.join("catalog")).map_err(|e| e.to_string())?;
-    let blobs = tape::store::TapeReader::open(tape).map_err(|e| e.to_string())?.blob_store();
+    let blobs = tape::blob::BlobStore::for_tape_dir(tape);
     let bodies = desk::tape_bodies(blobs.clone());
     let documents = Documents::at(tape)?;
     let epoch = documents.epoch(tape)?;

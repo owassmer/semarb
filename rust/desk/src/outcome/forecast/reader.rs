@@ -551,7 +551,7 @@ impl Reader {
                 record::{Record, Seq, ECONOMIC_INLINE_SCHEMA},
                 store::TapeReader,
             };
-            let mut input = TapeReader::open_at(tape, Seq(prior.seq)).map_err(reason)?;
+            let mut input = TapeReader::open_at_custody(tape, Seq(prior.seq)).map_err(reason)?;
             let env = input
                 .read_next()
                 .map_err(reason)?
