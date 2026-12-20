@@ -628,6 +628,12 @@ impl Feed {
         Ok(())
     }
 
+    /// Clear an unrecorded pending boundary when `folding.freeze` produces no publishable cut
+    /// (`Ok(None)` / `Err`) after `capture_boundary` already unpaused the empirical worker.
+    pub(super) fn discard_pending(&mut self) {
+        self.pending = None;
+    }
+
     #[cfg(test)]
     pub(super) fn verify(&mut self, tally: &Tally, cited: &Read, slots: &mut ReplaySlots) -> Result<(), String> {
         self.verify_with_live(tally, cited, slots, None)

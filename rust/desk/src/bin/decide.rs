@@ -5148,6 +5148,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         })
         .map_err(|e| format!("prepare thread: {e}"))?;
     let mut wake = ValuationWake { pending: tally.cut != 0, ..Default::default() };
+    let mut last_fill_evidence: (u64, Arc<desk::outcome::fills::FillEvidence>) = (0, Arc::default());
     let mut asked_stores = Instant::now();
     loop {
         // Freeze this prefix. New arrivals belong to the next valuation.
@@ -5172,10 +5173,12 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             portfolio.ready(state, until == Some(state.cut))
         };
         {
-            let mut emp_batch: Option<(empirical::DecisionGuard<'_>, bool)> = None;
+            // classified(measured_machine): cap one batched empirical pause during ledger bursts so `<ring>.changes` never laps
+            const EMP_BATCH_MAX: Duration = Duration::from_millis(250);
+            let mut emp_batch: Option<(empirical::DecisionGuard<'_>, bool, Instant)> = None;
             loop {
                 if until == Some(tally.cut) {
-                    if let Some((mut guard, dirty)) = emp_batch.take() {
+                    if let Some((mut guard, dirty, _)) = emp_batch.take() {
                         if dirty {
                             guard.refresh_grids(follower.view());
                         }
@@ -5193,9 +5196,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                         let prior_cut = tally.cut;
                         tally.step_published(&applied, follower.folded(), follower.heads())?;
                         if let Some(emp) = &empirical {
-                            let (guard, dirty) = match emp_batch.as_mut() {
+                            let (guard, dirty, started_batch) = match emp_batch.as_mut() {
                                 Some(batch) => batch,
-                                None => emp_batch.insert((emp.pause_for_decision()?, false)),
+                                None => emp_batch.insert((emp.pause_for_decision()?, false, Instant::now())),
                             };
                             *dirty |= guard.apply_step(
                                 prior_cut,
@@ -5203,13 +5206,20 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                                 &mut follower,
                                 &applied.outcome,
                             )?;
+                            if started_batch.elapsed() >= EMP_BATCH_MAX {
+                                if let Some((mut guard, dirty, _)) = emp_batch.take() {
+                                    if dirty {
+                                        guard.refresh_grids(follower.view());
+                                    }
+                                }
+                            }
                         }
                         chain = applied.chain;
                         wake.pending = true;
                     }
                     Followed::Gap { .. } => {
                         // Flush any dirty grids and drop the batched guard before `emp.jump` reacquires.
-                        if let Some((mut guard, dirty)) = emp_batch.take() {
+                        if let Some((mut guard, dirty, _)) = emp_batch.take() {
                             if dirty {
                                 guard.refresh_grids(follower.view());
                             }
@@ -5240,7 +5250,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     Followed::Level => break,
                 }
             }
-            if let Some((mut guard, dirty)) = emp_batch.take() {
+            if let Some((mut guard, dirty, _)) = emp_batch.take() {
                 if dirty {
                     guard.refresh_grids(follower.view());
                 }
@@ -5448,9 +5458,11 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let cut = follower.view().cut_u64();
             let custody = follower.view().last_stamp().ok_or("decision without a receipt stamp")?;
             let refreshing = Instant::now();
-            // Park the background empirical worker at a whole-receipt boundary (< 50 us) so
-            // live SHM `Cells` are guaranteed >= the empirical fold on every slot and replay
-            // reproduces this exact equal-evidence boundary byte-for-byte.
+            // Park the background empirical worker strictly across the `< 5 ms` atomic CoW
+            // boundary capture (`live_cells.sync` + `slot_witnesses` + `seal_read` + `O(|dirty|)`
+            // CoW `FillsSnapshot`) so `live_cells >= emp_fold` and `seal_read` monotonicity stay
+            // 100% replay-exact, then unpause `empirical` IMMEDIATELY before `folding.freeze()`
+            // (`projector_advance`) so `<ring>.changes` never laps.
             let emp_guard = empirical.pause_for_decision()?;
             let _ = live_cells
                 .sync(follower.market_mut())
@@ -5459,6 +5471,20 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let emp_witnesses = emp_guard.slot_witnesses();
             let ahead = live_cells.witnesses_ahead_of(&emp_witnesses);
             let live_read = market::commit_live_cells(&ahead);
+            let observed = tape::clock::now();
+            // A failed or unfunded read cannot rearm a spent timer. Only
+            // deadlines computed for the new menu describe future work.
+            wake = ValuationWake::default();
+            let boundary = if observed.monotonic_ns < custody.monotonic_ns
+                || observed.wall_ns == 0
+                || live_read.as_ref().is_some_and(|live| live.last_ns > observed.monotonic_ns)
+            {
+                drop(emp_guard);
+                Err("valuation clock or market cursor regressed".into())
+            } else {
+                // `capture_boundary` consumes `emp_guard`, immediately unpausing `empirical`.
+                emp_guard.capture_boundary(cut, observed.wall_ns, observed.monotonic_ns, live_read)
+            };
             let (clocks, changed) = folding.observe(
                 follower.market_mut(),
                 cut,
@@ -5467,91 +5493,65 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             );
             snapshot.refresh(&follower.folded().market, live_cells, &clocks, &changed)?;
             let refresh = refreshing.elapsed();
-            // Stamp the market read after fold housekeeping (observe/advance/refresh/checkpoint)
-            // completes so fold maintenance never eats the live authority clock.
-            let observed = tape::clock::now();
-            // A failed or unfunded read cannot rearm a spent timer. Only
-            // deadlines computed for the new menu describe future work.
-            wake = ValuationWake::default();
-            let frozen = if observed.monotonic_ns < custody.monotonic_ns
-                || observed.wall_ns == 0
-                || live_read.as_ref().is_some_and(|live| live.last_ns > observed.monotonic_ns)
-            {
-                Err("valuation clock or market cursor regressed".into())
-            } else {
-                let issued = view::Stamp {
-                    wall_ns: observed.wall_ns,
-                    monotonic_ns: observed.monotonic_ns,
-                };
-                folding.freeze(follower.folded(), &mut fold_compiler, issued, &tally.sleeves)
+            let frozen = match boundary {
+                Ok(boundary) => {
+                    let issued = view::Stamp {
+                        wall_ns: observed.wall_ns,
+                        monotonic_ns: observed.monotonic_ns,
+                    };
+                    match folding.freeze(follower.folded(), &mut fold_compiler, issued, &tally.sleeves) {
+                        Ok(Some(fold)) => Ok(Some((fold, boundary))),
+                        Ok(None) => {
+                            empirical.discard_pending();
+                            Ok(None)
+                        }
+                        Err(why) => {
+                            empirical.discard_pending();
+                            Err(why)
+                        }
+                    }
+                }
+                Err(why) => Err(why),
             };
             match frozen {
-                Ok(Some(fold)) => {
-                    match emp_guard.seal_decision(
+                Ok(Some((fold, boundary))) => {
+                    let sealed = boundary.into_sealed(
                         &fold.snapshot,
                         fold.reset,
-                        observed.wall_ns,
-                        observed.monotonic_ns,
-                        live_read,
-                    ) {
-                        Ok(sealed) => {
-                            let read = sealed.read.clone();
-                            let issue = PricingCut {
-                                cut,
-                                started,
-                                seed: Arc::new(FrozenSeed::capture_with(
-                                    &tally,
-                                    chain,
-                                    sealed.market_cursor,
-                                    Arc::clone(&sealed.fills_kinds),
-                                    Arc::clone(&sealed.rewards_kinds),
-                                )),
-                            };
-                            match tally.live_evidence_from_empirical(sealed) {
-                                Ok(evidence) => {
-                                    let change = Arc::new(conditional::Change::default());
-                                    schedule.send(PricingJob {
-                                        fold,
-                                        evidence,
-                                        zstar: zstar_tailer.as_ref().map(|reader| reader.current().clone()),
-                                        market: read,
-                                        chain,
-                                        ledger: ledger.clone(),
-                                        change: Arc::clone(&change),
-                                        issue,
-                                        reaction: snapshot.publication(),
-                                        refresh,
-                                        island_mode,
-                                    }).map_err(|_| "portfolio worker stopped")?;
-                                    portfolio.searching = Some(Search { cut, change });
-                                }
-                                Err(reason) => {
-                                    let timeout = issue.timeout();
-                                    submit_hub.dispatch(
-                                        "",
-                                        ScopeSubmitJob {
-                                            cut,
-                                            result: Err(reason),
-                                            snapshot: None,
-                                            seed: issue.seed,
-                                            timeout,
-                                        },
-                                    )?;
-                                }
-                            }
+                        &mut last_fill_evidence,
+                    );
+                    let read = sealed.read.clone();
+                    let issue = PricingCut {
+                        cut,
+                        started,
+                        seed: Arc::new(FrozenSeed::capture_with(
+                            &tally,
+                            chain,
+                            sealed.market_cursor,
+                            Arc::clone(&sealed.fills_kinds),
+                            Arc::clone(&sealed.rewards_kinds),
+                        )),
+                    };
+                    match tally.live_evidence_from_empirical(sealed) {
+                        Ok(evidence) => {
+                            let change = Arc::new(conditional::Change::default());
+                            schedule.send(PricingJob {
+                                fold,
+                                evidence,
+                                zstar: zstar_tailer.as_ref().map(|reader| reader.current().clone()),
+                                market: read,
+                                chain,
+                                ledger: ledger.clone(),
+                                change: Arc::clone(&change),
+                                issue,
+                                reaction: snapshot.publication(),
+                                refresh,
+                                island_mode,
+                            }).map_err(|_| "portfolio worker stopped")?;
+                            portfolio.searching = Some(Search { cut, change });
                         }
                         Err(reason) => {
-                            let issue = PricingCut {
-                                cut,
-                                started,
-                                seed: Arc::new(FrozenSeed::capture_with(
-                                    &tally,
-                                    chain,
-                                    None,
-                                    Arc::default(),
-                                    Arc::default(),
-                                )),
-                            };
+                            empirical.discard_pending();
                             let timeout = issue.timeout();
                             submit_hub.dispatch(
                                 "",
@@ -5567,11 +5567,9 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     }
                 }
                 Ok(None) => {
-                    drop(emp_guard);
                     wake = ValuationWake::priced(&[folding.bankroll.next_deadline()]);
                 }
                 Err(reason) => {
-                    drop(emp_guard);
                     let issue = PricingCut {
                         cut,
                         started,

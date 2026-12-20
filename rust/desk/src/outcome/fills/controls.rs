@@ -60,6 +60,18 @@ fn price(
     assert_eq!(Arc::strong_count(&snapshot.index), before_count);
     let (laws, refusals) = carried.price_all(scoped, &mut FillIndex::default()).unwrap();
     assert!((rows(&laws), refusals) == warm, "unchanged entries carried forward price alike");
+    // Boundary CoW snapshot materialized off-lock must match `evidence()` bit-for-bit both cold
+    // and incrementally across cuts.
+    let snap1 = fills.boundary_snapshot(None);
+    let from_snap1 = snap1.into_evidence(&FillEvidence::default(), &snapshot, routes);
+    assert_eq!(Arc::strong_count(&snapshot.index), before_count);
+    let (laws, refusals) = from_snap1.price_all(scoped, &mut FillIndex::default()).unwrap();
+    assert!((rows(&laws), refusals) == warm, "cold boundary_snapshot matches fold");
+    let snap2 = fills.boundary_snapshot(Some(&snap1));
+    let from_snap2 = snap2.into_evidence(&from_snap1, &snapshot, routes);
+    assert_eq!(Arc::strong_count(&snapshot.index), before_count);
+    let (laws, refusals) = from_snap2.price_all(scoped, &mut FillIndex::default()).unwrap();
+    assert!((rows(&laws), refusals) == warm, "incremental boundary_snapshot matches fold");
     warm
 }
 

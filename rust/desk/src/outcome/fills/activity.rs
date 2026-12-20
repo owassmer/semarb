@@ -1278,6 +1278,19 @@ impl Activity {
         )
     }
 
+    /// Every book key currently tracked by `Activity` (used only on cold `FillsSnapshot` build).
+    pub(super) fn all_book_names(&self) -> Vec<(String, Key)> {
+        let mut out = Vec::new();
+        for (origin, books) in &self.books {
+            for (registry, entries) in &books.registries {
+                for code in entries.keys() {
+                    out.push((origin.clone(), (registry.clone(), code.clone())));
+                }
+            }
+        }
+        out
+    }
+
     /// Snapshot of all active socket coverage windows (`~123` entries across all venues).
     pub(super) fn socket_clocks(&self) -> SocketWindows {
         let mut out: SocketWindows = std::collections::HashMap::with_capacity(self.books.len());

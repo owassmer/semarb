@@ -152,6 +152,11 @@ impl Flow {
         )
     }
 
+    /// Every listing key currently tracked by `Flow` (used only on cold `FillsSnapshot` build).
+    pub(super) fn all_tracked_names(&self) -> impl Iterator<Item = &(String, Key)> + '_ {
+        self.versions.keys()
+    }
+
     /// The prints counted on one listing, by resting side.
     pub(super) fn prints_of(&self, name: &(String, Key)) -> ListingPrints {
         let side = |buy: bool| self.prices.get(&(name.0.clone(), name.1.clone(), buy)).cloned();

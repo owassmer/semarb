@@ -9,7 +9,7 @@
 use super::{market, prediction};
 use desk::markout::latency::RoundTrips;
 use desk::outcome::{
-    fills::{Count as FillCount, FillEvidence, Kind as FillKind},
+    fills::{Count as FillCount, FillEvidence, FillsSnapshot, Kind as FillKind},
     menu::PricingSnapshot,
     observation::PricingSnapshot as ObservationSnapshot,
     reward::{Count as RewardCount, Kind as RewardKind, RewardGridSnapshot, Rewards},
@@ -59,7 +59,8 @@ struct Core {
     feed: market::Feed,
     lane: Lane,
     grids: Arc<RewardGridSnapshot>,
-    last_fill_evidence: Arc<FillEvidence>,
+    last_fills_snapshot: Option<FillsSnapshot>,
+    epoch: u64,
     cut: u64,
     fatal: Option<String>,
 }
@@ -100,6 +101,60 @@ impl Drop for DecisionGuard<'_> {
         if let Ok(mut state) = lock.lock() {
             state.paused = false;
             cvar.notify_one();
+        }
+    }
+}
+
+/// Immutable CoW empirical snapshot captured inside `< 5 ms` while `DecisionGuard` is held so
+/// the background `empirical` worker unpauses immediately before `folding.freeze()` runs
+/// (`projector_advance`), preventing `<ring>.changes` laps without deep-cloning 200k+ books or
+/// weakening discontinuity soundness and replay parity.
+pub(super) struct CapturedBoundary {
+    epoch: u64,
+    read: market::Read,
+    obs: ObservationSnapshot,
+    obs_digest: [u8; 32],
+    fills_snapshot: FillsSnapshot,
+    fills_digest: [u8; 32],
+    fills_kinds: Arc<BTreeMap<FillKind, FillCount>>,
+    rewards: Rewards,
+    rewards_digest: [u8; 32],
+    rewards_kinds: Arc<BTreeMap<RewardKind, RewardCount>>,
+    routes: RoundTrips,
+    market_cursor: Option<(u64, u64)>,
+}
+
+impl CapturedBoundary {
+    /// Materialize owned `FillEvidence` against the frozen `PricingSnapshot` strictly from the
+    /// boundary-captured CoW `FillsSnapshot` (zero lock on the unpaused `empirical` worker).
+    /// Automatically resets `last_fill_evidence` whenever `reset` or `Handle::jump()` bumped
+    /// `epoch`.
+    pub(super) fn into_sealed(
+        self,
+        snapshot: &PricingSnapshot,
+        reset: bool,
+        last_fill_evidence: &mut (u64, Arc<FillEvidence>),
+    ) -> SealedDecision {
+        let empty = FillEvidence::default();
+        let previous = if reset || last_fill_evidence.0 != self.epoch {
+            &empty
+        } else {
+            &last_fill_evidence.1
+        };
+        let fills = Arc::new(self.fills_snapshot.into_evidence(previous, snapshot, &self.routes));
+        *last_fill_evidence = (self.epoch, Arc::clone(&fills));
+        SealedDecision {
+            read: self.read,
+            obs: self.obs,
+            obs_digest: self.obs_digest,
+            fills,
+            fills_digest: self.fills_digest,
+            fills_kinds: self.fills_kinds,
+            rewards: self.rewards,
+            rewards_digest: self.rewards_digest,
+            rewards_kinds: self.rewards_kinds,
+            routes: self.routes,
+            market_cursor: self.market_cursor,
         }
     }
 }
@@ -163,16 +218,16 @@ impl DecisionGuard<'_> {
         core.grids = Arc::new(core.prediction.rewards.snapshot_grids(view, &now));
     }
 
-    /// Seal immutable empirical evidence and the decision-boundary [`market::Read`] (including
-    /// any live SHM cell delta ahead of the background empirical cursor), then unpause the worker.
-    pub(super) fn seal_decision(
+    /// Capture the exact decision-boundary CoW empirical snapshot and [`market::Read`] while the
+    /// empirical worker is parked (`O(|dirty|)`), then consume `self` to unpause the worker
+    /// immediately before `folding.freeze()` runs.
+    pub(super) fn capture_boundary(
         mut self,
-        snapshot: &PricingSnapshot,
-        reset: bool,
+        cut: u64,
         wall_ns: u64,
         monotonic_ns: u64,
         live_cells: Option<market::LiveCellsRead>,
-    ) -> Result<SealedDecision, String> {
+    ) -> Result<CapturedBoundary, String> {
         let core = self.core_mut();
         let routes = core.prediction.round_trips();
         let obs_digest = core.prediction.obs.digest();
@@ -180,25 +235,24 @@ impl DecisionGuard<'_> {
         let rewards_digest = core.prediction.rewards.digest();
         let read = core
             .feed
-            .seal_read(snapshot.cut, &obs_digest, wall_ns, monotonic_ns, live_cells)?;
-        let empty = FillEvidence::default();
-        let previous = if reset {
-            &empty
-        } else {
-            &core.last_fill_evidence
-        };
-        let fills = Arc::new(core.prediction.fills.evidence(previous, snapshot, &routes));
-        core.last_fill_evidence = Arc::clone(&fills);
+            .seal_read(cut, &obs_digest, wall_ns, monotonic_ns, live_cells)?;
+        let fills_snapshot = core
+            .prediction
+            .fills
+            .boundary_snapshot(core.last_fills_snapshot.as_ref());
+        core.last_fills_snapshot = Some(fills_snapshot.clone());
         let obs = core.prediction.obs.pricing_snapshot();
         let rewards = core.prediction.rewards.counts();
         let fills_kinds = Arc::clone(core.prediction.fills.kinds());
         let rewards_kinds = Arc::clone(core.prediction.rewards.kinds());
         let market_cursor = core.prediction.market_cursor();
-        Ok(SealedDecision {
+        let epoch = core.epoch;
+        Ok(CapturedBoundary {
+            epoch,
             read,
             obs,
             obs_digest,
-            fills,
+            fills_snapshot,
             fills_digest,
             fills_kinds,
             rewards,
@@ -239,7 +293,8 @@ impl Handle {
             feed,
             lane,
             grids,
-            last_fill_evidence: Arc::default(),
+            last_fills_snapshot: None,
+            epoch: 1,
             cut,
             fatal: None,
         }));
@@ -354,9 +409,17 @@ impl Handle {
         core.lane = Lane::of(folded.market.clone(), &folded.view);
         let now = current_utc(&folded.view);
         core.grids = Arc::new(core.prediction.rewards.snapshot_grids(&folded.view, &now));
-        core.last_fill_evidence = Arc::default();
+        core.last_fills_snapshot = None;
+        core.epoch = core.epoch.wrapping_add(1);
         core.cut = to;
         Ok(())
+    }
+
+    /// Clear an unrecorded pending market boundary if `folding.freeze` yielded no cut.
+    pub(super) fn discard_pending(&self) {
+        if let Ok(mut core) = self.core.lock() {
+            core.feed.discard_pending();
+        }
     }
 
     /// Acknowledge a durable decision receipt so its pending drain prefix advances cleanly
@@ -626,8 +689,19 @@ mod tests {
         let live_read = market::commit_live_cells(&ahead);
         assert!(live_read.is_some());
 
-        let mut folded = Folded { view: View::default(), market: live_market.clone() };
         let stamp = view::Stamp { wall_ns: 10_000_000, monotonic_ns: 10_000_000 };
+        // Capture the atomic CoW empirical boundary + live_cells delta inside the short guard and
+        // immediately drop `guard` BEFORE `projector.advance` runs!
+        let boundary = guard
+            .capture_boundary(0, stamp.wall_ns, stamp.monotonic_ns, live_read)
+            .unwrap();
+
+        // While the slow freeze runs, publish receipt 4 to `<ring>.changes`: the unpaused
+        // background empirical worker must drain it continuously instead of stalling & lapping!
+        publish(slot_b, 4, 48, 58);
+        handle.drain_to_idle().unwrap();
+
+        let mut folded = Folded { view: View::default(), market: live_market.clone() };
         folded.apply(
             0,
             stamp,
@@ -651,22 +725,39 @@ mod tests {
         let slots = (0..folded.market.cells().len()).collect();
         projector.observe(&slots, &clocks);
         let snap = projector.advance(&folded, bankroll, clocks, stamp).unwrap();
-        let sealed = guard
-            .seal_decision(&snap, true, stamp.wall_ns, stamp.monotonic_ns, live_read)
-            .unwrap();
+        let mut last_fill_evidence = (0u64, Arc::new(FillEvidence::default()));
+        let sealed = boundary.into_sealed(&snap, true, &mut last_fill_evidence);
         assert!(sealed.read.live_cells.is_some());
+        assert_eq!(last_fill_evidence.0, 1);
         handle.recorded_cut(snap.cut).unwrap();
         // Sibling island acking the exact same sealed cut must also succeed cleanly.
         handle.recorded_cut(snap.cut).unwrap();
 
-        // After unpausing and draining to idle, the worker catches up to receipt 3 and delta clears.
-        handle.drain_to_idle().unwrap();
+        // Background worker already drained receipt 4 while `projector.advance` ran; sync live
+        // reader to receipt 4 and confirm delta is empty.
+        let _ = live_reader.sync(&mut live_market).unwrap();
         let guard2 = handle.pause_for_decision().unwrap();
         assert!(
             live_reader.witnesses_ahead_of(&guard2.slot_witnesses()).is_empty(),
-            "after worker catches up, live_cells delta must clear to empty"
+            "empirical worker must have drained receipt 4 continuously during freeze"
         );
         drop(guard2);
+        // Adversarial control: discarding an unused pending boundary leaves handle clean.
+        let guard3 = handle.pause_for_decision().unwrap();
+        let _unused = guard3
+            .capture_boundary(0, stamp.wall_ns + 1, stamp.monotonic_ns + 1, None)
+            .unwrap();
+        handle.discard_pending();
+        // Adversarial control: jump() bumps epoch so `into_sealed` automatically discards stale
+        // `last_fill_evidence` without the caller tracking jump resets manually.
+        handle.jump(0, &folded).unwrap();
+        let guard4 = handle.pause_for_decision().unwrap();
+        let b4 = guard4
+            .capture_boundary(0, stamp.wall_ns + 2, stamp.monotonic_ns + 2, None)
+            .unwrap();
+        let _ = b4.into_sealed(&snap, false, &mut last_fill_evidence);
+        assert_eq!(last_fill_evidence.0, 2, "jump must advance epoch and reset fill evidence carry");
+        handle.discard_pending();
         drop(handle);
         drop(cells);
         std::fs::remove_dir_all(&dir).unwrap();

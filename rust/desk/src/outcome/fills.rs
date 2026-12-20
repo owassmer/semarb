@@ -10,7 +10,7 @@ mod depth;
 mod resting;
 mod segments;
 mod evidence;
-pub use evidence::FillEvidence;
+pub use evidence::{FillEvidence, FillsSnapshot};
 pub use segments::FillLaws;
 
 use super::{

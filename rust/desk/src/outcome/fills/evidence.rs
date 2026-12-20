@@ -36,7 +36,33 @@ type Exposure = (u64, u64);
 type ColdRead = (Option<Exposure>, Option<Exposure>, Option<u64>);
 type Shard = HashMap<Key, BookEntry>;
 type OriginShards = Vec<Arc<Shard>>;
+type WindowShard = HashMap<Key, BookWindow>;
+type WindowShards = Vec<Arc<WindowShard>>;
+type PrintEntry = (Option<u64>, resting::ListingPrints);
+type PrintShard = HashMap<Key, PrintEntry>;
+type PrintShards = Vec<Arc<PrintShard>>;
 type SocketTable<T> = HashMap<String, HashMap<(u64, u64), T>>;
+
+/// Immutable CoW-sharded boundary snapshot of [`Fills`], captured in `O(|dirty|)` (`< 1 ms`)
+/// inside `DecisionGuard` so the background empirical worker unpauses immediately before
+/// `folding.freeze()` (`projector_advance`), and materialized into [`FillEvidence`] off-lock.
+#[derive(Clone)]
+pub struct FillsSnapshot {
+    activity_tracking: (u32, u64),
+    flow_tracking: (u32, u64),
+    prev_activity_tracking: Option<(u32, u64)>,
+    prev_flow_tracking: Option<(u32, u64)>,
+    dirty_activity: Vec<(String, Key)>,
+    dirty_flow: Vec<(String, Key)>,
+    activity_windows: HashMap<String, WindowShards>,
+    flow_prints: HashMap<String, PrintShards>,
+    sockets: Arc<SocketTable<SocketWindow>>,
+    triggers: Arc<TriggerSnapshot>,
+    flow_clock: resting::FlowClock,
+    kinds: Arc<BTreeMap<Kind, Count>>,
+    unmeasured: u64,
+    statistics: Arc<Statistics>,
+}
 
 fn shard_of(key: &Key) -> usize {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -246,9 +272,17 @@ fn empty_shards() -> OriginShards {
     (0..SHARDS).map(|_| Arc::new(HashMap::new())).collect()
 }
 
-fn build_entry(
-    activity: &Activity,
-    flow: &resting::Flow,
+fn empty_window_shards() -> WindowShards {
+    (0..SHARDS).map(|_| Arc::new(HashMap::new())).collect()
+}
+
+fn empty_print_shards() -> PrintShards {
+    (0..SHARDS).map(|_| Arc::new(HashMap::new())).collect()
+}
+
+fn build_entry_with(
+    window: Option<BookWindow>,
+    flow_info: Option<(Option<u64>, impl FnOnce() -> resting::ListingPrints)>,
     snapshot: &PricingSnapshot,
     name: &(String, Key),
     prev_entry: Option<&BookEntry>,
@@ -269,29 +303,103 @@ fn build_entry(
         continuity: books.clocks.continuity(name),
         shared,
         own_observed_ns: if shared.is_some() { None } else { books.observed(name) },
-        window: activity.book_window_evidence(name),
+        window,
     });
-    let prints = if flow.tracks(name) {
-        let print_version = flow.version(name);
-        let print_dirty = book_dirty || listing_dirty;
-        let reused = prev_entry.and_then(|kept| {
-            kept.prints
-                .as_ref()
-                .filter(|p| !print_dirty && p.version == print_version && print_version.is_some())
-                .map(Arc::clone)
-        });
-        Some(match reused {
-            Some(kept) => kept,
-            None => Arc::new(PrintEvidence {
-                version: print_version,
-                prints: flow.prints_of(name),
-                close: resting::close_of(snapshot, name),
-            }),
-        })
+    let prints = match flow_info {
+        Some((print_version, load_prints)) => {
+            let print_dirty = book_dirty || listing_dirty;
+            let reused = prev_entry.and_then(|kept| {
+                kept.prints
+                    .as_ref()
+                    .filter(|p| !print_dirty && p.version == print_version && print_version.is_some())
+                    .map(Arc::clone)
+            });
+            Some(match reused {
+                Some(kept) => kept,
+                None => Arc::new(PrintEvidence {
+                    version: print_version,
+                    prints: load_prints(),
+                    close: resting::close_of(snapshot, name),
+                }),
+            })
+        }
+        None => None,
+    };
+    BookEntry { book, clock, prints }
+}
+
+fn build_entry(
+    activity: &Activity,
+    flow: &resting::Flow,
+    snapshot: &PricingSnapshot,
+    name: &(String, Key),
+    prev_entry: Option<&BookEntry>,
+    book_dirty: bool,
+    listing_dirty: bool,
+) -> BookEntry {
+    let flow_info = if flow.tracks(name) {
+        Some((flow.version(name), || flow.prints_of(name)))
     } else {
         None
     };
-    BookEntry { book, clock, prints }
+    build_entry_with(
+        activity.book_window_evidence(name),
+        flow_info,
+        snapshot,
+        name,
+        prev_entry,
+        book_dirty,
+        listing_dirty,
+    )
+}
+
+fn refresh_shared_observed(
+    mut live_reps: SocketTable<Key>,
+    entries: &HashMap<String, OriginShards>,
+    books: &BookIndex,
+    fallback_member: impl Fn(&str, u64, u64) -> Option<(String, Key)>,
+) -> (SocketTable<Key>, SocketTable<u64>) {
+    let mut shared_observed: SocketTable<u64> = HashMap::with_capacity(live_reps.len());
+    let origins: Vec<String> = live_reps.keys().cloned().collect();
+    for origin in origins {
+        let Some(by_sock) = live_reps.get_mut(origin.as_str()) else {
+            continue;
+        };
+        let socks: Vec<(u64, u64)> = by_sock.keys().copied().collect();
+        let mut obs_by_sock: HashMap<(u64, u64), u64> = HashMap::with_capacity(socks.len());
+        for sock in socks {
+            let rep = by_sock.get(&sock).expect("socket rep present");
+            let rep_name = (origin.clone(), rep.clone());
+            let valid_name = if books.clocks.shared_clock(&rep_name) == Some(sock) {
+                Some(rep_name)
+            } else {
+                let replacement = fallback_member(origin.as_str(), sock.0, sock.1).or_else(|| {
+                    entries.get(origin.as_str()).and_then(|shards| {
+                        find_socket_rep_in_shards(origin.as_str(), shards, sock, books)
+                            .map(|listing| (origin.clone(), listing))
+                    })
+                });
+                if let Some(ref found) = replacement {
+                    by_sock.insert(sock, found.1.clone());
+                } else {
+                    by_sock.remove(&sock);
+                }
+                replacement
+            };
+            if let Some(name) = valid_name {
+                if let Some(obs) = books.observed(&name) {
+                    obs_by_sock.insert(sock, obs);
+                }
+            }
+        }
+        if by_sock.is_empty() {
+            live_reps.remove(origin.as_str());
+        }
+        if !obs_by_sock.is_empty() {
+            shared_observed.insert(origin, obs_by_sock);
+        }
+    }
+    (live_reps, shared_observed)
 }
 
 fn find_socket_rep_in_shards(
@@ -449,51 +557,10 @@ impl Fills {
             (entries, socket_reps)
         };
 
-        // Refresh connection-level observed timestamps once per sequenced socket (~123 lookups).
-        let mut live_reps = socket_reps;
-        let mut shared_observed: SocketTable<u64> = HashMap::with_capacity(live_reps.len());
-        let origins: Vec<String> = live_reps.keys().cloned().collect();
-        for origin in origins {
-            let Some(by_sock) = live_reps.get_mut(origin.as_str()) else {
-                continue;
-            };
-            let socks: Vec<(u64, u64)> = by_sock.keys().copied().collect();
-            let mut obs_by_sock: HashMap<(u64, u64), u64> = HashMap::with_capacity(socks.len());
-            for sock in socks {
-                let rep = by_sock.get(&sock).expect("socket rep present");
-                let rep_name = (origin.clone(), rep.clone());
-                let valid_name = if books.clocks.shared_clock(&rep_name) == Some(sock) {
-                    Some(rep_name)
-                } else {
-                    let replacement = self
-                        .activity
-                        .socket_member(origin.as_str(), sock.0, sock.1, books)
-                        .or_else(|| {
-                            entries.get(origin.as_str()).and_then(|shards| {
-                                find_socket_rep_in_shards(origin.as_str(), shards, sock, books)
-                                    .map(|listing| (origin.clone(), listing))
-                            })
-                        });
-                    if let Some(ref found) = replacement {
-                        by_sock.insert(sock, found.1.clone());
-                    } else {
-                        by_sock.remove(&sock);
-                    }
-                    replacement
-                };
-                if let Some(name) = valid_name {
-                    if let Some(obs) = books.observed(&name) {
-                        obs_by_sock.insert(sock, obs);
-                    }
-                }
-            }
-            if by_sock.is_empty() {
-                live_reps.remove(origin.as_str());
-            }
-            if !obs_by_sock.is_empty() {
-                shared_observed.insert(origin, obs_by_sock);
-            }
-        }
+        let (live_reps, shared_observed) =
+            refresh_shared_observed(socket_reps, &entries, books, |origin, stream, epoch| {
+                self.activity.socket_member(origin, stream, epoch, books)
+            });
 
         FillEvidence {
             cut: snapshot.cut,
@@ -507,6 +574,288 @@ impl Fills {
             routes: routes.clone(),
             triggers,
             flow: self.flow.clock(),
+            kinds: Arc::clone(&self.kinds),
+            unmeasured: self.unmeasured,
+            statistics: Arc::clone(&self.statistics),
+            quotes: Arc::new(quotes_of(snapshot)),
+        }
+    }
+
+    /// Capture an owned CoW-sharded boundary snapshot of `self` in `O(|dirty|)` without deep-cloning
+    /// the 200k+ book `Activity` and `Flow` trees inside `DecisionGuard`.
+    pub fn boundary_snapshot(&self, previous: Option<&FillsSnapshot>) -> FillsSnapshot {
+        let activity_tracking = self.activity.tracking();
+        let flow_tracking = self.flow.tracking();
+        let (activity_windows, prev_activity_tracking, dirty_activity) = match previous.and_then(|p| {
+            self.activity
+                .dirty_since(p.activity_tracking.0, p.activity_tracking.1)
+                .map(|dirty| (p, dirty))
+        }) {
+            Some((prev, dirty_iter)) => {
+                let mut windows = prev.activity_windows.clone();
+                let mut dirty = Vec::new();
+                for name in dirty_iter {
+                    dirty.push(name.clone());
+                    let idx = shard_of(&name.1);
+                    match self.activity.book_window_evidence(name) {
+                        Some(w) => {
+                            let shards = match windows.get_mut(name.0.as_str()) {
+                                Some(s) => s,
+                                None => windows.entry(name.0.clone()).or_insert_with(empty_window_shards),
+                            };
+                            Arc::make_mut(&mut shards[idx]).insert(name.1.clone(), w);
+                        }
+                        None => {
+                            if let Some(shards) = windows.get_mut(name.0.as_str()) {
+                                if shards[idx].contains_key(&name.1) {
+                                    Arc::make_mut(&mut shards[idx]).remove(&name.1);
+                                }
+                            }
+                        }
+                    }
+                }
+                (windows, Some(prev.activity_tracking), dirty)
+            }
+            None => {
+                let mut raw: HashMap<String, Vec<WindowShard>> = HashMap::new();
+                for name in self.activity.all_book_names() {
+                    if let Some(w) = self.activity.book_window_evidence(&name) {
+                        let shards = match raw.get_mut(name.0.as_str()) {
+                            Some(s) => s,
+                            None => raw
+                                .entry(name.0.clone())
+                                .or_insert_with(|| (0..SHARDS).map(|_| HashMap::new()).collect()),
+                        };
+                        shards[shard_of(&name.1)].insert(name.1, w);
+                    }
+                }
+                let windows = raw
+                    .into_iter()
+                    .map(|(origin, shards)| (origin, shards.into_iter().map(Arc::new).collect()))
+                    .collect();
+                (windows, None, Vec::new())
+            }
+        };
+
+        let (flow_prints, prev_flow_tracking, dirty_flow) = match previous.and_then(|p| {
+            self.flow
+                .dirty_since(p.flow_tracking.0, p.flow_tracking.1)
+                .map(|dirty| (p, dirty))
+        }) {
+            Some((prev, dirty_iter)) => {
+                let mut prints = prev.flow_prints.clone();
+                let mut dirty = Vec::new();
+                for name in dirty_iter {
+                    dirty.push(name.clone());
+                    let idx = shard_of(&name.1);
+                    if self.flow.tracks(name) {
+                        let shards = match prints.get_mut(name.0.as_str()) {
+                            Some(s) => s,
+                            None => prints.entry(name.0.clone()).or_insert_with(empty_print_shards),
+                        };
+                        Arc::make_mut(&mut shards[idx])
+                            .insert(name.1.clone(), (self.flow.version(name), self.flow.prints_of(name)));
+                    } else if let Some(shards) = prints.get_mut(name.0.as_str()) {
+                        if shards[idx].contains_key(&name.1) {
+                            Arc::make_mut(&mut shards[idx]).remove(&name.1);
+                        }
+                    }
+                }
+                (prints, Some(prev.flow_tracking), dirty)
+            }
+            None => {
+                let mut raw: HashMap<String, Vec<PrintShard>> = HashMap::new();
+                for name in self.flow.all_tracked_names() {
+                    if self.flow.tracks(name) {
+                        let shards = match raw.get_mut(name.0.as_str()) {
+                            Some(s) => s,
+                            None => raw
+                                .entry(name.0.clone())
+                                .or_insert_with(|| (0..SHARDS).map(|_| HashMap::new()).collect()),
+                        };
+                        shards[shard_of(&name.1)].insert(
+                            name.1.clone(),
+                            (self.flow.version(name), self.flow.prints_of(name)),
+                        );
+                    }
+                }
+                let prints = raw
+                    .into_iter()
+                    .map(|(origin, shards)| (origin, shards.into_iter().map(Arc::new).collect()))
+                    .collect();
+                (prints, None, Vec::new())
+            }
+        };
+
+        FillsSnapshot {
+            activity_tracking,
+            flow_tracking,
+            prev_activity_tracking,
+            prev_flow_tracking,
+            dirty_activity,
+            dirty_flow,
+            activity_windows,
+            flow_prints,
+            sockets: Arc::new(self.activity.socket_clocks()),
+            triggers: Arc::new(self.activity.trigger_snapshot()),
+            flow_clock: self.flow.clock(),
+            kinds: Arc::clone(&self.kinds),
+            unmeasured: self.unmeasured,
+            statistics: Arc::clone(&self.statistics),
+        }
+    }
+}
+
+impl FillsSnapshot {
+    fn window_of(&self, name: &(String, Key)) -> Option<BookWindow> {
+        let shards = self.activity_windows.get(name.0.as_str())?;
+        shards[shard_of(&name.1)].get(&name.1).cloned()
+    }
+
+    fn print_of(&self, name: &(String, Key)) -> Option<&PrintEntry> {
+        let shards = self.flow_prints.get(name.0.as_str())?;
+        shards[shard_of(&name.1)].get(&name.1)
+    }
+
+    fn build_entry(
+        &self,
+        snapshot: &PricingSnapshot,
+        name: &(String, Key),
+        prev_entry: Option<&BookEntry>,
+        book_dirty: bool,
+        listing_dirty: bool,
+    ) -> BookEntry {
+        let flow_info = self
+            .print_of(name)
+            .map(|(version, prints)| (*version, || prints.clone()));
+        build_entry_with(
+            self.window_of(name),
+            flow_info,
+            snapshot,
+            name,
+            prev_entry,
+            book_dirty,
+            listing_dirty,
+        )
+    }
+
+    /// Materialize owned [`FillEvidence`] against `snapshot` strictly from this boundary snapshot
+    /// (zero lock on the unpaused background empirical worker), bit-identical to [`Fills::evidence`].
+    pub fn into_evidence(
+        &self,
+        previous: &FillEvidence,
+        snapshot: &PricingSnapshot,
+        routes: &RoundTrips,
+    ) -> FillEvidence {
+        let books = &snapshot.index;
+        let continuous_snapshot = snapshot.snapshot_id.0 != 0
+            && previous.snapshot_id.0 == snapshot.snapshot_id.0
+            && previous.snapshot_id.1 == snapshot.snapshot_id.1
+            && previous.snapshot_id.2.checked_add(1) == Some(snapshot.snapshot_id.2);
+        let incremental = continuous_snapshot
+            && self.prev_activity_tracking == Some(previous.activity_tracking)
+            && self.prev_flow_tracking == Some(previous.flow_tracking);
+
+        let (entries, socket_reps) = if incremental {
+            let mut entries = previous.entries.clone();
+            let mut socket_reps = (*previous.socket_reps).clone();
+            let mut dirty: HashSet<(String, Key)> = HashSet::with_capacity(
+                snapshot.changed.len() + self.dirty_activity.len() + self.dirty_flow.len(),
+            );
+            for name in snapshot.changed.keys() {
+                dirty.insert(name.clone());
+            }
+            for listing in &snapshot.listings {
+                for name in books.names_for_listing(listing) {
+                    dirty.insert(name.clone());
+                }
+            }
+            for name in &self.dirty_activity {
+                if books.cell(name).is_some()
+                    || previous.entry(name.0.as_str(), &name.1).is_some()
+                {
+                    dirty.insert(name.clone());
+                }
+            }
+            for name in &self.dirty_flow {
+                if books.cell(name).is_some()
+                    || previous.entry(name.0.as_str(), &name.1).is_some()
+                {
+                    dirty.insert(name.clone());
+                }
+            }
+            for name in &dirty {
+                let idx = shard_of(&name.1);
+                if books.cell(name).is_some() {
+                    let prev_entry = previous.entry(name.0.as_str(), &name.1);
+                    let book_dirty = snapshot.book_changed(name);
+                    let listing_dirty = snapshot.listing_changed(&name.1);
+                    let entry = self.build_entry(snapshot, name, prev_entry, book_dirty, listing_dirty);
+                    if let Some(sock) = entry.clock.shared {
+                        socket_reps
+                            .entry(name.0.clone())
+                            .or_default()
+                            .entry(sock)
+                            .or_insert_with(|| name.1.clone());
+                    }
+                    let shards = match entries.get_mut(name.0.as_str()) {
+                        Some(shards) => shards,
+                        None => entries.entry(name.0.clone()).or_insert_with(empty_shards),
+                    };
+                    Arc::make_mut(&mut shards[idx]).insert(name.1.clone(), entry);
+                } else if let Some(shards) = entries.get_mut(name.0.as_str()) {
+                    if shards[idx].contains_key(&name.1) {
+                        Arc::make_mut(&mut shards[idx]).remove(&name.1);
+                    }
+                }
+            }
+            (entries, socket_reps)
+        } else {
+            let mut raw_entries: HashMap<String, Vec<Shard>> =
+                HashMap::with_capacity(previous.entries.len());
+            let mut socket_reps: SocketTable<Key> = HashMap::new();
+            for name in books.names() {
+                let prev_entry = previous.entry(name.0.as_str(), &name.1);
+                let book_dirty = snapshot.snapshot_id.0 == 0 || snapshot.book_changed(name);
+                let listing_dirty = snapshot.snapshot_id.0 == 0 || snapshot.listing_changed(&name.1);
+                let entry = self.build_entry(snapshot, name, prev_entry, book_dirty, listing_dirty);
+                if let Some(sock) = entry.clock.shared {
+                    socket_reps
+                        .entry(name.0.clone())
+                        .or_default()
+                        .entry(sock)
+                        .or_insert_with(|| name.1.clone());
+                }
+                let shards = match raw_entries.get_mut(name.0.as_str()) {
+                    Some(shards) => shards,
+                    None => raw_entries
+                        .entry(name.0.clone())
+                        .or_insert_with(|| (0..SHARDS).map(|_| HashMap::new()).collect()),
+                };
+                shards[shard_of(&name.1)].insert(name.1.clone(), entry);
+            }
+            let entries: HashMap<String, OriginShards> = raw_entries
+                .into_iter()
+                .map(|(origin, shards)| (origin, shards.into_iter().map(Arc::new).collect()))
+                .collect();
+            (entries, socket_reps)
+        };
+
+        let (live_reps, shared_observed) =
+            refresh_shared_observed(socket_reps, &entries, books, |_, _, _| None);
+
+        FillEvidence {
+            cut: snapshot.cut,
+            snapshot_id: snapshot.snapshot_id,
+            activity_tracking: self.activity_tracking,
+            flow_tracking: self.flow_tracking,
+            entries,
+            socket_reps: Arc::new(live_reps),
+            shared_observed: Arc::new(shared_observed),
+            sockets: Arc::clone(&self.sockets),
+            routes: routes.clone(),
+            triggers: Arc::clone(&self.triggers),
+            flow: self.flow_clock,
             kinds: Arc::clone(&self.kinds),
             unmeasured: self.unmeasured,
             statistics: Arc::clone(&self.statistics),
