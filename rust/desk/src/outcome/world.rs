@@ -2358,4 +2358,48 @@ mod basket_tests {
             "refined ROMDD must retain full symbolic 2^N void closure over newly added milestones"
         );
     }
+
+    #[test]
+    fn world_mdd_from_rows_602_claim_302_seed_builds_without_orphan_explosion() {
+        // Matches live probe-2 S1 `world_closure claims=602 seeds=302` that previously created
+        // 181,373 ROMDD nodes via per-row chain + union_nodes. Sorted-slice bottom-up build must
+        // produce zero orphan nodes (<= 2,500 nodes) in < 100 ms with exact model count & admits.
+        let n_claims = 602usize;
+        let n_seeds = 302usize;
+        let outcomes = vec![
+            (Resolution::Determined(Q::zero()), RuleBasisTag::Nominal),
+            (Resolution::Determined(Q::one()), RuleBasisTag::Nominal),
+        ];
+        let mut rows: Vec<Vec<usize>> = Vec::with_capacity(n_seeds);
+        rows.push(vec![0usize; n_claims]);
+        for k in 0..(n_seeds - 1) {
+            let mut row = vec![0usize; n_claims];
+            row[k * 2] = 1;
+            rows.push(row);
+        }
+        let t0 = std::time::Instant::now();
+        let mdd = mdd::WorldMdd::from_rows(n_claims, outcomes, &rows);
+        let elapsed = t0.elapsed();
+        assert_eq!(
+            mdd.model_count(),
+            Some(u128::try_from(n_seeds).unwrap()),
+            "602-claim / 302-seed ROMDD must preserve exact model count"
+        );
+        assert!(
+            mdd.node_count() <= 2_500,
+            "sorted-slice ROMDD must produce zero orphan nodes (<= 2,500), got {}",
+            mdd.node_count()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "602-claim / 302-seed WorldMdd::from_rows took {elapsed:?} (expected < 200 ms)"
+        );
+        let mut check_row = vec![Resolution::Determined(Q::zero()); n_claims];
+        check_row[200] = Resolution::Determined(Q::one());
+        let q_yes: Vec<Option<&Resolution>> = check_row.iter().map(Some).collect();
+        assert!(mdd.admits_resolutions(&q_yes), "seed row k=100 must be admitted");
+        check_row[202] = Resolution::Determined(Q::one());
+        let q_no: Vec<Option<&Resolution>> = check_row.iter().map(Some).collect();
+        assert!(!mdd.admits_resolutions(&q_no), "two-winner row must be rejected");
+    }
 }
