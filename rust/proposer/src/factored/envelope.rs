@@ -849,6 +849,16 @@ impl Search<'_> {
                     .as_ref()
                     .is_some_and(|a| !q_lt(&a.gain.add(self.tolerance), &bound))
                 {
+                    if ceiling.is_none() {
+                        if let Some(inc) = best.as_mut() {
+                            if inc.rounds == 0 && inc.gain.is_zero() {
+                                inc.prices = lp.dual[..self.problem.portfolio_b.len()]
+                                    .iter()
+                                    .map(Q::neg)
+                                    .collect();
+                            }
+                        }
+                    }
                     *ceiling = Some(match ceiling.take() {
                         Some(u) => u.max(&bound),
                         None => bound,
@@ -894,10 +904,24 @@ impl Search<'_> {
                     }
                     continue;
                 };
-                if let Some((j, lo)) = x.iter().enumerate().find_map(|(i, v)| {
-                    let f = v.floored().floor.to_q();
-                    (f != *v).then_some((i, f))
-                }) {
+                if let Some((j, lo)) = {
+                    let mut pick: Option<(usize, Q, Q)> = None;
+                    for (i, v) in x.iter().enumerate() {
+                        let f = v.floored().floor.to_q();
+                        if f == *v {
+                            continue;
+                        }
+                        let frac = v.sub(&f);
+                        let dist = frac.min(&Q::one().sub(&frac));
+                        if pick
+                            .as_ref()
+                            .is_none_or(|(_, _, best_dist)| q_lt(best_dist, &dist))
+                        {
+                            pick = Some((i, f, dist));
+                        }
+                    }
+                    pick.map(|(i, f, _)| (i, f))
+                } {
                     // All executable alternatives are covered by exactly one child.
                     branches.push_lower(j, lo.add(&Q::one()));
                     branches.push_upper(j, lo);
@@ -1189,6 +1213,205 @@ fn solve_fresh_mode(
     goal: Goal,
     use_paused: bool,
 ) -> Result<(WorstCase, Allocation)> {
+    solve_fresh_inner(problem, hold, upper, tolerance, terms, goal, use_paused, true)
+}
+
+/// Exact Jensen projection onto screened-active scopes when `hold` has constant wealth (`L == H`).
+/// Every inactive component `C` has a feasible marginal law `mu_C` with `E_{mu_C}[cash_j] <= 0`
+/// for all `j in C`, zero held risk, zero negative resource coefficients, and zero shared rows or
+/// atoms with active scopes. By concavity of `log`, adding any `x_C >= 0` under `mu_act x mu_C`
+/// can never increase `E[log W]`, so restricting `Search::solve` to active scopes and lifting the
+/// exact kernel-verified result back onto the full domain is globally optimal.
+#[allow(clippy::too_many_arguments)]
+fn try_solve_screened_active(
+    problem: &FactoredProblem,
+    hold: &[Q],
+    upper: &[Q],
+    tolerance: &Q,
+    terms: u64,
+    goal: Goal,
+    active: &[bool],
+    parts: support::Screened,
+) -> Result<Option<(WorstCase, Allocation)>> {
+    let d = &problem.domain;
+    if !active.iter().any(|&keep| !keep) || !active.iter().any(|&keep| keep) {
+        return Ok(None);
+    }
+    let mut inactive_free = Q::zero();
+    for (s, scope) in d.scopes.iter().enumerate() {
+        if active[s] {
+            continue;
+        }
+        if scope.base.iter().any(|b| *b != scope.base[0])
+            || scope.continuation.iter().any(|q| !q.is_zero())
+        {
+            return Ok(None);
+        }
+        inactive_free = inactive_free.add(&scope.base[0]);
+    }
+    let scopes = eliminate::Index::keep(active);
+    let mut col_mask = vec![false; d.columns];
+    let mut row_mask = vec![false; d.bounds.len()];
+    for &s in &scopes.old {
+        for leg in &d.scopes[s].legs {
+            col_mask[leg.column] = true;
+        }
+        for term in &d.scopes[s].terms {
+            row_mask[term.row] = true;
+        }
+    }
+    for atom in &d.atoms {
+        if atom.tests.iter().any(|t| active[t.scope]) {
+            row_mask[atom.row] = true;
+        }
+    }
+    let mut res_mask = vec![false; problem.portfolio_b.len()];
+    for e in &problem.portfolio_a.coefficients {
+        if e.column < d.columns {
+            if col_mask[e.column] {
+                res_mask[e.row] = true;
+            }
+        } else if e.column != d.columns + e.row || e.value != Q::one() {
+            return Ok(None);
+        }
+    }
+    for (r, &kept) in res_mask.iter().enumerate() {
+        if !kept && problem.portfolio_b[r].is_negative() {
+            return Ok(None);
+        }
+    }
+    let cols = eliminate::Index::keep(&col_mask);
+    let laws = eliminate::Index::keep(&row_mask);
+    let resources = eliminate::Index::keep(&res_mask);
+    let n = cols.old.len();
+    let count = resources.old.len();
+    let mut local_scopes = scopes.select(&d.scopes);
+    for scope in &mut local_scopes {
+        for leg in &mut scope.legs {
+            leg.column = cols.new[leg.column];
+        }
+        for term in &mut scope.terms {
+            term.row = laws.new[term.row];
+        }
+    }
+    let mut local_atoms: Vec<_> = d
+        .atoms
+        .iter()
+        .filter(|a| row_mask[a.row])
+        .cloned()
+        .collect();
+    for atom in &mut local_atoms {
+        atom.row = laws.new[atom.row];
+        for test in &mut atom.tests {
+            if !active[test.scope] {
+                return Ok(None);
+            }
+            test.scope = scopes.new[test.scope];
+        }
+    }
+    let mut coefficients = Vec::new();
+    for e in &problem.portfolio_a.coefficients {
+        if !res_mask[e.row] {
+            continue;
+        }
+        let row = resources.new[e.row];
+        if e.column >= d.columns {
+            coefficients.push(SparseCoefficient {
+                row,
+                column: n + row,
+                value: Q::one(),
+            });
+        } else if col_mask[e.column] {
+            coefficients.push(SparseCoefficient {
+                row,
+                column: cols.new[e.column],
+                value: e.value.clone(),
+            });
+        }
+    }
+    let sub = FactoredProblem {
+        domain: FactoredDomain {
+            free_wealth: d.free_wealth.add(&inactive_free),
+            columns: n,
+            scopes: local_scopes,
+            bounds: laws.select(&d.bounds),
+            atoms: local_atoms,
+        }
+        .into(),
+        portfolio_a: SparseMatrix {
+            rows: count,
+            columns: n + count,
+            coefficients,
+        }
+        .into(),
+        portfolio_b: resources
+            .old
+            .iter()
+            .map(|&i| problem.portfolio_b[i].clone())
+            .collect::<Vec<_>>()
+            .into(),
+    };
+    let sub_hold = cols.select(hold);
+    let sub_upper = cols.select(upper);
+    let (_, mut local_alloc) =
+        solve_fresh_inner(&sub, &sub_hold, &sub_upper, tolerance, terms, goal, false, false)?;
+    let full_units = cols.restore(&local_alloc.units);
+    let full_prices = resources.restore(&local_alloc.prices);
+    let mut full_dual = local_alloc.worst.dual;
+    full_dual.rows = laws.restore(&full_dual.rows);
+    let full_law = support::restore(
+        parts,
+        scopes.old,
+        Support {
+            points: local_alloc.worst.support,
+            masses: local_alloc.worst.law,
+        },
+    )?;
+    let primal = hold_point(problem, &full_units)?;
+    verdict_to_result(check_sparse_primal(
+        &problem.portfolio_a,
+        &problem.portfolio_b,
+        &primal,
+    ))?;
+    let (low, high) = wealth_range(d, hold);
+    let end = if low == high { low.add(&low) } else { high };
+    let zero_dual = FactoredDual {
+        normalization: Q::zero(),
+        rows: vec![Q::zero(); d.bounds.len()],
+        breakpoints: vec![low, end],
+        log_terms: full_dual.log_terms,
+    };
+    let full_gain = if full_units == hold {
+        Q::zero()
+    } else {
+        verdict_to_result(same_law_lower(d, &full_units, hold, &full_dual))?
+    };
+    let full_incumbent = absolute(
+        d,
+        hold,
+        zero_dual,
+        full_law.points.clone(),
+        full_law.masses.clone(),
+    )?;
+    let full_worst = absolute(d, &full_units, full_dual, full_law.points, full_law.masses)?;
+    local_alloc.units = full_units;
+    local_alloc.prices = full_prices;
+    local_alloc.gain = full_gain;
+    local_alloc.worst = full_worst;
+    Ok(Some((full_incumbent, local_alloc)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_fresh_inner(
+    problem: &FactoredProblem,
+    hold: &[Q],
+    upper: &[Q],
+    tolerance: &Q,
+    terms: u64,
+    goal: Goal,
+    use_paused: bool,
+    allow_screen_reduce: bool,
+) -> Result<(WorstCase, Allocation)> {
     let d = &problem.domain;
     let (low, high) = wealth_range(d, hold);
     let paused = if use_paused {
@@ -1245,14 +1468,22 @@ fn solve_fresh_mode(
         }
         let t_adverse = t0.elapsed().as_secs_f64();
         let mut cached_feasible: Option<Support> = None;
+        let mut screened_active: Option<(Vec<bool>, support::Screened)> = None;
         let t_inc_start = std::time::Instant::now();
         // Run O(N) component-decomposed, persistently cached direction screening
         // FIRST on `Goal::Publish` (with `support::feasible` deferred lazily only
         // when a genuinely positive-growth direction is found), avoiding both an
         // uncached `support::feasible` pass on stationary cuts and the O(N^2) dense
         // `Chain::propose` allocation blowup across thousands of distinct probabilities.
-        if goal == Goal::Publish {
-            let inc = match direction::incumbent(problem, hold, upper, terms, &mut cached_feasible) {
+        if goal == Goal::Publish && allow_screen_reduce {
+            let inc = match direction::incumbent(
+                problem,
+                hold,
+                upper,
+                terms,
+                &mut cached_feasible,
+                &mut screened_active,
+            ) {
                 Ok(val) => val,
                 Err(err) => {
                     if profile {
@@ -1272,6 +1503,21 @@ fn solve_fresh_mode(
                     );
                 }
                 return Ok(certified);
+            }
+            if low == high {
+                if let Some((active, parts)) = screened_active.take() {
+                    if let Some(certified) = try_solve_screened_active(
+                        problem, hold, upper, tolerance, terms, goal, &active, parts,
+                    )? {
+                        if profile {
+                            eprintln!(
+                                "master_stages outcome=screened_search adverse_s={t_adverse:.3} total_s={:.3}",
+                                t0.elapsed().as_secs_f64()
+                            );
+                        }
+                        return Ok(certified);
+                    }
+                }
             }
         }
         let t_incumbent = t_inc_start.elapsed().as_secs_f64();
@@ -1329,6 +1575,20 @@ fn solve_fresh_mode(
                 t_feas_start.elapsed().as_secs_f64()
             );
         }
+        let end_hold = if low == high { low.add(&low) } else { high.clone() };
+        let hold_dual = FactoredDual {
+            normalization: Q::zero(),
+            rows: vec![Q::zero(); d.bounds.len()],
+            breakpoints: vec![low.clone(), end_hold],
+            log_terms: terms,
+        };
+        let hold_worst = absolute(
+            d,
+            hold,
+            hold_dual,
+            support.points.clone(),
+            support.masses.clone(),
+        )?;
         let mut cuts = Vec::with_capacity(support.points.len());
         for point in support.points {
             let anchor = evaluate(d, hold, &point)?.0;
@@ -1338,9 +1598,22 @@ fn solve_fresh_mode(
             lower: vec![Q::zero(); d.columns],
             upper: upper.iter().map(|v| v.floored().floor.to_q()).collect(),
         };
+        let mut frontier = Frontier::new(root);
+        // Seed `best` with the verified solvent `hold` incumbent (`gain = 0`) so branch-and-bound
+        // immediately prunes every negative or sub-tolerance subtree (`bound <= tolerance`) in 1 LP
+        // solve instead of exploring exponential fractional subtrees on small bankrolls.
+        frontier.best = Some(Allocation {
+            units: hold.to_vec(),
+            gain: Q::zero(),
+            upper: Q::zero(),
+            prices: vec![Q::zero(); problem.portfolio_b.len()],
+            rounds: 0,
+            generated: cuts.len(),
+            worst: hold_worst,
+        });
         (Search {
             problem, hold, cuts, solvency: Vec::new(), terms, tolerance, rounds: 0,
-        }, Frontier::new(root))
+        }, frontier)
     };
     let result = match search.solve(&mut frontier, goal) {
         Err(ProposerError::BudgetExceeded) => {

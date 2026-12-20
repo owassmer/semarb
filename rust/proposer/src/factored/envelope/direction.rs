@@ -145,6 +145,7 @@ pub(super) fn incumbent(
     upper: &[Q],
     terms: u64,
     cached_feasible: &mut Option<Support>,
+    screened_out: &mut Option<(Vec<bool>, support::Screened)>,
 ) -> Result<Option<(WorstCase, Allocation)>> {
     let d = &p.domain;
     let (active, parts) = match support::screen(p, hold, upper)? {
@@ -153,6 +154,7 @@ pub(super) fn incumbent(
         }
         support::Reduction::Active(mask, parts) => (mask, parts),
     };
+    *screened_out = Some((active.clone(), parts.clone()));
     let scopes = eliminate::Index::keep(&active);
     let mut columns = vec![false; d.columns];
     let mut rows = vec![false; d.bounds.len()];
@@ -2649,7 +2651,8 @@ mod tests {
         let held = vec![Q::zero()];
         let upper = vec![Q::one()];
         let mut cached = None;
-        let (_, alloc) = incumbent(&p, &held, &upper, 8, &mut cached)
+        let mut screened = None;
+        let (_, alloc) = incumbent(&p, &held, &upper, 8, &mut cached, &mut screened)
             .expect("incumbent succeeds")
             .expect("1-lot positive-growth leg must certify directly");
         assert!(alloc.units[0] == Q::one() && alloc.gain.is_positive());
@@ -3254,7 +3257,8 @@ mod tests {
         let held = vec![Q::zero()];
         let upper = vec![crate::qmath::q_ratio_u64(1, 2).unwrap()];
         let mut cached = None;
-        let result = incumbent(&p, &held, &upper, 8, &mut cached)
+        let mut screened = None;
+        let result = incumbent(&p, &held, &upper, 8, &mut cached, &mut screened)
             .expect("incumbent succeeds")
             .expect("zero integer headroom must return stationary hold immediately");
         assert!(result.1.units == held);

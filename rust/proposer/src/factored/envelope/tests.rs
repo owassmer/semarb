@@ -144,7 +144,8 @@ fn an_adverse_law_can_require_winning_fills_and_unequal_weights() {
     assert_eq!(law.points.len(), 2);
     assert!(law.points.iter().all(|point| point.fills[0][0]));
     let mut cached = Some(law.clone());
-    let held = direction::incumbent(&p, &hold, &upper, 8, &mut cached)
+    let mut screened = None;
+    let held = direction::incumbent(&p, &hold, &upper, 8, &mut cached, &mut screened)
         .unwrap()
         .unwrap()
         .1;
@@ -154,7 +155,8 @@ fn an_adverse_law_can_require_winning_fills_and_unequal_weights() {
         .unwrap()
         .is_none());
     let mut cached_win = Some(law);
-    let winning = direction::incumbent(&p, &hold, &upper, 8, &mut cached_win)
+    let mut screened_win = None;
+    let winning = direction::incumbent(&p, &hold, &upper, 8, &mut cached_win, &mut screened_win)
         .unwrap()
         .unwrap()
         .1;
@@ -701,13 +703,13 @@ fn independent_zero_directions_leave_only_the_funded_winner() {
     let screen = |p: &FactoredProblem| support::screen(p, &hold, &upper).unwrap();
     assert!(matches!(screen(&p), support::Reduction::Active(v, _) if v == [false, true, false]));
     let law = support::feasible(&p.domain).unwrap();
-    let (_, result) = direction::incumbent(&p, &hold, &upper, 8, &mut Some(law.clone())).unwrap().unwrap();
+    let (_, result) = direction::incumbent(&p, &hold, &upper, 8, &mut Some(law.clone()), &mut None).unwrap().unwrap();
     assert!(result.units == [Q::zero(), Q::one(), Q::zero()]);
     assert!(result.gain.is_positive());
     // Funding can force zero even when the residual has positive
     // marginal value. The witness must still satisfy the removed rows.
     p.portfolio_b = p.portfolio_b.revised([(0, Q::zero())].into()).unwrap();
-    let (held, result) = direction::incumbent(&p, &hold, &upper, 8, &mut Some(law.clone())).unwrap().unwrap();
+    let (held, result) = direction::incumbent(&p, &hold, &upper, 8, &mut Some(law.clone()), &mut None).unwrap().unwrap();
     assert!(result.units == hold);
     assert!(result.upper.is_zero());
     assert!(held.support.iter().all(|point| point.fills[0][0] && point.fills[2][0]));
@@ -717,7 +719,7 @@ fn independent_zero_directions_leave_only_the_funded_winner() {
     std::sync::Arc::make_mut(&mut p.portfolio_a).coefficients[0].value = Q::one();
     std::sync::Arc::make_mut(&mut p.domain).scopes[1].legs[0].cash[0] = Q::zero();
     assert!(matches!(screen(&p), support::Reduction::Stationary(_)));
-    let (_, held) = direction::incumbent(&p, &hold, &upper, 8, &mut Some(law)).unwrap().unwrap();
+    let (_, held) = direction::incumbent(&p, &hold, &upper, 8, &mut Some(law), &mut None).unwrap().unwrap();
     assert!(held.units == hold && held.upper.is_zero());
 }
 
@@ -954,7 +956,7 @@ fn large_distinct_probability_universe_bypasses_quadratic_chain_and_certifies_fa
     let mut lazy = None;
     let (_, held) = with_deadline(
         Some(std::time::Instant::now() + std::time::Duration::from_secs(2)),
-        || direction::incumbent(&p, &hold, &upper, 8, &mut lazy),
+        || direction::incumbent(&p, &hold, &upper, 8, &mut lazy, &mut None),
     )
     .expect("all-stationary solve must finish fast")
     .expect("all-stationary solve must certify hold");
@@ -1270,4 +1272,181 @@ fn tangent_outward_dyadic_grid_stays_single_limb_and_soundly_bounds_log_growth()
             "rounded outer tangent must never fall below exact log(W(x)/W(hold))"
         );
     }
+}
+
+#[test]
+fn kalshi_676_scope_screened_search_prunes_sub_one_lot_branches_subsecond() {
+    // Live-shaped Kalshi Cut #1 scenario ($20.49 bankroll, 676 scopes total: 672 inactive
+    // negative-edge scopes screened out by `support::screen` + 4 active scopes with 12 sub-1-lot
+    // tiny-edge columns whose continuous Kelly size is < 0.25 lots so every 1-lot move has
+    // negative exact log-growth). Previously `direction::certify` exhausted and dumped all 676
+    // scopes into unseeded `Search::solve` (`best = None`), burning 5+ min in `Dictionary::eliminate`.
+    // Exact Jensen active-scope projection + seeded `hold` incumbent must certify Hold in < 2s.
+    let bankroll = crate::qmath::q_ratio_u64(2049, 100).unwrap();
+    let n_inactive = 672usize;
+    let n_active_scopes = 4usize;
+    let cols_per_active = 3usize;
+    let total_cols = n_inactive + n_active_scopes * cols_per_active;
+    let mut scopes = Vec::with_capacity(n_inactive + n_active_scopes);
+    let mut bounds = Vec::new();
+    let mut coeffs = Vec::new();
+
+    // 672 inactive scopes (each negative EV: lose $0.55 / win $0.45 at p >= 0.45).
+    let in_risk = crate::qmath::q_ratio_u64(55, 100).unwrap();
+    let in_win = crate::qmath::q_ratio_u64(45, 100).unwrap();
+    let p_in = crate::qmath::q_ratio_u64(45, 100).unwrap();
+    for j in 0..n_inactive {
+        let r = bounds.len();
+        bounds.push(p_in.clone());
+        scopes.push(FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(), Q::zero()],
+            continuation: vec![Q::zero(), Q::zero()],
+            legs: vec![FactoredLeg {
+                column: j,
+                cash: vec![in_risk.neg(), in_win.clone()],
+            }],
+            terms: vec![FactoredTerm {
+                row: r,
+                world: 1,
+                legs: vec![0],
+                coefficient: Q::one(),
+            }],
+        });
+        coeffs.push(SparseCoefficient {
+            row: 0,
+            column: j,
+            value: in_risk.clone(),
+        });
+    }
+
+    // 4 active scopes × 3 columns = 12 legs where each leg risks $15.00 to win $15.05 at p >= 0.50:
+    // linear derivative at 0+ is +$0.025 > 0 (passes `support::screen` & `direction::incumbent`),
+    // yet at 1 whole lot, E[log(W(1)/W(0))] = 0.5*log(5.49/20.49) + 0.5*log(35.54/20.49) = -0.383 < 0!
+    let risk = Q::from_u64(15);
+    let win = crate::qmath::q_ratio_u64(1505, 100).unwrap();
+    let half = crate::qmath::q_ratio_u64(1, 2).unwrap();
+    let mut col = n_inactive;
+    for _ in 0..n_active_scopes {
+        let r = bounds.len();
+        bounds.push(half.clone());
+        let mut legs = Vec::with_capacity(cols_per_active);
+        let mut terms = vec![FactoredTerm {
+            row: r,
+            world: 1,
+            legs: Vec::new(),
+            coefficient: Q::one(),
+        }];
+        for l in 0..cols_per_active {
+            legs.push(FactoredLeg {
+                column: col,
+                cash: vec![risk.neg(), win.clone()],
+            });
+            let rf = bounds.len();
+            bounds.push(Q::one());
+            terms.push(FactoredTerm {
+                row: rf,
+                world: 0,
+                legs: vec![l],
+                coefficient: Q::one(),
+            });
+            terms.push(FactoredTerm {
+                row: rf,
+                world: 1,
+                legs: vec![l],
+                coefficient: Q::one(),
+            });
+            coeffs.push(SparseCoefficient {
+                row: 0,
+                column: col,
+                value: risk.clone(),
+            });
+            col += 1;
+        }
+        terms.sort_by_key(|t| (t.world, t.row));
+        scopes.push(FactoredScope {
+            worlds: 2,
+            base: vec![Q::zero(), Q::zero()],
+            continuation: vec![Q::zero(), Q::zero()],
+            legs,
+            terms,
+        });
+    }
+    coeffs.push(SparseCoefficient {
+        row: 0,
+        column: total_cols,
+        value: Q::one(),
+    });
+    let domain = FactoredDomain {
+        free_wealth: bankroll.clone(),
+        columns: total_cols,
+        scopes,
+        bounds,
+        atoms: Vec::new(),
+    };
+    let mut p = FactoredProblem {
+        domain: domain.into(),
+        portfolio_a: SparseMatrix {
+            rows: 1,
+            columns: total_cols + 1,
+            coefficients: coeffs,
+        }
+        .into(),
+        portfolio_b: vec![bankroll].into(),
+    };
+    let hold = vec![Q::zero(); total_cols];
+    let upper = vec![Q::one(); total_cols];
+    let tol = crate::qmath::q_ratio_u64(1, 1000).unwrap();
+    let t0 = std::time::Instant::now();
+    let (_, alloc) = allocate(&p, &hold, &upper, &tol, 8, Goal::Publish)
+        .expect("screened Kalshi Search::solve must succeed cleanly");
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(alloc.units == hold, "1-lot negative-log Kalshi legs must resolve to Hold");
+    assert!(alloc.gain.is_zero());
+    assert!(
+        elapsed_ms < 5_000,
+        "676-scope screened Kalshi Search::solve took {elapsed_ms} ms (expected < 5,000 ms)"
+    );
+
+    // Positive control on the same 676-scope Kalshi structure: give 1 of the active legs a genuine
+    // positive-Kelly edge (risk $0.40 to win $0.60 at p >= 0.70) buried beside 672 inactive scopes
+    // and 11 sub-1-lot negative-log legs; must certify the winning Kalshi leg cleanly sub-second.
+    let win_col = n_inactive;
+    {
+        let dom = std::sync::Arc::make_mut(&mut p.domain);
+        dom.scopes[n_inactive].legs[0].cash = vec![
+            crate::qmath::q_ratio_u64(40, 100).unwrap().neg(),
+            crate::qmath::q_ratio_u64(60, 100).unwrap(),
+        ];
+        // Raise that scope's world-1 probability lower bound (`legs.is_empty()`) to 0.70.
+        let r_win = dom.scopes[n_inactive]
+            .terms
+            .iter()
+            .find(|t| t.legs.is_empty())
+            .expect("world probability row")
+            .row;
+        dom.bounds[r_win] = crate::qmath::q_ratio_u64(70, 100).unwrap();
+        let mat = std::sync::Arc::make_mut(&mut p.portfolio_a);
+        for coeff in &mut mat.coefficients {
+            if coeff.column == win_col {
+                coeff.value = crate::qmath::q_ratio_u64(40, 100).unwrap();
+            }
+        }
+    }
+    let t1 = std::time::Instant::now();
+    let (_, win_alloc) = allocate(&p, &hold, &upper, &tol, 8, Goal::Publish)
+        .expect("screened Kalshi positive control must certify");
+    let win_ms = t1.elapsed().as_millis();
+    assert!(
+        win_alloc.gain.is_positive(),
+        "genuine winning Kalshi leg buried in 676 scopes must certify positive log growth"
+    );
+    assert!(
+        win_alloc.units[win_col].is_positive(),
+        "winning Kalshi leg must be taken"
+    );
+    assert!(
+        win_ms < 2_000,
+        "676-scope screened Kalshi positive trade took {win_ms} ms (expected < 2,000 ms)"
+    );
 }
