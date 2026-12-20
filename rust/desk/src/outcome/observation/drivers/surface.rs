@@ -249,9 +249,10 @@ fn lerp(left: f64, right: f64, t: f64) -> f64 {
 }
 
 impl Surfaces {
-    /// Necessary `(party, quantity)`-level condition for [`Self::subject`]: avoids scanning
-    /// hundreds of thousands of unrelated stream labels (e.g. sports game stats) that carry no
-    /// declared `intake::series_meaning`.
+    /// Necessary `(party, quantity)`-level condition for [`Self::subject`]: only options
+    /// forward (`"underlying price"`) and implied-volatility (`"implied volatility"`) series
+    /// with a declared `subject` registry can enter [`Self::instrument`], skipping high-cardinality
+    /// non-surface telemetry and ticker series (e.g. Kalshi `ticker`/game-stat streams) in `O(1)`.
     pub(super) fn has_series_meaning(party: &Key, quantity: &Key) -> bool {
         let (Ok(who), Ok(measure)) = (
             std::str::from_utf8(&party.1),
@@ -259,7 +260,14 @@ impl Surfaces {
         ) else {
             return false;
         };
-        intake::series_meaning(who, measure).is_some()
+        let Some(meaning) = intake::series_meaning(who, measure) else {
+            return false;
+        };
+        meaning.subject.is_some()
+            && matches!(
+                meaning.role("kind"),
+                Some("underlying price" | "implied volatility")
+            )
     }
 
     pub(super) fn subject(tick: &StreamTickState) -> Option<Key> {
@@ -273,6 +281,12 @@ impl Surfaces {
             return None;
         };
         let meaning = intake::series_meaning(who, measure)?;
+        if !matches!(
+            meaning.role("kind"),
+            Some("underlying price" | "implied volatility")
+        ) {
+            return None;
+        }
         Some(view::scoped_key(
             meaning.subject_of(&tick.stream_label)?.id(),
         ))

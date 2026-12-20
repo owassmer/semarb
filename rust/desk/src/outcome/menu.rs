@@ -46,6 +46,7 @@ mod plan;
 mod scope;
 mod layout;
 pub use books::{BookIndex, MenuDelta, MenuState};
+pub(in crate::outcome) use books::DisplayedLevels;
 mod project;
 pub use project::{PricingSnapshot, Projector};
 
@@ -734,7 +735,7 @@ fn live_books(
     bankroll: &BankrollState,
     compiler: &mut Compiler,
     courses: &books::Courses,
-    (bids, asks, levels): (&view::market::Ladder, &view::market::Ladder, &OnceLock<books::Levels>),
+    (bids, asks): (&view::market::Ladder, &view::market::Ladder),
     (immediate, resting): (bool, bool),
     at: &exact::instant::UtcInstant,
 ) -> Result<Vec<Result<LiveBook, String>>, String> {
@@ -743,6 +744,8 @@ fn live_books(
     }
     let resolution = resolution.as_ref().map_err(Clone::clone)?;
     let binding = courses.bind(resolution, compiler)?;
+    type BookSides = (Arc<[BookLevel]>, Arc<[BookLevel]>);
+    let levels: OnceLock<BookSides> = OnceLock::new();
     let for_account = |(account, course): &(String, Result<books::Course, String>)| {
         let books::Course { venue, lot, tick, units, admits_sell, plans } = course.clone()?;
         let (admits_buy, admits_sell) = match &*venue {
@@ -1426,7 +1429,7 @@ impl MenuState {
                     attempted = !state.courses[entry.slot].compiled();
                     let alternatives = match live_books(
                         (&cell.origin, &cell.listing), &projected.standing, &projected.resolution,
-                        bankroll, compiler, &state.courses[entry.slot], (bids, asks, &entry.levels), modes, &now,
+                        bankroll, compiler, &state.courses[entry.slot], (bids, asks), modes, &now,
                     ) {
                         Ok(books) => books,
                         Err(reason) => {
@@ -1669,7 +1672,7 @@ impl Scoped {
                     };
                     let offered = live_books(
                         (&rfq.origin, &rfq.listing), &solicitation.standing, &solicitation.resolution,
-                        bankroll, compiler, &courses, (&empty, &empty, &OnceLock::new()), (false, false), &now,
+                        bankroll, compiler, &courses, (&empty, &empty), (false, false), &now,
                     );
                     // Absent listings and incomplete governing bodies keep
                     // their retry semantics, even on a sibling invitation.

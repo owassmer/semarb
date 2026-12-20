@@ -17,11 +17,11 @@ use super::{
     Statistics,
 };
 use crate::outcome::{
-    menu::{PricingSnapshot, Scoped},
+    menu::{DisplayedLevels, PricingSnapshot, Scoped},
     Leg,
 };
 use exact::num::Q;
-use exact::schema::{BookLevel, Side};
+use exact::schema::Side;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -34,7 +34,6 @@ const SHARDS: usize = 1024;
 /// and how much, where it filled.
 pub(super) type Quote = (String, Vec<QuoteExercise>, Option<(Side, Q)>);
 type Touch = (Option<Q>, Option<Q>);
-type Ladder = Arc<[BookLevel]>;
 type Exposure = (u64, u64);
 type ColdRead = (Option<Exposure>, Option<Exposure>, Option<u64>);
 type Shard = HashMap<Key, BookEntry>;
@@ -142,10 +141,10 @@ impl Reads for LiveReads<'_> {
         self.fills.flow.tracks(&(origin.to_owned(), listing.clone()))
     }
     fn touch(&self, origin: &str, listing: &Key) -> Option<Touch> {
-        self.books.touch(&(origin.to_owned(), listing.clone())).cloned()
+        self.books.touch(&(origin.to_owned(), listing.clone()))
     }
     fn touch_eq(&self, origin: &str, listing: &Key, expected: &Option<Touch>) -> bool {
-        self.books.touch(&(origin.to_owned(), listing.clone())) == expected.as_ref()
+        self.books.touch(&(origin.to_owned(), listing.clone())) == *expected
     }
     fn cold(&self, origin: &str, listing: &Key, streams: &[SeriesKey], now: u64) -> depth::Read {
         depth::Read::at(
@@ -179,7 +178,7 @@ impl Reads for LiveReads<'_> {
     ) -> Option<Option<(u64, u64, u64)>> {
         let name = (origin.to_owned(), listing.clone());
         let levels = self.books.displayed(&name);
-        if !prior.levels_match(levels) {
+        if !prior.levels_match(levels.as_ref()) {
             return None;
         }
         let Some(rtt) = self.routes.measured(origin) else {
@@ -203,7 +202,7 @@ impl Reads for LiveReads<'_> {
     }
     fn cold_levels_match(&self, origin: &str, listing: &Key, prior: &depth::ColdKey) -> bool {
         let name = (origin.to_owned(), listing.clone());
-        prior.levels_match(self.books.displayed(&name))
+        prior.levels_match(self.books.displayed(&name).as_ref())
     }
     fn rtt_ns(&self, origin: &str) -> Option<u64> {
         self.routes.measured(origin)
@@ -213,12 +212,10 @@ impl Reads for LiveReads<'_> {
     }
 }
 
-/// What one projected book states, beyond its clock: its touch, shared displayed ladders, and
-/// whether those ladders come from a full book (for resting queue contact without duplicating L2).
+/// What one projected book states, beyond its clock: a single zero-copy `DisplayedLevels`
+/// handle sharing the frozen `Arc<Cell>` (zero duplicate `BookLevel` clones or `Touch` copies).
 struct BookEvidence {
-    touch: Option<Touch>,
-    levels: Option<(Ladder, Ladder)>,
-    has_full_book: bool,
+    levels: Option<DisplayedLevels>,
 }
 
 /// Per-book clock/activity state retained across cuts. Shared socket clocks (`sockets` and
@@ -298,9 +295,7 @@ fn build_entry_with(
     let book = match prev_entry.filter(|_| !book_dirty) {
         Some(kept) => Arc::clone(&kept.book),
         None => Arc::new(BookEvidence {
-            touch: books.touch(name).cloned(),
-            levels: books.displayed(name).cloned(),
-            has_full_book: books.has_full_book(name),
+            levels: books.displayed(name),
         }),
     };
     let shared = books.clocks.shared_clock(name);
@@ -949,11 +944,17 @@ impl Reads for FillEvidence {
             .is_some_and(|p| p.prints.any())
     }
     fn touch(&self, origin: &str, listing: &Key) -> Option<Touch> {
-        self.entry(origin, listing)?.book.touch.clone()
+        self.entry(origin, listing)?
+            .book
+            .levels
+            .as_ref()
+            .map(DisplayedLevels::touch)
     }
     fn touch_eq(&self, origin: &str, listing: &Key, expected: &Option<Touch>) -> bool {
         match self.entry(origin, listing) {
-            Some(entry) => &entry.book.touch == expected,
+            Some(entry) => {
+                entry.book.levels.as_ref().map(DisplayedLevels::touch) == *expected
+            }
             None => expected.is_none(),
         }
     }
@@ -1045,11 +1046,12 @@ impl Reads for FillEvidence {
     }
     fn contact(&self, leg: &Leg, at: view::Stamp) -> Option<resting::Contact> {
         let entry = self.entry(&leg.origin, &leg.listing)?;
-        if !entry.book.has_full_book {
+        let levels = entry.book.levels.as_ref()?;
+        if !levels.has_full_book() {
             return None;
         }
         let evidence = entry.prints.as_ref()?;
-        let (bids, asks) = entry.book.levels.as_ref()?;
+        let (bids, asks) = levels.ladders()?;
         resting::contact_of(&evidence.prints, bids, asks, &evidence.close, self.flow, leg, at)
     }
 }

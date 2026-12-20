@@ -5290,7 +5290,7 @@ impl InputTimes {
             } else {
                 let key = (origin.to_owned(), listing.clone());
                 let (bid, ask) = books.touch(&key).ok_or("maker lacks priced book")?;
-                let touch = MakerTouch { bid: bid.clone(), ask: ask.clone() };
+                let touch = MakerTouch { bid, ask };
                 let sides = (touch.bid.is_some(), touch.ask.is_some());
                 touch.own(leg.side)?;
                 self.makers.insert(key.0, key.1, touch);

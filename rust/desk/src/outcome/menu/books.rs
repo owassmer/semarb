@@ -1,18 +1,86 @@
 //! The market overlay and the ledger can both retire a book. Collect their
 //! changes until the next economic cut, then read each affected cell once.
-use super::{Arc, BTreeMap, BTreeSet, BookLevel, Key, OnceLock};
+use super::{Arc, BTreeMap, BTreeSet, Key, OnceLock};
 use view::{market::Cell, scoped_key, Market};
 
 type Name = (String, Key);
-pub(super) type Levels = (Arc<[BookLevel]>, Arc<[BookLevel]>);
+
+/// Zero-copy view of one book's displayed bid/ask ladders backed directly by the immutable
+/// `Arc<Cell>` already shared across `Projector` and `BookIndex`. Reads packed
+/// `view::market::Ladder` directly without allocating `Arc<[BookLevel]>` or materializing
+/// `Ladder::exact` across 210k+ books.
+#[derive(Clone)]
+pub(in crate::outcome) struct DisplayedLevels(Arc<Cell>);
+
+impl DisplayedLevels {
+    pub(in crate::outcome) fn ladders(
+        &self,
+    ) -> Option<(&view::market::Ladder, &view::market::Ladder)> {
+        match (&self.0.book, &self.0.top) {
+            (Some(book), _) => Some((&book.bids, &book.asks)),
+            (None, Some(top)) => Some((&top.bids, &top.asks)),
+            (None, None) => None,
+        }
+    }
+
+    pub(in crate::outcome) fn touch(&self) -> (Option<Q>, Option<Q>) {
+        match self.ladders() {
+            Some((bids, asks)) => (bids.first().map(|l| l.price), asks.first().map(|l| l.price)),
+            None => (None, None),
+        }
+    }
+
+    pub(in crate::outcome) fn has_full_book(&self) -> bool {
+        self.0.book.is_some()
+    }
+
+    #[cfg(test)]
+    pub(in crate::outcome) fn from_wire(
+        bids: Vec<exact::schema::BookLevel>,
+        asks: Vec<exact::schema::BookLevel>,
+    ) -> Self {
+        let mut market = Market::default();
+        let listing = exact::name::Agreement::of(exact::name::Scoped::of(b"test", b"book"));
+        let event = view::Event::BookSnapshot {
+            origin: "test".to_owned(),
+            stream_id: 1,
+            listing,
+            extent: exact::schema::BookExtent::Full,
+            bids,
+            asks,
+            sequence: None,
+        };
+        market.apply_delivery(
+            1,
+            view::Stamp {
+                wall_ns: 1,
+                monotonic_ns: 1,
+            },
+            &event,
+            false,
+            None,
+            |_: &str| view::OriginState {
+                epoch: 0,
+                in_maintenance: false,
+            },
+        );
+        Self(Arc::new(market.cells()[0].clone()))
+    }
+}
+
+impl PartialEq for DisplayedLevels {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.ladders() == other.ladders()
+    }
+}
+
+impl Eq for DisplayedLevels {}
 
 #[derive(Clone)]
 pub(super) struct IndexedBook {
     pub slot: usize,
     /// The book's cell as published: what its levels and touch are read from.
     pub cell: Arc<Cell>,
-    pub levels: OnceLock<Levels>,
-    touch: OnceLock<(Option<Q>, Option<Q>)>,
     full_ns: Option<u64>,
 }
 
@@ -92,8 +160,6 @@ impl BookIndex {
                 current.full_ns = full_ns;
             }
             current.cell = Arc::clone(cell);
-            current.levels.take();
-            current.touch.take();
             return;
         }
         if let Some(now) = full_ns {
@@ -109,8 +175,6 @@ impl BookIndex {
             IndexedBook {
                 slot,
                 cell: Arc::clone(cell),
-                levels: OnceLock::new(),
-                touch: OnceLock::new(),
                 full_ns,
             },
         );
@@ -138,35 +202,26 @@ impl BookIndex {
         self.by_key.get(listing).into_iter().flatten().copied()
     }
 
-    pub fn touch(&self, key: &Name) -> Option<&(Option<Q>, Option<Q>)> {
+    pub fn touch(&self, key: &Name) -> Option<(Option<Q>, Option<Q>)> {
         let entry = self.books.get(key)?;
-        Some(entry.touch.get_or_init(|| {
-            let cell = &entry.cell;
-            let (bids, asks) = match (&cell.book, &cell.top) {
-                (Some(book), _) => (&book.bids, &book.asks),
-                (None, Some(top)) => (&top.bids, &top.asks),
-                (None, None) => unreachable!("retired cell in frozen market"),
-            };
-            (
-                bids.first().map(|level| level.price),
-                asks.first().map(|level| level.price),
-            )
-        }))
+        let cell = &entry.cell;
+        let (bids, asks) = match (&cell.book, &cell.top) {
+            (Some(book), _) => (&book.bids, &book.asks),
+            (None, Some(top)) => (&top.bids, &top.asks),
+            (None, None) => unreachable!("retired cell in frozen market"),
+        };
+        Some((
+            bids.first().map(|level| level.price),
+            asks.first().map(|level| level.price),
+        ))
     }
 
     /// The same immutable depth the menu reads, including quantities
-    /// behind the touch. The next update replaces both ladders together.
-    pub(in crate::outcome) fn displayed(&self, key: &Name) -> Option<&Levels> {
-        let entry = self.books.get(key)?;
-        Some(entry.levels.get_or_init(|| {
-            let cell = &entry.cell;
-            let (bids, asks) = match (&cell.book, &cell.top) {
-                (Some(book), _) => (&book.bids, &book.asks),
-                (None, Some(top)) => (&top.bids, &top.asks),
-                (None, None) => unreachable!("retired cell in frozen market"),
-            };
-            (bids.iter().collect(), asks.iter().collect())
-        }))
+    /// behind the touch, shared directly from the frozen `Arc<Cell>` with zero cloning.
+    pub(in crate::outcome) fn displayed(&self, key: &Name) -> Option<DisplayedLevels> {
+        self.books
+            .get(key)
+            .map(|entry| DisplayedLevels(Arc::clone(&entry.cell)))
     }
 
     pub fn observed(&self, key: &Name) -> Option<u64> {
@@ -181,11 +236,6 @@ impl BookIndex {
     /// Every projected book key in canonical order.
     pub(in crate::outcome) fn names(&self) -> impl Iterator<Item = &Name> + '_ {
         self.books.keys()
-    }
-
-    /// Whether `key` currently holds a full orderbook (as opposed to top-of-book only).
-    pub(in crate::outcome) fn has_full_book(&self, key: &Name) -> bool {
-        self.books.get(key).is_some_and(|entry| entry.cell.book.is_some())
     }
 
     /// Every projected book matching `listing` (across all origins).
@@ -1390,7 +1440,7 @@ mod tests {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .map(|pair| BookLevel {
+                    .map(|pair| exact::schema::BookLevel {
                         price: intake::forecast::number(pair[0].as_str().unwrap()).unwrap(),
                         qty: intake::forecast::number(pair[1].as_str().unwrap()).unwrap(),
                     })

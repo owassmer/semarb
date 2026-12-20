@@ -6,13 +6,10 @@ use super::{
     BookIndex, Key, RoundTrips,
     activity::{Activity, SeriesKey},
 };
+use crate::outcome::menu::DisplayedLevels;
 use crate::outcome::observation::{down_grid, grid_q};
 use crate::outcome::sleeve::u64_to_f64;
-use exact::{
-    num::{Cmp, Q},
-    schema::BookLevel,
-};
-use std::sync::Arc;
+use exact::num::{Cmp, Q};
 
 // classified(wire_fact): SI nanoseconds in one second
 const NS_PER_SEC: f64 = 1_000_000_000.0;
@@ -35,38 +32,21 @@ struct Exposure {
     latency_ns: u64,
 }
 
-type Ladder = Arc<[BookLevel]>;
-
 /// Only cold rows read this support. The level slices share ownership with
-/// the compiled menu, so equality of an unchanged ladder is constant-time.
+/// the frozen `Arc<Cell>`, so equality of an unchanged ladder is constant-time.
 #[derive(PartialEq, Eq)]
 pub(super) struct Read {
-    levels: Option<(Ladder, Ladder)>,
+    levels: Option<DisplayedLevels>,
     exposure: Option<Exposure>,
 }
 
 /// Exact output-equivalent support key for cold IOC segment caching: two reads with equal
 /// displayed ladders and equal quantized `(lower, favorable, unfavorable)` grid floors yield
 /// bit-for-bit identical fill laws for every order on the book, even as socket clocks tick.
-#[derive(Eq)]
+#[derive(PartialEq, Eq)]
 pub(super) struct ColdKey {
-    levels: Option<(Ladder, Ladder)>,
+    levels: Option<DisplayedLevels>,
     floors: Option<(u64, u64, u64)>,
-}
-
-impl PartialEq for ColdKey {
-    fn eq(&self, other: &Self) -> bool {
-        if self.floors != other.floors {
-            return false;
-        }
-        match (&self.levels, &other.levels) {
-            (None, None) => true,
-            (Some((ab, aa)), Some((bb, ba))) => {
-                (Arc::ptr_eq(ab, bb) && Arc::ptr_eq(aa, ba)) || (ab == bb && aa == ba)
-            }
-            (Some(_), None) | (None, Some(_)) => false,
-        }
-    }
 }
 
 fn floors_grid(inputs: &Exposure, conditions: bool) -> (u64, u64, u64) {
@@ -88,14 +68,8 @@ fn floors_grid(inputs: &Exposure, conditions: bool) -> (u64, u64, u64) {
 }
 
 impl ColdKey {
-    pub(super) fn levels_match(&self, levels: Option<&(Ladder, Ladder)>) -> bool {
-        match (&self.levels, levels) {
-            (None, None) => true,
-            (Some((ab, aa)), Some((bb, ba))) => {
-                (Arc::ptr_eq(ab, bb) && Arc::ptr_eq(aa, ba)) || (ab == bb && aa == ba)
-            }
-            (Some(_), None) | (None, Some(_)) => false,
-        }
+    pub(super) fn levels_match(&self, levels: Option<&DisplayedLevels>) -> bool {
+        self.levels.as_ref() == levels
     }
 
     pub(super) fn floors_match(&self, floors: Option<(u64, u64, u64)>) -> bool {
@@ -108,7 +82,7 @@ impl ColdKey {
 
     pub(super) fn matches(
         &self,
-        levels: Option<&(Ladder, Ladder)>,
+        levels: Option<&DisplayedLevels>,
         floors: Option<(u64, u64, u64)>,
     ) -> bool {
         self.floors_match(floors) && self.levels_match(levels)
@@ -155,7 +129,7 @@ impl Read {
             (obs, None) => obs,
         };
         Self::of(
-            books.displayed(name).cloned(),
+            books.displayed(name),
             span,
             triggered,
             confirmed_ns,
@@ -169,7 +143,7 @@ impl Read {
     /// the instant the book was last confirmed and the route's measured delay. The age the depletion
     /// law prices is `now` less that instant, plus the route.
     pub(super) fn of(
-        levels: Option<(Ladder, Ladder)>,
+        levels: Option<DisplayedLevels>,
         span: Option<(u64, u64)>,
         triggered: Option<(u64, u64)>,
         observed_ns: Option<u64>,
@@ -239,9 +213,11 @@ impl Pricing {
     }
 
     pub(super) fn covers(&self, buy: bool, limit: &Q, size: &Q) -> bool {
-        self.read.levels.as_ref().is_some_and(|(bids, asks)| {
-            covers(if buy { asks } else { bids }, buy, limit, size)
-        })
+        self.read
+            .levels
+            .as_ref()
+            .and_then(DisplayedLevels::ladders)
+            .is_some_and(|(bids, asks)| covers(if buy { asks } else { bids }, buy, limit, size))
     }
 
     pub(super) fn floors_grid_opt(&self, conditions: bool) -> Option<(u64, u64, u64)> {
@@ -258,10 +234,12 @@ impl Pricing {
         size: &Q,
         conditions: bool,
     ) -> Result<(Q, Q, Q), &'static str> {
-        let enough =
-            self.read.levels.as_ref().is_some_and(|(bids, asks)| {
-                covers(if buy { asks } else { bids }, buy, limit, size)
-            });
+        let enough = self
+            .read
+            .levels
+            .as_ref()
+            .and_then(DisplayedLevels::ladders)
+            .is_some_and(|(bids, asks)| covers(if buy { asks } else { bids }, buy, limit, size));
         if !enough {
             return Err("fill law: displayed depth below size");
         }
@@ -282,12 +260,15 @@ impl Pricing {
     }
 }
 
-fn covers(levels: &[BookLevel], buy: bool, limit: &Q, size: &Q) -> bool {
+fn covers(levels: &view::market::Ladder, buy: bool, limit: &Q, size: &Q) -> bool {
     if !size.is_positive() {
         return false;
     }
     let mut total = Q::zero();
-    for level in levels {
+    for i in 0..levels.len() {
+        let Some(level) = levels.get(i) else {
+            break;
+        };
         let within = if buy {
             level.price.compare(limit) != Cmp::Greater
         } else {
@@ -345,12 +326,16 @@ fn depth_floor(rate: f64, latency_ns: u64) -> f64 {
 mod tests {
     use super::*;
     use crate::outcome::observation::{down, q_f64};
+    use exact::schema::BookLevel;
+    use view::market::Ladder;
+
     fn floor(depth: &Q, size: &Q, rate: f64, ns: u64) -> Q {
         let level = BookLevel {
             price: Q::one(),
             qty: depth.clone(),
         };
-        if covers(&[level], true, &Q::one(), size) {
+        let ladder = Ladder::from_wire(&[level], false);
+        if covers(&ladder, true, &Q::one(), size) {
             down(depth_floor(rate, ns))
         } else {
             Q::zero()
@@ -393,13 +378,13 @@ mod tests {
 
         // Verify ADVERSE_HAIR applies strictly once (never squared) on winning contact and
         // `delay_survival` never exceeds `exp(-lambda_upper * extra_ns)`.
-        let ladder: Ladder = Arc::from(vec![BookLevel {
+        let lvl = BookLevel {
             price: Q::one(),
             qty: d.clone(),
-        }]);
+        };
         let observed = 1_000_000_000_000u64;
         let read = Read::of(
-            Some((ladder.clone(), ladder)),
+            Some(DisplayedLevels::from_wire(vec![lvl.clone()], vec![lvl])),
             Some((10, 60_000_000_000)),
             None,
             Some(observed),
@@ -445,8 +430,7 @@ mod tests {
     #[test]
     fn an_older_confirmation_states_a_strictly_wider_law() {
         let level = |price: u64, qty: u64| BookLevel { price: Q::from_u64(price), qty: Q::from_u64(qty) };
-        let ladder: Ladder = Arc::from(vec![level(1, 100)]);
-        let levels = Some((ladder.clone(), ladder));
+        let levels = Some(DisplayedLevels::from_wire(vec![level(1, 100)], vec![level(1, 100)]));
         let observed = 1_000_000_000_000;
         let floor = |age_ns: u64| {
             let read = Read::of(levels.clone(), Some((3, 60_000_000_000)), None, Some(observed), Some(13_000_000), observed + age_ns);
@@ -461,8 +445,7 @@ mod tests {
     #[test]
     fn triggered_post_jump_exposure_never_understates_unconditional_rate_and_tightens_floor() {
         let level = |price: u64, qty: u64| BookLevel { price: Q::from_u64(price), qty: Q::from_u64(qty) };
-        let ladder: Ladder = Arc::from(vec![level(1, 100)]);
-        let levels = Some((ladder.clone(), ladder));
+        let levels = Some(DisplayedLevels::from_wire(vec![level(1, 100)], vec![level(1, 100)]));
         let observed = 1_000_000_000_000;
         let eval = |triggered| {
             let read = Read::of(
@@ -543,10 +526,11 @@ mod tests {
             });
             let [first, next] = &levels;
             let size = first.qty.add(&next.qty);
-            assert!(covers(&levels, buy, &first.price, &first.qty));
-            assert!(!covers(&levels, buy, &first.price, &size));
-            assert!(covers(&levels, buy, &next.price, &size));
-            assert!(!covers(&levels, buy, &next.price, &size.add(&Q::one())));
+            let ladder = Ladder::from_wire(&levels, !buy);
+            assert!(covers(&ladder, buy, &first.price, &first.qty));
+            assert!(!covers(&ladder, buy, &first.price, &size));
+            assert!(covers(&ladder, buy, &next.price, &size));
+            assert!(!covers(&ladder, buy, &next.price, &size.add(&Q::one())));
         }
     }
 }

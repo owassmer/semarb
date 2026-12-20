@@ -112,7 +112,7 @@ impl Flow {
     pub fn contact(&self, snapshot: &crate::outcome::menu::PricingSnapshot, leg: &Leg, now: view::Stamp) -> Option<Contact> {
         let name = (leg.origin.clone(), leg.listing.clone());
         let (bids, asks) = book_of(snapshot, &name)?;
-        contact_of(&self.prints_of(&name), &bids, &asks, &close_of(snapshot, &name), self.clock(), leg, now)
+        contact_of(&self.prints_of(&name), bids, asks, &close_of(snapshot, &name), self.clock(), leg, now)
     }
 
     /// The flow's clock: the current segment's first observation and the banked time.
@@ -185,14 +185,14 @@ pub(super) enum Close {
     Conflicting,
 }
 
-/// The listing's book levels, bids then asks, from a pricing snapshot.
-pub(super) fn book_of(
-    snapshot: &crate::outcome::menu::PricingSnapshot,
+/// The listing's packed book ladders, bids then asks, borrowed directly from the snapshot cell.
+pub(super) fn book_of<'a>(
+    snapshot: &'a crate::outcome::menu::PricingSnapshot,
     name: &(String, Key),
-) -> Option<(Vec<exact::schema::BookLevel>, Vec<exact::schema::BookLevel>)> {
+) -> Option<(&'a view::market::Ladder, &'a view::market::Ladder)> {
     let cell = snapshot.index.cell(name)?;
     let book = cell.book.as_ref()?;
-    Some((book.bids.iter().collect(), book.asks.iter().collect()))
+    Some((&book.bids, &book.asks))
 }
 
 /// The listing's scheduled trading close from a pricing snapshot.
@@ -215,8 +215,8 @@ pub(super) fn close_of(
 /// and the flow's clock: the live flow and a cut's evidence both price through this.
 pub(super) fn contact_of(
     prints: &ListingPrints,
-    bids: &[exact::schema::BookLevel],
-    asks: &[exact::schema::BookLevel],
+    bids: &view::market::Ladder,
+    asks: &view::market::Ladder,
     close: &Close,
     clock: FlowClock,
     leg: &Leg,
@@ -241,8 +241,8 @@ pub(super) fn contact_of(
             return None;
         }
         let ahead = if buy { bids } else { asks };
-        let queue: f64 = ahead
-            .iter()
+        let queue: f64 = (0..ahead.len())
+            .filter_map(|i| ahead.get(i))
             .take_while(|l| {
                 if buy {
                     l.price.compare(&leg.limit) != Cmp::Less

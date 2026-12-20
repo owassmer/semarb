@@ -38,6 +38,43 @@ impl Leg {
             .then_some((end, end < self.deadline.min(*deadline)))
     }
 
+    fn observe_intent_payload(&mut self, payload: &[u8]) {
+        if self.trigger.is_some() || payload.is_empty() {
+            return;
+        }
+        let Ok(meta) = serde_json::from_slice::<Value>(payload) else {
+            return;
+        };
+        let Some(admitted) = meta.get("admitted") else {
+            return;
+        };
+        let Some(trigger_ns) = admitted.get("monotonic_ns").and_then(Value::as_u64) else {
+            return;
+        };
+        let mut crossing_ns = trigger_ns;
+        let mut crossing_wall_ns = 0;
+        if let Some(ns) = admitted.get("wall_ns").and_then(Value::as_u64) {
+            crossing_wall_ns = ns;
+        }
+        if let Some(raw_auth) = meta.get("authorized_request") {
+            if let Ok(bytes) = serde_json::from_value::<Vec<u8>>(raw_auth.clone()) {
+                if let Ok(exercise) = view::encoding::decode_all::<view::Exercise>(&bytes) {
+                    if let Some(newest) = exercise
+                        .reads
+                        .iter()
+                        .max_by_key(|read| read.stamp.monotonic_ns)
+                    {
+                        crossing_ns = newest.stamp.monotonic_ns;
+                        crossing_wall_ns = newest.stamp.wall_ns;
+                    }
+                }
+            }
+        }
+        self.trigger = Some((crossing_ns, trigger_ns));
+        self.crossing_ns = crossing_ns;
+        self.crossing_wall_ns = crossing_wall_ns;
+    }
+
     fn observe(&mut self, env: &Envelope, receipt: transport::Receipt) -> Result<(), String> {
         let (seq, account, _) = self
             .intent
@@ -84,6 +121,7 @@ impl Conversion {
                 origin,
                 account,
                 deadline_monotonic_ns,
+                payload,
                 ..
             } => {
                 if let Some(leg) = self.legs.get_mut(client_order_id) {
@@ -91,6 +129,7 @@ impl Conversion {
                         return Err("conflicting intent for a qualified order".into());
                     }
                     leg.intent = Some((env.seq.0, account.clone(), *deadline_monotonic_ns));
+                    leg.observe_intent_payload(payload);
                 }
             }
             Record::Frame {
@@ -683,6 +722,198 @@ mod tests {
         assert_eq!(state.summary()["conversion"], "1/1");
         assert_eq!(state.summary()["intent_legs"], 1);
         assert_eq!(state.summary()["transport_legs"], 1);
+        drop(reader);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn order_transport_reconstructs_trigger_and_crossing_from_durable_intent_payload() {
+        use exact::name::{Agreement, Scoped};
+        use exact::num::Q;
+        use view::{encoding::Encoded as _, Act, Exercise, GuardSource, MarketRead, Stamp};
+
+        let path = std::env::temp_dir().join(format!(
+            "wire-payload-trigger-{}-{}",
+            std::process::id(),
+            tape::clock::now().monotonic_ns
+        ));
+        let writer = TapeWriter::open(&path, TapeConfig::unbounded()).unwrap();
+        writer.activate_custody_lane().unwrap();
+        let began = writer
+            .append_durable(Record::Began {
+                run_id: 11,
+                monotonic_clock: "test".into(),
+                binary_sha256: [0; 32],
+            })
+            .unwrap();
+
+        let mk_exercise = |id: &str, reads: Vec<MarketRead>| -> Vec<u8> {
+            let ex = Exercise {
+                request: OrderRequest {
+                    client_order_id: id.into(),
+                    origin: "polymarket-us".into(),
+                    account: Some("acct".into()),
+                    act: Act::Enter {
+                        listing: Agreement::of(Scoped::of(b"polymarket-us", b"m1")),
+                        side: exact::schema::Side::Buy,
+                        price: Q::one(),
+                        quantity: Q::one(),
+                        immediate: false,
+                        post_only: true,
+                        intent: view::OrderIntent::Open,
+                    },
+                    deadline_monotonic_ns: 200,
+                    decision: None,
+                    contingent: None,
+                    guards: vec![],
+                    semantic_guard: None,
+                },
+                reads,
+            };
+            let mut bytes = Vec::new();
+            ex.encode(&mut bytes);
+            bytes
+        };
+
+        // 1. Triggered order with a MarketRead crossing at mono=15, wall=1000, admitted at mono=25.
+        let read_auth = mk_exercise(
+            "ord-crossed",
+            vec![MarketRead {
+                source: GuardSource::Book {
+                    origin: "polymarket-us".into(),
+                    listing: Agreement::of(Scoped::of(b"polymarket-us", b"m1")),
+                },
+                stream_label: None,
+                run: 11,
+                slot: 0,
+                cell_sequence: 1,
+                epoch: None,
+                stream_id: Some(1),
+                generation: 1,
+                version: [0; 32],
+                cut: 1,
+                stamp: Stamp {
+                    wall_ns: 1_000,
+                    monotonic_ns: 15,
+                },
+                valid_ns: None,
+                max_age_ns: 5_000,
+            }],
+        );
+        let crossed_payload = serde_json::to_vec(&json!({
+            "admitted": { "cut": 1, "wall_ns": 1_010, "monotonic_ns": 25 },
+            "authorized_request": read_auth,
+        }))
+        .unwrap();
+        let intent_crossed = writer
+            .append_durable(Record::OrderIntent {
+                client_order_id: "ord-crossed".into(),
+                origin: "polymarket-us".into(),
+                account: "acct".into(),
+                asset: "USD".into(),
+                worst_debit: "1".into(),
+                worst_loss: "1".into(),
+                deadline_monotonic_ns: 200,
+                payload: crossed_payload,
+            })
+            .unwrap();
+        let receipt_crossed = transport::Receipt {
+            schema: 1,
+            intent_seq: intent_crossed.seq.0,
+            run_id: 11,
+            origin: "polymarket-us".into(),
+            account: "acct".into(),
+            client_order_id: "ord-crossed".into(),
+            transmission: Some(transport::Transmission {
+                connection: 1,
+                first: 0,
+                last: 100,
+                software_wall_ns: Some(1_055),
+                hardware_raw_ns: None,
+            }),
+            write_start_monotonic_ns: 30,
+            write_end_monotonic_ns: 65,
+            write_outcome: WriteOutcome::Flushed,
+            response_monotonic_ns: None,
+        };
+        writer
+            .append_durable(receipt_crossed.into_frame().unwrap())
+            .unwrap();
+
+        // 2. Adversarial order whose admitted.monotonic_ns (50) exceeds write_start (30) must
+        //    NOT be forged into a timely flush.
+        let bad_payload = serde_json::to_vec(&json!({
+            "admitted": { "cut": 2, "wall_ns": 2_000, "monotonic_ns": 50 },
+            "authorized_request": mk_exercise("ord-bad-clock", vec![]),
+        }))
+        .unwrap();
+        let intent_bad = writer
+            .append_durable(Record::OrderIntent {
+                client_order_id: "ord-bad-clock".into(),
+                origin: "polymarket-us".into(),
+                account: "acct".into(),
+                asset: "USD".into(),
+                worst_debit: "1".into(),
+                worst_loss: "1".into(),
+                deadline_monotonic_ns: 200,
+                payload: bad_payload,
+            })
+            .unwrap();
+        let receipt_bad = transport::Receipt {
+            schema: 1,
+            intent_seq: intent_bad.seq.0,
+            run_id: 11,
+            origin: "polymarket-us".into(),
+            account: "acct".into(),
+            client_order_id: "ord-bad-clock".into(),
+            transmission: None,
+            write_start_monotonic_ns: 30,
+            write_end_monotonic_ns: 65,
+            write_outcome: WriteOutcome::Flushed,
+            response_monotonic_ns: None,
+        };
+        writer
+            .append_durable(receipt_bad.into_frame().unwrap())
+            .unwrap();
+        drop(writer);
+
+        let mut state = Conversion {
+            run: 11,
+            ..Conversion::default()
+        };
+        for (col, id) in [(0u64, "ord-crossed"), (1u64, "ord-bad-clock")] {
+            state.opportunities.insert(
+                ([4; 32], col),
+                Opportunity {
+                    future: false,
+                    ids: vec![id.into()],
+                },
+            );
+            // Notice `trigger`, `crossing_ns`, and `crossing_wall_ns` start unset (as in live).
+            state.legs.insert(
+                id.into(),
+                Leg {
+                    origin: "polymarket-us".into(),
+                    deadline: 200,
+                    ..Leg::default()
+                },
+            );
+        }
+        let mut reader = None;
+        read(&mut reader, &path, began.seq.0, &mut state).unwrap();
+        let summary = state.summary();
+        assert_eq!(summary["conversion"], "1/2");
+        assert_eq!(summary["all_legs_flushed"], 1);
+        assert_eq!(summary["all_legs_flushed_in_time"], 1);
+        assert_eq!(summary["latest_input_to_last_flush_p999_ns"], 50);
+        assert_eq!(
+            summary["crossing_to_last_flush_ns"],
+            json!({"samples": 1, "p50": 50, "p99": 50, "p999": 50, "max": 50})
+        );
+        assert_eq!(
+            summary["crossing_receipt_to_last_kernel_tx_ns"],
+            json!({"samples": 1, "p50": 55, "p99": 55, "p999": 55, "max": 55})
+        );
         drop(reader);
         std::fs::remove_dir_all(path).unwrap();
     }

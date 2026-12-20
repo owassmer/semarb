@@ -108,6 +108,7 @@ pub fn opposite(side: Side) -> Side {
 }
 
 /// The terms one listing trades and settles under at a cut.
+#[derive(PartialEq, Eq)]
 pub enum Venue {
     /// A claim on a cash award.
     Claim(ResolvedVenueTerms),

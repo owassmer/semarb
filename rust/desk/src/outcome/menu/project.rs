@@ -546,6 +546,34 @@ enum SlotKind {
     Other,
 }
 
+/// Per-origin intern table sharing canonical `Arc<Venue>` instances across all 200k+ resolved
+/// books so identical `ResolvedVenueTerms` (price bands, fee schedules, rebates) allocate once
+/// per unique rule set rather than 210k times.
+#[derive(Default)]
+struct VenueInterner(std::sync::RwLock<BTreeMap<String, Vec<Arc<Venue>>>>);
+
+impl VenueInterner {
+    fn intern(&self, origin: &str, venue: Venue) -> Arc<Venue> {
+        if let Ok(map) = self.0.read() {
+            if let Some(list) = map.get(origin) {
+                if let Some(existing) = list.iter().find(|v| v.as_ref() == &venue) {
+                    return Arc::clone(existing);
+                }
+            }
+        }
+        let Ok(mut map) = self.0.write() else {
+            return Arc::new(venue);
+        };
+        let list = map.entry(origin.to_owned()).or_default();
+        if let Some(existing) = list.iter().find(|v| v.as_ref() == &venue) {
+            return Arc::clone(existing);
+        }
+        let shared = Arc::new(venue);
+        list.push(Arc::clone(&shared));
+        shared
+    }
+}
+
 #[derive(Default)]
 pub struct Projector {
     books: Arc<BTreeMap<Name, Arc<Projected>>>,
@@ -585,6 +613,7 @@ pub struct Projector {
     terms: BTreeMap<String, Vec<ApplicableTerm>>,
     account_terms: BTreeMap<String, ResolutionAccountTerms>,
     term_cache: TermCache,
+    venues: VenueInterner,
     cut: Option<u64>,
     projector_id: u64,
     snapshot_epoch: u64,
@@ -788,6 +817,7 @@ impl Projector {
                         &bankroll,
                         &utc,
                         &mut local_cache,
+                        &self.venues,
                         origin_holders,
                     );
                     out.push((name.clone(), res));
@@ -801,7 +831,7 @@ impl Projector {
             }
         }
         let t_resolve = profile.then(|| started.elapsed().as_secs_f64());
-        let Self { books, index, changed, changed_drivers, excluded, excluded_counts, readers, by_origin, drivers, term_cache, slot_track, .. } = self;
+        let Self { books, index, changed, changed_drivers, excluded, excluded_counts, readers, by_origin, drivers, term_cache, venues, slot_track, .. } = self;
         let books = Arc::make_mut(books);
         let index = Arc::make_mut(index);
         let drivers = Arc::make_mut(drivers);
@@ -929,6 +959,7 @@ impl Projector {
                 &bankroll,
                 &utc,
                 term_cache,
+                venues,
                 origin_holders,
                 pre_resolved.remove(&name),
             );
@@ -1212,11 +1243,11 @@ impl Projector {
                 Some(list) => list.as_slice(),
                 None => &[],
             };
-            let resolution = Self::resolve(resolver, view, &agreement, &name.0, bankroll, utc, &mut self.term_cache, origin_holders);
+            let resolution = Self::resolve(resolver, view, &agreement, &name.0, bankroll, utc, &mut self.term_cache, &self.venues, origin_holders);
             let listing = view.listing(&agreement);
             let working = accounts.into_iter().flatten().map(|account| {
                 let course = match &listing {
-                    Some(listing) => course_of(view, &name.0, listing, account, utc),
+                    Some(listing) => course_of(view, &name.0, listing, account, utc, &self.venues),
                     None => Err("book: no listing declaration".to_owned()),
                 };
                 (account.clone(), course)
@@ -1263,7 +1294,7 @@ impl Projector {
                         Some(list) => list.as_slice(),
                         None => &[],
                     };
-                    let fresh = Self::resolve(resolver, view, &rfq.listing, &rfq.origin, bankroll, utc, &mut self.term_cache, origin_holders);
+                    let fresh = Self::resolve(resolver, view, &rfq.listing, &rfq.origin, bankroll, utc, &mut self.term_cache, &self.venues, origin_holders);
                     if let Ok(r) = &fresh {
                         for reader in &r.readers {
                             self.readers.entry(reader.clone()).or_default().insert(key.clone());
@@ -1439,6 +1470,7 @@ impl Projector {
         bankroll: &BankrollState,
         utc: &UtcInstant,
         term_cache: &mut TermCache,
+        venues: &VenueInterner,
         holders: &[String],
         pre_resolved: Option<Result<Arc<Resolution>, String>>,
     ) -> Result<Projected, Option<String>> {
@@ -1464,7 +1496,7 @@ impl Projector {
             Some(kept) => Ok(Arc::clone(kept)),
             None => match pre_resolved {
                 Some(res) => res,
-                None => Self::resolve(resolver, view, &cell.listing, &name.0, bankroll, utc, term_cache, holders),
+                None => Self::resolve(resolver, view, &cell.listing, &name.0, bankroll, utc, term_cache, venues, holders),
             },
         };
         if let Err(reason) = &resolution {
@@ -1667,6 +1699,7 @@ impl Projector {
         bankroll: &BankrollState,
         at: &UtcInstant,
         term_cache: &mut TermCache,
+        venues: &VenueInterner,
         holders: &[String],
     ) -> Result<Arc<Resolution>, String> {
         let (current, _) = reading::outcome::CurrentListing::from_batch(resolver, agreement)
@@ -1676,7 +1709,7 @@ impl Projector {
         let accounts = intake::clearing::clearing_accounts(view, origin, &listing, at, eligible)
             .map_err(|reason| format!("book: {reason}"));
         let accounts = accounts.map(|selected| {
-            selected.into_iter().map(|a| (a.to_owned(), course_of(view, origin, &listing, a, at))).collect::<Vec<_>>()
+            selected.into_iter().map(|a| (a.to_owned(), course_of(view, origin, &listing, a, at, venues))).collect::<Vec<_>>()
         });
         let claim = |course: &Result<Course, String>| matches!(course, Ok(c) if matches!(&*c.venue, Venue::Claim(_)));
         let compile = match &accounts {
@@ -1799,11 +1832,18 @@ fn filter_pricing_ticks(
 }
 
 /// The course `account` binds under on `listing` at `origin`, as the venue's terms state it.
-fn course_of(view: &view::Folded, origin: &str, listing: &Listing, account: &str, at: &UtcInstant) -> Result<Course, String> {
+fn course_of(
+    view: &view::Folded,
+    origin: &str,
+    listing: &Listing,
+    account: &str,
+    at: &UtcInstant,
+    venues: &VenueInterner,
+) -> Result<Course, String> {
     let (venue, lot, tick, units, admits_sell) = Fold::venue_for(view, origin, listing, Some(account), at)
         .map_err(|e| format!("book: venue terms: {e}"))?;
     let venue = venue.map_err(|e| format!("book: venue terms: {e}"))?;
-    Ok(Course { venue: Arc::new(venue), lot, tick, units, admits_sell, plans: Arc::default() })
+    Ok(Course { venue: venues.intern(origin, venue), lot, tick, units, admits_sell, plans: Arc::default() })
 }
 
 #[cfg(test)]
