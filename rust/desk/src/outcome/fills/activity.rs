@@ -92,6 +92,32 @@ impl BookWindow {
     }
 }
 
+/// Resolve continuous zero-change observation for a live book that holds no post-attach `Window`
+/// (`window == None`), strictly from its own unbroken live WS socket `(stream, epoch)`:
+/// - requires a live WS stream (`stream != 0`),
+/// - requires an unbroken observed socket interval `resumed = Some(r)` with `through > r`,
+/// - requires `book_own_observed <= r` so a newly listed book or direct SHM cell ahead of
+///   `.changes` can never manufacture quiet seconds before its publication enters `.changes`.
+///
+/// Any `Activity::gap()` clears `resumed` to `None`, failing closed immediately.
+pub(super) fn resolve_quiet_unbroken_socket(
+    continuity: Option<(u64, u64)>,
+    book_own_observed: Option<u64>,
+    socket: Option<SocketWindow>,
+) -> Option<(Exposure, (u64, u64))> {
+    let (stream, _) = continuity?;
+    if stream == 0 {
+        return None;
+    }
+    let sock = socket?;
+    let resumed = sock.resumed?;
+    let own = book_own_observed?;
+    if own > resumed || sock.through <= resumed {
+        return None;
+    }
+    Some(((0, sock.through - resumed), (resumed, sock.through)))
+}
+
 /// Canonical publisher series coordinate `(party, quantity)` matching
 /// `Observed::Series`, `Event::StreamTick`, and `GuardSource::Stream`.
 pub(super) type SeriesKey = (Key, Key);
@@ -509,6 +535,10 @@ pub(super) struct Activity {
     series_trackers: Vec<SeriesTracker>,
     /// The capture run whose stream identifiers the windows name.
     run: Option<u64>,
+    /// True iff this capture run had a skipped prefix (`from < to`, e.g. mid-run attach or ring
+    /// lap), meaning pre-attach books on unbroken live WS sockets may legitimately hold no local
+    /// `Window` yet. Strictly `false` when a new run started from `0` with nothing skipped.
+    run_has_skipped: bool,
     /// The lifecycle each listing last stated in tape order, as encoded kind
     /// and detail. A venue restates an unchanged lifecycle with its books; as
     /// in the market cells, only a different statement is a change. Never
@@ -549,6 +579,7 @@ record!(Activity {
     series_keys,
     series_trackers,
     run,
+    run_has_skipped,
     evidence;
     derive stated, series_id_of, active_triggers, max_trigger_end_ns, change_seq, bulk_gen, dirty_log
 });
@@ -756,6 +787,7 @@ impl Activity {
         self.active_triggers.clear();
         self.max_trigger_end_ns = Some(0);
         self.gap_epoch = self.gap_epoch.checked_add(1).expect("gap epoch fits u64");
+        self.run_has_skipped = true;
         self.bump_bulk();
         self.evidence.update(b"G");
     }
@@ -765,6 +797,7 @@ impl Activity {
     pub(super) fn interrupt(&mut self) {
         self.close_all();
         self.run = None;
+        self.run_has_skipped = false;
         self.stated.clear();
     }
 
@@ -822,13 +855,19 @@ impl Activity {
         if self.run != Some(run) {
             self.close_all();
             self.run = Some(run);
+            self.run_has_skipped = skipped;
             self.evidence.update(run.to_le_bytes());
+            self.evidence.update([u8::from(skipped)]);
             return true;
         }
         if skipped {
             self.gap();
         }
         skipped
+    }
+
+    pub(super) fn run_has_skipped(&self) -> bool {
+        self.run_has_skipped
     }
 
     /// A listing's end or lifecycle change: its history no longer describes it.
@@ -1177,16 +1216,48 @@ impl Activity {
         Some((cur_events.checked_add(banked_events)?, duration))
     }
 
+    fn has_window(&self, name: &(String, Key)) -> bool {
+        let Some(origin) = self.books.get(&name.0) else {
+            return false;
+        };
+        let (registry, code) = &name.1;
+        origin
+            .registries
+            .get(registry)
+            .is_some_and(|entries| entries.contains_key(code))
+    }
+
+    fn resolve_quiet_book(
+        &self,
+        name: &(String, Key),
+        books: &BookIndex,
+    ) -> Option<(Exposure, (u64, u64))> {
+        if !self.run_has_skipped || self.has_window(name) {
+            return None;
+        }
+        let continuity = books.clocks.continuity(name);
+        let socket = continuity.and_then(|(stream, epoch)| {
+            let sock = self.books.get(&name.0)?.sockets.get(&stream)?;
+            (sock.epoch == epoch).then_some(SocketWindow {
+                resumed: sock.resumed,
+                through: sock.through,
+            })
+        });
+        resolve_quiet_unbroken_socket(continuity, books.clocks.own_observed(name), socket)
+    }
+
     /// Count only a continuously observed span, pooled with the exposure the
     /// book showed before skipped changes. A direct read can be ahead of the
     /// ordered feed, but it cannot extend that feed's coverage.
     #[cfg(test)]
     pub(super) fn span(&self, name: &(String, Key), books: &BookIndex) -> Option<(u64, u64)> {
-        let (window, start, end) = self.resolved_window(name, books)?;
-        let current = (window.events, end - start);
-        self.banked.get(name).into_iter().try_fold(current, |(events, duration), (e, d)| {
-            Some((events.checked_add(*e)?, duration.checked_add(*d)?))
-        })
+        if let Some((window, start, end)) = self.resolved_window(name, books) {
+            let current = (window.events, end - start);
+            return self.banked.get(name).into_iter().try_fold(current, |(events, duration), (e, d)| {
+                Some((events.checked_add(*e)?, duration.checked_add(*d)?))
+            });
+        }
+        self.resolve_quiet_book(name, books).map(|(span, _)| span)
     }
 
     /// Unconditional span, worst-case active post-jump conditional span across `streams`
@@ -1198,15 +1269,33 @@ impl Activity {
         books: &BookIndex,
         now_ns: u64,
     ) -> (Option<Exposure>, Option<Exposure>, Option<u64>) {
-        let Some((window, start, end)) = self.resolved_window(name, books) else {
+        if let Some((window, start, end)) = self.resolved_window(name, books) {
+            let current = (window.events, end - start);
+            let uncond = self.banked.get(name).into_iter().try_fold(current, |(events, duration), (e, d)| {
+                Some((events.checked_add(*e)?, duration.checked_add(*d)?))
+            });
+            if streams.is_empty() || self.series_trackers.is_empty() {
+                return (uncond, None, Some(end));
+            }
+            let triggered = depth::worst_triggered(streams.iter().filter_map(|series_key| {
+                let sid = self.lookup_series_id(series_key)?;
+                let pos = match usize::try_from(sid) {
+                    Ok(p) => p,
+                    Err(_) => return None,
+                };
+                let tracker = self.series_trackers.get(pos)?;
+                if !tracker.is_active_at(now_ns) {
+                    return None;
+                }
+                self.pooled_cond(name, sid, tracker, window, start, end)
+            }));
+            return (uncond, triggered, Some(end));
+        }
+        let Some((span, (start, end))) = self.resolve_quiet_book(name, books) else {
             return (None, None, None);
         };
-        let current = (window.events, end - start);
-        let uncond = self.banked.get(name).into_iter().try_fold(current, |(events, duration), (e, d)| {
-            Some((events.checked_add(*e)?, duration.checked_add(*d)?))
-        });
         if streams.is_empty() || self.series_trackers.is_empty() {
-            return (uncond, None, Some(end));
+            return (Some(span), None, Some(end));
         }
         let triggered = depth::worst_triggered(streams.iter().filter_map(|series_key| {
             let sid = self.lookup_series_id(series_key)?;
@@ -1218,9 +1307,10 @@ impl Activity {
             if !tracker.is_active_at(now_ns) {
                 return None;
             }
-            self.pooled_cond(name, sid, tracker, window, start, end)
+            let duration = tracker.overlap_ns(start, end);
+            (duration > 0).then_some((0, duration))
         }));
-        (uncond, triggered, Some(end))
+        (Some(span), triggered, Some(end))
     }
 
     /// Trigger intervals for every series that has experienced a jump in the current epoch.

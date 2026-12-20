@@ -9,7 +9,10 @@
 //! book's clock per cut. No `Arc` of `PricingSnapshot.{books, index, claims, drivers, ticks}` is
 //! retained, preserving `Projector::ready()`.
 use super::{
-    activity::{Activity, BookWindow, SeriesKey, SocketWindow, TriggerSnapshot},
+    activity::{
+        resolve_quiet_unbroken_socket, Activity, BookWindow, SeriesKey, SocketWindow,
+        TriggerSnapshot,
+    },
     depth, resting, BookIndex, Count, FillIndex, FillLaws, Fills, Key, Kind, RoundTrips,
     Statistics,
 };
@@ -57,6 +60,7 @@ pub struct FillsSnapshot {
     activity_windows: HashMap<String, WindowShards>,
     flow_prints: HashMap<String, PrintShards>,
     sockets: Arc<SocketTable<SocketWindow>>,
+    run_has_skipped: bool,
     triggers: Arc<TriggerSnapshot>,
     flow_clock: resting::FlowClock,
     kinds: Arc<BTreeMap<Kind, Count>>,
@@ -259,6 +263,7 @@ pub struct FillEvidence {
     shared_observed: Arc<SocketTable<u64>>,
     /// Per-connection activity `(resumed, through)` windows (~123 entries).
     sockets: Arc<SocketTable<SocketWindow>>,
+    run_has_skipped: bool,
     routes: RoundTrips,
     triggers: Arc<TriggerSnapshot>,
     flow: resting::FlowClock,
@@ -302,7 +307,7 @@ fn build_entry_with(
     let clock = Arc::new(BookClock {
         continuity: books.clocks.continuity(name),
         shared,
-        own_observed_ns: if shared.is_some() { None } else { books.observed(name) },
+        own_observed_ns: books.clocks.own_observed(name),
         window,
     });
     let prints = match flow_info {
@@ -571,6 +576,7 @@ impl Fills {
             socket_reps: Arc::new(live_reps),
             shared_observed: Arc::new(shared_observed),
             sockets,
+            run_has_skipped: self.activity.run_has_skipped(),
             routes: routes.clone(),
             triggers,
             flow: self.flow.clock(),
@@ -697,6 +703,7 @@ impl Fills {
             activity_windows,
             flow_prints,
             sockets: Arc::new(self.activity.socket_clocks()),
+            run_has_skipped: self.activity.run_has_skipped(),
             triggers: Arc::new(self.activity.trigger_snapshot()),
             flow_clock: self.flow.clock(),
             kinds: Arc::clone(&self.kinds),
@@ -853,6 +860,7 @@ impl FillsSnapshot {
             socket_reps: Arc::new(live_reps),
             shared_observed: Arc::new(shared_observed),
             sockets: Arc::clone(&self.sockets),
+            run_has_skipped: self.run_has_skipped,
             routes: routes.clone(),
             triggers: Arc::clone(&self.triggers),
             flow: self.flow_clock,
@@ -886,11 +894,33 @@ impl FillEvidence {
     ) -> ColdRead {
         let clock = &entry.clock;
         let observed_ns = self.observed_ns(origin, clock);
-        let Some(window) = &clock.window else {
+        if let Some(window) = &clock.window {
+            let Some((span, active_bounds)) =
+                window.resolve(origin, clock.continuity, &self.sockets)
+            else {
+                return (None, None, observed_ns);
+            };
+            let confirmed_ns = match observed_ns {
+                Some(obs) if obs >= active_bounds.1 => Some(obs),
+                Some(_) | None => Some(active_bounds.1),
+            };
+            let triggered = self.triggers.worst_triggered_raw(
+                Some(active_bounds),
+                &window.banked_windows,
+                &window.cond_events,
+                streams,
+                now,
+            );
+            return (span, triggered, confirmed_ns);
+        }
+        if !self.run_has_skipped {
             return (None, None, observed_ns);
-        };
+        }
+        let socket = clock
+            .continuity
+            .and_then(|sock| self.sockets.get(origin)?.get(&sock).copied());
         let Some((span, active_bounds)) =
-            window.resolve(origin, clock.continuity, &self.sockets)
+            resolve_quiet_unbroken_socket(clock.continuity, clock.own_observed_ns, socket)
         else {
             return (None, None, observed_ns);
         };
@@ -900,12 +930,12 @@ impl FillEvidence {
         };
         let triggered = self.triggers.worst_triggered_raw(
             Some(active_bounds),
-            &window.banked_windows,
-            &window.cond_events,
+            &[],
+            &[],
             streams,
             now,
         );
-        (span, triggered, confirmed_ns)
+        (Some(span), triggered, confirmed_ns)
     }
 }
 

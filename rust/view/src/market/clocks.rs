@@ -91,6 +91,12 @@ impl MarketClocks {
         self.arrival(&key.0, self.stamp(key)?)
     }
 
+    /// This book's own last publication monotonic timestamp, without borrowing a
+    /// sequenced connection's newest timestamp.
+    pub fn own_observed(&self, key: &BookKey) -> Option<u64> {
+        self.stamp(key).map(|s| s.raw)
+    }
+
     /// A streamless book has an independent freshness deadline.
     pub fn continuity(&self, key: &BookKey) -> Option<(u64, u64)> {
         let (_, stream, epoch) = self.stamp(key)?.socket(&key.0)?;

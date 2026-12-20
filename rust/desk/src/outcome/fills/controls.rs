@@ -1620,4 +1620,125 @@ mod coverage {
         drop(snap5);
         assert!(projector.ready());
     }
+
+    #[test]
+    fn quiet_book_on_unbroken_live_socket_without_local_delta_prices_cold_ioc_and_clears_on_gap() {
+        use tape::shm::changes::{Made, Top};
+        let (mut scoped, _, leg) = one_take(10);
+        let (_, listing, _, _, _, ask, bid) = eth_market();
+        let t0 = 13_303_485_448_681u64;
+        let t1 = t0 + 10_000_000_000;
+        let t2 = t0 + 70_000_000_000;
+        let sibling = exact::name::Agreement::of(exact::name::Scoped::of(
+            b"kalshi market",
+            b"SIBLING-ON-SAME-SOCKET",
+        ));
+        let make_view = |stream_id: u64, book_ns: u64| {
+            let mut view = Folded::default();
+            let stamp = view::Stamp { wall_ns: book_ns, monotonic_ns: book_ns };
+            view.apply(
+                1,
+                stamp,
+                &Event::BookSnapshot {
+                    origin: leg.origin.clone(),
+                    listing: listing.clone(),
+                    stream_id,
+                    extent: BookExtent::Full,
+                    bids: vec![BookLevel {
+                        price: bid.clone(),
+                        qty: leg.quantity.clone(),
+                    }],
+                    asks: vec![BookLevel {
+                        price: ask.clone(),
+                        qty: leg.quantity.clone(),
+                    }],
+                    sequence: (stream_id != 0).then_some(1),
+                },
+            );
+            view
+        };
+        let depth = tape::shm::cells::CellRead {
+            stream_id: 30,
+            epoch: 0,
+            ..Default::default()
+        };
+        let sibling_change = |receipt: u64, ns: u64| Observed::Book {
+            depth: &depth,
+            slot: 99,
+            listing: Arc::new(sibling.clone()),
+            origin: leg.origin.as_str().into(),
+            made: Made {
+                receipt,
+                stream_id: 30,
+                monotonic_ns: ns,
+                wall_ns: ns,
+            },
+            top: Top {
+                epoch: 0,
+                held: true,
+                ask: None,
+                bid: None,
+            },
+        };
+
+        // Target book snapshot arrived at `t0` BEFORE `fills` attached mid-run (so `Markets::overlay`
+        // emitted `Discontinuity { run: 1, from: 0, to: 100 }` and zero local deltas reached
+        // `fills.activity`). Two sibling ticks on the same unbroken WS socket `(30, 0)` establish
+        // continuous zero-change coverage `[t1, t2]` (`60 s`, `0` events).
+        let view = make_view(30, t0);
+        let name = (leg.origin.clone(), scoped_key(listing.id()));
+        let mut fills = Fills::default();
+        fills.market_change(&Observed::Discontinuity { run: 1, from: 0, to: 100 });
+        fills.market_change(&sibling_change(2, t1));
+        let routes = timings().before(3);
+        let missing = "fill law: cold IOC missing latency or depletion rate";
+        scoped.menus[0].at = view::Stamp { wall_ns: t1, monotonic_ns: t1 };
+        let mut cache = FillIndex::default();
+        // Zero-duration socket span (`through == resumed`) must still fail closed.
+        let (laws0, refused0) = price(&fills, &view, &scoped, &routes, &mut cache);
+        assert!(laws0.is_empty());
+        assert_eq!(refused0.get(missing), Some(&1));
+
+        // Second sibling tick advances unbroken socket clock to `t2` (`60 s` quiet span).
+        fills.market_change(&sibling_change(3, t2));
+        scoped.menus[0].at = view::Stamp { wall_ns: t2, monotonic_ns: t2 };
+        let idx = BookIndex::at(&view);
+        assert_eq!(fills.activity.span(&name, &idx), Some((0, t2 - t1)));
+        let (laws_ok, refused_ok) = price(&fills, &view, &scoped, &routes, &mut cache);
+        assert!(refused_ok.is_empty(), "quiet unbroken WS book must price cold IOC; refused={refused_ok:?}");
+        assert_eq!(laws_ok.len(), 3, "expected marginal + favorable + adverse floors");
+
+        // Adversarial control 1: streamless (`stream_id == 0`) book with no window MUST fail closed.
+        let rest_view = make_view(0, t0);
+        let (laws_rest, refused_rest) = price(&fills, &rest_view, &scoped, &routes, &mut cache);
+        assert!(laws_rest.is_empty());
+        assert_eq!(refused_rest.get(missing), Some(&1));
+
+        // Adversarial control 2: direct SHM book published AFTER `sock.resumed` (`t1 + 5 s`) that
+        // `activity` never observed MUST fail closed (never manufacture pre-publication quiet time).
+        let ahead_view = make_view(30, t1 + 5_000_000_000);
+        let (laws_ahead, refused_ahead) = price(&fills, &ahead_view, &scoped, &routes, &mut cache);
+        assert!(laws_ahead.is_empty());
+        assert_eq!(refused_ahead.get(missing), Some(&1));
+
+        // Adversarial control 3: `Observed::Discontinuity` (`activity.gap()`) within run 1 clears
+        // `sock.resumed` and immediately fails closed until post-gap continuity resumes.
+        fills.market_change(&Observed::Discontinuity { run: 1, from: 3, to: 5 });
+        let (laws_gap, refused_gap) = price(&fills, &view, &scoped, &routes, &mut cache);
+        assert!(laws_gap.is_empty());
+        assert_eq!(refused_gap.get(missing), Some(&1));
+
+        // Adversarial control 4: a brand-new run starting at 0 with nothing skipped (`from == to`)
+        // MUST keep unseen books unobserved even after sibling ticks establish `[resumed, through]`.
+        fills.market_change(&Observed::Discontinuity { run: 2, from: 0, to: 0 });
+        fills.market_change(&sibling_change(6, t2 + 10_000_000_000));
+        fills.market_change(&sibling_change(7, t2 + 20_000_000_000));
+        scoped.menus[0].at = view::Stamp {
+            wall_ns: t2 + 20_000_000_000,
+            monotonic_ns: t2 + 20_000_000_000,
+        };
+        let (laws_new_run, refused_new_run) = price(&fills, &view, &scoped, &routes, &mut cache);
+        assert!(laws_new_run.is_empty());
+        assert_eq!(refused_new_run.get(missing), Some(&1));
+    }
 }
