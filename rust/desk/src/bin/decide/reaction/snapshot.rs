@@ -37,10 +37,10 @@ struct SeriesSlot {
     probe_key: (Key, Key, String),
 }
 
-type BookPriceEntry = Option<Result<Priced, &'static str>>;
+type BookPriceEntry = Option<Result<Arc<Priced>, &'static str>>;
 type BookPriceChunk = Arc<[BookPriceEntry; BOOK_PRICE_CHUNK]>;
 type BookIndexMap = Arc<std::sync::RwLock<HashMap<(String, Key), usize>>>;
-type SeriesPrices = Arc<HashMap<(Key, Key), Result<Priced, &'static str>>>;
+type SeriesPrices = Arc<HashMap<(Key, Key), Result<Arc<Priced>, &'static str>>>;
 
 fn empty_book_chunk() -> BookPriceChunk {
     Arc::new(std::array::from_fn(|_| None))
@@ -71,7 +71,7 @@ pub(crate) struct Snapshot {
     books: HashMap<usize, BookPriceEntry>,
     book_slots: Vec<Option<u32>>,
     book_indexed: Vec<bool>,
-    series: HashMap<(Key, Key), Option<Result<Priced, &'static str>>>,
+    series: HashMap<(Key, Key), BookPriceEntry>,
     series_slots: HashMap<(Key, Key), SeriesSlot>,
     reset: bool,
 }
@@ -249,7 +249,9 @@ impl Snapshot {
             }
         }
         for key in clocks.changed_series() {
-            let value = Some(series_revision(market, source, &mut self.series_slots, key));
+            let value = Some(
+                series_revision(market, source, &mut self.series_slots, key).map(Arc::new),
+            );
             match self.series.get_mut(key) {
                 Some(held) => *held = value,
                 None => {
@@ -274,6 +276,7 @@ impl Snapshot {
                 source,
                 &mut self.book_slots[slot],
             )
+            .map(Arc::new)
         });
         self.books.insert(slot, value);
     }
