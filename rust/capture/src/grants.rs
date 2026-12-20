@@ -5,8 +5,9 @@
 //! `/dev/shm` `CellsReader` ceremony with one typed in-process grant ledger verified identically
 //! on live emission and cold tape audit.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ use tape::blob::{digest_hex, sha256_bytes};
 use tape::record::{Envelope, Record, Seq, ECONOMIC_INLINE_SCHEMA};
 use tape::store::{TapeReader, TapeWriter};
 use view::encoding::Encoded as _;
-use view::OrderRequest;
+use view::{Event, GuardSource, Market, Op, OrderRequest, QuoteGuard, Transition};
 
 /// Exact canonical SHA-256 of an [`OrderRequest`] with mutable transport deadline normalized to 0.
 pub fn canonical_request_hash(request: &OrderRequest) -> [u8; 32] {
@@ -360,6 +361,238 @@ impl DecisionBook {
             .map_err(|_| "grants_lock_poisoned".to_owned())?
             .replace_scope(scope_key.to_owned(), origins, entries);
         Ok(env.seq)
+    }
+}
+
+/// One trigger-conditioned policy branch armed inside [`BranchReactor`]: its orders are already
+/// authorized in `DecisionBook`, and fire immediately into `capture::orders` the instant every
+/// [`QuoteGuard`] in `guards` holds simultaneously on the ONE canonical `Market` before
+/// `valid_until_ns`.
+#[derive(Clone)]
+pub struct ArmedBranch {
+    pub valid_until_ns: u64,
+    pub guards: Vec<QuoteGuard>,
+    pub requests: Vec<OrderRequest>,
+}
+
+struct ArmedScope {
+    origins: BTreeSet<String>,
+    branches: Vec<ArmedBranch>,
+}
+
+type BookWatchKey = (String, view::Key);
+type StreamWatchKey = (view::Key, view::Key);
+
+#[derive(Default)]
+struct ReactorState {
+    scopes: BTreeMap<String, ArmedScope>,
+    by_book: HashMap<BookWatchKey, Vec<(String, usize)>>,
+    by_stream: HashMap<StreamWatchKey, Vec<(String, usize)>>,
+}
+
+impl ReactorState {
+    fn rebuild_indexes(&mut self) {
+        self.by_book.clear();
+        self.by_stream.clear();
+        for (scope_key, scope) in &self.scopes {
+            for (idx, branch) in scope.branches.iter().enumerate() {
+                for guard in &branch.guards {
+                    match &guard.source {
+                        GuardSource::Book { origin, listing } => {
+                            let key = (origin.clone(), view::scoped_key(listing.id()));
+                            let entry = self.by_book.entry(key).or_default();
+                            if !entry.iter().any(|(s, i)| s == scope_key && *i == idx) {
+                                entry.push((scope_key.clone(), idx));
+                            }
+                        }
+                        GuardSource::Stream { party, quantity } => {
+                            let key = (
+                                view::scoped_key(party.id()),
+                                view::scoped_key(quantity.id()),
+                            );
+                            let entry = self.by_stream.entry(key).or_default();
+                            if !entry.iter().any(|(s, i)| s == scope_key && *i == idx) {
+                                entry.push((scope_key.clone(), idx));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn guard_satisfied(market: &Market, guard: &QuoteGuard) -> bool {
+    match &guard.source {
+        GuardSource::Book { origin, listing } => {
+            let Some(book) = market.cell_of(origin, listing).and_then(|c| c.book.as_ref()) else {
+                return false;
+            };
+            let bid = book.bids.first().map(|l| l.price);
+            let ask = book.asks.first().map(|l| l.price);
+            !intake::guards::book_breached(guard, bid.as_ref(), ask.as_ref())
+        }
+        GuardSource::Stream { party, quantity } => {
+            let p_key = view::scoped_key(party.id());
+            let q_key = view::scoped_key(quantity.id());
+            let mut rows = market
+                .stream_ticks()
+                .range((p_key.clone(), q_key.clone(), String::new())..)
+                .take_while(|((p, q, _), _)| *p == p_key && *q == q_key);
+            match (rows.next(), rows.next()) {
+                (Some((_, tick)), None) => {
+                    let value = tick.unit.quantity(&tick.value);
+                    !intake::guards::stream_breached(guard, &value)
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+/// Lock-free-fast-path in-memory conditional branch reactor watching ONE canonical `Market`
+/// directly on the `"one-view"` thread (replacing retired SHM `orders/reactor.rs`).
+///
+/// Costs one `Acquire` load (~1 ns) per step when no conditional branch is armed.
+#[derive(Default)]
+pub struct BranchReactor {
+    active: AtomicBool,
+    inner: Mutex<ReactorState>,
+}
+
+impl BranchReactor {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Atomically replace armed conditional branches for `scope_key` and any prior scope whose
+    /// `origins` overlap `origins` (an empty Hold with explicit `origins` disarms overlapping
+    /// cross-venue branches immediately).
+    pub fn replace_scope(
+        &self,
+        scope_key: String,
+        origins: BTreeSet<String>,
+        branches: Vec<ArmedBranch>,
+    ) {
+        let mut state = self.inner.lock().expect("branch reactor poisoned");
+        if origins.is_empty() {
+            state.scopes.remove(&scope_key);
+        } else {
+            state.scopes.retain(|key, existing| {
+                key != &scope_key && existing.origins.is_disjoint(&origins)
+            });
+        }
+        let armed: Vec<ArmedBranch> = branches
+            .into_iter()
+            .filter(|b| !b.guards.is_empty() && !b.requests.is_empty())
+            .collect();
+        if !armed.is_empty() {
+            state.scopes.insert(
+                scope_key,
+                ArmedScope {
+                    origins,
+                    branches: armed,
+                },
+            );
+        }
+        state.rebuild_indexes();
+        self.active
+            .store(!state.scopes.is_empty(), Ordering::Release);
+    }
+
+    /// Evaluate any armed branches watching books or streams updated in `transition`, returning
+    /// all triggered one-shot [`OrderRequest`]s ready for immediate in-process dispatch.
+    pub fn check(
+        &self,
+        market: &Market,
+        transition: &Transition,
+        now_monotonic_ns: u64,
+    ) -> Vec<OrderRequest> {
+        if !self.active.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut touched_books: Vec<BookWatchKey> = Vec::new();
+        let mut touched_streams: Vec<StreamWatchKey> = Vec::new();
+        for op in &transition.ops {
+            if let Op::Apply { event, .. } = op {
+                if let Event::BookSnapshot { origin, listing, .. }
+                | Event::BookUpdates { origin, listing, .. } = event
+                {
+                    touched_books.push((origin.clone(), view::scoped_key(listing.id())));
+                } else if let Event::StreamTick {
+                    party, quantity, ..
+                } = event
+                {
+                    touched_streams.push((
+                        view::scoped_key(party.id()),
+                        view::scoped_key(quantity.id()),
+                    ));
+                }
+            }
+        }
+        if touched_books.is_empty() && touched_streams.is_empty() {
+            return Vec::new();
+        }
+        let mut state = self.inner.lock().expect("branch reactor poisoned");
+        let mut candidates: BTreeSet<(String, usize)> = BTreeSet::new();
+        for key in &touched_books {
+            if let Some(list) = state.by_book.get(key) {
+                for item in list {
+                    candidates.insert(item.clone());
+                }
+            }
+        }
+        for key in &touched_streams {
+            if let Some(list) = state.by_stream.get(key) {
+                for item in list {
+                    candidates.insert(item.clone());
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let mut fired: Vec<OrderRequest> = Vec::new();
+        let mut remove_by_scope: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        for (scope_key, idx) in candidates {
+            let Some(scope) = state.scopes.get(&scope_key) else {
+                continue;
+            };
+            let Some(branch) = scope.branches.get(idx) else {
+                continue;
+            };
+            if now_monotonic_ns >= branch.valid_until_ns {
+                remove_by_scope.entry(scope_key).or_default().insert(idx);
+                continue;
+            }
+            if branch.guards.iter().all(|g| guard_satisfied(market, g)) {
+                fired.extend(branch.requests.iter().cloned());
+                remove_by_scope.entry(scope_key).or_default().insert(idx);
+            }
+        }
+        if !remove_by_scope.is_empty() {
+            for (scope_key, indices) in remove_by_scope {
+                let mut empty = false;
+                if let Some(scope) = state.scopes.get_mut(&scope_key) {
+                    let mut kept = Vec::with_capacity(scope.branches.len());
+                    for (idx, branch) in std::mem::take(&mut scope.branches).into_iter().enumerate()
+                    {
+                        if !indices.contains(&idx) {
+                            kept.push(branch);
+                        }
+                    }
+                    scope.branches = kept;
+                    empty = scope.branches.is_empty();
+                }
+                if empty {
+                    state.scopes.remove(&scope_key);
+                }
+            }
+            state.rebuild_indexes();
+            self.active
+                .store(!state.scopes.is_empty(), Ordering::Release);
+        }
+        fired
     }
 }
 

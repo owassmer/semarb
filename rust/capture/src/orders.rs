@@ -557,10 +557,13 @@ fn verify_cancel_targets(
         });
         let mut clients = std::iter::once(id).chain(alias).filter_map(|client| {
             let key = (origin.to_owned(), account.to_owned(), client.to_owned());
-            view.open_reserves()
-                .get(&key)
-                .filter(|r| r.asset == *asset)
-                .map(|r| (r.client_order_id.as_str(), r.terminal_filled_cut.is_none()))
+            if let Some(r) = view.open_reserves().get(&key).filter(|r| r.asset == *asset) {
+                Some((r.client_order_id.as_str(), r.terminal_filled_cut.is_none()))
+            } else if view.closed_order_asset(origin, account, client) == Some(asset) {
+                Some((client, false))
+            } else {
+                None
+            }
         });
         let (client_id, active_unfilled) =
             clients.next().ok_or("cancel_post_encumbrance_unproven")?;

@@ -155,8 +155,13 @@ fn incomplete_local_frames_neither_block_nor_exchange_bytes() {
     boundary(|client, writer, stop| {
         let path = writer.dir().join(tape::submission::SOCKET_NAME);
         let mut header = UnixStream::connect(&path).expect("header client");
+        header
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("header timeout");
         header.write_all(&[2, 0]).expect("partial length");
         let mut body = UnixStream::connect(&path).expect("body client");
+        body.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("body timeout");
         body.write_all(&[4, 0, 0, 0, b'n'])
             .expect("partial payload");
         let mut bad = UnixStream::connect(&path).expect("oversized client");
@@ -175,8 +180,6 @@ fn incomplete_local_frames_neither_block_nor_exchange_bytes() {
             (header, "malformed_order_request"),
             (body, "malformed_order_request"),
         ] {
-            peer.set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("timeout");
             let mut prefix = [0; 5];
             peer.read_exact(&mut prefix).expect("header");
             assert_eq!(prefix[0], 0);

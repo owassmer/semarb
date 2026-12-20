@@ -824,6 +824,7 @@ fn run_inner(
     let warmup = Arc::new(orders::Warmup::default());
     let (local_order_sender, exec_inbox) = if config.word_path.is_some() {
         let (sender, inbox) = orders::local_order_channel();
+        ledger.attach_local_orders(sender.clone());
         (Some(sender), Some(Arc::new(Mutex::new(Some(inbox)))))
     } else {
         (None, None)
@@ -832,6 +833,7 @@ fn run_inner(
         writer: Arc::clone(&writer),
         ledger: ledger.clone(),
         guards: Arc::clone(ledger.guards()),
+        branches: Arc::clone(ledger.branches()),
         local_orders: local_order_sender,
         decisions: Arc::clone(&book),
         warmup: Arc::clone(&warmup),

@@ -285,11 +285,21 @@ pub struct Ledger {
     breaches: Arc<Mutex<Option<mpsc::Receiver<GuardBreach>>>>,
     contingent: Arc<ContingentBook>,
     parent_outcomes: Arc<Mutex<Option<mpsc::Receiver<ParentNotification>>>>,
+    branches: Arc<crate::grants::BranchReactor>,
+    pub(crate) local_orders: Arc<OnceLock<LocalOrderSender>>,
 }
 
 impl Ledger {
     pub fn guards(&self) -> &Arc<GuardBook> {
         &self.guards
+    }
+
+    pub fn branches(&self) -> &Arc<crate::grants::BranchReactor> {
+        &self.branches
+    }
+
+    pub fn attach_local_orders(&self, sender: LocalOrderSender) {
+        let _ = self.local_orders.set(sender);
     }
 
     pub fn take_guard_breaches(&self) -> Option<mpsc::Receiver<GuardBreach>> {
@@ -423,6 +433,7 @@ pub struct OneViewContext {
     pub writer: Arc<TapeWriter>,
     pub ledger: Ledger,
     pub guards: Arc<GuardBook>,
+    pub branches: Arc<crate::grants::BranchReactor>,
     pub local_orders: Option<LocalOrderSender>,
     pub decisions: Arc<Mutex<crate::grants::DecisionBook>>,
     pub(crate) warmup: Arc<crate::orders::Warmup>,
@@ -433,13 +444,14 @@ impl OneViewContext {
     /// Publish a certified decision through `DecisionBook` (ONE durable `Record::EconomicDecision`
     /// carrying the fold's authoritative permanent `chain` + direct in-process typed one-shot
     /// grants — zero disk chain re-read, zero JSON re-parse, zero `prepare_grant` RPC, zero SHM
-    /// `Cells`) and dispatch immediate `active_requests` directly into `capture::orders` via
-    /// `LocalOrderSender`.
+    /// `Cells`), arm `conditional_branches` inside the in-memory `BranchReactor` watching ONE
+    /// canonical `Market`, and dispatch immediate `active_requests` directly into `capture::orders`
+    /// via `LocalOrderSender`.
     ///
-    /// Both `active_requests` and any trigger-conditioned `branch_requests` are authorized inside
+    /// Both `active_requests` and all `conditional_branches` orders are authorized inside
     /// `DecisionBook::publish` (so `Auditor` sees every authorized order); ONLY `active_requests`
-    /// are dispatched immediately onto the wire, while conditional branch orders remain parked
-    /// until their live trigger fires.
+    /// are dispatched immediately onto the wire, while conditional branch orders remain armed
+    /// inside `BranchReactor` until their live market/stream trigger enters its validity band.
     ///
     /// Runs on a background strategy thread — NEVER inside [`StepConsumer::on_step`].
     #[allow(clippy::too_many_arguments)]
@@ -451,11 +463,18 @@ impl OneViewContext {
         scope_origins: &BTreeSet<String>,
         record: &serde_json::Value,
         active_requests: &[view::OrderRequest],
-        branch_requests: &[view::OrderRequest],
+        conditional_branches: &[crate::grants::ArmedBranch],
     ) -> Result<Seq, String> {
-        let mut all_requests = Vec::with_capacity(active_requests.len() + branch_requests.len());
+        let branch_req_count: usize = conditional_branches.iter().map(|b| b.requests.len()).sum();
+        let mut all_requests = Vec::with_capacity(active_requests.len() + branch_req_count);
         all_requests.extend(active_requests.iter().cloned());
-        all_requests.extend(branch_requests.iter().cloned());
+        for branch in conditional_branches {
+            all_requests.extend(branch.requests.iter().cloned());
+        }
+        let mut origins = scope_origins.clone();
+        for req in &all_requests {
+            origins.insert(req.origin.clone());
+        }
         let seq = {
             let mut book = self
                 .decisions
@@ -466,12 +485,17 @@ impl OneViewContext {
                 cut,
                 chain,
                 scope_key,
-                scope_origins,
+                &origins,
                 record,
                 &all_requests,
             )?
         };
         let _ = self.warmup.request(&all_requests);
+        self.branches.replace_scope(
+            scope_key.to_owned(),
+            origins,
+            conditional_branches.to_vec(),
+        );
         if let Some(sender) = self.local_orders.as_ref() {
             for request in active_requests {
                 sender.send_order_request(request.clone())?;
@@ -592,6 +616,8 @@ pub fn spawn_with_consumer(
         breaches: Arc::new(Mutex::new(Some(breaches))),
         contingent,
         parent_outcomes: Arc::new(Mutex::new(Some(parent_outcomes))),
+        branches: crate::grants::BranchReactor::new(),
+        local_orders: Arc::new(OnceLock::new()),
     };
     let running = ledger.clone();
     let handle = thread::Builder::new()
@@ -701,6 +727,20 @@ fn run_one_view(
             ledger
                 .guards
                 .check(&fold.folded().market, &outcome.transition);
+            if live {
+                let triggered = ledger.branches.check(
+                    &fold.folded().market,
+                    &outcome.transition,
+                    clock::now().monotonic_ns,
+                );
+                if !triggered.is_empty() {
+                    if let Some(sender) = ledger.local_orders.get() {
+                        for request in triggered {
+                            let _ = sender.send_order_request(request);
+                        }
+                    }
+                }
+            }
         }
         ledger.contingent.note_delta(&outcome.transition);
         if live {

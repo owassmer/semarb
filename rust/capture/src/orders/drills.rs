@@ -5001,7 +5001,7 @@ mod one_view_execution_drills {
         let snap_env = writer
             .append_with_class(
                 Record::Frame {
-                    stream_id: 11,
+                    stream_id: 12,
                     origin: "kalshi".to_owned(),
                     channel: "ws/v2".to_owned(),
                     account: String::new(),
@@ -5056,13 +5056,29 @@ mod one_view_execution_drills {
                             .as_str()
                             .expect("client_order_id")
                             .to_owned();
+                        let count = parsed["count"]
+                            .as_str()
+                            .expect("order count")
+                            .to_owned();
+                        let price = parsed["price"]
+                            .as_str()
+                            .expect("order price")
+                            .to_owned();
+                        let remaining = if parsed["time_in_force"].as_str()
+                            == Some("immediate_or_cancel")
+                        {
+                            "0.00".to_owned()
+                        } else {
+                            count
+                        };
                         wire_seen_srv.lock().unwrap().push(cid.clone());
                         let payload = json!({
                             "order_id": format!("ex-{cid}"),
                             "client_order_id": cid,
                             "ticker": "KXKA",
                             "fill_count": "0.00",
-                            "remaining_count": "1.00",
+                            "remaining_count": remaining,
+                            "average_fill_price": price,
                             "ts_ms": 1797478000000u64
                         })
                         .to_string();
@@ -5116,10 +5132,12 @@ mod one_view_execution_drills {
             })
         };
 
+        ledger.attach_local_orders(local_sender.clone());
         let ctx = crate::applier::OneViewContext {
             writer: Arc::clone(&writer),
             ledger: ledger.clone(),
             guards: Arc::clone(ledger.guards()),
+            branches: Arc::clone(ledger.branches()),
             local_orders: Some(local_sender.clone()),
             decisions: Arc::clone(&decisions),
             warmup,
@@ -5189,13 +5207,14 @@ mod one_view_execution_drills {
             contingent: None,
             semantic: None,
         };
-        // 4. Parked conditional-branch order: authorized in DecisionBook, MUST NOT fire immediately.
-        let parked_branch = OrderRequest {
+        // 4. Armed conditional-branch orders: authorized in DecisionBook, MUST NOT fire while
+        //    KXKA best YES bid is 0.48 (< 0.49 trigger floor).
+        let parked_branch_req = OrderRequest {
             client_order_id: "ov-branch-parked".to_owned(),
             origin: "kalshi".to_owned(),
             account: None,
             act: Act::Enter {
-                listing: kxka,
+                listing: kxka.clone(),
                 intent: OrderIntent::BuyLong,
                 quantity: Q::from_u64(2),
                 limit: ratio(50, 100),
@@ -5208,6 +5227,80 @@ mod one_view_execution_drills {
             contingent: None,
             semantic: None,
         };
+        let disarmed_branch_req = OrderRequest {
+            client_order_id: "ov-branch-disarmed".to_owned(),
+            origin: "kalshi".to_owned(),
+            account: None,
+            act: Act::Enter {
+                listing: kxka.clone(),
+                intent: OrderIntent::BuyLong,
+                quantity: Q::from_u64(2),
+                limit: ratio(50, 100),
+                immediate: true,
+                post_only: false,
+            },
+            deadline_monotonic_ns: deadline,
+            decision: Some(DecisionRef { menu, chain, alternative: 4, cut }),
+            guards: Vec::new(),
+            contingent: None,
+            semantic: None,
+        };
+        let expired_branch_req = OrderRequest {
+            client_order_id: "ov-branch-expired".to_owned(),
+            origin: "kalshi".to_owned(),
+            account: None,
+            act: Act::Enter {
+                listing: kxka.clone(),
+                intent: OrderIntent::BuyLong,
+                quantity: Q::from_u64(2),
+                limit: ratio(50, 100),
+                immediate: true,
+                post_only: false,
+            },
+            deadline_monotonic_ns: deadline,
+            decision: Some(DecisionRef { menu, chain, alternative: 5, cut }),
+            guards: Vec::new(),
+            contingent: None,
+            semantic: None,
+        };
+        let armed_branches = vec![
+            crate::grants::ArmedBranch {
+                valid_until_ns: deadline,
+                guards: vec![view::QuoteGuard {
+                    source: view::GuardSource::Book {
+                        origin: "kalshi".to_owned(),
+                        listing: kxka.clone(),
+                    },
+                    low: Some(ratio(49, 100)),
+                    high: None,
+                }],
+                requests: vec![parked_branch_req],
+            },
+            crate::grants::ArmedBranch {
+                valid_until_ns: deadline,
+                guards: vec![view::QuoteGuard {
+                    source: view::GuardSource::Book {
+                        origin: "kalshi".to_owned(),
+                        listing: kxka.clone(),
+                    },
+                    low: Some(ratio(51, 100)),
+                    high: None,
+                }],
+                requests: vec![disarmed_branch_req],
+            },
+            crate::grants::ArmedBranch {
+                valid_until_ns: 1,
+                guards: vec![view::QuoteGuard {
+                    source: view::GuardSource::Book {
+                        origin: "kalshi".to_owned(),
+                        listing: kxka,
+                    },
+                    low: Some(ratio(49, 100)),
+                    high: None,
+                }],
+                requests: vec![expired_branch_req],
+            },
+        ];
 
         let kalshi_origins = std::collections::BTreeSet::from(["kalshi".to_owned()]);
         // Adversarial 1: forged chain fails closed at publish time.
@@ -5227,7 +5320,7 @@ mod one_view_execution_drills {
             "decision_chain_mismatch"
         );
 
-        // Positive: publish active [take, passive, overflow_take] + parked [parked_branch].
+        // Positive: publish active [take, passive, overflow_take] + armed conditional branches.
         ctx.publish_decision(
             cut,
             chain,
@@ -5235,7 +5328,7 @@ mod one_view_execution_drills {
             &kalshi_origins,
             &json!({ "cut": cut, "menu": tape::blob::digest_hex(&menu), "acts": [{"column": 0}, {"column": 1}] }),
             &[take_req.clone(), passive_req.clone(), overflow_take.clone()],
-            std::slice::from_ref(&parked_branch),
+            &armed_branches,
         )
         .expect("publish ONE-View decision");
 
@@ -5247,17 +5340,106 @@ mod one_view_execution_drills {
                     .expect("Take and PassiveQuote must both hit wire"),
             );
         }
-        // Adversarial 2: replay of spent one-shot grant MUST be refused and never hit wire.
+        // Adversarial 2: replay of spent one-shot grant MUST be refused and never hit wire,
+        // and armed conditional branches MUST NOT fire while KXKA best YES bid is still 0.48.
         local_sender
             .send_order_request(take_req)
             .expect("send replay");
         assert!(
             done_rx.recv_timeout(Duration::from_millis(120)).is_err(),
-            "overflow Take, parked conditional branch, and replayed grant must NEVER hit wire"
+            "overflow Take, armed branches (< 0.49), and replayed grant must NEVER hit wire"
         );
+
+        // Positive BranchReactor trigger: move KXKA best YES bid 0.48 -> 0.50 directly on ONE Fold!
+        // `ov-branch-parked` (>= 0.49) MUST fire automatically in microseconds without decide,
+        // while `ov-branch-expired` (valid_until_ns=1) and `ov-branch-disarmed` (>= 0.51) stay silent.
+        push_book(
+            &writer,
+            Record::Frame {
+                stream_id: 12,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 1,
+                payload: json!({
+                    "type": "orderbook_snapshot",
+                    "sid": 1,
+                    "seq": 2,
+                    "msg": {
+                        "market_ticker": "KXKA",
+                        "yes_dollars_fp": [["0.5000", "50.00"]],
+                        "no_dollars_fp": [["0.5000", "15.00"]]
+                    }
+                })
+                .to_string()
+                .into_bytes(),
+            },
+        );
+        arrived.push(
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("BranchReactor must fire ov-branch-parked when bid crosses >= 0.49"),
+        );
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "expired branch and uncrossed >= 0.51 branch must NOT fire"
+        );
+
+        // Adversarial 3: empty Hold on `kalshi` disarms remaining armed branch (`>= 0.51`) so a
+        // subsequent tick to 0.52 fires ZERO wire orders.
+        let hold_cut = ledger.now(|f| f.view.cut_u64()).expect("hold cut");
+        let hold_chain = crate::grants::TapeChain::default()
+            .at(&writer.dir(), None, hold_cut)
+            .expect("hold chain");
+        ctx.publish_decision(
+            hold_cut,
+            hold_chain,
+            "kalshi",
+            &kalshi_origins,
+            &json!({ "cut": hold_cut, "hold": true }),
+            &[],
+            &[],
+        )
+        .expect("publish empty hold");
+        push_book(
+            &writer,
+            Record::Frame {
+                stream_id: 12,
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2".to_owned(),
+                account: String::new(),
+                direction: Direction::In,
+                kind: 1,
+                payload: json!({
+                    "type": "orderbook_snapshot",
+                    "sid": 1,
+                    "seq": 3,
+                    "msg": {
+                        "market_ticker": "KXKA",
+                        "yes_dollars_fp": [["0.5200", "50.00"]],
+                        "no_dollars_fp": [["0.5000", "15.00"]]
+                    }
+                })
+                .to_string()
+                .into_bytes(),
+            },
+        );
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "empty Hold must disarm remaining conditional branches immediately"
+        );
+
         arrived.sort();
-        assert_eq!(arrived, vec!["ov-passive-1".to_owned(), "ov-take-1".to_owned()]);
-        assert_eq!(wire_seen.lock().unwrap().len(), 2);
+        assert_eq!(
+            arrived,
+            vec![
+                "ov-branch-parked".to_owned(),
+                "ov-passive-1".to_owned(),
+                "ov-take-1".to_owned(),
+            ]
+        );
+        assert_eq!(wire_seen.lock().unwrap().len(), 3);
 
         stop.trigger("one_view_drill_done");
         drop(srv_life);
@@ -5266,7 +5448,7 @@ mod one_view_execution_drills {
         fold_handle.join().expect("one-view fold join");
         server.join().expect("server join");
 
-        // Cold `Auditor::open` independently supports BOTH Take and PassiveQuote.
+        // Cold `Auditor::open` independently supports Take, PassiveQuote, and BranchReactor trigger!
         let findings = audited(&dir);
         let summary: Vec<_> = findings
             .into_iter()
@@ -5277,6 +5459,7 @@ mod one_view_execution_drills {
             vec![
                 ("ov-take-1".to_owned(), Verdict::Supported),
                 ("ov-passive-1".to_owned(), Verdict::Supported),
+                ("ov-branch-parked".to_owned(), Verdict::Supported),
             ]
         );
 
@@ -5287,7 +5470,9 @@ mod one_view_execution_drills {
                 let mut doc: serde_json::Value =
                     serde_json::from_slice(payload).expect("decision json");
                 if let Some(auths) = doc["authorizations"].as_array_mut() {
-                    auths[0]["request_sha256"] = json!(vec![0u8; 32]);
+                    if let Some(first) = auths.first_mut() {
+                        first["request_sha256"] = json!(vec![0u8; 32]);
+                    }
                 }
                 *payload = serde_json::to_vec(&doc).expect("re-encode decision");
             }
