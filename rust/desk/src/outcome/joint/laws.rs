@@ -5,10 +5,10 @@ use super::{adverse, BuildError, Key, Law};
 use crate::outcome::{
     credal::{OrderKey, OrderRef, Part},
     fills::FillLaws,
-    observation::{grid_q, ConditionalLaw, ForecastDelta},
+    observation::{grid_q, ConditionalLaw, ForecastDelta, SegmentId},
 };
 use exact::num::Q;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 type Claim<'a> = (&'a String, &'a Key);
@@ -222,17 +222,31 @@ struct Index<'a> {
     orders: BTreeMap<OrderKey<'a>, Vec<(usize, &'a Law)>>,
     settlement: Vec<(usize, &'a Law)>,
     forecast: Option<&'a ForecastDelta>,
+    /// Exact index of `Law::Rows` entries inside `ForecastDelta` keyed by listing, so `for_claims`
+    /// and `for_origins` resolve `Law::Rows` in O(|claims|) without scanning all forecast segments.
+    forecast_rows_by_key: HashMap<&'a Key, Vec<(&'a SegmentId, usize)>>,
     before_forecast: usize,
     requirements: BTreeMap<&'a Key, adverse::Requirements>,
     prefix: usize,
+}
+
+struct ScopeOrigins<'a> {
+    origins: BTreeSet<String>,
+    forecast_laws: Vec<&'a Law>,
+}
+
+struct ScopeClaims<'a> {
+    by_origin: HashMap<String, HashSet<Key>>,
+    listings: HashSet<Key>,
+    forecast_laws: Vec<&'a Law>,
 }
 
 pub struct LawBook<'a> {
     index: Arc<Index<'a>>,
     replacement: Option<&'a ConditionalLaw>,
     withdrawn_fills: BTreeSet<Claim<'a>>,
-    scope_origins: Option<Arc<BTreeSet<String>>>,
-    scope_claims: Option<Arc<std::collections::HashSet<(String, Key)>>>,
+    scope_origins: Option<Arc<ScopeOrigins<'a>>>,
+    scope_claims: Option<Arc<ScopeClaims<'a>>>,
 }
 
 impl<'a> LawBook<'a> {
@@ -273,6 +287,19 @@ impl<'a> LawBook<'a> {
         index.before_forecast = index.settlement.len();
         if let Some(delta) = forecast {
             index.forecast = Some(delta);
+            for (seg_id, seg) in delta.segments() {
+                if let SegmentId::Marginal((_, key)) = seg_id {
+                    for (row_idx, law) in seg.iter().enumerate() {
+                        if matches!(law, Law::Rows { .. }) {
+                            index
+                                .forecast_rows_by_key
+                                .entry(key)
+                                .or_default()
+                                .push((seg_id, row_idx));
+                        }
+                    }
+                }
+            }
             index.prefix += delta.law_count();
         }
         if let Some(fills) = fills {
@@ -299,20 +326,94 @@ impl<'a> LawBook<'a> {
     /// Restrict `settlement()` world laws to an independent island's `origins` so foreign-venue
     /// `Law::World` entries from `ForecastDelta` or `CredalSet` never leak into a disjoint island.
     pub fn for_origins(mut self, origins: BTreeSet<String>) -> Self {
-        self.scope_origins = Some(Arc::new(origins));
+        let mut forecast_laws = Vec::new();
+        if let Some(delta) = self.index.forecast {
+            let mut refs: Vec<(&'a SegmentId, usize)> = Vec::new();
+            let incidence = delta.incidence();
+            for origin in &origins {
+                let start = (origin.clone(), (Vec::new(), Vec::new()));
+                for ((o, _), output) in incidence
+                    .range(start..)
+                    .take_while(|((o, _), _)| o == origin)
+                {
+                    let _ = o;
+                    for (seg_id, rows) in &output.laws {
+                        for &row_idx in rows {
+                            refs.push((seg_id, row_idx));
+                        }
+                    }
+                }
+            }
+            for entries in self.index.forecast_rows_by_key.values() {
+                refs.extend(entries.iter().copied());
+            }
+            refs.sort_unstable();
+            refs.dedup();
+            let segments = delta.segments();
+            forecast_laws.reserve(refs.len());
+            for (seg_id, row_idx) in refs {
+                if let Some(seg) = segments.get(seg_id) {
+                    if let Some(law) = seg.get(row_idx) {
+                        forecast_laws.push(law);
+                    }
+                }
+            }
+        }
+        self.scope_origins = Some(Arc::new(ScopeOrigins {
+            origins,
+            forecast_laws,
+        }));
         self
     }
 
     /// Restrict `settlement()` world laws to a connected component's `(origin, listing)` set so
     /// unrelated sibling-series `Law::World` entries never trigger `unbound settlement event`
     /// during component sub-problem pricing (`price_component_reporting`).
-    pub fn for_claims(&self, claims: std::collections::HashSet<(String, Key)>) -> Self {
+    pub fn for_claims(&self, claims: HashSet<(String, Key)>) -> Self {
+        let mut by_origin: HashMap<String, HashSet<Key>> = HashMap::new();
+        let mut listings: HashSet<Key> = HashSet::with_capacity(claims.len());
+        let mut forecast_laws = Vec::new();
+        if let Some(delta) = self.index.forecast {
+            let mut refs: Vec<(&'a SegmentId, usize)> = Vec::new();
+            let incidence = delta.incidence();
+            for claim in &claims {
+                if let Some(output) = incidence.get(claim) {
+                    for (seg_id, rows) in &output.laws {
+                        for &row_idx in rows {
+                            refs.push((seg_id, row_idx));
+                        }
+                    }
+                }
+                if let Some(entries) = self.index.forecast_rows_by_key.get(&claim.1) {
+                    refs.extend(entries.iter().copied());
+                }
+            }
+            refs.sort_unstable();
+            refs.dedup();
+            let segments = delta.segments();
+            forecast_laws.reserve(refs.len());
+            for (seg_id, row_idx) in refs {
+                if let Some(seg) = segments.get(seg_id) {
+                    if let Some(law) = seg.get(row_idx) {
+                        forecast_laws.push(law);
+                    }
+                }
+            }
+        }
+        for (origin, key) in claims {
+            listings.insert(key.clone());
+            by_origin.entry(origin).or_default().insert(key);
+        }
         Self {
             index: self.index.clone(),
             replacement: self.replacement,
             withdrawn_fills: self.withdrawn_fills.clone(),
             scope_origins: self.scope_origins.clone(),
-            scope_claims: Some(Arc::new(claims)),
+            scope_claims: Some(Arc::new(ScopeClaims {
+                by_origin,
+                listings,
+                forecast_laws,
+            })),
         }
     }
 
@@ -380,26 +481,26 @@ impl<'a> LawBook<'a> {
     fn allows_law(&self, law: &Law) -> bool {
         match law {
             Law::World { at, .. } => {
-                if let Some(ref origins) = self.scope_origins {
-                    if !at.iter().all(|(o, _, _)| origins.contains(o)) {
+                if let Some(ref so) = self.scope_origins {
+                    if !at.iter().all(|(o, _, _)| so.origins.contains(o)) {
                         return false;
                     }
                 }
-                if let Some(ref claims) = self.scope_claims {
-                    if !at
-                        .iter()
-                        .all(|(o, k, _)| claims.contains(&(o.clone(), k.clone())))
-                    {
+                if let Some(ref sc) = self.scope_claims {
+                    if !at.iter().all(|(o, k, _)| {
+                        sc.by_origin
+                            .get(o.as_str())
+                            .is_some_and(|keys| keys.contains(k))
+                    }) {
                         return false;
                     }
                 }
             }
-            Law::Rows { claims: row_claims, .. } => {
-                if let Some(ref claims) = self.scope_claims {
-                    if !row_claims
-                        .iter()
-                        .all(|k| claims.iter().any(|(_, ck)| ck == k))
-                    {
+            Law::Rows {
+                claims: row_claims, ..
+            } => {
+                if let Some(ref sc) = self.scope_claims {
+                    if !row_claims.iter().all(|k| sc.listings.contains(k)) {
                         return false;
                     }
                 }
@@ -417,9 +518,20 @@ impl<'a> LawBook<'a> {
 
     pub fn settlement(&self) -> impl Iterator<Item = &'a Law> + '_ {
         let (before, after) = self.index.settlement.split_at(self.index.before_forecast);
-        let forecast = self.index.forecast.into_iter()
-            .flat_map(|delta| delta.segments().values())
-            .flat_map(|segment| segment.iter());
+        let (indexed_slice, full_delta): (&[&'a Law], Option<&'a ForecastDelta>) =
+            if let Some(sc) = &self.scope_claims {
+                (&sc.forecast_laws, None)
+            } else if let Some(so) = &self.scope_origins {
+                (&so.forecast_laws, None)
+            } else {
+                (&[], self.index.forecast)
+            };
+        let forecast = indexed_slice.iter().copied().chain(
+            full_delta
+                .into_iter()
+                .flat_map(|delta| delta.segments().values())
+                .flat_map(|segment| segment.iter()),
+        );
         let tail = after.iter()
             .take_while(|(id, _)| self.replacement.is_none() || *id < self.index.prefix)
             .map(|&(_, law)| law);

@@ -1491,6 +1491,12 @@ fn world_events<'a, 'law>(
     let mut needed = incidence::Scopes::new(&funding.native, &funding.held);
     let mut atoms = Vec::new();
     let mut relations = Vec::new();
+    // Tighten identical `Law::World` predicates across all credal sources (`ForecastDelta`,
+    // `SystemOne`, `Z*`, `Projection`) BEFORE allocating `FactoredTerm`s so K*(K-1) redundant
+    // bounds on the same `(scope, matches)` event collapse into 1 exact `[max(lo), min(hi)]` row
+    // instead of duplicating `O(|worlds|)` LP terms per redundant law.
+    type PredicateKey<'p> = Vec<(usize, Vec<(usize, &'p Resolution)>)>;
+    let mut world_bounds: BTreeMap<PredicateKey<'law>, (Q, Q)> = BTreeMap::new();
     for law in laws {
         budget.check()?;
         match law {
@@ -1521,44 +1527,27 @@ fn world_events<'a, 'law>(
                             .push((i, resolution));
                     }
                 }
-                let tests: Vec<_> = predicates
+                let key: PredicateKey<'law> = predicates
                     .into_iter()
-                    .map(|(scope, matches)| {
-                        let domain = scope_domain(scoped, refined, scope);
-                        let worlds = domain
-                            .worlds
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, w)| matches.iter().all(|&(i, r)| w.resolutions[i] == *r))
-                            .map(|(i, _)| i)
-                            .collect();
-                        WorldTest { scope, worlds }
+                    .map(|(scope, mut matches)| {
+                        matches.sort();
+                        matches.dedup();
+                        (scope, matches)
                     })
                     .collect();
-                let mut bind = |bound, coefficient: Q| {
-                    let row = rows.row(bound);
-                    if let [test] = tests.as_slice() {
-                        for &world in &test.worlds {
-                            rows.terms.entry(test.scope).or_default().push(FactoredTerm {
-                                row,
-                                world,
-                                legs: Vec::new(),
-                                coefficient: coefficient.clone(),
-                            });
-                        }
-                    } else {
-                        atoms.push(JointAtom {
-                            row,
-                            coefficient,
-                            tests: tests.clone(),
-                        });
+                match world_bounds.entry(key) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert((lower.clone(), upper.clone()));
                     }
-                };
-                if lower.is_positive() {
-                    bind(lower.clone(), Q::one());
-                }
-                if *upper != Q::one() {
-                    bind(upper.neg(), Q::one().neg());
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        let (best_lo, best_hi) = entry.get_mut();
+                        if lower.compare(best_lo) == Cmp::Greater {
+                            *best_lo = lower.clone();
+                        }
+                        if upper.compare(best_hi) == Cmp::Less {
+                            *best_hi = upper.clone();
+                        }
+                    }
                 }
             }
             Law::Rows {
@@ -1671,6 +1660,48 @@ fn world_events<'a, 'law>(
             | Law::SequentialFill { .. }
             | Law::SequentialConditionalFill { .. }
             | Law::Contact { .. } => {}
+        }
+    }
+    for (predicates, (lower, upper)) in world_bounds {
+        budget.check()?;
+        let tests: Vec<_> = predicates
+            .into_iter()
+            .map(|(scope, matches)| {
+                let domain = scope_domain(scoped, refined, scope);
+                let worlds = domain
+                    .worlds
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| matches.iter().all(|&(i, r)| w.resolutions[i] == *r))
+                    .map(|(i, _)| i)
+                    .collect();
+                WorldTest { scope, worlds }
+            })
+            .collect();
+        let mut bind = |bound, coefficient: Q| {
+            let row = rows.row(bound);
+            if let [test] = tests.as_slice() {
+                for &world in &test.worlds {
+                    rows.terms.entry(test.scope).or_default().push(FactoredTerm {
+                        row,
+                        world,
+                        legs: Vec::new(),
+                        coefficient: coefficient.clone(),
+                    });
+                }
+            } else {
+                atoms.push(JointAtom {
+                    row,
+                    coefficient,
+                    tests: tests.clone(),
+                });
+            }
+        };
+        if lower.is_positive() {
+            bind(lower, Q::one());
+        }
+        if upper != Q::one() {
+            bind(upper.neg(), Q::one().neg());
         }
     }
     // A combination can itself be a leg. Resolve reachability before
@@ -4623,6 +4654,111 @@ mod mdd_solvency_tests {
                 .verify_mdd_solvency(&[Q::from_u64(10)], Some(Tier::CredalGrowth))
                 .is_ok(),
             "safe 1-leg buy on 20-claim voidable scope must pass verify_mdd_solvency"
+        );
+    }
+
+    #[test]
+    fn world_events_tightens_redundant_identical_predicate_laws_without_duplicate_rows() {
+        let (scoped, bankroll, leg) = crate::outcome::tests::decision::one_take(10);
+        let at: Arc<[(String, Key, Resolution)]> = Arc::from([(
+            leg.origin.clone(),
+            leg.listing.clone(),
+            Resolution::Determined(Q::one()),
+        )]);
+        // 50 redundant Law::World bounds on the exact same predicate must collapse into
+        // exactly 2 credal rows (max lower = 60/100, min upper = 75/100), NOT 100 rows!
+        let mut redundant = Vec::new();
+        for i in 1..=50u64 {
+            let lo = Q::from_u64_ratio(
+                Sign::Pos,
+                10 + i,
+                exact::num::PosMag::from_u64(100).unwrap(),
+            );
+            let hi = Q::from_u64_ratio(
+                Sign::Pos,
+                100 - (i / 2),
+                exact::num::PosMag::from_u64(100).unwrap(),
+            );
+            redundant.push(Law::World {
+                at: Arc::clone(&at),
+                lower: lo,
+                upper: hi,
+            });
+        }
+        let tight = vec![Law::World {
+            at: Arc::clone(&at),
+            lower: Q::from_u64_ratio(
+                Sign::Pos,
+                60,
+                exact::num::PosMag::from_u64(100).unwrap(),
+            ),
+            upper: Q::from_u64_ratio(
+                Sign::Pos,
+                75,
+                exact::num::PosMag::from_u64(100).unwrap(),
+            ),
+        }];
+        let j_redundant = assemble(
+            &scoped,
+            &bankroll,
+            &CredalSet { laws: redundant },
+            &BTreeMap::new(),
+        )
+        .expect("assemble redundant");
+        let j_tight = assemble(
+            &scoped,
+            &bankroll,
+            &CredalSet { laws: tight },
+            &BTreeMap::new(),
+        )
+        .expect("assemble tight");
+        assert_eq!(
+            j_redundant.problem.domain.bounds.len(),
+            j_tight.problem.domain.bounds.len(),
+            "redundant identical-predicate Law::World rows must collapse to exact tightened bounds"
+        );
+        assert!(
+            j_redundant.problem.domain.bounds == j_tight.problem.domain.bounds,
+            "tightened credal bounds must match bit-for-bit"
+        );
+        assert_eq!(
+            j_redundant.problem.domain.scopes[0].terms.len(),
+            j_tight.problem.domain.scopes[0].terms.len()
+        );
+
+        // Adversarial: contradictory bounds (lo = 80/100, hi = 20/100) from two different laws
+        // on the same predicate MUST preserve both rows so credal infeasibility is never dropped.
+        let conflicting = vec![
+            Law::World {
+                at: Arc::clone(&at),
+                lower: Q::from_u64_ratio(
+                    Sign::Pos,
+                    80,
+                    exact::num::PosMag::from_u64(100).unwrap(),
+                ),
+                upper: Q::one(),
+            },
+            Law::World {
+                at,
+                lower: Q::zero(),
+                upper: Q::from_u64_ratio(
+                    Sign::Pos,
+                    20,
+                    exact::num::PosMag::from_u64(100).unwrap(),
+                ),
+            },
+        ];
+        let j_conflict = assemble(
+            &scoped,
+            &bankroll,
+            &CredalSet { laws: conflicting },
+            &BTreeMap::new(),
+        )
+        .expect("assemble conflicting");
+        assert_eq!(
+            j_conflict.problem.domain.bounds.len(),
+            2,
+            "conflicting lo > hi bounds across two laws must both be retained"
         );
     }
 }
