@@ -78,6 +78,14 @@ impl WorldMdd {
         self.root == FALSE_NODE
     }
 
+    pub fn has_symbolic_voids(&self) -> bool {
+        self.voidable.iter().any(|&v| v)
+    }
+
+    pub fn is_voidable(&self, var: usize) -> bool {
+        self.voidable.get(var).is_some_and(|&v| v)
+    }
+
     pub fn symbol(&mut self, outcome: Outcome) -> Symbol {
         if let Some(&id) = self.outcome_ids.get(&outcome) {
             return id;
@@ -432,6 +440,97 @@ impl WorldMdd {
         Some((total, witness))
     }
 
+    /// Exact `O(|nodes|)` dynamic programming minimizing an additive per-claim payoff function
+    /// `sum_{v in active} active[v][sym_v]` over ALL admissible worlds in this ROMDD (including
+    /// every symbolic `voidable` combination), treating omitted inactive variables as identically
+    /// zero with zero per-claim map allocation.
+    pub fn minimize_linear_sparse(
+        &self,
+        active: &BTreeMap<usize, Vec<Q>>,
+    ) -> Option<(Q, Vec<Symbol>)> {
+        if self.root == FALSE_NODE {
+            return None;
+        }
+        if self.root == TRUE_NODE {
+            return Some((Q::zero(), Vec::new()));
+        }
+        let refund = self.refund_symbol();
+        let n = self.nodes.len();
+        let mut best: Vec<Option<(Q, Symbol, u32)>> = vec![None; n];
+        best[usize::try_from(TRUE_NODE).expect("1 fits")] = Some((Q::zero(), 0, TRUE_NODE));
+        for id in 2..n {
+            let node = &self.nodes[id];
+            let mut chosen: Option<(Q, Symbol, u32)> = None;
+            match active.get(&node.var) {
+                None => {
+                    for &(sym, child) in &node.edges {
+                        let Some((child_val, _, _)) =
+                            &best[usize::try_from(child).expect("u32 fits")]
+                        else {
+                            continue;
+                        };
+                        let better = match &chosen {
+                            None => true,
+                            Some((prev, _, _)) => {
+                                matches!(child_val.compare(prev), exact::num::Cmp::Less)
+                            }
+                        };
+                        if better {
+                            chosen = Some((child_val.clone(), sym, child));
+                        }
+                    }
+                }
+                Some(table) => {
+                    let refund_step = if self.voidable[node.var] {
+                        refund.and_then(|rsym| table.get(rsym).map(|v| (rsym, v)))
+                    } else {
+                        None
+                    };
+                    for &(sym, child) in &node.edges {
+                        let Some((child_val, _, _)) =
+                            &best[usize::try_from(child).expect("u32 fits")]
+                        else {
+                            continue;
+                        };
+                        let step = match (table.get(sym), refund_step) {
+                            (Some(v), Some((rsym, rv))) => {
+                                if matches!(rv.compare(v), exact::num::Cmp::Less) {
+                                    (rsym, rv)
+                                } else {
+                                    (sym, v)
+                                }
+                            }
+                            (Some(v), None) => (sym, v),
+                            (None, Some((rsym, rv))) => (rsym, rv),
+                            (None, None) => continue,
+                        };
+                        let cand = step.1.add(child_val);
+                        let better = match &chosen {
+                            None => true,
+                            Some((prev, _, _)) => {
+                                matches!(cand.compare(prev), exact::num::Cmp::Less)
+                            }
+                        };
+                        if better {
+                            chosen = Some((cand, step.0, child));
+                        }
+                    }
+                }
+            }
+            best[id] = chosen;
+        }
+        let root_idx = usize::try_from(self.root).expect("u32 fits");
+        let total = best[root_idx].as_ref()?.0.clone();
+        let mut witness = Vec::with_capacity(self.variables);
+        let mut cur = self.root;
+        while cur != TRUE_NODE {
+            let (_, sym, next) = best[usize::try_from(cur).expect("u32 fits")].as_ref()?;
+            witness.push(*sym);
+            cur = *next;
+        }
+        Some((total, witness))
+    }
+
     /// Enumerate all admissible rows in canonical order (use on compact or projected ROMDDs).
     pub fn enumerate(&self) -> Vec<Vec<Symbol>> {
         if self.voidable.iter().any(|&v| v) {
@@ -440,7 +539,7 @@ impl WorldMdd {
         self.enumerate_seed_rows()
     }
 
-    fn enumerate_seed_rows(&self) -> Vec<Vec<Symbol>> {
+    pub(super) fn enumerate_seed_rows(&self) -> Vec<Vec<Symbol>> {
         let mut out = Vec::new();
         if self.root == FALSE_NODE {
             return out;

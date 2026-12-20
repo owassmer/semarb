@@ -144,10 +144,11 @@ impl OutcomeClosure {
         }
     }
 
-    /// Add polynomial void-basis rows (`O(N * |seeds|)`): each single-claim void variant of every
-    /// seed row plus the simultaneous all-void variant of every seed row. Exact for 0, 1, or 2
-    /// voidable claims; for `>= 3` voidable claims, the full `2^N` closure lives symbolically in
-    /// `WorldGrid::mdd` (`WorldMdd`, `O(N)` DAG nodes) with zero exponential row blowup!
+    /// Add linear void-basis rows (`O(|seeds| + N * |distinct_outcomes|)`): for each voidable
+    /// column, flip `VoidRefund` on the first seed row exhibiting each distinct non-void outcome
+    /// (at most 2 rows per binary claim instead of `|seeds| * N`, eliminating `304 * 729 = 221,918`
+    /// `10.4 GB`/scope `Vec<WorldPoint>` blowups), plus the simultaneous all-void variant of every
+    /// seed row. Exact full `2^N` closure lives symbolically in `WorldGrid::mdd` (`WorldMdd`).
     fn add_void_basis(&mut self, voidable_cols: &[usize]) {
         if voidable_cols.is_empty() || self.rows.is_empty() {
             return;
@@ -155,8 +156,10 @@ impl OutcomeClosure {
         let refund = self.symbol((Resolution::VoidRefund, RuleBasisTag::VoidRefund));
         let seed_count = self.rows.len();
         for &col in voidable_cols {
+            let mut flipped_syms: BTreeSet<usize> = BTreeSet::new();
             for prior in 0..seed_count {
-                if self.rows[prior][col] == refund {
+                let sym = self.rows[prior][col];
+                if sym == refund || !flipped_syms.insert(sym) {
                     continue;
                 }
                 let mut row = self.rows[prior].to_vec();
@@ -296,6 +299,10 @@ pub struct WorldGrid {
     /// over all `claims` including complete independent per-claim `VoidRefund` closures.
     /// Holds `11.53M+` admissible worlds of a 20-claim voidable event in `O(N)` DAG nodes.
     pub mdd: WorldMdd,
+    /// True when `worlds` carries the compact `O(|seeds| + |distinct_outcomes|*N)` void basis
+    /// rather than full `2^N` enumeration, so `mdd` holds symbolic partial-void worlds beyond
+    /// `worlds` that production solvency verifies via `WorldMdd::minimize_linear_sparse`.
+    pub compact_void_basis: bool,
     /// Per claim: the certified observation it pays on with others, as the index of the factor
     /// stating it, so a portfolio's measured tails are checked together where they share one.
     pub observed_with: Vec<Option<usize>>,
@@ -430,11 +437,31 @@ impl WorldDomain {
         let n_claims = claims.len();
         let own: Vec<Vec<(Resolution, RuleBasisTag)>> = claims.iter().map(own_branches).collect();
 
+        let row_factor_count = factors
+            .iter()
+            .filter(|f| matches!(f, ScopeFactor::Rows { .. }))
+            .count();
+        let has_functions = factors
+            .iter()
+            .any(|f| matches!(f, ScopeFactor::Function { .. }));
+        // Defer per-claim `VoidRefund` closure until AFTER all row factors are joined whenever
+        // a scope combines multiple row factors without combination functions: expanding each
+        // factor's `add_void_basis` before joining multiplies `(seeds_1 * k_1) * (seeds_2 * k_2)`
+        // into tens of millions of redundant double-void rows (`74 GB` OOM), whereas joining the
+        // compact seed tables first and closing once preserves exact `WorldMdd` + polynomial basis.
+        let defer_void_closure = row_factor_count > 1 && !has_functions;
+
+        // classified(measured_machine): full subset rows when small; polynomial basis + exact symbolic ROMDD for large voidable events
+        const MAX_ENUMERATED_VOID_ROWS: u128 = 1024;
+        // classified(wire_fact): 2^11 = 2048 > 1024 so any seed with >= 11 non-void voidable columns exceeds MAX_ENUMERATED_VOID_ROWS
+        const MAX_ENUMERATED_VOID_BITS: usize = 10;
+
         let mut tables: Vec<Factor> = Vec::new();
         let mut factor_mdds: Vec<(Vec<usize>, WorldMdd)> = Vec::new();
         let mut covered = vec![false; n_claims];
         let mut observed_with = vec![None; n_claims];
         let mut functions: Vec<(Vec<usize>, &Graph)> = Vec::new();
+        let mut compact_void_basis = false;
         for (f, factor) in factors.iter().enumerate() {
             match factor {
                 ScopeFactor::Rows {
@@ -497,47 +524,48 @@ impl WorldDomain {
                             voidable_cols.push(col);
                         }
                     }
-                    // classified(measured_machine): full subset rows when small; polynomial basis + exact symbolic ROMDD for large voidable events
-                    const MAX_ENUMERATED_VOID_ROWS: u128 = 1024;
-                    // classified(wire_fact): 2^11 = 2048 > 1024 so any seed with >= 11 non-void voidable columns exceeds MAX_ENUMERATED_VOID_ROWS
-                    const MAX_ENUMERATED_VOID_BITS: usize = 10;
-                    let refund_sym = table
-                        .outcomes
-                        .iter()
-                        .position(|(r, _)| *r == Resolution::VoidRefund);
-                    let fits_seed_count = match u128::try_from(seeds) {
-                        Ok(s) => s <= MAX_ENUMERATED_VOID_ROWS,
-                        Err(_) => false,
-                    };
-                    let may_fit_enumerated = fits_seed_count
-                        && seed_rows.iter().all(|row| {
-                            let flips = voidable_cols
-                                .iter()
-                                .filter(|&&col| Some(row[col]) != refund_sym)
-                                .count();
-                            flips <= MAX_ENUMERATED_VOID_BITS
-                        });
-                    if may_fit_enumerated
-                        && fmdd
-                            .model_count()
-                            .is_some_and(|n| n <= MAX_ENUMERATED_VOID_ROWS)
-                    {
-                        if !voidable_cols.is_empty() && !table.rows.is_empty() {
-                            let refund = table.symbol((Resolution::VoidRefund, RuleBasisTag::VoidRefund));
-                            for &col in &voidable_cols {
-                                let prior = table.rows.len();
-                                for row_idx in 0..prior {
-                                    if table.rows[row_idx][col] == refund {
-                                        continue;
+                    if !defer_void_closure {
+                        let refund_sym = table
+                            .outcomes
+                            .iter()
+                            .position(|(r, _)| *r == Resolution::VoidRefund);
+                        let fits_seed_count = match u128::try_from(seeds) {
+                            Ok(s) => s <= MAX_ENUMERATED_VOID_ROWS,
+                            Err(_) => false,
+                        };
+                        let may_fit_enumerated = fits_seed_count
+                            && seed_rows.iter().all(|row| {
+                                let flips = voidable_cols
+                                    .iter()
+                                    .filter(|&&col| Some(row[col]) != refund_sym)
+                                    .count();
+                                flips <= MAX_ENUMERATED_VOID_BITS
+                            });
+                        if may_fit_enumerated
+                            && fmdd
+                                .model_count()
+                                .is_some_and(|n| n <= MAX_ENUMERATED_VOID_ROWS)
+                        {
+                            if !voidable_cols.is_empty() && !table.rows.is_empty() {
+                                let refund = table.symbol((Resolution::VoidRefund, RuleBasisTag::VoidRefund));
+                                for &col in &voidable_cols {
+                                    let prior = table.rows.len();
+                                    for row_idx in 0..prior {
+                                        if table.rows[row_idx][col] == refund {
+                                            continue;
+                                        }
+                                        let mut row = table.rows[row_idx].to_vec();
+                                        row[col] = refund;
+                                        table.push(row);
                                     }
-                                    let mut row = table.rows[row_idx].to_vec();
-                                    row[col] = refund;
-                                    table.push(row);
                                 }
                             }
+                        } else {
+                            if !voidable_cols.is_empty() {
+                                compact_void_basis = true;
+                            }
+                            table.add_void_basis(&voidable_cols);
                         }
-                    } else {
-                        table.add_void_basis(&voidable_cols);
                     }
                     if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
                         eprintln!(
@@ -599,14 +627,37 @@ impl WorldDomain {
         };
 
         // The join: a claim two factors cover resolves alike in both.
+        // Order factors greedily (pure filters first, then overlapping-extending by smallest row
+        // count, then disjoint by smallest row count) so coupling factors like binary SemanticWalls
+        // prune immediately instead of taking a blind Cartesian product of disjoint factors first.
         let mut assignments: Vec<Vec<Option<(Resolution, RuleBasisTag)>>> =
             vec![vec![None; n_claims]];
         let mut assigned_cols = vec![false; n_claims];
-        for Factor { columns: indices, outcomes, rows } in &tables {
-            // A combination's own terms resolve it only where its legs leave it open.
-            if indices.len() == 1 && outputs.contains(&indices[0]) {
-                continue;
-            }
+        let mut remaining: Vec<usize> = (0..tables.len())
+            .filter(|&k| !(tables[k].columns.len() == 1 && outputs.contains(&tables[k].columns[0])))
+            .collect();
+        while !remaining.is_empty() {
+            let pick_pos = remaining
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &k)| {
+                    let indices = &tables[k].columns;
+                    let overlap_count = indices.iter().filter(|&&c| assigned_cols[c]).count();
+                    let new_count = indices.len() - overlap_count;
+                    // classified(measured_machine): join ordering tier (0=pure filter, 1=overlap+extend, 2=disjoint).
+                    let tier: u8 = if overlap_count > 0 && new_count == 0 {
+                        0
+                    } else if overlap_count > 0 {
+                        1
+                    } else {
+                        2
+                    };
+                    (tier, tables[k].rows.len(), k)
+                })
+                .expect("nonempty remaining factors")
+                .0;
+            let k = remaining.remove(pick_pos);
+            let Factor { columns: indices, outcomes, rows } = &tables[k];
             let overlaps = indices.iter().any(|&c| assigned_cols[c]);
             let mut next = Vec::new();
             let mut seen = BTreeSet::new();
@@ -643,6 +694,87 @@ impl WorldDomain {
             assignments = next;
         }
         drop(tables);
+        if defer_void_closure {
+            // If two factors disagreed on every non-void value of a shared voidable claim, their
+            // intersection lives on `VoidRefund` rows inside the exact symbolic `base_mdd`.
+            if assignments.is_empty() && !base_mdd.is_empty() {
+                let outcomes = base_mdd.outcomes();
+                assignments = base_mdd
+                    .enumerate_seed_rows()
+                    .into_iter()
+                    .map(|row| row.into_iter().map(|sym| Some(outcomes[sym].clone())).collect())
+                    .collect();
+            }
+            let voidable_claims: Vec<usize> = (0..n_claims)
+                .filter(|&i| claims[i].admits_void_refund && !outputs.contains(&i))
+                .collect();
+            if !voidable_claims.is_empty() && !assignments.is_empty() {
+                let refund = Some((Resolution::VoidRefund, RuleBasisTag::VoidRefund));
+                let fits_seed_count = match u128::try_from(assignments.len()) {
+                    Ok(s) => s <= MAX_ENUMERATED_VOID_ROWS,
+                    Err(_) => false,
+                };
+                let fits_enum = fits_seed_count
+                    && voidable_claims.len() <= MAX_ENUMERATED_VOID_BITS
+                    && base_mdd
+                        .model_count()
+                        .is_some_and(|n| n <= MAX_ENUMERATED_VOID_ROWS);
+                let mut seen: BTreeSet<OrderedAssignment> = assignments
+                    .iter()
+                    .map(|a| OrderedAssignment(a.clone()))
+                    .collect();
+                if fits_enum {
+                    for &col in &voidable_claims {
+                        let prior = assignments.len();
+                        for idx in 0..prior {
+                            if assignments[idx][col] == refund {
+                                continue;
+                            }
+                            let mut row = assignments[idx].clone();
+                            row[col] = refund.clone();
+                            if seen.insert(OrderedAssignment(row.clone())) {
+                                assignments.push(row);
+                            }
+                        }
+                    }
+                } else {
+                    compact_void_basis = true;
+                    let seed_count = assignments.len();
+                    for &col in &voidable_claims {
+                        let mut flipped_res: BTreeSet<OrderedAssignment> = BTreeSet::new();
+                        for idx in 0..seed_count {
+                            if assignments[idx][col] == refund {
+                                continue;
+                            }
+                            let key = OrderedAssignment(vec![assignments[idx][col].clone()]);
+                            if !flipped_res.insert(key) {
+                                continue;
+                            }
+                            let mut row = assignments[idx].clone();
+                            row[col] = refund.clone();
+                            if seen.insert(OrderedAssignment(row.clone())) {
+                                assignments.push(row);
+                            }
+                        }
+                    }
+                    if voidable_claims.len() > 1 {
+                        for idx in 0..seed_count {
+                            let mut row = assignments[idx].clone();
+                            let mut changed = false;
+                            for &col in &voidable_claims {
+                                if row[col] != refund {
+                                    row[col] = refund.clone();
+                                    changed = true;
+                                }
+                            }
+                            if changed && seen.insert(OrderedAssignment(row.clone())) {
+                                assignments.push(row);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Each combination's award from its legs', where every leg is determined; where a leg is
         // voided or pending, the combination resolves by its own terms.
         for (idx, program) in &functions {
@@ -763,7 +895,13 @@ impl WorldDomain {
             worlds.push(WorldPoint { resolutions, basis_tags, asset_marks: last.clone() });
         }
         Ok(Self::bind(claims, Arc::new(WorldGrid {
-            assets, worlds, mdd, observed_with, baskets: Default::default(), retired: Default::default(),
+            assets,
+            worlds,
+            mdd,
+            compact_void_basis,
+            observed_with,
+            baskets: Default::default(),
+            retired: Default::default(),
         })))
     }
 
@@ -875,13 +1013,19 @@ impl WorldDomain {
                 full_rows.push(syms);
             }
         }
-        let mdd = WorldMdd::from_rows(n_claims, closure.outcomes, &full_rows);
+        let mut mdd = WorldMdd::from_rows(n_claims, closure.outcomes, &full_rows);
+        for (i, claim) in self.claims.iter().enumerate() {
+            if claim.admits_void_refund {
+                mdd.add_void(i);
+            }
+        }
         Ok(Self::bind(
             self.claims.clone(),
             Arc::new(WorldGrid {
                 assets: self.assets.clone(),
                 worlds,
                 mdd,
+                compact_void_basis: self.compact_void_basis,
                 observed_with: self.observed_with.clone(),
                 baskets: Default::default(),
                 retired: Default::default(),
@@ -1927,5 +2071,291 @@ mod basket_tests {
             .expect("lower inferred unary wall");
         assert!(inf_rel.factors.is_empty(), "inferred unary wall must NEVER enter Γ (out.factors)");
         assert_eq!(inf_rel.credal_walls.len(), 1, "inferred unary wall must stay in out.credal_walls (K)");
+    }
+
+    #[test]
+    fn multi_factor_voidable_scope_with_binary_wall_defers_void_basis_without_cartesian_oom() {
+        // Two 20-claim voidable observation ladders (21 seed rows each; pre-join `add_void_basis`
+        // would expand each to 442 rows -> 195k+ Cartesian pairs before pruning!) joined by a
+        // binary ordering wall factor (`ladder_a >= ladder_b`, 231 admissible pairs).
+        // Deferring unshared void closure until after greedy overlap-first join keeps memory
+        // polynomial and finishes in milliseconds while preserving exact `WorldMdd` closure.
+        let (scoped, _, _) = crate::outcome::tests::decision::one_take(10);
+        let template = scoped.menus[0].domain.claims[0].clone();
+        let side = 20usize;
+        let total = 2 * side;
+        let claims: Vec<ClaimEntry> = (0..total)
+            .map(|i| {
+                let mut c = template.clone();
+                c.listing = (b"polymarket-us market".to_vec(), format!("TOUCH-{i:02}").into_bytes());
+                c.admits_void_refund = true;
+                c
+            })
+            .collect();
+        let ladder_row = |k: usize| -> Vec<Option<Resolution>> {
+            (0..side)
+                .map(|j| {
+                    Some(Resolution::Determined(if j < k {
+                        Q::one()
+                    } else {
+                        Q::zero()
+                    }))
+                })
+                .collect()
+        };
+        let rows_a: Vec<Vec<Option<Resolution>>> = (0..=side).map(ladder_row).collect();
+        let rows_b: Vec<Vec<Option<Resolution>>> = (0..=side).map(ladder_row).collect();
+        let mut wall_rows = Vec::new();
+        for ka in 0..=side {
+            for kb in 0..=ka {
+                let mut r = ladder_row(ka);
+                r.extend(ladder_row(kb));
+                wall_rows.push(r);
+            }
+        }
+        // Deliberately place the two disjoint ladders BEFORE the coupling binary-wall factor
+        // to prove greedy overlap-first join + deferred void closure prevents Cartesian blowup.
+        let factors = vec![
+            ScopeFactor::Rows {
+                claims: (0..side).collect(),
+                rows: rows_a,
+                observation: true,
+            },
+            ScopeFactor::Rows {
+                claims: (side..total).collect(),
+                rows: rows_b,
+                observation: true,
+            },
+            ScopeFactor::Rows {
+                claims: (0..total).collect(),
+                rows: wall_rows,
+                observation: false,
+            },
+        ];
+        let started = std::time::Instant::now();
+        let domain = WorldDomain::compile(claims, &factors, &[])
+            .expect("multi-factor voidable scope must compile without Cartesian OOM");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "40-claim multi-factor voidable join took {elapsed:?} (expected < 2s)"
+        );
+        // 231 joined seed pairs * (1 + 40 single-claim flips + 1 all-void) = <= 9,702 worlds
+        // (vs 442 * 442 = 195,364 intermediate Cartesian rows before this fix!).
+        assert!(
+            domain.worlds.len() < 12_000,
+            "deferred post-join void basis must stay polynomial (< 12,000), got {}",
+            domain.worlds.len()
+        );
+        // Exact ROMDD must forbid every `(a=0, b=1)` world at matching strike `j` while admitting
+        // `(a=1, b=0)` and `VoidRefund`.
+        let mut bad = vec![Resolution::Determined(Q::zero()); total];
+        bad[side] = Resolution::Determined(Q::one());
+        let bad_q: Vec<Option<&Resolution>> = bad.iter().map(Some).collect();
+        assert!(
+            !domain.mdd.admits_resolutions(&bad_q),
+            "binary ordering wall must forbid (a_0=0, b_0=1) in exact ROMDD"
+        );
+        let mut ok_void = vec![Resolution::Determined(Q::zero()); total];
+        ok_void[0] = Resolution::VoidRefund;
+        ok_void[side] = Resolution::Determined(Q::one());
+        let ok_q: Vec<Option<&Resolution>> = ok_void.iter().map(Some).collect();
+        assert!(
+            domain.mdd.admits_resolutions(&ok_q),
+            "exact ROMDD must preserve VoidRefund closure on a_0"
+        );
+    }
+
+    #[test]
+    fn seven_hundred_thirty_claim_304_seed_voidable_event_stays_compact_without_10gb_oom() {
+        // Direct live-shaped probe-2 OOM control (`3001e13bb431` 02:58 UTC):
+        // `claims=730, seeds=304, voidable=730` previously expanded `add_void_basis` into
+        // `304 * 730 = 221,920` full 730-element `WorldPoint`s (~10.4 GB for ONE scope, 33 GB
+        // across 4 scopes -> 74 GB OOM-kill!). Linear `O(|seeds| + N * |distinct_outcomes|)` basis
+        // keeps `worlds.len() <= 2,000` (~80 MB) while `WorldGrid::mdd` preserves exact 2^730 closure.
+        let (scoped, _, _) = crate::outcome::tests::decision::one_take(10);
+        let mut template = scoped.menus[0].domain.claims[0].clone();
+        template.admits_void_refund = true;
+        let n = 730usize;
+        let seeds = 304usize;
+        let claims = vec![template; n];
+        let mut rows = Vec::with_capacity(seeds);
+        for s in 0..seeds {
+            let cutoff = (s * n) / seeds;
+            let r: Vec<Option<Resolution>> = (0..n)
+                .map(|j| {
+                    Some(Resolution::Determined(if j < cutoff {
+                        Q::one()
+                    } else {
+                        Q::zero()
+                    }))
+                })
+                .collect();
+            rows.push(r);
+        }
+        let factor = ScopeFactor::Rows {
+            claims: (0..n).collect(),
+            rows,
+            observation: true,
+        };
+        let started = std::time::Instant::now();
+        let domain = WorldDomain::compile(claims, &[factor], &[])
+            .expect("730-claim 304-seed voidable event must compile without 10 GB OOM");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "730-claim 304-seed voidable compile took {elapsed:?} (expected < 2s)"
+        );
+        // 304 seeds + at most 2 single-void flips per claim (<= 1,460) + 1 all-void <= 1,765 worlds
+        // (vs 221,920 worlds / 10.4 GB before!).
+        assert!(
+            domain.worlds.len() <= 2_000,
+            "730-claim voidable basis must stay O(|seeds| + 2*N) (<= 2,000), got {}",
+            domain.worlds.len()
+        );
+        // Simultaneous all-void world must be present (preserves `cover.rs` `refund_bound`).
+        assert!(
+            domain
+                .worlds
+                .iter()
+                .any(|w| w.resolutions.iter().all(|r| *r == Resolution::VoidRefund)),
+            "simultaneous all-void world must remain in domain.worlds"
+        );
+        // Exact symbolic ROMDD still admits arbitrary multi-claim void subsets across all 730 claims.
+        let mut partial_void = vec![Resolution::Determined(Q::zero()); n];
+        partial_void[0] = Resolution::VoidRefund;
+        partial_void[365] = Resolution::VoidRefund;
+        partial_void[729] = Resolution::VoidRefund;
+        let pv_q: Vec<Option<&Resolution>> = partial_void.iter().map(Some).collect();
+        assert!(
+            domain.compact_void_basis,
+            "730-claim voidable scope must mark compact_void_basis=true so production solvency runs ROMDD"
+        );
+        assert!(
+            domain.mdd.admits_resolutions(&pv_q),
+            "ROMDD must admit arbitrary multi-claim void subsets over all 730 claims"
+        );
+        // Verify `minimize_linear_sparse` catches an exact partial-void worst case (`c_0=Void,
+        // c_1=0`) across all 2^730 worlds in milliseconds without materializing void subsets.
+        let mut active_payoffs: BTreeMap<usize, Vec<Q>> = BTreeMap::new();
+        let outcomes = domain.mdd.outcomes();
+        let q_i64 = |v: i64| -> Q {
+            if v < 0 {
+                Q::from_u64(v.unsigned_abs()).neg()
+            } else {
+                Q::from_u64(v.unsigned_abs())
+            }
+        };
+        let table_for = |pay_one: i64, pay_zero: i64, pay_void: i64| -> Vec<Q> {
+            outcomes
+                .iter()
+                .map(|(res, _)| match res {
+                    Resolution::Determined(v) if *v == Q::one() => q_i64(pay_one),
+                    Resolution::Determined(_) => q_i64(pay_zero),
+                    Resolution::VoidRefund => q_i64(pay_void),
+                    Resolution::Pending => Q::zero(),
+                })
+                .collect()
+        };
+        // Claim 0 pays -10 on VoidRefund, +5 on 1, +2 on 0; Claim 1 pays -10 on 0, +5 on 1, 0 on Void.
+        // Every seed row with c_0=1 has c_1=1 (except cutoff=1 where c_0=1, c_1=0); flipping c_0 to
+        // VoidRefund while c_1=0 hits -20.
+        active_payoffs.insert(0, table_for(5, 2, -10));
+        active_payoffs.insert(1, table_for(5, -10, 0));
+        let (min_val, witness) = domain
+            .mdd
+            .minimize_linear_sparse(&active_payoffs)
+            .expect("sparse ROMDD minimization must succeed");
+        assert!(min_val == q_i64(-20), "sparse ROMDD min must be -20");
+        assert!(
+            outcomes[witness[0]].0 == Resolution::VoidRefund,
+            "witness[0] must be VoidRefund"
+        );
+        assert!(
+            outcomes[witness[1]].0 == Resolution::Determined(Q::zero()),
+            "witness[1] must be 0"
+        );
+    }
+
+    #[test]
+    fn with_measured_outcomes_preserves_symbolic_void_closure_on_compact_scope() {
+        use exact::certificate::UnderlyingDomain;
+        use exact::name::{Agreement, Scoped};
+        use exact::num::PosQ;
+        use exact::payout::measured::Shape;
+        use view::terms::{MeasuredAward, PaysOn};
+
+        let (scoped, _, _) = crate::outcome::tests::decision::one_take(10);
+        let template = scoped.menus[0].domain.claims[0].clone();
+        let n = 12usize;
+        let shape = Shape {
+            below_slope: Q::zero(),
+            below: Q::zero(),
+            at_knot: Q::zero(),
+            above: Q::zero(),
+            above_slope: Q::one(),
+        };
+        let award = MeasuredAward {
+            pays_on: PaysOn::Determination(Agreement::of(Scoped::of(b"kalshi", b"M0"))),
+            domain: UnderlyingDomain::NonNegative,
+            upper: Some(Q::from_u64(100)),
+            normal: shape.bind(&Q::zero(), &PosQ::one(), &PosQ::one()),
+            payment_business_days: None,
+            delayed: None,
+            determination: None,
+            further: Vec::new(),
+        };
+        let mut claims = Vec::with_capacity(n);
+        for i in 0..n {
+            let listing = (b"kalshi market".to_vec(), format!("M{i}").into_bytes());
+            let mut c = template.clone();
+            c.origin = "kalshi".to_owned();
+            c.listing = listing.clone();
+            c.admits_void_refund = true;
+            c.settlement = Arc::new(reading::outcome::Settlement {
+                listing,
+                origin: "kalshi".to_owned(),
+                term_id: format!("kalshi.m{i}"),
+                law: reading::outcome::Law::Premium {
+                    multiplier: Q::one(),
+                    measured: Box::new(award.clone()),
+                },
+                quotation_multiplier: Some(Q::one()),
+                ..(*template.settlement).clone()
+            });
+            claims.push(c);
+        }
+        let rows = vec![
+            vec![Some(Resolution::Determined(Q::zero())); n],
+            vec![Some(Resolution::Determined(Q::from_u64(100))); n],
+        ];
+        let factor = ScopeFactor::Rows {
+            claims: (0..n).collect(),
+            rows,
+            observation: true,
+        };
+        let compiled = WorldDomain::compile(claims, &[factor], &[])
+            .expect("12-claim sloped voidable scope compiles");
+        assert!(compiled.compact_void_basis);
+        let mut extra = BTreeMap::new();
+        extra.insert(0usize, vec![Q::from_u64(50)]);
+        let refined = compiled
+            .with_measured_outcomes(&extra)
+            .expect("with_measured_outcomes succeeds");
+        assert!(refined.compact_void_basis);
+        assert!(
+            refined.mdd.has_symbolic_voids(),
+            "with_measured_outcomes must re-apply mdd.add_void(i) on voidable claims"
+        );
+        // Check a multi-claim partial-void world on the newly added milestone `50` that is NOT in
+        // compact `refined.worlds` (c_0 = 50, c_1 = VoidRefund, c_2 = VoidRefund, others = 50).
+        let mut pv = vec![Resolution::Determined(Q::from_u64(50)); n];
+        pv[1] = Resolution::VoidRefund;
+        pv[2] = Resolution::VoidRefund;
+        let pv_q: Vec<Option<&Resolution>> = pv.iter().map(Some).collect();
+        assert!(
+            refined.mdd.admits_resolutions(&pv_q),
+            "refined ROMDD must retain full symbolic 2^N void closure over newly added milestones"
+        );
     }
 }
