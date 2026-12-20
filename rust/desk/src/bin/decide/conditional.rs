@@ -47,7 +47,7 @@ pub(super) struct Pricing<'a> {
     pub times: &'a InputTimes,
     pub fixings: &'a Fixings,
     pub dependencies: &'a BTreeMap<(String, Key), Vec<QuoteGuard>>,
-    pub semantic_guards: &'a BTreeMap<(String, Key), view::SemanticGuard>,
+    pub semantic_guards: &'a super::SemanticGuards,
     pub issued: view::Stamp,
     pub menu: [u8; 32],
     pub chain: [u8; 32],
