@@ -493,8 +493,10 @@ impl Sampler {
                         }
                     }
                 }
-                Event::VenueTermDeclared(_) => {
-                    self.terms_epoch += 1;
+                Event::VenueTermDeclared(rec) => {
+                    if !matches!(rec.rule, view::VenueTermRule::RestingReward(_)) {
+                        self.terms_epoch += 1;
+                    }
                 }
                 Event::TradePrint { .. }
                 | Event::RfqSignal { .. }
