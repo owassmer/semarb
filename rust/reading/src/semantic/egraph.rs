@@ -3747,6 +3747,23 @@ fn factor_over_with_walls(
     }))
 }
 
+/// Admissible outcomes of one settled [`LoweredClaim`] under unary `SemanticWall` predicates over
+/// its observation coordinate `x0`. Reuses the exact same piecewise-affine cell engine as
+/// multi-claim factor lowering.
+pub fn single_claim_wall_outcomes(
+    claim: &LoweredClaim,
+    unary_walls: &[ValueExpr],
+) -> Result<Result<Vec<NormativeOutcome>, Unlowered>, String> {
+    match factor_over_with_walls(std::slice::from_ref(claim), &[0], unary_walls)? {
+        Ok(Allowed::Rows(rows)) => Ok(Ok(rows
+            .into_iter()
+            .filter_map(|mut r| r.pop())
+            .collect())),
+        Ok(Allowed::Function { .. }) => Err("single-claim wall lowering produced a function".into()),
+        Err(why) => Ok(Err(why)),
+    }
+}
+
 struct PreparedSide<'a> {
     positions: Vec<(usize, usize)>,
     bound: Vec<GroupBound<'a>>,

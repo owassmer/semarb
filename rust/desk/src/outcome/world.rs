@@ -29,6 +29,9 @@ use exact::{
     schema::Side,
 };
 use reading::outcome::{Compiler, Law, Settlement};
+use reading::semantic::egraph::{
+    single_claim_wall_outcomes, LoweredClaim, LoweredWall, NormativeOutcome,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -409,6 +412,76 @@ impl WorldDomain {
 
     pub(super) fn same_grid(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.grid, &other.grid)
+    }
+
+    /// Compile `Γ` with both System One's certified [`ScopeFactor`]s and certified unary
+    /// [`LoweredWall`]s over the scope's claims. Refuses any non-certified (`Inferred`) wall
+    /// immediately so inferred walls can never shrink `Γ` (`CONSTITUTION.md` §IV.3).
+    pub fn compile_with_walls(
+        claims: Vec<ClaimEntry>,
+        factors: &[ScopeFactor],
+        asset_bounds: &[(Key, [Q; 2])],
+        lowered_claims: &[LoweredClaim],
+        walls: &[LoweredWall],
+    ) -> Result<Self, String> {
+        let mut by_coord: BTreeMap<&reading::semantic::egraph::CoordSpan, Vec<reading::formula::ValueExpr>> =
+            BTreeMap::new();
+        for wall in walls {
+            if !wall.authority.certified() {
+                return Err("inferred semantic wall cannot shrink Γ".into());
+            }
+            if wall.coords.len() == 1 {
+                let preds = by_coord.entry(&wall.coords[0]).or_default();
+                if !preds.contains(&wall.predicate) {
+                    preds.push(wall.predicate.clone());
+                }
+            }
+        }
+        let mut all_factors = factors.to_vec();
+        if !by_coord.is_empty() {
+            let mut by_claim_key: BTreeMap<Key, &LoweredClaim> = BTreeMap::new();
+            for lc in lowered_claims {
+                by_claim_key.insert(
+                    (
+                        lc.claim.registry.as_bytes().to_vec(),
+                        lc.claim.code.as_bytes().to_vec(),
+                    ),
+                    lc,
+                );
+            }
+            for (idx, claim) in claims.iter().enumerate() {
+                let Some(lc) = by_claim_key.get(&claim.listing) else {
+                    continue;
+                };
+                let Some(preds) = by_coord.get(&lc.observation) else {
+                    continue;
+                };
+                if lc.basis.as_ref().is_none_or(|b| !b.certified()) {
+                    continue;
+                }
+                if let Ok(outcomes) = single_claim_wall_outcomes(lc, preds)? {
+                    if outcomes.is_empty() {
+                        return Err("a certified semantic wall admits no world".into());
+                    }
+                    let rows: Vec<Vec<Option<Resolution>>> = outcomes
+                        .into_iter()
+                        .map(|o| {
+                            vec![match o {
+                                NormativeOutcome::Cash(q) => Some(Resolution::Determined(q)),
+                                NormativeOutcome::Void => Some(Resolution::VoidRefund),
+                                NormativeOutcome::Review | NormativeOutcome::Undefined => None,
+                            }]
+                        })
+                        .collect();
+                    all_factors.push(ScopeFactor::Rows {
+                        claims: vec![idx],
+                        rows,
+                        observation: false,
+                    });
+                }
+            }
+        }
+        Self::compile(claims, &all_factors, asset_bounds)
     }
 
     /// Compile the exact admissible world set `Γ` of a scope from System One's certified factors
@@ -1637,5 +1710,133 @@ mod basket_tests {
         assert!(!Arc::ptr_eq(&prior, &next.basket(roster(true))));
         let replacement = WorldDomain::compile(domain.claims.clone(), &[], &[]).unwrap();
         assert!(!Arc::ptr_eq(&prior, &replacement.basket(roster(false))));
+    }
+
+    #[test]
+    fn compile_with_walls_enforces_certified_unary_walls_and_rejects_inferred_walls() {
+        use exact::amount::ScalarExpr as E;
+        use reading::formula::{Clock, Flow, FlowKey, Graph, Program, Requirement};
+        use reading::semantic::determination::{port_name, Port};
+        use reading::semantic::egraph::{
+            ClaimKey, ClauseId, CoordSpan, Layer, LoweredClaim, LoweredReading, LoweredWall,
+            WallAuthority,
+        };
+        use reading::semantic::graph::ByteSpan;
+
+        let (scoped, _, _) = crate::outcome::tests::decision::one_take(10);
+        let claim = scoped.menus[0].domain.claims[0].clone();
+        let ck = ClaimKey {
+            registry: String::from_utf8(claim.listing.0.clone()).expect("utf8 reg"),
+            code: String::from_utf8(claim.listing.1.clone()).expect("utf8 code"),
+        };
+        let layer = Layer::new("L-WALL");
+        let span = ByteSpan::new(0, 6).expect("span");
+        let obs = CoordSpan::new(layer.clone(), span).expect("coord");
+        let clause = ClauseId::new(layer, span).expect("clause");
+
+        // Program pays 1 iff underlying >= -5 (on unrestricted real line: {0, 1}; on x0 >= 0: {1} only!).
+        let stated = E::Input { name: port_name(Port::Stated) };
+        let neg5 = E::Const { value: Q::from_u64(5).neg() };
+        let cond = E::IfLe {
+            a: Box::new(neg5),
+            b: Box::new(stated),
+            when_le: Box::new(E::Const { value: Q::one() }),
+            otherwise: Box::new(E::Const { value: Q::zero() }),
+        };
+        let doc = reading::corpus::Document::field(b"layer", b"terms", Arc::from(b"payoff".as_slice())).unwrap();
+        let ev = vec![doc.passage(0..6).unwrap().into()];
+        let graph = Graph {
+            requirements: vec![Requirement {
+                obligation: "pay".into(),
+                when: cond.clone(),
+                evidence: ev.clone(),
+            }],
+            flows: vec![Flow {
+                key: FlowKey {
+                    obligation: "pay".into(),
+                    asset: (b"currency".to_vec(), b"USD".to_vec()),
+                    observation: Clock::Event("settle".into()),
+                    due: Clock::Event("settle".into()),
+                },
+                when: cond,
+                amount: E::Const { value: Q::one() },
+                evidence: ev,
+            }],
+        };
+        let prog = Program::new(graph);
+        let lowered_claim = LoweredClaim {
+            claim: ck,
+            clause: clause.clone(),
+            edge: "E-0".into(),
+            construction: None,
+            basis: Some(WallAuthority::Compiled {
+                compiler: "test".into(),
+                evidence: vec!["ev".into()],
+            }),
+            observation: obs.clone(),
+            fixed: Bindings::new(),
+            slots: 0,
+            programs: vec![prog.clone()],
+            reading: LoweredReading::Collapsed { program: prog },
+            observation_term: None,
+            depends: Default::default(),
+        };
+        let non_neg = E::IfLe {
+            a: Box::new(E::Const { value: Q::zero() }),
+            b: Box::new(E::Input { name: "x0".into() }),
+            when_le: Box::new(E::Const { value: Q::one() }),
+            otherwise: Box::new(E::Const { value: Q::zero() }),
+        };
+
+        // Positive control: certified VenueEnforced `x0 >= 0` eliminates `Determined(0)` from Γ
+        // while preserving `VoidRefund` when `admits_void_refund` holds.
+        let cert_wall = LoweredWall {
+            clause: clause.clone(),
+            edge: "W-CERT".into(),
+            coords: vec![obs.clone()],
+            predicate: non_neg.clone(),
+            authority: WallAuthority::VenueEnforced { source: "venue:non_negative".into() },
+        };
+        let domain = WorldDomain::compile_with_walls(
+            vec![claim.clone()],
+            &[],
+            &[],
+            std::slice::from_ref(&lowered_claim),
+            &[cert_wall],
+        )
+        .expect("certified wall compiles");
+        assert!(
+            domain.worlds.iter().all(|w| w.resolutions[0] != Resolution::Determined(Q::zero())),
+            "certified non_negative wall must exclude impossible 0-payout world from Γ"
+        );
+        assert!(
+            domain.worlds.iter().any(|w| w.resolutions[0] == Resolution::Determined(Q::one())),
+            "admissible 1-payout world must remain in Γ"
+        );
+
+        // Adversarial control: passing an Inferred wall into `compile_with_walls` MUST fail closed.
+        let inferred_wall = LoweredWall {
+            clause,
+            edge: "W-INF".into(),
+            coords: vec![obs],
+            predicate: non_neg,
+            authority: WallAuthority::Inferred {
+                reader_version: "v1".into(),
+                kind: "inferred".into(),
+                pairs: 100,
+                disagreements: 0,
+            },
+        };
+        assert!(
+            WorldDomain::compile_with_walls(
+                vec![claim],
+                &[],
+                &[],
+                &[lowered_claim],
+                &[inferred_wall],
+            )
+            .is_err(),
+            "inferred SemanticWall must NEVER shrink Γ"
+        );
     }
 }

@@ -19,7 +19,9 @@
 //! by an order's price alone conditions on almost nothing the fill and payment depend on.
 
 use super::{Leg, Resolution};
-use reading::semantic::egraph::{Allowed, LoweredJointRelation, WallAuthority};
+use reading::semantic::egraph::{
+    single_claim_wall_outcomes, Allowed, LoweredJointRelation, LoweredReading, WallAuthority,
+};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use exact::{
@@ -408,16 +410,12 @@ impl CredalSet {
                 }
             }
         }
-        for factor in &lowered.credal_factors {
-            let Allowed::Rows(rows) = &factor.allowed else {
-                *refusals
-                    .entry("system one: a credal combination is no law over rows".into())
-                    .or_default() += 1;
-                continue;
-            };
+        let mut inferred_lower = |authorities: &[WallAuthority],
+                                  refusals: &mut BTreeMap<String, u64>|
+         -> Result<Option<Q>, String> {
             let mut most = 0.0;
             let mut measured = true;
-            for authority in &factor.authorities {
+            for authority in authorities {
                 let WallAuthority::Inferred {
                     reader_version,
                     kind,
@@ -443,14 +441,32 @@ impl CredalSet {
                 *refusals
                     .entry("system one: a credal factor of a kind no settled pair measures".into())
                     .or_default() += 1;
-                continue;
+                return Ok(None);
             }
             let lower = super::observation::down(1.0 - most);
             if !lower.is_positive() {
                 *refusals
                     .entry("system one: a credal factor its counts bound to nothing".into())
                     .or_default() += 1;
+                return Ok(None);
+            }
+            Ok(Some(lower))
+        };
+        let mut covered_by_credal_factor = std::collections::BTreeSet::new();
+        for factor in &lowered.credal_factors {
+            let Allowed::Rows(rows) = &factor.allowed else {
+                *refusals
+                    .entry("system one: a credal combination is no law over rows".into())
+                    .or_default() += 1;
                 continue;
+            };
+            let Some(lower) = inferred_lower(&factor.authorities, &mut refusals)? else {
+                continue;
+            };
+            if let Some(obs) = &factor.observation {
+                for c in &factor.claims {
+                    covered_by_credal_factor.insert((obs.clone(), super::menu::claim_key(c)));
+                }
             }
             let claims: Vec<Key> = factor.claims.iter().map(super::menu::claim_key).collect();
             let rows: Vec<Vec<Option<Resolution>>> = rows
@@ -462,6 +478,69 @@ impl CredalSet {
                 rows,
                 lower,
             });
+        }
+        // Consume standalone inferred unary `credal_walls` (single-claim coordinate restrictions
+        // not already emitted into `credal_factors`), weighting them strictly via anytime-valid KL
+        // bounds in `K` so reading failure is priced as a losing completion and never shrinks `Γ`.
+        if !lowered.credal_walls.is_empty() {
+            let mut claims_by_obs: BTreeMap<&reading::semantic::egraph::CoordSpan, Vec<&reading::semantic::egraph::LoweredClaim>> =
+                BTreeMap::new();
+            for c in &lowered.claims {
+                let settled = match c.reading {
+                    LoweredReading::Collapsed { .. } => true,
+                    LoweredReading::Competing { .. } => c.construction.is_some(),
+                };
+                if settled && c.basis.is_some() {
+                    claims_by_obs.entry(&c.observation).or_default().push(c);
+                }
+            }
+            for wall in &lowered.credal_walls {
+                if wall.coords.len() != 1 {
+                    continue;
+                }
+                let Some(members) = claims_by_obs.get(&wall.coords[0]) else {
+                    continue;
+                };
+                let mut wall_auths = vec![wall.authority.clone()];
+                for lc in members {
+                    let ck = super::menu::claim_key(&lc.claim);
+                    if covered_by_credal_factor.contains(&(wall.coords[0].clone(), ck.clone())) {
+                        continue;
+                    }
+                    let Ok(narrowed) =
+                        single_claim_wall_outcomes(lc, std::slice::from_ref(&wall.predicate))?
+                    else {
+                        continue;
+                    };
+                    if narrowed.is_empty() {
+                        continue;
+                    }
+                    let Ok(full) = single_claim_wall_outcomes(lc, &[])? else {
+                        continue;
+                    };
+                    if narrowed == full {
+                        continue;
+                    }
+                    wall_auths.truncate(1);
+                    if let Some(b) = &lc.basis {
+                        if !wall_auths.contains(b) {
+                            wall_auths.push(b.clone());
+                        }
+                    }
+                    let Some(lower) = inferred_lower(&wall_auths, &mut refusals)? else {
+                        continue;
+                    };
+                    let rows: Vec<Vec<Option<Resolution>>> = narrowed
+                        .into_iter()
+                        .map(|o| vec![super::menu::resolution_of(&o)])
+                        .collect();
+                    laws.push(Law::Rows {
+                        claims: vec![ck],
+                        rows,
+                        lower,
+                    });
+                }
+            }
         }
         Ok((Self { laws }, refusals))
     }
@@ -613,4 +692,130 @@ fn extract_combination(
         legs,
         allowed_misses,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::amount::ScalarExpr as E;
+    use reading::formula::{Bindings, Clock, Flow, FlowKey, Graph, Program, Requirement};
+    use reading::semantic::determination::{port_name, Port};
+    use reading::semantic::egraph::{
+        ClaimKey, ClauseId, CoordSpan, Layer, LoweredClaim, LoweredWall,
+    };
+    use reading::semantic::graph::ByteSpan;
+
+    #[test]
+    fn from_system_one_consumes_credal_walls_via_anytime_kl_bounds_and_refuses_unmeasured() {
+        let layer = Layer::new("L-CW");
+        let span = ByteSpan::new(0, 6).expect("span");
+        let obs = CoordSpan::new(layer.clone(), span).expect("coord");
+        let clause = ClauseId::new(layer, span).expect("clause");
+        let stated = E::Input { name: port_name(Port::Stated) };
+        let cond = E::IfLe {
+            a: Box::new(E::Const { value: Q::from_u64(5).neg() }),
+            b: Box::new(stated),
+            when_le: Box::new(E::Const { value: Q::one() }),
+            otherwise: Box::new(E::Const { value: Q::zero() }),
+        };
+        let doc = reading::corpus::Document::field(b"layer", b"terms", Arc::from(b"payoff".as_slice())).unwrap();
+        let ev = vec![doc.passage(0..6).unwrap().into()];
+        let graph = Graph {
+            requirements: vec![Requirement {
+                obligation: "pay".into(),
+                when: cond.clone(),
+                evidence: ev.clone(),
+            }],
+            flows: vec![Flow {
+                key: FlowKey {
+                    obligation: "pay".into(),
+                    asset: (b"currency".to_vec(), b"USD".to_vec()),
+                    observation: Clock::Event("settle".into()),
+                    due: Clock::Event("settle".into()),
+                },
+                when: cond,
+                amount: E::Const { value: Q::one() },
+                evidence: ev,
+            }],
+        };
+        let prog = Program::new(graph);
+        let claim = LoweredClaim {
+            claim: ClaimKey { registry: "market".into(), code: "C-1".into() },
+            clause: clause.clone(),
+            edge: "E-0".into(),
+            construction: None,
+            basis: Some(WallAuthority::Compiled {
+                compiler: "test".into(),
+                evidence: vec!["ev".into()],
+            }),
+            observation: obs.clone(),
+            fixed: Bindings::new(),
+            slots: 0,
+            programs: vec![prog.clone()],
+            reading: LoweredReading::Collapsed { program: prog },
+            observation_term: None,
+            depends: Default::default(),
+        };
+        let non_neg = E::IfLe {
+            a: Box::new(E::Const { value: Q::zero() }),
+            b: Box::new(E::Input { name: "x0".into() }),
+            when_le: Box::new(E::Const { value: Q::one() }),
+            otherwise: Box::new(E::Const { value: Q::zero() }),
+        };
+
+        // Positive control: well-calibrated inferred wall (pairs=500, disagreements=0) emits a
+        // calibrated `Law::Rows` in `K` with `0 < lower < 1` (retaining losing completion mass!).
+        let lowered_good = LoweredJointRelation {
+            claims: vec![claim.clone()],
+            credal_walls: vec![LoweredWall {
+                clause: clause.clone(),
+                edge: "CW-GOOD".into(),
+                coords: vec![obs.clone()],
+                predicate: non_neg.clone(),
+                authority: WallAuthority::Inferred {
+                    reader_version: "v1".into(),
+                    kind: "inferred-nonneg".into(),
+                    pairs: 500,
+                    disagreements: 0,
+                },
+            }],
+            ..LoweredJointRelation::default()
+        };
+        let mut kinds = BTreeMap::new();
+        let (set, refusals) =
+            CredalSet::from_system_one(&lowered_good, &source_risk(2), &mut kinds).expect("credal");
+        assert!(refusals.is_empty());
+        assert_eq!(set.laws.len(), 1);
+        let Law::Rows { claims: law_claims, rows, lower } = &set.laws[0] else {
+            panic!("expected Law::Rows from credal_wall")
+        };
+        assert_eq!(law_claims.len(), 1);
+        assert!(
+            *rows == vec![vec![Some(Resolution::Determined(Q::one()))]],
+            "credal_wall must narrow single-claim rows to [Determined(1)]"
+        );
+        assert!(lower.is_positive() && lower.compare(&Q::one()) == Cmp::Less);
+
+        // Adversarial control: unmeasured inferred wall (`pairs = 0`) is refused cleanly.
+        let lowered_bad = LoweredJointRelation {
+            claims: vec![claim],
+            credal_walls: vec![LoweredWall {
+                clause,
+                edge: "CW-BAD".into(),
+                coords: vec![obs],
+                predicate: non_neg,
+                authority: WallAuthority::Inferred {
+                    reader_version: "v1".into(),
+                    kind: "inferred-unmeasured".into(),
+                    pairs: 0,
+                    disagreements: 0,
+                },
+            }],
+            ..LoweredJointRelation::default()
+        };
+        let (set_bad, refusals_bad) =
+            CredalSet::from_system_one(&lowered_bad, &source_risk(2), &mut kinds).expect("credal");
+        assert!(set_bad.laws.is_empty());
+        assert!(!refusals_bad.is_empty());
+    }
 }
