@@ -1121,11 +1121,12 @@ fn refine_measured_domains<'law>(
 ) -> Result<RefinedMeasuredDomains, BuildError> {
     let by_listing = &funding.claims.positions;
     let mut extra: BTreeMap<usize, BTreeMap<usize, Vec<Q>>> = BTreeMap::new();
-    let mut unbounded_exact_resolved: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut unbounded_positive_worlds: BTreeMap<(usize, usize), BTreeSet<Resolution>> =
+        BTreeMap::new();
     let mut unbounded_has_truncated: BTreeSet<(usize, usize)> = BTreeSet::new();
     for law in laws {
         match law {
-            Law::World { at, lower, .. } => {
+            Law::World { at, .. } => {
                 for (origin, listing, resolution) in at.iter() {
                     let Resolution::Determined(val) = resolution else {
                         continue;
@@ -1145,8 +1146,12 @@ fn refine_measured_domains<'law>(
                             if !has_slope {
                                 continue;
                             }
-                            if measured.upper.is_none() && !val.is_zero() && lower.is_positive() {
-                                unbounded_exact_resolved.insert((s, i));
+                            if measured.upper.is_none() && !val.is_zero() {
+                                let set = unbounded_positive_worlds.entry((s, i)).or_default();
+                                set.insert(resolution.clone());
+                                if set.len() > 1 {
+                                    unbounded_has_truncated.insert((s, i));
+                                }
                             }
                             extra.entry(s).or_default().entry(i).or_default().push(val.clone());
                         }
@@ -1203,11 +1208,9 @@ fn refine_measured_domains<'law>(
             refined.insert(s, Arc::new(updated));
         }
     }
-    // Any unbounded claim with truncated multi-milestone laws (not a single resolved point mass)
-    // stays marked truncated so closing `SellLong` cannot exploit finite truncation.
-    for key in unbounded_exact_resolved {
-        unbounded_has_truncated.remove(&key);
-    }
+    // Never clear `unbounded_has_truncated`: any truncated `Law::Rows` or multi-milestone
+    // `Law::World` keeps closing `SellLong` blocked even if another source (e.g. Z*) also
+    // emits a partial `Law::World(v > 0, lower > 0)` on the same unbounded claim.
     Ok((refined, unbounded_has_truncated))
 }
 

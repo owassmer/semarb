@@ -4159,6 +4159,33 @@ fn linear_piecewise_affine_bounded_and_unbounded_observation_pricing_and_tail_so
         call_close_blocked.changed.is_empty(),
         "SellLong on existing unbounded call holding MUST stay blocked under unresolved truncation"
     );
+    // Adversarial: adding a second credal source's partial `Law::World(v > 0, lower = 0.2)`
+    // alongside truncated `Law::Rows` MUST NOT clear `blocked_unbounded_close`!
+    let mut call_laws_plus_partial_world = call_laws.clone();
+    let top_call_val = call_positive_vals
+        .iter()
+        .fold(Q::zero(), |best, v| best.max(v));
+    call_laws_plus_partial_world.push(CredalLaw::World {
+        at: std::sync::Arc::from([(
+            "ibkr".to_owned(),
+            call_key_e2e.clone(),
+            Resolution::Determined(top_call_val),
+        )]),
+        lower: Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(5).unwrap()),
+        upper: Q::one(),
+    });
+    let call_close_still_blocked = decide_case(
+        "ibkr",
+        &call_key_e2e,
+        &call_award,
+        &call_laws_plus_partial_world,
+        Q::from_u64(50_000),
+        Some(Q::from_u64(50_000)),
+    );
+    assert!(
+        call_close_still_blocked.changed.is_empty(),
+        "partial Law::World alongside truncated Law::Rows MUST NOT unblock SellLong on unbounded claim"
+    );
 
     // (c) Unbounded Coinbase CDE Future (`0.01 * X`, intrinsic ~ spot/100 ~ $800, `upper = None`):
     //     cheap ask = 100 certifies BuyLong end-to-end; overpriced ask = 50_000 holds cleanly!

@@ -91,7 +91,7 @@ impl GridDirty {
         }
         for event in &step.events {
             match event {
-                Event::VenueTermDeclared(_) | Event::Maintenance { .. } => {
+                Event::VenueTermDeclared(_) => {
                     self.full = true;
                     self.listings.clear();
                     self.agreements.clear();
@@ -103,7 +103,8 @@ impl GridDirty {
                 Event::AgreementTerms { agreement, .. } => {
                     self.agreements.insert(view::scoped_key(agreement.id()));
                 }
-                Event::AccountTerms { .. }
+                Event::Maintenance { .. }
+                | Event::AccountTerms { .. }
                 | Event::AccountLifecycle { .. }
                 | Event::BookSnapshot { .. }
                 | Event::BookUpdates { .. }
