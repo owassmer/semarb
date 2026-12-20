@@ -1107,16 +1107,22 @@ impl Context {
                         return Err("split_market_required".to_owned());
                     }
                     if allow_missing_preload {
+                        let now_wall = clock::now().wall_ns;
                         let mut missing = BTreeSet::new();
                         for template in work.iter() {
                             let request = &template.request;
+                            let sem_mismatch = request.semantic.as_ref().is_some_and(|sem| {
+                                folded.view.check_semantic_guard(sem, now_wall)
+                                    == Err("semantic_guard_declaration_changed")
+                            });
                             if let Ok(targets) = listings(&folded.view, request) {
                                 for listing in targets {
                                     let key = view::scoped_key(listing.id());
-                                    if folded
-                                        .view
-                                        .held_pin(&key)
-                                        .is_none_or(|pin| pin.origin != request.origin)
+                                    if sem_mismatch
+                                        || folded
+                                            .view
+                                            .held_pin(&key)
+                                            .is_none_or(|pin| pin.origin != request.origin)
                                     {
                                         missing.insert((request.origin.clone(), key));
                                     }

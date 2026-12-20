@@ -19,7 +19,8 @@ pub mod transition;
 
 pub use custody::{CatalogReply, CatalogRequest, PinListing, Pinned, PinnedSource, PIN_LISTING_CHANNEL};
 pub use event::{
-    declaration_key, scoped_key, AccountFact, CustodyScope, DispatchOutcome, Event, LevelOp,
+    canonical_agreement_digest, canonical_listing_digest, declaration_key, scoped_key, AccountFact,
+    CustodyScope, DispatchOutcome, Event, LevelOp, StandingDeclaration,
     LevelUpdate, LifecycleKind, OrderIntent, PositionBasis, PositionFact, PostingOrder, RfqAction,
     RfqDetails, RfqLegSelection, SettlementClaimInput, Stamp, StatedValue,
 };

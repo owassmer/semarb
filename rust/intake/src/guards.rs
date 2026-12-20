@@ -75,6 +75,10 @@ struct Index {
     by_semgen: HashMap<u64, Vec<Order>>,
     /// Live catalog-lane mutations observed in this run for zero-lock-on-catalog pre-send checks.
     live_decl: HashMap<Vec<u8>, [u8; 32]>,
+    /// Merged standing declaration state per entity (`b'L'`/`b'A'`), matching `View::apply_ledger`
+    /// upsert semantics so partial-subset ticks (e.g. `ws/markets` `quote_currency` after
+    /// `PinListing`) never overwrite merged digests or trigger spurious cancel breaches.
+    live_standing: HashMap<Vec<u8>, view::StandingDeclaration>,
     /// Listings observed determined or finalized on the catalog lane (monotone: never cleared).
     determined: HashSet<view::Key>,
     /// Listings currently in a non-open lifecycle state (`Halted`/`Closed`/`Finalized`/`CorporateAction`).
@@ -747,7 +751,18 @@ impl GuardBook {
                         // to stand behind.
                         breached.extend(index.origin_orders(Some(origin.as_str())));
                     } else if matches!(event, Event::ListingDeclared { .. } | Event::AgreementTerms { .. }) {
-                        if let Some((decl_key, digest)) = event.declares() {
+                        if let Some((decl_key, incoming)) = view::StandingDeclaration::from_event(event) {
+                            let digest = match index.live_standing.get_mut(&decl_key) {
+                                Some(existing) => {
+                                    let _ = existing.merge_event(event);
+                                    existing.digest()
+                                }
+                                None => {
+                                    let d = incoming.digest();
+                                    index.live_standing.insert(decl_key.clone(), incoming);
+                                    d
+                                }
+                            };
                             index.live_decl.insert(decl_key.clone(), digest);
                             if let Some(orders) = index.by_decl.get(&decl_key) {
                                 for order in orders {
@@ -1016,18 +1031,54 @@ mod tests {
         let src_const = Source::of(Scoped::of(b"kalshi", b"api"));
         let doc_src = Source::of(Scoped::of(b"issuer", b"rulebook-pdf"));
         let doc_key = name_key(doc_src.id());
+        let title_param = Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"title")),
+            value: ParamValue::Quantity {
+                quantity: Quantity::of(Scoped::of(b"kalshi/text", b"rule-v1")),
+            },
+        };
+        let membership_param = Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"membership")),
+            value: ParamValue::Quantity {
+                quantity: Quantity::of(Scoped::of(b"kalshi/event", b"ev-1")),
+            },
+        };
         let decl_v1 = Event::ListingDeclared {
             listing: lx.clone(),
             constituting_source: src_const.clone(),
-            params: vec![Param {
-                quantity: Quantity::of(Scoped::of(b"term", b"title")),
-                value: ParamValue::Quantity {
-                    quantity: Quantity::of(Scoped::of(b"kalshi/text", b"rule-v1")),
-                },
-            }],
+            params: vec![title_param.clone(), membership_param.clone()],
             legs: Vec::new(),
         };
-        let (decl_key, digest_v1) = decl_v1.declares().expect("declaration digest");
+        let (decl_key, digest_v1) = decl_v1.semantic_guard_digest().expect("semantic declaration digest");
+        // Positive control (W6.1): reordered and duplicate params produce the exact same
+        // canonical `semantic_guard_digest` without triggering a spurious cancel.
+        let decl_v1_reordered = Event::ListingDeclared {
+            listing: lx.clone(),
+            constituting_source: src_const.clone(),
+            params: vec![
+                membership_param,
+                Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"title")),
+                    value: ParamValue::Quantity {
+                        quantity: Quantity::of(Scoped::of(b"kalshi/text", b"overridden-dup")),
+                    },
+                },
+                title_param.clone(),
+            ],
+            legs: Vec::new(),
+        };
+        assert_eq!(
+            decl_v1_reordered.semantic_guard_digest().expect("reordered digest").1,
+            digest_v1,
+            "reordered/duplicate params must preserve semantic_guard_digest"
+        );
+        // Partial-subset restatement (e.g. `rest/markets` omitting `rest/events` membership).
+        let decl_v1_subset = Event::ListingDeclared {
+            listing: lx.clone(),
+            constituting_source: src_const.clone(),
+            params: vec![title_param],
+            legs: Vec::new(),
+        };
         let sha_v1 = [0x11; 32];
         let sha_v2 = [0x22; 32];
 
@@ -1039,12 +1090,13 @@ mod tests {
             sem_gens: Vec::new(),
         };
 
-        // 1. Seed identical declaration + identical source + Activated lifecycle: 0 breaches!
+        // 1. Seed identical declaration + partial subset restatement + identical source + Activated lifecycle: 0 breaches!
         lane.apply(&Transition {
             cut: 1,
             stamp: Stamp { wall_ns: 100, monotonic_ns: 100 },
             ops: vec![
                 Op::Apply { event: decl_v1.clone(), sequenced: true, sending_wall_ns: None },
+                Op::Apply { event: decl_v1_subset, sequenced: true, sending_wall_ns: None },
                 Op::Apply {
                     event: Event::SourceServed {
                         source: doc_src.clone(),
@@ -1090,7 +1142,7 @@ mod tests {
         lane.apply(&Transition {
             cut: 2,
             stamp: Stamp { wall_ns: 200, monotonic_ns: 200 },
-            ops: vec![Op::Apply { event: decl_v1, sequenced: true, sending_wall_ns: None }],
+            ops: vec![Op::Apply { event: decl_v1.clone(), sequenced: true, sending_wall_ns: None }],
         });
         assert!(breaches.try_recv().is_err());
 
@@ -1106,7 +1158,11 @@ mod tests {
             }],
             legs: Vec::new(),
         };
-        let (_, digest_v2) = decl_v2.declares().expect("v2 digest");
+        let mut expected_standing = view::StandingDeclaration::from_event(&decl_v1)
+            .expect("standing v1")
+            .1;
+        assert!(expected_standing.merge_event(&decl_v2));
+        let digest_v2 = expected_standing.digest();
         assert_ne!(digest_v1, digest_v2);
         lane.apply(&Transition {
             cut: 3,

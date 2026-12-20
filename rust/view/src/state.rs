@@ -1770,6 +1770,10 @@ pub struct View {
     /// For each entity, the digest of the last declaration recorded for it
     /// ([`Event::declares`]).
     declared: BTreeMap<Vec<u8>, [u8; 32]>,
+    /// Canonical order- and subset-invariant semantic guard digest per live `ListingDeclared` /
+    /// `AgreementTerms` entity ([`Event::semantic_guard_digest`]), updated strictly when standing
+    /// governing fields actually change.
+    semantic_declared: BTreeMap<Vec<u8>, [u8; 32]>,
     /// Latest physical decision sequence and its exclusive valuation cut.
     decision_receipt: Option<(u64, u64)>,
     last_stamp: Option<Stamp>,
@@ -2490,6 +2494,13 @@ impl View {
         self.declared.get(entity)
     }
 
+    /// Canonical [`Event::semantic_guard_digest`] of the last effective change to `entity`
+    /// (`ListingDeclared` or `AgreementTerms`), invariant to no-op partial-subset or reordered
+    /// restatements.
+    pub fn semantic_declared(&self, entity: &[u8]) -> Option<&[u8; 32]> {
+        self.semantic_declared.get(entity)
+    }
+
     /// SHA-256 content digest of the currently active governing document for `key`, or `None` when
     /// unacquired, unavailable, or in normative conflict.
     pub fn source_content_digest(&self, key: &Key) -> Option<[u8; 32]> {
@@ -2524,7 +2535,11 @@ impl View {
             return Err("semantic_guard_expired");
         }
         for (decl_key, expected) in &guard.declarations {
-            if self.declared.get(decl_key).is_some_and(|actual| actual != expected) {
+            if self
+                .semantic_declared
+                .get(decl_key)
+                .is_some_and(|actual| actual != expected)
+            {
                 return Err("semantic_guard_declaration_changed");
             }
         }
@@ -2663,11 +2678,8 @@ impl View {
         let Some(prev_digest) = self.declared.get(&entity) else {
             return false;
         };
-        if *prev_digest != event.declaration_digest() {
-            return false;
-        }
         if self.restates_retired(event) {
-            return true;
+            return *prev_digest == event.declaration_digest();
         }
         let key = scoped_key(target.id());
         let mut scratch = Vec::new();
@@ -2986,14 +2998,19 @@ impl View {
             return;
         }
         // Recorded for a retired listing too, so a crawl restating it is told apart from news.
-        // Identical re-sightings of a standing declaration (`ListingDeclared`, `AgreementTerms`,
-        // `Determination`, `LifecycleSignal`) — and repeated `LifecycleSignal` status frames whose
-        // `(kind, detail)` did not change (e.g. PMUS `MARKET_STATE_OPEN -> MARKET_STATE_OPEN` with
-        // a newer `transactTime`) — leave custody bindings intact so routine market refreshes never
-        // spuriously invalidate live grants with `custody_evidence_changed`.
-        let unchanged_declaration = match event.declares() {
-            Some((entity, digest)) => self.declared.insert(entity, digest) == Some(digest),
-            None => false,
+        // For live `ListingDeclared` / `AgreementTerms`, partial-subset or reordered restatements
+        // that leave every standing param, constituting source, and leg unchanged neither overwrite
+        // `declared` / `semantic_declared` nor invalidate custody bindings.
+        let is_standing_terms =
+            matches!(event, Event::ListingDeclared { .. } | Event::AgreementTerms { .. });
+        let retired_restatement = self.restates_retired(event);
+        let unchanged_declaration = if is_standing_terms && !retired_restatement {
+            self.is_unchanged_declaration(cut, event)
+        } else {
+            match event.declares() {
+                Some((entity, digest)) => self.declared.insert(entity, digest) == Some(digest),
+                None => false,
+            }
         };
         let unchanged_lifecycle = match event {
             Event::LifecycleSignal {
@@ -3078,11 +3095,37 @@ impl View {
                             if !stated_legs.is_empty() {
                                 existing.legs = stated_legs;
                             }
+                            if let Some((entity, digest)) = event.declares() {
+                                self.declared.insert(entity, digest);
+                            }
+                            let merged_source =
+                                Source::of(self.names.scoped(existing.constituting_source));
+                            let merged_params: Vec<Param> = existing
+                                .params
+                                .iter()
+                                .map(|p| self.names.param(p))
+                                .collect();
+                            let merged_legs: Vec<Leg> =
+                                existing.legs.iter().map(|l| self.names.leg(l)).collect();
+                            let sem_digest = crate::event::canonical_listing_digest(
+                                listing,
+                                &merged_source,
+                                &merged_params,
+                                &merged_legs,
+                            );
+                            self.semantic_declared
+                                .insert(crate::event::declaration_key(b'L', listing.id()), sem_digest);
                             self.depth_events.listing(cut, key.clone());
                             push_unique_record(&mut existing.records, rec_mag);
                         }
                     }
                     None => {
+                        if let Some((entity, digest)) = event.declares() {
+                            self.declared.insert(entity, digest);
+                        }
+                        if let Some((entity, sem_digest)) = event.semantic_guard_digest() {
+                            self.semantic_declared.insert(entity, sem_digest);
+                        }
                         self.depth_events.listing(cut, key.clone());
                         let agreement = self.names.name(listing.id());
                         self.listing_codes.insert((agreement.code, agreement.registry));
@@ -3128,6 +3171,15 @@ impl View {
                     stored::upsert(&mut entry.params, stated);
                 }
                 if changed || first {
+                    if let Some((entity, digest)) = event.declares() {
+                        self.declared.insert(entity, digest);
+                    }
+                    let merged_params: Vec<Param> =
+                        entry.params.iter().map(|p| self.names.param(p)).collect();
+                    let sem_digest =
+                        crate::event::canonical_agreement_digest(agreement, &merged_params);
+                    self.semantic_declared
+                        .insert(crate::event::declaration_key(b'A', agreement.id()), sem_digest);
                     push_unique_record(&mut entry.records, rec_mag);
                     self.depth_events.agreement(cut, key);
                 }
@@ -4936,6 +4988,7 @@ impl View {
         }
         vec![
             ("declared", size(&self.declared)),
+            ("semantic_declared", size(&self.semantic_declared)),
             ("decision_receipt", size(&self.decision_receipt)),
             ("last_stamp", size(&self.last_stamp)),
             ("names", size(&self.names)),
@@ -13095,6 +13148,141 @@ mod tests {
             "lifecycle state change must invalidate custody binding immediately"
         );
     }
+
+    #[test]
+    fn semantic_guard_digest_ignores_subset_and_reordered_restatements_but_refuses_rule_edits() {
+        use crate::encoding::Encoded as _;
+        use exact::schema::{Param, ParamValue};
+        use exact::text::Text;
+        let listing = Agreement::of(Scoped::of(b"kalshi market", b"MK-SEM-1"));
+        let source = Source::of(Scoped::of(b"kalshi source", b"kalshi_rulebook"));
+        let param = |k: &[u8], v: &[u8]| Param {
+            quantity: Quantity::of(Scoped::of(b"parameter", k)),
+            value: ParamValue::Inline {
+                source: source.clone(),
+                text: Text::from_bytes(v),
+            },
+        };
+        let full = Event::ListingDeclared {
+            listing: listing.clone(),
+            constituting_source: source.clone(),
+            params: vec![
+                param(b"rules_primary", b"yes if x >= 100"),
+                param(b"title", b"Market 100"),
+            ],
+            legs: Vec::new(),
+        };
+        let subset = Event::ListingDeclared {
+            listing: listing.clone(),
+            constituting_source: source.clone(),
+            params: vec![param(b"title", b"Market 100")],
+            legs: Vec::new(),
+        };
+        let reordered = Event::ListingDeclared {
+            listing: listing.clone(),
+            constituting_source: source.clone(),
+            params: vec![
+                param(b"title", b"Market 100"),
+                param(b"rules_primary", b"yes if x >= 100"),
+            ],
+            legs: Vec::new(),
+        };
+        let mutated = Event::ListingDeclared {
+            listing: listing.clone(),
+            constituting_source: source.clone(),
+            params: vec![param(b"rules_primary", b"yes if x >= 105")],
+            legs: Vec::new(),
+        };
+        let (decl_key, full_sem) = full.semantic_guard_digest().expect("full semantic digest");
+        assert_eq!(
+            reordered.semantic_guard_digest().expect("reordered digest").1,
+            full_sem,
+            "param reordering must yield identical semantic_guard_digest"
+        );
+
+        let stamp = |cut: u64| Stamp { wall_ns: cut * 1000, monotonic_ns: cut * 1000 };
+        let mut applied_all = View::default();
+        let mut elided = View::default();
+        applied_all.apply_ledger(1, stamp(1), &full);
+        elided.apply_ledger(1, stamp(1), &full);
+        // Settle the one-shot initial `compact_names` threshold sweep on a fresh View.
+        let settle_clock = Event::ClockReading {
+            authority: exact::name::Party::of(Scoped::of(b"clock", b"ntp")),
+            server_utc: crate::terms::utc_from_wall_ns(2_000),
+            offset_ns: Some(0),
+            uncertainty_ns: Some(100),
+        };
+        applied_all.apply_ledger(2, stamp(2), &settle_clock);
+        elided.apply_ledger(2, stamp(2), &settle_clock);
+        assert_eq!(applied_all.semantic_declared(&decl_key), Some(&full_sem));
+
+        // Partial subset and reordered restatements are both detected as unchanged declarations,
+        // leave `semantic_declared` intact, and preserve bit-exact `View::encode()` parity.
+        assert!(applied_all.is_unchanged_declaration(3, &subset));
+        assert!(applied_all.is_unchanged_declaration(4, &reordered));
+        applied_all.apply_ledger(3, stamp(3), &subset);
+        applied_all.apply_ledger(4, stamp(4), &reordered);
+        elided.advance_clock(4, stamp(4));
+        assert_eq!(applied_all.semantic_declared(&decl_key), Some(&full_sem));
+        let guard = crate::SemanticGuard {
+            declarations: vec![(decl_key.clone(), full_sem)],
+            open_listings: vec![scoped_key(listing.id())],
+            sources: Vec::new(),
+            valid_until_ns: Some(100_000),
+            sem_gens: Vec::new(),
+        };
+        assert_eq!(applied_all.check_semantic_guard(&guard, 5_000), Ok(()));
+        let (mut b1, mut b2) = (Vec::new(), Vec::new());
+        applied_all.encode(&mut b1);
+        elided.encode(&mut b2);
+        assert_eq!(b1, b2, "eliding subset/reordered restatements must match apply_ledger byte-for-byte");
+
+        // Adversarial: real governing rule edit MUST fail `is_unchanged_declaration` and fail
+        // `check_semantic_guard` closed with `semantic_guard_declaration_changed`.
+        assert!(!applied_all.is_unchanged_declaration(5, &mutated));
+        applied_all.apply_ledger(5, stamp(5), &mutated);
+        assert_eq!(
+            applied_all.check_semantic_guard(&guard, 5_000),
+            Err("semantic_guard_declaration_changed")
+        );
+
+        // Disjoint partial AgreementTerms (`rest/incentives` instrument_state + `ws/markets`
+        // quote_currency) must converge to the exact same merged `semantic_declared` digest
+        // regardless of arrival order, and subsequent partial ticks must leave it invariant.
+        let ag_a = Event::AgreementTerms {
+            agreement: listing.clone(),
+            params: vec![param(b"instrument_state", b"OPEN")],
+        };
+        let ag_b = Event::AgreementTerms {
+            agreement: listing.clone(),
+            params: vec![param(b"quote_currency", b"USD")],
+        };
+        let ag_both = Event::AgreementTerms {
+            agreement: listing.clone(),
+            params: vec![
+                param(b"instrument_state", b"OPEN"),
+                param(b"quote_currency", b"USD"),
+            ],
+        };
+        let (ag_key, expected_merged) = ag_both.semantic_guard_digest().expect("merged digest");
+        let mut order_ab = View::default();
+        order_ab.apply_ledger(1, stamp(1), &ag_a);
+        order_ab.apply_ledger(2, stamp(2), &ag_b);
+        order_ab.apply_ledger(3, stamp(3), &ag_b); // repeated ws/markets tick
+        let mut order_ba = View::default();
+        order_ba.apply_ledger(1, stamp(1), &ag_b);
+        order_ba.apply_ledger(2, stamp(2), &ag_a);
+        order_ba.apply_ledger(3, stamp(3), &ag_a); // repeated rest/incentives poll
+        assert_eq!(order_ab.semantic_declared(&ag_key), Some(&expected_merged));
+        assert_eq!(order_ba.semantic_declared(&ag_key), Some(&expected_merged));
+
+        // StandingDeclaration mirrors View's exact merged digest bit-for-bit.
+        let (sd_key, mut sd) = crate::StandingDeclaration::from_event(&ag_a).expect("sd");
+        assert_eq!(sd_key, ag_key);
+        assert!(sd.merge_event(&ag_b));
+        assert!(!sd.merge_event(&ag_b));
+        assert_eq!(sd.digest(), expected_merged);
+    }
 }
 
 // ---- The byte form of this module's state (`view::encoding`), which the fold's snapshot is
@@ -13129,5 +13317,5 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived cash_readers, term_changes, funding_index, depth_events, deliveries, bindings, adoption, reservation_index, reserve_notices, rfq_deadlines, structural_terms_cache });
+crate::encoding::record!(View { cut, session_start, declared, semantic_declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived cash_readers, term_changes, funding_index, depth_events, deliveries, bindings, adoption, reservation_index, reserve_notices, rfq_deadlines, structural_terms_cache });
 crate::encoding::record!(OpenSet { members, completed, closed });

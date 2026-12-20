@@ -758,6 +758,428 @@ impl Event {
         self.encode(&mut said);
         sha2::Sha256::digest(&said).into()
     }
+
+    /// Canonical order- and duplicate-invariant SHA-256 digest of governing declaration fields for
+    /// [`crate::SemanticGuard`] verification (`ListingDeclared` and `AgreementTerms`). Keeps the
+    /// last value per `(registry, code)` parameter key (matching `View` upsert semantics) and
+    /// sorts canonically by `(registry, code)` so wire param reordering or duplicate keys never
+    /// spuriously breach a live guard while any governing field edit flips the digest fail-closed.
+    pub fn semantic_guard_digest(&self) -> Option<(Vec<u8>, [u8; 32])> {
+        match self {
+            Event::ListingDeclared {
+                listing,
+                constituting_source,
+                params,
+                legs,
+            } => Some((
+                declaration_key(b'L', listing.id()),
+                canonical_listing_digest(listing, constituting_source, params, legs),
+            )),
+            Event::AgreementTerms { agreement, params } => Some((
+                declaration_key(b'A', agreement.id()),
+                canonical_agreement_digest(agreement, params),
+            )),
+            Event::Determination { .. }
+            | Event::LifecycleSignal { .. }
+            | Event::VenueTermDeclared(_)
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
+            | Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. }
+            | Event::RfqSignal { .. }
+            | Event::SettlementFinalized { .. }
+            | Event::StreamTick { .. }
+            | Event::OfficialRelease { .. }
+            | Event::ClockReading { .. }
+            | Event::BalanceAttested { .. }
+            | Event::PositionAttested { .. }
+            | Event::CashPosting { .. }
+            | Event::OrderState { .. }
+            | Event::Fill { .. }
+            | Event::SourceServed { .. }
+            | Event::AccountSourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::Maintenance { .. }
+            | Event::WordStated { .. }
+            | Event::OrderSubmitted { .. }
+            | Event::OrderDispatched { .. }
+            | Event::AccountEvidence { .. }
+            | Event::PositionEvidence { .. }
+            | Event::ForecastIssued { .. } => None,
+        }
+    }
+}
+
+fn hash_canonical_encoded_params<'a>(
+    params: impl IntoIterator<Item = &'a [u8]>,
+    count: usize,
+    hash: &mut sha2::Sha256,
+) {
+    use sha2::Digest as _;
+    hash.update(
+        u64::try_from(count)
+            .expect("param count fits u64")
+            .to_le_bytes(),
+    );
+    for bytes in params {
+        hash.update(
+            u64::try_from(bytes.len())
+                .expect("param bytes fit u64")
+                .to_le_bytes(),
+        );
+        hash.update(bytes);
+    }
+}
+
+fn encode_legs(legs: &[Leg], out: &mut Vec<u8>) {
+    use crate::encoding::Encoded;
+    out.extend_from_slice(
+        &u64::try_from(legs.len())
+            .expect("leg count fits u64")
+            .to_le_bytes(),
+    );
+    for leg in legs {
+        leg.encode(out);
+    }
+}
+
+/// Canonical order- and duplicate-invariant SHA-256 digest of a standing listing's merged
+/// `(listing, constituting_source, params, legs)` state for [`crate::SemanticGuard`].
+pub fn canonical_listing_digest(
+    listing: &Agreement,
+    constituting_source: &Source,
+    params: &[Param],
+    legs: &[Leg],
+) -> [u8; 32] {
+    use crate::encoding::Encoded;
+    use sha2::Digest as _;
+    let mut buf = Vec::new();
+    let mut hash = sha2::Sha256::new();
+    hash.update(b"semarb:semantic-guard-decl:v1");
+    hash.update(*b"L");
+    listing.encode(&mut buf);
+    hash.update(&buf);
+    buf.clear();
+    constituting_source.encode(&mut buf);
+    hash.update(&buf);
+    let mut canonical: std::collections::BTreeMap<(&[u8], &[u8]), Vec<u8>> =
+        std::collections::BTreeMap::new();
+    for p in params {
+        buf.clear();
+        p.encode(&mut buf);
+        canonical.insert(
+            (p.quantity.id().registry(), p.quantity.id().code()),
+            buf.clone(),
+        );
+    }
+    hash_canonical_encoded_params(
+        canonical.values().map(Vec::as_slice),
+        canonical.len(),
+        &mut hash,
+    );
+    buf.clear();
+    encode_legs(legs, &mut buf);
+    hash.update(&buf);
+    hash.finalize().into()
+}
+
+/// Canonical order- and duplicate-invariant SHA-256 digest of a standing agreement's merged
+/// `(agreement, params)` state for [`crate::SemanticGuard`].
+pub fn canonical_agreement_digest(agreement: &Agreement, params: &[Param]) -> [u8; 32] {
+    use crate::encoding::Encoded;
+    use sha2::Digest as _;
+    let mut buf = Vec::new();
+    let mut hash = sha2::Sha256::new();
+    hash.update(b"semarb:semantic-guard-decl:v1");
+    hash.update(*b"A");
+    agreement.encode(&mut buf);
+    hash.update(&buf);
+    let mut canonical: std::collections::BTreeMap<(&[u8], &[u8]), Vec<u8>> =
+        std::collections::BTreeMap::new();
+    for p in params {
+        buf.clear();
+        p.encode(&mut buf);
+        canonical.insert(
+            (p.quantity.id().registry(), p.quantity.id().code()),
+            buf.clone(),
+        );
+    }
+    hash_canonical_encoded_params(
+        canonical.values().map(Vec::as_slice),
+        canonical.len(),
+        &mut hash,
+    );
+    hash.finalize().into()
+}
+
+/// Canonical merged standing declaration state mirroring [`crate::View::apply_ledger`] upsert
+/// semantics for zero-lock live guards (`intake::guards::GuardBook`). Partial-subset restatements
+/// (e.g. `rest/markets` after `rest/events`, or `ws/markets` `quote_currency` after
+/// `rest/incentives`) leave the merged state and digest invariant, while any governing field
+/// addition or mutation flips [`StandingDeclaration::digest`] fail-closed.
+#[derive(Clone)]
+pub enum StandingDeclaration {
+    Listing {
+        listing_bytes: Vec<u8>,
+        constituting_source_bytes: Vec<u8>,
+        params: std::collections::BTreeMap<(Vec<u8>, Vec<u8>), Vec<u8>>,
+        legs_bytes: Vec<u8>,
+    },
+    Agreement {
+        agreement_bytes: Vec<u8>,
+        params: std::collections::BTreeMap<(Vec<u8>, Vec<u8>), Vec<u8>>,
+    },
+}
+
+impl StandingDeclaration {
+    /// Construct from a `ListingDeclared` or `AgreementTerms` event, returning `(decl_key, self)`.
+    pub fn from_event(event: &Event) -> Option<(Vec<u8>, Self)> {
+        use crate::encoding::Encoded;
+        match event {
+            Event::ListingDeclared {
+                listing,
+                constituting_source,
+                params,
+                legs,
+            } => {
+                let mut listing_bytes = Vec::new();
+                listing.encode(&mut listing_bytes);
+                let mut constituting_source_bytes = Vec::new();
+                constituting_source.encode(&mut constituting_source_bytes);
+                let mut legs_bytes = Vec::new();
+                encode_legs(legs, &mut legs_bytes);
+                let mut map = std::collections::BTreeMap::new();
+                let mut buf = Vec::new();
+                for p in params {
+                    buf.clear();
+                    p.encode(&mut buf);
+                    map.insert(
+                        (
+                            p.quantity.id().registry().to_vec(),
+                            p.quantity.id().code().to_vec(),
+                        ),
+                        buf.clone(),
+                    );
+                }
+                Some((
+                    declaration_key(b'L', listing.id()),
+                    Self::Listing {
+                        listing_bytes,
+                        constituting_source_bytes,
+                        params: map,
+                        legs_bytes,
+                    },
+                ))
+            }
+            Event::AgreementTerms { agreement, params } => {
+                let mut agreement_bytes = Vec::new();
+                agreement.encode(&mut agreement_bytes);
+                let mut map = std::collections::BTreeMap::new();
+                let mut buf = Vec::new();
+                for p in params {
+                    buf.clear();
+                    p.encode(&mut buf);
+                    map.insert(
+                        (
+                            p.quantity.id().registry().to_vec(),
+                            p.quantity.id().code().to_vec(),
+                        ),
+                        buf.clone(),
+                    );
+                }
+                Some((
+                    declaration_key(b'A', agreement.id()),
+                    Self::Agreement {
+                        agreement_bytes,
+                        params: map,
+                    },
+                ))
+            }
+            Event::Determination { .. }
+            | Event::LifecycleSignal { .. }
+            | Event::VenueTermDeclared(_)
+            | Event::AccountTerms { .. }
+            | Event::AccountLifecycle { .. }
+            | Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. }
+            | Event::RfqSignal { .. }
+            | Event::SettlementFinalized { .. }
+            | Event::StreamTick { .. }
+            | Event::OfficialRelease { .. }
+            | Event::ClockReading { .. }
+            | Event::BalanceAttested { .. }
+            | Event::PositionAttested { .. }
+            | Event::CashPosting { .. }
+            | Event::OrderState { .. }
+            | Event::Fill { .. }
+            | Event::SourceServed { .. }
+            | Event::AccountSourceServed { .. }
+            | Event::SourceUnavailable { .. }
+            | Event::Maintenance { .. }
+            | Event::WordStated { .. }
+            | Event::OrderSubmitted { .. }
+            | Event::OrderDispatched { .. }
+            | Event::AccountEvidence { .. }
+            | Event::PositionEvidence { .. }
+            | Event::ForecastIssued { .. } => None,
+        }
+    }
+
+    /// Merge `event` into this standing declaration using the exact same upsert semantics as
+    /// [`crate::View::apply_ledger`]. Returns `true` iff standing state actually changed.
+    pub fn merge_event(&mut self, event: &Event) -> bool {
+        use crate::encoding::Encoded;
+        let mut buf = Vec::new();
+        match (self, event) {
+            (
+                Self::Listing {
+                    constituting_source_bytes,
+                    params: existing_params,
+                    legs_bytes,
+                    ..
+                },
+                Event::ListingDeclared {
+                    constituting_source,
+                    params,
+                    legs,
+                    ..
+                },
+            ) => {
+                let mut changed = false;
+                buf.clear();
+                constituting_source.encode(&mut buf);
+                if *constituting_source_bytes != buf {
+                    constituting_source_bytes.clear();
+                    constituting_source_bytes.extend_from_slice(&buf);
+                    changed = true;
+                }
+                if !legs.is_empty() {
+                    buf.clear();
+                    encode_legs(legs, &mut buf);
+                    if *legs_bytes != buf {
+                        legs_bytes.clear();
+                        legs_bytes.extend_from_slice(&buf);
+                        changed = true;
+                    }
+                }
+                for p in params {
+                    let key = (
+                        p.quantity.id().registry().to_vec(),
+                        p.quantity.id().code().to_vec(),
+                    );
+                    buf.clear();
+                    p.encode(&mut buf);
+                    if existing_params.get(&key).map(Vec::as_slice) != Some(buf.as_slice()) {
+                        existing_params.insert(key, buf.clone());
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            (
+                Self::Agreement {
+                    params: existing_params,
+                    ..
+                },
+                Event::AgreementTerms { params, .. },
+            ) => {
+                let mut incoming = std::collections::BTreeMap::new();
+                for p in params {
+                    let key = (
+                        p.quantity.id().registry().to_vec(),
+                        p.quantity.id().code().to_vec(),
+                    );
+                    buf.clear();
+                    p.encode(&mut buf);
+                    incoming.insert(key, buf.clone());
+                }
+                let changed = incoming
+                    .iter()
+                    .any(|(k, v)| existing_params.get(k) != Some(v));
+                if changed {
+                    if params.iter().any(|p| p.quantity.id().code() == b"question") {
+                        existing_params.retain(|(_, k), _| k.as_slice() != b"question_time");
+                    }
+                    existing_params.extend(incoming);
+                }
+                changed
+            }
+            (Self::Listing { .. }, Event::AgreementTerms { .. })
+            | (Self::Agreement { .. }, Event::ListingDeclared { .. })
+            | (
+                Self::Listing { .. } | Self::Agreement { .. },
+                Event::Determination { .. }
+                | Event::LifecycleSignal { .. }
+                | Event::VenueTermDeclared(_)
+                | Event::AccountTerms { .. }
+                | Event::AccountLifecycle { .. }
+                | Event::BookSnapshot { .. }
+                | Event::BookUpdates { .. }
+                | Event::TradePrint { .. }
+                | Event::RfqSignal { .. }
+                | Event::SettlementFinalized { .. }
+                | Event::StreamTick { .. }
+                | Event::OfficialRelease { .. }
+                | Event::ClockReading { .. }
+                | Event::BalanceAttested { .. }
+                | Event::PositionAttested { .. }
+                | Event::CashPosting { .. }
+                | Event::OrderState { .. }
+                | Event::Fill { .. }
+                | Event::SourceServed { .. }
+                | Event::AccountSourceServed { .. }
+                | Event::SourceUnavailable { .. }
+                | Event::Maintenance { .. }
+                | Event::WordStated { .. }
+                | Event::OrderSubmitted { .. }
+                | Event::OrderDispatched { .. }
+                | Event::AccountEvidence { .. }
+                | Event::PositionEvidence { .. }
+                | Event::ForecastIssued { .. },
+            ) => false,
+        }
+    }
+
+    /// Canonical SHA-256 digest matching [`canonical_listing_digest`] /
+    /// [`canonical_agreement_digest`] bit-for-bit.
+    pub fn digest(&self) -> [u8; 32] {
+        use sha2::Digest as _;
+        let mut hash = sha2::Sha256::new();
+        hash.update(b"semarb:semantic-guard-decl:v1");
+        match self {
+            Self::Listing {
+                listing_bytes,
+                constituting_source_bytes,
+                params,
+                legs_bytes,
+            } => {
+                hash.update(*b"L");
+                hash.update(listing_bytes);
+                hash.update(constituting_source_bytes);
+                hash_canonical_encoded_params(
+                    params.values().map(Vec::as_slice),
+                    params.len(),
+                    &mut hash,
+                );
+                hash.update(legs_bytes);
+            }
+            Self::Agreement {
+                agreement_bytes,
+                params,
+            } => {
+                hash.update(*b"A");
+                hash.update(agreement_bytes);
+                hash_canonical_encoded_params(
+                    params.values().map(Vec::as_slice),
+                    params.len(),
+                    &mut hash,
+                );
+            }
+        }
+        hash.finalize().into()
+    }
 }
 
 

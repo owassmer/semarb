@@ -167,6 +167,7 @@ impl View {
             word: catalog.word,
             decision_receipt: custody.decision_receipt,
             declared: catalog.declared,
+            semantic_declared: catalog.semantic_declared,
             names: catalog.names,
             listings: catalog.listings,
             listing_codes: catalog.listing_codes,
