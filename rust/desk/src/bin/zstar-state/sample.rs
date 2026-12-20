@@ -229,6 +229,11 @@ pub(super) struct Sampler {
     /// `ParamValue::Agreement` references, so `AgreementTerms` invalidates only the targeted
     /// agreement and its actual descendants instead of forcing a full-universe recount every 8 s.
     children_of: BTreeMap<Key, BTreeSet<Key>>,
+    /// Coalesced parent agreements whose `AgreementTerms` changed since the last recount flush.
+    dirty_parents: BTreeSet<Key>,
+    /// Last canonical digest seen per parent agreement so identical repeated REST polls skip
+    /// descendant tree walks completely.
+    last_parent_digest: BTreeMap<Key, [u8; 32]>,
     /// Monotonic epoch bumped ONLY on `VenueTermDeclared` (venue-wide fee/spec/denomination rules),
     /// invalidating cached `admit` verdicts in O(1) without rescanning unchanged books every 8 s.
     terms_epoch: u64,
@@ -288,6 +293,8 @@ impl Sampler {
             laid: false,
             books: BTreeMap::new(),
             children_of: BTreeMap::new(),
+            dirty_parents: BTreeSet::new(),
+            last_parent_digest: BTreeMap::new(),
             terms_epoch: 1,
             recount: RECOUNT_NS,
             census: Census::default(),
@@ -339,16 +346,21 @@ impl Sampler {
         }
     }
 
-    fn mark_tree_dirty(&mut self, root: &Key) {
-        for books in self.books.values_mut() {
-            books.mark_dirty(root);
-        }
-        let Some(direct) = self.children_of.get(root) else {
+    fn flush_dirty_parents(&mut self) {
+        let roots = std::mem::take(&mut self.dirty_parents);
+        if roots.is_empty() {
             return;
-        };
+        }
         let mut visited = BTreeSet::new();
-        visited.insert(root.clone());
-        let mut stack: Vec<Key> = direct.iter().cloned().collect();
+        let mut stack = Vec::new();
+        for root in roots {
+            visited.insert(root.clone());
+            if let Some(direct) = self.children_of.get(&root) {
+                for child in direct {
+                    stack.push(child.clone());
+                }
+            }
+        }
         while let Some(node) = stack.pop() {
             if !visited.insert(node.clone()) {
                 continue;
@@ -462,7 +474,24 @@ impl Sampler {
                 Event::AgreementTerms { agreement, params } => {
                     let key = scoped_key(agreement.id());
                     self.record_parents(&key, params);
-                    self.mark_tree_dirty(&key);
+                    for books in self.books.values_mut() {
+                        books.mark_dirty(&key);
+                    }
+                    if self.children_of.contains_key(&key) {
+                        let changed = match event.semantic_guard_digest() {
+                            Some((_, digest)) => {
+                                let same = self.last_parent_digest.get(&key) == Some(&digest);
+                                if !same {
+                                    self.last_parent_digest.insert(key.clone(), digest);
+                                }
+                                !same
+                            }
+                            None => true,
+                        };
+                        if changed {
+                            self.dirty_parents.insert(key);
+                        }
+                    }
                 }
                 Event::VenueTermDeclared(_) => {
                     self.terms_epoch += 1;
@@ -573,6 +602,15 @@ impl Sampler {
             self.recount,
             self.terms_epoch,
         );
+        let any_recount_due = !self.dirty_parents.is_empty()
+            && self.books.values().any(|books| {
+                books
+                    .counted
+                    .is_none_or(|at| due.checked_sub(at).is_none_or(|ago| ago >= recount))
+            });
+        if any_recount_due {
+            self.flush_dirty_parents();
+        }
         let mut out = Vec::new();
         for (origin, books) in &mut self.books {
             // The origin's count, where its last is a count's interval of tape old or it has none.

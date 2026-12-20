@@ -333,6 +333,11 @@ pub(super) struct Memory {
     coded: Vec<Option<usize>>,
     codes: Vec<Code>,
     places: Vec<Option<Place>>,
+    /// Per row, whether a `Basis::State` subject's physical vector moved since the last `settle`
+    /// or `recall` and still needs nearest-centroid reassignment (amortizing `O(centroids * P)`
+    /// across bursts of high-rate book/RFQ events without changing any `recall` output).
+    state_dirty: Vec<bool>,
+    dirty_state_rows: Vec<usize>,
     partitions: Vec<Stratum>,
     /// Rows first tracked, newly coded, or transitioning lifecycle stratum since the last settle.
     pending: Vec<usize>,
@@ -348,6 +353,8 @@ impl Default for Memory {
             coded: Vec::new(),
             codes: Vec::new(),
             places: Vec::new(),
+            state_dirty: Vec::new(),
+            dirty_state_rows: Vec::new(),
             partitions: (0..STRATA).map(|_| Stratum::default()).collect(),
             pending: Vec::new(),
             census: RecallCensus::default(),
@@ -384,6 +391,7 @@ impl Memory {
         self.ended.push(false);
         self.coded.push(None);
         self.places.push(None);
+        self.state_dirty.push(false);
         self.pending.push(row);
         Ok(())
     }
@@ -427,8 +435,9 @@ impl Memory {
         self.ended[row] = ended;
         Ok(())
     }
-    /// `row`'s latest physical state moved from `old` to `new`. Its list's sum follows; a subject
-    /// placed by its state moves to the list nearest its new state.
+    /// `row`'s latest physical state moved from `old` to `new`. Its list's sum follows
+    /// immediately; any `Basis::State` centroid reassignment is deferred and deduplicated until
+    /// `settle` or `recall` so high-rate ticks never scan hundreds of centroids per event.
     pub(super) fn moved(
         &mut self,
         row: usize,
@@ -441,18 +450,43 @@ impl Memory {
         let stratum = place.stratum;
         let part = self.partitions[stratum].part_mut(place.basis);
         let list = part.lists.get_mut(place.list).ok_or("a place in no list")?;
+        let mut changed = false;
         for ((s, n), o) in list.sum.iter_mut().zip(new).zip(old) {
             if *n != *o {
                 *s += f64::from(*n) - f64::from(*o);
+                changed = true;
             }
         }
-        if place.basis == Basis::State {
-            let target = nearest(new, &part.centroids, P)
-                .ok_or("a placed subject in an unbuilt partition")?;
+        if changed && place.basis == Basis::State && !self.state_dirty[row] {
+            self.state_dirty[row] = true;
+            self.dirty_state_rows.push(row);
+        }
+        Ok(())
+    }
+
+    fn flush_dirty_state(&mut self, latest: Latest) -> Result<(), String> {
+        if self.dirty_state_rows.is_empty() {
+            return Ok(());
+        }
+        for row in std::mem::take(&mut self.dirty_state_rows) {
+            self.state_dirty[row] = false;
+            let Some(place) = self.places.get(row).copied().flatten() else {
+                continue;
+            };
+            if place.basis != Basis::State {
+                continue;
+            }
+            let new = latest(row);
+            let target = nearest(
+                new,
+                &self.partitions[place.stratum].part(Basis::State).centroids,
+                P,
+            )
+            .ok_or("a placed subject in an unbuilt partition")?;
             if target != place.list {
                 let content = self.content(row, new);
                 self.remove(row, &content)?;
-                self.insert(row, stratum, Basis::State, target, &content);
+                self.insert(row, place.stratum, Basis::State, target, &content);
             }
         }
         Ok(())
@@ -533,6 +567,7 @@ impl Memory {
     /// Place every row first tracked, newly coded, or moved across lifecycle strata since the last
     /// settle: by its text code where it has one, else by its latest physical state.
     pub(super) fn settle(&mut self, latest: Latest) -> Result<(), String> {
+        self.flush_dirty_state(latest)?;
         let mut arriving: BTreeMap<(usize, Basis), Vec<usize>> = BTreeMap::new();
         for row in std::mem::take(&mut self.pending) {
             if self.places[row].is_some() {
@@ -676,12 +711,16 @@ impl Memory {
         audit: bool,
     ) -> Result<(Vec<usize>, f32), String> {
         let started = std::time::Instant::now();
+        let Some(neighbors) = self.recall.as_ref().map(|r| r.neighbors) else {
+            return Ok((Vec::new(), 0.0));
+        };
+        if neighbors == 0 {
+            return Ok((Vec::new(), 0.0));
+        }
+        self.flush_dirty_state(latest_of)?;
         let Some(recall) = &self.recall else {
             return Ok((Vec::new(), 0.0));
         };
-        if recall.neighbors == 0 {
-            return Ok((Vec::new(), 0.0));
-        }
         let pulled = recall.pull(&recall.query_of(latest, own));
         // Stage one: score every non-empty list by its members' mean score under this query.
         let mut lists: Vec<(Score, usize, Basis, usize)> = Vec::new();
@@ -1201,11 +1240,15 @@ mod tests {
             let old = population.latest[row];
             population.memory.moved(row, &old, &new).expect("move");
             population.latest[row] = new;
+        }
+        assert!(population.sums_hold(), "list sums stay exact before settle");
+        population.settle();
+        for row in 0..400 {
             let place = population.memory.places[row].expect("placed");
             match place.basis {
                 Basis::State => {
                     let centroids = &population.memory.partitions[place.stratum].state.centroids;
-                    assert_eq!(Some(place.list), nearest(&new, centroids, P));
+                    assert_eq!(Some(place.list), nearest(&population.latest[row], centroids, P));
                 }
                 Basis::Text => assert!(population.memory.code(row).is_some()),
             }
