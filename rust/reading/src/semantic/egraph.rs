@@ -453,6 +453,12 @@ pub enum HyperEdgeKind {
         coord: CoordSpan,
         value: Q,
     },
+    /// Factual verbatim word slot attached to a coordinate span (`⊕_ev`, e.g. categorical
+    /// winner/candidate/team name compared byte-for-byte against `stated.text` by `Port::IsSlot`).
+    FactualWord {
+        coord: CoordSpan,
+        word: std::sync::Arc<str>,
+    },
     /// Structural semantic wall (`ValueExpr` predicate holding on admissible worlds),
     /// explicitly tagged with `VenueEnforced` (`Γ`) vs `Inferred` (`K`).
     SemanticWall {
@@ -514,7 +520,7 @@ impl HyperEdge {
                 }
                 authority.validate()?;
             }
-            HyperEdgeKind::FactualObservation { .. } => {
+            HyperEdgeKind::FactualObservation { .. } | HyperEdgeKind::FactualWord { .. } => {
                 if self.stratum != Stratum::FactualRecord
                     && self.stratum != Stratum::QueryHypothesis
                 {
@@ -598,7 +604,8 @@ impl HyperEdge {
     fn touched_coords(&self) -> Vec<&CoordSpan> {
         match &self.kind {
             HyperEdgeKind::CoordinateUnify { left, right, .. } => vec![left, right],
-            HyperEdgeKind::FactualObservation { coord, .. } => vec![coord],
+            HyperEdgeKind::FactualObservation { coord, .. }
+            | HyperEdgeKind::FactualWord { coord, .. } => vec![coord],
             HyperEdgeKind::SemanticWall { coords, .. }
             | HyperEdgeKind::NormativeBranch { coords, .. }
             | HyperEdgeKind::NormativeReading { coords, .. } => coords.iter().collect(),
@@ -611,9 +618,9 @@ impl HyperEdge {
     /// is about claims, not coordinates.
     fn reads_classes(&self) -> bool {
         match &self.kind {
-            HyperEdgeKind::FactualObservation { .. } | HyperEdgeKind::ResolutionFactor { .. } => {
-                false
-            }
+            HyperEdgeKind::FactualObservation { .. }
+            | HyperEdgeKind::FactualWord { .. }
+            | HyperEdgeKind::ResolutionFactor { .. } => false,
             HyperEdgeKind::CoordinateUnify { .. }
             | HyperEdgeKind::SemanticWall { .. }
             | HyperEdgeKind::NormativeBranch { .. }
@@ -1248,6 +1255,21 @@ fn bind<'a>(program: &'a Graph, member: &Member<'_>) -> Bound<'a> {
     }
 }
 
+fn eval_program_outcome(
+    program: &Graph,
+    facts: &Bindings,
+) -> Result<Result<NormativeOutcome, Unlowered>, String> {
+    let paid = program.evaluate(facts)?;
+    let mut amounts = paid.values();
+    Ok(match (amounts.next(), amounts.next()) {
+        (None, None) => Ok(NormativeOutcome::Cash(Q::zero())),
+        (Some(a), None) => Ok(NormativeOutcome::Cash(a.clone())),
+        (Some(_) | None, Some(_)) => Err(Unlowered::NotPiecewise(
+            "a program that pays in more than one asset".into(),
+        )),
+    })
+}
+
 /// What a member's program pays one contract at the observation `x`.
 fn pay(bound: &Bound<'_>, x: &Q) -> Result<Result<NormativeOutcome, Unlowered>, String> {
     let named = match &bound.facts {
@@ -1263,15 +1285,186 @@ fn pay(bound: &Bound<'_>, x: &Q) -> Result<Result<NormativeOutcome, Unlowered>, 
         };
         facts.insert(name.clone(), value);
     }
-    let paid = bound.program.evaluate(&facts)?;
-    let mut amounts = paid.values();
-    Ok(match (amounts.next(), amounts.next()) {
-        (None, None) => Ok(NormativeOutcome::Cash(Q::zero())),
-        (Some(a), None) => Ok(NormativeOutcome::Cash(a.clone())),
-        (Some(_) | None, Some(_)) => Err(Unlowered::NotPiecewise(
-            "a program that pays in more than one asset".into(),
-        )),
-    })
+    eval_program_outcome(bound.program, &facts)
+}
+
+// classified(measured_machine): bound flat Cartesian row explosion across independent uncollapsed constructions so CredalEGraph::lower cannot OOM
+const MAX_CARTESIAN_ROWS: usize = 65_536;
+
+/// Exact categorical lowering for observations whose claims read byte-exact word equality
+/// (`Port::IsSlot(k)`, i.e. `stated.text == word_k`).
+///
+/// Over a single realized string `stated.text`, at most one distinct byte string `w ∈ W` can
+/// match `stated.text == w` simultaneously (exact mathematical tautology with zero entity-aliasing
+/// assumptions). Including the sentinel `None` world (`stated.text ∉ W`) strictly preserves
+/// positive-MECE non-exhaustiveness so mutually exclusive baskets never falsely assume exhaustion.
+fn factor_over_words(
+    claims: &[LoweredClaim],
+    claim_words: &[BTreeMap<usize, std::sync::Arc<str>>],
+    members: &[usize],
+) -> Result<Result<Allowed, Unlowered>, String> {
+    let (groups, positions, _) = build_factor_groups(claims, members)?;
+    // Map each `(g, m)` back to its claim index to look up written slot words.
+    let mut member_claim: Vec<Vec<usize>> = groups
+        .iter()
+        .map(|g| vec![0usize; g.members.len()])
+        .collect();
+    for (&claim_idx, &(g, m)) in members.iter().zip(&positions) {
+        member_claim[g][m] = claim_idx;
+    }
+
+    // Collect every distinct word read by any `Port::IsSlot(k)` across all members and verify
+    // every port referenced by any program is either `IsSlot(k)` (with a written word) or numeric
+    // `Slot(k)` (with a written number).
+    let mut universe: BTreeSet<&str> = BTreeSet::new();
+    let mut member_ports: Vec<Vec<Vec<(String, Port)>>> = Vec::with_capacity(groups.len());
+    for (g_idx, group) in groups.iter().enumerate() {
+        let mut g_ports: Vec<Vec<(String, Port)>> = Vec::with_capacity(group.members.len());
+        for (m_idx, member) in group.members.iter().enumerate() {
+            let table = ports(member.slots);
+            let words = &claim_words[member_claim[g_idx][m_idx]];
+            let written_nums = written_slots(member.fixed, member.slots);
+            let mut used: BTreeMap<String, Port> = BTreeMap::new();
+            for prog in &group.programs {
+                for name in prog.ports() {
+                    match table.get(name) {
+                        Some(&Port::IsSlot(k)) => {
+                            let Some(word) = words.get(&k) else {
+                                return Ok(Err(Unlowered::UnwrittenSlot(port_name(Port::IsSlot(k)))));
+                            };
+                            universe.insert(word.as_ref());
+                            used.insert(name.to_owned(), Port::IsSlot(k));
+                        }
+                        Some(&Port::Slot(k)) => {
+                            if written_nums.get(k).and_then(|v| v.as_ref()).is_none() {
+                                return Ok(Err(Unlowered::UnwrittenSlot(port_name(Port::Slot(k)))));
+                            }
+                            used.insert(name.to_owned(), Port::Slot(k));
+                        }
+                        Some(Port::Stated | Port::LessSlot(_)) => {
+                            return Ok(Err(Unlowered::WordObservation));
+                        }
+                        None => return Ok(Err(Unlowered::ForeignInput(name.to_owned()))),
+                    }
+                }
+            }
+            g_ports.push(used.into_iter().collect());
+        }
+        member_ports.push(g_ports);
+    }
+
+    let mut worlds: Vec<Option<&str>> = Vec::with_capacity(universe.len() + 1);
+    for w in universe {
+        worlds.push(Some(w));
+    }
+    // Always include the sentinel "other string not in W" world so non-exhaustive categorical
+    // markets never fabricate exhaustiveness (`ACCEPTANCE.md` Meta-Law #4).
+    worlds.push(None);
+
+    let mut outcomes: Vec<NormativeOutcome> = Vec::new();
+    fn place_word(outcomes: &mut Vec<NormativeOutcome>, o: NormativeOutcome) -> usize {
+        match outcomes.iter().position(|held| *held == o) {
+            Some(i) => i,
+            None => {
+                outcomes.push(o);
+                outcomes.len() - 1
+            }
+        }
+    }
+    let width: usize = groups.iter().map(|g| g.members.len()).sum();
+    let mut found: BTreeSet<Vec<usize>> = BTreeSet::new();
+    let mut rows: Vec<GroupRow> = Vec::new();
+    let mut row: Vec<usize> = Vec::with_capacity(width);
+
+    for world in worlds {
+        row.clear();
+        let mut choices: Vec<(std::ops::Range<usize>, Vec<Vec<usize>>, usize)> = Vec::new();
+        for (g_idx, group) in groups.iter().enumerate() {
+            let start = row.len();
+            let mut options: Vec<Vec<usize>> = Vec::new();
+            let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
+            for prog in &group.programs {
+                for (m_idx, member) in group.members.iter().enumerate() {
+                    let words = &claim_words[member_claim[g_idx][m_idx]];
+                    let written_nums = written_slots(member.fixed, member.slots);
+                    let mut facts = Bindings::new();
+                    for (name, port) in &member_ports[g_idx][m_idx] {
+                        let val = match *port {
+                            Port::IsSlot(k) => {
+                                let matches = match (world, words.get(&k)) {
+                                    (Some(w), Some(slot_w)) => w == slot_w.as_ref(),
+                                    _ => false,
+                                };
+                                if matches { Q::one() } else { Q::zero() }
+                            }
+                            Port::Slot(k) => written_nums[k]
+                                .clone()
+                                .ok_or("verified numeric slot missing")?,
+                            Port::Stated | Port::LessSlot(_) => {
+                                return Ok(Err(Unlowered::WordObservation));
+                            }
+                        };
+                        facts.insert(name.clone(), val);
+                    }
+                    let outcome = match eval_program_outcome(prog, &facts)? {
+                        Ok(o) => place_word(&mut outcomes, o),
+                        Err(why) => return Ok(Err(why)),
+                    };
+                    row.push(outcome);
+                }
+                if group.programs.len() > 1 {
+                    let paid = row.split_off(start);
+                    if seen.insert(paid.clone()) {
+                        options.push(paid);
+                    }
+                }
+            }
+            if group.programs.len() != 1 {
+                let Some(first) = options.first() else {
+                    continue;
+                };
+                row.extend_from_slice(first);
+                if options.len() > 1 {
+                    choices.push((start..row.len(), options, 0));
+                }
+            }
+        }
+        'product: loop {
+            if !found.contains(&row) {
+                if found.len() >= MAX_CARTESIAN_ROWS {
+                    return Ok(Err(Unlowered::NotPiecewise(
+                        "cartesian product of uncollapsed constructions".into(),
+                    )));
+                }
+                found.insert(row.clone());
+                let mut offset = 0;
+                let mut realized = Vec::with_capacity(groups.len());
+                for group in &groups {
+                    let end = offset + group.members.len();
+                    realized.push(row[offset..end].iter().map(|&i| outcomes[i].clone()).collect());
+                    offset = end;
+                }
+                rows.push(realized);
+            }
+            for (span, options, index) in choices.iter_mut().rev() {
+                *index += 1;
+                if *index == options.len() {
+                    *index = 0;
+                }
+                row[span.clone()].copy_from_slice(&options[*index]);
+                if *index != 0 {
+                    continue 'product;
+                }
+            }
+            break;
+        }
+    }
+
+    Ok(Ok(Allowed::Rows(
+        rows.into_iter()
+            .map(|r| positions.iter().map(|&(g, m)| r[g][m].clone()).collect())
+            .collect(),
+    )))
 }
 
 /// A row of a factor before it is put in its claims' order: for each group, its members' payouts.
@@ -1617,12 +1810,12 @@ fn joint_rows_on(
             deduped.push(unique_programs);
         }
 
-        let mut push_step_world = |eval_member: &mut dyn FnMut(usize, usize, usize, &StepFunc) -> usize| {
+        let mut push_step_world = |eval_member: &mut dyn FnMut(usize, usize, usize, &StepFunc) -> usize| -> Option<Unlowered> {
             row.clear();
             let mut choices = Vec::new();
             for (g, programs) in deduped.iter().enumerate() {
                 if programs.is_empty() {
-                    return;
+                    return None;
                 }
                 let start = row.len();
                 if programs.len() == 1 {
@@ -1642,7 +1835,7 @@ fn joint_rows_on(
                         options.push(paid);
                     }
                 }
-                let Some(first) = options.first() else { return };
+                let first = options.first()?;
                 row.extend_from_slice(first);
                 if options.len() > 1 {
                     choices.push((start..row.len(), options, 0));
@@ -1650,6 +1843,11 @@ fn joint_rows_on(
             }
             'product: loop {
                 if !found.contains(&row) {
+                    if found.len() >= MAX_CARTESIAN_ROWS {
+                        return Some(Unlowered::NotPiecewise(
+                            "cartesian product of uncollapsed constructions".into(),
+                        ));
+                    }
                     found.insert(row.clone());
                     let mut offset = 0;
                     let mut realized = Vec::with_capacity(groups.len());
@@ -1672,6 +1870,7 @@ fn joint_rows_on(
                 }
                 break;
             }
+            None
         };
 
         let extra_wall_knots = wall_unary_knots(unary_walls);
@@ -1698,7 +1897,11 @@ fn joint_rows_on(
                     if !wall_allows(x) {
                         continue;
                     }
-                    push_step_world(&mut |g, p, m, func| func.eval_monotone(x, &mut cursors[g][p][m]));
+                    if let Some(why) = push_step_world(&mut |g, p, m, func| {
+                        func.eval_monotone(x, &mut cursors[g][p][m])
+                    }) {
+                        return Ok(Err(why));
+                    }
                 }
             }
             Some(per_group) => {
@@ -1763,7 +1966,7 @@ fn joint_rows_on(
                     }
                     let masks = 1usize << ties.len();
                     for mask in 0..masks {
-                        push_step_world(&mut |g, _p, m, func| {
+                        if let Some(why) = push_step_world(&mut |g, _p, m, func| {
                             let val = match &applied[g][m] {
                                 (low, None) => low,
                                 (low, Some((bit, high))) => {
@@ -1771,7 +1974,9 @@ fn joint_rows_on(
                                 }
                             };
                             func.eval_at(val)
-                        });
+                        }) {
+                            return Ok(Err(why));
+                        }
                     }
                 }
             }
@@ -1861,6 +2066,11 @@ fn joint_rows_on(
         // A deterministic ladder writes each payout once per world.
         'product: loop {
             if !found.contains(&row) {
+                if found.len() >= MAX_CARTESIAN_ROWS {
+                    return Ok(Some(Unlowered::NotPiecewise(
+                        "cartesian product of uncollapsed constructions".into(),
+                    )));
+                }
                 found.insert(row.clone());
                 let mut offset = 0;
                 let mut realized = Vec::with_capacity(groups.len());
@@ -2086,6 +2296,7 @@ struct CertifiedRows {
 struct RowInput {
     revision: u64,
     fixed: Bindings,
+    words: BTreeMap<usize, std::sync::Arc<str>>,
     slots: usize,
     construction: Option<String>,
     programs: Vec<Program>,
@@ -2099,11 +2310,18 @@ fn row_programs(claim: &LoweredClaim) -> &[Program] {
 }
 
 impl RowInput {
-    fn matches(&self, claim: &LoweredClaim, revision: u64) -> bool {
-        self.fixed == claim.fixed && (self.revision == revision || (
-            self.slots == claim.slots && self.construction == claim.construction
-                && self.programs == row_programs(claim)
-        ))
+    fn matches(
+        &self,
+        claim: &LoweredClaim,
+        words: &BTreeMap<usize, std::sync::Arc<str>>,
+        revision: u64,
+    ) -> bool {
+        self.fixed == claim.fixed
+            && self.words == *words
+            && (self.revision == revision
+                || (self.slots == claim.slots
+                    && self.construction == claim.construction
+                    && self.programs == row_programs(claim)))
     }
 }
 
@@ -2296,6 +2514,11 @@ fn hash_edge(h: &mut Sha256, edge: &HyperEdge) -> Result<(), String> {
             update_span_hash(h, coord);
             hash_q(h, value);
         }
+        HyperEdgeKind::FactualWord { coord, word } => {
+            h.update(b"s");
+            update_span_hash(h, coord);
+            hash_str(h, word);
+        }
         HyperEdgeKind::SemanticWall {
             coords,
             predicate,
@@ -2427,6 +2650,7 @@ fn certified_authority(edge: &HyperEdge) -> bool {
         HyperEdgeKind::CoordinateUnify { authority, .. }
         | HyperEdgeKind::SemanticWall { authority, .. } => authority.certified(),
         HyperEdgeKind::FactualObservation { .. }
+        | HyperEdgeKind::FactualWord { .. }
         | HyperEdgeKind::NormativeBranch { .. }
         | HyperEdgeKind::NormativeReading { .. }
         | HyperEdgeKind::ResolutionFactor { .. } => false,
@@ -2567,6 +2791,7 @@ impl CredalEGraph {
             HyperEdgeKind::CoordinateUnify { authority, .. }
             | HyperEdgeKind::SemanticWall { authority, .. } => authority.certified(),
             HyperEdgeKind::FactualObservation { .. }
+            | HyperEdgeKind::FactualWord { .. }
             | HyperEdgeKind::NormativeBranch { .. }
             | HyperEdgeKind::NormativeReading { .. }
             | HyperEdgeKind::ResolutionFactor { .. } => false,
@@ -2874,6 +3099,7 @@ impl CredalEGraph {
             }
             HyperEdgeKind::CoordinateUnify { .. }
             | HyperEdgeKind::FactualObservation { .. }
+            | HyperEdgeKind::FactualWord { .. }
             | HyperEdgeKind::SemanticWall { .. }
             | HyperEdgeKind::NormativeBranch { .. }
             | HyperEdgeKind::ResolutionFactor { .. } => Vec::new(),
@@ -3083,6 +3309,7 @@ impl CredalEGraph {
         };
         // What the factual record says each span writes, and how each class was formed.
         let mut written: BTreeMap<&CoordSpan, &Q> = BTreeMap::new();
+        let mut written_words: BTreeMap<&CoordSpan, std::sync::Arc<str>> = BTreeMap::new();
         let mut formed: BTreeMap<CoordSpan, Vec<WallAuthority>> = BTreeMap::new();
         let mut inferred: Vec<(CoordSpan, CoordSpan, WallAuthority)> = Vec::new();
         for (_, edges) in &stated {
@@ -3095,6 +3322,20 @@ impl CredalEGraph {
                         if written.insert(coord, value).is_some_and(|prev| prev != value) {
                             return Err(format!(
                                 "the record states two values for one span of `{}`",
+                                coord.layer
+                            ));
+                        }
+                    }
+                    HyperEdgeKind::FactualWord { coord, word } => {
+                        if edge.stratum != Stratum::FactualRecord {
+                            continue;
+                        }
+                        if written_words
+                            .insert(coord, std::sync::Arc::clone(word))
+                            .is_some_and(|prev| prev != *word)
+                        {
+                            return Err(format!(
+                                "the record states two words for one span of `{}`",
                                 coord.layer
                             ));
                         }
@@ -3144,6 +3385,7 @@ impl CredalEGraph {
             normative_programs: Vec::new(),
             unlowered: Vec::new(),
         };
+        let mut claim_words: Vec<BTreeMap<usize, std::sync::Arc<str>>> = Vec::new();
         for (clause, edges) in &stated {
             let clause = *clause;
             for edge in edges.iter() {
@@ -3178,9 +3420,13 @@ impl CredalEGraph {
                         alternatives,
                     } => {
                         let mut own = fixed.clone();
+                        let mut own_words: BTreeMap<usize, std::sync::Arc<str>> = BTreeMap::new();
                         for (k, span) in coords.iter().skip(1).enumerate() {
                             if let Some(v) = written.get(span) {
                                 own.insert(port_name(Port::Slot(k)), (*v).clone());
+                            }
+                            if let Some(w) = written_words.get(span) {
+                                own_words.insert(k, std::sync::Arc::clone(w));
                             }
                         }
                         let reading = match collapse_if_lossless(alternatives, domain, &own)? {
@@ -3196,6 +3442,7 @@ impl CredalEGraph {
                             },
                         };
                         let observation = coords.first().ok_or("a reading with no observation")?;
+                        claim_words.push(own_words);
                         out.claims.push(LoweredClaim {
                             claim: claim.clone(),
                             clause: clause.clone(),
@@ -3229,7 +3476,9 @@ impl CredalEGraph {
                             out.credal_factors.push(factor);
                         }
                     }
-                    HyperEdgeKind::CoordinateUnify { .. } | HyperEdgeKind::FactualObservation { .. } => {}
+                    HyperEdgeKind::CoordinateUnify { .. }
+                    | HyperEdgeKind::FactualObservation { .. }
+                    | HyperEdgeKind::FactualWord { .. } => {}
                 }
             }
         }
@@ -3310,7 +3559,7 @@ impl CredalEGraph {
                            unary_walls: &[ValueExpr]|
          -> Result<Result<Allowed, Unlowered>, String> {
             if !keep {
-                return factor_over_with_walls(claims, members, unary_walls);
+                return factor_over_with_walls_and_words(claims, &claim_words, members, unary_walls);
             }
             work.visited += 1;
             let mut key = RowsKey::with_capacity(members.len());
@@ -3329,7 +3578,7 @@ impl CredalEGraph {
                     && found.unary_walls == unary_walls
                     && found.inputs.iter().zip(members).all(|(input, &i)| {
                         let c = &claims[i];
-                        input.matches(c, self.revisions[&c.clause])
+                        input.matches(c, &claim_words[i], self.revisions[&c.clause])
                     })
                 {
                     work.reused += 1;
@@ -3339,15 +3588,19 @@ impl CredalEGraph {
                 }
                 work.invalidated += 1;
             }
-            let result = factor_over_with_walls(claims, members, unary_walls)?;
+            let result =
+                factor_over_with_walls_and_words(claims, &claim_words, members, unary_walls)?;
             work.recomputed += 1;
             work.unchanged += usize::from(cached.is_some_and(|old| old.result == result));
             let inputs = members.iter().map(|&i| {
                 let c = &claims[i];
                 RowInput {
                     revision: self.revisions[&c.clause],
-                    fixed: c.fixed.clone(), slots: c.slots,
-                    construction: c.construction.clone(), programs: row_programs(c).to_vec(),
+                    fixed: c.fixed.clone(),
+                    words: claim_words[i].clone(),
+                    slots: c.slots,
+                    construction: c.construction.clone(),
+                    programs: row_programs(c).to_vec(),
                 }
             }).collect();
             rows.insert(
@@ -3456,7 +3709,43 @@ impl CredalEGraph {
                         credal_factors.push(factor);
                     }
                 }
-                Err(why) => out.unlowered.push((root.clone(), why)),
+                Err(why) => {
+                    let is_overflow = matches!(&why, Unlowered::NotPiecewise(_));
+                    out.unlowered.push((root.clone(), why));
+                    if is_overflow {
+                        // Uncollapsed competing constructions can trigger a flat Cartesian
+                        // explosion without obstructing already-collapsed claims on the same
+                        // observation (`programs.len() == 1`, zero Cartesian branching).
+                        let collapsed: Vec<usize> = members
+                            .iter()
+                            .copied()
+                            .filter(|&i| {
+                                matches!(out.claims[i].reading, LoweredReading::Collapsed { .. })
+                                    && row_programs(&out.claims[i]).len() == 1
+                            })
+                            .collect();
+                        // classified(wire_fact): a joint factor couples at least two claims
+                        if collapsed.len() >= 2 && collapsed.len() < members.len() {
+                            if let Ok(allowed) = rows_of(&out.claims, &collapsed, cert_preds)? {
+                                let factor = JointFactor {
+                                    declared_by: None,
+                                    claims: collapsed
+                                        .iter()
+                                        .map(|&i| out.claims[i].claim.clone())
+                                        .collect(),
+                                    observation: Some(root.clone()),
+                                    allowed,
+                                    authorities: bases(&collapsed, formed_by.clone()),
+                                };
+                                if factor.authorities.iter().all(WallAuthority::certified) {
+                                    certified_factors.push(factor);
+                                } else {
+                                    credal_factors.push(factor);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if sub {
                 match rows_of(&out.claims, &certain, cert_preds)? {
@@ -3769,6 +4058,36 @@ fn build_factor_groups<'a>(
         grouped
     });
     Ok((groups, positions, per_group))
+}
+
+/// The rows the claims at `members` admit under optional unary `SemanticWall` predicates,
+/// routing pure categorical byte-word observations (`Port::IsSlot`) to exact finite-world
+/// categorical lowering and numeric observations to piecewise-affine cell sweeping.
+fn factor_over_with_walls_and_words(
+    claims: &[LoweredClaim],
+    claim_words: &[BTreeMap<usize, std::sync::Arc<str>>],
+    members: &[usize],
+    unary_walls: &[ValueExpr],
+) -> Result<Result<Allowed, Unlowered>, String> {
+    let mut any_word_port = false;
+    let mut any_numeric_obs_port = false;
+    for &i in members {
+        let c = claims.get(i).ok_or("a claim index past the claims")?;
+        let table = ports(c.slots);
+        for prog in row_programs(c) {
+            for name in prog.graph().ports() {
+                match table.get(name) {
+                    Some(Port::IsSlot(_)) => any_word_port = true,
+                    Some(Port::Stated | Port::LessSlot(_)) => any_numeric_obs_port = true,
+                    Some(Port::Slot(_)) | None => {}
+                }
+            }
+        }
+    }
+    if any_word_port && !any_numeric_obs_port && unary_walls.is_empty() {
+        return factor_over_words(claims, claim_words, members);
+    }
+    factor_over_with_walls(claims, members, unary_walls)
 }
 
 /// The rows the claims at `members` admit under optional unary `SemanticWall` predicates, or why
@@ -5307,6 +5626,136 @@ mod tests {
                     && f.authorities.iter().any(|a| matches!(a, WallAuthority::Inferred { pairs: 50, .. }))
             }),
             "inferred binary wall must enter K with calibrated authority"
+        );
+    }
+
+    #[test]
+    fn word_observation_lowers_categorical_mutual_exclusivity_and_preserves_non_exhaustiveness() {
+        let cash = |n: u64| NormativeOutcome::Cash(Q::from_u64(n));
+        // Program: pays 1 iff `underlying=slot0 >= 1` (i.e. stated.text == slot0 word).
+        let is_slot0 = {
+            let doc = Document::field(b"layer", b"terms", Arc::from(b"payoff".as_slice())).unwrap();
+            let ev = vec![doc.passage(0..6).unwrap().into()];
+            let asset = (b"currency".to_vec(), b"USD".to_vec());
+            let cond = ValueExpr::IfLe {
+                a: Box::new(ValueExpr::Const { value: Q::one() }),
+                b: Box::new(ValueExpr::Input {
+                    name: port_name(Port::IsSlot(0)),
+                }),
+                when_le: Box::new(ValueExpr::Const { value: Q::one() }),
+                otherwise: Box::new(ValueExpr::Const { value: Q::zero() }),
+            };
+            Program::new(Graph {
+                requirements: vec![Requirement {
+                    obligation: "pay".into(),
+                    when: cond.clone(),
+                    evidence: ev.clone(),
+                }],
+                flows: vec![Flow {
+                    key: FlowKey {
+                        obligation: "pay".into(),
+                        asset,
+                        observation: Clock::Event("settle".into()),
+                        due: Clock::Event("settle".into()),
+                    },
+                    when: cond,
+                    amount: ValueExpr::Const { value: Q::one() },
+                    evidence: ev,
+                }],
+            })
+        };
+
+        let obs = span("sha-game", 0, 12);
+        let s_nyk_1 = span("sha-game", 20, 23);
+        let s_nop = span("sha-game", 30, 33);
+        let s_nyk_2 = span("sha-game", 40, 43);
+
+        let make_word_reading = |code: &str, slot: &CoordSpan| HyperEdge {
+            id: format!("read-{code}"),
+            stratum: Stratum::NormativeConsequence,
+            kind: HyperEdgeKind::NormativeReading {
+                claim: ClaimKey {
+                    registry: "market".into(),
+                    code: code.into(),
+                },
+                construction: None,
+                basis: Some(WallAuthority::Compiled {
+                    compiler: "test-word".into(),
+                    evidence: vec![code.into()],
+                }),
+                coords: vec![obs.clone(), slot.clone()],
+                alternatives: std::sync::Arc::from([CredalAlternative {
+                    label: "word-match".into(),
+                    weight: Q::one(),
+                    program: is_slot0.clone(),
+                }]),
+            },
+        };
+        let write_word = |id: &str, coord: &CoordSpan, word: &str| HyperEdge {
+            id: id.into(),
+            stratum: Stratum::FactualRecord,
+            kind: HyperEdgeKind::FactualWord {
+                coord: coord.clone(),
+                word: std::sync::Arc::from(word),
+            },
+        };
+
+        let mut eg = CredalEGraph::default();
+        eg.apply_clause_delta(
+            clause("sha-game", 0, 60),
+            vec![
+                make_word_reading("GAME-A-NYK", &s_nyk_1),
+                write_word("w-nyk-1", &s_nyk_1, "NYK"),
+                make_word_reading("GAME-B-NOP", &s_nop),
+                write_word("w-nop", &s_nop, "NOP"),
+                make_word_reading("GAME-C-NYK", &s_nyk_2),
+                write_word("w-nyk-2", &s_nyk_2, "NYK"),
+            ],
+        )
+        .unwrap();
+
+        let lowered = eg.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        assert!(
+            lowered.unlowered.is_empty(),
+            "categorical word observation must lower cleanly, got {:?}",
+            lowered.unlowered
+        );
+        assert_eq!(lowered.factors.len(), 1);
+        assert_eq!(
+            lowered.factors[0]
+                .claims
+                .iter()
+                .map(|c| c.code.as_str())
+                .collect::<Vec<_>>(),
+            vec!["GAME-A-NYK", "GAME-B-NOP", "GAME-C-NYK"]
+        );
+        let Allowed::Rows(rows) = &lowered.factors[0].allowed else {
+            panic!("expected Allowed::Rows for categorical word factor");
+        };
+        // Exact 3 worlds: NOP -> (0,1,0), NYK -> (1,0,1), other -> (0,0,0).
+        assert_eq!(rows.len(), 3, "expected exactly 3 worlds (NOP, NYK, other)");
+        assert!(rows.contains(&vec![cash(0), cash(1), cash(0)]));
+        assert!(rows.contains(&vec![cash(1), cash(0), cash(1)]));
+        assert!(rows.contains(&vec![cash(0), cash(0), cash(0)]));
+        // Mutual exclusivity: (1, 1, *) is proved impossible!
+        assert!(!rows.iter().any(|r| r[0] == cash(1) && r[1] == cash(1)));
+
+        // Adversarial control: missing FactualWord reports explicit UnwrittenSlot (never silently drops).
+        let mut eg_missing = CredalEGraph::default();
+        eg_missing
+            .apply_clause_delta(
+                clause("sha-game", 0, 60),
+                vec![
+                    make_word_reading("GAME-A-NYK", &s_nyk_1),
+                    write_word("w-nyk-1", &s_nyk_1, "NYK"),
+                    make_word_reading("GAME-B-NOP", &s_nop),
+                ],
+            )
+            .unwrap();
+        let missing = eg_missing.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        assert_eq!(
+            missing.unlowered.as_slice(),
+            &[(obs, Unlowered::UnwrittenSlot(port_name(Port::IsSlot(0))))]
         );
     }
 }

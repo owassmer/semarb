@@ -4340,13 +4340,17 @@ impl SystemOne {
         let previous = std::mem::replace(&mut listed.binding, binding);
         let changed = previous.declared != listed.binding.declared
             || previous.non_negative_domain != listed.binding.non_negative_domain;
+        let fixing_changed = previous.fixing != listed.binding.fixing;
         // A source can change the named observation while leaving every
-        // payout program intact. Publish that coordinate on its own.
-        if previous.fixing != listed.binding.fixing {
+        // payout program intact. Restate so `fixed_on` and cross-venue
+        // `CoordinateUnify` / cross-horizon `SemanticWall` edges emit immediately.
+        if fixing_changed {
             self.fixing_dirty.insert(claim);
             self.graph.restore_changed(BTreeSet::from([listed.read.clause()?]));
         }
-        if !changed && previous.combination == listed.binding.combination
+        if !changed
+            && !fixing_changed
+            && previous.combination == listed.binding.combination
             && (self.reader.is_none() || previous.governing == listed.binding.governing)
         {
             return Ok(());
@@ -5904,21 +5908,25 @@ impl SystemOne {
             return Ok(());
         };
         for (k, (_, coordinate, _)) in listed.written.iter().enumerate() {
-            let Coordinate::Number(value) = coordinate else {
-                continue;
-            };
-            let span = coords.get(k + 1).ok_or("a written number with no span")?;
+            let span = coords.get(k + 1).ok_or("a written coordinate with no span")?;
             if !seen_written.insert(span.clone()) {
                 continue;
             }
             let edge_id = format!("writes {} {} {}", span.layer, span.bytes.start, span.bytes.end);
-            edges.push(HyperEdge {
-                id: edge_id,
-                stratum: Stratum::FactualRecord,
-                kind: HyperEdgeKind::FactualObservation {
+            let kind = match coordinate {
+                Coordinate::Number(value) => HyperEdgeKind::FactualObservation {
                     coord: span.clone(),
                     value: value.clone(),
                 },
+                Coordinate::Word(word) => HyperEdgeKind::FactualWord {
+                    coord: span.clone(),
+                    word: Arc::clone(word),
+                },
+            };
+            edges.push(HyperEdge {
+                id: edge_id,
+                stratum: Stratum::FactualRecord,
+                kind,
             });
         }
         let observation = coords.first().ok_or("a listing with no observation")?.clone();

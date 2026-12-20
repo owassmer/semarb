@@ -36,6 +36,7 @@ encoded_choice!(HyperEdgeKind {
     3 => NormativeBranch { coords, overrides, program },
     4 => NormativeReading { claim, construction, basis, coords, alternatives },
     5 => ResolutionFactor { claims, allowed, authority },
+    6 => FactualWord { coord, word },
 });
 encoded_choice!(Fact {
     0 => Stated,
