@@ -156,24 +156,6 @@ pub(super) struct Candidates {
     point_observation: bool,
 }
 
-/// Deterministic 64-bit hash of a token string for compact `TickWatch` reverse lookup.
-fn token_hash(token: &str) -> u64 {
-    use sha2::{Digest, Sha256};
-    const PREFIX_BYTES: usize = std::mem::size_of::<u64>();
-    let digest = Sha256::digest(token.as_bytes());
-    let mut prefix = [0u8; PREFIX_BYTES];
-    prefix.copy_from_slice(&digest[..PREFIX_BYTES]);
-    u64::from_le_bytes(prefix)
-}
-
-/// The exact and normalized-spelling hashes `register_series` checks for `id`.
-pub(super) fn mention_hashes(id: &str) -> (u64, u64) {
-    let exact = token_hash(id);
-    let spelled = spelling(id);
-    let norm = if spelled.is_empty() { exact } else { token_hash(&spelled) };
-    (exact, norm)
-}
-
 /// An identifier's spelling: its letters and digits, in capitals, whatever separates them.
 fn spelling(id: &str) -> String {
     let mut out = String::with_capacity(id.len());
@@ -975,69 +957,6 @@ pub struct IdentifiedGroup {
     pub trials: u64,
 }
 
-/// Only the publisher's own statement for a whole second can update a
-/// fixing. Use the identical test on the decision and interpretation lanes.
-/// A recognized tick by what the search reads of it: the series' publisher, its identifier and
-/// the whole second it states.
-pub type TickKey = (Vec<u8>, String, i64);
-
-/// The tick a search reads from `event`, where it reads one.
-pub fn tick_key(event: &Event) -> Option<TickKey> {
-    tick_value(event).map(|(publisher, id, ms, _)| (publisher.to_vec(), id.to_owned(), ms))
-}
-
-/// Which ticks can move the search, as it stands: a tick of a series it has not yet tracked, a
-/// tick at a second some window waits on, or a tick at an end second of a group whose windows
-/// lack a series the search tracks. Every other tick only adds a value no window yet reads, and
-/// so changes nothing the search publishes. A watch never misses a tick that moves the search,
-/// and names the construction of every group a tick it can move is read by.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TickWatch {
-    pub known: BTreeSet<(Vec<u8>, String)>,
-    /// Each (series, second) some window waits on: the constructions of the groups waiting.
-    pub waits: BTreeMap<TickKey, BTreeSet<Arc<String>>>,
-    /// Each end second of a group whose windows lack a series the search tracks: the
-    /// constructions of those groups.
-    pub lagging: BTreeMap<i64, BTreeSet<Arc<String>>>,
-    /// Each end second of any group that already holds a candidate-window search: a newly
-    /// arriving unseen series at this second can enter that group's `retry_series`.
-    pub endpoints: BTreeMap<i64, BTreeSet<Arc<String>>>,
-    /// Deduplicated construction names referenced by `mentioned`.
-    pub constructions: Vec<Arc<String>>,
-    /// Deterministic 64-bit hashes of tokens (and their spellings) mentioned by listings or
-    /// governing documents of groups with an active reading or trial whose attribution is
-    /// not already `Multiple`. An unseen series whose id matches a hash can move only those
-    /// constructions.
-    pub mentioned: BTreeMap<u64, Vec<u32>>,
-}
-
-impl TickWatch {
-    /// Whether the tick `key` can move the search this watch was taken from.
-    pub fn matters(&self, key: &TickKey) -> bool {
-        let (publisher, id, ms) = key;
-        !self.known.contains(&(publisher.clone(), id.clone()))
-            || self.waits.contains_key(key)
-            || self.lagging.contains_key(ms)
-    }
-
-    /// Constructions whose active/trialed groups mention `id` or its normalized spelling.
-    pub fn mentioned_constructions<'a>(&'a self, id: &str) -> impl Iterator<Item = &'a Arc<String>> {
-        let (exact, norm) = mention_hashes(id);
-        let first = self.mentioned.get(&exact).into_iter().flatten();
-        let second = (norm != exact)
-            .then(|| self.mentioned.get(&norm))
-            .flatten()
-            .into_iter()
-            .flatten();
-        first.chain(second).filter_map(|&idx| {
-            let Ok(i) = usize::try_from(idx) else {
-                return None;
-            };
-            self.constructions.get(i)
-        })
-    }
-}
-
 /// Extract `(publisher, series_id, epoch_ms, value)` from a whole-second publisher `StreamTick`.
 pub fn whole_second_tick(event: &Event) -> Option<(&[u8], &str, i64, &Q)> {
     tick_value(event)
@@ -1121,103 +1040,6 @@ impl Observed {
         }
         self.paths.entry(series).or_default().keep_first(ms, value);
         moved
-    }
-
-    /// The ticks that can move the search as it stands ([`TickWatch`]). An end second is watched
-    /// for any series where its group's windows can lack one the search tracks: where they hold
-    /// fewer series than it tracks, or one it does not.
-    pub fn watch(&self) -> TickWatch {
-        let known = self.ids.iter()
-            .flat_map(|(id, publishers)| publishers.iter().map(move |p| (p.clone(), id.clone())))
-            .collect();
-        let waits = self.waiting.iter()
-            .flat_map(|(series, times)| times.iter().map(move |(ms, keys)| {
-                let constructions = keys.iter().map(|key| Arc::clone(&key.0)).collect();
-                ((series.publisher.clone(), series.id.clone(), *ms), constructions)
-            }))
-            .collect();
-        let lagging = self.by_endpoint.iter()
-            .filter_map(|(ms, keys)| {
-                let constructions: BTreeSet<Arc<String>> = keys.iter()
-                    .filter(|key| self.groups.get(*key).and_then(|g| g.windows.as_ref())
-                        .is_some_and(|windows| windows.series.len() < self.paths.len()
-                            || windows.series.iter().any(|series| !self.paths.contains_key(series))))
-                    .map(|key| Arc::clone(&key.0))
-                    .collect();
-                (!constructions.is_empty()).then_some((*ms, constructions))
-            })
-            .collect();
-        let endpoints = self.by_endpoint.iter()
-            .filter_map(|(ms, keys)| {
-                let constructions: BTreeSet<Arc<String>> = keys.iter()
-                    .filter(|key| self.groups.get(*key).is_some_and(|g| g.windows.is_some()))
-                    .map(|key| Arc::clone(&key.0))
-                    .collect();
-                (!constructions.is_empty()).then_some((*ms, constructions))
-            })
-            .collect();
-        let mut constructions: Vec<Arc<String>> = Vec::new();
-        let mut construction_ids: HashMap<Arc<String>, u32> = HashMap::new();
-        let mut mentioned: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
-        for (group_key, group) in &self.groups {
-            if group.reads.is_none() && group.tried.is_empty() {
-                continue;
-            }
-            let Some(members) = self.members.get(group_key) else {
-                continue;
-            };
-            let mut group_idx: Option<u32> = None;
-            for &claim in members {
-                let Some(stated) = self.listings.get(&claim) else {
-                    continue;
-                };
-                if matches!(stated.attribution, Attribution::Multiple) {
-                    continue;
-                }
-                let idx = match group_idx {
-                    Some(idx) => idx,
-                    None => {
-                        let next = match construction_ids.get(&group_key.0) {
-                            Some(&existing) => existing,
-                            None => {
-                                let Ok(id) = u32::try_from(constructions.len()) else {
-                                    continue;
-                                };
-                                constructions.push(Arc::clone(&group_key.0));
-                                construction_ids.insert(Arc::clone(&group_key.0), id);
-                                id
-                            }
-                        };
-                        group_idx = Some(next);
-                        next
-                    }
-                };
-                for token in &stated.tokens {
-                    let (exact, norm) = mention_hashes(token);
-                    mentioned.entry(exact).or_default().push(idx);
-                    if norm != exact {
-                        mentioned.entry(norm).or_default().push(idx);
-                    }
-                }
-                for doc_id in &stated.doc_ids {
-                    for (tok, spelled_tok) in self.doc_refs.get(doc_id).into_iter().flatten() {
-                        let exact = token_hash(tok);
-                        mentioned.entry(exact).or_default().push(idx);
-                        if !spelled_tok.is_empty() {
-                            let norm = token_hash(spelled_tok);
-                            if norm != exact {
-                                mentioned.entry(norm).or_default().push(idx);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for ids in mentioned.values_mut() {
-            ids.sort_unstable();
-            ids.dedup();
-        }
-        TickWatch { known, waits, lagging, endpoints, constructions, mentioned }
     }
 
     fn register_document(&mut self, doc: &Arc<super::native::DocumentProposals>) {
@@ -2615,66 +2437,6 @@ mod tests {
                 assert_eq!(x.cmp(y), a.cmp(b));
             }
         }
-    }
-
-    #[test]
-    fn a_watch_names_every_tick_that_moves_the_search_and_passes_the_rest() {
-        let rows: Vec<(String, i64, String)> = serde_json::from_str(include_str!(
-            "../../tests/fixtures/kalshi_relayed_cf_benchmarks_values.json"
-        )).expect("relayed prices");
-        let close = 1_797_228_000_000_i64;
-        let last = close - MS_PER_S;
-        let publisher = b"cf benchmarks".to_vec();
-        let mut observed = Observed::default();
-        let mut moved = 0;
-        let mut passed = 0;
-        // Each tick taken as the fold takes it: the watch taken just before it says it matters
-        // wherever it moves the search.
-        let mut take = |observed: &mut Observed, id: &str, ms: i64, decimal: &str| {
-            let key = (publisher.clone(), id.to_owned(), ms);
-            let watched = observed.watch().matters(&key);
-            let value = crate::quantity::quantity(decimal).expect("printed price");
-            let series = Series { publisher: publisher.clone(), id: id.to_owned() };
-            if observed.record(series, ms, &value) {
-                assert!(watched, "a tick of {id} at {ms} moved the search unwatched");
-                moved += 1;
-            } else if !watched {
-                passed += 1;
-            }
-        };
-        let (brti, others): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(id, _, _)| id == "BRTI");
-        for (id, ms, decimal) in &others {
-            take(&mut observed, id, *ms, decimal);
-        }
-        // A listing that names no series is tried against every series tracked so far.
-        let value = crate::quantity::quantity("47432.19").expect("reported settlement");
-        let claim = ClaimId::from_raw(0);
-        let key = GroupKey(Arc::new("relayed indices".into()), Arc::from(""));
-        observed.listings.insert(claim, Stated {
-            pool: Arc::from("kalshi"), construction: key.0.clone(), word_group: key.clone(),
-            instants: vec![("close".into(), view::terms::utc_from_wall_ns(
-                u64::try_from(close).expect("a positive instant") * 1_000_000,
-            ), close)],
-            wholes: BTreeSet::from([60]), percentages: BTreeSet::new(),
-            tokens: Box::default(), doc_ids: Vec::new(), documents: Vec::new(), attribution: Attribution::NoMatch, point_observation: false,
-        });
-        observed.determined(claim, &value, 2);
-        observed.settle();
-        // A series the search has not tracked arrives: its first tick, its ticks at the group's
-        // end seconds, and the second its window waits on move the search; the rest pass.
-        let held = brti.iter().find(|(_, ms, _)| *ms == last).expect("the last second").clone();
-        for (id, ms, decimal) in brti.iter().filter(|(_, ms, _)| *ms != last) {
-            take(&mut observed, id, *ms, decimal);
-            observed.settle();
-        }
-        take(&mut observed, &held.0, held.1, &held.2);
-        observed.settle();
-        // Known series ticking again at seconds no window waits on and no lagging group ends at.
-        for (id, ms, decimal) in &others {
-            take(&mut observed, id, *ms + 3_600_000, decimal);
-        }
-        assert!(moved > 0, "no tick moved the search");
-        assert!(passed > others.len() / 2, "{passed} ticks passed of {} known", others.len());
     }
 
     #[test]

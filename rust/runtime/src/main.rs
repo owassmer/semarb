@@ -303,7 +303,6 @@ impl StepConsumer for LiveConsumer {
                 guards.observe_semgen_delta(delta.cut, &delta.upserts, &delta.removals);
             }
         }
-        let sem_snap = s1.snapshot();
         if let Some(args) = &self.zstar_args {
             if self.zstar.is_none() {
                 let tape_id = envelope_tape_id(&self.tape_dir, env)?;
@@ -315,6 +314,7 @@ impl StepConsumer for LiveConsumer {
         }
         self.engine.observe_step(env, folded, outcome)?;
         if live && at_head {
+            let sem_snap = s1.snapshot();
             let issued = view::Stamp {
                 wall_ns: env.stamp.wall_ns,
                 monotonic_ns: env.stamp.monotonic_ns,
@@ -637,6 +637,8 @@ fn replay_tape(opts: ReplayOptions) -> Result<serde_json::Value, String> {
     let mut total_active_orders: usize = 0;
     let mut total_armed_branches: usize = 0;
     let mut last_islands: Vec<serde_json::Value> = Vec::new();
+    let mut peak_market_books: usize = 0;
+    let mut decided_before_stop = false;
 
     while let Some(env) = reader
         .read_next()
@@ -644,6 +646,24 @@ fn replay_tape(opts: ReplayOptions) -> Result<serde_json::Value, String> {
     {
         if opts.until.is_some_and(|limit| env.seq.0 >= limit) {
             break;
+        }
+        if matches!(env.record, tape::record::Record::Stopped { .. }) && records > 0 {
+            peak_market_books = peak_market_books.max(fold.folded().market.book_count());
+            let sem_snap = s1.snapshot();
+            let bounds = match zstar.as_ref() {
+                Some(z) => z.active_bounds(fold.folded(), last_stamp.monotonic_ns),
+                None => Vec::new(),
+            };
+            let outputs =
+                engine.decide(fold.folded_mut(), chain, &sem_snap, &bounds, last_stamp)?;
+            let (orders, branches, summaries) = summarize_outputs(&outputs);
+            total_decisions += outputs.len();
+            total_active_orders += orders;
+            total_armed_branches += branches;
+            if !summaries.is_empty() {
+                last_islands = summaries;
+            }
+            decided_before_stop = true;
         }
         let outcome = fold.take(&env);
         if is_permanent_record(&codecs, &env) {
@@ -659,6 +679,10 @@ fn replay_tape(opts: ReplayOptions) -> Result<serde_json::Value, String> {
             monotonic_ns: env.stamp.monotonic_ns,
         };
         records += 1;
+        if !matches!(env.record, tape::record::Record::Stopped { .. }) {
+            decided_before_stop = false;
+            peak_market_books = peak_market_books.max(fold.folded().market.book_count());
+        }
         if opts.decide_every > 0 && records.is_multiple_of(opts.decide_every) {
             let sem_snap = s1.snapshot();
             let bounds = match zstar.as_ref() {
@@ -678,7 +702,7 @@ fn replay_tape(opts: ReplayOptions) -> Result<serde_json::Value, String> {
     }
 
     let sem_snap = s1.snapshot();
-    if records > 0 {
+    if records > 0 && !decided_before_stop {
         let bounds = match zstar.as_ref() {
             Some(z) => z.active_bounds(fold.folded(), last_stamp.monotonic_ns),
             None => Vec::new(),
@@ -691,6 +715,23 @@ fn replay_tape(opts: ReplayOptions) -> Result<serde_json::Value, String> {
         if !summaries.is_empty() {
             last_islands = summaries;
         }
+    }
+
+    let cross_registry = |factors: &[reading::semantic::egraph::JointFactor]| -> usize {
+        factors
+            .iter()
+            .filter(|f| {
+                let mut regs = f.claims.iter().map(|c| c.registry.as_str());
+                let Some(first) = regs.next() else {
+                    return false;
+                };
+                regs.any(|r| r != first)
+            })
+            .count()
+    };
+    let mut unlowered_reasons: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, why) in &sem_snap.lowered.unlowered {
+        *unlowered_reasons.entry(format!("{why:?}")).or_default() += 1;
     }
 
     let view = fold.view();
@@ -715,14 +756,22 @@ fn replay_tape(opts: ReplayOptions) -> Result<serde_json::Value, String> {
         "view_listings": view.listings().len(),
         "view_accounts": view.accounts().len(),
         "market_books": market.book_count(),
+        "peak_market_books": peak_market_books,
         "s1": {
             "cut": sem_snap.cut,
             "withheld": 0,
             "claims": sem_snap.lowered.claims.len(),
             "factors": sem_snap.lowered.factors.len(),
+            "cross_registry_factors": cross_registry(&sem_snap.lowered.factors),
             "credal_factors": sem_snap.lowered.credal_factors.len(),
+            "cross_registry_credal_factors": cross_registry(&sem_snap.lowered.credal_factors),
             "walls": sem_snap.lowered.walls.len(),
             "credal_walls": sem_snap.lowered.credal_walls.len(),
+            "unlowered": unlowered_reasons,
+            "constructions": sem_snap.census.constructions,
+            "explained_constructions": sem_snap.census.explained_constructions,
+            "unexplained_constructions": sem_snap.census.unexplained_constructions,
+            "refuted_kinds": sem_snap.census.refuted_kinds,
         },
         "zstar": zstar_json,
         "engine_census": engine.census(),

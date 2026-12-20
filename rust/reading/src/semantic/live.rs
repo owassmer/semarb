@@ -1770,8 +1770,6 @@ pub struct DecisionCensus {
     pub refuted_kinds: usize,
     /// The cut after the last tick that moved the search.
     pub tick_frontier: u64,
-    /// The ticks that can move the search from here.
-    pub watch: super::observed::TickWatch,
 }
 
 fn reason_count(counts: &mut BTreeMap<String, usize>, reason: String, add: bool) {
@@ -6294,7 +6292,6 @@ impl SystemOne {
         self.decision.readings = self.reading_kind.len();
         self.decision.determinations = self.decision.trials + self.untried.len();
         self.decision.tick_frontier = self.tick_frontier;
-        self.decision.watch = self.observed.watch();
         &self.decision
     }
 
