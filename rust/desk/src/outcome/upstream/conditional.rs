@@ -104,27 +104,68 @@ impl Joint {
             }
         }
         let mut result = Vec::new();
-        let mut q_cache = HashMap::<u64, Q>::new();
+        let workers = match std::thread::available_parallelism() {
+            Ok(n) => n.get(),
+            Err(_) => 1,
+        };
+        // classified(measured_machine): parallelize conditional guard repricing once enough guards
+        // exist to amortize scoped thread dispatch
+        let parallel_threshold = 4usize;
         for stream in streams.into_values() {
             let Some(next) = stream.next else { continue };
             let claims: Vec<Claim> = stream.affected.into_iter().collect();
-            for guard in &stream.guards {
-                let low = guard.low.as_ref();
-                let high = guard.high.as_ref();
-                let mut laws = Vec::new();
-                for group in &stream.groups {
-                    if let Err(why) = group.reprice(low, high, &mut laws, &mut q_cache) {
-                        refuse(why);
+            let groups = &stream.groups;
+            let claims_ref = &claims;
+            let eval_guards = |slice: &[&QuoteGuard]| -> (Vec<Template>, Vec<&'static str>) {
+                let mut q_cache = HashMap::<u64, Q>::new();
+                let mut local_templates = Vec::new();
+                let mut local_refusals = Vec::new();
+                for guard in slice {
+                    let low = guard.low.as_ref();
+                    let high = guard.high.as_ref();
+                    let mut laws = Vec::new();
+                    for group in groups {
+                        if let Err(why) = group.reprice(low, high, &mut laws, &mut q_cache) {
+                            local_refusals.push(why);
+                        }
+                    }
+                    if !laws.is_empty() {
+                        local_templates.push(Template {
+                            next,
+                            claims: claims_ref.clone(),
+                            guards: vec![(**guard).clone()],
+                            credal: CredalSet { laws },
+                        });
                     }
                 }
-                if !laws.is_empty() {
-                    result.push(Template {
-                        next,
-                        claims: claims.clone(),
-                        guards: vec![(**guard).clone()],
-                        credal: CredalSet { laws },
+                (local_templates, local_refusals)
+            };
+            if workers > 1 && stream.guards.len() >= parallel_threshold {
+                let chunk_size = stream.guards.len().div_ceil(workers);
+                let chunks: Vec<&[&QuoteGuard]> = stream.guards.chunks(chunk_size).collect();
+                let outputs: Vec<(Vec<Template>, Vec<&'static str>)> =
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = chunks[1..]
+                            .iter()
+                            .map(|&chunk| scope.spawn(move || eval_guards(chunk)))
+                            .collect();
+                        let first = eval_guards(chunks[0]);
+                        std::iter::once(first)
+                            .chain(handles.into_iter().map(|h| h.join().expect("conditional guard worker")))
+                            .collect()
                     });
+                for (templates, refusals) in outputs {
+                    for why in refusals {
+                        refuse(why);
+                    }
+                    result.extend(templates);
                 }
+            } else {
+                let (templates, refusals) = eval_guards(&stream.guards);
+                for why in refusals {
+                    refuse(why);
+                }
+                result.extend(templates);
             }
         }
         result

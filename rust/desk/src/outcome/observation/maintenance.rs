@@ -365,6 +365,23 @@ impl State {
             self.visited = snapshot.touched.union(&dirty).count();
         }
         let dirty_names: Vec<Name> = dirty.into_iter().collect();
+        let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
+        let t_eval_start = profile.then(std::time::Instant::now);
+        // Pre-resolve unique `(series, program)` graph nodes once before spawning worker slices so
+        // parallel evaluators never contend on `path.graph`'s mutex while computing `Law::at`,
+        // `Statistic::at`, and `Stratum::advance`.
+        {
+            let mut warmed = BTreeSet::new();
+            for name in &dirty_names {
+                let Some(price) = self.prices.get(name) else { continue };
+                let Ok(program) = super::Program::of(&price.plan.fixing) else { continue };
+                if warmed.insert((price.series.clone(), program.clone())) {
+                    if let Some(path) = head.paths.get(&price.series) {
+                        let _ = path.graph.node(path, &program, at_ms);
+                    }
+                }
+            }
+        }
         let state = super::LawState {
             paths: &head.paths,
             agreements: &head.agreement,
@@ -514,6 +531,9 @@ impl State {
         }
         // Complete each conditional distribution once per evidence or
         // settlement revision. Clock-only updates reissue its deadline.
+        let eval_secs = t_eval_start.map(|t| t.elapsed().as_secs_f64());
+        let t_templates_start = profile.then(std::time::Instant::now);
+        let mut templates_count = 0usize;
         for series in &triggers {
             let Some(stream) = self.streams.get_mut(series) else {
                 continue;
@@ -536,11 +556,21 @@ impl State {
             stream.templates = stream.joint.templates(&fixings, |why| {
                 *stream.refusals.entry(why.to_owned()).or_default() += 1;
             });
+            templates_count += stream.templates.len();
             self.links
                 .cover_batch(&mut stream.templates, &mut stream.refusals);
             if !stream.templates.is_empty() {
                 self.scheduled.insert(series.clone());
             }
+        }
+        if profile {
+            eprintln!("forecast_stage {}", serde_json::json!({
+                "cut": cut.scoped.cut,
+                "eval_s": eval_secs,
+                "templates_and_cover_s": t_templates_start.map(|t| t.elapsed().as_secs_f64()),
+                "triggers": triggers.len(),
+                "templates": templates_count,
+            }));
         }
         let bound = cut.view.clock_bound_ns();
         let offset = bound.map(|b| {
