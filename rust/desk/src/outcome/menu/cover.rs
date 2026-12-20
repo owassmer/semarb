@@ -82,19 +82,37 @@ fn candidate(
     members: &[(&LiveBook, usize)],
     memo: &Memo,
 ) -> Result<Vec<Alternative>, String> {
-    let (ordinary, exceptional): (Vec<_>, Vec<_>) = menu.domain.worlds.iter().partition(|w| {
-        members.iter().all(|(_, j)| w.basis_tags[*j] == RuleBasisTag::Nominal)
-    });
-    if ordinary.is_empty() {
+    // Project the coupled scope's worlds strictly onto `members`'s own coordinates and deduplicate.
+    // Unrelated claims in `menu.domain` cannot change any `member`'s payout, so
+    // `min_{w in ordinary} sum_l (cash_l + pay_l(w)) x_l` is algebraically identical to the
+    // quotient over distinct `(w.resolutions[j])_{j in members}` tuples (Meta-Law #1), avoiding
+    // Cartesian LP blowups and fragmented strips on multi-factor scopes.
+    let mut ordinary_set = BTreeSet::<Vec<&Resolution>>::new();
+    let mut exceptional_set = BTreeSet::<Vec<&Resolution>>::new();
+    let mut refund_bound = false;
+    for w in &menu.domain.worlds {
+        let projected: Vec<&Resolution> = members.iter().map(|(_, j)| &w.resolutions[*j]).collect();
+        if members
+            .iter()
+            .all(|(_, j)| w.basis_tags[*j] == RuleBasisTag::Nominal)
+        {
+            ordinary_set.insert(projected);
+        } else {
+            // One all-refund completion bounds any nonnegative order vector
+            // by zero at nonnegative fees. The zero vector attains that bound
+            // in every completion. Validate the other awards too; only the LP
+            // drops redundant inequalities, never the domain valued by the desk.
+            if !refund_bound && projected.iter().all(|r| **r == Resolution::VoidRefund) {
+                refund_bound = true;
+            }
+            exceptional_set.insert(projected);
+        }
+    }
+    if ordinary_set.is_empty() {
         return Err("no ordinary common fixing assignment".into());
     }
-    // One all-refund completion bounds any nonnegative order vector
-    // by zero at nonnegative fees. The zero vector attains that bound
-    // in every completion. Validate the other awards too; only the LP
-    // drops redundant inequalities, never the domain valued by the desk.
-    let mut refund_bound = exceptional.iter().any(|w| members.iter().all(|(_, j)| {
-        w.resolutions[*j] == Resolution::VoidRefund
-    }));
+    let ordinary: Vec<Vec<&Resolution>> = ordinary_set.into_iter().collect();
+    let exceptional: Vec<Vec<&Resolution>> = exceptional_set.into_iter().collect();
     let mut payouts = Vec::new();
     let mut legs = Vec::new();
     let mut lots = Lots::new();
@@ -102,7 +120,7 @@ fn candidate(
     let mut limits = Vec::new();
     let mut resources = BTreeMap::new();
     let mut routes = BTreeMap::new();
-    for &(book, j) in members {
+    for (member_idx, &(book, _)) in members.iter().enumerate() {
         let settlement = book.settlement.as_ref().ok_or("unbound interval settlement")?;
         let funding = book.venue.terms().award_funding()?;
         for (side, levels, cache) in [
@@ -115,8 +133,8 @@ fn candidate(
             let native = cache.get_or_init(|| RouteLadder::build(book, side, levels, &menu.inventory));
             let mut ladder = Ladder { book, side, levels: vec![] };
             let mut payments = BTreeMap::new();
-            for world in &menu.domain.worlds {
-                let r = &world.resolutions[j];
+            for proj in ordinary.iter().chain(&exceptional) {
+                let r = proj[member_idx];
                 if !payments.contains_key(r) {
                     match r {
                         Resolution::Determined(q) => {
@@ -137,15 +155,22 @@ fn candidate(
                 let Opt::Some { value: cost } = funding.outlay(side, &level.price) else {
                     return Err("unavailable interval principal".into());
                 };
-                let awards = ordinary.iter().map(|w| payments.get(&w.resolutions[j])
-                    .ok_or("noncash ordinary award").cloned()).collect::<Result<Vec<_>, _>>()?;
+                let awards = ordinary
+                    .iter()
+                    .map(|proj| {
+                        payments
+                            .get(proj[member_idx])
+                            .ok_or("noncash ordinary award")
+                            .cloned()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 let fee = fee_floor(book, &level.price)?;
                 refund_bound &= !fee.is_negative();
                 legs.push(interval_cover::Leg {
                     id, route_id, strips: strips(&awards)?,
                     cash: cost.add(&fee).neg(),
                 });
-                payouts.push((id, j, cost, payments.clone()));
+                payouts.push((id, member_idx, cost, payments.clone()));
                 limits.push(Limit { terms: vec![(id, Q::one())], bound: level.qty.clone() });
                 lots.insert(id, book.lot.to_q());
                 ladder.levels.push((id, level.price.clone()));
@@ -156,14 +181,26 @@ fn candidate(
     if legs.is_empty() {
         return Ok(Vec::new());
     }
-    let detailed = || exceptional.iter().map(|w| payouts.iter().map(|(id, j, cost, payments)| {
-        let payment = match &w.resolutions[*j] {
-            Resolution::VoidRefund => cost,
-            value @ Resolution::Determined(_) => payments.get(value).ok_or("unknown interval payment")?,
-            Resolution::Pending => return Err("unresolved interval award"),
-        };
-        Ok((*id, payment.clone()))
-    }).collect()).collect::<Result<Vec<Vec<_>>, _>>();
+    let detailed = || {
+        exceptional
+            .iter()
+            .map(|proj| {
+                payouts
+                    .iter()
+                    .map(|(id, member_idx, cost, payments)| {
+                        let payment = match proj[*member_idx] {
+                            Resolution::VoidRefund => cost,
+                            value @ Resolution::Determined(_) => {
+                                payments.get(value).ok_or("unknown interval payment")?
+                            }
+                            Resolution::Pending => return Err("unresolved interval award"),
+                        };
+                        Ok((*id, payment.clone()))
+                    })
+                    .collect()
+            })
+            .collect::<Result<Vec<Vec<_>>, _>>()
+    };
     let exceptions = if refund_bound {
         vec![payouts.iter().map(|(id, _, cost, _)| (*id, cost.clone())).collect()]
     } else {
@@ -204,9 +241,17 @@ fn candidate(
         None => &proof.full,
     };
     if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
-        eprintln!("interval_cover books={} levels={} cells={} exceptions={} constraints={} reused={reused} full_positive={} conditional_positive={}",
-            members.len(), proof.program.legs.len(), ordinary.len(), exceptional.len(), proof.program.exceptions.len(),
-            proof.full.lower.is_positive(), proof.conditional.is_some() && chosen.lower.is_positive());
+        eprintln!(
+            "interval_cover books={} levels={} cells={} domain_worlds={} exceptions={} constraints={} reused={reused} full_positive={} conditional_positive={}",
+            members.len(),
+            proof.program.legs.len(),
+            ordinary.len(),
+            menu.domain.worlds.len(),
+            exceptional.len(),
+            proof.program.exceptions.len(),
+            proof.full.lower.is_positive(),
+            proof.conditional.is_some() && chosen.lower.is_positive(),
+        );
     }
     if !chosen.lower.is_positive() {
         return Ok(Vec::new());
@@ -349,5 +394,154 @@ mod basket_tests {
         offer(menu, markets, &[0], &mut refused);
         assert!(refused.is_empty(), "{refused:?}");
         assert_eq!(menu.alternatives.len(), 1);
+    }
+
+    #[test]
+    fn multi_factor_domain_projects_to_minimal_member_cells_with_exact_parity() {
+        let (mut scoped, funds, leg) = one_take(10);
+        let (fold, agreement, venue, settlement, lot, ask, bid) = eth_market();
+        let mut folded = fold.folded().clone();
+        let records: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../eth_leg.json")).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(records[0]["body"].as_str().unwrap()).unwrap();
+        let size = |name: &str| {
+            intake::forecast::number(body["markets"][0][name].as_str().unwrap()).unwrap()
+        };
+        let asks = [BookLevel {
+            price: ask,
+            qty: size("yes_ask_size_fp"),
+        }];
+        let bids = [BookLevel {
+            price: bid,
+            qty: size("yes_bid_size_fp"),
+        }];
+        let menu = &mut scoped.menus[0];
+        folded.market.snapshot(
+            "kalshi",
+            1,
+            &agreement,
+            BookExtent::Full,
+            &bids,
+            &asks,
+            None,
+            view::OriginState {
+                epoch: 0,
+                in_maintenance: false,
+            },
+            false,
+            None,
+            1,
+            menu.at,
+            None,
+        );
+        menu.inventory = Arc::new(LiquidityInventory::at(&folded, &menu.now).into());
+        let book = Arc::new(LiveBook {
+            account: funds.pools[0].account.clone(),
+            origin: leg.origin.clone(),
+            listing: Arc::new(fold.view().listing(&agreement).unwrap()),
+            key: leg.listing.clone(),
+            agreement,
+            bids: Arc::from(bids),
+            asks: Arc::from(asks),
+            venue,
+            settlement: Some(settlement.clone()),
+            lot,
+            tick: PosQ::one(),
+            units: Q::one(),
+            admits_buy: true,
+            admits_sell: false,
+            quotes: vec![],
+            immediate: true,
+            resting: false,
+            plans: Arc::default(),
+            compiled_scope: Default::default(),
+            buy_routes: Default::default(),
+            sell_routes: Default::default(),
+        });
+        let markets = std::slice::from_ref(&book);
+
+        // Baseline single-claim domain with 1 ordinary outcome + 1 void exception.
+        let base_claim = menu.domain.claims[0].clone();
+        let base_factor = ScopeFactor::Rows {
+            claims: vec![0],
+            rows: vec![vec![Some(Resolution::Determined(Q::one()))], vec![None]],
+            observation: true,
+        };
+        menu.domain = Arc::new(
+            WorldDomain::compile(
+                vec![base_claim.clone()],
+                std::slice::from_ref(&base_factor),
+                &[],
+            )
+            .unwrap(),
+        );
+        menu.alternatives.truncate(1);
+        let mut refused_base = BTreeMap::new();
+        offer(menu, markets, &[0], &mut refused_base);
+        assert!(refused_base.is_empty(), "{refused_base:?}");
+        assert_eq!(menu.alternatives.len(), 2);
+        let expected_id = menu.alternatives[1].id();
+
+        // Inflate the same domain with 6 unrelated binary claims in a second independent factor
+        // (multiplying `menu.domain.worlds` by 3^6 / 2^6 >> 64 while claim 0's own projection stays
+        // exactly 1 ordinary + 1 exceptional cell).
+        let mut claims = vec![base_claim];
+        for idx in 1..=6usize {
+            let mut extra = claims[0].clone();
+            extra.listing = (
+                b"kalshi market".to_vec(),
+                format!("KXOTHER-{idx}").into_bytes(),
+            );
+            claims.push(extra);
+        }
+        let mut extra_factors = vec![base_factor];
+        for idx in 1..=6usize {
+            extra_factors.push(ScopeFactor::Rows {
+                claims: vec![idx],
+                rows: vec![
+                    vec![Some(Resolution::Determined(Q::zero()))],
+                    vec![Some(Resolution::Determined(Q::one()))],
+                ],
+                observation: false,
+            });
+        }
+        menu.domain = Arc::new(WorldDomain::compile(claims, &extra_factors, &[]).unwrap());
+        assert!(
+            menu.domain.worlds.len() >= 128,
+            "domain must be inflated by unrelated factors (got {})",
+            menu.domain.worlds.len()
+        );
+        menu.alternatives.truncate(1);
+        let mut refused_inflated = BTreeMap::new();
+        offer(menu, markets, &[0], &mut refused_inflated);
+        assert!(refused_inflated.is_empty(), "{refused_inflated:?}");
+        assert_eq!(menu.alternatives.len(), 2);
+        assert_eq!(menu.alternatives[1].id(), expected_id);
+
+        // Positive witness: inspect the memoized Problem directly and assert `domain.len() == 1`
+        // (collapsed from >= 128 raw domain worlds!) and `exceptions.len() == 1`.
+        let roster = vec![(
+            book.origin.clone(),
+            book.key.clone(),
+            book.account.clone(),
+            book.admits_buy,
+            book.admits_sell,
+        )];
+        let memo = menu.domain.basket(roster);
+        let cached = memo
+            .cover
+            .0
+            .lock()
+            .unwrap()
+            .get(&(0usize, scoped_key(settlement.asset.id())))
+            .cloned()
+            .expect("cached projected interval_cover problem");
+        assert_eq!(
+            cached.program.domain.len(),
+            1,
+            "unrelated factors must collapse to 1 projected ordinary cell"
+        );
+        assert_eq!(cached.program.exceptions.len(), 1);
     }
 }
