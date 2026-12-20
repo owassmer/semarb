@@ -16,6 +16,17 @@ use std::{
 use tape::shm::cells::CellsReader;
 use view::{scoped_key, Cell, GuardSource, Key, Market, SocketBook};
 
+// classified(measured_machine): 256 CoW shards match the 200k-book execution index (~780 entries/shard) so refresh() only clones dirty shards while async search workers hold publication()
+const PRICE_SHARDS: usize = 256;
+
+fn price_shard(source: &Source) -> usize {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut h);
+    let mask = u64::try_from(PRICE_SHARDS - 1).expect("price shard mask fits u64");
+    usize::try_from(h.finish() & mask).expect("price shard index fits usize")
+}
+
 fn clone_source(source: &Source) -> Source {
     match source {
         Source::Book(origin, key) => Source::Book(origin.clone(), key.clone()),
@@ -41,13 +52,15 @@ struct SeriesSlot {
     probe_key: (Key, Key, String),
 }
 
+type PriceShard = Arc<HashMap<Source, Result<Priced, &'static str>>>;
+
 pub(crate) struct Snapshot {
     pub(super) tracker: super::wire::Tracker,
     pub(super) run: u64,
     pub(super) chain: Option<[u8; 32]>,
     pub(crate) clocks: Arc<view::market::MarketClocks>,
     menu: Option<(u64, [u8; 32])>,
-    prices: Arc<HashMap<Source, Result<Priced, &'static str>>>,
+    prices: [PriceShard; PRICE_SHARDS],
     // The next cut is maintained beside the immutable priced cut. A
     // withdrawal is kept explicitly until that new cut becomes current.
     // A book is kept by its market slot, which names one book for the
@@ -62,6 +75,19 @@ pub(crate) struct Snapshot {
     reset: bool,
 }
 
+fn cow_shard_mut(
+    slot: &mut PriceShard,
+) -> &mut HashMap<Source, Result<Priced, &'static str>> {
+    if Arc::strong_count(slot) > 1 {
+        let cloned: HashMap<Source, Result<Priced, &'static str>> = slot
+            .iter()
+            .map(|(k, v)| (clone_source(k), v.clone()))
+            .collect();
+        *slot = Arc::new(cloned);
+    }
+    Arc::get_mut(slot).expect("unique price shard after CoW clone")
+}
+
 impl Snapshot {
     pub(super) fn open(ring: &Path, tracker: super::wire::Tracker) -> Result<Self, String> {
         Ok(Self {
@@ -70,7 +96,7 @@ impl Snapshot {
             run: CellsReader::open(&ring.with_extension("cells"))
                 .map_err(|e| e.to_string())?
                 .run(),
-            prices: Arc::default(),
+            prices: std::array::from_fn(|_| Arc::default()),
             books: HashMap::new(),
             book_slots: Vec::new(),
             book_sources: Vec::new(),
@@ -91,7 +117,7 @@ impl Snapshot {
             chain: self.chain,
             clocks: Arc::clone(&self.clocks),
             menu: self.menu,
-            prices: Arc::clone(&self.prices),
+            prices: std::array::from_fn(|i| Arc::clone(&self.prices[i])),
             books: HashMap::new(),
             book_slots: Vec::new(),
             book_sources: Vec::new(),
@@ -113,19 +139,10 @@ impl Snapshot {
         changed: &BTreeSet<usize>,
     ) -> Result<(), String> {
         self.advance(market, source, clocks, changed)?;
-        if Arc::strong_count(&self.prices) > 1 {
-            let cloned: HashMap<Source, Result<Priced, &'static str>> = self
-                .prices
-                .iter()
-                .map(|(k, v)| (clone_source(k), v.clone()))
-                .collect();
-            self.prices = Arc::new(cloned);
-        }
-        let prices = Arc::get_mut(&mut self.prices).ok_or("prior pricing still in flight")?;
         self.menu = None;
         self.chain = None;
         if std::mem::take(&mut self.reset) {
-            prices.clear();
+            self.prices = std::array::from_fn(|_| Arc::default());
         }
         for (slot, value) in self.books.drain() {
             if slot >= self.book_sources.len() {
@@ -144,27 +161,34 @@ impl Snapshot {
                         .ok_or("cached book source missing")?
                 }
             };
+            let shard = price_shard(src);
             match value {
                 Some(value) => {
-                    if let Some(existing) = prices.get_mut(src) {
+                    let shard_map = cow_shard_mut(&mut self.prices[shard]);
+                    if let Some(existing) = shard_map.get_mut(src) {
                         *existing = value;
-                    } else if let Source::Book(origin, key) = src {
-                        prices.insert(Source::Book(origin.clone(), key.clone()), value);
+                    } else {
+                        shard_map.insert(clone_source(src), value);
                     }
                 }
                 None => {
-                    prices.remove(src);
+                    if self.prices[shard].contains_key(src) {
+                        cow_shard_mut(&mut self.prices[shard]).remove(src);
+                    }
                 }
             }
         }
         for ((party, quantity), value) in self.series.drain() {
             let name = Source::Series(party, quantity);
+            let shard = price_shard(&name);
             match value {
                 Some(value) => {
-                    prices.insert(name, value);
+                    cow_shard_mut(&mut self.prices[shard]).insert(name, value);
                 }
                 None => {
-                    prices.remove(&name);
+                    if self.prices[shard].contains_key(&name) {
+                        cow_shard_mut(&mut self.prices[shard]).remove(&name);
+                    }
                 }
             }
         }
@@ -255,9 +279,9 @@ impl Snapshot {
         menu: [u8; 32],
         max_age_ns: u64,
     ) -> Result<Dependency, &'static str> {
-        let price = self
-            .prices
-            .get(&Source::of(source))
+        let key = Source::of(source);
+        let price = self.prices[price_shard(&key)]
+            .get(&key)
             .ok_or("order depends on a source outside the priced menu")?
             .as_ref()
             .map_err(|e| *e)?;
@@ -624,8 +648,24 @@ mod tests {
         let changed2 = folded.market.take_changed_slots();
         let clocks2 = clock_index.freeze(&mut folded.market, 22, &changed2);
         assert!(clocks2.revision > 1);
+        // Hold a concurrent `publication()` clone across `refresh` (matching live async search
+        // workers) and verify CoW sharding preserves `Arc::ptr_eq` on all >= 254 untouched shards
+        // while keeping the held publication's cuts intact!
+        let held_pub = snap.publication();
         snap.refresh(&folded.market, &mut source2, &clocks2, &changed2).expect("steady refresh");
         snap.menu = Some((22, menu_hash));
+        let unchanged_shards = held_pub
+            .prices
+            .iter()
+            .zip(&snap.prices)
+            .filter(|(a, b)| Arc::ptr_eq(a, b))
+            .count();
+        assert!(
+            unchanged_shards >= PRICE_SHARDS - 2,
+            "CoW refresh updating 1 book + 1 series must leave >= 254/256 shards Arc::ptr_eq (got {unchanged_shards})"
+        );
+        let dep_book1_held = held_pub.priced(&book_guard, 12, menu_hash, 1_000).expect("held pub book");
+        assert_eq!(dep_book1_held.publication.cut, 11);
         let dep_book2 = snap.priced(&book_guard, 22, menu_hash, 1_000).expect("priced book 2");
         let dep_ser2 = snap.priced(&series_guard, 22, menu_hash, 1_000).expect("priced series 2");
         assert_eq!(dep_book2.publication.slot, book_slot);
