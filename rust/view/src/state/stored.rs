@@ -266,7 +266,7 @@ impl Names {
             },
             Value::Inline { source, text } => ParamValue::Inline {
                 source: Source::of(self.scoped(*source)),
-                text: Text::from_bytes(self.bytes(*text)),
+                text: Text::of(self.bytes(*text).to_vec()),
             },
         }
     }

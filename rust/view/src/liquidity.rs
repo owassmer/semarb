@@ -413,6 +413,31 @@ impl Folded {
         }
         Some(ExecutionBook { canonical: canonical.clone(), authority, mirror })
     }
+
+    /// Same as [`Self::execution_book`], reusing an already-resolved [`Listing`] so callers never
+    /// re-resolve the same listing lineage twice.
+    pub fn execution_book_with_listing(
+        &self,
+        origin: &str,
+        listing: &crate::state::Listing,
+        at: &UtcInstant,
+    ) -> Option<ExecutionBook<'_>> {
+        let view = &self.view;
+        let Ok(mirror) = view.shared_book_mirror_binding_with_listing(origin, listing, at) else {
+            return None;
+        };
+        let canonical = match &mirror {
+            Some(m) => &m.canonical_listing,
+            None => &listing.agreement,
+        };
+        let authority = self.market.book(origin, canonical)?;
+        if retired(view, origin, listing, at)
+            || (mirror.is_some() && retired(view, origin, &view.listing(canonical)?, at))
+        {
+            return None;
+        }
+        Some(ExecutionBook { canonical: canonical.clone(), authority, mirror })
+    }
 }
 
 /// Maximum total native quantity that can take each side of a book.

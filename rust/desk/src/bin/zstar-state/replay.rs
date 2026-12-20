@@ -1074,9 +1074,10 @@ impl Run {
             return Ok(());
         }
         let panel = &mut self.panel;
+        let mut resolver = folded.view.listing_resolver();
         // A stratum holds the books a request labels, as the panel resolves them now.
         let draws = sampler.step(t, &mut |origin, listing| {
-            panel.labelable(folded, origin, listing)
+            panel.labelable_with(folded, &mut resolver, origin, listing)
         })?;
         self.report.sample_ns += started.elapsed().as_nanos();
         for draw in draws {

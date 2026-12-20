@@ -659,8 +659,10 @@ impl FollowState {
             } else {
                 let folded = self.tracker.folded();
                 let panel = &mut self.panel;
-                let draws = sampler
-                    .step(t, &mut |origin, listing| panel.labelable(folded, origin, listing))?;
+                let mut resolver = folded.view.listing_resolver();
+                let draws = sampler.step(t, &mut |origin, listing| {
+                    panel.labelable_with(folded, &mut resolver, origin, listing)
+                })?;
                 for draw in draws {
                     let issued = self.panel.request(
                         self.tracker.folded(),

@@ -1136,6 +1136,12 @@ fn labelable_admits_what_request_launches_on() {
     let mut panel = Fold::on_request(Vec::new(), Routes::default()).unwrap();
     assert!(panel.step(f.folded(), &t).unwrap().is_empty());
     assert_eq!(panel.labelable(f.folded(), "coinbase", &listing), Ok(()));
+    let mut resolver = f.view().listing_resolver();
+    assert_eq!(
+        panel.labelable_with(f.folded(), &mut resolver, "coinbase", &listing),
+        Ok(()),
+        "resolver-backed labelable matches uncached labelable"
+    );
     let market = ("coinbase".to_owned(), view::scoped_key(listing.id()));
     assert!(panel.admitted.contains_key(&market), "the resolution is kept");
     assert_eq!(panel.labelable(f.folded(), "coinbase", &listing), Ok(()), "and asked again, found");

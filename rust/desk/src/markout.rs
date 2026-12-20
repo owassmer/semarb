@@ -1828,6 +1828,7 @@ impl Fold {
     fn resolve_launch(
         &self,
         folded: &Folded,
+        resolver: Option<&mut view::ListingResolver<'_>>,
         listing_id: &Agreement,
         book_cut: u64,
         extent: BookExtent,
@@ -1840,7 +1841,11 @@ impl Fold {
         let mut target_keys: Vec<Key> = vec![key.1.clone()];
         let mut close: Option<exact::instant::UtcInstant> = None;
         let resolved = (|| -> Result<ResolvedLaunch, String> {
-            let listing = view.listing(listing_id).ok_or("no declaration")?;
+            let listing = match resolver {
+                Some(r) => r.listing_at(listing_id, now),
+                None => view.listing_at(listing_id, now),
+            }
+            .ok_or("no declaration")?;
             for p in &listing.params {
                 if let exact::schema::ParamValue::Agreement { agreement } = &p.value {
                     let ak = scoped_key(agreement.id());
@@ -1857,7 +1862,7 @@ impl Fold {
             match extent {
                 BookExtent::Full => {
                     let execution = folded
-                        .execution_book(&key.0, listing_id, now)
+                        .execution_book_with_listing(&key.0, &listing, now)
                         .ok_or("retired or disputed book")?;
                     if execution.mirror.is_some() || execution.authority.cut != book_cut {
                         return Err("mirror is not additional physical capacity".into());
@@ -1868,7 +1873,7 @@ impl Fold {
                         return Err("retired or disputed book".into());
                     }
                     if view
-                        .shared_book_mirror_binding(&key.0, listing_id, now)
+                        .shared_book_mirror_binding_with_listing(&key.0, &listing, now)
                         .map_err(|_| "retired or disputed book")?
                         .is_some()
                     {
@@ -1876,7 +1881,8 @@ impl Fold {
                     }
                 }
             }
-            let (venue, lot, tick, units, admits_sell) = Self::venue(view, &key.0, listing_id)?;
+            let (venue, lot, tick, units, admits_sell) =
+                Self::venue_for(view, &key.0, &listing, None, now)?;
             let conditions = view::terms::OrderConditions::read(&listing, &units)?;
             Ok(ResolvedLaunch {
                 venue: venue.map(Arc::new),
@@ -1928,7 +1934,8 @@ impl Fold {
         let resolved = match cached_hit {
             Some(r) => r?,
             None => {
-                let fresh = self.resolve_launch(folded, listing_id, book_cut, extent, key, &now);
+                let fresh =
+                    self.resolve_launch(folded, None, listing_id, book_cut, extent, key, &now);
                 let out_res = fresh.resolved.clone();
                 if let Some(w) = self.windows.get_mut(key) {
                     w.cached_terms = Some(fresh);
@@ -2099,6 +2106,28 @@ impl Fold {
     /// declaration, a venue's terms or a scheduled close moved. A sample draws only from books
     /// this admits, so its stated chance is a chance among books a request labels.
     pub fn labelable(&mut self, folded: &Folded, origin: &str, listing: &Agreement) -> Result<(), String> {
+        self.labelable_inner(folded, None, origin, listing)
+    }
+
+    /// Same as [`Self::labelable`], sharing `resolver`'s cached parent walks across sibling
+    /// listings checked during the same recount tick.
+    pub fn labelable_with(
+        &mut self,
+        folded: &Folded,
+        resolver: &mut view::ListingResolver<'_>,
+        origin: &str,
+        listing: &Agreement,
+    ) -> Result<(), String> {
+        self.labelable_inner(folded, Some(resolver), origin, listing)
+    }
+
+    fn labelable_inner(
+        &mut self,
+        folded: &Folded,
+        resolver: Option<&mut view::ListingResolver<'_>>,
+        origin: &str,
+        listing: &Agreement,
+    ) -> Result<(), String> {
         let view = &folded.view;
         if listing_stopped(view, origin, listing) {
             return Err("no standing book".into());
@@ -2122,7 +2151,7 @@ impl Fold {
         {
             return cached.resolved.as_ref().map(|_| ()).map_err(Clone::clone);
         }
-        let fresh = self.resolve_launch(folded, listing, book_cut, extent, &key, &now);
+        let fresh = self.resolve_launch(folded, resolver, listing, book_cut, extent, &key, &now);
         let verdict = fresh.resolved.as_ref().map(|_| ()).map_err(Clone::clone);
         self.admitted.insert(key, fresh);
         verdict

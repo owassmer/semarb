@@ -1956,6 +1956,12 @@ impl<'a> ListingResolver<'a> {
         let raw = self.view.listings.get(&scoped_key(agreement.id()))?;
         Some(self.view.resolve_using(raw, self.view.current_utc().as_ref(), Some(&mut self.walks)))
     }
+
+    /// Resolve `agreement` as of `at`, reusing cached parent walks across sibling listings.
+    pub fn listing_at(&mut self, agreement: &Agreement, at: &UtcInstant) -> Option<Listing> {
+        let raw = self.view.listings.get(&scoped_key(agreement.id()))?;
+        Some(self.view.resolve_using(raw, Some(at), Some(&mut self.walks)).0)
+    }
 }
 
 type ParentWalks<'a> = std::collections::HashMap<stored::Name, ParentWalk<'a>>;
@@ -8202,15 +8208,63 @@ impl View {
         Option<crate::liquidity::SharedBookMirrorBinding>,
         crate::liquidity::MirrorResolutionError,
     > {
+        self.shared_book_mirror_binding_inner(origin, listing, None, at)
+    }
+
+    /// Same as [`Self::shared_book_mirror_binding`], reusing an already-resolved [`Listing`] so
+    /// hot callers never re-resolve parent lineage twice.
+    pub fn shared_book_mirror_binding_with_listing(
+        &self,
+        origin: &str,
+        listing: &Listing,
+        at: &UtcInstant,
+    ) -> Result<
+        Option<crate::liquidity::SharedBookMirrorBinding>,
+        crate::liquidity::MirrorResolutionError,
+    > {
+        self.shared_book_mirror_binding_inner(origin, &listing.agreement, Some(listing), at)
+    }
+
+    fn shared_book_mirror_binding_inner(
+        &self,
+        origin: &str,
+        listing: &Agreement,
+        pre_resolved: Option<&Listing>,
+        at: &UtcInstant,
+    ) -> Result<
+        Option<crate::liquidity::SharedBookMirrorBinding>,
+        crate::liquidity::MirrorResolutionError,
+    > {
         use crate::liquidity::{MirrorResolutionError, SharedBookMirrorBinding};
         let Ok(code) = std::str::from_utf8(listing.id().code()) else {
             return Ok(None);
         };
-        let resolved_listing = self
-            .listings
-            .get(&scoped_key(listing.id()))
-            .map(|raw| self.resolved_listing(raw));
-        let ctx = build_term_context(code, resolved_listing.as_ref(), &[]);
+        // Fast path: skip `resolved_listing` + `build_term_context` completely when `origin` has
+        // no active `SharedBookMirror` term matching `code`'s suffix (true for Kalshi, PMUS,
+        // Coinbase, and every non-mirror ticker on IBKR).
+        let has_candidate = self.structural_venue_terms_for(origin).any(|record| {
+            is_term_active_at(record, at)
+                && matches!(
+                    &record.rule,
+                    VenueTermRule::SharedBookMirror(rule)
+                        if mirror_code(code, &rule.mirror_suffix, &rule.canonical_suffix).is_some()
+                )
+        });
+        if !has_candidate {
+            return Ok(None);
+        }
+        let owned_listing = match pre_resolved {
+            Some(_) => None,
+            None => self
+                .listings
+                .get(&scoped_key(listing.id()))
+                .map(|raw| self.resolved_listing(raw)),
+        };
+        let resolved_listing = match pre_resolved {
+            Some(l) => Some(l),
+            None => owned_listing.as_ref(),
+        };
+        let ctx = build_term_context(code, resolved_listing, &[]);
         let mut score: Option<usize> = None;
         let mut matches: Vec<(&VenueTermRecord, String)> = Vec::new();
         for record in self.structural_venue_terms_for(origin) {
