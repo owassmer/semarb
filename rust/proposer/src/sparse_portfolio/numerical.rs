@@ -77,6 +77,59 @@ fn magnitude(value: &Mag) -> f64 {
     sum
 }
 
+pub(crate) fn q_to_f64(value: &Q) -> f64 {
+    scalar(value)
+}
+
+/// Quantize a `[0, 1]` f64 separator hint onto the `2^-16` dyadic grid (guaranteed 1-limb
+/// exact rational) with zero `as` casts or saturating arithmetic.
+pub(crate) fn dyadic_unit(value: f64) -> Q {
+    if !value.is_finite() || value <= 0.0 {
+        return Q::zero();
+    }
+    if value >= 1.0 {
+        return Q::one();
+    }
+    // classified(wire_fact): binary64 exponent bias (1023).
+    const BIAS: u32 = 1023;
+    // classified(wire_fact): binary64 significand width (52 bits).
+    const MANTISSA_BITS: u32 = 52;
+    // classified(wire_fact): binary64 11-bit exponent mask (0x7ff).
+    const EXP_MASK: u64 = 0x7ff;
+    // classified(wire_fact): binary64 implicit leading significand bit (2^52).
+    const HIDDEN: u64 = 1_u64 << MANTISSA_BITS;
+    // classified(wire_fact): bit width of u64.
+    const U64_BITS: u32 = 64;
+    // classified(measured_machine): quantize f64 separator hints to 2^-16 dyadic grid (1-limb rationals).
+    const GRID_BITS: u32 = 16;
+    let bits = value.to_bits();
+    let exp = u32::try_from((bits >> MANTISSA_BITS) & EXP_MASK).expect("11-bit exponent fits u32");
+    if exp + GRID_BITS < BIAS {
+        return Q::zero();
+    }
+    let sig = (bits & (HIDDEN - 1)) | HIDDEN;
+    let total_shift = MANTISSA_BITS + BIAS - GRID_BITS;
+    if exp >= total_shift {
+        return Q::one();
+    }
+    let shift = total_shift - exp;
+    let scaled = if shift >= U64_BITS { 0 } else { sig >> shift };
+    if scaled == 0 {
+        return Q::zero();
+    }
+    let tz = scaled.trailing_zeros();
+    if tz >= GRID_BITS {
+        return Q::one();
+    }
+    let num = scaled >> tz;
+    let den = 1_u64 << (GRID_BITS - tz);
+    Q::from_u64_ratio(
+        Sign::Pos,
+        num,
+        exact::num::PosMag::from_u64(den).expect("positive power-of-two denominator"),
+    )
+}
+
 fn scalar(value: &Q) -> f64 {
     match value {
         Q::Zero => 0.0,
@@ -1141,6 +1194,101 @@ impl Dictionary {
         Ok(OptOutcome::Optimal)
     }
 
+    /// Pure-f64 incremental separator for `phase_one`: solves
+    /// `min -z+ + z- s.t. 0 <= y_j <= 1 (j < t), sum_j a_{k,j} y_j + z+ - z- <= 0 (k < cuts)`
+    /// in f64 without constructing `Q` matrices or running exact kernel verification on
+    /// intermediate cutting-plane rounds. Returns `Some((y_f64, shortfall_f64))` when optimal.
+    pub(crate) fn solve_f64_separator(
+        &mut self,
+        t: usize,
+        cut_rows: &[Vec<(usize, f64)>],
+    ) -> Result<Option<(Vec<f64>, f64)>> {
+        // classified(wire_fact): two split columns z+ and z- for the free shortfall scalar.
+        const SPLIT_COLS: usize = 2;
+        let native = t + SPLIT_COLS;
+        let total_rows = t + cut_rows.len();
+        let total_cols = native + total_rows;
+        if self.perturbed || self.rows.len() > total_rows || self.rows.len() < t {
+            self.reset_preserving_cache(1.0);
+        }
+        let fresh = self.rows.is_empty();
+        if fresh {
+            self.scale_b = 1.0;
+            self.scale_c = 1.0;
+            self.reduced = vec![0.0; total_cols];
+            self.reduced[t] = -1.0;
+            self.reduced[t + 1] = 1.0;
+        }
+        self.reduced.resize(total_cols, 0.0);
+        self.positions.resize(total_cols, 0);
+        self.incidence.resize_with(total_cols, Vec::new);
+        self.basic_row.resize(total_cols, usize::MAX);
+        let first = self.rows.len();
+        let mut pivot_cols: Vec<(usize, usize)> = Vec::new();
+        for i in first..total_rows {
+            self.rows.push(Vec::new());
+            self.basic.push(native + i);
+            self.basic_row[native + i] = i;
+            pivot_cols.clear();
+            if i < t {
+                self.rhs.push(1.0);
+                self.insert(i, i, 1.0);
+                let r = self.basic_row[i];
+                if r < first {
+                    pivot_cols.push((r, i));
+                }
+            } else {
+                self.rhs.push(0.0);
+                for &(j, val) in &cut_rows[i - t] {
+                    if val != 0.0 && val.is_finite() {
+                        self.insert(i, j, val);
+                        let r = self.basic_row[j];
+                        if r < first {
+                            pivot_cols.push((r, j));
+                        }
+                    }
+                }
+                self.insert(i, t, 1.0);
+                let rt = self.basic_row[t];
+                if rt < first {
+                    pivot_cols.push((rt, t));
+                }
+                self.insert(i, t + 1, -1.0);
+                let rt1 = self.basic_row[t + 1];
+                if rt1 < first {
+                    pivot_cols.push((rt1, t + 1));
+                }
+            }
+            for &(r, col) in &pivot_cols {
+                if let Some(&(_, k)) = self.incidence[col].iter().find(|&&(row, _)| row == i) {
+                    self.eliminate(i, r, k);
+                }
+            }
+            if self.rhs[i] < -NOISE {
+                self.infeasible.insert((native + i, i));
+            }
+        }
+        if self.optimize(PivotRule::Direction)? != OptOutcome::Optimal {
+            return Ok(None);
+        }
+        let mut y = vec![0.0; t];
+        let mut z_pos = 0.0;
+        let mut z_neg = 0.0;
+        for (&col, &val) in self.basic.iter().zip(&self.rhs) {
+            if !val.is_finite() {
+                return Ok(None);
+            }
+            if col < t {
+                y[col] = val.clamp(0.0, 1.0);
+            } else if col == t {
+                z_pos = val.max(0.0);
+            } else if col == t + 1 {
+                z_neg = val.max(0.0);
+            }
+        }
+        Ok(Some((y, z_pos - z_neg)))
+    }
+
     pub(crate) fn recover(
         &self,
         matrix: &SparseMatrix,
@@ -2086,6 +2234,18 @@ mod column_tests {
         for invalid in [-1.0, f64::NAN, f64::INFINITY] {
             assert!(dyadic(invalid).is_none());
         }
+        assert!(dyadic_unit(-0.5).is_zero());
+        assert!(dyadic_unit(0.0).is_zero());
+        assert!(dyadic_unit(1.0) == Q::one());
+        assert!(dyadic_unit(1.5) == Q::one());
+        assert!(
+            dyadic_unit(0.5)
+                == Q::from_u64_ratio(Sign::Pos, 1, exact::num::PosMag::from_u64(2).unwrap())
+        );
+        assert!(
+            dyadic_unit(0.375)
+                == Q::from_u64_ratio(Sign::Pos, 3, exact::num::PosMag::from_u64(8).unwrap())
+        );
     }
 
     #[test]

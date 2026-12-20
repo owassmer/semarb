@@ -1526,78 +1526,39 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
             }
         }
     }
+    let bounds_f64: Vec<f64> = d
+        .bounds
+        .iter()
+        .map(crate::sparse_portfolio::numerical::q_to_f64)
+        .collect();
+    let build_f64_row = |activity: &[Q], active_cols: &[usize]| -> Vec<(usize, f64)> {
+        let mut row = Vec::new();
+        for (j, &r) in active_cols.iter().enumerate() {
+            let v = crate::sparse_portfolio::numerical::q_to_f64(&activity[r]) - bounds_f64[r];
+            if v != 0.0 && v.is_finite() {
+                row.push((j, v));
+            }
+        }
+        row
+    };
+    let mut f64_cut_rows: Vec<Vec<(usize, f64)>> = values
+        .iter()
+        .map(|act| build_f64_row(act, &active))
+        .collect();
+    let mut f64_dict = crate::sparse_portfolio::numerical::Dictionary::default();
+    let mut use_f64_sep = true;
+    // classified(measured_machine): minimum f64 shortfall to attempt fast f64 cutting-plane separation before final exact kernel verification.
+    const F64_SEP_TOL: f64 = 1.0e-7;
+    // classified(measured_machine): strict minimum cut progress in f64 before accepting a fast f64 separator cut.
+    const F64_CUT_EPS: f64 = 1.0e-9;
+
     let mut master = GrowingMaster::default();
     let mut iter = 0usize;
-    loop {
-        iter += 1;
-        check_deadline()?;
-        let last = values.last().ok_or_else(|| invalid("empty phase one"))?;
-        for (r, (a, b)) in last.iter().zip(&d.bounds).enumerate() {
-            if !included[r] && q_lt(a, b) {
-                master = GrowingMaster::default();
-                active.push(r);
-                included[r] = true;
-            }
-        }
-        let mut rows = Rows::default();
-        let t = active.len();
-        for j in 0..t {
-            let i = rows.push(Q::one());
-            rows.add(i, j, Q::one());
-        }
-        for activity in &values {
-            let i = rows.push(Q::zero());
-            for (j, &r) in active.iter().enumerate() {
-                rows.add(i, j, activity[r].sub(&d.bounds[r]));
-            }
-            rows.add(i, t, Q::one());
-            rows.add(i, t + 1, Q::one().neg());
-        }
-        let mut cost = vec![Q::zero(); t];
-        cost.extend([Q::one().neg(), Q::one()]);
-        let lp = rows.minimize(cost, &mut master)?;
-        let shortfall = lp.objective.neg();
-        if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
-            eprintln!(
-                "support: n={} active={t} rows={} pivots={} cuts={}",
-                d.columns,
-                d.bounds.len(),
-                lp.pivots,
-                values.len()
-            );
-        }
-        if shortfall.is_zero() {
-            let support = expand_seed_dists(dists, &lp.dual[t..]);
-            if profile {
-                eprintln!(
-                    "phase_one scopes={} rows={} atoms={} path=cutting_plane_witness iters={iter} active={t} cuts={} seconds={:.3}",
-                    d.scopes.len(),
-                    d.bounds.len(),
-                    d.atoms.len(),
-                    values.len(),
-                    began.elapsed().as_secs_f64()
-                );
-            }
-            return Ok(Some(support));
-        }
-        let mut y = vec![Q::zero(); d.bounds.len()];
-        for (&r, price) in active.iter().zip(&lp.primal) {
-            y[r] = price.clone();
-        }
-        let (least, mut p) = price(d, &zero, &y, &Q::zero(), &Q::zero())?;
-        if !q_lt(&least.add(&q_dot(&y, &d.bounds)?), &shortfall) {
-            if profile {
-                eprintln!(
-                    "phase_one scopes={} rows={} atoms={} path=cutting_plane_infeasible iters={iter} active={t} cuts={} seconds={:.3}",
-                    d.scopes.len(),
-                    d.bounds.len(),
-                    d.atoms.len(),
-                    values.len(),
-                    began.elapsed().as_secs_f64()
-                );
-            }
-            return Ok(None);
-        }
+    let push_separated_point = |y: &[Q],
+                                mut p: FactoredPoint,
+                                values: &mut Vec<Vec<Q>>,
+                                dists: &mut Vec<SeedDist>|
+     -> Result<()> {
         // At zero prices whole sets of simultaneous contacts tie. Retain
         // the initial contacts on every bit absent from the separating
         // objective. Otherwise a new settlement point gratuitously
@@ -1645,11 +1606,148 @@ fn phase_one(d: &FactoredDomain) -> Result<Option<Support>> {
                     base: Arc::clone(&info.base),
                     overrides,
                 });
-                continue;
+                return Ok(());
             }
         }
         values.push(evaluate(d, &zero, &p)?.2);
         dists.push(SeedDist::Point(p));
+        Ok(())
+    };
+
+    loop {
+        iter += 1;
+        check_deadline()?;
+        let last = values.last().ok_or_else(|| invalid("empty phase one"))?;
+        let mut active_grew = false;
+        for (r, (a, b)) in last.iter().zip(&d.bounds).enumerate() {
+            if !included[r] && q_lt(a, b) {
+                master = GrowingMaster::default();
+                active.push(r);
+                included[r] = true;
+                active_grew = true;
+            }
+        }
+        if active_grew {
+            f64_dict = crate::sparse_portfolio::numerical::Dictionary::default();
+            f64_cut_rows = values
+                .iter()
+                .map(|act| build_f64_row(act, &active))
+                .collect();
+        } else if f64_cut_rows.len() < values.len() {
+            for act in &values[f64_cut_rows.len()..] {
+                f64_cut_rows.push(build_f64_row(act, &active));
+            }
+        }
+
+        // Fast pure-f64 separation loop: while f64 sees a positive shortfall and 1-limb dyadic
+        // separator `y_q` produces a strictly violating exact cut `p`, advance in sub-millisecond
+        // f64 without rebuilding `Q` matrices or invoking exact kernel verification until
+        // convergence (where the final exact `rows.minimize` certifies the Support or Farkas ray).
+        if use_f64_sep && !active.is_empty() {
+            if let Some((y_f64, shortfall_f64)) =
+                f64_dict.solve_f64_separator(active.len(), &f64_cut_rows)?
+            {
+                if shortfall_f64 > F64_SEP_TOL {
+                    let mut y_q = vec![Q::zero(); d.bounds.len()];
+                    let mut y_q_f64 = vec![0.0; active.len()];
+                    let mut any_nz = false;
+                    for (j, (&r, &val)) in active.iter().zip(&y_f64).enumerate() {
+                        let q = crate::sparse_portfolio::numerical::dyadic_unit(val);
+                        if !q.is_zero() {
+                            any_nz = true;
+                            y_q_f64[j] = crate::sparse_portfolio::numerical::q_to_f64(&q);
+                            y_q[r] = q;
+                        }
+                    }
+                    if any_nz {
+                        let (least, p) = price(d, &zero, &y_q, &Q::zero(), &Q::zero())?;
+                        let new_gap = crate::sparse_portfolio::numerical::q_to_f64(
+                            &least.add(&q_dot(&y_q, &d.bounds)?),
+                        );
+                        let mut existing_min = f64::INFINITY;
+                        for row in &f64_cut_rows {
+                            let mut dot = 0.0;
+                            for &(j, a) in row {
+                                dot -= a * y_q_f64[j];
+                            }
+                            if dot < existing_min {
+                                existing_min = dot;
+                            }
+                        }
+                        if new_gap.is_finite()
+                            && existing_min.is_finite()
+                            && new_gap + F64_CUT_EPS < existing_min
+                        {
+                            push_separated_point(&y_q, p, &mut values, &mut dists)?;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut rows = Rows::default();
+        let t = active.len();
+        for j in 0..t {
+            let i = rows.push(Q::one());
+            rows.add(i, j, Q::one());
+        }
+        for activity in &values {
+            let i = rows.push(Q::zero());
+            for (j, &r) in active.iter().enumerate() {
+                rows.add(i, j, activity[r].sub(&d.bounds[r]));
+            }
+            rows.add(i, t, Q::one());
+            rows.add(i, t + 1, Q::one().neg());
+        }
+        let mut cost = vec![Q::zero(); t];
+        cost.extend([Q::one().neg(), Q::one()]);
+        let lp = rows.minimize(cost, &mut master)?;
+        let shortfall = lp.objective.neg();
+        if std::env::var_os("SEMARB_JOINT_PROFILE").is_some() {
+            eprintln!(
+                "support: n={} active={t} rows={} pivots={} cuts={}",
+                d.columns,
+                d.bounds.len(),
+                lp.pivots,
+                values.len()
+            );
+        }
+        if shortfall.is_zero() {
+            let support = expand_seed_dists(dists, &lp.dual[t..]);
+            if profile {
+                eprintln!(
+                    "phase_one scopes={} rows={} atoms={} path=cutting_plane_witness iters={iter} active={t} cuts={} seconds={:.3}",
+                    d.scopes.len(),
+                    d.bounds.len(),
+                    d.atoms.len(),
+                    values.len(),
+                    began.elapsed().as_secs_f64()
+                );
+            }
+            return Ok(Some(support));
+        }
+        let mut y = vec![Q::zero(); d.bounds.len()];
+        for (&r, price) in active.iter().zip(&lp.primal) {
+            y[r] = price.clone();
+        }
+        let (least, p) = price(d, &zero, &y, &Q::zero(), &Q::zero())?;
+        if !q_lt(&least.add(&q_dot(&y, &d.bounds)?), &shortfall) {
+            if profile {
+                eprintln!(
+                    "phase_one scopes={} rows={} atoms={} path=cutting_plane_infeasible iters={iter} active={t} cuts={} seconds={:.3}",
+                    d.scopes.len(),
+                    d.bounds.len(),
+                    d.atoms.len(),
+                    values.len(),
+                    began.elapsed().as_secs_f64()
+                );
+            }
+            return Ok(None);
+        }
+        // Once the exact LP is needed for a sub-tolerance or tight cut, finish exact cleanly.
+        use_f64_sep = false;
+        push_separated_point(&y, p, &mut values, &mut dists)?;
     }
 }
 
