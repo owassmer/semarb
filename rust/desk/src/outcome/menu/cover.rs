@@ -15,12 +15,115 @@ struct Cached {
     lots: Lots,
     full: GridCover,
     conditional: Option<GridCover>,
+    /// Exact rational prefix sums `pref[0..=n_cells]` of a verified cell probability vector
+    /// `u_i >= 0, sum_i u_i == 1` certifying `opt(ordinary) <= 0` by weak duality.
+    zero_dual_prefix: Option<Arc<[Q]>>,
+}
+
+fn closed_cell_index(end: &End, n_cells: usize) -> Option<usize> {
+    let End::Closed { value } = end else {
+        return None;
+    };
+    let idx = match value {
+        Q::Zero => 0usize,
+        Q::Of {
+            sign: exact::num::Sign::Pos,
+            size,
+        } if size.denom() == &PosMag::one() && size.numer().as_mag().limb_len() <= 1 => {
+            match usize::try_from(size.numer().as_mag().limb_at(0)) {
+                Ok(v) => v,
+                Err(_) => return None,
+            }
+        }
+        Q::Of { .. } => return None,
+    };
+    (idx < n_cells).then_some(idx)
+}
+
+/// Extract exact rational prefix sums `pref[0..=n_cells]` of the ordinary cell dual weights
+/// whenever a single-leaf zero-optimum certificate proves `upper == 0` with `u_i >= 0`, `sum u == 1`.
+fn extract_zero_dual_prefix(program: &Problem, cover: &GridCover) -> Option<Arc<[Q]>> {
+    if !cover.upper.is_zero() || !cover.lower.is_zero() || !program.exceptions.is_empty() {
+        return None;
+    }
+    let [interval_cover::Node::Leaf { dual, .. }] = cover.proof.as_slice() else {
+        return None;
+    };
+    let base_rows = program.resources.len() + program.routes.len() + program.limits.len();
+    let n_cells = program.domain.len();
+    if n_cells == 0 || dual.len() < base_rows + 2 * n_cells {
+        return None;
+    }
+    let mut sum = Q::zero();
+    let mut pref = Vec::with_capacity(n_cells + 1);
+    pref.push(Q::zero());
+    for i in 0..n_cells {
+        let u = dual[base_rows + 2 * i + 1].neg();
+        if u.is_negative() {
+            return None;
+        }
+        sum = sum.add(&u);
+        pref.push(sum.clone());
+    }
+    if sum != Q::one() {
+        return None;
+    }
+    Some(Arc::from(pref))
+}
+
+/// Exact rational weak-duality check: given prefix sums `pref[0..=n_cells]` of a probability
+/// distribution `u >= 0, sum u == 1` over `0..n_cells`, returns `true` iff every leg satisfies
+/// `leg.cash + sum_i u_i * payout_leg(i) <= 0`. By weak duality, this unconditionally proves
+/// `min_{i in ordinary} net_i · x <= 0` (hence `full.lower == 0` and `conditional.lower == 0`)
+/// for every `x >= 0`, with zero LP solves.
+fn dual_certifies_zero(pref: &[Q], n_cells: usize, legs: &[interval_cover::Leg]) -> bool {
+    if pref.len() != n_cells + 1 || !pref[0].is_zero() || pref[n_cells] != Q::one() {
+        return false;
+    }
+    for leg in legs {
+        let mut net = leg.cash.clone();
+        for strip in &leg.strips {
+            let Some(lo) = closed_cell_index(&strip.interval.low, n_cells) else {
+                return false;
+            };
+            let Some(hi) = closed_cell_index(&strip.interval.high, n_cells) else {
+                return false;
+            };
+            if lo > hi {
+                return false;
+            }
+            let mass = pref[hi + 1].sub(&pref[lo]);
+            if !mass.is_zero() {
+                net = net.add(&strip.payout.mul(&mass));
+            }
+        }
+        if net.is_positive() {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Default)]
 pub(in crate::outcome) struct Memo(std::sync::Mutex<BTreeMap<Group, Arc<Cached>>>);
 
 impl Memo {
+    fn certifies_zero(
+        &self,
+        group: &Group,
+        n_cells: usize,
+        legs: &[interval_cover::Leg],
+    ) -> Result<bool, String> {
+        let prior = self.0.lock().map_err(|_| "interval cache")?.get(group).cloned();
+        let Some(old) = prior else {
+            return Ok(false);
+        };
+        let Some(pref) = &old.zero_dual_prefix else {
+            return Ok(false);
+        };
+        Ok(dual_certifies_zero(pref, n_cells, legs))
+    }
+
     fn solve(&self, group: Group, program: Problem, lots: Lots) -> Result<(Arc<Cached>, bool), String> {
         let prior = self.0.lock().map_err(|_| "interval cache")?.get(&group).cloned();
         if let Some(old) = prior.filter(|v| v.program == program && v.lots == lots) {
@@ -35,14 +138,23 @@ impl Memo {
         // Independent voids can rule out strict improvement in every
         // completion. An ordinary optimum still competes against holding
         // in the original world set. It establishes no structural surplus.
-        let conditional = if full.lower.is_zero() && !program.exceptions.is_empty() {
+        let (conditional, zero_dual_prefix) = if full.lower.is_zero() && !program.exceptions.is_empty() {
             let mut ordinary = program.clone();
             ordinary.exceptions.clear();
-            Some(checked(&ordinary)?)
+            let cond = checked(&ordinary)?;
+            let dual = extract_zero_dual_prefix(&ordinary, &cond);
+            (Some(cond), dual)
         } else {
-            None
+            let dual = extract_zero_dual_prefix(&program, &full);
+            (None, dual)
         };
-        let current = Arc::new(Cached { program, lots, full, conditional });
+        let current = Arc::new(Cached {
+            program,
+            lots,
+            full,
+            conditional,
+            zero_dual_prefix,
+        });
         self.0.lock().map_err(|_| "interval cache")?.insert(group, current.clone());
         Ok((current, false))
     }
@@ -179,6 +291,19 @@ fn candidate(
         }
     }
     if legs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if memo.certifies_zero(&group, ordinary.len(), &legs)? {
+        if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            eprintln!(
+                "interval_cover books={} levels={} cells={} domain_worlds={} exceptions={} constraints=0 reused=dual full_positive=false conditional_positive=false",
+                members.len(),
+                legs.len(),
+                ordinary.len(),
+                menu.domain.worlds.len(),
+                exceptional.len(),
+            );
+        }
         return Ok(Vec::new());
     }
     let detailed = || {
@@ -543,5 +668,157 @@ mod basket_tests {
             "unrelated factors must collapse to 1 projected ordinary cell"
         );
         assert_eq!(cached.program.exceptions.len(), 1);
+    }
+
+    #[test]
+    fn exact_zero_dual_witness_reuses_on_non_arb_tick_and_breaks_on_arb_crossing() {
+        let (mut scoped, funds, leg) = one_take(10);
+        let (fold, agreement, venue, settlement, lot, ask, bid) = eth_market();
+        let mut folded = fold.folded().clone();
+        let make_book = |ask_price: Q, qty: Q| {
+            let asks = [BookLevel {
+                price: ask_price,
+                qty: qty.clone(),
+            }];
+            let bids = [BookLevel {
+                price: bid.clone(),
+                qty,
+            }];
+            (bids, asks)
+        };
+        let qty = Q::from_u64(10);
+        // Two-outcome ordinary world {0, 1} + void refund: buying Yes at >= 55c cannot have a
+        // positive floor across both {0, 1}, so ordinary optimum == 0 with dual weight u = [1, 0].
+        let non_arb_ask = intake::forecast::number("55/100").unwrap();
+        let (bids1, asks1) = make_book(non_arb_ask, qty.clone());
+        let menu = &mut scoped.menus[0];
+        folded.market.snapshot(
+            "kalshi",
+            1,
+            &agreement,
+            BookExtent::Full,
+            &bids1,
+            &asks1,
+            None,
+            view::OriginState {
+                epoch: 0,
+                in_maintenance: false,
+            },
+            false,
+            None,
+            1,
+            menu.at,
+            None,
+        );
+        menu.inventory = Arc::new(LiquidityInventory::at(&folded, &menu.now).into());
+        let factor = ScopeFactor::Rows {
+            claims: vec![0],
+            rows: vec![
+                vec![Some(Resolution::Determined(Q::zero()))],
+                vec![Some(Resolution::Determined(Q::one()))],
+            ],
+            observation: true,
+        };
+        menu.domain = Arc::new(
+            WorldDomain::compile(menu.domain.claims.clone(), &[factor], &[]).unwrap(),
+        );
+        let build_live = |bids: [BookLevel; 1], asks: [BookLevel; 1]| {
+            Arc::new(LiveBook {
+                account: funds.pools[0].account.clone(),
+                origin: leg.origin.clone(),
+                listing: Arc::new(fold.view().listing(&agreement).unwrap()),
+                key: leg.listing.clone(),
+                agreement: agreement.clone(),
+                bids: Arc::from(bids),
+                asks: Arc::from(asks),
+                venue: venue.clone(),
+                settlement: Some(settlement.clone()),
+                lot: lot.clone(),
+                tick: PosQ::one(),
+                units: Q::one(),
+                admits_buy: true,
+                admits_sell: false,
+                quotes: vec![],
+                immediate: true,
+                resting: false,
+                plans: Arc::default(),
+                compiled_scope: Default::default(),
+                buy_routes: Default::default(),
+                sell_routes: Default::default(),
+            })
+        };
+        let book1 = build_live(bids1, asks1);
+        menu.alternatives.truncate(1);
+        let mut refused = BTreeMap::new();
+        offer(menu, std::slice::from_ref(&book1), &[0], &mut refused);
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(menu.alternatives.len(), 1, "non-arb ask must yield no cover basket");
+
+        // Positive liveness witness: `zero_dual_prefix` was extracted and cached!
+        let roster = vec![(
+            book1.origin.clone(),
+            book1.key.clone(),
+            book1.account.clone(),
+            book1.admits_buy,
+            book1.admits_sell,
+        )];
+        let memo = menu.domain.basket(roster);
+        let group = (0usize, scoped_key(settlement.asset.id()));
+        let cached_before = memo.cover.0.lock().unwrap().get(&group).cloned().unwrap();
+        assert!(
+            cached_before.zero_dual_prefix.is_some(),
+            "ordinary zero-optimum must extract exact Q weak-duality prefix witness"
+        );
+
+        // Cut 2: ask ticks from 55c to 56c (different Problem -> exact program cache misses,
+        // but exact-Q weak-duality fast-path certifies zero without re-solving or replacing Cached!).
+        let tick2_ask = intake::forecast::number("56/100").unwrap();
+        let (bids2, asks2) = make_book(tick2_ask, qty);
+        folded.market.snapshot(
+            "kalshi",
+            1,
+            &agreement,
+            BookExtent::Full,
+            &bids2,
+            &asks2,
+            None,
+            view::OriginState {
+                epoch: 0,
+                in_maintenance: false,
+            },
+            false,
+            None,
+            2,
+            menu.at,
+            None,
+        );
+        menu.inventory = Arc::new(LiquidityInventory::at(&folded, &menu.now).into());
+        let book2 = build_live(bids2, asks2);
+        offer(menu, std::slice::from_ref(&book2), &[0], &mut refused);
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(menu.alternatives.len(), 1);
+        let cached_after = memo.cover.0.lock().unwrap().get(&group).cloned().unwrap();
+        assert!(
+            Arc::ptr_eq(&cached_before, &cached_after),
+            "non-arb price tick must be certified via exact-Q weak-duality witness without LP re-solve"
+        );
+
+        // Adversarial control: verify dual_certifies_zero rejects any leg with positive reduced cost
+        // (`cash = -50/100, payout = 1` on cell 0 with weight 1 -> net = +50/100 > 0).
+        let pref = cached_before.zero_dual_prefix.as_ref().unwrap();
+        let arb_leg = interval_cover::Leg {
+            id: 0,
+            route_id: 0,
+            cash: intake::forecast::number("-50/100").unwrap(),
+            strips: vec![Strip {
+                interval: band(0, 1).unwrap(),
+                payout: Q::one(),
+            }],
+        };
+        assert!(
+            !dual_certifies_zero(pref, 2, &[arb_leg]),
+            "positive-reduced-cost leg must reject zero-dual shortcut and trigger full LP solve"
+        );
+        let _ = ask;
     }
 }
