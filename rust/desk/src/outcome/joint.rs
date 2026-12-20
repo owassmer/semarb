@@ -218,14 +218,17 @@ impl Joint {
         }
         let check_surplus = tier == Some(Tier::CertifiedSurplus);
         let mut total_shortfall = Q::zero();
+        let mut changed_shortfall = Q::zero();
         for scope in self.mdd_checks.iter() {
-            let has_exposure = scope.per_mark.iter().any(|mt| {
-                !mt.held_payoffs.is_empty()
-                    || mt.col_legs.iter().any(|cl| {
-                        !units[cl.column].is_zero()
-                            || (check_surplus && units[cl.column] != self.hold[cl.column])
-                    })
-            });
+            let has_change = scope
+                .per_mark
+                .iter()
+                .any(|mt| mt.col_legs.iter().any(|cl| units[cl.column] != self.hold[cl.column]));
+            let has_exposure = has_change
+                || scope.per_mark.iter().any(|mt| {
+                    !mt.held_payoffs.is_empty()
+                        || mt.col_legs.iter().any(|cl| !units[cl.column].is_zero())
+                });
             if !has_exposure {
                 continue;
             }
@@ -291,14 +294,13 @@ impl Joint {
             }
             let min_mdd = min_mdd.ok_or("mdd solvency: scope has no mark endpoints")?;
             if min_mdd.compare(&min_worlds) == Cmp::Less {
-                total_shortfall = total_shortfall.add(&min_worlds.sub(&min_mdd));
-            }
-            if check_surplus {
-                let has_change = scope
-                    .per_mark
-                    .iter()
-                    .any(|mt| mt.col_legs.iter().any(|cl| units[cl.column] != self.hold[cl.column]));
+                let gap = min_worlds.sub(&min_mdd);
+                total_shortfall = total_shortfall.add(&gap);
                 if has_change {
+                    changed_shortfall = changed_shortfall.add(&gap);
+                }
+            }
+            if check_surplus && has_change {
                     let mut min_worlds_diff: Option<Q> = None;
                     for w in 0..fscope.worlds {
                         let mut diff = Q::zero();
@@ -364,7 +366,6 @@ impl Joint {
                                 .into(),
                         );
                     }
-                }
             }
         }
         if total_shortfall.is_positive() {
@@ -372,6 +373,8 @@ impl Joint {
             if !low_finite.sub(&total_shortfall).is_positive() {
                 return Err("mdd solvency: partial-void world breaches positive wealth".into());
             }
+        }
+        if changed_shortfall.is_positive() {
             return Err(
                 "mdd solvency: partial-void world lies strictly below compact world grid".into(),
             );
@@ -4565,6 +4568,15 @@ mod mdd_solvency_tests {
             verdict,
             Err("mdd solvency: partial-void world breaches positive wealth".to_owned()),
             "verify_mdd_solvency must catch 2-of-20 partial-void insolvency"
+        );
+        // Meta-Law #3 isolation control: holding the same 3 positions UNCHANGED (`units == hold == 0`)
+        // with strictly positive solvent wealth (`order_loss > 0`) MUST NOT fail the island on a
+        // partial-void gap below `min_worlds` when zero columns change on this scope.
+        assert!(
+            joint
+                .verify_mdd_solvency(&[Q::zero()], Some(Tier::CredalGrowth))
+                .is_ok(),
+            "unchanged solvent holding on compact-void scope must not crash unrelated scopes in the island"
         );
 
         // Positive control: a safe single-leg Buy on `c_3` with zero holdings on `c_0..c_2` and
