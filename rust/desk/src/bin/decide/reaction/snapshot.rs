@@ -18,17 +18,6 @@ use view::{scoped_key, Cell, GuardSource, Key, Market, SocketBook};
 
 // classified(measured_machine): 32-slot dense CoW chunks keep each book-price CoW copy to ~2 KB with zero Source key heap allocations on steady-state book ticks
 const BOOK_PRICE_CHUNK: usize = 32;
-// classified(measured_machine): 256-shard book-name-to-slot index only mutates when a brand-new book slot enters (zero CoW clones on steady-state price ticks)
-const BOOK_INDEX_SHARDS: usize = 256;
-
-fn book_index_shard(origin: &str, key: &Key) -> usize {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    origin.hash(&mut h);
-    key.hash(&mut h);
-    let mask = u64::try_from(BOOK_INDEX_SHARDS - 1).expect("book index shard mask fits u64");
-    usize::try_from(h.finish() & mask).expect("book index shard fits usize")
-}
 
 #[derive(Clone)]
 struct Priced {
@@ -50,7 +39,7 @@ struct SeriesSlot {
 
 type BookPriceEntry = Option<Result<Priced, &'static str>>;
 type BookPriceChunk = Arc<[BookPriceEntry; BOOK_PRICE_CHUNK]>;
-type BookIndexShard = Arc<HashMap<(String, Key), usize>>;
+type BookIndexMap = Arc<std::sync::RwLock<HashMap<(String, Key), usize>>>;
 type SeriesPrices = Arc<HashMap<(Key, Key), Result<Priced, &'static str>>>;
 
 fn empty_book_chunk() -> BookPriceChunk {
@@ -66,9 +55,11 @@ pub(crate) struct Snapshot {
     // Dense market-slot-indexed 32-slot CoW chunks for book prices (zero Source key allocations
     // on steady-state CoW copies while async search workers hold `publication()`).
     book_prices: Vec<BookPriceChunk>,
-    // Sharded `(origin, listing_key) -> market_slot` index; mutates ONLY when a brand-new slot
-    // enters for the first time during a market epoch (zero mutations on steady-state ticks).
-    book_index: [BookIndexShard; BOOK_INDEX_SHARDS],
+    // Monotone append-only `(origin, listing_key) -> market_slot` index within one market epoch
+    // (replaced cleanly with a fresh `Arc` on `was_reset == true`). Held `publication()` snapshots
+    // isolate price state via `book_prices` chunks so inserting a brand-new slot never clones any
+    // existing keys or mutates a held cut's visible slots.
+    book_index: BookIndexMap,
     // Tiny map of published measurement series (~30 entries total).
     series_prices: SeriesPrices,
     // The next cut is maintained beside the immutable priced cut. A
@@ -94,7 +85,7 @@ impl Snapshot {
                 .map_err(|e| e.to_string())?
                 .run(),
             book_prices: Vec::new(),
-            book_index: std::array::from_fn(|_| Arc::default()),
+            book_index: Arc::new(std::sync::RwLock::new(HashMap::new())),
             series_prices: Arc::default(),
             books: HashMap::new(),
             book_slots: Vec::new(),
@@ -117,7 +108,7 @@ impl Snapshot {
             clocks: Arc::clone(&self.clocks),
             menu: self.menu,
             book_prices: self.book_prices.clone(),
-            book_index: std::array::from_fn(|i| Arc::clone(&self.book_index[i])),
+            book_index: Arc::clone(&self.book_index),
             series_prices: Arc::clone(&self.series_prices),
             books: HashMap::new(),
             book_slots: Vec::new(),
@@ -148,11 +139,11 @@ impl Snapshot {
         let was_reset = std::mem::take(&mut self.reset);
         if was_reset {
             self.book_prices.clear();
-            self.book_index = std::array::from_fn(|_| Arc::default());
+            self.book_index = Arc::new(std::sync::RwLock::new(HashMap::new()));
             self.series_prices = Arc::default();
         }
         let books_drained = self.books.len();
-        let mut new_indexed = 0usize;
+        let mut new_entries: Vec<((String, Key), usize)> = Vec::new();
         for (slot, value) in self.books.drain() {
             let chunk_idx = slot / BOOK_PRICE_CHUNK;
             let offset = slot % BOOK_PRICE_CHUNK;
@@ -166,11 +157,8 @@ impl Snapshot {
                             .cell(slot)
                             .ok_or("changed book outside the frozen market")?;
                         let key = scoped_key(cell.listing.id());
-                        let shard = book_index_shard(&cell.origin, &key);
-                        Arc::make_mut(&mut self.book_index[shard])
-                            .insert((cell.origin.clone(), key), slot);
+                        new_entries.push(((cell.origin.clone(), key), slot));
                         self.book_indexed[slot] = true;
-                        new_indexed += 1;
                     }
                     if chunk_idx >= self.book_prices.len() {
                         self.book_prices
@@ -185,6 +173,16 @@ impl Snapshot {
                         }
                     }
                 }
+            }
+        }
+        let new_indexed = new_entries.len();
+        if !new_entries.is_empty() {
+            let mut index = self
+                .book_index
+                .write()
+                .map_err(|_| "book index lock poisoned".to_owned())?;
+            for (name, slot) in new_entries {
+                index.insert(name, slot);
             }
         }
         if !self.series.is_empty() {
@@ -305,9 +303,12 @@ impl Snapshot {
         let entry = match source {
             GuardSource::Book { origin, listing } => {
                 let key = scoped_key(listing.id());
-                let shard = book_index_shard(origin, &key);
-                let &slot = self.book_index[shard]
+                let slot = self
+                    .book_index
+                    .read()
+                    .map_err(|_| "book index lock poisoned")?
                     .get(&(origin.clone(), key))
+                    .copied()
                     .ok_or("order depends on a source outside the priced menu")?;
                 self.book_prices
                     .get(slot / BOOK_PRICE_CHUNK)
@@ -686,21 +687,14 @@ mod tests {
         let clocks2 = clock_index.freeze(&mut folded.market, 22, &changed2);
         assert!(clocks2.revision > 1);
         // Hold a concurrent `publication()` clone across `refresh` (matching live async search
-        // workers) and verify steady-state book price updates leave ALL 256/256 `book_index` shards
-        // `Arc::ptr_eq` (zero `Source` key cloning or index mutations) while keeping the held
-        // publication's cuts intact!
+        // workers) and verify steady-state book price updates share the exact append-only
+        // `book_index` Arc (zero key cloning) while keeping the held publication's cuts isolated!
         let held_pub = snap.publication();
         snap.refresh(&folded.market, &mut source2, &clocks2, &changed2).expect("steady refresh");
         snap.menu = Some((22, menu_hash));
-        let unchanged_index_shards = held_pub
-            .book_index
-            .iter()
-            .zip(&snap.book_index)
-            .filter(|(a, b)| Arc::ptr_eq(a, b))
-            .count();
-        assert_eq!(
-            unchanged_index_shards, BOOK_INDEX_SHARDS,
-            "steady-state price refresh must leave all {BOOK_INDEX_SHARDS} book_index shards Arc::ptr_eq"
+        assert!(
+            Arc::ptr_eq(&held_pub.book_index, &snap.book_index),
+            "steady-state refresh must share append-only book_index Arc with zero cloning"
         );
         assert!(
             !Arc::ptr_eq(&held_pub.book_prices[0], &snap.book_prices[0]),

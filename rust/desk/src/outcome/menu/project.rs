@@ -628,6 +628,7 @@ impl Projector {
         let utc = view::terms::utc_from_wall_ns(at.wall_ns);
         let reread = std::mem::take(&mut self.reread);
         self.moved_series.push(clocks.changed_series_shared());
+        let moved_series_batches = self.moved_series.len();
         for moved in std::mem::take(&mut self.moved_series) {
             for key in moved.iter() {
                 if !self.series.contains(key) {
@@ -636,6 +637,7 @@ impl Projector {
             }
         }
         self.step_ticks(view, reread);
+        let t_ticks = profile.then(|| started.elapsed().as_secs_f64());
         let slots = std::mem::take(&mut self.slots);
         // Books whose terms must be resolved again, and books whose cell alone changed.
         let (resolve, holders_by_origin) = self.invalidate(view, &bankroll, &utc)?;
@@ -991,11 +993,11 @@ impl Projector {
         let (inventory, reaches_s, depth_s, reserved_s) =
             self.inventory(view, &dirty_slots, &exposed, &moved_origins, &bankroll, &utc)?;
         self.cut = Some(view.cut_u64());
-        if let (Some(inv), Some(sl), Some(res), Some(bk), Some(cl)) =
-            (t_inv, t_slots, t_resolve, t_books, t_claims)
+        if let (Some(ticks_s), Some(inv), Some(sl), Some(res), Some(bk), Some(cl)) =
+            (t_ticks, t_inv, t_slots, t_resolve, t_books, t_claims)
         {
             eprintln!(
-                "projector_advance cut={} reread={} invalid={} resolve={} resolved={} changed={} slots={} fast_skipped={} dirty_slots={} secs={:.3} inv={:.3} slots_s={:.3} res_s={:.3} books_s={:.3} claims_s={:.3} reaches_s={:.3} depth_s={:.3} reserved_s={:.3}",
+                "projector_advance cut={} reread={} invalid={} resolve={} resolved={} changed={} slots={} fast_skipped={} dirty_slots={} moved_series={} ticks_len={} secs={:.3} ticks_s={:.3} inv={:.3} slots_s={:.3} res_s={:.3} books_s={:.3} claims_s={:.3} reaches_s={:.3} depth_s={:.3} reserved_s={:.3}",
                 view.cut_u64(),
                 reread,
                 invalid_count,
@@ -1005,8 +1007,11 @@ impl Projector {
                 slots.len(),
                 fast_skipped,
                 dirty_slots.len(),
+                moved_series_batches,
+                self.ticks.len(),
                 started.elapsed().as_secs_f64(),
-                inv,
+                ticks_s,
+                inv - ticks_s,
                 sl - inv,
                 res - sl,
                 bk - res,
@@ -1570,10 +1575,11 @@ impl Projector {
             invalid.extend(self.excluded.range(first..).map(|(name, _)| name).take_while(|name| name.0 == *origin).cloned());
         }
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+            let t_post = t_inv_start.elapsed().as_secs_f64();
             top_readers.sort_by_key(|a| std::cmp::Reverse(a.0));
             top_readers.truncate(5);
             eprintln!(
-                "projector_invalidate cut={} reset={} invalid={} readers={} listings={} agreements={} terms_s={:.3} acct_s={:.3} changes_s={:.3} readers_s={:.3} top_readers={:?} acct_diff={:?} recourse_diff={:?} acct_terms_diff={:?} venue_terms_diff={:?} source_diff={:?}",
+                "projector_invalidate cut={} reset={} invalid={} readers={} listings={} agreements={} terms_s={:.3} acct_s={:.3} changes_s={:.3} readers_s={:.3} post_s={:.3} top_readers={:?} acct_diff={:?} recourse_diff={:?} acct_terms_diff={:?} venue_terms_diff={:?} source_diff={:?}",
                 view.cut_u64(),
                 reset_full,
                 invalid.len(),
@@ -1584,6 +1590,7 @@ impl Projector {
                 t_acct - t_terms,
                 t_changes - t_acct,
                 t_readers - t_changes,
+                t_post - t_readers,
                 top_readers,
                 acct_diff_origins,
                 recourse_diff_origins,
