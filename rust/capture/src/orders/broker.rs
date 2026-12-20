@@ -16,7 +16,7 @@ pub(super) struct Pool {
     pub live: BTreeMap<String, TwsOrderSession>,
     pub sessions: Arc<BTreeMap<String, (String, u32)>>,
     connecting: BTreeMap<String, Connecting>,
-    pub waiting: Vec<(Instant, String, PendingSubmission)>,
+    pub waiting: Vec<(Instant, String, OrderSubmission)>,
     pub ready: bool,
 }
 impl Pool {
@@ -67,7 +67,7 @@ impl Pool {
             .insert(host.into(), Connecting { result, worker });
         Ok(())
     }
-    pub fn collect(&mut self, out: &mut VecDeque<PendingSubmission>) {
+    pub fn collect(&mut self, out: &mut VecDeque<OrderSubmission>) {
         let mut failed = BTreeMap::new();
         self.connecting.retain(|host, dial| {
             match dial.result.try_recv() {

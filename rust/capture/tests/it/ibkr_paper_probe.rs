@@ -587,8 +587,6 @@ fn live_ibkr_paper_custodian_order_drill() {
         sources_dir: None,
         word_path: Some(word_file),
         trust: Arc::new(TrustStore::webpki_mozilla()),
-        bus: None,
-        ops: None,
         enable_feeds: false,
     };
     let runner = thread::spawn(move || run(cfg, StopSignal::new()));
@@ -787,8 +785,6 @@ fn live_ibkr_paper_generic_manifest_capture_and_replay_equivalence() {
         sources_dir: None,
         word_path: None,
         trust: Arc::new(TrustStore::webpki_mozilla()),
-        bus: None,
-        ops: None,
         enable_feeds: true,
     };
 

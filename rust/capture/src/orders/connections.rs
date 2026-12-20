@@ -63,14 +63,18 @@ impl Demand {
 }
 
 impl Warmup {
-    pub(super) fn request(&self, templates: &[view::Exercise], expires: &[u64]) -> Result<(), String> {
+    pub(crate) fn request(&self, requests: &[view::OrderRequest]) -> Result<(), String> {
         let mut next = BTreeMap::<String, Demand>::new();
         let now = tape::clock::now().monotonic_ns;
-        for (template, &deadline) in templates.iter().zip(expires) {
+        for request in requests {
+            let deadline = if request.deadline_monotonic_ns > 0 {
+                request.deadline_monotonic_ns
+            } else {
+                u64::MAX
+            };
             if deadline <= now {
                 continue;
             }
-            let request = &template.request;
             let demand = next.entry(request.origin.clone()).or_default();
             demand.until = demand.until.max(deadline);
             if matches!(request.act, view::Act::Cancel { .. }) {

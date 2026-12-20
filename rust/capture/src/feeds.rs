@@ -629,7 +629,6 @@ fn record_stream_closed(
     origin: &str,
     reason: &str,
 ) {
-    sink.close_market(origin, stream_id);
     let payload = json!({
         "schema": 1,
         "origin": origin,
@@ -2022,7 +2021,6 @@ fn sign_ws_jwt(creds: &Credentials, origin: &str) -> Result<Option<String>, Stri
 #[allow(clippy::too_many_arguments)]
 fn record_ws_out(
     sink: &AsyncTapeSink,
-    cells: &mut Option<crate::MarketSocket>,
     stream_id: u64,
     origin: &str,
     channel: &str,
@@ -2047,18 +2045,15 @@ fn record_ws_out(
         kind: 1,
         payload,
     };
-    let env = sink.sequence_with_own_cells(clock::now(), frame, class)
+    let _ = sink
+        .sequence(clock::now(), frame, class)
         .ok_or("sequence outgoing websocket frame")?;
-    if let Some(cells) = cells {
-        cells.deliver(&env);
-    }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn send_ws_init(
     ws: &mut WsConnection,
-    cells: &mut Option<crate::MarketSocket>,
     spec: &WsStreamSpec,
     origin: &str,
     account: &str,
@@ -2101,7 +2096,7 @@ fn send_ws_init(
             }
             *cmd_id += 1;
             ws.send_text_nonblocking_safe(&sent).map_err(|e| format!("ws send init: {e}"))?;
-            record_ws_out(sink, cells, stream_id, origin, &spec.channel, account, recorded.into_bytes())?;
+            record_ws_out(sink, stream_id, origin, &spec.channel, account, recorded.into_bytes())?;
         }
     }
     Ok(())
@@ -2260,7 +2255,6 @@ fn sync_ws_symbol_diff(
     account: &str,
     stream_id: u64,
     sink: &AsyncTapeSink,
-    cells: &mut Option<crate::MarketSocket>,
     creds: &Credentials,
     authed: bool,
     shard_idx: usize,
@@ -2304,7 +2298,7 @@ fn sync_ws_symbol_diff(
         let (sent, recorded) = declared_message(&message, &with)?.ok_or("the removal message is absent")?;
         *cmd_id += 1;
         ws.send_text_nonblocking_safe(&sent).map_err(|e| format!("ws send del: {e}"))?;
-        record_ws_out(sink, cells, stream_id, origin, &spec.channel, account, recorded.into_bytes())?;
+        record_ws_out(sink, stream_id, origin, &spec.channel, account, recorded.into_bytes())?;
         for s in remove {
             subscribed.remove(&s);
         }
@@ -2362,7 +2356,7 @@ fn sync_ws_symbol_diff(
         *cmd_id += 1;
         *subs_sent += 1;
         ws.send_text_nonblocking_safe(&sent).map_err(|e| format!("ws send add: {e}"))?;
-        record_ws_out(sink, cells, stream_id, origin, &spec.channel, account, recorded.into_bytes())?;
+        record_ws_out(sink, stream_id, origin, &spec.channel, account, recorded.into_bytes())?;
     }
     budget.sent = 0;
     budget.chunk.clear();
@@ -2394,27 +2388,6 @@ struct LiveWsConn {
     /// The second at which the next symbol comes inside the stream's expiry window, where it
     /// declares one and a symbol is still outside it.
     window_due_at: Option<u64>,
-    /// The books this socket holds, written to their cells in shared memory as each frame is
-    /// read; `None` where the socket's channel states no book or the run publishes no cells.
-    cells: Option<crate::MarketSocket>,
-}
-
-impl LiveWsConn {
-    /// After a subscription sync: the books of the symbols this socket no longer subscribes are
-    /// no longer held.
-    fn unsubscribed(&mut self, before: Option<BTreeSet<String>>) {
-        if let (Some(before), Some(cells)) = (before, self.cells.as_mut()) {
-            let gone: BTreeSet<String> = before.difference(&self.subscribed).cloned().collect();
-            if !gone.is_empty() {
-                cells.unsubscribed(&gone);
-            }
-        }
-    }
-
-    /// What a subscription sync compares against, where the socket holds books.
-    fn subscribed_before(&self) -> Option<BTreeSet<String>> {
-        self.cells.as_ref().map(|_| self.subscribed.clone())
-    }
 }
 
 /// Send the application keepalive a stream's template declares, once its interval has passed.
@@ -2523,10 +2496,8 @@ fn dial_nonblocking_ws(
         ),
         ..Messages::default()
     };
-    let mut cells = sink.socket_cells(origin, &spec.channel, account, stream_id);
     send_ws_init(
         &mut ws,
-        &mut cells,
         spec,
         origin,
         account,
@@ -2560,7 +2531,6 @@ fn dial_nonblocking_ws(
         last_ping: now,
         last_keepalive: now,
         window_due_at: None,
-        cells,
     })
 }
 
@@ -2767,43 +2737,27 @@ fn process_ws_payload(
     } else {
         None
     };
-    // The socket's thread writes its own market cells below, from the receipt.
-    let Some(receipt) = sink.sequence_with_own_cells(
-        stamp,
-        Record::Frame {
-            stream_id,
-            origin: origin.to_owned(),
-            channel: spec.channel.clone(),
-            account: account.to_owned(),
-            direction: Direction::In,
-            kind: frame_kind,
-            payload,
-        },
-        storage_class,
-    ) else {
+    if sink
+        .sequence(
+            stamp,
+            Record::Frame {
+                stream_id,
+                origin: origin.to_owned(),
+                channel: spec.channel.clone(),
+                account: account.to_owned(),
+                direction: Direction::In,
+                kind: frame_kind,
+                payload,
+            },
+            storage_class,
+        )
+        .is_none()
+    {
         stop.trigger("tape_write_error");
         return WsFrameOutcome {
             action: WsFrameAction::Stop,
             sub_acked,
         };
-    };
-    // The socket's books, read from the frame as sequenced and written to their cells here, on
-    // the socket's own thread, with no fold between the wire and the cell.
-    if let Some(cells) = conn.cells.as_mut() {
-        // Each listing lifecycle the frame stated that differs from what this socket stated
-        // before: recorded for the catalog, after the frame that stated it.
-        for (source, event) in cells.deliver(&receipt) {
-            if sink
-                .sequence_with_own_cells(clock::now(), intake::lifecycle::encode_record(stream_id, source, &event), StorageClass::Custody)
-                .is_none()
-            {
-                stop.trigger("tape_write_error");
-                return WsFrameOutcome {
-                    action: WsFrameAction::Stop,
-                    sub_acked,
-                };
-            }
-        }
     }
     if let Some(bytes) = post_enqueue_scan {
         if !discovery.submit(stream_id, stamp, bytes) {
@@ -3041,7 +2995,6 @@ pub fn run_dynamic_ws_pool(
                         let (discovered, s_ver) = symbol_bus.snapshot(assignment, &slot.revision);
                         let (live_set, window_due_at) = stream_symbols(&spec, &symbol_bus, discovered);
                         c.window_due_at = window_due_at;
-                        let before = c.subscribed_before();
                         match sync_ws_symbol_diff(
                             &mut c.ws,
                             &spec,
@@ -3049,7 +3002,6 @@ pub fn run_dynamic_ws_pool(
                             &account,
                             c.stream_id,
                             &sink,
-                            &mut c.cells,
                             &creds,
                             authed,
                             slot.slot_idx,
@@ -3078,7 +3030,6 @@ pub fn run_dynamic_ws_pool(
                             Ok(SyncStep::Reconnect(reason)) => failure = Some(reason),
                             Err(_) => failure = Some("symbol_sync_error"),
                         }
-                        c.unsubscribed(before);
                     }
                 }
             }
@@ -3356,7 +3307,6 @@ pub fn run_sharded_ws_worker(
                     let (discovered, s_ver) = symbol_bus.global_snapshot(assignment);
                     let (live_set, window_due_at) = stream_symbols(&spec, &symbol_bus, discovered);
                     conn.window_due_at = window_due_at;
-                    let before = conn.subscribed_before();
                     match sync_ws_symbol_diff(
                         &mut conn.ws,
                         &spec,
@@ -3364,7 +3314,6 @@ pub fn run_sharded_ws_worker(
                         &account,
                         conn.stream_id,
                         &sink,
-                        &mut conn.cells,
                         &creds,
                         authed,
                         slot_label,
@@ -3390,7 +3339,6 @@ pub fn run_sharded_ws_worker(
                         }
                         Ok(SyncStep::Reconnect(_)) | Err(_) => break,
                     }
-                    conn.unsubscribed(before);
                 }
             }
 

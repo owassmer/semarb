@@ -20,9 +20,6 @@ fn boundary(test: impl FnOnce(&Submitter, &TapeWriter, &StopSignal)) {
     let (fold, ledger) = applier::spawn(
         Arc::clone(&writer),
         writer.tap(usize::MAX).expect("tap"),
-        None,
-        None,
-        run_id,
         Arc::new(capture::latency::LatencyRegistry::new()),
         stop.clone(),
     )

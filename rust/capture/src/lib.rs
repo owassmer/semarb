@@ -22,15 +22,14 @@
 
 mod accounts;
 pub mod applier;
-pub mod decisions;
 pub mod feeds;
 pub mod governing;
 pub mod governor;
+pub mod grants;
 pub mod latency;
 pub use intake::liquidity;
 pub mod orders;
 pub mod pinning;
-pub mod pins;
 pub mod pools;
 
 use std::collections::BTreeMap;
@@ -247,14 +246,6 @@ pub struct CaptureConfig {
     /// ([`codec::terms::locate_sources_dir`]).
     pub sources_dir: Option<PathBuf>,
     pub word_path: Option<PathBuf>,
-    /// Where this run's one fold publishes its steps for other processes. The fold runs with
-    /// or without it.
-    pub bus: Option<applier::Bus>,
-    /// Keep the ops store beside the tape ([`intake::ops`]), a carried checkpoint taken every
-    /// this many receipts and at the run's end: the fold starts from the newest full checkpoint
-    /// a checkpointer built from the store (`capture checkpoint`). `None` keeps no store, and
-    /// every start folds the tape from its first record.
-    pub ops: Option<std::num::NonZeroU64>,
     pub trust: Arc<TrustStore>,
     /// Whether to launch background venue/NTP network workers (`true` in production; `false` in
     /// isolated loopback order-boundary drills so unit tests never dial the public internet).
@@ -269,107 +260,6 @@ pub fn available_bytes(dir: &Path) -> Result<u64, String> {
     frsize
         .checked_mul(avail)
         .ok_or_else(|| "statvfs free-byte multiplication overflow".to_owned())
-}
-
-/// Build the next full checkpoints of an ops store this build keeps beside the tape `tape`, from
-/// the store alone ([`intake::ops::advance`]), reading governing bodies from `blob_dir` or the
-/// tape's own blob store as capture does: the store of the whole fold, or with `plane` the store
-/// of that plane's fold ([`intake::ops::plane_dir`]). The store is the one in this build's forms
-/// ([`intake::ops::identity`]), which the capture of the same release writes.
-pub fn checkpoint(
-    tape: &Path,
-    plane: Option<codec::Plane>,
-    blob_dir: Option<PathBuf>,
-    every: std::num::NonZeroU64,
-    keep: intake::ops::Keep,
-    each: &mut dyn FnMut(&intake::ops::Advanced),
-) -> Result<Vec<intake::ops::Advanced>, String> {
-    let forms = intake::ops::identity();
-    let dir = match plane {
-        Some(plane) => intake::ops::plane_dir(tape, &forms, plane),
-        None => intake::ops::store_dir(tape, &forms),
-    };
-    let blobs = match blob_dir {
-        Some(dir) => tape::blob::BlobStore::new(dir),
-        None => tape::blob::BlobStore::for_tape_dir(tape),
-    };
-    intake::ops::advance(&dir, Some(blobs), every, keep, each).map_err(|err| format!("{}: {err}", dir.display()))
-}
-
-/// What an independent fold of a tape found of the ops store beside it ([`verify_store`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Verified {
-    /// One past the last receipt the store's restart stands at, and the cold fold was taken to.
-    pub through: u64,
-    /// The publisher's chain there as this binary folds the tape from its first record.
-    pub cold_chain: [u8; 32],
-    /// The publisher's chain there as a restart from the store holds it.
-    pub stored_chain: [u8; 32],
-    /// Whether the two publishers' snapshots are the same bytes.
-    pub same_state: bool,
-}
-
-impl Verified {
-    /// Whether this binary, restarted from the store, holds what it holds folding the tape.
-    pub fn holds(&self) -> bool {
-        self.cold_chain == self.stored_chain && self.same_state
-    }
-}
-
-/// Hold the ops store beside `tape` to this binary's own fold of the tape: restart a publisher
-/// from the store as capture's start does ([`intake::ops::restore_dir`]), fold the tape from its
-/// first record to the same receipt with nothing from the store, and compare the publishers'
-/// chains and snapshots. A store is continued by its forms, so the release before this one may
-/// have written it with another fold of the same forms: where that fold read the tape as this
-/// one does, the two agree, and a restart from the store is this binary's own state. Where they
-/// differ, this binary reads the recorded tape differently from the one that stored it, and the
-/// tape, not the store, is what it starts from. The whole fold's store, or with `plane` the
-/// custody plane's.
-pub fn verify_store(tape: &Path, plane: Option<codec::Plane>, blob_dir: Option<PathBuf>) -> Result<Verified, String> {
-    let forms = intake::ops::identity();
-    let blobs = match blob_dir {
-        Some(dir) => tape::blob::BlobStore::new(dir),
-        None => tape::blob::BlobStore::for_tape_dir(tape),
-    };
-    let (dir, fold) = match plane {
-        None => (intake::ops::store_dir(tape, &forms), intake::Fold::exact_with_blob_store(blobs.clone())),
-        Some(codec::Plane::Custody) => (
-            intake::ops::plane_dir(tape, &forms, codec::Plane::Custody),
-            intake::Fold::custody_with_blob_store(blobs.clone()).for_plane(codec::Plane::Custody),
-        ),
-        Some(codec::Plane::Catalog) => (
-            intake::ops::plane_dir(tape, &forms, codec::Plane::Catalog),
-            intake::Fold::exact_with_blob_store(blobs.clone()).for_plane(codec::Plane::Catalog),
-        ),
-        Some(other) => {
-            return Err(format!("capture folds no {} plane of its own", intake::ops::plane_name(other)));
-        }
-    };
-    let restored = intake::ops::restore_dir(&dir, Some(blobs), u64::MAX, |cut| intake::ops::begins_run(tape, cut))
-        .map_err(|err| format!("{}: {err}", dir.display()))?
-        .ok_or_else(|| format!("{} holds no checkpoint to restart from", dir.display()))?;
-    let through = restored.publisher.taken();
-    let mut cold = intake::bus::Publisher::new(fold);
-    let mut reader =
-        tape::store::TapeReader::open(tape).map_err(|err| format!("open the tape {}: {err}", tape.display()))?;
-    while reader.next_seq().0 < through {
-        let at = reader.next_seq();
-        let env = reader
-            .read_next()
-            .map_err(|err| format!("read the tape at {at:?}: {err}"))?
-            .ok_or_else(|| format!("the tape ends at {at:?}, before the store's {through}"))?;
-        cold.take(&env).map_err(|err| format!("fold the tape at {at:?}: {err}"))?;
-    }
-    let same_state = match (cold.snapshot(), restored.publisher.snapshot()) {
-        (Ok(folded), Ok(stored)) => folded == stored,
-        _ => return Err("a publisher's session is held elsewhere".to_owned()),
-    };
-    Ok(Verified {
-        through,
-        cold_chain: cold.chain(),
-        stored_chain: restored.publisher.chain(),
-        same_state,
-    })
 }
 
 /// This build: the SHA-256 of the running binary, which a run records in its `Began`. A binary
@@ -434,66 +324,15 @@ fn receipt_stamp(drained: clock::Stamp, arrived_wall_ns: Option<u64>) -> (clock:
     }
 }
 
-/// Publish directly into the one sequence shared by the hot stream and
-/// archive. No disk-worker dequeue or compression precedes live publication.
-/// Each socket applies its own market frames directly to shared-memory book cells
-/// from frame 1 — no global recovery queue, spool, or ready gate.
-pub(crate) struct MarketSocket(intake::book_cells::SocketCells);
-
-impl MarketSocket {
-    fn open(
-        sink: &AsyncTapeSink,
-        origin: &str,
-        channel: &str,
-        account: &str,
-        stream_id: u64,
-    ) -> Option<Self> {
-        let cells = sink.cells()?;
-        let socket = intake::book_cells::SocketCells::of(
-            Arc::clone(cells),
-            Arc::clone(sink.codecs()),
-            Arc::clone(sink.guards()),
-            origin,
-            channel,
-            account,
-            stream_id,
-        )?;
-        Some(Self(socket))
-    }
-
-    pub(crate) fn deliver(&mut self, env: &tape::record::Envelope) -> Vec<(u64, view::Event)> {
-        let Record::Frame { direction, payload, .. } = &env.record else {
-            unreachable!("socket delivery must be a frame")
-        };
-        match direction {
-            Direction::In => self.0.frame(payload, env.seq.0, env.stamp),
-            Direction::Out => self.0.outbound(payload, env.seq.0, env.stamp),
-        }
-        self.0.take_stated()
-    }
-
-    pub(crate) fn unsubscribed(&mut self, symbols: &std::collections::BTreeSet<String>) {
-        self.0.unsubscribed(symbols);
-    }
-}
-
 pub struct AsyncTapeSink {
     writer: Arc<TapeWriter>,
     latency: Arc<latency::LatencyRegistry>,
-    /// The market's cells, which the sockets write, where this run publishes them.
-    cells: Option<Arc<tape::shm::cells::Cells>>,
-    /// The guards the sockets check each frame against.
-    guards: Arc<intake::guards::GuardBook>,
     /// What each catalog endpoint has recorded in this run ([`Self::page_is_news`]).
     recorded: Arc<Mutex<Recorded>>,
     /// The reader bindings of the source bundle this run loaded and records onto its tape: how
     /// every frame this sink takes is read.
     codecs: Arc<codec::Codecs>,
     stop: StopSignal,
-    /// The market writer of each stream and channel whose frames reach the market's cells through
-    /// this sink (REST polls, the brokerage's session): every one but a WebSocket's, whose thread
-    /// writes its own ([`Self::sequence_with_own_cells`]).
-    market: Mutex<MarketWriters>,
 }
 /// The entity kind byte of a listing's declaration in [`view::Event::declares`].
 const LISTING: u8 = b'L';
@@ -547,17 +386,10 @@ impl Recorded {
         self.listings.contains(&entity) || self.restored.contains(&entity)
     }
 }
-type MarketWriters = std::collections::HashMap<
-    (String, u64, String),
-    Arc<Mutex<MarketSocket>>,
->;
-
 impl AsyncTapeSink {
     pub fn attach(
         writer: Arc<TapeWriter>,
         latency: Arc<latency::LatencyRegistry>,
-        cells: Option<Arc<tape::shm::cells::Cells>>,
-        guards: Arc<intake::guards::GuardBook>,
         codecs: Arc<codec::Codecs>,
         stop: StopSignal,
     ) -> Result<Arc<Self>, String> {
@@ -567,12 +399,9 @@ impl AsyncTapeSink {
         Ok(Arc::new(Self {
             writer,
             latency,
-            cells,
-            guards,
             recorded: Arc::new(Mutex::new(Recorded::default())),
             codecs,
             stop,
-            market: Mutex::new(std::collections::HashMap::new()),
         }))
     }
     /// This run's reader bindings, shared with every decoder of its frames.
@@ -621,87 +450,37 @@ impl AsyncTapeSink {
     pub fn enqueue(&self, stamp:clock::Stamp,record:Record,class:StorageClass)->bool {
         self.sequence(stamp,record,class).is_some()
     }
-    /// Sequence one record and hand back its receipt, as the tape holds it, and give a frame the
-    /// declarations place on the market to its stream's writer of the market's cells, on this
-    /// thread. A record the sequencer refuses stops the run, and there is no receipt.
-    pub(crate) fn sequence(&self, stamp:clock::Stamp,record:Record,class:StorageClass)->Option<Arc<tape::record::Envelope>> {
-        let receipt=self.sequence_with_own_cells(stamp,record,class)?;
-        self.market_frame(&receipt);
-        Some(receipt)
-    }
-    fn socket_cells(
-        &self, origin: &str, channel: &str, account: &str, stream_id: u64,
-    ) -> Option<MarketSocket> {
-        MarketSocket::open(self, origin, channel, account, stream_id)
-    }
-
-    /// The market's cells of a frame this sink sequenced: its stream's writer reads it
-    /// ([`intake::book_cells::SocketCells::frame`]), made the first time the stream and channel
-    /// are seen.
-    fn market_frame(&self, receipt: &Arc<tape::record::Envelope>) {
-        let Record::Frame { origin, channel, account, stream_id, .. } = &receipt.record else {
-            return;
+    /// Sequence one record directly onto the single tape writer and measure `stamp_to_sequence`.
+    pub(crate) fn sequence(
+        &self,
+        stamp: clock::Stamp,
+        record: Record,
+        class: StorageClass,
+    ) -> Option<Arc<tape::record::Envelope>> {
+        let series = if let Record::Frame {
+            origin,
+            direction: Direction::In,
+            ..
+        } = &record
+        {
+            Some(self.latency.series(origin, "stamp_to_sequence"))
+        } else {
+            None
         };
-        if self.cells.is_none() || self.codecs.capture_record(origin, channel).is_some() {
-            return;
-        }
-        let socket = {
-            use std::collections::hash_map::Entry;
-            let mut writers = self.market.lock().expect("market writers poisoned");
-            match writers.entry((origin.clone(), *stream_id, channel.clone())) {
-                Entry::Occupied(entry) => Arc::clone(entry.get()),
-                Entry::Vacant(entry) => {
-                    let Some(socket) = self.socket_cells(origin, channel, account, *stream_id) else {
-                        return;
-                    };
-                    Arc::clone(entry.insert(Arc::new(Mutex::new(socket))))
-                }
-            }
-        };
-        // Decode outside the registry lock. A large REST page may not stall
-        // another connection or race the broker's request/session bindings.
-        let stated = {
-            let mut writer = socket.lock().expect("market socket poisoned");
-            writer.deliver(receipt)
-        };
-        for (source, event) in stated {
-            let record = intake::lifecycle::encode_record(*stream_id, source, &event);
-            if self.sequence_with_own_cells(clock::now(), record, StorageClass::Custody).is_none() {
-                return;
-            }
-        }
-    }
-
-    fn close_market(&self, origin: &str, stream_id: u64) {
-        self.market.lock().expect("market writers poisoned")
-            .retain(|(name, id, _), _| name != origin || *id != stream_id);
-    }
-    /// Sequence one record whose thread writes its market cells itself (a WebSocket's, which
-    /// holds its socket's writer): [`Self::sequence`] without the sink's writer.
-    pub(crate) fn sequence_with_own_cells(&self, stamp:clock::Stamp,record:Record,class:StorageClass)->Option<Arc<tape::record::Envelope>> {
-        let series=if let Record::Frame{origin,direction:Direction::In,..}=&record {
-            Some(self.latency.series(origin,"stamp_to_sequence"))
-        } else {None};
-        let receipt=match self.writer.ingest(stamp,record,class) {
-            Ok(receipt)=>receipt,
-            Err(err)=>{
+        let receipt = match self.writer.ingest(stamp, record, class) {
+            Ok(receipt) => receipt,
+            Err(err) => {
                 eprintln!("capture: failed to sequence receipt: {err}");
                 self.stop.trigger("tape_write_error");
                 return None;
             }
         };
-        if let Some(series)=series {
-            if let Some(ns)=clock::now().monotonic_ns.checked_sub(stamp.monotonic_ns){series.record_ns(ns);}
+        if let Some(series) = series {
+            if let Some(ns) = clock::now().monotonic_ns.checked_sub(stamp.monotonic_ns) {
+                series.record_ns(ns);
+            }
         }
         Some(receipt)
-    }
-    /// The books' cells in shared memory, which each socket that holds a book writes.
-    pub(crate) fn cells(&self) -> Option<&Arc<tape::shm::cells::Cells>> {
-        self.cells.as_ref()
-    }
-    /// The resting orders' guards, checked where each guarded book is written.
-    pub(crate) fn guards(&self) -> &Arc<intake::guards::GuardBook> {
-        &self.guards
     }
 }
 
@@ -754,15 +533,28 @@ fn cleanup_on_startup_error(
     err
 }
 
-/// Run the custodian until `--stop-file`, `--floor`, a write error, or an external `StopSignal`
-/// triggers.
+/// Run the custodian standalone until `--stop-file`, `--floor`, a write error, or `stop` triggers.
 pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
-    run_with(config, stop, |_, _| {})
+    run_with_one_view(config, stop, applier::NoopConsumer, |_| Ok(Vec::new()))
 }
 
-fn run_with(
+/// Run the ONE-`View` custodian with an in-process [`applier::StepConsumer`] (strictly fast
+/// microsecond steps on the `"one-view"` thread) and a background worker factory receiving
+/// [`applier::OneViewContext`] (running pricing/search and decision publication OFF `"one-view"`).
+pub fn run_with_one_view(
     config: CaptureConfig,
     stop: StopSignal,
+    consumer: impl applier::StepConsumer,
+    spawn_workers: impl FnOnce(applier::OneViewContext) -> Result<Vec<JoinHandle<()>>, String>,
+) -> Result<String, String> {
+    run_inner(config, stop, consumer, spawn_workers, |_, _| {})
+}
+
+fn run_inner(
+    config: CaptureConfig,
+    stop: StopSignal,
+    consumer: impl applier::StepConsumer,
+    spawn_workers: impl FnOnce(applier::OneViewContext) -> Result<Vec<JoinHandle<()>>, String>,
     start: impl FnOnce(&AsyncTapeSink, &AtomicU64),
 ) -> Result<String, String> {
     let _ = raise_nofile_limit();
@@ -798,51 +590,9 @@ fn run_with(
         .map_err(|err| format!("activate custody lane {}: {err}", config.directory.display()))?;
 
     let run_id = clock::now().wall_ns;
-    let ops = config.ops.map(|carry_every| applier::Ops { forms: intake::ops::identity(), carry_every });
     let latency_registry = Arc::new(latency::LatencyRegistry::new());
-    let started = applier::spawn_run(
-        &writer, config.bus.as_ref(), ops.as_ref(), run_id, &latency_registry, &stop,
-    );
-    let applier::Running { catalog: (catalog_thread, catalog_ledger), custody: (custody_thread, custody_ledger) } = match started {
-        Ok(pair) => pair,
-        Err(reason) => {
-            let _ = writer.close("applier_start_error");
-            return Err(reason);
-        }
-    };
-
-    // Record the run boundary with executable digest and monotonic clock identity.
-    let began = match writer.append_durable(Record::Began {
-        run_id,
-        monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
-        binary_sha256: build,
-    }) {
-        Ok(env) => env,
-        Err(err) => {
-            let _ = writer.close("began_write_error");
-            return Err(format!("append Record::Began: {err}"));
-        }
-    };
-    // What a mandate for this tape names: whoever deploys reads it here.
-    let tape = match orders::tape_identity(&writer) {
-        Ok((_, digest)) => {
-            println!(
-                "capture: tape {} first envelope sha256 {}",
-                config.directory.display(),
-                digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
-            );
-            digest
-        }
-        Err(reason) => {
-            let _ = writer.close("tape_identity_error");
-            return Err(reason);
-        }
-    };
-    let owner = intake::execution::PolicyOwner { tape, epoch: began.seq.0, run: run_id };
-    // The taps spill to disk during replay. Only a reader requesting a
-    // particular cut waits for it, so recording can start immediately.
-    // The source bundle is loaded before anything can take a frame: its declarations bind the
-    // reader of every frame this run records, and the run writes them onto its tape first.
+    // Load the source bundle BEFORE spawning the ONE canonical `View` fold so the fold's
+    // permanent-record chain classifier shares the exact same `codec::Codecs`.
     let located = match &config.sources_dir {
         Some(stated) => Some(stated.clone()),
         None => codec::terms::locate_sources_dir(),
@@ -869,27 +619,71 @@ fn run_with(
         }
         None => None,
     };
-    // A run with no source bundle declares nothing, so it binds no reader.
     let codecs = match &bundle {
         Some((_, codecs)) => Arc::clone(codecs),
         None => Arc::new(codec::Codecs::default()),
     };
+    let tap = match writer.tap(applier::TAP_WINDOW) {
+        Ok(tap) => tap,
+        Err(err) => {
+            let _ = writer.close("applier_start_error");
+            return Err(format!("tap the tape: {err}"));
+        }
+    };
+    let (fold_thread, ledger) = match applier::spawn_with_consumer(
+        Arc::clone(&writer),
+        tap,
+        Arc::clone(&latency_registry),
+        Arc::clone(&codecs),
+        stop.clone(),
+        consumer,
+    ) {
+        Ok(pair) => pair,
+        Err(reason) => {
+            let _ = writer.close("applier_start_error");
+            return Err(reason);
+        }
+    };
+
+    // Record the run boundary with executable digest and monotonic clock identity.
+    let began = match writer.append_durable(Record::Began {
+        run_id,
+        monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
+        binary_sha256: build,
+    }) {
+        Ok(env) => env,
+        Err(err) => {
+            let _ = writer.close("began_write_error");
+            return Err(format!("append Record::Began: {err}"));
+        }
+    };
+    let tape = match orders::tape_identity(&writer) {
+        Ok((_, digest)) => {
+            println!(
+                "capture: tape {} first envelope sha256 {}",
+                config.directory.display(),
+                digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            );
+            digest
+        }
+        Err(reason) => {
+            let _ = writer.close("tape_identity_error");
+            return Err(reason);
+        }
+    };
+    let owner = intake::execution::PolicyOwner { tape, epoch: began.seq.0, run: run_id };
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
     let tape_sink = AsyncTapeSink::attach(
         Arc::clone(&writer),
         Arc::clone(&latency_registry),
-        catalog_ledger.cells().cloned(),
-        Arc::clone(catalog_ledger.guards()),
         codecs,
         stop.clone(),
     )?;
     if began.seq.0 != 0 && config.enable_feeds {
-        // Register before any feed can start. No live socket waits on restoration.
-        // The ledger calls the read even after we drop its reply receiver.
         let recorded = tape_sink.recorded();
-        if catalog_ledger.ask_view(began.seq, move |view| Recorded::seed(&recorded, view)).is_err() {
+        if ledger.ask_view(began.seq, move |view| Recorded::seed(&recorded, view)).is_err() {
             return Err(cleanup_on_startup_error(
-                handles, &stop, tape_sink, &writer, "catalog stopped before restart seeding".into(),
+                handles, &stop, tape_sink, &writer, "one-view fold stopped before restart seeding".into(),
             ));
         }
     }
@@ -1014,23 +808,9 @@ fn run_with(
 
     start(&tape_sink, &stream_alloc);
 
-    // Derived decisions use a separate read-only local lane. Slow witness persistence never
-    // occupies the money-moving order admission queue and needs no order authorization.
-    let decision_submissions =
-        match tape::submission::Submissions::bind_decisions(&config.directory) {
-            Ok(listener) => listener,
-            Err(error) => {
-                return Err(cleanup_on_startup_error(
-                    handles,
-                    &stop,
-                    tape_sink,
-                    &writer,
-                    format!("bind decision socket: {error}"),
-                ))
-            }
-        };
-    let publication = decisions::grants::Publication::new(config.bus.as_ref().map(|bus| bus.ring.clone()), owner);
-    let grants = Arc::clone(&publication.grants);
+    let _ = owner;
+    let book = Arc::new(Mutex::new(grants::DecisionBook::new()));
+    let grants = Arc::clone(&book.lock().expect("decision book lock").grants);
     let mut order_hosts = config.host_overrides.clone();
     if let Some(ref tws) = config.tws {
         for (origin, mf) in &manifests {
@@ -1042,90 +822,33 @@ fn run_with(
         }
     }
     let warmup = Arc::new(orders::Warmup::default());
-    let (exec_reactor, exec_inbox) = if config.word_path.is_some() {
-        match orders::reactor::spawn(stop.clone()) {
-            Ok((handle, inbox)) => (
-                Some(Arc::new(handle)),
-                Some(Arc::new(std::sync::Mutex::new(Some(inbox)))),
-            ),
-            Err(error) => {
-                return Err(cleanup_on_startup_error(
-                    handles,
-                    &stop,
-                    tape_sink,
-                    &writer,
-                    error,
-                ))
-            }
-        }
+    let (local_order_sender, exec_inbox) = if config.word_path.is_some() {
+        let (sender, inbox) = orders::local_order_channel();
+        (Some(sender), Some(Arc::new(Mutex::new(Some(inbox)))))
     } else {
         (None, None)
     };
-    let preparation = config.word_path.as_ref().map(|_| orders::prepare::Context {
-        warmup: warmup.clone(),
-        hosts: order_hosts.clone(),
-        sources: orders::exercise::Sources::new(applier::cells_path(&config.directory, config.bus.as_ref()), run_id),
-        ledger: custody_ledger.clone(),
-        credentials: Arc::clone(&config.credentials),
-        catalog: orders::PinSource::Local(catalog_ledger.clone()),
+    let worker_ctx = applier::OneViewContext {
+        writer: Arc::clone(&writer),
+        ledger: ledger.clone(),
+        guards: Arc::clone(ledger.guards()),
+        local_orders: local_order_sender,
+        decisions: Arc::clone(&book),
+        warmup: Arc::clone(&warmup),
         stop: stop.clone(),
-        reactor: exec_reactor,
-    });
-    let decision_writer = Arc::clone(&writer);
-    let decision_stop = stop.clone();
-    match thread::Builder::new()
-        .name("decision-records".to_owned())
-        .spawn(move || {
-            decisions::serve(decision_submissions, decision_writer, decision_stop, publication, preparation);
-        }) {
-        Ok(handle) => handles.push(handle),
-        Err(error) => {
-            return Err(cleanup_on_startup_error(
-                handles,
-                &stop,
-                tape_sink,
-                &writer,
-                format!("spawn decision recorder: {error}"),
-            ))
-        }
-    }
-
-    // The catalog's re-pins take a lane of their own: a pin never occupies order admission, and
-    // an order never waits behind a pin.
-    let pin_submissions = match tape::submission::Submissions::bind_pins(&config.directory) {
-        Ok(listener) => listener,
-        Err(error) => {
-            return Err(cleanup_on_startup_error(
-                handles,
-                &stop,
-                tape_sink,
-                &writer,
-                format!("bind pin socket: {error}"),
-            ))
-        }
     };
-    let pin_writer = Arc::clone(&writer);
-    let pin_stop = stop.clone();
-    match thread::Builder::new()
-        .name("pin-records".to_owned())
-        .spawn(move || {
-            pins::serve(pin_submissions, pin_writer, pin_stop);
-        }) {
-        Ok(handle) => handles.push(handle),
+    match spawn_workers(worker_ctx) {
+        Ok(worker_handles) => handles.extend(worker_handles),
         Err(error) => {
             return Err(cleanup_on_startup_error(
-                handles,
-                &stop,
-                tape_sink,
-                &writer,
-                format!("spawn pin recorder: {error}"),
-            ))
+                handles, &stop, tape_sink, &writer, error,
+            ));
         }
     }
 
     // Optional money-moving `--word` order boundary (strictly disabled when word_path is None).
     if let Some(word_path) = &config.word_path {
-        let order_ledger = custody_ledger.clone();
+        let order_ledger = ledger.clone();
         let word = match orders::load_word(word_path) {
             Ok(w) => w,
             Err(err) => {
@@ -1138,8 +861,6 @@ fn run_with(
                 ))
             }
         };
-        // The account feeds this run reads for the origins the word acts on, each at the host
-        // its poller will use: the deployment's pinned host, else the one its manifest declares.
         let mut acting_feeds = BTreeMap::new();
         for origin in &word.acting {
             let feeds_account = config.enable_feeds && config.credentials.get(origin).is_some();
@@ -1185,9 +906,6 @@ fn run_with(
         let planes = orders::PlaneBoundaryConfig {
             warmup,
             grants,
-            catalog_socket: None,
-            catalog_ledger: Some(catalog_ledger.clone()),
-            cells_path: Some(applier::cells_path(&config.directory, config.bus.as_ref())),
             local_orders: exec_inbox,
         };
         match thread::Builder::new()
@@ -1542,7 +1260,7 @@ fn run_with(
         let finish = send.clone();
         stop.on_stop(move || { let _ = finish.send(None); });
         let feed = feeds::DemandFeed { tx: send, recorded: tape_sink.recorded() };
-        if custody_ledger.demand.set(feed).is_err() {
+        if ledger.demand.set(feed).is_err() {
             return Err(cleanup_on_startup_error(
                 handles, &stop, tape_sink, &writer, "a second RFQ demand reader".to_owned(),
             ));
@@ -2015,11 +1733,10 @@ fn run_with(
         "capture: closing: tape closed at {}ms",
         stopping.elapsed().as_millis()
     );
-    // Closing wakes any tap still waiting for a live receipt.
-    custody_thread.join().map_err(|_| "custody fold panicked".to_owned())?;
-    catalog_thread.join().map_err(|_| "catalog fold panicked".to_owned())?;
+    // Closing wakes the tap still waiting for a live receipt.
+    fold_thread.join().map_err(|_| "one-view fold panicked".to_owned())?;
     eprintln!(
-        "capture: closing: folds stopped at {}ms",
+        "capture: closing: one-view fold stopped at {}ms",
         stopping.elapsed().as_millis()
     );
     Ok(reason)
@@ -2166,8 +1883,6 @@ mod page_news_tests {
         let sink = AsyncTapeSink::attach(
             Arc::clone(&writer),
             Arc::new(latency::LatencyRegistry::new()),
-            None,
-            intake::guards::GuardBook::new().0,
             Arc::clone(&codecs),
             stop.clone(),
         )
