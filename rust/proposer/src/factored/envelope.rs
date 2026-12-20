@@ -273,8 +273,8 @@ fn tangent(
     // upper bound while collapsing 40-limb `log_interval` Taylor denominators and arbitrary-prime
     // `1/at` denominators to a single power-of-two grid (`2^-B`, >= 2^-48), eliminating
     // multi-limb `Mag::div_rem` blowups in `Search::solve -> refine_gsw -> solve_face`.
-    // classified(measured_machine): 48-bit dyadic outer tangent grid (~3.5e-15) keeps LP coefficients 1-limb while staying orders of magnitude finer than tick tolerance
-    const MIN_TANGENT_GRID_BITS: u32 = 48;
+    // classified(measured_machine): 28-bit dyadic outer tangent grid (~3.7e-9, 100,000x finer than tick grid) keeps LP coefficients 1-limb and halves Dixon solve_face dual bit width.
+    const MIN_TANGENT_GRID_BITS: u32 = 28;
     let cut_grid = super::two_to(grid_bits.max(MIN_TANGENT_GRID_BITS));
     let ceil_grid = |v: &Q| crate::qmath::q_floor_on_grid(&v.neg(), &cut_grid).neg();
     let raw_height = value

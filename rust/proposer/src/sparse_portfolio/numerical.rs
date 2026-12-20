@@ -744,14 +744,24 @@ impl Dictionary {
             }
         }
         let compute_rc = |dual: &[Q], is_basic: &[bool]| -> (Vec<Q>, Q) {
-            let mut rc = c.to_vec();
+            let mut rc = vec![Q::zero(); matrix.columns];
+            for j in 0..native {
+                if !is_basic[j] {
+                    rc[j] = c[j].clone();
+                }
+            }
             for (r, price) in dual.iter().enumerate() {
                 if price.is_zero() {
                     continue;
                 }
+                if !is_basic[native + r] {
+                    rc[native + r] = price.neg();
+                }
                 let (start, end) = row_bounds[r];
                 for e in &matrix.coefficients[start..end] {
-                    rc[e.column] = rc[e.column].sub(&e.value.mul(price));
+                    if e.column < native && !is_basic[e.column] {
+                        rc[e.column] = rc[e.column].sub(&e.value.mul(price));
+                    }
                 }
             }
             let mut max_d_viol = Q::zero();
