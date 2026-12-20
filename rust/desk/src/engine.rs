@@ -651,6 +651,8 @@ struct IslandTracker {
     seen_islands: BTreeMap<String, BTreeSet<String>>,
     bankroll_by_origin: BTreeMap<String, OriginBankrollSnapshot>,
     zstar_by_origin: BTreeMap<String, Vec<Arc<Bound>>>,
+    pending_dirty_origins: BTreeSet<String>,
+    pending_retired_islands: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl IslandTracker {
@@ -658,6 +660,8 @@ impl IslandTracker {
         self.seen_islands.clear();
         self.bankroll_by_origin.clear();
         self.zstar_by_origin.clear();
+        self.pending_dirty_origins.clear();
+        self.pending_retired_islands.clear();
     }
 
     fn diff_bankroll(&mut self, bankroll: &BankrollState, dirty: &mut BTreeSet<String>) {
@@ -1055,6 +1059,25 @@ impl Engine {
         self.last_semantic_revision = 0;
     }
 
+    /// Requeue every dirty island and retired-island Hold carried by an unsolved [`PreparedCut`]
+    /// that was evicted/superseded before [`PreparedCut::solve`] executed, guaranteeing that
+    /// latest-cut overwrite queues can never silently drop an unserved origin's re-quote, trade,
+    /// or retired-scope Hold revocation.
+    pub fn requeue_unsolved(&mut self, evicted: PreparedCut) {
+        for island in evicted.dirty_islands {
+            self.island_tracker
+                .pending_dirty_origins
+                .extend(island.origins);
+        }
+        for retired in evicted.retired_outputs {
+            self.island_tracker
+                .pending_retired_islands
+                .entry(retired.scope_key)
+                .or_default()
+                .extend(retired.scope_origins);
+        }
+    }
+
     /// Reindex observation/reward/fill declarations directly from a restored `Folded` state.
     pub fn bootstrap_from_folded(&mut self, folded: &Folded) {
         self.obs.reindex(folded);
@@ -1390,7 +1413,8 @@ impl Engine {
             }
         }
         let menu_delta = self.menu_state.delta();
-        let mut dirty_origins: BTreeSet<String> = BTreeSet::new();
+        let mut dirty_origins: BTreeSet<String> =
+            std::mem::take(&mut self.island_tracker.pending_dirty_origins);
         for (origin, _) in menu_delta.changed_slot_names.values() {
             dirty_origins.insert(origin.clone());
         }
@@ -1449,25 +1473,40 @@ impl Engine {
 
         let mut next_seen: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut active_origins: BTreeSet<String> = BTreeSet::new();
-        let mut dirty_islands: Vec<Island> = Vec::new();
-        for island in islands {
-            let is_new = !self.island_tracker.seen_islands.contains_key(&island.scope_key);
-            let is_dirty = is_new || island.origins.iter().any(|o| dirty_origins.contains(o));
+        for island in &islands {
             active_origins.extend(island.origins.iter().cloned());
             next_seen.insert(island.scope_key.clone(), island.origins.clone());
-            if is_dirty {
-                dirty_islands.push(island);
-            }
         }
-
-        // Retired islands whose origins disappeared emit a scoped Hold so downstream revokes cleanly.
-        let retired: Vec<(String, BTreeSet<String>)> = self
+        // Any requeued retired-island Hold whose origin became active again re-dirties that
+        // active island; any still-inactive retired island stays queued for a Hold revoke.
+        let mut retired_map: BTreeMap<String, BTreeSet<String>> = self
             .island_tracker
             .seen_islands
             .iter()
             .filter(|(_, old_origins)| old_origins.iter().all(|o| !active_origins.contains(o)))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        for (old_scope, old_origins) in
+            std::mem::take(&mut self.island_tracker.pending_retired_islands)
+        {
+            if old_origins.iter().all(|o| !active_origins.contains(o)) {
+                retired_map
+                    .entry(old_scope)
+                    .or_default()
+                    .extend(old_origins);
+            } else {
+                dirty_origins.extend(old_origins);
+            }
+        }
+        let mut dirty_islands: Vec<Island> = Vec::new();
+        for island in islands {
+            let is_new = !self.island_tracker.seen_islands.contains_key(&island.scope_key);
+            let is_dirty = is_new || island.origins.iter().any(|o| dirty_origins.contains(o));
+            if is_dirty {
+                dirty_islands.push(island);
+            }
+        }
+        let retired: Vec<(String, BTreeSet<String>)> = retired_map.into_iter().collect();
         let mut retired_outputs: Vec<DecisionOutput> = Vec::with_capacity(retired.len());
         for (old_scope, old_origins) in retired {
             let empty_scoped = Scoped {
@@ -3186,6 +3225,47 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir1);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn engine_requeue_unsolved_preserves_evicted_dirty_origins_across_cuts() {
+        let (dir, mut fold, mut engine, sem, t0) = setup_arb_world();
+        let issued1 = test_stamp(t0 + 60_100_000_000);
+        let issued2 = test_stamp(t0 + 60_200_000_000);
+
+        // Prepare Cut 1 (dirtying "pub"), simulate SolveQueue::push_latest evicting Cut 1 before
+        // the solver thread runs, and hand it back via `requeue_unsolved`.
+        let evicted = engine
+            .prepare_cut(fold.folded_mut(), [7u8; 32], &sem, &[], issued1)
+            .expect("prepare_cut 1")
+            .expect("cut 1 must dirty pub");
+        assert_eq!(evicted.dirty_island_count(), 1);
+        engine.requeue_unsolved(evicted);
+
+        // Cut 2 has ZERO new book or semantic changes — without `requeue_unsolved` it would
+        // return `Ok(None)` and permanently drop "pub"! With `requeue_unsolved`, Cut 2 MUST
+        // re-emit "pub" and certify both orders.
+        let prepared2 = engine
+            .prepare_cut(fold.folded_mut(), [7u8; 32], &sem, &[], issued2)
+            .expect("prepare_cut 2")
+            .expect("requeued dirty origin must survive into next prepare_cut");
+        assert_eq!(prepared2.dirty_island_count(), 1);
+        let outputs = prepared2.solve().expect("solve 2");
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].active_requests.len(), 2);
+
+        // Once Cut 2 has been solved (not requeued), Cut 3 with zero new changes stays idle.
+        let quiet = engine
+            .prepare_cut(
+                fold.folded_mut(),
+                [7u8; 32],
+                &sem,
+                &[],
+                test_stamp(t0 + 60_300_000_000),
+            )
+            .expect("prepare_cut 3");
+        assert!(quiet.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
