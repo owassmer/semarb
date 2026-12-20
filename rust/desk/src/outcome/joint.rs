@@ -44,7 +44,7 @@ use super::{
     menu::{least_role_course, ActKind, Alternative, Menu, Scoped},
     opposite,
     sleeve::{Sleeve, SleeveLedger},
-    world::{BankrollState, ClaimEntry, RuleBasisTag, WorldDomain, WorldPoint},
+    world::{AssetMark, BankrollState, ClaimEntry, RuleBasisTag, WorldDomain, WorldPoint},
     Due, Leg, Resolution,
 };
 use exact::factored::joint::{JointAtom, WorldTest};
@@ -117,6 +117,34 @@ struct TailScopeCheck {
     col_legs: Vec<(usize, usize, Q)>,
 }
 
+/// Per-column leg payoff tables for one mark-endpoint set of a compact-void scope's `WorldMdd`.
+#[derive(Clone)]
+struct MddColLegs {
+    column: usize,
+    /// `(claim_idx, payoff_by_mdd_symbol)` for each leg bound to a scope claim.
+    claim_legs: Vec<(usize, Vec<Q>)>,
+    /// World-independent legs (e.g. delivery/transfer legs).
+    unscoped: Vec<Q>,
+}
+
+/// Per-mark-endpoint exact payoff tables for one compact-void-basis scope's symbolic `WorldMdd`.
+#[derive(Clone)]
+struct MddMarkTable {
+    /// Per-held-claim exact payoff table (indexed by `mdd.outcomes()` symbol) in `wealth_scale` units.
+    held_payoffs: BTreeMap<usize, Vec<Q>>,
+    col_legs: Vec<MddColLegs>,
+}
+
+/// Per-scope exact ROMDD solvency monitor retained strictly for scopes whose `WorldDomain`
+/// carries a compact `O(|seeds| + |distinct_outcomes|*N)` void basis (`compact_void_basis == true`)
+/// so `domain.mdd` holds symbolic `2^N` partial-void worlds beyond `domain.worlds`.
+#[derive(Clone)]
+struct MddScopeCheck {
+    domain: Arc<WorldDomain>,
+    factored_scope_idx: usize,
+    per_mark: Vec<MddMarkTable>,
+}
+
 /// A decision problem assembled from a cut's scopes, ready for the factored search.
 #[derive(Clone)]
 pub struct Joint {
@@ -147,6 +175,10 @@ pub struct Joint {
     /// Scopes containing unbounded `MeasuredAward` claims checked via `#![no_std]`
     /// `WorldDomain::check_tail_solvency` before certifying any non-empty portfolio change.
     tail_checks: Arc<[TailScopeCheck]>,
+    /// Scopes carrying a compact `O(|seeds| + |distinct_outcomes|*N)` void basis whose full `2^N`
+    /// partial-void closure lives symbolically in `WorldGrid::mdd` and is enforced live via
+    /// `Joint::verify_mdd_solvency` (`WorldMdd::minimize_linear_sparse`).
+    mdd_checks: Arc<[MddScopeCheck]>,
     /// Closing `SellLong` columns on unbounded claims under unresolved finite truncation, locked
     /// at `hold` so finite truncation can never falsely justify prematurely selling an open tail.
     blocked_unbounded_close: Arc<BTreeSet<usize>>,
@@ -171,6 +203,178 @@ impl Joint {
                 }
             }
             scope.domain.check_tail_solvency(&signed)?;
+        }
+        Ok(())
+    }
+
+    /// Verify exact `2^N` partial-void solvency and `CertifiedSurplus` dominance over `WorldGrid::mdd`
+    /// (`WorldMdd::minimize_linear_sparse`) for every scope carrying a compact void basis.
+    pub fn verify_mdd_solvency(&self, units: &[Q], tier: Option<Tier>) -> Result<(), String> {
+        if self.mdd_checks.is_empty() {
+            return Ok(());
+        }
+        if units.len() != self.columns.len() {
+            return Err("wrong portfolio dimension for ROMDD solvency check".into());
+        }
+        let check_surplus = tier == Some(Tier::CertifiedSurplus);
+        let mut total_shortfall = Q::zero();
+        for scope in self.mdd_checks.iter() {
+            let has_exposure = scope.per_mark.iter().any(|mt| {
+                !mt.held_payoffs.is_empty()
+                    || mt.col_legs.iter().any(|cl| {
+                        !units[cl.column].is_zero()
+                            || (check_surplus && units[cl.column] != self.hold[cl.column])
+                    })
+            });
+            if !has_exposure {
+                continue;
+            }
+            let n_outcomes = scope.domain.mdd.outcomes().len();
+            let fscope = &self.problem.domain.scopes[scope.factored_scope_idx];
+            // Exact finite-world worst-case scope wealth at `units` (matching `exact::factored::wealth_range`).
+            let mut min_worlds: Option<Q> = None;
+            for w in 0..fscope.worlds {
+                let mut val = fscope.base[w].add(&fscope.continuation[w]);
+                for leg in &fscope.legs {
+                    let qty = &units[leg.column];
+                    if !qty.is_zero() {
+                        let flow = qty.mul(&leg.cash[w]);
+                        if flow.is_negative() {
+                            val = val.add(&flow);
+                        }
+                    }
+                }
+                min_worlds = match min_worlds {
+                    None => Some(val),
+                    Some(prev) => Some(prev.min(&val)),
+                };
+            }
+            let min_worlds = min_worlds.ok_or("mdd solvency: scope has no finite worlds")?;
+            // Exact `2^N`-void ROMDD worst-case scope wealth across all mark-endpoint combos.
+            let mut min_mdd: Option<Q> = None;
+            for mt in &scope.per_mark {
+                let mut active = mt.held_payoffs.clone();
+                let mut const_loss = Q::zero();
+                for cl in &mt.col_legs {
+                    let qty = &units[cl.column];
+                    if qty.is_zero() {
+                        continue;
+                    }
+                    for (claim_idx, unit_table) in &cl.claim_legs {
+                        let entry = active
+                            .entry(*claim_idx)
+                            .or_insert_with(|| vec![Q::zero(); n_outcomes]);
+                        for (slot, unit_cash) in entry.iter_mut().zip(unit_table) {
+                            let flow = qty.mul(unit_cash);
+                            if flow.is_negative() {
+                                *slot = slot.add(&flow);
+                            }
+                        }
+                    }
+                    for unit_cash in &cl.unscoped {
+                        let flow = qty.mul(unit_cash);
+                        if flow.is_negative() {
+                            const_loss = const_loss.add(&flow);
+                        }
+                    }
+                }
+                let (mdd_val, _) = scope
+                    .domain
+                    .mdd
+                    .minimize_linear_sparse(&active)
+                    .ok_or("mdd solvency: scope ROMDD is empty")?;
+                let val = mdd_val.add(&const_loss);
+                min_mdd = match min_mdd {
+                    None => Some(val),
+                    Some(prev) => Some(prev.min(&val)),
+                };
+            }
+            let min_mdd = min_mdd.ok_or("mdd solvency: scope has no mark endpoints")?;
+            if min_mdd.compare(&min_worlds) == Cmp::Less {
+                total_shortfall = total_shortfall.add(&min_worlds.sub(&min_mdd));
+            }
+            if check_surplus {
+                let has_change = scope
+                    .per_mark
+                    .iter()
+                    .any(|mt| mt.col_legs.iter().any(|cl| units[cl.column] != self.hold[cl.column]));
+                if has_change {
+                    let mut min_worlds_diff: Option<Q> = None;
+                    for w in 0..fscope.worlds {
+                        let mut diff = Q::zero();
+                        for leg in &fscope.legs {
+                            let delta = units[leg.column].sub(&self.hold[leg.column]);
+                            if !delta.is_zero() {
+                                let flow = delta.mul(&leg.cash[w]);
+                                if flow.is_negative() {
+                                    diff = diff.add(&flow);
+                                }
+                            }
+                        }
+                        min_worlds_diff = match min_worlds_diff {
+                            None => Some(diff),
+                            Some(prev) => Some(prev.min(&diff)),
+                        };
+                    }
+                    let min_worlds_diff =
+                        min_worlds_diff.ok_or("mdd certified surplus: scope has no finite worlds")?;
+                    let mut min_mdd_diff: Option<Q> = None;
+                    for mt in &scope.per_mark {
+                        let mut diff_active: BTreeMap<usize, Vec<Q>> = BTreeMap::new();
+                        let mut const_diff = Q::zero();
+                        for cl in &mt.col_legs {
+                            let delta = units[cl.column].sub(&self.hold[cl.column]);
+                            if delta.is_zero() {
+                                continue;
+                            }
+                            for (claim_idx, unit_table) in &cl.claim_legs {
+                                let entry = diff_active
+                                    .entry(*claim_idx)
+                                    .or_insert_with(|| vec![Q::zero(); n_outcomes]);
+                                for (slot, unit_cash) in entry.iter_mut().zip(unit_table) {
+                                    let flow = delta.mul(unit_cash);
+                                    if flow.is_negative() {
+                                        *slot = slot.add(&flow);
+                                    }
+                                }
+                            }
+                            for unit_cash in &cl.unscoped {
+                                let flow = delta.mul(unit_cash);
+                                if flow.is_negative() {
+                                    const_diff = const_diff.add(&flow);
+                                }
+                            }
+                        }
+                        let (mdd_val, _) = scope
+                            .domain
+                            .mdd
+                            .minimize_linear_sparse(&diff_active)
+                            .ok_or("mdd certified surplus: scope ROMDD is empty")?;
+                        let val = mdd_val.add(&const_diff);
+                        min_mdd_diff = match min_mdd_diff {
+                            None => Some(val),
+                            Some(prev) => Some(prev.min(&val)),
+                        };
+                    }
+                    let min_mdd_diff = min_mdd_diff
+                        .ok_or("mdd certified surplus: scope has no mark endpoints")?;
+                    if min_mdd_diff.compare(&min_worlds_diff) == Cmp::Less {
+                        return Err(
+                            "mdd certified surplus: partial-void world degrades surplus below compact world grid"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        if total_shortfall.is_positive() {
+            let (low_finite, _) = exact::factored::wealth_range(&self.problem.domain, units);
+            if !low_finite.sub(&total_shortfall).is_positive() {
+                return Err("mdd solvency: partial-void world breaches positive wealth".into());
+            }
+            return Err(
+                "mdd solvency: partial-void world lies strictly below compact world grid".into(),
+            );
         }
         Ok(())
     }
@@ -348,9 +552,9 @@ fn unit_of(legs: &[Leg], lots: &[PosQ]) -> Result<(Vec<Leg>, Q), String> {
 
 /// The value in the numeraire of `amount` of `asset` at `origin` at `world`: the world's mark
 /// for a marked asset, the pool's rate otherwise.
-fn in_numeraire(
+fn in_numeraire_marks(
     bankroll: &BankrollState,
-    world: &WorldPoint,
+    marks: &[AssetMark],
     origin: &str,
     account: Option<&str>,
     asset: &Key,
@@ -359,11 +563,22 @@ fn in_numeraire(
     if *asset == bankroll.numeraire {
         return Ok(amount.clone());
     }
-    if let Some(mark) = world.asset_marks.iter().find(|m| &m.asset == asset) {
+    if let Some(mark) = marks.iter().find(|m| &m.asset == asset) {
         return Ok(amount.mul(&mark.rate_in_numeraire));
     }
     let k = bankroll.pool_index(origin, account, asset)?;
     Ok(amount.mul(&bankroll.pools[k].numeraire_rate))
+}
+
+fn in_numeraire(
+    bankroll: &BankrollState,
+    world: &WorldPoint,
+    origin: &str,
+    account: Option<&str>,
+    asset: &Key,
+    amount: &Q,
+) -> Result<Q, String> {
+    in_numeraire_marks(bankroll, &world.asset_marks, origin, account, asset, amount)
 }
 
 fn resolution_of(
@@ -392,19 +607,15 @@ struct Clock<'a> {
 
 /// Seconds until a leg's settlement-due postings are paid at `world`: its claim's release, or
 /// a transfer rail's timer and payment days from now.
-fn leg_release(
+fn leg_release_at(
     clock: &Clock<'_>,
-    domain: &WorldDomain,
-    w: usize,
+    claim: Option<&ClaimEntry>,
+    tag: Option<&RuleBasisTag>,
     leg: &Leg,
 ) -> Result<Option<Q>, String> {
-    match domain.claim_index(&leg.origin, &leg.listing) {
-        Some(i) => release_seconds(
-            clock.now,
-            &domain.claims[i],
-            &domain.worlds[w].basis_tags[i],
-        ),
-        None => {
+    match (claim, tag) {
+        (Some(entry), Some(basis)) => release_seconds(clock.now, entry, basis),
+        (None, _) | (_, None) => {
             let Some(schedule) = leg.schedule() else {
                 return Ok(Some(Q::zero()));
             };
@@ -423,6 +634,65 @@ fn leg_release(
     }
 }
 
+fn leg_release(
+    clock: &Clock<'_>,
+    domain: &WorldDomain,
+    w: usize,
+    leg: &Leg,
+) -> Result<Option<Q>, String> {
+    match domain.claim_index(&leg.origin, &leg.listing) {
+        Some(i) => leg_release_at(
+            clock,
+            Some(&domain.claims[i]),
+            Some(&domain.worlds[w].basis_tags[i]),
+            leg,
+        ),
+        None => leg_release_at(clock, None, None, leg),
+    }
+}
+
+/// What one unit of `leg` brings at one claim `(resolution, tag)` and mark-endpoint set when it
+/// fills whole, valued now, in bankroll units (shared single source of truth for `leg_cash` and
+/// `MddScopeCheck`).
+fn leg_cash_at(
+    bankroll: &BankrollState,
+    clock: &Clock<'_>,
+    marks: &[AssetMark],
+    claim: Option<&ClaimEntry>,
+    resolution: &Resolution,
+    tag: Option<&RuleBasisTag>,
+    leg: &Leg,
+) -> Result<(Q, Option<Q>), String> {
+    let (postings, _) = least_role_course(leg, &leg.quantity, resolution)?;
+    let release = leg_release_at(clock, claim, tag, leg)?;
+    let mut cash = Q::zero();
+    for p in &postings {
+        let value =
+            in_numeraire_marks(bankroll, marks, &p.origin, leg.account.as_deref(), &p.asset, &p.amount)?;
+        let rate = rate_of(clock.rates, &p.origin, leg.account.as_deref(), &p.asset, &clock.zero);
+        let now = match p.due {
+            Due::Execution | Due::Epoch => value,
+            Due::Settlement(_) => discounted(&value, release.as_ref(), rate, &clock.precision)?,
+        };
+        cash = cash.add(&now);
+    }
+    if leg.closing {
+        let held = opposite(leg.side);
+        let forgone = match resolution {
+            Resolution::Determined(unit) => Some(leg.award(held, &leg.quantity, unit)?),
+            Resolution::Pending | Resolution::VoidRefund => None,
+        };
+        if let Some(award) = forgone {
+            let asset = leg.asset()?;
+            let value =
+                in_numeraire_marks(bankroll, marks, &leg.origin, leg.account.as_deref(), &asset, &award)?;
+            let rate = rate_of(clock.rates, &leg.origin, leg.account.as_deref(), &asset, &clock.zero);
+            cash = cash.add(&discounted(&value.neg(), release.as_ref(), rate, &clock.precision)?);
+        }
+    }
+    Ok((cash, release))
+}
+
 /// What one unit of `leg` brings at world `w` when it fills whole, valued now, in bankroll
 /// units: every posting of its least-favourable role at its limit, each at its release
 /// discounted at its pool's rate, less, for an order that closes a held claim, the award that
@@ -436,32 +706,11 @@ fn leg_cash(
 ) -> Result<(Q, Option<Q>), String> {
     let world = &domain.worlds[w];
     let resolution = resolution_of(domain, world, leg)?;
-    let (postings, _) = least_role_course(leg, &leg.quantity, &resolution)?;
-    let release = leg_release(clock, domain, w, leg)?;
-    let mut cash = Q::zero();
-    for p in &postings {
-        let value = in_numeraire(bankroll, world, &p.origin, leg.account.as_deref(), &p.asset, &p.amount)?;
-        let rate = rate_of(clock.rates, &p.origin, leg.account.as_deref(), &p.asset, &clock.zero);
-        let now = match p.due {
-            Due::Execution | Due::Epoch => value,
-            Due::Settlement(_) => discounted(&value, release.as_ref(), rate, &clock.precision)?,
-        };
-        cash = cash.add(&now);
-    }
-    if leg.closing {
-        let held = opposite(leg.side);
-        let forgone = match &resolution {
-            Resolution::Determined(unit) => Some(leg.award(held, &leg.quantity, unit)?),
-            Resolution::Pending | Resolution::VoidRefund => None,
-        };
-        if let Some(award) = forgone {
-            let asset = leg.asset()?;
-            let value = in_numeraire(bankroll, world, &leg.origin, leg.account.as_deref(), &asset, &award)?;
-            let rate = rate_of(clock.rates, &leg.origin, leg.account.as_deref(), &asset, &clock.zero);
-            cash = cash.add(&discounted(&value.neg(), release.as_ref(), rate, &clock.precision)?);
-        }
-    }
-    Ok((cash, release))
+    let (claim, tag) = match domain.claim_index(&leg.origin, &leg.listing) {
+        Some(i) => (Some(&domain.claims[i]), Some(&world.basis_tags[i])),
+        None => (None, None),
+    };
+    leg_cash_at(bankroll, clock, &world.asset_marks, claim, &resolution, tag, leg)
 }
 
 /// With zero scarcity rates, cash depends on the native order, settlement
@@ -3050,16 +3299,135 @@ fn assemble_until(
         eprintln!("assemble: {native} cols, {} scopes, funding={:?} pricing={:?}",
                   scopes.len(), t_funded - t_start, t_funded.elapsed());
     }
-    // Build `#![no_std]` tail-solvency monitors and unbounded-close guards strictly for scopes
-    // carrying at least one unbounded `MeasuredAward` (`upper == None`).
+    // Build `#![no_std]` tail-solvency monitors, unbounded-close guards, and exact `WorldMdd`
+    // symbolic `2^N`-void solvency monitors for compact-void scopes.
     let mut tail_checks: Vec<TailScopeCheck> = Vec::new();
+    let mut mdd_checks: Vec<MddScopeCheck> = Vec::new();
     let mut blocked_unbounded_close: BTreeSet<usize> = BTreeSet::new();
-    for &s in kept.as_ref() {
+    for (factored_scope_idx, &s) in kept.iter().enumerate() {
         let menu = &scoped.menus[s];
         let domain_arc = match refined_domains.get(&s) {
             Some(d) => Arc::clone(d),
             None => Arc::clone(&menu.domain),
         };
+        if domain_arc.compact_void_basis {
+            let clock = Clock {
+                now: &menu.now,
+                rates,
+                precision: enclosure.clone(),
+                zero: Q::zero(),
+            };
+            let mut mark_combos: Vec<&[AssetMark]> = Vec::new();
+            for world in &domain_arc.worlds {
+                let slice: &[AssetMark] = &world.asset_marks;
+                if !mark_combos.contains(&slice) {
+                    mark_combos.push(slice);
+                }
+            }
+            if mark_combos.is_empty() {
+                mark_combos.push(&[]);
+            }
+            let outcomes = domain_arc.mdd.outcomes();
+            let mut per_mark = Vec::with_capacity(mark_combos.len());
+            for marks in mark_combos {
+                let mut held_payoffs: BTreeMap<usize, Vec<Q>> = BTreeMap::new();
+                for &h in &menu.holdings {
+                    let held = &bankroll.holdings[h];
+                    let Some(i) = domain_arc.claim_index(&held.origin, &held.holding.listing) else {
+                        continue;
+                    };
+                    let asset = view::scoped_key(held.settlement.asset.id());
+                    let rate =
+                        rate_of(clock.rates, &held.origin, Some(&held.account), &asset, &clock.zero);
+                    let entry = held_payoffs
+                        .entry(i)
+                        .or_insert_with(|| vec![Q::zero(); outcomes.len()]);
+                    for (sym, (res, tag)) in outcomes.iter().enumerate() {
+                        let paid = match res {
+                            Resolution::Determined(unit) => {
+                                held.settlement.pay(held.holding.side, &held.holding.quantity, unit)?
+                            }
+                            Resolution::VoidRefund => held.principal_basis.clone(),
+                            Resolution::Pending => {
+                                return Err(
+                                    "a held claim is unresolved at the decision's horizon".into()
+                                );
+                            }
+                        };
+                        let value = in_numeraire_marks(
+                            bankroll,
+                            marks,
+                            &held.origin,
+                            Some(&held.account),
+                            &asset,
+                            &paid,
+                        )?;
+                        let rel = release_seconds(clock.now, &domain_arc.claims[i], tag)?;
+                        let disc = discounted(&value, rel.as_ref(), rate, &clock.precision)?;
+                        entry[sym] = entry[sym].add(&disc.over(Sign::Pos, scale));
+                    }
+                }
+                let mut col_legs = Vec::new();
+                if let Some(span) = funding.spans.get(&s) {
+                    for c in span.range.clone() {
+                        let mut claim_legs = Vec::new();
+                        let mut unscoped = Vec::new();
+                        for leg in &columns[c].unit {
+                            match leg.law() {
+                                None | Some(reading::outcome::Law::Exchange(_)) => {
+                                    let (cash, _) = leg_cash_at(
+                                        bankroll,
+                                        &clock,
+                                        marks,
+                                        None,
+                                        &Resolution::Pending,
+                                        None,
+                                        leg,
+                                    )?;
+                                    unscoped.push(cash.over(Sign::Pos, scale));
+                                }
+                                Some(_) => {
+                                    if let Some(i) =
+                                        domain_arc.claim_index(&leg.origin, &leg.listing)
+                                    {
+                                        let mut table = Vec::with_capacity(outcomes.len());
+                                        for (res, tag) in outcomes {
+                                            let (cash, _) = leg_cash_at(
+                                                bankroll,
+                                                &clock,
+                                                marks,
+                                                Some(&domain_arc.claims[i]),
+                                                res,
+                                                Some(tag),
+                                                leg,
+                                            )?;
+                                            table.push(cash.over(Sign::Pos, scale));
+                                        }
+                                        claim_legs.push((i, table));
+                                    }
+                                }
+                            }
+                        }
+                        if !claim_legs.is_empty() || !unscoped.is_empty() {
+                            col_legs.push(MddColLegs {
+                                column: c,
+                                claim_legs,
+                                unscoped,
+                            });
+                        }
+                    }
+                }
+                per_mark.push(MddMarkTable {
+                    held_payoffs,
+                    col_legs,
+                });
+            }
+            mdd_checks.push(MddScopeCheck {
+                domain: Arc::clone(&domain_arc),
+                factored_scope_idx,
+                per_mark,
+            });
+        }
         let has_unbounded = domain_arc
             .claims
             .iter()
@@ -3131,6 +3499,7 @@ fn assemble_until(
         pool_rows: funding.pool_rows.clone(),
         release,
         tail_checks: Arc::from(tail_checks),
+        mdd_checks: Arc::from(mdd_checks),
         blocked_unbounded_close: Arc::new(blocked_unbounded_close),
     })
 }
@@ -4029,4 +4398,219 @@ pub fn orders(
         }
     }
     Ok((send, cancel))
+}
+
+#[cfg(test)]
+mod mdd_solvency_tests {
+    use super::*;
+    use crate::outcome::{
+        world::{HeldClaim, PoolAccount, ScopeFactor},
+        Holding, LimitMode, Order,
+    };
+    use exact::schema::Side;
+
+    #[test]
+    fn verify_mdd_solvency_catches_2_of_20_partial_void_insolvency_and_allows_safe_trades() {
+        // Live-shaped 20-claim voidable scope (`2^20 = 1,048,576 > 1,024`, so `compact_void_basis == true`
+        // keeps `domain.worlds` compact while `domain.mdd` holds the full 2^20 closure):
+        // - Every nominal seed has `c_0 + c_1 + c_2 == 2` (`(1,1,0)`, `(1,0,1)`, `(0,1,1)`), so
+        //   every nominal seed AND every 1-claim void in `domain.worlds` still has at least one of
+        //   `{c_0, c_1, c_2}` paying `+$100`.
+        // - Holding `Buy 100` on `c_0, c_1, c_2` (`principal_basis = 0`) + buying `c_3` for the
+        //   full `available_cash` (`debit == available_cash`) is strictly positive (`> 0`) on EVERY
+        //   world in compact `domain.worlds` (including all-20-void, where `c_3` refunds principal),
+        //   YET hits `wealth == 0` (insolvent!) on the 2-of-20 partial-void world
+        //   `(c_0=Void, c_1=Void, c_2=0, c_3=0, ...)` inside `domain.mdd`.
+        let (base_scoped, base_bankroll, base_leg) = crate::outcome::tests::decision::one_take(10);
+        let base_menu = &base_scoped.menus[0];
+        let template = base_menu.domain.claims[0].clone();
+        let n = 20usize;
+        let claims: Vec<ClaimEntry> = (0..n)
+            .map(|i| {
+                let listing = (b"kalshi market".to_vec(), format!("VOID-{i:02}").into_bytes());
+                let mut c = template.clone();
+                c.listing = listing.clone();
+                c.admits_void_refund = true;
+                c.settlement = Arc::new(reading::outcome::Settlement {
+                    listing,
+                    ..(*template.settlement).clone()
+                });
+                c
+            })
+            .collect();
+        let mk_row = |c0: u64, c1: u64, c2: u64, c3: u64| -> Vec<Option<Resolution>> {
+            let mut r = vec![Some(Resolution::Determined(Q::zero())); n];
+            r[0] = Some(Resolution::Determined(Q::from_u64(c0)));
+            r[1] = Some(Resolution::Determined(Q::from_u64(c1)));
+            r[2] = Some(Resolution::Determined(Q::from_u64(c2)));
+            r[3] = Some(Resolution::Determined(Q::from_u64(c3)));
+            r
+        };
+        let factor = ScopeFactor::Rows {
+            claims: (0..n).collect(),
+            rows: vec![
+                mk_row(1, 1, 0, 0),
+                mk_row(1, 0, 1, 0),
+                mk_row(0, 1, 1, 0),
+                mk_row(1, 1, 0, 1),
+            ],
+            observation: true,
+        };
+        let domain = WorldDomain::compile(claims.clone(), &[factor], &[])
+            .expect("20-claim voidable scope compiles");
+        assert!(
+            domain.compact_void_basis,
+            "20-claim voidable scope must use compact_void_basis=true"
+        );
+
+        let take_leg = Leg::claim(
+            Order {
+                origin: "kalshi".into(),
+                listing: claims[3].listing.clone(),
+                side: Side::Buy,
+                mode: LimitMode::IOC,
+                limit: base_leg.limit.clone(),
+                quantity: Q::from_u64(10),
+                closing: false,
+            },
+            Arc::clone(&claims[3].venue),
+            Arc::clone(&claims[3].settlement),
+        )
+        .expect("build c_3 buy leg");
+        let (postings, _) = least_role_course(
+            &take_leg,
+            &Q::one(),
+            &Resolution::Determined(Q::zero()),
+        )
+        .expect("evaluate 1-lot c_3 loss");
+        let order_loss = postings
+            .iter()
+            .fold(Q::zero(), |acc, p| acc.add(&p.amount))
+            .neg()
+            .mul(&Q::from_u64(10));
+        assert!(order_loss.is_positive());
+
+        let numeraire = base_bankroll.numeraire.clone();
+        let holdings: Vec<HeldClaim> = (0..3usize)
+            .map(|i| HeldClaim {
+                origin: "kalshi".into(),
+                account: "control".into(),
+                holding: Holding {
+                    listing: claims[i].listing.clone(),
+                    side: Side::Buy,
+                    quantity: Q::from_u64(100),
+                },
+                principal_basis: Q::zero(),
+                venue: Arc::clone(&claims[i].venue),
+                settlement: Arc::clone(&claims[i].settlement),
+            })
+            .collect();
+        let bankroll = BankrollState::new(
+            numeraire.clone(),
+            vec![PoolAccount {
+                origin: "kalshi".into(),
+                account: "control".into(),
+                asset: numeraire.clone(),
+                available_cash: order_loss.clone(),
+                numeraire_rate: Q::one(),
+                maintenance_floor: Q::zero(),
+            }],
+            holdings,
+            Vec::new(),
+        )
+        .expect("build bankroll with exact order_loss free cash");
+
+        let take_alt = Alternative::orders(
+            ActKind::Take,
+            vec![take_leg],
+            vec![PosQ::one()],
+            Vec::new(),
+        )
+        .expect("build take alternative");
+        let menu = Menu::build(
+            base_menu.cut,
+            base_menu.at,
+            base_menu.now.clone(),
+            base_menu.chain,
+            numeraire.clone(),
+            domain.clone(),
+            Arc::clone(&base_menu.inventory),
+            Arc::new(Vec::new()),
+            vec![Alternative::hold(), take_alt.clone()],
+            vec![0, 1, 2],
+            Vec::new(),
+        )
+        .expect("build 20-claim menu");
+        let scoped = Scoped {
+            cut: base_scoped.cut,
+            chain: base_scoped.chain,
+            menus: vec![menu],
+            refusals: BTreeMap::new(),
+            timing: BTreeMap::new(),
+        };
+        let joint = assemble(&scoped, &bankroll, &CredalSet::vacuous(), &BTreeMap::new())
+            .expect("assemble 20-claim compact-void Joint");
+        assert_eq!(joint.mdd_checks.len(), 1, "compact-void scope must register MddScopeCheck");
+        assert_eq!(joint.columns.len(), 1);
+
+        // Take 10 lots (full unit = 10 -> consumes full `order_loss == available_cash`).
+        let insolvent_units = vec![Q::from_u64(10)];
+        let (low_finite, _) = exact::factored::wealth_range(&joint.problem.domain, &insolvent_units);
+        assert!(
+            low_finite.is_positive(),
+            "compact domain.worlds alone sees positive wealth (missing 2-of-20 partial void)"
+        );
+        let verdict = joint.verify_mdd_solvency(&insolvent_units, Some(Tier::CredalGrowth));
+        assert_eq!(
+            verdict,
+            Err("mdd solvency: partial-void world breaches positive wealth".to_owned()),
+            "verify_mdd_solvency must catch 2-of-20 partial-void insolvency"
+        );
+
+        // Positive control: a safe single-leg Buy on `c_3` with zero holdings on `c_0..c_2` and
+        // ample cash has identical worst case on `domain.worlds` and `domain.mdd` -> passes Ok(()).
+        let safe_bankroll = BankrollState::new(
+            numeraire.clone(),
+            vec![PoolAccount {
+                origin: "kalshi".into(),
+                account: "control".into(),
+                asset: numeraire.clone(),
+                available_cash: order_loss.add(&Q::from_u64(50)),
+                numeraire_rate: Q::one(),
+                maintenance_floor: Q::zero(),
+            }],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("build safe bankroll");
+        let safe_menu = Menu::build(
+            base_menu.cut,
+            base_menu.at,
+            base_menu.now.clone(),
+            base_menu.chain,
+            numeraire,
+            domain,
+            Arc::clone(&base_menu.inventory),
+            Arc::new(Vec::new()),
+            vec![Alternative::hold(), take_alt],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("build safe 20-claim menu");
+        let safe_scoped = Scoped {
+            cut: base_scoped.cut,
+            chain: base_scoped.chain,
+            menus: vec![safe_menu],
+            refusals: BTreeMap::new(),
+            timing: BTreeMap::new(),
+        };
+        let safe_joint = assemble(&safe_scoped, &safe_bankroll, &CredalSet::vacuous(), &BTreeMap::new())
+            .expect("assemble safe 20-claim Joint");
+        assert!(
+            safe_joint
+                .verify_mdd_solvency(&[Q::from_u64(10)], Some(Tier::CredalGrowth))
+                .is_ok(),
+            "safe 1-leg buy on 20-claim voidable scope must pass verify_mdd_solvency"
+        );
+    }
 }

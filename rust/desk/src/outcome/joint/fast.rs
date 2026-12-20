@@ -157,6 +157,7 @@ pub(super) fn decide_exact(
         Ok(Some(mut decision)) => {
             if !decision.changed.is_empty() {
                 joint.verify_tail_solvency(&decision.units)?;
+                joint.verify_mdd_solvency(&decision.units, decision.tier)?;
             }
             decision.refusals.clone_from(&joint.refusals);
             Ok(decision)
@@ -191,6 +192,7 @@ pub(super) fn decide_exact(
                 Ok(Some(mut decision)) => {
                     if !decision.changed.is_empty() {
                         joint.verify_tail_solvency(&decision.units)?;
+                        joint.verify_mdd_solvency(&decision.units, decision.tier)?;
                     }
                     decision.refusals.clone_from(&joint.refusals);
                     *decision
