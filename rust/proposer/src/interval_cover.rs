@@ -200,8 +200,11 @@ struct Program {
     b: Vec<Q>,
     c: Vec<Q>,
     native: usize,
+    legs: usize,
+    base_rows: usize,
     cells: Vec<Interval>,
     jumps: Vec<Row>,
+    distinct_cells: Vec<(usize, Row)>,
     exceptions: Vec<Row>,
 }
 
@@ -274,9 +277,49 @@ impl Program {
             rows.push(by_id(&l.terms)?);
             b.push(l.bound.clone());
         }
+        let base_rows = rows.len();
         let floor = p.legs.len();
         let native = floor + 1 + cells.len();
+        // Deduplicate ordinary cells by their cumulative net payoff vector (`jumps[i]` is empty on
+        // the vast majority of cells, e.g. 4,160 of 4,179 cells on an 8-book / 29-level scope).
+        let hash_row = |row: &Row| -> u64 {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            row.len().hash(&mut h);
+            for (&j, q) in row {
+                j.hash(&mut h);
+                match q {
+                    Q::Zero => false.hash(&mut h),
+                    Q::Of { sign, size } => {
+                        true.hash(&mut h);
+                        matches!(sign, exact::num::Sign::Pos).hash(&mut h);
+                        for mag in [size.numer().as_mag(), size.denom().as_mag()] {
+                            mag.limb_len().hash(&mut h);
+                            for k in 0..mag.limb_len() {
+                                mag.limb_at(k).hash(&mut h);
+                            }
+                        }
+                    }
+                }
+            }
+            h.finish()
+        };
+        let mut distinct_cells: Vec<(usize, Row)> = Vec::new();
+        let mut seen_nets: std::collections::HashMap<u64, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut running_net = Row::new();
         for (i, jump) in jumps.iter().enumerate() {
+            if i == 0 || !jump.is_empty() {
+                for (&j, v) in jump {
+                    add(&mut running_net, j, v.clone());
+                }
+                let fp = hash_row(&running_net);
+                let bucket = seen_nets.entry(fp).or_default();
+                if !bucket.iter().any(|&idx| distinct_cells[idx].1 == running_net) {
+                    bucket.push(distinct_cells.len());
+                    distinct_cells.push((i, running_net.clone()));
+                }
+            }
             let mut row: Row = jump.iter().map(|(&j, v)| (j, v.neg())).collect();
             let value = floor + 1 + i;
             row.insert(value, Q::one());
@@ -329,10 +372,215 @@ impl Program {
             b,
             c,
             native,
+            legs: p.legs.len(),
+            base_rows,
             cells,
             jumps,
+            distinct_cells,
             exceptions,
         })
+    }
+
+    /// Exact 0-pivot weak-duality certificate whenever any ordinary cell OR exception has
+    /// non-positive net cash on every leg: sets `x = 0` and lifts unit dual weight `u = 1`
+    /// onto that cell/exception so `check_sparse_lp` certifies `upper = lower = 0` in O(cells).
+    pub(crate) fn zero_certificate(&self, extra_rows: usize, scaled: bool) -> Option<(Vec<Q>, Vec<Q>)> {
+        let full_native = self.native + usize::from(scaled);
+        let full_rows = self.a.rows + extra_rows + usize::from(scaled);
+        let full_cols = full_native + full_rows;
+        let make_primal = || {
+            let mut primal = vec![Q::zero(); full_cols];
+            if scaled {
+                // `lambda = 0` leaves all `Ax - b*lambda <= 0` rows tight with slack 0 and `lambda <= 1` slack 1.
+                primal[full_cols - 1] = Q::one();
+            } else {
+                primal[full_native..(full_native + self.base_rows)]
+                    .clone_from_slice(&self.b[..self.base_rows]);
+            }
+            primal
+        };
+        if let Some((ex_idx, _)) = self
+            .exceptions
+            .iter()
+            .enumerate()
+            .find(|(_, net)| net.values().all(|v| !v.is_positive()))
+        {
+            let ex_row = self.base_rows + 2 * self.cells.len() + ex_idx;
+            let mut dual = vec![Q::zero(); full_rows];
+            dual[ex_row] = Q::one().neg();
+            return Some((make_primal(), dual));
+        }
+        if let Some(&(rep_cell, _)) = self
+            .distinct_cells
+            .iter()
+            .find(|(_, net)| net.values().all(|v| !v.is_positive()))
+        {
+            let mut dual = vec![Q::zero(); full_rows];
+            let floor_row = self.base_rows + 2 * rep_cell + 1;
+            dual[floor_row] = Q::one().neg();
+            for i in 0..=rep_cell {
+                dual[self.base_rows + 2 * i] = Q::one().neg();
+            }
+            return Some((make_primal(), dual));
+        }
+        None
+    }
+
+    /// Solve the compact cell-deduplicated LP (no `cells.len()`-deep telescoping variable chain!)
+    /// and lift `(primal, dual)` in O(cells) via exact prefix/suffix telescoping sums directly onto
+    /// the full `Program` / `Relaxation` LP for independent `#![no_std]` `check_sparse_lp` certification.
+    pub(crate) fn solve_lifted(
+        &self,
+        cuts: &[(usize, Q, bool)],
+        scaled: bool,
+    ) -> Result<(Vec<Q>, Vec<Q>, Q)> {
+        let floor = self.legs;
+        let scale_col = floor + 1;
+        let red_native = floor + 1 + usize::from(scaled);
+        let k_distinct = self.distinct_cells.len();
+        let n_exc = self.exceptions.len();
+        let red_rows = self.base_rows + k_distinct + n_exc + cuts.len() + usize::from(scaled);
+        let red_cols = red_native + red_rows;
+        let mut coeffs: Vec<SparseCoefficient> = Vec::new();
+        let mut push = |row: usize, column: usize, value: Q| {
+            if !value.is_zero() {
+                coeffs.push(SparseCoefficient { row, column, value });
+            }
+        };
+        // Copy base resource / route / limit rows `0..self.base_rows`.
+        for e in &self.a.coefficients {
+            if e.row >= self.base_rows {
+                continue;
+            }
+            if e.column < self.legs {
+                push(e.row, e.column, e.value.clone());
+            } else if e.column >= self.native {
+                if scaled {
+                    push(e.row, scale_col, self.b[e.row].neg());
+                }
+                push(e.row, red_native + e.row, Q::one());
+            }
+        }
+        for (k, (_, net)) in self.distinct_cells.iter().enumerate() {
+            let row = self.base_rows + k;
+            for (&j, v) in net {
+                push(row, j, v.neg());
+            }
+            push(row, floor, Q::one());
+            push(row, red_native + row, Q::one());
+        }
+        for (e_idx, net) in self.exceptions.iter().enumerate() {
+            let row = self.base_rows + k_distinct + e_idx;
+            for (&j, v) in net {
+                push(row, j, v.neg());
+            }
+            push(row, floor, Q::one());
+            push(row, red_native + row, Q::one());
+        }
+        let cuts_start = self.base_rows + k_distinct + n_exc;
+        for (idx, (j, at, lower)) in cuts.iter().enumerate() {
+            let row = cuts_start + idx;
+            if *lower {
+                push(row, *j, Q::one().neg());
+                if scaled {
+                    push(row, scale_col, at.clone());
+                }
+            } else {
+                push(row, *j, Q::one());
+                if scaled {
+                    push(row, scale_col, at.neg());
+                }
+            }
+            push(row, red_native + row, Q::one());
+        }
+        let mut red_rhs = vec![Q::zero(); red_rows];
+        if scaled {
+            let lam_row = red_rows - 1;
+            push(lam_row, scale_col, Q::one());
+            push(lam_row, red_native + lam_row, Q::one());
+            red_rhs[lam_row] = Q::one();
+        } else {
+            red_rhs[..self.base_rows].clone_from_slice(&self.b[..self.base_rows]);
+            for (idx, (_, at, lower)) in cuts.iter().enumerate() {
+                red_rhs[cuts_start + idx] = if *lower { at.neg() } else { at.clone() };
+            }
+        }
+        let mut red_cost = vec![Q::zero(); red_cols];
+        red_cost[floor] = Q::one().neg();
+        let red_matrix = SparseMatrix {
+            rows: red_rows,
+            columns: red_cols,
+            coefficients: coeffs,
+        };
+        let sol = solve_with_slack_basis(&red_matrix, &red_rhs, &red_cost, red_native)?;
+
+        // Lift primal and dual onto the full `Program` / `Relaxation` dimensions in O(cells).
+        let n_cells = self.cells.len();
+        let full_native = self.native + usize::from(scaled);
+        let full_rows = self.a.rows + cuts.len() + usize::from(scaled);
+        let full_cols = full_native + full_rows;
+        let mut primal = vec![Q::zero(); full_cols];
+        primal[..=floor].clone_from_slice(&sol.primal[..=floor]);
+        if scaled {
+            primal[self.native] = sol.primal[scale_col].clone();
+        }
+        let floor_val = &sol.primal[floor];
+        let mut running = Q::zero();
+        for (i, jump) in self.jumps.iter().enumerate() {
+            for (&j, v) in jump {
+                if !sol.primal[j].is_zero() {
+                    running = running.add(&v.mul(&sol.primal[j]));
+                }
+            }
+            primal[floor + 1 + i] = running.clone();
+            // `chain_row(i)` slack is identically 0; `floor_row(i)` slack is `running - floor`.
+            let floor_row = self.base_rows + 2 * i + 1;
+            primal[full_native + floor_row] = running.sub(floor_val);
+        }
+        primal[full_native..(full_native + self.base_rows)]
+            .clone_from_slice(&sol.primal[red_native..(red_native + self.base_rows)]);
+        let full_exc_start = self.base_rows + 2 * n_cells;
+        primal[(full_native + full_exc_start)..(full_native + full_exc_start + n_exc)]
+            .clone_from_slice(
+                &sol.primal[(red_native + self.base_rows + k_distinct)
+                    ..(red_native + self.base_rows + k_distinct + n_exc)],
+            );
+        let full_cuts_start = self.a.rows;
+        primal[(full_native + full_cuts_start)..(full_native + full_cuts_start + cuts.len())]
+            .clone_from_slice(
+                &sol.primal[(red_native + cuts_start)..(red_native + cuts_start + cuts.len())],
+            );
+        if scaled {
+            primal[full_cols - 1] = sol.primal[red_cols - 1].clone();
+        }
+
+        let mut dual = vec![Q::zero(); full_rows];
+        dual[..self.base_rows].clone_from_slice(&sol.dual[..self.base_rows]);
+        let mut cell_weight = vec![Q::zero(); n_cells];
+        for (k, &(rep_cell, _)) in self.distinct_cells.iter().enumerate() {
+            if !sol.dual[self.base_rows + k].is_zero() {
+                cell_weight[rep_cell] = sol.dual[self.base_rows + k].neg();
+            }
+        }
+        let mut suffix = Q::zero();
+        for i in (0..n_cells).rev() {
+            let u = &cell_weight[i];
+            if !u.is_zero() {
+                suffix = suffix.add(u);
+                dual[self.base_rows + 2 * i + 1] = u.neg();
+            }
+            if !suffix.is_zero() {
+                dual[self.base_rows + 2 * i] = suffix.neg();
+            }
+        }
+        dual[full_exc_start..(full_exc_start + n_exc)]
+            .clone_from_slice(&sol.dual[(self.base_rows + k_distinct)..(self.base_rows + k_distinct + n_exc)]);
+        dual[full_cuts_start..(full_cuts_start + cuts.len())]
+            .clone_from_slice(&sol.dual[cuts_start..(cuts_start + cuts.len())]);
+        if scaled {
+            dual[full_rows - 1] = sol.dual[red_rows - 1].clone();
+        }
+        Ok((primal, dual, sol.objective))
     }
 
     fn witness(&self, p: &Problem, x: Vec<Q>, y: Vec<Q>) -> Result<Cover> {
@@ -399,8 +647,13 @@ type Settlement = (BTreeMap<u64, Q>, Vec<(Interval, Q)>, Vec<Q>);
 /// Solve the full supplied roster. No independent-marginal or fill claim.
 pub fn solve(p: &Problem) -> Result<Cover> {
     let lp = Program::build(p)?;
-    let sol = solve_with_slack_basis(&lp.a, &lp.b, &lp.c, lp.native)?;
-    lp.witness(p, sol.primal, sol.dual)
+    if let Some((primal, dual)) = lp.zero_certificate(0, false) {
+        if let Ok(cover) = lp.witness(p, primal, dual) {
+            return Ok(cover);
+        }
+    }
+    let (primal, dual, _) = lp.solve_lifted(&[], false)?;
+    lp.witness(p, primal, dual)
 }
 /// Rebuild the matrix from current economics and rebind every output field.
 pub fn verify(p: &Problem, c: &Cover) -> Result<()> {

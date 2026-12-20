@@ -6,7 +6,6 @@
 //! Thus infeasible children have checked upper zero, never a silent prune.
 use super::{invalid, Problem, Program, Result};
 use crate::qmath::{q_div, q_floor_on_grid, q_gt, verdict_to_result};
-use crate::sparse_portfolio::solve_with_slack_basis;
 use exact::num::{PosMag, Q};
 use exact::payout::Interval;
 use exact::sparse::{check_sparse_lp, SparseCoefficient, SparseMatrix};
@@ -174,49 +173,34 @@ impl Grid {
 pub fn solve_grid(p: &Problem, quantum: &BTreeMap<u64, Q>) -> Result<GridCover> {
     let grid = Grid::new(p, quantum)?;
     let lp = Program::build(p)?;
-    // Exact 0-pivot weak-duality certificate when an exception (such as an all-refund void)
-    // yields non-positive net cash on every leg: dual y[ex_row] = -1 with x = 0 certifies
-    // upper = lower = 0 via `check_sparse_lp` without running simplex on the refund LP.
-    if let Some((ex_idx, _)) = lp
-        .exceptions
-        .iter()
-        .enumerate()
-        .find(|(_, net)| net.values().all(|v| !v.is_positive()))
-    {
+    // Exact 0-pivot weak-duality certificate when any ordinary cell OR exception (such as an
+    // all-refund void) yields non-positive net cash on every leg: lifts unit dual weight directly
+    // onto `check_sparse_lp` with zero LP solves.
+    if let Some((primal, dual)) = lp.zero_certificate(0, true) {
         let relaxation = Relaxation::new(&lp, &[]);
-        let ex_row = lp.a.rows - lp.exceptions.len() + ex_idx;
-        let mut primal = vec![Q::zero(); relaxation.matrix.columns];
-        primal[relaxation.matrix.columns - 1] = Q::one();
-        let mut dual = vec![Q::zero(); relaxation.matrix.rows];
-        dual[ex_row] = Q::one().neg();
         if relaxation.bound(&primal, &dual)?.is_zero() {
             return replay(p, &lp, &grid, vec![Node::Leaf { primal, dual }]);
         }
     }
-    let mut stack = vec![vec![]];
+    let mut stack: Vec<Vec<Cut>> = vec![vec![]];
     let mut proof = vec![];
     let mut incumbent = Q::zero();
     while let Some(path) = stack.pop() {
-        let relaxation = Relaxation::new(&lp, &path);
-        let sol = solve_with_slack_basis(
-            &relaxation.matrix,
-            &relaxation.rhs,
-            &relaxation.cost,
-            relaxation.native,
-        )?;
-        let upper = sol.objective.neg();
+        let cuts: Vec<(usize, Q, bool)> = path
+            .iter()
+            .map(|c| (c.j, c.at.clone(), c.lower))
+            .collect();
+        let (primal, dual, objective) = lp.solve_lifted(&cuts, true)?;
+        let upper = objective.neg();
         if q_gt(&upper, &incumbent) {
-            if let Some((leg, at)) = grid.split(&sol.primal)? {
+            if let Some((leg, at)) = grid.split(&primal)? {
                 grid.children(&mut stack, path, leg, &at)?;
                 proof.push(Node::Split { leg, at });
                 continue;
             }
             incumbent = upper;
         }
-        proof.push(Node::Leaf {
-            primal: sol.primal,
-            dual: sol.dual,
-        });
+        proof.push(Node::Leaf { primal, dual });
     }
     replay(p, &lp, &grid, proof)
 }
@@ -225,7 +209,7 @@ pub fn solve_grid(p: &Problem, quantum: &BTreeMap<u64, Q>) -> Result<GridCover> 
 // and the maximum dual bound, require them to coincide. Even a zero bound
 // on a child is not a quantity witness for that child: hold is global only.
 fn replay(p: &Problem, lp: &Program, grid: &Grid, proof: Vec<Node>) -> Result<GridCover> {
-    let mut stack = vec![vec![]];
+    let mut stack: Vec<Vec<Cut>> = vec![vec![]];
     let mut selected = vec![Q::zero(); p.legs.len()];
     let mut lower = Q::zero();
     let mut upper = Q::zero();
@@ -403,6 +387,145 @@ mod grid_perf_tests {
             face_started.elapsed() < std::time::Duration::from_secs(2),
             "281-level 41-cell ordinary interval_cover took {:?}",
             face_started.elapsed()
+        );
+    }
+
+    #[test]
+    fn live_shaped_8_book_29_level_4179_cell_interval_cover_lifts_exact_certificate_in_milliseconds() {
+        // Matches live probe-2 S1 scope (`books=8 levels=29 cells=4179 exceptions=16`) that stalled
+        // `prepare` for 280s+ when pivoting an 8,358-row telescoping chain in `Dictionary`.
+        // Includes both long and short/offsetting legs so NO single cell/exception is all-<= 0,
+        // exercising the full reduced LP + O(cells) telescoping dual lift + exact `verify_grid`.
+        let n_cells = 4_179usize;
+        let domain: Vec<Interval> = (0..n_cells)
+            .map(|i| {
+                let v = Q::from_u64(u64::try_from(i).unwrap());
+                Interval {
+                    low: End::Closed { value: v.clone() },
+                    high: End::Closed { value: v },
+                }
+            })
+            .collect();
+        let mut legs = Vec::new();
+        let mut resources = Vec::new();
+        let mut routes = Vec::new();
+        let mut lots = BTreeMap::new();
+        let mut next_id = 1u64;
+        // 8 books (4 long on [2000..4178], 4 complementary long on [0..1999]) -> 29 total levels,
+        // where cell 0..1999 pays +1 on books 4..7 and cell 2000..4178 pays +1 on books 0..3.
+        for b in 0..8usize {
+            let levels_for_book = if b < 5 { 4 } else { 3 }; // 5*4 + 3*3 = 29 levels
+            let (lo_i, hi_i) = if b < 4 {
+                (2_000u64, u64::try_from(n_cells - 1).unwrap())
+            } else {
+                (0u64, 1_999u64)
+            };
+            let strip = Strip {
+                interval: Interval {
+                    low: End::Closed { value: Q::from_u64(lo_i) },
+                    high: End::Closed { value: Q::from_u64(hi_i) },
+                },
+                payout: Q::one(),
+            };
+            for lvl in 0..levels_for_book {
+                let id = next_id;
+                next_id += 1;
+                // Slightly overpriced sums (52..60c each) so no cell is all-<= 0 yet optimum is 0,
+                // except make level 0 of book 0 and book 4 sum to 94c (positive arb!) in sub-test 2.
+                let cents = 52u64 + u64::try_from((b + lvl * 2) % 9).unwrap();
+                let cost = q_ratio_u64(cents, 100).unwrap();
+                resources.push(ResourceCapacity {
+                    id,
+                    source: id,
+                    observation: 1,
+                    capacity: Q::from_u64(25),
+                });
+                routes.push(RouteCapacity {
+                    id,
+                    resource_id: id,
+                    source: id,
+                    observation: 1,
+                    units: Q::one(),
+                    capacity: Q::from_u64(25),
+                });
+                legs.push(Leg {
+                    id,
+                    route_id: id,
+                    cash: cost.neg(),
+                    strips: vec![strip.clone()],
+                });
+                lots.insert(id, Q::one());
+            }
+        }
+        // 16 non-all-negative exceptions (paying +1 on one half, 0 on the other).
+        let exceptions: Vec<Vec<(u64, Q)>> = (0..16usize)
+            .map(|e| {
+                legs.iter()
+                    .enumerate()
+                    .map(|(idx, l)| {
+                        let pay = if (idx < 16) == (e % 2 == 0) {
+                            Q::one()
+                        } else {
+                            Q::zero()
+                        };
+                        (l.id, pay)
+                    })
+                    .collect()
+            })
+            .collect();
+        let limits = vec![Limit {
+            terms: legs.iter().map(|l| (l.id, Q::one())).collect(),
+            bound: Q::from_u64(100),
+        }];
+        let zero_problem = Problem {
+            domain: domain.clone(),
+            legs: legs.clone(),
+            resources: resources.clone(),
+            routes: routes.clone(),
+            reserved: Vec::new(),
+            limits: limits.clone(),
+            exceptions: exceptions.clone(),
+        };
+        let t0 = std::time::Instant::now();
+        let grid_zero = solve_grid(&zero_problem, &lots).expect("4179-cell zero-arb solve_grid");
+        let elapsed_zero = t0.elapsed();
+        assert!(grid_zero.lower.is_zero() && grid_zero.upper.is_zero());
+        verify_grid(&zero_problem, &lots, &grid_zero).expect("verify 4179-cell zero-arb grid");
+        assert!(
+            elapsed_zero < std::time::Duration::from_millis(500),
+            "4179-cell zero-arb solve_grid took {elapsed_zero:?} (expected < 500 ms)"
+        );
+
+        // Positive-arbitrage 4,179-cell control (book 0 lvl 0 = 45c + book 4 lvl 0 = 47c -> +8c/lot):
+        // exercises full nonzero primal+dual telescoping lift across all 4,179 cells + verify_grid + verify!
+        let mut arb_legs = legs;
+        arb_legs[0].cash = q_ratio_u64(45, 100).unwrap().neg();
+        arb_legs[16].cash = q_ratio_u64(47, 100).unwrap().neg();
+        let arb_problem = Problem {
+            domain,
+            legs: arb_legs,
+            resources,
+            routes,
+            reserved: Vec::new(),
+            limits,
+            exceptions,
+        };
+        let t1 = std::time::Instant::now();
+        let grid_arb = solve_grid(&arb_problem, &lots).expect("4179-cell arb solve_grid");
+        let cont_arb = crate::interval_cover::solve(&arb_problem).expect("4179-cell arb solve");
+        let elapsed_arb = t1.elapsed();
+        assert!(
+            grid_arb.lower == Q::from_u64(2) && grid_arb.upper == Q::from_u64(2),
+            "expected exact +$2.00 arb across 25 lots * $0.08, got {}..{}",
+            crate::qmath::q_to_ratio_string(&grid_arb.lower),
+            crate::qmath::q_to_ratio_string(&grid_arb.upper)
+        );
+        assert!(cont_arb.lower == Q::from_u64(2) && cont_arb.upper == Q::from_u64(2));
+        verify_grid(&arb_problem, &lots, &grid_arb).expect("verify 4179-cell arb grid");
+        crate::interval_cover::verify(&arb_problem, &cont_arb).expect("verify 4179-cell arb cont");
+        assert!(
+            elapsed_arb < std::time::Duration::from_millis(500),
+            "4179-cell positive-arb solve_grid+solve took {elapsed_arb:?} (expected < 500 ms)"
         );
     }
 }
