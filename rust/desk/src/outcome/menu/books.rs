@@ -341,8 +341,22 @@ pub(super) struct CachedScope {
 
 #[derive(Clone)]
 pub(super) enum CachedEntry {
-    Menu(CachedScope),
-    Refused(String),
+    Menu(Arc<CachedScope>),
+    Refused(Arc<str>),
+}
+
+pub(super) enum JobBooks {
+    One(std::sync::Weak<super::LiveBook>),
+    Many(Vec<std::sync::Weak<super::LiveBook>>),
+}
+
+impl JobBooks {
+    pub(super) fn from_indices(indices: &[usize], markets: &[Arc<super::LiveBook>]) -> Self {
+        match indices {
+            &[only] => Self::One(Arc::downgrade(&markets[only])),
+            many => Self::Many(many.iter().map(|&idx| Arc::downgrade(&markets[idx])).collect()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -351,11 +365,11 @@ pub(super) struct WarmScopes {
     pub relation: Option<std::sync::Weak<super::LoweredJointRelation>>,
     pub marks: std::sync::Weak<()>,
     pub mark_jobs: BTreeSet<usize>,
-    pub job_by_book: std::collections::HashMap<(String, Key), Vec<usize>>,
-    pub job_by_listing: std::collections::HashMap<Key, Vec<usize>>,
+    pub job_by_book: Option<std::collections::HashMap<(String, Key), Vec<usize>>>,
+    pub job_by_listing: Option<std::collections::HashMap<Key, Vec<usize>>>,
     pub jobs_by_account: BTreeMap<(String, String), Vec<usize>>,
     pub account_versions: BTreeMap<(String, String), std::sync::Weak<()>>,
-    pub job_books: Vec<Vec<std::sync::Weak<super::LiveBook>>>,
+    pub job_books: Vec<JobBooks>,
     pub job_has_factors: Vec<bool>,
     pub numeraire: Key,
     pub anchors: super::super::reward::Anchors,
