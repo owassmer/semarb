@@ -3153,6 +3153,26 @@ impl View {
                                 .insert(crate::event::declaration_key(b'L', listing.id()), sem_digest);
                             self.depth_events.listing(cut, key.clone());
                             push_unique_record(&mut existing.records, rec_mag);
+                        } else {
+                            let dk = crate::event::declaration_key(b'L', listing.id());
+                            if !self.semantic_declared.contains_key(&dk) {
+                                let merged_source =
+                                    Source::of(self.names.scoped(existing.constituting_source));
+                                let merged_params: Vec<Param> = existing
+                                    .params
+                                    .iter()
+                                    .map(|p| self.names.param(p))
+                                    .collect();
+                                let merged_legs: Vec<Leg> =
+                                    existing.legs.iter().map(|l| self.names.leg(l)).collect();
+                                let sem_digest = crate::event::canonical_listing_digest(
+                                    listing,
+                                    &merged_source,
+                                    &merged_params,
+                                    &merged_legs,
+                                );
+                                self.semantic_declared.insert(dk, sem_digest);
+                            }
                         }
                     }
                     None => {
@@ -3218,6 +3238,15 @@ impl View {
                         .insert(crate::event::declaration_key(b'A', agreement.id()), sem_digest);
                     push_unique_record(&mut entry.records, rec_mag);
                     self.depth_events.agreement(cut, key);
+                } else {
+                    let dk = crate::event::declaration_key(b'A', agreement.id());
+                    if !self.semantic_declared.contains_key(&dk) {
+                        let merged_params: Vec<Param> =
+                            entry.params.iter().map(|p| self.names.param(p)).collect();
+                        let sem_digest =
+                            crate::event::canonical_agreement_digest(agreement, &merged_params);
+                        self.semantic_declared.insert(dk, sem_digest);
+                    }
                 }
                 if self.is_pinned(agreement) {
                     for p in params {

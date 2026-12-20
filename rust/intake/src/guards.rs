@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 
 use exact::name::{Party, Quantity, Scoped};
@@ -332,6 +332,10 @@ pub struct GuardBook {
     last_semgen_rev: AtomicU64,
     /// Last wall-clock ns we checked `catalog.semgen` inode metadata for restart/growth.
     last_semgen_stat_ns: AtomicU64,
+    /// When `true`, authoritative merged standing-declaration digests are pushed directly from
+    /// `View::semantic_declared` via [`Self::observe_declarations`] instead of reconstructing
+    /// partial standing state on the market lane from post-restart events alone.
+    authoritative_decl: AtomicBool,
     breaches: mpsc::Sender<GuardBreach>,
     /// Called after a step's breaches are sent, so the boundary takes them at once.
     wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -350,6 +354,7 @@ impl GuardBook {
             semgen: Mutex::new(None),
             last_semgen_rev: AtomicU64::new(0),
             last_semgen_stat_ns: AtomicU64::new(0),
+            authoritative_decl: AtomicBool::new(false),
             breaches,
             wake: OnceLock::new(),
         };
@@ -359,6 +364,50 @@ impl GuardBook {
     /// Attach the tape's `catalog.semgen` path for lock-free relational semantic-generation checks.
     pub fn attach_semgen(&self, path: PathBuf) {
         let _ = self.semgen_path.set(path);
+    }
+
+    /// Route `ListingDeclared` / `AgreementTerms` digest updates exclusively through
+    /// [`Self::observe_declarations`] from the authoritative `View` fold (which holds checkpointed
+    /// standing state across restarts) instead of reconstructing partial events on `MarketLane`.
+    pub fn use_authoritative_declarations(&self) {
+        self.authoritative_decl.store(true, Ordering::Release);
+    }
+
+    /// Record authoritative merged standing-declaration digests directly from `View::semantic_declared`
+    /// at `cut`, updating `live_decl` in a single lock acquisition and immediately breaching any
+    /// resting order whose `SemanticGuard` expected a different digest.
+    pub fn observe_declarations(&self, updates: &[(Vec<u8>, [u8; 32])], cut: u64) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut index = self.lock();
+        index.last_cut = index.last_cut.max(cut);
+        let mut breached: Vec<Order> = Vec::new();
+        for (decl_key, digest) in updates {
+            index.live_decl.insert(decl_key.clone(), *digest);
+            if let Some(orders) = index.by_decl.get(decl_key) {
+                for order in orders {
+                    let Some((_, guard)) = index.semantic_orders.get(order) else { continue };
+                    let changed = guard
+                        .declarations
+                        .iter()
+                        .any(|(k, expected)| k == decl_key && expected != digest);
+                    if changed {
+                        breached.push(order.clone());
+                    }
+                }
+            }
+        }
+        if breached.is_empty() {
+            return;
+        }
+        let sent = self.emit_breaches(&mut index, breached, cut);
+        drop(index);
+        if sent {
+            if let Some(wake) = self.wake.get() {
+                wake();
+            }
+        }
     }
 
     fn ensure_semgen(
@@ -677,20 +726,26 @@ impl GuardBook {
     /// `market` as it stands after the transition's market halves are applied, and send each
     /// breached order once. The lane calls this with its market, for every step, in order.
     pub fn check(&self, market: &Market, transition: &Transition) {
+        let authoritative_decl = self.authoritative_decl.load(Ordering::Acquire);
         let has_semantic_event = transition.ops.iter().any(|op| {
             matches!(
                 op,
                 Op::Apply {
-                    event: Event::ListingDeclared { .. }
-                        | Event::AgreementTerms { .. }
-                        | Event::Determination { .. }
+                    event: Event::Determination { .. }
                         | Event::SettlementFinalized { .. }
                         | Event::LifecycleSignal { .. }
                         | Event::SourceServed { .. }
                         | Event::SourceUnavailable { .. },
                     ..
                 }
-            )
+            ) || (!authoritative_decl
+                && matches!(
+                    op,
+                    Op::Apply {
+                        event: Event::ListingDeclared { .. } | Event::AgreementTerms { .. },
+                        ..
+                    }
+                ))
         });
         if !has_semantic_event && self.guarded.load(Ordering::Acquire) == 0 {
             return;
@@ -750,7 +805,9 @@ impl GuardBook {
                         // The origin's books are halted: an order guarded by one has nothing
                         // to stand behind.
                         breached.extend(index.origin_orders(Some(origin.as_str())));
-                    } else if matches!(event, Event::ListingDeclared { .. } | Event::AgreementTerms { .. }) {
+                    } else if !authoritative_decl
+                        && matches!(event, Event::ListingDeclared { .. } | Event::AgreementTerms { .. })
+                    {
                         if let Some((decl_key, incoming)) = view::StandingDeclaration::from_event(event) {
                             let digest = match index.live_standing.get_mut(&decl_key) {
                                 Some(existing) => {
@@ -1313,6 +1370,91 @@ mod tests {
             guards.check_semantic_pre_send(&guard_life, 950),
             Err("semantic_guard_listing_not_open"),
             "determination must remain monotone after Resumed"
+        );
+    }
+
+    #[test]
+    fn authoritative_declarations_ignore_cold_partial_market_lane_polls_and_breach_on_edit() {
+        use exact::name::Source;
+        use exact::schema::{Param, ParamValue};
+
+        let (lane, guards, breaches) = lane_with_guards();
+        guards.use_authoritative_declarations();
+        let lx = listing("KXAUTH");
+        let decl_key = view::declaration_key(b'L', lx.id());
+        let src_const = Source::of(Scoped::of(b"source", b"kalshi_rest"));
+
+        let full_event = Event::ListingDeclared {
+            listing: lx.clone(),
+            constituting_source: src_const.clone(),
+            params: vec![
+                Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"title")),
+                    value: ParamValue::Quantity {
+                        quantity: Quantity::of(Scoped::of(b"kalshi/text", b"rule-v1")),
+                    },
+                },
+                Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"membership")),
+                    value: ParamValue::Quantity {
+                        quantity: Quantity::of(Scoped::of(b"kalshi/group", b"ev-1")),
+                    },
+                },
+            ],
+            legs: Vec::new(),
+        };
+        let (_, full_digest) = full_event.semantic_guard_digest().expect("full digest");
+        let partial_event = Event::ListingDeclared {
+            listing: lx.clone(),
+            constituting_source: src_const,
+            params: vec![Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"title")),
+                value: ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(b"kalshi/text", b"rule-v1")),
+                },
+            }],
+            legs: Vec::new(),
+        };
+        let (_, partial_digest) = partial_event.semantic_guard_digest().expect("partial digest");
+        assert_ne!(full_digest, partial_digest);
+
+        let guard = SemanticGuard {
+            declarations: vec![(decl_key.clone(), full_digest)],
+            open_listings: vec![name_key(lx.id())],
+            sources: Vec::new(),
+            valid_until_ns: None,
+            sem_gens: Vec::new(),
+        };
+        guards.register_semantic(
+            "ord-auth".to_owned(),
+            "kalshi".to_owned(),
+            "acct-1".to_owned(),
+            guard.clone(),
+        );
+
+        // Cold MarketLane seeing a partial-subset poll must NOT overwrite live_decl or breach.
+        lane.apply(&Transition {
+            cut: 1,
+            stamp: Stamp { wall_ns: 100, monotonic_ns: 100 },
+            ops: vec![Op::Apply { event: partial_event, sequenced: true, sending_wall_ns: None }],
+        });
+        assert!(breaches.try_recv().is_err());
+        assert_eq!(guards.check_semantic_pre_send(&guard, 150), Ok(()));
+
+        // Authoritative push of the same merged digest keeps resting order live and pre-send ok.
+        guards.observe_declarations(&[(decl_key.clone(), full_digest)], 1);
+        assert!(breaches.try_recv().is_err());
+        assert_eq!(guards.check_semantic_pre_send(&guard, 160), Ok(()));
+
+        // Adversarial: authoritative push of a genuinely mutated digest immediately breaches and
+        // fails pre-send closed.
+        let mutated_digest = [0x99u8; 32];
+        guards.observe_declarations(&[(decl_key, mutated_digest)], 2);
+        let b = breaches.try_recv().expect("mutated authoritative digest must breach");
+        assert_eq!((b.client_order_id.as_str(), b.cut), ("ord-auth", 2));
+        assert_eq!(
+            guards.check_semantic_pre_send(&guard, 200),
+            Err("semantic_guard_declaration_changed")
         );
     }
 }

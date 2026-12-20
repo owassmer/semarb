@@ -1786,6 +1786,8 @@ fn follow(
             .map_err(|err| format!("start the session stage: {err}"))?;
         let applying = &lane;
         let cells_seed = Arc::clone(&cells);
+        guards.use_authoritative_declarations();
+        let guards_fold = Arc::clone(&guards);
         let laning = thread::Builder::new()
             .name("market-lane".to_owned())
             .spawn_scoped(scope, move || {
@@ -1868,18 +1870,38 @@ fn follow(
                         Ok(taken) => taken,
                         Err(err) => break Err(format!("fold {:?}: {err}", env.seq)),
                     };
-                    if outcome.transition.ops.iter().any(|op| {
-                        matches!(
-                            op,
-                            view::Op::Apply {
-                                event: view::Event::ListingDeclared { .. }
-                                    | view::Event::AgreementTerms { .. }
-                                    | view::Event::SourceServed { .. },
-                                ..
+                    let mut saw_declaration = false;
+                    let mut decl_updates = Vec::new();
+                    let check_live_decl = outcome.transition.cut >= first;
+                    let view = publisher.view();
+                    for op in &outcome.transition.ops {
+                        if let view::Op::Apply { event, .. } = op {
+                            if let view::Event::ListingDeclared { listing, .. } = event {
+                                saw_declaration = true;
+                                if check_live_decl {
+                                    let decl_key = view::declaration_key(b'L', listing.id());
+                                    if let Some(digest) = view.semantic_declared(&decl_key) {
+                                        decl_updates.push((decl_key, digest));
+                                    }
+                                }
+                            } else if let view::Event::AgreementTerms { agreement, .. } = event {
+                                saw_declaration = true;
+                                if check_live_decl {
+                                    let decl_key = view::declaration_key(b'A', agreement.id());
+                                    if let Some(digest) = view.semantic_declared(&decl_key) {
+                                        decl_updates.push((decl_key, digest));
+                                    }
+                                }
+                            } else if matches!(event, view::Event::SourceServed { .. }) {
+                                saw_declaration = true;
                             }
-                        )
-                    }) {
+                        }
+                    }
+                    if saw_declaration {
                         declarations.fetch_add(1, Ordering::Release);
+                    }
+                    if !decl_updates.is_empty() {
+                        guards_fold.observe_declarations(&decl_updates, outcome.transition.cut);
                     }
                     let counted = storing.then(|| Counted::of(publisher.fold().count(), &receipt));
                     let handed = match session {
@@ -2532,6 +2554,367 @@ mod tests {
             vec![0, 51, 102],
             "must seamlessly hand off to live tap after skipping trailing rolling gap"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On restart (`first > 0`), `GuardBook` starts empty and never reconstructs partial standing
+    /// declarations from raw post-restart polls: `applier::follow` feeds authoritative merged
+    /// digests from `View::semantic_declared`. A post-restart partial-subset `rest/markets` poll
+    /// must neither breach resting orders nor poison `check_semantic_pre_send`, whereas a real
+    /// governing rule edit must breach immediately and fail pre-send closed.
+    #[test]
+    fn restart_cold_guard_book_preserves_merged_digest_on_partial_poll_and_breaches_on_rule_edit() {
+        use exact::name::{Agreement, Scoped};
+        use std::time::Duration;
+        use tape::record::Direction;
+        use tape::retention::StorageClass;
+        use tape::store::TapeConfig;
+        use view::SemanticGuard;
+
+        let dir = std::env::temp_dir().join(format!(
+            "semarb-applier-restart-guard-{}-{}",
+            std::process::id(),
+            clock::now().monotonic_ns
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sources_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+        let bundle =
+            codec::provenance::load_scoped_bundle(&sources_dir, |origin| origin == "kalshi")
+                .expect("kalshi bundle");
+        let listing = Agreement::of(Scoped::of(b"kalshi market", b"KXRST"));
+        let decl_key = view::declaration_key(b'L', listing.id());
+        let lx_key = view::scoped_key(listing.id());
+
+        // Run 1: seed full merged listing (including `rules_primary`, `can_close_early`, and
+        // `fractional_trading_enabled`) and close cleanly.
+        let full_digest = {
+            let writer =
+                Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("run1 writer"));
+            let stop = StopSignal::new();
+            let running = spawn_run(
+                &writer,
+                None,
+                None,
+                1,
+                &Arc::new(LatencyRegistry::new()),
+                &stop,
+            )
+            .expect("run1 spawn_run");
+            writer
+                .append_durable(Record::Began {
+                    run_id: 1,
+                    monotonic_clock: tape::clock::MONOTONIC_CLOCK.to_owned(),
+                    binary_sha256: [0; 32],
+                })
+                .expect("run1 began");
+            for source in &bundle.frames {
+                writer
+                    .append_with_class(
+                        Record::Frame {
+                            stream_id: 99,
+                            origin: source.origin.clone(),
+                            channel: source.channel.clone(),
+                            account: String::new(),
+                            direction: Direction::In,
+                            kind: 200,
+                            payload: source.payload.clone(),
+                        },
+                        StorageClass::Permanent,
+                    )
+                    .expect("bundle frame");
+            }
+            writer
+                .append_with_class(
+                    Record::Frame {
+                        stream_id: 99,
+                        origin: "kalshi".to_owned(),
+                        channel: "rest/events".to_owned(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 200,
+                        payload: serde_json::json!({
+                            "events": [{
+                                "event_ticker": "EVRST",
+                                "series_ticker": "KXRST",
+                                "title": "Restart test event",
+                                "markets": [{
+                                    "ticker": "KXRST",
+                                    "event_ticker": "EVRST",
+                                    "title": "Restart test market",
+                                    "rules_primary": "Original governing settlement text v1",
+                                    "status": "active",
+                                    "can_close_early": false,
+                                    "fractional_trading_enabled": true,
+                                    "price_ranges": [{
+                                        "start": "0.0000",
+                                        "end": "1.0000",
+                                        "step": "0.0100"
+                                    }]
+                                }]
+                            }]
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    },
+                    StorageClass::Permanent,
+                )
+                .expect("run1 full listing");
+            let dk = decl_key.clone();
+            let digest = running
+                .catalog
+                .1
+                .now(move |folded| folded.view.semantic_declared(&dk))
+                .expect("run1 sync")
+                .expect("run1 merged digest");
+            stop.trigger("run1_done");
+            writer.close("run1_done").expect("run1 close");
+            running.catalog.0.join().expect("run1 catalog join");
+            running.custody.0.join().expect("run1 custody join");
+            digest
+        };
+
+        // Run 2: restart on the same tape (`first > 0`, brand-new empty `GuardBook`).
+        let writer =
+            Arc::new(TapeWriter::open_live(&dir, TapeConfig::unbounded()).expect("run2 writer"));
+        let stop = StopSignal::new();
+        let running = spawn_run(
+            &writer,
+            None,
+            None,
+            2,
+            &Arc::new(LatencyRegistry::new()),
+            &stop,
+        )
+        .expect("run2 spawn_run");
+        let guards = Arc::clone(running.catalog.1.guards());
+        let breaches = running
+            .catalog
+            .1
+            .take_guard_breaches()
+            .expect("guard breach receiver");
+        writer
+            .append_durable(Record::Began {
+                run_id: 2,
+                monotonic_clock: tape::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [0; 32],
+            })
+            .expect("run2 began");
+        for source in &bundle.frames {
+            writer
+                .append_with_class(
+                    Record::Frame {
+                        stream_id: 99,
+                        origin: source.origin.clone(),
+                        channel: source.channel.clone(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 200,
+                        payload: source.payload.clone(),
+                    },
+                    StorageClass::Permanent,
+                )
+                .expect("run2 bundle frame");
+        }
+        let dk = decl_key.clone();
+        let (restored_cut, restored_digest) = running
+            .catalog
+            .1
+            .now(move |folded| (folded.view.cut_u64(), folded.view.semantic_declared(&dk)))
+            .expect("run2 initial sync");
+        let restored_digest = restored_digest.expect("run2 restored digest");
+        assert_eq!(restored_digest, full_digest);
+        let decls_before_partial = running.catalog.1.declaration_epoch();
+
+        let guard = SemanticGuard {
+            declarations: vec![(decl_key.clone(), full_digest)],
+            open_listings: vec![lx_key.clone()],
+            sources: Vec::new(),
+            valid_until_ns: None,
+            sem_gens: Vec::new(),
+        };
+        guards.register_semantic(
+            "ord-restart-survive".to_owned(),
+            "kalshi".to_owned(),
+            "acct-1".to_owned(),
+            guard.clone(),
+        );
+        assert!(breaches.try_recv().is_err());
+
+        // Step A: Post-restart pure partial-subset `rest/markets` poll omitting `rules_primary`,
+        // `can_close_early`, and `fractional_trading_enabled` is elided cleanly by
+        // `is_unchanged_declaration` and leaves the resting order alive.
+        writer
+            .append_with_class(
+                Record::Frame {
+                    stream_id: 99,
+                    origin: "kalshi".to_owned(),
+                    channel: "rest/markets".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 200,
+                    payload: serde_json::json!({
+                        "markets": [{
+                            "ticker": "KXRST",
+                            "event_ticker": "EVRST",
+                            "title": "Restart test market",
+                            "status": "active",
+                            "price_ranges": [{
+                                "start": "0.0000",
+                                "end": "1.0000",
+                                "step": "0.0100"
+                            }]
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                },
+                StorageClass::Permanent,
+            )
+            .expect("run2 partial poll");
+        // Sync both catalog fold and market-lane past the partial poll.
+        let dk = decl_key.clone();
+        let (after_partial_cut, after_partial) = running
+            .catalog
+            .1
+            .now(move |folded| (folded.view.cut_u64(), folded.view.semantic_declared(&dk)))
+            .expect("run2 sync after partial");
+        let after_partial = after_partial.expect("digest after partial");
+        assert!(after_partial_cut > restored_cut);
+        assert_eq!(after_partial, full_digest);
+        assert!(
+            breaches.try_recv().is_err(),
+            "partial-subset poll after restart must NOT breach resting order"
+        );
+        assert_eq!(
+            guards.check_semantic_pre_send(&guard, 1_000),
+            Ok(()),
+            "partial-subset poll after restart must NOT poison check_semantic_pre_send"
+        );
+
+        // Step B: Post-restart additive partial `rest/markets` (adding `tick_size` while STILL
+        // omitting `rules_primary`, `can_close_early`, and `fractional_trading_enabled`). Because
+        // it adds a param, `ListingDeclared` is NOT elided (`declaration_epoch` increments).
+        // `applier::follow` must push `View`'s full merged digest (`full_v1 ∪ {tick_size}`) into
+        // `GuardBook` — NEVER a cold unmerged partial digest — so an order citing `View`'s merged
+        // digest passes `check_semantic_pre_send` and rests cleanly.
+        writer
+            .append_with_class(
+                Record::Frame {
+                    stream_id: 99,
+                    origin: "kalshi".to_owned(),
+                    channel: "rest/markets".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 200,
+                    payload: serde_json::json!({
+                        "markets": [{
+                            "ticker": "KXRST",
+                            "event_ticker": "EVRST",
+                            "title": "Restart test market",
+                            "status": "active",
+                            "tick_size": 1,
+                            "price_ranges": [{
+                                "start": "0.0000",
+                                "end": "1.0000",
+                                "step": "0.0100"
+                            }]
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                },
+                StorageClass::Permanent,
+            )
+            .expect("run2 additive partial poll");
+        let dk = decl_key.clone();
+        let merged_v2 = running
+            .catalog
+            .1
+            .now(move |folded| folded.view.semantic_declared(&dk))
+            .expect("run2 sync after additive partial")
+            .expect("digest after additive partial");
+        assert!(
+            running.catalog.1.declaration_epoch() > decls_before_partial,
+            "additive partial rest/markets must emit a live ListingDeclared transition"
+        );
+        assert_ne!(merged_v2, full_digest);
+        // Drain breach of the pre-additive v1 order.
+        let b1 = breaches
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pre-additive order breaches when tick_size is added");
+        assert_eq!(b1.client_order_id, "ord-restart-survive");
+
+        let guard_v2 = SemanticGuard {
+            declarations: vec![(decl_key.clone(), merged_v2)],
+            open_listings: vec![lx_key],
+            sources: Vec::new(),
+            valid_until_ns: None,
+            sem_gens: Vec::new(),
+        };
+        assert_eq!(
+            guards.check_semantic_pre_send(&guard_v2, 1_500),
+            Ok(()),
+            "GuardBook must hold authoritative merged View digest (including pre-restart rules_primary), not unmerged partial rest/markets digest"
+        );
+        guards.register_semantic(
+            "ord-restart-v2".to_owned(),
+            "kalshi".to_owned(),
+            "acct-1".to_owned(),
+            guard_v2.clone(),
+        );
+        assert!(breaches.try_recv().is_err());
+
+        // Step C (Adversarial): genuine post-restart governing rule edit MUST breach immediately
+        // and fail pre-send closed.
+        writer
+            .append_with_class(
+                Record::Frame {
+                    stream_id: 99,
+                    origin: "kalshi".to_owned(),
+                    channel: "rest/events".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 200,
+                    payload: serde_json::json!({
+                        "events": [{
+                            "event_ticker": "EVRST",
+                            "series_ticker": "KXRST",
+                            "title": "Restart test event",
+                            "markets": [{
+                                "ticker": "KXRST",
+                                "event_ticker": "EVRST",
+                                "title": "Restart test market",
+                                "rules_primary": "Amended governing settlement text v2",
+                                "status": "active",
+                                "can_close_early": false,
+                                "fractional_trading_enabled": true,
+                                "price_ranges": [{
+                                    "start": "0.0000",
+                                    "end": "1.0000",
+                                    "step": "0.0100"
+                                }]
+                            }]
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                },
+                StorageClass::Permanent,
+            )
+            .expect("run2 amended listing");
+        let breach = breaches
+            .recv_timeout(Duration::from_secs(5))
+            .expect("genuine rule edit after restart must immediately breach resting order");
+        assert_eq!(breach.client_order_id, "ord-restart-v2");
+        assert_eq!(
+            guards.check_semantic_pre_send(&guard_v2, 2_000),
+            Err("semantic_guard_declaration_changed")
+        );
+
+        stop.trigger("run2_done");
+        writer.close("run2_done").expect("run2 close");
+        running.catalog.0.join().expect("run2 catalog join");
+        running.custody.0.join().expect("run2 custody join");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
