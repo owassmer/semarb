@@ -529,13 +529,6 @@ impl DayCache {
     }
 }
 
-fn min_boundary(cur: Option<Q>, next: Q) -> Option<Q> {
-    Some(match cur {
-        Some(prev) => prev.min(&next),
-        None => next,
-    })
-}
-
 impl Program {
     fn window_at_cached(&self, now: &Q, days: &DayCache) -> Option<(Q, Q, Q)> {
         match &self.period {
@@ -1014,12 +1007,174 @@ fn best_reserve_efficient_price(
     best_p
 }
 
+// classified(measured_machine): 256 CoW shards match the 60k-book reward universe (~230 entries/shard) so incremental anchor updates avoid full-map clones while WarmScopes retains the prior snapshot
+const ANCHOR_SHARDS: usize = 256;
+
+fn anchor_shard_for_key(market: &Key) -> usize {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    market.hash(&mut h);
+    let mask = u64::try_from(ANCHOR_SHARDS - 1).expect("anchor shard mask fits u64");
+    usize::try_from(h.finish() & mask).expect("anchor shard index fits usize")
+}
+
+type AnchorQuoteShard = Arc<BTreeMap<(String, Key, bool), Vec<AnchorQuote>>>;
+type AnchorAssetShard = Arc<BTreeMap<Key, BTreeSet<Key>>>;
+
 /// A credit can settle in a different asset from the traded claim.
 /// Include those marks even for prices chosen away from the anchor.
-#[derive(Clone, Default)]
+/// Sharded by market key into 256 CoW shards so incremental anchor refreshes and `WarmScopes`
+/// diffs touch only the dirty shards in `O(|Δ|)` even while prior snapshots stay alive.
+#[derive(Clone)]
 pub struct Anchors {
-    pub quotes: Arc<BTreeMap<(String, Key, bool), Vec<AnchorQuote>>>,
-    pub(super) assets: Arc<BTreeMap<Key, BTreeSet<Key>>>,
+    quotes: [AnchorQuoteShard; ANCHOR_SHARDS],
+    assets: [AnchorAssetShard; ANCHOR_SHARDS],
+}
+
+impl Default for Anchors {
+    fn default() -> Self {
+        Self {
+            quotes: std::array::from_fn(|_| Arc::default()),
+            assets: std::array::from_fn(|_| Arc::default()),
+        }
+    }
+}
+
+impl PartialEq for Anchors {
+    fn eq(&self, other: &Self) -> bool {
+        self.quotes
+            .iter()
+            .zip(&other.quotes)
+            .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
+            && self
+                .assets
+                .iter()
+                .zip(&other.assets)
+                .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
+    }
+}
+
+impl Eq for Anchors {}
+
+impl Anchors {
+    pub fn get_assets(&self, market: &Key) -> Option<&BTreeSet<Key>> {
+        self.assets[anchor_shard_for_key(market)].get(market)
+    }
+
+    fn insert_asset(&mut self, market: Key, asset: Key) {
+        let shard = anchor_shard_for_key(&market);
+        if self.assets[shard]
+            .get(&market)
+            .is_some_and(|set| set.contains(&asset))
+        {
+            return;
+        }
+        Arc::make_mut(&mut self.assets[shard])
+            .entry(market)
+            .or_default()
+            .insert(asset);
+    }
+
+    fn remove_assets(&mut self, market: &Key) {
+        let shard = anchor_shard_for_key(market);
+        if !self.assets[shard].contains_key(market) {
+            return;
+        }
+        Arc::make_mut(&mut self.assets[shard]).remove(market);
+    }
+
+    pub fn get_quotes(&self, key: &(String, Key, bool)) -> Option<&Vec<AnchorQuote>> {
+        self.quotes[anchor_shard_for_key(&key.1)].get(key)
+    }
+
+    pub fn contains_quotes(&self, key: &(String, Key, bool)) -> bool {
+        self.quotes[anchor_shard_for_key(&key.1)].contains_key(key)
+    }
+
+    pub fn has_any_quotes(&self) -> bool {
+        self.quotes.iter().any(|shard| !shard.is_empty())
+    }
+
+    fn merge_quote(&mut self, origin: &str, market: &Key, buy: bool, quote: AnchorQuote) {
+        let shard = anchor_shard_for_key(market);
+        let key = (origin.to_owned(), market.clone(), buy);
+        let entry = Arc::make_mut(&mut self.quotes[shard]).entry(key).or_default();
+        if let Some(existing) = entry.iter_mut().find(|a| a.limit == quote.limit) {
+            if let Some(size) = quote.knee_size {
+                if existing
+                    .knee_size
+                    .as_ref()
+                    .is_none_or(|cur| size.compare(cur) == Cmp::Greater)
+                {
+                    existing.knee_size = Some(size);
+                }
+            }
+        } else {
+            entry.push(quote);
+        }
+    }
+
+    fn remove_quotes(&mut self, key: &(String, Key, bool)) {
+        let shard = anchor_shard_for_key(&key.1);
+        if !self.quotes[shard].contains_key(key) {
+            return;
+        }
+        Arc::make_mut(&mut self.quotes[shard]).remove(key);
+    }
+
+    /// Visit every market whose reward-asset set differs between `self` and `other`, skipping
+    /// unchanged CoW shards in O(1) via `Arc::ptr_eq`. Returns whether any shard differed.
+    pub fn diff_assets<'a>(&'a self, other: &'a Self, mut visit: impl FnMut(&'a Key)) -> bool {
+        let mut changed = false;
+        for (a, b) in self.assets.iter().zip(&other.assets) {
+            if Arc::ptr_eq(a, b) {
+                continue;
+            }
+            for (k, v) in b.iter() {
+                if a.get(k) != Some(v) {
+                    changed = true;
+                    visit(k);
+                }
+            }
+            for k in a.keys() {
+                if !b.contains_key(k) {
+                    changed = true;
+                    visit(k);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Visit every `(origin, market)` whose reward anchor quotes differ between `self` and
+    /// `other`, skipping unchanged CoW shards in O(1) via `Arc::ptr_eq`.
+    pub fn diff_quotes<'a>(&'a self, other: &'a Self, mut visit: impl FnMut(&'a str, &'a Key)) -> bool {
+        let mut changed = false;
+        for (a, b) in self.quotes.iter().zip(&other.quotes) {
+            if Arc::ptr_eq(a, b) {
+                continue;
+            }
+            for (k, v) in b.iter() {
+                if a.get(k) != Some(v) {
+                    changed = true;
+                    visit(k.0.as_str(), &k.1);
+                }
+            }
+            for k in a.keys() {
+                if !b.contains_key(k) {
+                    changed = true;
+                    visit(k.0.as_str(), &k.1);
+                }
+            }
+        }
+        changed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_assets_for_test(&mut self, market: Key, assets: BTreeSet<Key>) {
+        let shard = anchor_shard_for_key(&market);
+        Arc::make_mut(&mut self.assets[shard]).insert(market, assets);
+    }
 }
 
 /// One active reward program's anchor price and concave sizing knee (`S / m`: matching the
@@ -1048,11 +1203,11 @@ struct AnchorPair {
 
 pub(super) struct AnchorState {
     snapshot_id: (u64, u64, u64),
-    programs: std::sync::Weak<BTreeMap<Key, Program>>,
+    market_cursor: super::observation::revisions::Cursor,
     at_ns: Q,
     issued_ns: u64,
-    next_boundary_ns: Option<Q>,
-    future_full_min_ns: Option<u64>,
+    boundary_markets: BTreeMap<super::credal::OrderedQ<Q>, BTreeSet<Key>>,
+    future_markets: BTreeSet<(u64, Key)>,
     tail_markets: BTreeSet<Key>,
     market_keys: BTreeMap<Key, BTreeSet<(String, bool)>>,
     anchors: Anchors,
@@ -1314,6 +1469,9 @@ pub struct Rewards {
     // in the declared programs invalidates this ordered v3 prefix.
     program_prefix: std::sync::OnceLock<crate::markout::Sha256>,
     bindings: std::sync::Arc<Revisions<Key>>,
+    // Revision log keyed by market listing so incremental `Rewards::anchors` dirties only the
+    // affected market(s) when a program is added, modified, or moved.
+    market_revisions: std::sync::Arc<Revisions<Key>>,
     of_market: std::sync::Arc<BTreeMap<Key, Vec<Key>>>,
     // Per origin, program and side: the open window of each octave.
     open: BTreeMap<Key, Windows>,
@@ -1933,6 +2091,7 @@ impl Rewards {
         self.programs = Default::default();
         self.of_market = Default::default();
         self.bindings = Default::default();
+        self.market_revisions = Default::default();
         self.refused.clear();
         self.dirty_grid_markets.clear();
         self.dirty_grid_reset = true;
@@ -1970,6 +2129,7 @@ impl Rewards {
         self.programs = Default::default();
         self.of_market = Default::default();
         self.bindings = Default::default();
+        self.market_revisions = Default::default();
         self.refused.clear();
         self.dirty_grid_markets.clear();
         self.dirty_grid_reset = true;
@@ -2052,6 +2212,7 @@ impl Rewards {
             program_prefix: self.program_prefix.clone(),
             of_market: self.of_market.clone(),
             bindings: self.bindings.clone(),
+            market_revisions: self.market_revisions.clone(),
             open: BTreeMap::new(),
             kinds: self.kinds.clone(),
             retention: self.retention.clone(),
@@ -2655,6 +2816,7 @@ impl Rewards {
             // Keep completed counts, discard just this agreement's trials.
             self.open.remove(&id);
             if previous.market != program.market {
+                std::sync::Arc::make_mut(&mut self.market_revisions).mark(previous.market.clone());
                 if let Some(ids) = std::sync::Arc::make_mut(&mut self.of_market).get_mut(&previous.market) {
                     ids.retain(|key| key != &id);
                     if ids.is_empty() {
@@ -2666,6 +2828,7 @@ impl Rewards {
         }
         self.program_prefix.take();
         std::sync::Arc::make_mut(&mut self.bindings).mark(id.clone());
+        std::sync::Arc::make_mut(&mut self.market_revisions).mark(program.market.clone());
         let is_new_market = !self.of_market.contains_key(&program.market);
         let listed = std::sync::Arc::make_mut(&mut self.of_market)
             .entry(program.market.clone())
@@ -2897,157 +3060,216 @@ impl Rewards {
         let books = &*snapshot.index;
         let now = &at.ticks_ns().to_q();
         let per_second = PosQ::whole(PosMag::from_u64(NS_PER_SECOND).expect("positive seconds"));
-        let merge_quote = |quotes_map: &mut BTreeMap<(String, Key, bool), Vec<AnchorQuote>>,
-                           origin: &str,
-                           market: &Key,
-                           buy: bool,
-                           quote: AnchorQuote| {
-            let entry = quotes_map
-                .entry((origin.to_owned(), market.clone(), buy))
-                .or_default();
-            if let Some(existing) = entry.iter_mut().find(|a| a.limit == quote.limit) {
-                if let Some(size) = quote.knee_size {
-                    if existing
-                        .knee_size
-                        .as_ref()
-                        .is_none_or(|cur| size.compare(cur) == Cmp::Greater)
-                    {
-                        existing.knee_size = Some(size);
-                    }
-                }
-            } else {
-                entry.push(quote);
-            }
-        };
 
         let can_incremental = index.anchor_state.as_ref().is_some_and(|state| {
             snapshot.snapshot_id.0 != 0
                 && state.snapshot_id.0 == snapshot.snapshot_id.0
                 && state.snapshot_id.1 == snapshot.snapshot_id.1
                 && state.snapshot_id.2.checked_add(1) == Some(snapshot.snapshot_id.2)
-                && state.programs.ptr_eq(&Arc::downgrade(&self.programs))
                 && now.compare(&state.at_ns) != Cmp::Less
                 && issued_ns >= state.issued_ns
-                && state
-                    .next_boundary_ns
-                    .as_ref()
-                    .is_none_or(|b| now.compare(b) == Cmp::Less)
-                && state.future_full_min_ns.is_none_or(|t| issued_ns < t)
         });
         if can_incremental {
             let state = index.anchor_state.as_mut().expect("checked incremental anchor state");
-            let mut dirty_markets: BTreeSet<Key> = BTreeSet::new();
-            for (_, market) in snapshot.changed.keys() {
-                if self.of_market.contains_key(market) {
+            if let Some(prog_dirty) = self.market_revisions.since(&mut state.market_cursor) {
+                let mut dirty_markets: BTreeSet<Key> = BTreeSet::new();
+                for market in prog_dirty {
                     dirty_markets.insert(market.clone());
                 }
-            }
-            for listing in &snapshot.listings {
-                if self.of_market.contains_key(listing) {
-                    dirty_markets.insert(listing.clone());
+                while state
+                    .future_markets
+                    .first()
+                    .is_some_and(|(ns, _)| *ns <= issued_ns)
+                {
+                    if let Some((_, market)) = state.future_markets.pop_first() {
+                        dirty_markets.insert(market);
+                    }
                 }
-            }
-            for market in &state.tail_markets {
-                dirty_markets.insert(market.clone());
-            }
-            state.snapshot_id = snapshot.snapshot_id;
-            state.at_ns = now.clone();
-            state.issued_ns = issued_ns;
-            state.future_full_min_ns = books.next_full_after(issued_ns);
-            if dirty_markets.is_empty() {
+                while state
+                    .boundary_markets
+                    .first_key_value()
+                    .is_some_and(|(b, _)| b.0.compare(now) != Cmp::Greater)
+                {
+                    if let Some((_, markets)) = state.boundary_markets.pop_first() {
+                        dirty_markets.extend(markets);
+                    }
+                }
+                for (_, market) in snapshot.changed.keys() {
+                    if self.of_market.contains_key(market) {
+                        dirty_markets.insert(market.clone());
+                    }
+                }
+                for listing in &snapshot.listings {
+                    if self.of_market.contains_key(listing) {
+                        dirty_markets.insert(listing.clone());
+                    }
+                }
+                for market in &state.tail_markets {
+                    dirty_markets.insert(market.clone());
+                }
+                for (ns, market) in books.future_full(issued_ns) {
+                    if self.of_market.contains_key(market) {
+                        state.future_markets.insert((ns, market.clone()));
+                    }
+                }
+                state.snapshot_id = snapshot.snapshot_id;
+                state.at_ns = now.clone();
+                state.issued_ns = issued_ns;
+                if dirty_markets.is_empty() {
+                    if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+                        eprintln!("anchor_pairs {}", serde_json::json!({
+                            "incremental": true, "dirty_markets": 0, "cut": snapshot.cut,
+                            "program_markets": self.of_market.len(),
+                        }));
+                    }
+                    return state.anchors.clone();
+                }
+                let dirty_count = dirty_markets.len();
+                let days =
+                    DayCache::for_markets(&self.programs, &self.of_market, &dirty_markets, now);
+                let mut recomputed = 0usize;
+                let mut unchanged = 0usize;
+                for market in dirty_markets {
+                    state.anchors.remove_assets(&market);
+                    state.tail_markets.remove(&market);
+                    if let Some(old_keys) = state.market_keys.remove(&market) {
+                        for (origin, buy) in old_keys {
+                            state
+                                .anchors
+                                .remove_quotes(&(origin, market.clone(), buy));
+                        }
+                    }
+                    let Some(ids) = self.of_market.get(&market) else { continue };
+                    for id in ids {
+                        if let Some(program) = self.programs.get(id) {
+                            if let Some(start) = program.next_activation_after(now) {
+                                state
+                                    .boundary_markets
+                                    .entry(super::credal::OrderedQ(start))
+                                    .or_default()
+                                    .insert(market.clone());
+                            }
+                        }
+                    }
+                    let mut slots: Vec<usize> = books.slots(&market).collect();
+                    slots.sort_unstable();
+                    let mut new_keys: BTreeSet<(String, bool)> = BTreeSet::new();
+                    for slot in slots {
+                        let Some(cell) = books.cell_at(slot) else { continue };
+                        let Some(book) = cell.book.as_ref() else { continue };
+                        if book.updated_at.monotonic_ns > issued_ns {
+                            state
+                                .future_markets
+                                .insert((book.updated_at.monotonic_ns, market.clone()));
+                            continue;
+                        }
+                        let grid_cell = std::cell::OnceCell::new();
+                        for id in ids {
+                            let Some(program) = self.programs.get(id) else { continue };
+                            let Some((start, period_end, effective_end)) =
+                                program.window_at_cached(now, &days)
+                            else {
+                                continue;
+                            };
+                            state
+                                .anchors
+                                .insert_asset(market.clone(), program.asset.clone());
+                            let key = (slot, id.clone());
+                            let Some(grid) = grid_cell.get_or_init(|| {
+                                snapshot.grid(&(cell.origin.clone(), market.clone()))
+                            }) else {
+                                state
+                                    .boundary_markets
+                                    .entry(super::credal::OrderedQ(effective_end))
+                                    .or_default()
+                                    .insert(market.clone());
+                                continue;
+                            };
+                            let saved = index.anchors.get(&key).filter(|old| {
+                                old.program == *program
+                                    && old.grid == *grid
+                                    && (old
+                                        .cell
+                                        .upgrade()
+                                        .is_some_and(|prior_cell| Arc::ptr_eq(&prior_cell, cell))
+                                        || (old.bids == book.bids && old.asks == book.asks))
+                            });
+                            let pair = match saved {
+                                Some(row) => {
+                                    unchanged += 1;
+                                    Arc::clone(row)
+                                }
+                                None => {
+                                    recomputed += 1;
+                                    Arc::new(AnchorPair::build_for_cell(
+                                        program,
+                                        grid,
+                                        Arc::downgrade(cell),
+                                        book,
+                                    ))
+                                }
+                            };
+                            let (quotes, valid_until) = pair.quotes_at(
+                                now,
+                                &start,
+                                &period_end,
+                                &effective_end,
+                                &per_second,
+                            );
+                            match valid_until {
+                                Some(until) => {
+                                    state
+                                        .boundary_markets
+                                        .entry(super::credal::OrderedQ(until))
+                                        .or_default()
+                                        .insert(market.clone());
+                                }
+                                None => {
+                                    state.tail_markets.insert(market.clone());
+                                    state
+                                        .boundary_markets
+                                        .entry(super::credal::OrderedQ(effective_end))
+                                        .or_default()
+                                        .insert(market.clone());
+                                }
+                            }
+                            index.anchors.insert(key, pair);
+                            for (buy, quote) in quotes {
+                                new_keys.insert((cell.origin.clone(), buy));
+                                state.anchors.merge_quote(&cell.origin, &market, buy, quote);
+                            }
+                        }
+                    }
+                    if !new_keys.is_empty() {
+                        state.market_keys.insert(market, new_keys);
+                    }
+                }
+                if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+                    eprintln!("anchor_pairs {}", serde_json::json!({
+                        "incremental": true, "dirty_markets": dirty_count, "cut": snapshot.cut,
+                        "program_markets": self.of_market.len(), "recomputed": recomputed,
+                        "unchanged": unchanged,
+                    }));
+                }
                 return state.anchors.clone();
             }
-            let days = DayCache::for_markets(&self.programs, &self.of_market, &dirty_markets, now);
-            let assets_map = Arc::make_mut(&mut state.anchors.assets);
-            let quotes_map = Arc::make_mut(&mut state.anchors.quotes);
-            for market in dirty_markets {
-                assets_map.remove(&market);
-                state.tail_markets.remove(&market);
-                if let Some(old_keys) = state.market_keys.remove(&market) {
-                    for (origin, buy) in old_keys {
-                        quotes_map.remove(&(origin, market.clone(), buy));
-                    }
-                }
-                let Some(ids) = self.of_market.get(&market) else { continue };
-                let mut slots: Vec<usize> = books.slots(&market).collect();
-                slots.sort_unstable();
-                let mut new_keys: BTreeSet<(String, bool)> = BTreeSet::new();
-                for slot in slots {
-                    let Some(cell) = books.cell_at(slot) else { continue };
-                    let Some(book) = cell.book.as_ref() else { continue };
-                    if book.updated_at.monotonic_ns > issued_ns {
-                        continue;
-                    }
-                    let grid_cell = std::cell::OnceCell::new();
-                    for id in ids {
-                        let Some(program) = self.programs.get(id) else { continue };
-                        let Some((start, period_end, effective_end)) =
-                            program.window_at_cached(now, &days)
-                        else {
-                            continue;
-                        };
-                        assets_map
-                            .entry(market.clone())
-                            .or_default()
-                            .insert(program.asset.clone());
-                        let key = (slot, id.clone());
-                        let Some(grid) = grid_cell
-                            .get_or_init(|| snapshot.grid(&(cell.origin.clone(), market.clone())))
-                        else {
-                            state.next_boundary_ns =
-                                min_boundary(state.next_boundary_ns.take(), effective_end);
-                            continue;
-                        };
-                        let saved = index.anchors.get(&key).filter(|old| {
-                            old.program == *program
-                                && old.grid == *grid
-                                && (old
-                                    .cell
-                                    .upgrade()
-                                    .is_some_and(|prior_cell| Arc::ptr_eq(&prior_cell, cell))
-                                    || (old.bids == book.bids && old.asks == book.asks))
-                        });
-                        let pair = match saved {
-                            Some(row) => Arc::clone(row),
-                            None => Arc::new(AnchorPair::build_for_cell(
-                                program,
-                                grid,
-                                Arc::downgrade(cell),
-                                book,
-                            )),
-                        };
-                        let (quotes, valid_until) =
-                            pair.quotes_at(now, &start, &period_end, &effective_end, &per_second);
-                        match valid_until {
-                            Some(until) => {
-                                state.next_boundary_ns =
-                                    min_boundary(state.next_boundary_ns.take(), until);
-                            }
-                            None => {
-                                state.tail_markets.insert(market.clone());
-                                state.next_boundary_ns =
-                                    min_boundary(state.next_boundary_ns.take(), effective_end);
-                            }
-                        }
-                        index.anchors.insert(key, pair);
-                        for (buy, quote) in quotes {
-                            new_keys.insert((cell.origin.clone(), buy));
-                            merge_quote(quotes_map, &cell.origin, &market, buy, quote);
-                        }
-                    }
-                }
-                if !new_keys.is_empty() {
-                    state.market_keys.insert(market, new_keys);
-                }
-            }
-            return state.anchors.clone();
         }
 
         let days = DayCache::for_programs(&self.programs, now);
-        let mut next_boundary_ns: Option<Q> = None;
+        let mut boundary_markets: BTreeMap<super::credal::OrderedQ<Q>, BTreeSet<Key>> =
+            BTreeMap::new();
         for program in self.programs.values() {
             if let Some(start) = program.next_activation_after(now) {
-                next_boundary_ns = min_boundary(next_boundary_ns, start);
+                boundary_markets
+                    .entry(super::credal::OrderedQ(start))
+                    .or_default()
+                    .insert(program.market.clone());
+            }
+        }
+        let mut future_markets: BTreeSet<(u64, Key)> = BTreeSet::new();
+        for (ns, market) in books.future_full(issued_ns) {
+            if self.of_market.contains_key(market) {
+                future_markets.insert((ns, market.clone()));
             }
         }
         // Preserve market-slot order through parallel reads. Account and
@@ -3125,16 +3347,18 @@ impl Rewards {
         };
         let batches = pricing::ordered("anchors", &markets, build);
         let mut next = BTreeMap::new();
-        let mut assets_map: BTreeMap<Key, BTreeSet<Key>> = BTreeMap::new();
-        let mut quotes_map: BTreeMap<(String, Key, bool), Vec<AnchorQuote>> = BTreeMap::new();
+        let mut anchors = Anchors::default();
         let mut market_keys: BTreeMap<Key, BTreeSet<(String, bool)>> = BTreeMap::new();
         let mut tail_markets: BTreeSet<Key> = BTreeSet::new();
         let mut unchanged = 0;
         for (market, asset, key, boundary, row) in batches.into_iter().flatten() {
             if let Some(b) = boundary {
-                next_boundary_ns = min_boundary(next_boundary_ns, b);
+                boundary_markets
+                    .entry(super::credal::OrderedQ(b))
+                    .or_default()
+                    .insert(market.clone());
             }
-            assets_map.entry(market.clone()).or_default().insert(asset);
+            anchors.insert_asset(market.clone(), asset);
             let Some((pair, quotes, reused, in_tail)) = row else { continue };
             unchanged += usize::from(reused);
             if in_tail {
@@ -3147,29 +3371,28 @@ impl Rewards {
                     .entry(market.clone())
                     .or_default()
                     .insert((origin.clone(), buy));
-                merge_quote(&mut quotes_map, origin, &market, buy, quote);
+                anchors.merge_quote(origin, &market, buy, quote);
             }
         }
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
             eprintln!("anchor_pairs {}", serde_json::json!({
-                "books_visited": visited, "program_markets": self.of_market.len(), "matched_books": markets.len(),
+                "incremental": false, "books_visited": visited,
+                "program_markets": self.of_market.len(), "matched_books": markets.len(),
                 "cut": snapshot.cut, "visited": next.len(), "invalidated": prior.len() - unchanged,
                 "recomputed": next.len() - unchanged, "unchanged": unchanged,
             }));
         }
-        let anchors = Anchors {
-            quotes: Arc::new(quotes_map),
-            assets: Arc::new(assets_map),
-        };
         index.anchors = next;
+        let mut market_cursor = super::observation::revisions::Cursor::default();
+        let _ = self.market_revisions.since(&mut market_cursor);
         index.anchor_state = if snapshot.snapshot_id.0 != 0 {
             Some(AnchorState {
                 snapshot_id: snapshot.snapshot_id,
-                programs: Arc::downgrade(&self.programs),
+                market_cursor,
                 at_ns: now.clone(),
                 issued_ns,
-                next_boundary_ns,
-                future_full_min_ns: books.next_full_after(issued_ns),
+                boundary_markets,
+                future_markets,
                 tail_markets,
                 market_keys,
                 anchors: anchors.clone(),
@@ -3243,33 +3466,60 @@ impl Rewards {
             levels: std::cell::OnceCell<std::sync::Arc<(view::Ladder, view::Ladder)>>,
             walks: BTreeMap<Key, (PosQ, QuotedSide, QuotedSide)>,
         }
+        let jobs = index.jobs(self, scoped, admission).to_vec();
         // Cache local-day bounds once per distinct timezone and pre-compute payout release dates
-        // and remaining-window seconds once per distinct period end instead of repeating across
-        // ~60k programs and quotes every cut.
-        let day_cache = DayCache::for_programs(&self.programs, now);
+        // and remaining-window seconds ONLY for programs actually referenced by `jobs` (avoiding
+        // scanning 500k+ historical/expired entries in `self.programs` on every cut).
+        let mut day_cache = DayCache(Vec::new());
         let mut payout_days: BTreeMap<(super::credal::OrderedQ<Q>, u32), Q> = BTreeMap::new();
         let mut left_by_end: BTreeMap<super::credal::OrderedQ<Q>, Q> = BTreeMap::new();
-        for program in self.programs.values() {
-            let Some((_, period_end_ns, effective_end_ns)) = program.window_at_cached(now, &day_cache)
-            else {
-                continue;
-            };
-            let end_key = super::credal::OrderedQ(effective_end_ns.clone());
-            if let std::collections::btree_map::Entry::Vacant(slot) = left_by_end.entry(end_key) {
-                slot.insert(effective_end_ns.sub(now).over(Sign::Pos, &per_second));
-            }
-            if let Some(days) = program.payout_business_days {
-                let key = (super::credal::OrderedQ(period_end_ns.clone()), days);
-                if let std::collections::btree_map::Entry::Vacant(slot) = payout_days.entry(key) {
-                    let release = super::joint::after_business_days(&period_end_ns, days)?
-                        .sub(now)
-                        .max(&Q::zero())
-                        .over(Sign::Pos, &per_second);
-                    slot.insert(release);
+        let mut seen_listings: std::collections::HashSet<&Key> =
+            std::collections::HashSet::with_capacity(jobs.len());
+        for (m_idx, alt_indices) in &jobs {
+            let menu = &scoped.menus[*m_idx];
+            for &a_idx in alt_indices {
+                let [leg] = menu.alternatives[a_idx].legs.as_slice() else {
+                    continue;
+                };
+                if !seen_listings.insert(&leg.listing) {
+                    continue;
+                }
+                let Some(ids) = self.of_market.get(&leg.listing) else {
+                    continue;
+                };
+                for id in ids {
+                    let Some(program) = self.programs.get(id) else {
+                        continue;
+                    };
+                    if let Period::RecurringLocalDay { tz, .. } = program.period {
+                        day_cache.insert_tz(tz, now);
+                    }
+                    let Some((_, period_end_ns, effective_end_ns)) =
+                        program.window_at_cached(now, &day_cache)
+                    else {
+                        continue;
+                    };
+                    let end_key = super::credal::OrderedQ(effective_end_ns.clone());
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        left_by_end.entry(end_key)
+                    {
+                        slot.insert(effective_end_ns.sub(now).over(Sign::Pos, &per_second));
+                    }
+                    if let Some(days) = program.payout_business_days {
+                        let key = (super::credal::OrderedQ(period_end_ns.clone()), days);
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            payout_days.entry(key)
+                        {
+                            let release = super::joint::after_business_days(&period_end_ns, days)?
+                                .sub(now)
+                                .max(&Q::zero())
+                                .over(Sign::Pos, &per_second);
+                            slot.insert(release);
+                        }
+                    }
                 }
             }
         }
-        let jobs = index.jobs(self, scoped, admission).to_vec();
         type BatchOutcome = Result<(Vec<Law>, BTreeMap<String, u64>, Scoring), String>;
         let prior = &index.scores;
         let same_counts = index.counts.as_ref().is_some_and(|old|
@@ -5600,6 +5850,142 @@ mod tests {
         assert!(snap.grids == cold2.grids, "program market move must equal cold snapshot bit-for-bit");
         assert!(!rewards.has_dirty_grid_markets());
     }
+
+    #[test]
+    fn incremental_anchors_stay_incremental_across_future_books_program_edits_and_boundaries() {
+        use crate::outcome::menu::Projector;
+        use crate::outcome::world::BankrollState;
+        use exact::name::{Agreement, Scoped as NameScoped};
+        use exact::schema::BookExtent;
+        use view::Stamp;
+
+        let (fold, listing, _, _, _, _, _) = crate::outcome::tests::eth_market();
+        let mut view = Folded { view: fold.view().clone(), market: Default::default() };
+        let m1 = scoped_key(listing.id());
+        // Declare a second listing m2 so we verify unrelated shards preserve exact Arc::ptr_eq.
+        let l2 = Agreement::of(NameScoped::of(b"kalshi market", b"ETH-FUTURE-BOOK"));
+        let m2 = scoped_key(l2.id());
+        let src = view.view.listing(&listing).expect("declared").constituting_source;
+        let orig_params = view.view.listing(&listing).expect("declared").params;
+        let base_stamp = view.view.last_stamp().expect("eth_market last_stamp");
+        let t0_wall = base_stamp.wall_ns + 20 * NS_PER_SECOND;
+        let t0_mono = base_stamp.monotonic_ns + 100;
+        let m1_mono = t0_mono + 100;
+        let m2_mono = t0_mono + 500;
+        view.apply(
+            view.cut_u64() + 1,
+            Stamp { wall_ns: t0_wall - 10 * NS_PER_SECOND, monotonic_ns: t0_mono },
+            &Event::ListingDeclared {
+                listing: l2.clone(),
+                constituting_source: src,
+                params: orig_params,
+                legs: Vec::new(),
+            },
+        );
+        // m1 has book at `m1_mono`; m2 has a future book at `m2_mono` (simulating live
+        // SHM cell ahead of custody's `issued_ns`).
+        let book_ev = |lx: &Agreement, bid_c: u64, ask_c: u64| Event::BookSnapshot {
+            origin: "kalshi".into(),
+            listing: lx.clone(),
+            stream_id: 1,
+            extent: BookExtent::Full,
+            bids: vec![level(q(bid_c, 100), 100)],
+            asks: vec![level(q(ask_c, 100), 100)],
+            sequence: Some(1),
+        };
+        view.apply(
+            view.cut_u64() + 1,
+            Stamp { wall_ns: t0_wall, monotonic_ns: m1_mono },
+            &book_ev(&listing, 45, 55),
+        );
+        view.apply(
+            view.cut_u64() + 1,
+            Stamp { wall_ns: t0_wall, monotonic_ns: m2_mono },
+            &book_ev(&l2, 40, 60),
+        );
+
+        let mut rewards = Rewards::default();
+        let start_u = view::terms::utc_from_wall_ns(t0_wall - 10 * NS_PER_SECOND);
+        let end_m1 = view::terms::utc_from_wall_ns(t0_wall + 60 * NS_PER_SECOND);
+        let end_m2 = view::terms::utc_from_wall_ns(t0_wall + 120 * NS_PER_SECOND);
+        let mut p1 = program(1000, q(1, 2), Q::zero(), false, None);
+        p1.market = m1.clone();
+        p1.period = Period::Fixed { start: start_u.clone(), end: end_m1.clone(), until: Some(end_m1) };
+        let mut p2 = program(1000, q(1, 2), Q::zero(), false, None);
+        p2.market = m2.clone();
+        p2.period = Period::Fixed { start: start_u, end: end_m2.clone(), until: Some(end_m2) };
+        rewards.state((b"prog".to_vec(), b"p1".to_vec()), p1.clone());
+        rewards.state((b"prog".to_vec(), b"p2".to_vec()), p2.clone());
+
+        let mut projector = Projector::default();
+        let usd = (b"asset".to_vec(), b"USD".to_vec());
+        let pool = crate::outcome::world::PoolAccount {
+            origin: "kalshi".into(),
+            account: "acct".into(),
+            asset: usd.clone(),
+            available_cash: Q::from_u64(1000),
+            maintenance_floor: Q::zero(),
+            numeraire_rate: Q::one(),
+        };
+        let bankroll = Arc::new(BankrollState::new(usd, vec![pool], Vec::new(), Vec::new()).expect("bankroll"));
+        let all_slots: BTreeSet<usize> = (0..view.market.cells().len()).collect();
+        let empty_slots: BTreeSet<usize> = BTreeSet::new();
+        let make_snap = |proj: &mut Projector, v: &Folded, slots: &BTreeSet<usize>, wall: u64, mono: u64| {
+            let clocks = Arc::new(view::market::MarketClocks::at(&v.market, v.cut_u64()));
+            proj.observe(slots, &clocks);
+            proj.advance(v, Arc::clone(&bankroll), clocks, Stamp { wall_ns: wall, monotonic_ns: mono })
+                .expect("advance")
+        };
+
+        let mut warm = RewardIndex::default();
+        let at0 = view::terms::utc_from_wall_ns(t0_wall);
+        // Cut 1: issued_ns between m1_mono and m2_mono -> m1 anchored, m2 queued in future_markets.
+        let cut1_mono = m1_mono + 100;
+        let snap1 = make_snap(&mut projector, &view, &all_slots, t0_wall, cut1_mono);
+        let a1 = rewards.anchors(&snap1, &at0, cut1_mono, &mut warm);
+        let cold1 = rewards.anchors(&snap1, &at0, cut1_mono, &mut RewardIndex::default());
+        assert!(a1 == cold1);
+        assert!(a1.get_assets(&m1).is_some());
+        assert!(a1.get_assets(&m2).is_none());
+        assert!(warm.anchor_state.as_ref().is_some_and(|s| !s.future_markets.is_empty()));
+
+        // Cut 2: issued_ns >= m2_mono -> incremental path pops m2 from future_markets!
+        let cut2_mono = m2_mono + 100;
+        let snap2 = make_snap(&mut projector, &view, &empty_slots, t0_wall + NS_PER_SECOND, cut2_mono);
+        let at2 = view::terms::utc_from_wall_ns(t0_wall + NS_PER_SECOND);
+        let a2 = rewards.anchors(&snap2, &at2, cut2_mono, &mut warm);
+        let cold2 = rewards.anchors(&snap2, &at2, cut2_mono, &mut RewardIndex::default());
+        assert!(a2 == cold2, "future_markets release must match cold bit-for-bit");
+        assert!(a2.get_assets(&m2).is_some());
+        // Unchanged m1 shard preserves exact Arc::ptr_eq across incremental update of m2 (when in distinct shards).
+        let s1 = anchor_shard_for_key(&m1);
+        let s2 = anchor_shard_for_key(&m2);
+        if s1 != s2 {
+            assert!(Arc::ptr_eq(&a1.quotes[s1], &a2.quotes[s1]));
+        }
+
+        // Cut 3: Mutate p2 via Rewards::state (market_revisions dirties ONLY m2).
+        let mut p2_edited = p2;
+        p2_edited.target = Q::from_u64(2500);
+        rewards.state((b"prog".to_vec(), b"p2".to_vec()), p2_edited);
+        let cut3_mono = cut2_mono + 100;
+        let snap3 = make_snap(&mut projector, &view, &empty_slots, t0_wall + 2 * NS_PER_SECOND, cut3_mono);
+        let at3 = view::terms::utc_from_wall_ns(t0_wall + 2 * NS_PER_SECOND);
+        let a3 = rewards.anchors(&snap3, &at3, cut3_mono, &mut warm);
+        let cold3 = rewards.anchors(&snap3, &at3, cut3_mono, &mut RewardIndex::default());
+        assert!(a3 == cold3, "incremental single-program edit must match cold bit-for-bit");
+
+        // Cut 4: Advance past m1's effective_end (t0 + 60s) -> boundary_markets expires m1 only!
+        let t4_wall = t0_wall + 70 * NS_PER_SECOND;
+        let cut4_mono = cut3_mono + 100;
+        let snap4 = make_snap(&mut projector, &view, &empty_slots, t4_wall, cut4_mono);
+        let at4 = view::terms::utc_from_wall_ns(t4_wall);
+        let a4 = rewards.anchors(&snap4, &at4, cut4_mono, &mut warm);
+        let cold4 = rewards.anchors(&snap4, &at4, cut4_mono, &mut RewardIndex::default());
+        assert!(a4 == cold4, "incremental boundary expiry must match cold bit-for-bit");
+        assert!(a4.get_assets(&m1).is_none());
+        assert!(a4.get_assets(&m2).is_some());
+    }
 }
 
 mod checkpoint {
@@ -5612,7 +5998,7 @@ mod checkpoint {
     record!(Window { start_ns, price, tail_price, scores, spread_tier, last_ns, factor, integral, filled });
     record!(Program { market, reward, asset, period, target, discount, max_spread, snapshot_seconds,
         anchor_share, both_sides, side_share, whole_level, minimum_payout, payout_business_days });
-    record!(Rewards { rules, waiting, programs, of_market, open, kinds, first_print_ns, refused; derive program_prefix, retention, bindings, grid_cache_cut, grid_cache, grid_time_bounded, dirty_grid_markets, dirty_grid_reset });
+    record!(Rewards { rules, waiting, programs, of_market, open, kinds, first_print_ns, refused; derive program_prefix, retention, bindings, market_revisions, grid_cache_cut, grid_cache, grid_time_bounded, dirty_grid_markets, dirty_grid_reset });
 
     impl Store for Period {
         fn save(&self, out: &mut impl Write) -> io::Result<()> {

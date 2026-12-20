@@ -2490,7 +2490,7 @@ fn build_island_search(
                 ActKind::ConversionCircuit | ActKind::CoupledBasket => Sleeve::CrossVenueIntl,
                 ActKind::PassiveQuote => {
                     if let Some(leg) = col.unit.first() {
-                        if shared.anchors.quotes.contains_key(&(
+                        if shared.anchors.contains_quotes(&(
                             leg.origin.clone(),
                             leg.listing.clone(),
                             leg.side == Side::Buy,

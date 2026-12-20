@@ -41,8 +41,7 @@ impl Inputs<'_> {
         let m = self.book;
         match self
             .rewards
-            .quotes
-            .get(&(m.origin.clone(), m.key.clone(), buy))
+            .get_quotes(&(m.origin.clone(), m.key.clone(), buy))
         {
             Some(anchors) => anchors,
             None => &[],

@@ -122,13 +122,12 @@ impl BookIndex {
             .map(|((_, slot), key)| (key, *slot))
     }
 
-    /// Earliest full-book monotonic timestamp strictly greater than `at`, if any.
-    pub(in crate::outcome) fn next_full_after(&self, at: u64) -> Option<u64> {
+    /// Full books whose monotonic timestamp is strictly greater than `at`, ordered by timestamp.
+    pub(in crate::outcome) fn future_full(&self, at: u64) -> impl Iterator<Item = (u64, &Key)> {
         use std::ops::Bound::{Excluded, Unbounded};
         self.full
             .range((Excluded((at, usize::MAX)), Unbounded))
-            .next()
-            .map(|((ns, _), _)| *ns)
+            .map(|((ns, _), key)| (*ns, key))
     }
 
     pub(in crate::outcome) fn slots(&self, listing: &Key) -> impl Iterator<Item = usize> + '_ {
@@ -359,8 +358,7 @@ pub(super) struct WarmScopes {
     pub job_books: Vec<Vec<std::sync::Weak<super::LiveBook>>>,
     pub job_has_factors: Vec<bool>,
     pub numeraire: Key,
-    pub anchors_assets: Arc<BTreeMap<Key, BTreeSet<Key>>>,
-    pub anchors_quotes: Arc<BTreeMap<(String, Key, bool), Vec<super::super::reward::AnchorQuote>>>,
+    pub anchors: super::super::reward::Anchors,
     pub exposed_jobs: BTreeSet<usize>,
     pub had_solicitations: bool,
     pub scopes: Vec<CachedEntry>,
