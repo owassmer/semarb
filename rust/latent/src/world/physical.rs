@@ -760,18 +760,22 @@ fn apply_book(
         None => (None, 0.0),
     };
 
-    let active_tick = resolve_tick_cached(
-        &folded.view,
-        &TickQuery {
-            origin,
-            listing,
-            price_f64: curr_bid.or(curr_ask),
-            bids,
-            asks,
-            stamp,
-        },
-        anchor,
-    );
+    let active_tick = if curr_bid.is_some() || curr_ask.is_some() {
+        resolve_tick_cached(
+            &folded.view,
+            &TickQuery {
+                origin,
+                listing,
+                price_f64: curr_bid.or(curr_ask),
+                bids,
+                asks,
+                stamp,
+            },
+            anchor,
+        )
+    } else {
+        anchor.tick_step
+    };
     let ref_px = match (curr_bid, curr_ask) {
         (Some(b), Some(a)) => b.abs().max(a.abs()),
         (Some(x), None) | (None, Some(x)) => x.abs(),

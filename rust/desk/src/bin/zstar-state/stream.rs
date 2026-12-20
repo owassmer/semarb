@@ -27,12 +27,14 @@ use std::{
 use tape::{blob::BlobStore, record::Envelope, store::TapeReader};
 use view::Folded;
 
-// classified(measured_machine): bounded channel depth keeping TapeReader zstd decompression ahead of predecode/session without unbounded RAM
-const READER_QUEUE: usize = 512;
-// classified(measured_machine): bounded channel depth keeping decoded Sessioned frames ahead of Fold/History
-const SESSION_QUEUE: usize = 256;
-// classified(measured_machine): bounded channel depth keeping background Publication SHA-256 chain off the main fold thread
-const PUBLISH_QUEUE: usize = 1024;
+// classified(measured_machine): batch size per channel transfer eliminating per-record futex_wake syscalls across DirectPipeline stages
+const CHANNEL_BATCH: usize = 64;
+// classified(measured_machine): bounded batch queue keeping TapeReader zstd decompression ahead of predecode/session (~1024 envelopes)
+const READER_QUEUE: usize = 16;
+// classified(measured_machine): bounded batch queue keeping decoded Sessioned frames ahead of Fold/History (~1024 steps)
+const SESSION_QUEUE: usize = 16;
+// classified(measured_machine): bounded batch queue keeping background Publication SHA-256 chain off the main fold thread (~2048 steps)
+const PUBLISH_QUEUE: usize = 32;
 // classified(measured_machine): predecode lookahead multiple per worker core to keep REST catalog pages saturated
 const PREDECODE_WINDOW_MULT: usize = 4;
 
@@ -90,16 +92,19 @@ pub(super) struct Stepped {
 }
 
 enum PublishCmd {
-    Step(Receipt, Box<FoldOutcome>),
+    Batch(Vec<(Receipt, FoldOutcome)>),
     Chain(mpsc::SyncSender<Result<[u8; 32], String>>),
 }
 
-type StagedItem = Result<(Arc<Envelope>, Box<Sessioned>), String>;
+type EnvBatch = Result<Vec<Arc<Envelope>>, String>;
+type StagedBatch = Result<Vec<(Arc<Envelope>, Sessioned)>, String>;
 
 pub(super) struct DirectPipeline {
     publisher: Box<Publisher>,
-    staged_rx: Option<mpsc::Receiver<StagedItem>>,
+    staged_rx: Option<mpsc::Receiver<StagedBatch>>,
+    staged_buf: VecDeque<(Arc<Envelope>, Sessioned)>,
     publish_tx: Option<mpsc::SyncSender<PublishCmd>>,
+    publish_buf: Vec<(Receipt, FoldOutcome)>,
     reader_handle: Option<JoinHandle<()>>,
     session_handle: Option<JoinHandle<()>>,
     publish_handle: Option<JoinHandle<()>>,
@@ -114,22 +119,38 @@ impl DirectPipeline {
         let pool = Pool::new().map_err(|e| format!("predecode pool: {e}"))?;
         let window_cap = pool.width().max(1) * PREDECODE_WINDOW_MULT;
 
-        let (env_tx, env_rx) = mpsc::sync_channel::<Result<Arc<Envelope>, String>>(READER_QUEUE);
-        let (staged_tx, staged_rx) = mpsc::sync_channel::<StagedItem>(SESSION_QUEUE);
+        let (env_tx, env_rx) = mpsc::sync_channel::<EnvBatch>(READER_QUEUE);
+        let (staged_tx, staged_rx) = mpsc::sync_channel::<StagedBatch>(SESSION_QUEUE);
         let (publish_tx, publish_rx) = mpsc::sync_channel::<PublishCmd>(PUBLISH_QUEUE);
 
         let reader_handle = thread::Builder::new()
             .name("zstar-reader".to_owned())
             .spawn(move || {
+                let mut batch = Vec::with_capacity(CHANNEL_BATCH);
                 loop {
                     match reader.read_next() {
                         Ok(Some(env)) => {
-                            if env_tx.send(Ok(Arc::new(env))).is_err() {
-                                break;
+                            batch.push(Arc::new(env));
+                            if batch.len() >= CHANNEL_BATCH {
+                                let full = std::mem::replace(
+                                    &mut batch,
+                                    Vec::with_capacity(CHANNEL_BATCH),
+                                );
+                                if env_tx.send(Ok(full)).is_err() {
+                                    break;
+                                }
                             }
                         }
-                        Ok(None) => break,
+                        Ok(None) => {
+                            if !batch.is_empty() {
+                                let _ = env_tx.send(Ok(batch));
+                            }
+                            break;
+                        }
                         Err(err) => {
+                            if !batch.is_empty() && env_tx.send(Ok(batch)).is_err() {
+                                break;
+                            }
                             let _ = env_tx.send(Err(err.to_string()));
                             break;
                         }
@@ -142,15 +163,18 @@ impl DirectPipeline {
             .name("zstar-session".to_owned())
             .spawn(move || {
                 let mut window: VecDeque<(Arc<Envelope>, Pending)> =
-                    VecDeque::with_capacity(window_cap);
+                    VecDeque::with_capacity(window_cap + CHANNEL_BATCH);
+                let mut out_batch = Vec::with_capacity(CHANNEL_BATCH);
                 let mut eof = false;
                 let mut pending_err: Option<String> = None;
                 loop {
                     while window.len() < window_cap && !eof {
                         match env_rx.recv() {
-                            Ok(Ok(env)) => {
-                                let pending = pool.submit(Arc::clone(&env), session.codecs());
-                                window.push_back((env, pending));
+                            Ok(Ok(envs)) => {
+                                for env in envs {
+                                    let pending = pool.submit(Arc::clone(&env), session.codecs());
+                                    window.push_back((env, pending));
+                                }
                             }
                             Ok(Err(err)) => {
                                 pending_err = Some(err);
@@ -160,14 +184,24 @@ impl DirectPipeline {
                         }
                     }
                     let Some((env, pending)) = window.pop_front() else {
+                        if !out_batch.is_empty() && staged_tx.send(Ok(out_batch)).is_err() {
+                            break;
+                        }
                         if let Some(err) = pending_err.take() {
                             let _ = staged_tx.send(Err(err));
                         }
                         break;
                     };
                     let sessioned = session.take(&env, false, pending.wait());
-                    if staged_tx.send(Ok((env, Box::new(sessioned)))).is_err() {
-                        break;
+                    out_batch.push((env, sessioned));
+                    if out_batch.len() >= CHANNEL_BATCH {
+                        let full = std::mem::replace(
+                            &mut out_batch,
+                            Vec::with_capacity(CHANNEL_BATCH),
+                        );
+                        if staged_tx.send(Ok(full)).is_err() {
+                            break;
+                        }
                     }
                 }
             })
@@ -179,10 +213,13 @@ impl DirectPipeline {
                 let mut pub_err: Option<String> = None;
                 for cmd in publish_rx {
                     match cmd {
-                        PublishCmd::Step(receipt, outcome) => {
+                        PublishCmd::Batch(items) => {
                             if pub_err.is_none() {
-                                if let Err(err) = publication.publish(receipt, *outcome) {
-                                    pub_err = Some(err.to_string());
+                                for (receipt, outcome) in items {
+                                    if let Err(err) = publication.publish(receipt, outcome) {
+                                        pub_err = Some(err.to_string());
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -201,7 +238,9 @@ impl DirectPipeline {
         Ok(Self {
             publisher: Box::new(publisher),
             staged_rx: Some(staged_rx),
+            staged_buf: VecDeque::with_capacity(CHANNEL_BATCH),
             publish_tx: Some(publish_tx),
+            publish_buf: Vec::with_capacity(CHANNEL_BATCH),
             reader_handle: Some(reader_handle),
             session_handle: Some(session_handle),
             publish_handle: Some(publish_handle),
@@ -209,16 +248,29 @@ impl DirectPipeline {
         })
     }
 
-    fn send_publish(&self, receipt: Receipt, outcome: FoldOutcome) -> Result<(), String> {
+    fn flush_publish(&mut self) -> Result<(), String> {
+        if self.publish_buf.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::replace(&mut self.publish_buf, Vec::with_capacity(CHANNEL_BATCH));
         let tx = self
             .publish_tx
             .as_ref()
             .ok_or("publish channel closed")?;
-        tx.send(PublishCmd::Step(receipt, Box::new(outcome)))
+        tx.send(PublishCmd::Batch(batch))
             .map_err(|_| "zstar-publish thread exited".to_owned())
     }
 
-    fn chain(&self) -> Result<[u8; 32], String> {
+    fn send_publish(&mut self, receipt: Receipt, outcome: FoldOutcome) -> Result<(), String> {
+        self.publish_buf.push((receipt, outcome));
+        if self.publish_buf.len() >= CHANNEL_BATCH {
+            self.flush_publish()?;
+        }
+        Ok(())
+    }
+
+    fn chain(&mut self) -> Result<[u8; 32], String> {
+        self.flush_publish()?;
         let tx = self
             .publish_tx
             .as_ref()
@@ -449,27 +501,35 @@ impl StepSource {
                 None => Ok(None),
             },
             StepSource::Direct(pipe) => {
-                if pipe.ended {
-                    return Ok(None);
-                }
-                let rx = pipe
-                    .staged_rx
-                    .as_ref()
-                    .ok_or("session stage receiver closed")?;
-                let (env, sessioned) = match rx.recv() {
-                    Ok(Ok(item)) => item,
-                    Ok(Err(err)) => {
-                        pipe.ended = true;
-                        return Err(err);
-                    }
-                    Err(mpsc::RecvError) => {
-                        pipe.ended = true;
+                if pipe.staged_buf.is_empty() {
+                    if pipe.ended {
                         return Ok(None);
                     }
+                    let rx = pipe
+                        .staged_rx
+                        .as_ref()
+                        .ok_or("session stage receiver closed")?;
+                    match rx.recv() {
+                        Ok(Ok(batch)) => {
+                            pipe.staged_buf.extend(batch);
+                        }
+                        Ok(Err(err)) => {
+                            pipe.ended = true;
+                            return Err(err);
+                        }
+                        Err(mpsc::RecvError) => {
+                            pipe.ended = true;
+                            return Ok(None);
+                        }
+                    }
+                }
+                let Some((env, sessioned)) = pipe.staged_buf.pop_front() else {
+                    pipe.ended = true;
+                    return Ok(None);
                 };
                 let (receipt, outcome) = pipe
                     .publisher
-                    .take_sessioned_unpublished(&env, *sessioned)
+                    .take_sessioned_unpublished(&env, sessioned)
                     .map_err(|e| e.to_string())?;
                 Ok(Some(Stepped {
                     receipt,
@@ -518,7 +578,7 @@ impl StepSource {
     }
 
     /// Exact publisher chain digest through the last committed step (FIFO barrier in `Direct` mode).
-    pub(super) fn chain(&self) -> Result<[u8; 32], String> {
+    pub(super) fn chain(&mut self) -> Result<[u8; 32], String> {
         match self {
             StepSource::Ops { last_chain, .. } => Ok(*last_chain),
             StepSource::Direct(pipe) => pipe.chain(),
