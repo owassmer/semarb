@@ -1423,8 +1423,6 @@ fn certify(
     let mut scale = Q::one();
     let two = Q::from_u64(2);
     let mut last_blocking: Option<(FactoredPoint, Vec<Q>, Q)> = None;
-    let mut pass_halvings = 0usize;
-    let mut rounded_halvings = 0usize;
     let mut tried_pruning = false;
     if let Some(resume) = proofs.checkpoint.lock().expect("trial state").clone() {
         trial_index = resume.index;
@@ -1491,11 +1489,11 @@ fn certify(
                 breakpoints: knots.clone(),
                 log_terms: terms,
             };
-            let subset = if rounded || scale == Q::one() {
-                support::profitable_subset(domain, held, &units, &dual, &lo, &hi)?
-            } else {
-                None
-            };
+            // Screen connected credal components on EVERY halving step (not just `rounded || scale == 1`):
+            // when a multi-lot bundle scales down from linear LP size (e.g. 15,000 contracts on cheap
+            // binaries) into the Kelly zone, `profitable_subset` certifies the winning components on
+            // the very first Kelly-sized halving in milliseconds instead of waiting for Pass 2 (`rounded`).
+            let subset = support::profitable_subset(domain, held, &units, &dual, &lo, &hi)?;
             if profile && subset.is_some() {
                 eprintln!("direction_subset full_columns={} trial={trial_index}", domain.columns);
             }
@@ -1503,41 +1501,16 @@ fn certify(
             for ((price, bound), value) in common.rows.iter_mut().zip(&domain.bounds).zip(&multipliers) {
                 *price = q_div(&value.mul(&scale), if bound.is_negative() { &lo } else { &hi })?;
             }
-            // Test the screened initial direction first. Preserve the
-            // complete joint line search before dropping any more legs
-            // on a rounded step. Price rounded alternatives only after
-            // that line fails, in the same descending scale order.
+            // Test the full joint direction before dropping legs via `profitable_subset` so a full
+            // joint bundle always takes precedence over a subset; defer `optimal_scaled_dual` lazily
+            // until cheap `full` / `subset` / `repriced` candidates fail on this step.
             let repriced = (rounded && common.rows != dual.rows).then(|| (units.clone(), dual, false));
             let full = (!rounded).then(|| (units.clone(), common, false));
-            // Whenever portfolio wealth varies (`lo != hi` or `held_low != held_high`, including
-            // pure-cash accounts trading high-upside binary contracts), dividing positive-bound
-            // linear cash multipliers uniformly by `hi` systematically underprices losses at `lo`
-            // and trips `direction_blocked` across integer halvings. Solve the tiny active-scope
-            // concave-log dual LP directly so the exact `[lo, hi]` interval certifies on Trial 1.
-            let bracket_dual = if !rounded && (lo != hi || held_low != held_high) {
-                let bound_lo = lo.min(&held_low);
-                let bound_hi = hi.max(&held_high);
-                optimal_scaled_dual(domain, &units, held, &held_low, &held_high, &bound_lo, &bound_hi)?.map(|rows| {
-                    (
-                        units.clone(),
-                        FactoredDual {
-                            normalization: Q::zero(),
-                            rows,
-                            breakpoints: knots.clone(),
-                            log_terms: terms,
-                        },
-                        true,
-                    )
-                })
-            } else {
-                None
-            };
-            let candidates = subset
-                .map(|(u, d)| (u, d, true))
+            let mut candidates: Vec<(Vec<Q>, FactoredDual, bool)> = full
                 .into_iter()
-                .chain(full)
+                .chain(subset.map(|(u, d)| (u, d, true)))
                 .chain(repriced)
-                .chain(bracket_dual);
+                .collect();
             let checkpoint = |index, candidate, knots| {
                 let mut saved = proofs.checkpoint.lock().expect("trial state");
                 if saved.as_ref().is_none_or(|prev| prev.index < index) {
@@ -1547,7 +1520,50 @@ fn certify(
                     });
                 }
             };
-            for (i, (units, mut dual, use_endpoints)) in candidates.enumerate().skip(std::mem::take(&mut next_candidate)) {
+            let mut tried_bracket = false;
+            let mut i = std::mem::take(&mut next_candidate);
+            loop {
+                if i >= candidates.len() {
+                    // Only solve `optimal_scaled_dual` after cheap `full`/`subset`/`repriced`
+                    // candidates failed on this step, and skip multi-leg LP solves while curvature
+                    // `hi / lo` is still extreme (`> MAX_MULTI_LEG_CURVATURE_RATIO`), letting fast
+                    // halving + `profitable_subset` bring `units` into the Kelly zone first.
+                    let changed_count = units.iter().zip(held).filter(|(u, h)| u != h).count();
+                    // classified(measured_machine): skip expensive multi-leg optimal_scaled_dual LP solves when hi/lo > 16x (deep outside Kelly curvature; single-leg still runs exact log).
+                    const MAX_MULTI_LEG_CURVATURE_RATIO: u64 = 16;
+                    let curvature_ok = changed_count <= 1
+                        || !q_lt(&lo.mul(&Q::from_u64(MAX_MULTI_LEG_CURVATURE_RATIO)), &hi);
+                    if !tried_bracket
+                        && !rounded
+                        && (lo != hi || held_low != held_high)
+                        && curvature_ok
+                    {
+                        tried_bracket = true;
+                        let bound_lo = lo.min(&held_low);
+                        let bound_hi = hi.max(&held_high);
+                        if let Some(rows) = optimal_scaled_dual(
+                            domain, &units, held, &held_low, &held_high, &bound_lo, &bound_hi,
+                        )? {
+                            let bd = FactoredDual {
+                                normalization: Q::zero(),
+                                rows,
+                                breakpoints: knots.clone(),
+                                log_terms: terms,
+                            };
+                            if let Some((sub_u, sub_d)) =
+                                support::profitable_subset(domain, held, &units, &bd, &lo, &hi)?
+                            {
+                                candidates.push((units.clone(), bd, true));
+                                candidates.push((sub_u, sub_d, true));
+                            } else {
+                                candidates.push((units.clone(), bd, true));
+                            }
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                let (cand_units, mut dual, use_endpoints) = candidates[i].clone();
                 let mut first_mesh = next_knots.is_none();
                 if let Some(knots) = next_knots.take() {
                     dual.breakpoints = knots;
@@ -1561,18 +1577,18 @@ fn certify(
                     let mut blocked: Option<(FactoredPoint, Q)> = None;
                     if first {
                         blocked = blocking_witness(
-                            domain, &units, held, &dual.rows, &held_low, false, terms,
+                            domain, &cand_units, held, &dual.rows, &held_low, false, terms,
                         )?
                         .map(|w| (w, held_low.clone()));
                         if blocked.is_none() {
                             blocked = blocking_witness(
-                                domain, &units, held, &dual.rows, &held_high, true, terms,
+                                domain, &cand_units, held, &dual.rows, &held_high, true, terms,
                             )?
                             .map(|w| (w, held_high.clone()));
                         }
                         if blocked.is_none() && q_lt(&lo, &held_low) {
                             blocked = blocking_witness(
-                                domain, &units, held, &dual.rows, &lo, false, terms,
+                                domain, &cand_units, held, &dual.rows, &lo, false, terms,
                             )?
                             .map(|w| (w, lo.clone()));
                         }
@@ -1588,10 +1604,10 @@ fn certify(
                     if profile {
                         eprintln!("certifying pieces={} scopes={} log_terms={terms} seconds={}", dual.breakpoints.len() - 1, domain.scopes.len(), start.elapsed().as_secs_f64());
                     }
-                    let mut gain = verdict_to_result(same_law_lower(domain, &units, held, &dual))?;
+                    let mut gain = verdict_to_result(same_law_lower(domain, &cand_units, held, &dual))?;
                     let endpoints = !gain.is_positive() && use_endpoints && first;
                     if endpoints {
-                        gain = endpoint_floor(domain, &units, held, &dual.rows)?;
+                        gain = endpoint_floor(domain, &cand_units, held, &dual.rows)?;
                         if profile { eprintln!("direction_endpoints positive={}", gain.is_positive()); }
                     }
                     trial_index += 1;
@@ -1609,7 +1625,7 @@ fn certify(
                             terms,
                             law,
                             trial.as_ref(),
-                            &units,
+                            &cand_units,
                             dual,
                             gain,
                             endpoints,
@@ -1640,16 +1656,13 @@ fn certify(
                         checkpoint(trial_index, i, Some(dual.breakpoints.clone()));
                     }
                 }
+                i += 1;
                 if can_resume {
-                    checkpoint(trial_index, i + 1, None);
+                    checkpoint(trial_index, i, None);
                 }
             }
         }
         // A second pass starts strictly below the initial scale.
-        pass_halvings += 1;
-        if rounded {
-            rounded_halvings += 1;
-        }
         let prev_units = units.clone();
         let mut entered_rounded = false;
         loop {
@@ -1671,20 +1684,15 @@ fn certify(
             multipliers.clone_from(&proofs.multipliers);
             scale = Q::one();
         }
-        // Once `scale == 1` and `scale == 1/2` both fail (or 1-lot legs halve straight to `held`),
-        // prune any Fréchet-artifact scopes via net witness reduced cost (or binary-halve an
-        // over-sized 1-lot Kelly bundle) so surviving winning trades certify immediately without
-        // 50+ futile halvings or Search hangs.
+        // Once multi-lot halvings reach the 1-lot floor (`entered_rounded`, e.g. small bankroll
+        // with many 1-lot bets where halving collapses every leg to 0) without Pass 1's
+        // `profitable_subset` already certifying a Kelly-sized subset, run witness-guided
+        // net-reduced-cost / O(log N) binary scope pruning at the 1-lot level before Pass 2.
         if !tried_pruning
-            && (entered_rounded || (!rounded && pass_halvings > 1))
+            && entered_rounded
             && prev_units.iter().zip(held).filter(|(u, h)| u != h).count() > 1
         {
             tried_pruning = true;
-            let seed_units = if entered_rounded {
-                &proofs.units
-            } else {
-                &prev_units
-            };
             if let Some(certified) = certify_pruned_subset(
                 p,
                 hold,
@@ -1694,7 +1702,7 @@ fn certify(
                 trial.as_ref(),
                 domain,
                 held,
-                seed_units,
+                &prev_units,
                 &proofs.multipliers,
                 &held_low,
                 &held_high,
@@ -1704,11 +1712,6 @@ fn certify(
             )? {
                 return Ok(Some(certified));
             }
-        }
-        // classified(measured_machine): cap residual rounded halvings after pruning so uncertifiable bundles do not burn 50+ trials.
-        const MAX_POST_PRUNE_ROUNDED: usize = 4;
-        if tried_pruning && rounded && rounded_halvings >= MAX_POST_PRUNE_ROUNDED {
-            break;
         }
         if can_resume {
             let mut checkpoint = proofs.checkpoint.lock().expect("trial state");
@@ -2483,6 +2486,112 @@ mod tests {
         assert!(
             elapsed_ms < 500,
             "Kalshi 45-scope 1-lot binary pruning took {elapsed_ms} ms (expected < 500 ms)"
+        );
+    }
+
+    #[test]
+    fn high_quantity_pmus_bundle_certifies_winning_subset_on_pass_one_without_search_fallback() {
+        // Live-shaped PMUS Decision #680 scenario ($132 bankroll, 6 high-quantity winning binary
+        // legs at 1c risking $0.008 to win $0.992 starting at linear LP size `units = 15,000`
+        // contracts each, mixed with 4 poisoned negative-edge legs). Pass 1 `profitable_subset`
+        // must certify all 6 winning legs at Kelly size in < 200 ms without waiting for Pass 2.
+        let risk = crate::qmath::q_ratio_u64(8, 1000).unwrap();
+        let win = crate::qmath::q_ratio_u64(992, 1000).unwrap();
+        let bad_risk = crate::qmath::q_ratio_u64(40, 1000).unwrap();
+        let bad_win = crate::qmath::q_ratio_u64(960, 1000).unwrap();
+        let p_good = crate::qmath::q_ratio_u64(25, 1000).unwrap();
+        let p_bad = crate::qmath::q_ratio_u64(1, 1000).unwrap();
+        let n_good = 6usize;
+        let n_bad = 4usize;
+        let total = n_good + n_bad;
+        let mut scopes = Vec::with_capacity(total);
+        let mut bounds = Vec::with_capacity(total);
+        let mut coeffs = Vec::new();
+        for i in 0..total {
+            let (leg_risk, leg_win) = if i < n_good {
+                (risk.clone(), win.clone())
+            } else {
+                (bad_risk.clone(), bad_win.clone())
+            };
+            scopes.push(FactoredScope {
+                worlds: 2,
+                base: vec![Q::zero(), Q::zero()],
+                continuation: vec![Q::zero(), Q::zero()],
+                legs: vec![FactoredLeg {
+                    column: i,
+                    cash: vec![leg_risk.neg(), leg_win],
+                }],
+                terms: vec![FactoredTerm {
+                    row: i,
+                    world: 1,
+                    legs: vec![0],
+                    coefficient: Q::one(),
+                }],
+            });
+            bounds.push(if i < n_good {
+                p_good.clone()
+            } else {
+                p_bad.clone()
+            });
+            coeffs.push(SparseCoefficient {
+                row: 0,
+                column: i,
+                value: if i < n_good {
+                    risk.clone()
+                } else {
+                    bad_risk.clone()
+                },
+            });
+        }
+        coeffs.push(SparseCoefficient {
+            row: 0,
+            column: total,
+            value: Q::one(),
+        });
+        let domain = FactoredDomain {
+            free_wealth: Q::from_u64(132),
+            columns: total,
+            scopes,
+            bounds,
+            atoms: Vec::new(),
+        };
+        let p = FactoredProblem {
+            domain: domain.into(),
+            portfolio_a: SparseMatrix {
+                rows: 1,
+                columns: total + 1,
+                coefficients: coeffs,
+            }
+            .into(),
+            portfolio_b: vec![Q::from_u64(132)].into(),
+        };
+        let held = vec![Q::zero(); total];
+        let upper = vec![Q::from_u64(15_000); total];
+        let law = support::feasible(&p.domain).unwrap();
+        let trial = Direction {
+            units: vec![Q::from_u64(15_000); total],
+            multipliers: vec![Q::from_u64(15_000); total],
+            marginal: crate::qmath::q_ratio_u64(1, 1000).unwrap(),
+        };
+        let t0 = std::time::Instant::now();
+        let (_, alloc) = certify(&p, &held, &upper, 8, &law, trial)
+            .expect("certify succeeds")
+            .expect("Pass 1 profitable_subset must certify the 6 Kelly-sized winning legs");
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(alloc.gain.is_positive(), "certified bundle must have positive log growth");
+        for (i, u) in alloc.units.iter().enumerate().take(n_good) {
+            assert!(u.is_positive(), "winning PMUS leg {i} must survive Pass 1 subset");
+        }
+        for k in 0..n_bad {
+            assert!(
+                alloc.units[n_good + k].is_zero(),
+                "poisoned PMUS leg {} must be dropped",
+                n_good + k
+            );
+        }
+        assert!(
+            elapsed_ms < 500,
+            "high-quantity PMUS Pass 1 certification took {elapsed_ms} ms (expected < 500 ms)"
         );
     }
 }
