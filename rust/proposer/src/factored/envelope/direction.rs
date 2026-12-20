@@ -2082,8 +2082,9 @@ fn certify(
         }
     }
     if profile {
+        let init_nonzero = proofs.units.iter().zip(held).filter(|(u, h)| u != h).count();
         eprintln!(
-            "direction_exhausted trials={trial_index} scopes={} cols={} atoms={} terms={} seconds={:.3}",
+            "direction_exhausted trials={trial_index} init_nonzero={init_nonzero} pruned_bracket={tried_bracket_prune} pruned_rounded={tried_rounded_prune} scopes={} cols={} atoms={} terms={} seconds={:.3}",
             domain.scopes.len(),
             domain.columns,
             domain.atoms.len(),

@@ -390,12 +390,12 @@ impl PartialOrd for CoupleEnd {
 }
 
 /// The next interval ends at the first cumulative probability boundary
-/// in any marginal. Sorting each marginal's atoms descending by mass
-/// preserves exact marginal probabilities while aligning shared dyadic/grid
-/// masses across independent components to coalesce breakpoints.
+/// in any marginal. Preserving each marginal's existing atom order keeps
+/// contiguous per-scope `(world, fills)` runs intact for `exact::factored::scope_runs`
+/// while singleton parts fold directly into the base point outside the `O(B log P)` sweep.
 fn couple(mut point: FactoredPoint, parts: Vec<Marginal>) -> Result<Support> {
     let mut active: Vec<Marginal> = Vec::with_capacity(parts.len());
-    for mut part in parts {
+    for part in parts {
         if part.support.points.len() != part.support.masses.len() {
             return Err(invalid("marginal support length"));
         }
@@ -409,21 +409,6 @@ fn couple(mut point: FactoredPoint, parts: Vec<Marginal>) -> Result<Support> {
                 point.fills[s].clone_from(&atom.fills[i]);
             }
             continue;
-        }
-        if part.support.points.len() > 1 {
-            let mut order: Vec<usize> = (0..part.support.points.len()).collect();
-            order.sort_by(|&a, &b| {
-                crate::qmath::q_cmp(&part.support.masses[b], &part.support.masses[a])
-                    .then_with(|| a.cmp(&b))
-            });
-            let mut sorted_pts = Vec::with_capacity(order.len());
-            let mut sorted_masses = Vec::with_capacity(order.len());
-            for idx in order {
-                sorted_pts.push(part.support.points[idx].clone());
-                sorted_masses.push(part.support.masses[idx].clone());
-            }
-            part.support.points = sorted_pts;
-            part.support.masses = sorted_masses;
         }
         active.push(part);
     }
@@ -2956,79 +2941,128 @@ mod phase_one_tests {
     }
 
     #[test]
-    fn couple_coalesces_shared_masses_and_skips_singleton_parts_at_live_scale() {
-        // Live-shaped 2,000-scope coupling where 1,500 parts are single-point deterministic
-        // witnesses and 500 multi-point parts share identical mass weights in varied order.
-        // Descending mass alignment + O(B log P) min-heap sweep must coalesce all 500 multi-point
-        // parts into 3 support points (instead of 1,000+ unaligned breakpoints) in < 100 ms.
-        let n_scopes = 2_000usize;
+    fn couple_preserves_contiguous_scope_runs_for_exact_check_factored_upper_at_live_scale() {
+        // Live-shaped multi-component coupling: 1,500 singleton scopes + a 100-scope coupled
+        // component whose 200 support points have contiguous per-scope world runs (with varied
+        // prime denominators so fragmenting runs triggers a massive big-int GCD storm inside
+        // `exact::factored::check_factored_upper::scope_runs`). `couple` must preserve exact run
+        // contiguity (2 runs/scope, never re-sorted by mass) and check in < 500 ms.
+        let n_single = 1_500usize;
+        let n_coupled = 100usize;
+        let n_scopes = n_single + n_coupled;
         let base_point = FactoredPoint {
             worlds: vec![0; n_scopes],
             fills: vec![vec![false]; n_scopes],
         };
-        let m_big = frac(60, 100);
-        let m_mid = frac(30, 100);
-        let m_small = frac(10, 100);
-        let mut parts = Vec::with_capacity(n_scopes);
-        for s in 0..n_scopes {
-            if s < 1_500 {
-                parts.push(Marginal {
-                    scopes: vec![s],
-                    support: Support {
-                        points: vec![FactoredPoint {
-                            worlds: vec![1],
-                            fills: vec![vec![true]],
-                        }],
-                        masses: vec![Q::one()],
-                    },
-                    cursor: 0,
-                    end: Q::zero(),
-                });
-            } else {
-                let (pts, ms) = if s % 2 == 0 {
-                    (
-                        vec![
-                            FactoredPoint { worlds: vec![0], fills: vec![vec![false]] },
-                            FactoredPoint { worlds: vec![1], fills: vec![vec![true]] },
-                            FactoredPoint { worlds: vec![2], fills: vec![vec![false]] },
-                        ],
-                        vec![m_small.clone(), m_big.clone(), m_mid.clone()],
-                    )
-                } else {
-                    (
-                        vec![
-                            FactoredPoint { worlds: vec![2], fills: vec![vec![false]] },
-                            FactoredPoint { worlds: vec![0], fills: vec![vec![false]] },
-                            FactoredPoint { worlds: vec![1], fills: vec![vec![true]] },
-                        ],
-                        vec![m_mid.clone(), m_small.clone(), m_big.clone()],
-                    )
-                };
-                parts.push(Marginal {
-                    scopes: vec![s],
-                    support: Support {
-                        points: pts,
-                        masses: ms,
-                    },
-                    cursor: 0,
-                    end: Q::zero(),
-                });
-            }
+        let mut parts = Vec::with_capacity(n_single + 2);
+        for s in 0..n_single {
+            parts.push(Marginal {
+                scopes: vec![s],
+                support: Support {
+                    points: vec![FactoredPoint {
+                        worlds: vec![1],
+                        fills: vec![vec![true]],
+                    }],
+                    masses: vec![Q::one()],
+                },
+                cursor: 0,
+                end: Q::zero(),
+            });
         }
+        // Build a 100-scope component with 200 points where scope `k` transitions once from world 0
+        // to world 1 at index `k + 50`, with non-monotonic distinct prime-denominator masses so
+        // mass-sorting would shatter every scope's single contiguous run into ~100 fragments.
+        let n_pts = 200usize;
+        let denom: u64 = 1_000_003;
+        let mut comp_pts = Vec::with_capacity(n_pts);
+        let mut comp_masses = Vec::with_capacity(n_pts);
+        let mut used: u64 = 0;
+        for t in 0..n_pts {
+            let worlds: Vec<usize> = (0..n_coupled)
+                .map(|k| usize::from(t >= k + 50))
+                .collect();
+            let fills = vec![vec![true]; n_coupled];
+            comp_pts.push(FactoredPoint { worlds, fills });
+            let num = if t + 1 == n_pts {
+                denom - used
+            } else {
+                // Deliberately alternating large/small numerators across index `t`.
+                let w = if t % 2 == 0 { 7_000 } else { 3_000 } + u64::try_from(t % 17).unwrap();
+                used += w;
+                w
+            };
+            comp_masses.push(frac(i64::try_from(num).unwrap(), denom));
+        }
+        parts.push(Marginal {
+            scopes: (n_single..n_scopes).collect(),
+            support: Support {
+                points: comp_pts,
+                masses: comp_masses,
+            },
+            cursor: 0,
+            end: Q::zero(),
+        });
         let t0 = std::time::Instant::now();
         let coupled = couple(base_point, parts).expect("couple succeeds");
-        let elapsed_ms = t0.elapsed().as_millis();
-        assert_eq!(
-            coupled.points.len(),
-            3,
-            "aligned shared masses across 500 multi-point + 1,500 singleton parts must coalesce to 3 points, got {}",
-            coupled.points.len()
-        );
-        assert!(coupled.masses == vec![m_big, m_mid, m_small]);
+        let couple_ms = t0.elapsed().as_millis();
+        assert_eq!(coupled.points.len(), n_pts);
         assert!(coupled.points.iter().all(|p| p.worlds[0] == 1 && p.fills[0] == [true]));
+        // Every coupled scope must have at most 2 contiguous runs across the entire support.
+        for s in n_single..n_scopes {
+            let mut runs = 1usize;
+            for win in coupled.points.windows(2) {
+                if win[0].worlds[s] != win[1].worlds[s] {
+                    runs += 1;
+                }
+            }
+            assert!(
+                runs <= 2,
+                "couple shattered scope {s} into {runs} fragmented runs (expected <= 2)"
+            );
+        }
+        // Verify exact `#![no_std]` `check_factored_upper` finishes sub-second on the coupled law.
+        let mut bounds = Vec::with_capacity(n_coupled);
+        let mut scopes = Vec::with_capacity(n_scopes);
+        for s in 0..n_scopes {
+            let terms = if s >= n_single {
+                let r = s - n_single;
+                bounds.push(Q::zero());
+                vec![FactoredTerm {
+                    row: r,
+                    world: 1,
+                    legs: vec![0],
+                    coefficient: Q::one(),
+                }]
+            } else {
+                Vec::new()
+            };
+            scopes.push(FactoredScope {
+                worlds: 2,
+                base: vec![Q::zero(), Q::zero()],
+                continuation: vec![Q::zero(), Q::zero()],
+                legs: vec![FactoredLeg {
+                    column: 0,
+                    cash: vec![Q::zero(), Q::zero()],
+                }],
+                terms,
+            });
+        }
+        let domain = FactoredDomain {
+            free_wealth: Q::one(),
+            columns: 1,
+            scopes,
+            bounds,
+            atoms: Vec::new(),
+        };
+        let t1 = std::time::Instant::now();
         assert!(
-            elapsed_ms < 200,
-            "2,000-part couple took {elapsed_ms} ms (expected < 200 ms)"
+            meets_rows(&domain, &coupled).expect("meets_rows succeeds"),
+            "coupled support must pass exact kernel check_factored_upper"
+        );
+        let check_ms = t1.elapsed().as_millis();
+        assert!(
+            couple_ms < 500 && check_ms < 1_000,
+            "run-preserving couple ({couple_ms} ms) + check_factored_upper ({check_ms} ms) regressed"
         );
     }
 }
