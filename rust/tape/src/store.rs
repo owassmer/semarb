@@ -2900,12 +2900,19 @@ pub fn compact_tape_dir(dir: &Path, zstd_level: i32) -> io::Result<TapeCompactio
     Ok(summary)
 }
 
+// classified(measured_machine): coarse filesystem mtime granularity margin before caching an exhausted directory scan
+const EXHAUSTED_DIR_MTIME_MARGIN_SECS: u64 = 2;
+
 struct StoreCursor {
     dir: PathBuf,
     prefix: &'static [u8],
     archive_dir: Option<PathBuf>,
     current_index: Option<u64>,
     current_reader: Option<SegmentReader>,
+    /// Directory mtime observed when the store last had no newer segment on disk, avoiding
+    /// per-record `fs::read_dir` scans over thousands of segment files while `custody` is empty
+    /// or caught up at EOF.
+    exhausted_dir_mtime: Option<std::time::SystemTime>,
 }
 
 impl StoreCursor {
@@ -2916,7 +2923,12 @@ impl StoreCursor {
             archive_dir,
             current_index: None,
             current_reader: None,
+            exhausted_dir_mtime: None,
         }
+    }
+
+    fn invalidate_exhausted(&mut self) {
+        self.exhausted_dir_mtime = None;
     }
 
     fn next_envelope(
@@ -2929,6 +2941,24 @@ impl StoreCursor {
             if let Some(reader) = self.current_reader.as_mut() {
                 if let Some(env) = reader.next_envelope()? {
                     return Ok(Some(env));
+                }
+            }
+
+            let mut dir_mtime = None;
+            if let Ok(meta) = fs::metadata(&self.dir) {
+                if let Ok(t) = meta.modified() {
+                    dir_mtime = Some(t);
+                }
+            }
+            if let (Some(prev_m), Some(cur_m)) = (self.exhausted_dir_mtime, dir_mtime) {
+                let stale = match std::time::SystemTime::now().duration_since(cur_m) {
+                    Ok(age) => {
+                        age >= std::time::Duration::from_secs(EXHAUSTED_DIR_MTIME_MARGIN_SECS)
+                    }
+                    Err(_) => false,
+                };
+                if prev_m == cur_m && stale {
+                    return Ok(None);
                 }
             }
 
@@ -3029,8 +3059,12 @@ impl StoreCursor {
                     })?;
                     self.current_index = Some(idx);
                     self.current_reader = Some(reader);
+                    self.exhausted_dir_mtime = None;
                 }
-                None => return Ok(None),
+                None => {
+                    self.exhausted_dir_mtime = dir_mtime;
+                    return Ok(None);
+                }
             }
         }
     }
@@ -3580,6 +3614,9 @@ impl TapeReader {
             && ((self.started && min_seq > self.next_expected)
                 || (!self.started && self.has_dual_store && min_seq > Seq(0)))
         {
+            self.custody.invalidate_exhausted();
+            self.ledger.invalidate_exhausted();
+            self.market.invalidate_exhausted();
             self.refresh_retention()?;
             self.fill_peeks()?;
             if let Some(m2) = self.min_candidate_seq() {
@@ -5923,5 +5960,55 @@ mod tests {
         }
         assert_eq!(full2_seqs, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn store_cursor_caches_exhausted_dir_mtime_and_picks_up_new_custody_segment() {
+        let dir = fresh_dir("exhausted-dir-mtime");
+        let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
+        assert_eq!(
+            w.append_durable(Record::Began {
+                run_id: 1,
+                monotonic_clock: crate::clock::MONOTONIC_CLOCK.to_owned(),
+                binary_sha256: [1u8; 32],
+            })
+            .expect("b0")
+            .seq,
+            Seq(0)
+        );
+        assert_eq!(
+            w.append_with_class(rolling_frame("market-1", 1), StorageClass::Rolling)
+                .expect("m1")
+                .seq,
+            Seq(1)
+        );
+        w.flush().expect("flush1");
+
+        let mut reader = TapeReader::open(&dir).expect("open reader");
+        assert_eq!(reader.read_next().expect("r0").expect("e0").seq, Seq(0));
+        assert!(
+            reader.custody.exhausted_dir_mtime.is_some(),
+            "empty custody store must record exhausted_dir_mtime to avoid per-record read_dir"
+        );
+        assert_eq!(reader.read_next().expect("r1").expect("e1").seq, Seq(1));
+
+        // Now write a brand-new custody segment live while the reader is open and ensure it is
+        // picked up immediately without dropping seq 2.
+        assert_eq!(
+            w.append_with_class(rolling_frame("custody-2", 2), StorageClass::Custody)
+                .expect("c2")
+                .seq,
+            Seq(2)
+        );
+        w.flush().expect("flush2");
+        assert_eq!(reader.read_next().expect("r2").expect("e2").seq, Seq(2));
+        assert!(
+            reader.custody.exhausted_dir_mtime.is_none(),
+            "picking up a new custody segment must clear exhausted_dir_mtime"
+        );
+        assert_eq!(w.close("done").expect("close"), Seq(3));
+        assert_eq!(reader.read_next().expect("r3").expect("e3").seq, Seq(3));
+        assert!(reader.read_next().expect("eof").is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

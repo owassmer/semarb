@@ -476,13 +476,7 @@ impl SegmentReader {
                     let body_end = self.plain_pos + frame_len;
                     let env = decode_body(&self.plain[body_start..body_end])?;
                     self.plain_pos = body_end;
-                    if self.plain_pos == self.plain.len() {
-                        self.plain.clear();
-                        self.plain_pos = 0;
-                    } else if self.plain_pos >= 64 * 1024 {
-                        self.plain.drain(..self.plain_pos);
-                        self.plain_pos = 0;
-                    }
+                    self.compact_plain();
                     return Ok(Some(env));
                 }
             }
