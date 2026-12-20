@@ -313,7 +313,7 @@ fn control_3_step0_isotropic_whitened_recall_retrieves_cfb_and_coinbase_for_kxbt
     );
     cut += 1;
 
-    // 3. Live upstream Agreement(coinbase, BTC-USD)
+    // 3. Live upstream Agreement(coinbase, BTC-USD) with a real quoted orderbook
     let coinbase_btc = Agreement::of(Scoped::of(b"coinbase product", b"BTC-USD"));
     step_event(
         &mut folded,
@@ -329,6 +329,28 @@ fn control_3_step0_isotropic_whitened_recall_retrieves_cfb_and_coinbase_for_kxbt
                 "Coinbase spot Bitcoin BTC-USD exchange orderbook price in USD",
             )],
             legs: Vec::new(),
+        },
+    );
+    cut += 1;
+    step_event(
+        &mut folded,
+        &mut history,
+        cut,
+        5_150_000_000,
+        Event::BookSnapshot {
+            origin: "coinbase".into(),
+            stream_id: 2,
+            listing: coinbase_btc.clone(),
+            extent: BookExtent::Full,
+            bids: vec![BookLevel {
+                price: cents(9_500_000),
+                qty: Q::from_u64(5),
+            }],
+            asks: vec![BookLevel {
+                price: cents(9_500_001),
+                qty: Q::from_u64(5),
+            }],
+            sequence: Some(1),
         },
     );
     cut += 1;
@@ -374,6 +396,14 @@ fn control_3_step0_isotropic_whitened_recall_retrieves_cfb_and_coinbase_for_kxbt
     assert!(
         has_live_agreement,
         "step-0 whitened recall must retrieve live Agreement(coinbase, BTC-USD)"
+    );
+    // Verify zero-state ended/unquoted distractors did NOT burn DeBERTa passes (only CFB BRTI,
+    // live-quoted Coinbase BTC-USD, and tick-zero queried KXBTC should be coded).
+    let census = history.recall_census();
+    assert!(
+        census.coded <= 3,
+        "expected <= 3 coded subjects (CFB + Coinbase + tick-zero KXBTC), got {}",
+        census.coded
     );
     // Verify isotropy: recalled codes are not collapsed to cosine ~0.97!
     let coded: Vec<&super::memory::Code> = obs

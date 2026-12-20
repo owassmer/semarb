@@ -24,7 +24,10 @@ pub use checkpoint::Lineage;
 pub use epistemic::Epistemic;
 use exact::num::{Cmp, Mag, Q};
 use exact::schema::Side;
-pub use history::{inline_tokens, value, History, Learned, Observation, SeriesDescriptor, Text};
+pub use history::{
+    inline_tokens, reported_summary_text, value, History, Learned, Observation, SeriesDescriptor,
+    Text,
+};
 pub use memory::{Recall, RecallCensus};
 pub use network::{Architecture, Coder, Kept, SWEEP_TOKENS};
 pub use physical::q_to_f64;

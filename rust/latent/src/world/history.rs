@@ -139,6 +139,51 @@ impl MultiScale {
     }
 }
 
+/// Canonical declarative text for a `Subject::Reported` series, shared identically between
+/// `History::statements` and `zstar-state texts` so Format-2 reading cache keys always match.
+pub fn reported_summary_text(
+    publisher: &str,
+    measure: &str,
+    series: &str,
+    stream_label: Option<&str>,
+    desc: Option<&SeriesDescriptor>,
+) -> String {
+    let mut parts = vec![
+        format!("publisher: {publisher}"),
+        format!("measure: {measure}"),
+        format!("series: {series}"),
+    ];
+    if let Some(label) = stream_label {
+        if !label.is_empty() && label != series {
+            parts.push(format!("label: {label}"));
+        }
+    }
+    if let Some(desc) = desc {
+        if !desc.unit.is_empty() {
+            parts.push(format!("unit: {}", desc.unit));
+        }
+        for (role_k, role_v) in &desc.roles {
+            parts.push(format!("{role_k}: {role_v}"));
+        }
+    }
+    parts.join("; ")
+}
+
+/// Whether an event carries live observable market activity (book, print, or RFQ) that gives an
+/// `Agreement` non-zero physical state for cross-claim recall. Unquoted/untraded zero-state
+/// declarations (e.g. 400k+ unquoted parlay combinations) stay deferred until they receive live
+/// market activity or are explicitly observed (`only.is_some()` / tick-zero query).
+#[inline]
+fn event_carries_market_activity(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::BookSnapshot { .. }
+            | Event::BookUpdates { .. }
+            | Event::TradePrint { .. }
+            | Event::RfqSignal { .. }
+    )
+}
+
 /// One tracked subject, at the row the memory knows it by: rows are in the order subjects were
 /// first tracked, so ties in recall go to the earlier.
 struct Track {
@@ -148,6 +193,8 @@ struct Track {
     latest: Physical,
     anchor: Anchor64,
     samples: u64,
+    has_market_activity: bool,
+    queued_for_coding: bool,
     multi: Option<Box<MultiScale>>,
     event_filtered: Physical,
     event_filtered_sq: Physical,
@@ -618,24 +665,15 @@ impl History {
                     .series_descriptors
                     .get(&(publisher.clone(), measure.clone()))
                     .cloned();
-                let mut parts = vec![
-                    format!("publisher: {publisher}"),
-                    format!("measure: {measure}"),
-                    format!("series: {series}"),
-                ];
-                if let Some(label) = stream_label {
-                    if !label.is_empty() && label != series {
-                        parts.push(format!("label: {label}"));
-                    }
-                }
+                let summary = reported_summary_text(
+                    &publisher,
+                    &measure,
+                    &series,
+                    stream_label.as_deref(),
+                    desc.as_ref(),
+                );
                 let mut texts = Vec::new();
                 if let Some(desc) = desc {
-                    if !desc.unit.is_empty() {
-                        parts.push(format!("unit: {}", desc.unit));
-                    }
-                    for (role_k, role_v) in &desc.roles {
-                        parts.push(format!("{role_k}: {role_v}"));
-                    }
                     if let Some(reg) = &desc.subject_registry {
                         let linked = Agreement::of(Scoped::of(reg.as_bytes(), quantity.id().code()));
                         if let Some(linked_texts) = self.own_statements(view, &linked, processor)? {
@@ -643,7 +681,6 @@ impl History {
                         }
                     }
                 }
-                let summary = parts.join("; ");
                 let source = Source::of(Scoped::of(b"reported", party.id().code()));
                 texts.push(self.inline(&source, summary.as_bytes(), processor)?);
                 texts.sort_by_key(|t| t.key);
@@ -872,8 +909,21 @@ impl History {
                         );
                         let new_latest = track.latest;
                         let ended = track.anchor.ended;
+                        if event_carries_market_activity(event) {
+                            track.has_market_activity = true;
+                        }
+                        let queue_now = !track.queued_for_coding
+                            && matches!(subject, Subject::Agreement(_))
+                            && track.has_market_activity
+                            && !ended;
+                        if queue_now {
+                            track.queued_for_coding = true;
+                        }
                         self.memory.moved(r, &prev_latest, &new_latest)?;
                         self.memory.set_ended(r, ended, &new_latest)?;
+                        if queue_now {
+                            self.uncoded.push((subject.clone(), r));
+                        }
                     }
                     None => {
                         let mut latest = [0.0; P];
@@ -896,12 +946,20 @@ impl History {
                         let (event_filtered, event_filtered_sq) =
                             physical::init_first_sample(&latest, &impulses);
                         let ended = anchor.ended;
+                        let activity = event_carries_market_activity(event);
+                        let queue_now = match &subject {
+                            Subject::Source(_) | Subject::Reported { .. } => true,
+                            Subject::Agreement(_) => activity && !ended,
+                            Subject::Intervention(_) | Subject::Desk => false,
+                        };
                         let track = Track {
                             kind: subject.kind(),
                             wall: stamp.wall_ns,
                             latest,
                             anchor,
                             samples: 1,
+                            has_market_activity: activity,
+                            queued_for_coding: queue_now,
                             multi: None,
                             event_filtered,
                             event_filtered_sq,
@@ -912,10 +970,7 @@ impl History {
                         if ended {
                             self.memory.set_ended(new_row, true, &track.latest)?;
                         }
-                        if matches!(
-                            subject,
-                            Subject::Agreement(_) | Subject::Source(_) | Subject::Reported { .. }
-                        ) {
+                        if queue_now {
                             self.uncoded.push((subject.clone(), new_row));
                         }
                         self.rows.insert(key_buf.clone(), new_row);
@@ -1181,6 +1236,7 @@ impl History {
             recent_flow_rate = t.anchor.recent_flow_rate();
         }
         let mut declared: BTreeMap<Vec<u8>, i8> = BTreeMap::new();
+        let mut declared_subjects: BTreeMap<Vec<u8>, Subject> = BTreeMap::new();
         let mut declaration = [0.; F];
         let own = match self
             .intervention_latest
@@ -1192,7 +1248,14 @@ impl History {
         let mut sources = Vec::new();
         let mut missing_sources = 0;
         if let Some(book) = Rulebook::listing(view, listing) {
-            let record_link = |map: &mut BTreeMap<Vec<u8>, i8>, key: Vec<u8>, sign: i8| {
+            let record_link = |map: &mut BTreeMap<Vec<u8>, i8>,
+                               subjs: &mut BTreeMap<Vec<u8>, Subject>,
+                               subj: Option<Subject>,
+                               key: Vec<u8>,
+                               sign: i8| {
+                if let Some(s) = subj {
+                    subjs.entry(key.clone()).or_insert(s);
+                }
                 match map.get_mut(&key) {
                     Some(prev) => {
                         if *prev == 0 {
@@ -1206,25 +1269,23 @@ impl History {
                     }
                 }
             };
-            record_link(
-                &mut declared,
-                Subject::Source(book.listing.constituting_source.clone()).key(),
-                0,
-            );
+            let src_subj = Subject::Source(book.listing.constituting_source.clone());
+            let src_key = src_subj.key();
+            record_link(&mut declared, &mut declared_subjects, Some(src_subj), src_key, 0);
             for leg in &book.listing.legs {
                 let s = match leg.sign {
                     Sign::Pos => 1i8,
                     Sign::Neg => -1i8,
                 };
-                record_link(
-                    &mut declared,
-                    Subject::Agreement(Agreement::of(leg.instrument.id().clone())).key(),
-                    s,
-                );
+                let leg_subj = Subject::Agreement(Agreement::of(leg.instrument.id().clone()));
+                let leg_key = leg_subj.key();
+                record_link(&mut declared, &mut declared_subjects, Some(leg_subj), leg_key, s);
             }
             for p in &book.listing.params {
                 if let ParamValue::Agreement { agreement } = &p.value {
-                    record_link(&mut declared, Subject::Agreement(agreement.clone()).key(), 0);
+                    let a_subj = Subject::Agreement(agreement.clone());
+                    let a_key = a_subj.key();
+                    record_link(&mut declared, &mut declared_subjects, Some(a_subj), a_key, 0);
                 }
                 if let ParamValue::Legs { items } = &p.value {
                     for leg in items {
@@ -1232,22 +1293,29 @@ impl History {
                             Sign::Pos => 1i8,
                             Sign::Neg => -1i8,
                         };
+                        let leg_subj =
+                            Subject::Agreement(Agreement::of(leg.instrument.id().clone()));
+                        let leg_key = leg_subj.key();
                         record_link(
                             &mut declared,
-                            Subject::Agreement(Agreement::of(leg.instrument.id().clone())).key(),
+                            &mut declared_subjects,
+                            Some(leg_subj),
+                            leg_key,
                             s,
                         );
                     }
                 }
                 if let ParamValue::Source { source } = &p.value {
-                    record_link(&mut declared, Subject::Source(source.clone()).key(), 0);
+                    let s_subj = Subject::Source(source.clone());
+                    let s_key = s_subj.key();
+                    record_link(&mut declared, &mut declared_subjects, Some(s_subj), s_key, 0);
                 }
                 if let ParamValue::Quantity { quantity } = &p.value {
                     if let Some(reporters) =
                         self.reported_by_quantity.get(&scoped_key(quantity.id()))
                     {
                         for rep in reporters {
-                            record_link(&mut declared, rep.clone(), 0);
+                            record_link(&mut declared, &mut declared_subjects, None, rep.clone(), 0);
                         }
                     }
                 }
@@ -1363,7 +1431,32 @@ impl History {
             .collect();
         let declared_rows: Vec<usize> = declared_entries.iter().map(|(r, _)| *r).collect();
         let exclude: Vec<usize> = declared_rows.iter().chain(&own_rows).copied().collect();
-        self.code_uncoded(view, processor, Some(&declared_rows))?;
+        if self.coder.is_some() {
+            // Ensure tick-zero queried listings and their explicitly declared parents/legs are
+            // coded on demand even if they have not yet received a live book or trade print.
+            let mut needed_rows: Vec<usize> = declared_rows.clone();
+            if let Some(&own_row) = self.rows.get(&own_subject.key()) {
+                if self.memory.code(own_row).is_none() && !self.tracks[own_row].queued_for_coding {
+                    self.tracks[own_row].queued_for_coding = true;
+                    self.uncoded.push((own_subject.clone(), own_row));
+                }
+                needed_rows.push(own_row);
+            }
+            for key in declared.keys() {
+                if let Some(&row) = self.rows.get(key) {
+                    if !own_rows.contains(&row)
+                        && self.memory.code(row).is_none()
+                        && !self.tracks[row].queued_for_coding
+                    {
+                        if let Some(subj) = declared_subjects.get(key) {
+                            self.tracks[row].queued_for_coding = true;
+                            self.uncoded.push((subj.clone(), row));
+                        }
+                    }
+                }
+            }
+            self.code_uncoded(view, processor, Some(&needed_rows))?;
+        }
         self.observations += 1;
         let audit = self.audit && self.observations.is_power_of_two();
         let (recalled, recall_max_sim) = {

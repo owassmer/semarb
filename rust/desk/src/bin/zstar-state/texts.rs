@@ -23,8 +23,8 @@ use intake::{
     Fold,
 };
 use latent::world::{
-    device, inline_tokens, parse_reader_dtype, Architecture, FloatDType, Kept, Processor, Text,
-    Trainer,
+    device, inline_tokens, parse_reader_dtype, reported_summary_text, Architecture, FloatDType,
+    Kept, Processor, SeriesDescriptor, Text, Trainer,
 };
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -178,47 +178,40 @@ pub(super) fn run(options: TextsOptions) -> Result<(), String> {
         eprintln!("{}", serde_json::to_string(report).map_err(|e| e.to_string())?);
         Ok(())
     };
-    // Also sweep canonical declarative texts for Subject::Reported series descriptors so upstream
-    // reported feeds (CF Benchmarks, Pyth, Deribit, etc.) enter the Format-2 cache upfront.
-    for desc in super::series_descriptors() {
-        let mut parts = Vec::new();
-        if !desc.publisher.is_empty() {
-            parts.push(format!("publisher: {}", desc.publisher));
-        }
-        if !desc.measure.is_empty() {
-            parts.push(format!("measure: {}", desc.measure));
-        }
-        for (k, v) in &desc.roles {
-            parts.push(format!("{k}: {v}"));
-        }
-        if !desc.unit.is_empty() {
-            parts.push(format!("unit: {}", desc.unit));
-        }
-        if let Some(reg) = &desc.subject_registry {
-            parts.push(format!("subject_registry: {reg}"));
-        }
-        if !parts.is_empty() {
-            let text = parts.join(" | ");
-            let bytes = text.as_bytes();
-            let key: [u8; 32] = Sha256::digest(bytes).into();
-            if met.insert(key) {
-                let at = Instant::now();
-                let tokens = inline_tokens(bytes, &processor)?;
-                report.tokenize_ns += at.elapsed().as_nanos();
-                report.passages += 1;
-                report.tokens += u64::try_from(tokens.len()).map_err(|_| "a count of tokens")?;
-                waiting.push(Text {
-                    version: SourceVersion {
-                        source: exact::name::Source::of(exact::name::Scoped::of(
-                            desc.publisher.as_bytes(),
-                            desc.measure.as_bytes(),
-                        )),
-                        digest: Digest::from_bytes(&key).ok_or("series digest")?,
-                    },
-                    key,
-                    tokens: Arc::new(tokens),
-                });
-            }
+    let descriptors: BTreeMap<(String, String), SeriesDescriptor> = super::series_descriptors()
+        .into_iter()
+        .map(|d| ((d.publisher.clone(), d.measure.clone()), d))
+        .collect();
+    // Seed canonical declarative texts for registered series descriptors (exact same formatter
+    // as `History::statements`; live `StreamTick`/`OfficialRelease` records also sweep their
+    // concrete series codes and stream labels below).
+    for desc in descriptors.values() {
+        let summary = reported_summary_text(
+            &desc.publisher,
+            &desc.measure,
+            &desc.measure,
+            None,
+            Some(desc),
+        );
+        let bytes = summary.as_bytes();
+        let key: [u8; 32] = Sha256::digest(bytes).into();
+        if met.insert(key) {
+            let at = Instant::now();
+            let tokens = inline_tokens(bytes, &processor)?;
+            report.tokenize_ns += at.elapsed().as_nanos();
+            report.passages += 1;
+            report.tokens += u64::try_from(tokens.len()).map_err(|_| "a count of tokens")?;
+            waiting.push(Text {
+                version: SourceVersion {
+                    source: exact::name::Source::of(exact::name::Scoped::of(
+                        b"reported",
+                        desc.publisher.as_bytes(),
+                    )),
+                    digest: Digest::from_bytes(&key).ok_or("series digest")?,
+                },
+                key,
+                tokens: Arc::new(tokens),
+            });
         }
     }
     for tape in &options.tapes {
@@ -253,6 +246,113 @@ pub(super) fn run(options: TextsOptions) -> Result<(), String> {
          -> Result<(), String> {
             for op in ops_slice {
                 let Op::Apply { event, .. } = op else { continue };
+                match event {
+                    Event::StreamTick {
+                        party,
+                        quantity,
+                        stream_label,
+                        ..
+                    } => {
+                        let publisher = String::from_utf8_lossy(party.id().code()).into_owned();
+                        let measure = String::from_utf8_lossy(quantity.id().registry()).into_owned();
+                        let series = String::from_utf8_lossy(quantity.id().code()).into_owned();
+                        let desc = descriptors.get(&(publisher.clone(), measure.clone()));
+                        let summary = reported_summary_text(
+                            &publisher,
+                            &measure,
+                            &series,
+                            Some(stream_label.as_str()),
+                            desc,
+                        );
+                        let bytes = summary.as_bytes();
+                        let key: [u8; 32] = Sha256::digest(bytes).into();
+                        if met.insert(key) {
+                            let at = Instant::now();
+                            let tokens = inline_tokens(bytes, &processor)?;
+                            report.tokenize_ns += at.elapsed().as_nanos();
+                            report.passages += 1;
+                            report.tokens +=
+                                u64::try_from(tokens.len()).map_err(|_| "a count of tokens")?;
+                            if let Some(read) = report.recordings.last_mut() {
+                                read.passages += 1;
+                            }
+                            waiting.push(Text {
+                                version: SourceVersion {
+                                    source: exact::name::Source::of(exact::name::Scoped::of(
+                                        b"reported",
+                                        party.id().code(),
+                                    )),
+                                    digest: Digest::from_bytes(&key).ok_or("series digest")?,
+                                },
+                                key,
+                                tokens: Arc::new(tokens),
+                            });
+                        }
+                        continue;
+                    }
+                    Event::OfficialRelease {
+                        party, quantity, ..
+                    } => {
+                        let publisher = String::from_utf8_lossy(party.id().code()).into_owned();
+                        let measure = String::from_utf8_lossy(quantity.id().registry()).into_owned();
+                        let series = String::from_utf8_lossy(quantity.id().code()).into_owned();
+                        let desc = descriptors.get(&(publisher.clone(), measure.clone()));
+                        let summary =
+                            reported_summary_text(&publisher, &measure, &series, None, desc);
+                        let bytes = summary.as_bytes();
+                        let key: [u8; 32] = Sha256::digest(bytes).into();
+                        if met.insert(key) {
+                            let at = Instant::now();
+                            let tokens = inline_tokens(bytes, &processor)?;
+                            report.tokenize_ns += at.elapsed().as_nanos();
+                            report.passages += 1;
+                            report.tokens +=
+                                u64::try_from(tokens.len()).map_err(|_| "a count of tokens")?;
+                            if let Some(read) = report.recordings.last_mut() {
+                                read.passages += 1;
+                            }
+                            waiting.push(Text {
+                                version: SourceVersion {
+                                    source: exact::name::Source::of(exact::name::Scoped::of(
+                                        b"reported",
+                                        party.id().code(),
+                                    )),
+                                    digest: Digest::from_bytes(&key).ok_or("series digest")?,
+                                },
+                                key,
+                                tokens: Arc::new(tokens),
+                            });
+                        }
+                        continue;
+                    }
+                    Event::ListingDeclared { .. } | Event::AgreementTerms { .. } => {}
+                    Event::BookSnapshot { .. }
+                    | Event::BookUpdates { .. }
+                    | Event::TradePrint { .. }
+                    | Event::RfqSignal { .. }
+                    | Event::Determination { .. }
+                    | Event::SettlementFinalized { .. }
+                    | Event::LifecycleSignal { .. }
+                    | Event::ClockReading { .. }
+                    | Event::VenueTermDeclared(_)
+                    | Event::SourceServed { .. }
+                    | Event::SourceUnavailable { .. }
+                    | Event::Maintenance { .. }
+                    | Event::BalanceAttested { .. }
+                    | Event::CashPosting { .. }
+                    | Event::AccountTerms { .. }
+                    | Event::AccountLifecycle { .. }
+                    | Event::AccountSourceServed { .. }
+                    | Event::AccountEvidence { .. }
+                    | Event::PositionEvidence { .. }
+                    | Event::PositionAttested { .. }
+                    | Event::WordStated { .. }
+                    | Event::OrderSubmitted { .. }
+                    | Event::OrderDispatched { .. }
+                    | Event::ForecastIssued { .. }
+                    | Event::Fill { .. }
+                    | Event::OrderState { .. } => continue,
+                }
                 let (Event::ListingDeclared { params, .. } | Event::AgreementTerms { params, .. }) =
                     event
                 else {
