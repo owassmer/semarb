@@ -1212,12 +1212,17 @@ struct Listed {
     binding: Binding,
 }
 
+/// What a listing's declaration binds from its venue terms and governing documents.
 /// A changed governing edition can replace these without moving the listing's
 /// text coordinates, settlement history or observation group.
 struct Binding {
     /// A named observation can be authoritative even when the exchange
     /// retains discretion over the eventual cash award.
     fixing: Option<Box<crate::semantic::observed::ReadFixing>>,
+    /// When the compiled settlement terms declare `UnderlyingDomain::NonNegative`, the
+    /// venue-enforced authority citation (`"{origin} {term_id}"`) emitted as a certified unary
+    /// `SemanticWall` (`x0 >= 0`) on the listing's observation coordinate.
+    non_negative_domain: Option<String>,
     /// The program its declared terms compile, with the term as its authority.
     declared: Option<(Program, WallAuthority)>,
     /// Every page of each governing document it names that the view holds: layer and text.
@@ -1228,6 +1233,322 @@ struct Binding {
     /// What it pays as a function of the legs it declares, where it declares any and its terms
     /// compile its payout asset.
     combination: Option<Program>,
+}
+
+/// Canonical pre-rounding evaluation span of a fixing, derived purely from its declarative
+/// `view::terms::Fixing` operators (`trailing_mean`, `running_max`, `running_min`) so
+/// cross-horizon ordering `SemanticWall`s (`x0 >= x1`) emit with zero venue enumerations.
+#[derive(Clone, PartialEq, Eq)]
+enum FixingSpan {
+    Point {
+        at_ns: exact::num::Int,
+    },
+    Running {
+        maximum: bool,
+        eval_start_ns: exact::num::Int,
+        eval_end_ns: exact::num::Int,
+        start_closed: bool,
+        end_closed: bool,
+    },
+}
+
+fn parse_interval_closure(code: &[u8]) -> Option<(bool, bool)> {
+    match code {
+        b"start_closed_end_open" => Some((true, false)),
+        b"start_open_end_closed" => Some((false, true)),
+        b"closed" => Some((true, true)),
+        b"open" => Some((false, false)),
+        _ => None,
+    }
+}
+
+fn extract_fixing_order_spec(fixing: &view::terms::Fixing) -> Option<(Vec<u8>, FixingSpan)> {
+    use exact::num::Mag;
+    use view::encoding::Encoded as _;
+
+    // classified(wire_fact): nanoseconds per second (SI UTC scale)
+    const NS_PER_SEC: u64 = 1_000_000_000;
+    // classified(wire_fact): running extremum fixing consists of base trailing_mean + running_max/min
+    const RUNNING_OP_COUNT: usize = 2;
+
+    let Ok((raw_ops, _)) = view::terms::FixingRounding::split_fixing(fixing) else {
+        return None;
+    };
+    let base_op = raw_ops.first()?;
+    if base_op.op != (b"operator".to_vec(), b"trailing_mean".to_vec()) {
+        return None;
+    }
+    let end_key = (b"parameter".to_vec(), b"end".to_vec());
+    let seconds_key = (b"parameter".to_vec(), b"seconds".to_vec());
+    let seconds_ns: Option<Mag> = match base_op.params.get(&seconds_key) {
+        Some(ParamValue::Scalar { value }) => {
+            if value.is_negative() || value.is_zero() {
+                return None;
+            }
+            let Q::Of { size, .. } = value else {
+                return None;
+            };
+            if !size.denom().as_mag().is_one() {
+                return None;
+            }
+            Some(size.numer().as_mag().mul(&Mag::from_u64(NS_PER_SEC)))
+        }
+        Some(_) | None => None,
+    };
+
+    // Canonical base statistic identity: series + all trailing_mean parameters EXCEPT `end`
+    // (preserving `seconds`, `interval`, `trim_lower`, `trim_upper`, and any future parameter).
+    let mut base_key = b"semarb/system-one/fixing-base/1".to_vec();
+    fixing.series.encode(&mut base_key);
+    let base_params: Vec<_> = base_op
+        .params
+        .iter()
+        .filter(|(k, _)| **k != end_key)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    base_params.encode(&mut base_key);
+
+    if raw_ops.len() == 1 {
+        let Some(ParamValue::Instant { value: at }) = base_op.params.get(&end_key) else {
+            return None;
+        };
+        return Some((
+            base_key,
+            FixingSpan::Point {
+                at_ns: at.ticks_ns().clone(),
+            },
+        ));
+    }
+    if raw_ops.len() != RUNNING_OP_COUNT {
+        return None;
+    }
+    let ext_op = &raw_ops[1];
+    let maximum = if ext_op.op == (b"operator".to_vec(), b"running_max".to_vec()) {
+        true
+    } else if ext_op.op == (b"operator".to_vec(), b"running_min".to_vec()) {
+        false
+    } else {
+        return None;
+    };
+    let start_key = (b"parameter".to_vec(), b"start".to_vec());
+    let interval_key = (b"parameter".to_vec(), b"interval".to_vec());
+    let windows_key = (b"parameter".to_vec(), b"windows".to_vec());
+    let Some(ParamValue::Instant { value: start }) = ext_op.params.get(&start_key) else {
+        return None;
+    };
+    let Some(ParamValue::Instant { value: end }) = ext_op.params.get(&end_key) else {
+        return None;
+    };
+    let Some(ParamValue::Quantity { quantity: closure_q }) = ext_op.params.get(&interval_key) else {
+        return None;
+    };
+    let (start_closed, end_closed) = parse_interval_closure(closure_q.id().code())?;
+    let mut eval_start_ns = start.ticks_ns().clone();
+    if let Some(ParamValue::Quantity { quantity: win_q }) = ext_op.params.get(&windows_key) {
+        if win_q.id().code() == b"inside" {
+            let offset = seconds_ns?;
+            eval_start_ns = eval_start_ns.plus(&offset);
+        } else {
+            return None;
+        }
+    }
+    Some((
+        base_key,
+        FixingSpan::Running {
+            maximum,
+            eval_start_ns,
+            eval_end_ns: end.ticks_ns().clone(),
+            start_closed,
+            end_closed,
+        },
+    ))
+}
+
+fn int_cmp(a: &exact::num::Int, b: &exact::num::Int) -> std::cmp::Ordering {
+    match a.compare(b) {
+        Cmp::Less => std::cmp::Ordering::Less,
+        Cmp::Equal => std::cmp::Ordering::Equal,
+        Cmp::Greater => std::cmp::Ordering::Greater,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SpanBounds<'a> {
+    start: &'a exact::num::Int,
+    end: &'a exact::num::Int,
+    start_closed: bool,
+    end_closed: bool,
+}
+
+fn span_nonempty(b: SpanBounds<'_>) -> bool {
+    match int_cmp(b.start, b.end) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Equal => b.start_closed && b.end_closed,
+        std::cmp::Ordering::Greater => false,
+    }
+}
+
+fn point_in_span(at: &exact::num::Int, b: SpanBounds<'_>) -> bool {
+    let lo_ok = match int_cmp(at, b.start) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => b.start_closed,
+        std::cmp::Ordering::Less => false,
+    };
+    let hi_ok = match int_cmp(at, b.end) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Equal => b.end_closed,
+        std::cmp::Ordering::Greater => false,
+    };
+    lo_ok && hi_ok
+}
+
+fn span_subset(inner: SpanBounds<'_>, outer: SpanBounds<'_>) -> bool {
+    if !span_nonempty(inner) {
+        return false;
+    }
+    let lo_ok = match int_cmp(inner.start, outer.start) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => outer.start_closed || !inner.start_closed,
+        std::cmp::Ordering::Less => false,
+    };
+    let hi_ok = match int_cmp(inner.end, outer.end) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Equal => outer.end_closed || !inner.end_closed,
+        std::cmp::Ordering::Greater => false,
+    };
+    lo_ok && hi_ok
+}
+
+fn spans_share_whole_second(a: SpanBounds<'_>, b: SpanBounds<'_>) -> bool {
+    use exact::num::Mag;
+    // classified(wire_fact): 1 second in nanoseconds guarantees a whole-second evaluation instant inside any open intersection
+    const ONE_SEC_NS: u64 = 1_000_000_000;
+    let (lo, lo_c) = match int_cmp(a.start, b.start) {
+        std::cmp::Ordering::Greater => (a.start, a.start_closed),
+        std::cmp::Ordering::Less => (b.start, b.start_closed),
+        std::cmp::Ordering::Equal => (a.start, a.start_closed && b.start_closed),
+    };
+    let (hi, hi_c) = match int_cmp(a.end, b.end) {
+        std::cmp::Ordering::Less => (a.end, a.end_closed),
+        std::cmp::Ordering::Greater => (b.end, b.end_closed),
+        std::cmp::Ordering::Equal => (a.end, a.end_closed && b.end_closed),
+    };
+    match int_cmp(lo, hi) {
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => lo_c && hi_c,
+        std::cmp::Ordering::Less => {
+            let lo_plus_sec = lo.plus(&Mag::from_u64(ONE_SEC_NS));
+            int_cmp(&lo_plus_sec, hi) != std::cmp::Ordering::Greater
+        }
+    }
+}
+
+/// Whether `hi >= lo` holds mathematically across every trajectory of the shared base statistic.
+fn fixing_span_dominates(hi: &FixingSpan, lo: &FixingSpan) -> bool {
+    if hi == lo {
+        return false;
+    }
+    let bounds = |start, end, start_closed, end_closed| SpanBounds {
+        start,
+        end,
+        start_closed,
+        end_closed,
+    };
+    match (hi, lo) {
+        (
+            FixingSpan::Running {
+                maximum: true,
+                eval_start_ns,
+                eval_end_ns,
+                start_closed,
+                end_closed,
+            },
+            FixingSpan::Point { at_ns },
+        ) => point_in_span(at_ns, bounds(eval_start_ns, eval_end_ns, *start_closed, *end_closed)),
+        (
+            FixingSpan::Point { at_ns },
+            FixingSpan::Running {
+                maximum: false,
+                eval_start_ns,
+                eval_end_ns,
+                start_closed,
+                end_closed,
+            },
+        ) => point_in_span(at_ns, bounds(eval_start_ns, eval_end_ns, *start_closed, *end_closed)),
+        (
+            FixingSpan::Running {
+                maximum: true,
+                eval_start_ns: hs,
+                eval_end_ns: he,
+                start_closed: hsc,
+                end_closed: hec,
+            },
+            FixingSpan::Running {
+                maximum: true,
+                eval_start_ns: ls,
+                eval_end_ns: le,
+                start_closed: lsc,
+                end_closed: lec,
+            },
+        ) => span_subset(bounds(ls, le, *lsc, *lec), bounds(hs, he, *hsc, *hec)),
+        (
+            FixingSpan::Running {
+                maximum: false,
+                eval_start_ns: hs,
+                eval_end_ns: he,
+                start_closed: hsc,
+                end_closed: hec,
+            },
+            FixingSpan::Running {
+                maximum: false,
+                eval_start_ns: ls,
+                eval_end_ns: le,
+                start_closed: lsc,
+                end_closed: lec,
+            },
+        ) => span_subset(bounds(hs, he, *hsc, *hec), bounds(ls, le, *lsc, *lec)),
+        (
+            FixingSpan::Running {
+                maximum: true,
+                eval_start_ns: hs,
+                eval_end_ns: he,
+                start_closed: hsc,
+                end_closed: hec,
+            },
+            FixingSpan::Running {
+                maximum: false,
+                eval_start_ns: ls,
+                eval_end_ns: le,
+                start_closed: lsc,
+                end_closed: lec,
+            },
+        ) => spans_share_whole_second(bounds(hs, he, *hsc, *hec), bounds(ls, le, *lsc, *lec)),
+        (FixingSpan::Point { .. }, FixingSpan::Point { .. })
+        | (FixingSpan::Point { .. }, FixingSpan::Running { maximum: true, .. })
+        | (FixingSpan::Running { maximum: false, .. }, FixingSpan::Point { .. })
+        | (
+            FixingSpan::Running { maximum: false, .. },
+            FixingSpan::Running { maximum: true, .. },
+        ) => false,
+    }
+}
+
+fn non_negative_wall_predicate() -> ValueExpr {
+    ValueExpr::IfLe {
+        a: Box::new(ValueExpr::Const { value: Q::zero() }),
+        b: Box::new(ValueExpr::Input { name: "x0".into() }),
+        when_le: Box::new(ValueExpr::Const { value: Q::one() }),
+        otherwise: Box::new(ValueExpr::Const { value: Q::zero() }),
+    }
+}
+
+fn ge_wall_predicate() -> ValueExpr {
+    ValueExpr::IfLe {
+        a: Box::new(ValueExpr::Input { name: "x1".into() }),
+        b: Box::new(ValueExpr::Input { name: "x0".into() }),
+        when_le: Box::new(ValueExpr::Const { value: Q::one() }),
+        otherwise: Box::new(ValueExpr::Const { value: Q::zero() }),
+    }
 }
 
 impl Listed {
@@ -1898,6 +2219,11 @@ pub struct SystemOne {
     /// The first listing read on each fixing.
     fixed_on: BTreeMap<Arc<str>, ClaimId>,
     fixing_of: BTreeMap<ClaimId, Arc<str>>,
+    /// Pre-rounding base statistic key and evaluation span for each indexed fixing key, enabling
+    /// O(1) cross-horizon `SemanticWall` (`x0 >= x1`) lookup across all venues.
+    fixing_spans: BTreeMap<Arc<str>, (Vec<u8>, FixingSpan)>,
+    /// Distinct fixing keys sharing one pre-rounding base statistic `(series, trailing_mean params)`.
+    fixing_by_base: BTreeMap<Vec<u8>, BTreeSet<Arc<str>>>,
     /// The authority each listing's fixing last carried when its edges were stated: a change
     /// (such as a borrowed-window family gaining a separating settlement and promoting from
     /// `Inferred` to `Compiled`) detaches the anchor so every peer listing on that fixing restates
@@ -2227,6 +2553,8 @@ impl SystemOne {
             verbatim: BTreeMap::new(),
             fixed_on: BTreeMap::new(),
             fixing_of: BTreeMap::new(),
+            fixing_spans: BTreeMap::new(),
+            fixing_by_base: BTreeMap::new(),
             fixing_basis: BTreeMap::new(),
             fixing_dirty: HashSet::new(),
             verbatim_of: BTreeMap::new(),
@@ -3983,13 +4311,29 @@ impl SystemOne {
             }),
             Err(_) => None,
         };
-        Ok(Binding { declared, fixing, combination, governing, documents, evidence })
+        let non_negative_domain = match &settlement {
+            Ok(law) => law.measurement().and_then(|award| {
+                matches!(award.domain, exact::certificate::UnderlyingDomain::NonNegative)
+                    .then(|| format!("{} {}", law.origin, law.term_id))
+            }),
+            Err(_) => None,
+        };
+        Ok(Binding {
+            declared,
+            fixing,
+            non_negative_domain,
+            combination,
+            governing,
+            documents,
+            evidence,
+        })
     }
 
     fn rebind(&mut self, claim: ClaimId, binding: Binding) -> Result<(), String> {
         let listed = self.listings.get_mut(&claim).ok_or("missing publication reader")?;
         let previous = std::mem::replace(&mut listed.binding, binding);
-        let changed = previous.declared != listed.binding.declared;
+        let changed = previous.declared != listed.binding.declared
+            || previous.non_negative_domain != listed.binding.non_negative_domain;
         // A source can change the named observation while leaving every
         // payout program intact. Publish that coordinate on its own.
         if previous.fixing != listed.binding.fixing {
@@ -4050,8 +4394,11 @@ impl SystemOne {
                     .ok_or("a listing read that the view does not hold")?;
                 let binding = self.bind(&listing, &read)?;
                 if self.listings.get(&claim).is_some_and(|old| {
-                    old.read == read && old.written == written && old.binding.documents == binding.documents
+                    old.read == read
+                        && old.written == written
+                        && old.binding.documents == binding.documents
                         && old.binding.combination.is_some() == binding.combination.is_some()
+                        && old.binding.non_negative_domain == binding.non_negative_domain
                 }) {
                     return self.rebind(claim, binding);
                 }
@@ -5158,6 +5505,14 @@ impl SystemOne {
         if let Some(key) = self.fixing_of.remove(&claim) {
             if self.fixed_on.get(&key) == Some(&claim) {
                 self.fixed_on.remove(&key);
+                if let Some((base_key, _)) = self.fixing_spans.remove(&key) {
+                    if let Some(peers) = self.fixing_by_base.get_mut(&base_key) {
+                        peers.remove(&key);
+                        if peers.is_empty() {
+                            self.fixing_by_base.remove(&base_key);
+                        }
+                    }
+                }
                 removed = true;
             }
         }
@@ -5250,15 +5605,31 @@ impl SystemOne {
         }
         let mut incident = BTreeSet::new();
         for (claim, clause) in moved {
+            let old_base = self
+                .fixing_of
+                .get(&claim)
+                .and_then(|k| self.fixing_spans.get(k))
+                .map(|(b, _)| b.clone());
             if self.detach_anchor(claim) {
                 incident.insert(clause);
+            }
+            if let Some(base_key) = old_base {
+                for peer_key in self.fixing_by_base.get(&base_key).into_iter().flatten() {
+                    if let Some(&peer_anchor) = self.fixed_on.get(peer_key) {
+                        if let Some(l) = self.listings.get(&peer_anchor) {
+                            incident.insert(l.read.clause()?);
+                        }
+                    }
+                }
             }
         }
         self.graph.connected(&mut incident);
         settled.extend(incident);
         let clauses = &settled;
         // Every clause's edges, then one delta: the graph walks each component they touch once.
-        let mut deltas = Vec::with_capacity(clauses.len());
+        let mut deltas: Vec<(ClauseId, Vec<HyperEdge>)> = Vec::with_capacity(clauses.len());
+        let mut delta_pos: HashMap<ClauseId, usize> = HashMap::with_capacity(clauses.len());
+        let mut peer_restates: BTreeSet<ClauseId> = BTreeSet::new();
         for clause in clauses {
             let mut members: Vec<ClaimId> = self
                 .by_clause
@@ -5279,9 +5650,47 @@ impl SystemOne {
                     &mut seen_written,
                     &mut fixing_cache,
                     checked.remove(&claim),
+                    &mut peer_restates,
                 )?;
             }
+            delta_pos.insert(clause.clone(), deltas.len());
             deltas.push((clause.clone(), edges));
+        }
+        // Any existing dominating fixing anchor whose newly-registered subordinate peer arrived
+        // in this pass restates once now so cross-horizon `SemanticWall`s are identical regardless
+        // of same-batch or cross-batch arrival order (`ACCEPTANCE.md` D1).
+        if !peer_restates.is_empty() {
+            let mut ignored = BTreeSet::new();
+            for clause in peer_restates {
+                let mut members: Vec<ClaimId> = self
+                    .by_clause
+                    .get(&clause)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                if members.len() > 1 {
+                    members.sort_by(|&a, &b| self.claims.key(a).cmp(self.claims.key(b)));
+                }
+                let mut edges: Vec<HyperEdge> = Vec::new();
+                let mut seen_written: HashSet<CoordSpan> = HashSet::new();
+                for claim in members {
+                    self.edges_of(
+                        claim,
+                        &mut edges,
+                        &mut seen_written,
+                        &mut fixing_cache,
+                        None,
+                        &mut ignored,
+                    )?;
+                }
+                if let Some(&pos) = delta_pos.get(&clause) {
+                    deltas[pos].1 = edges;
+                } else {
+                    delta_pos.insert(clause.clone(), deltas.len());
+                    deltas.push((clause, edges));
+                }
+            }
         }
         self.graph.apply_clause_deltas(deltas)?;
         // A confirmation changes the weight of a construction even when it
@@ -5312,6 +5721,7 @@ impl SystemOne {
         seen_written: &mut HashSet<CoordSpan>,
         fixing_cache: &mut FixingCache,
         checked: Option<Verbatim>,
+        peer_restates: &mut BTreeSet<ClauseId>,
     ) -> Result<(), String> {
         self.reading_kind.remove(&claim);
         self.without_candidates.remove(&claim);
@@ -5506,6 +5916,19 @@ impl SystemOne {
             });
         }
         let observation = coords.first().ok_or("a listing with no observation")?.clone();
+        if let Some(source) = &listed.binding.non_negative_domain {
+            edges.push(HyperEdge {
+                id: id("domain non_negative"),
+                stratum: Stratum::DefinitionalEquality,
+                kind: HyperEdgeKind::SemanticWall {
+                    coords: vec![observation.clone()],
+                    predicate: non_negative_wall_predicate(),
+                    authority: WallAuthority::VenueEnforced {
+                        source: source.clone(),
+                    },
+                },
+            });
+        }
         // By its texts: the first listing read with the same verbatim observation.
         // Every text/template/observing edit goes through rekeyed. A
         // determination or a program change alone leaves these bytes intact.
@@ -5572,7 +5995,146 @@ impl SystemOne {
         if let Some((fixing, basis)) = claim_fixing {
             self.fixing_of.insert(claim, Arc::clone(&fixing));
             self.fixing_basis.insert(claim, Arc::clone(&basis));
+            let newly_anchored = !self.fixed_on.contains_key(&fixing);
             let anchor = *self.fixed_on.entry(Arc::clone(&fixing)).or_insert(claim);
+            if anchor == claim {
+                if newly_anchored && !self.fixing_spans.contains_key(&fixing) {
+                    if let Some(read) = self.observation_term_id(claim) {
+                        if let Some((base_key, span)) = extract_fixing_order_spec(&read.fixing) {
+                            let dominating_anchors: Vec<ClaimId> = self
+                                .fixing_by_base
+                                .get(&base_key)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|peer_key| {
+                                    let (_, peer_span) = self.fixing_spans.get(peer_key)?;
+                                    if !fixing_span_dominates(peer_span, &span) {
+                                        return None;
+                                    }
+                                    let &peer_anchor = self.fixed_on.get(peer_key)?;
+                                    (peer_anchor != claim
+                                        && !(self.evict_ended && self.ended.contains(&peer_anchor)))
+                                        .then_some(peer_anchor)
+                                })
+                                .collect();
+                            for peer_anchor in dominating_anchors {
+                                if let Some(l) = self.listings.get(&peer_anchor) {
+                                    peer_restates.insert(l.read.clause()?);
+                                }
+                            }
+                            self.fixing_by_base
+                                .entry(base_key.clone())
+                                .or_default()
+                                .insert(Arc::clone(&fixing));
+                            self.fixing_spans.insert(Arc::clone(&fixing), (base_key, span));
+                        }
+                    }
+                }
+                // Canonical fixing anchor: emit O(1) cross-horizon ordering `SemanticWall`s
+                // (`x0 >= x1`) against every dominated fixing sharing the identical pre-rounding
+                // base statistic (`series`, `seconds`, `interval`, `trim`).
+                let my_order = self.fixing_spans.get(&fixing).cloned();
+                if let Some((base_key, my_span)) = my_order {
+                    let peers: Vec<(Arc<str>, ClaimId)> = self
+                        .fixing_by_base
+                        .get(&base_key)
+                        .into_iter()
+                        .flatten()
+                        .filter(|other_key| *other_key != &fixing)
+                        .filter_map(|other_key| {
+                            let (_, other_span) = self.fixing_spans.get(other_key)?;
+                            if !fixing_span_dominates(&my_span, other_span) {
+                                return None;
+                            }
+                            let &other_anchor = self.fixed_on.get(other_key)?;
+                            if other_anchor == claim
+                                || (self.evict_ended && self.ended.contains(&other_anchor))
+                            {
+                                return None;
+                            }
+                            Some((Arc::clone(other_key), other_anchor))
+                        })
+                        .collect();
+                    for (other_fixing, other_anchor) in peers {
+                        let other_basis = match fixing_cache.get(&other_anchor) {
+                            Some(cached) => cached.as_ref().map(|(_, b)| Arc::clone(b)),
+                            None => match self.fixing_basis.get(&other_anchor) {
+                                Some(b) => Some(Arc::clone(b)),
+                                None => {
+                                    let computed = self.fixing_anchor(other_anchor);
+                                    let b = computed.as_ref().map(|(_, b)| Arc::clone(b));
+                                    fixing_cache.insert(other_anchor, computed);
+                                    b
+                                }
+                            },
+                        };
+                        if let (Some(other_listed), Some(other_basis)) =
+                            (self.listings.get(&other_anchor), other_basis)
+                        {
+                            let other_obs = other_listed
+                                .read
+                                .coords(&other_listed.written)?
+                                .first()
+                                .ok_or("a dominated fixing anchor with no observation")?
+                                .clone();
+                            let listed = self.listings.get(&claim).ok_or("a listing just read")?;
+                            let wall_auth = if basis.certified() && other_basis.certified() {
+                                Some((
+                                    Stratum::DefinitionalEquality,
+                                    WallAuthority::Compiled {
+                                        compiler: format!("{} fixing order", self.version),
+                                        evidence: vec![
+                                            fixing.as_ref().to_owned(),
+                                            other_fixing.as_ref().to_owned(),
+                                            basis_source(&basis),
+                                            basis_source(&other_basis),
+                                        ],
+                                    },
+                                ))
+                            } else {
+                                let pairs = [basis.as_ref(), other_basis.as_ref()]
+                                    .iter()
+                                    .filter_map(|b| match b {
+                                        WallAuthority::Inferred { pairs, .. } => Some(*pairs),
+                                        WallAuthority::VenueEnforced { .. }
+                                        | WallAuthority::Compiled { .. } => None,
+                                    })
+                                    .min();
+                                pairs.filter(|n| *n > 0).map(|pairs| {
+                                    (
+                                        Stratum::NormativeConsequence,
+                                        WallAuthority::Inferred {
+                                            reader_version: self.version.clone(),
+                                            kind: format!(
+                                                "fixing order among observations of {}",
+                                                listed.read.pool
+                                            ),
+                                            pairs,
+                                            disagreements: 0,
+                                        },
+                                    )
+                                })
+                            };
+                            if let (true, Some((stratum, authority))) =
+                                (observation != other_obs, wall_auth)
+                            {
+                                edges.push(HyperEdge {
+                                    id: format!(
+                                        "fixing order {} >= {} of {} {}",
+                                        fixing, other_fixing, claim_key.registry, claim_key.code
+                                    ),
+                                    stratum,
+                                    kind: HyperEdgeKind::SemanticWall {
+                                        coords: vec![observation.clone(), other_obs],
+                                        predicate: ge_wall_predicate(),
+                                        authority,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             if anchor != claim {
                 let anchored = match fixing_cache.get(&anchor) {
                     Some(cached) => cached.as_ref().map(|(_, b)| Arc::clone(b)),
@@ -6085,7 +6647,7 @@ mod tests {
         sibling["event_ticker"] = event.clone().into();
         let code = sibling["ticker"].as_str().unwrap().to_owned();
         apply(&codec::declared_frame("kalshi", "rest/markets", "", 1, &serde_json::to_vec(&reply).unwrap()).unwrap())?;
-        let anchor_id = *one.anchors.iter().find(|((_, parent), _)| parent.1 == event).ok_or("event observation")?.1;
+        let anchor_id = *one.anchors.iter().find(|((_, parent, _), _)| parent.1 == event).ok_or("event observation")?.1;
         assert_eq!(one.claims.key(anchor_id).code, code);
         assert_eq!(one.census().combination_factors, 2);
         Ok(())
@@ -6266,7 +6828,7 @@ mod tests {
             let mut edges = Vec::new();
             let mut seen_written = HashSet::new();
             let mut fixing_cache = HashMap::new();
-            one.edges_of(key, &mut edges, &mut seen_written, &mut fixing_cache, None)?;
+            one.edges_of(key, &mut edges, &mut seen_written, &mut fixing_cache, None, &mut BTreeSet::new())?;
             for edge in edges {
                 if let HyperEdgeKind::NormativeReading { alternatives, .. } = edge.kind {
                     assert_eq!(alternatives.len(), 1);
@@ -6285,7 +6847,7 @@ mod tests {
             let mut edges = Vec::new();
             let mut seen_written = HashSet::new();
             let mut fixing_cache = HashMap::new();
-            one.edges_of(key, &mut edges, &mut seen_written, &mut fixing_cache, None)?;
+            one.edges_of(key, &mut edges, &mut seen_written, &mut fixing_cache, None, &mut BTreeSet::new())?;
             assert!(edges.iter().all(|edge| !matches!(edge.kind, HyperEdgeKind::NormativeReading { .. })));
         }
         assert!(readings[0][0].program == numeric && predictions[0][0] == numeric);

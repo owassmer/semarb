@@ -4214,12 +4214,15 @@ fn multi_metric_series_disagreement_refutes_only_its_scoped_parent_kind() -> Res
 
     let before_order = run(true)?;
     let after_order = run(false)?;
+    // Exactly 2 kinds are refuted: (1) KXHIGHNY's series-level parent across 20 distinct days,
+    // and (2) KXMULTI's event-level parent whose siblings stated "10" vs "99". KXHIGHNY's
+    // event-level parent stays unrefuted (disagreements = 0).
     assert_eq!(
         before_order.census().refuted_kinds,
-        1,
-        "only KXMULTI's scoped event kind may be refuted"
+        2,
+        "only KXMULTI's scoped event kind and multi-day series kind may be refuted"
     );
-    assert_eq!(after_order.census().refuted_kinds, 1);
+    assert_eq!(after_order.census().refuted_kinds, 2);
 
     let lowered_before = before_order.lowered()?;
     let lowered_after = after_order.lowered()?;
@@ -4256,6 +4259,158 @@ fn multi_metric_series_disagreement_refutes_only_its_scoped_parent_kind() -> Res
     assert_eq!(
         kxmulti_parent_factors, 0,
         "refuted KXMULTI scoped kind must emit zero parent-unified credal factors"
+    );
+    Ok(())
+}
+
+#[test]
+fn production_semantic_walls_emit_non_negative_and_fixing_order_walls() -> Result<(), String> {
+    let settled: Value = serde_json::from_str(PMUS_1600Z).map_err(|e| e.to_string())?;
+    let settled = settled["markets"].as_array().ok_or("markets")?.clone();
+    let open = pmus_open_next_day(&settled)?;
+    let template = open
+        .iter()
+        .find(|m| m["slug"] == json!("cpc-btc-above-hr-2026-12-17-1600z-42800"))
+        .ok_or("template 42800")?
+        .clone();
+
+    let make_touch = |slug: &str, dir: &str, start: &str, end: &str, strike: &str| {
+        let mut m = template.clone();
+        m["slug"] = json!(slug);
+        m["question"] = json!(format!("BTC {dir} {strike} over {start}..{end}"));
+        m["description"] = json!(format!(
+            "Rolling 60-second 20% trimmed mean of BRTI over {start} to {end} vs {strike}."
+        ));
+        if let Some(sides) = m["marketSides"].as_array_mut() {
+            for s in sides {
+                s["identifier"] = json!(slug);
+            }
+        }
+        m["assetPriceTerms"]["marketType"] = json!("ASSET_PRICE_MARKET_TYPE_ONE_TOUCH");
+        m["assetPriceTerms"]["direction"] = json!(dir);
+        m["assetPriceTerms"]["windowStart"] = json!(start);
+        m["assetPriceTerms"]["windowEnd"] = json!(end);
+        m["assetPriceTerms"]["strike"]["value"] = json!(strike);
+        m
+    };
+
+    let touch_hi_yr = make_touch(
+        "cpc-btc-reach-yr-2026-45000",
+        "ASSET_PRICE_DIRECTION_UP",
+        "2026-12-01T00:00:00Z",
+        "2027-01-01T00:00:00Z",
+        "45000",
+    );
+    let touch_hi_dec = make_touch(
+        "cpc-btc-reach-dec-2026-45000",
+        "ASSET_PRICE_DIRECTION_UP",
+        "2026-12-10T00:00:00Z",
+        "2026-12-20T00:00:00Z",
+        "45000",
+    );
+    let touch_lo_dec = make_touch(
+        "cpc-btc-dip-dec-2026-45000",
+        "ASSET_PRICE_DIRECTION_DOWN",
+        "2026-12-10T00:00:00Z",
+        "2026-12-20T00:00:00Z",
+        "45000",
+    );
+
+    let run = |reverse: bool| -> Result<LoweredJointRelation, String> {
+        let mut list = vec![
+            template.clone(),
+            touch_hi_yr.clone(),
+            touch_hi_dec.clone(),
+            touch_lo_dec.clone(),
+        ];
+        if reverse {
+            list.reverse();
+        }
+        let reply = serde_json::to_vec(&json!({"markets": list})).map_err(|e| e.to_string())?;
+        let opened = SystemOne::new("system-one test")?;
+        let one = fresh_tape_and(opened, |view, one| {
+            for (url, body) in PMUS_PRODUCT_TERMS {
+                frame(view, one, "issuer", "http/governing", &governing_record(url, body));
+            }
+            frame(view, one, "polymarket-us", "rest/markets", &reply);
+            Ok(())
+        })?;
+        one.lowered()
+    };
+
+    let fwd = run(false)?;
+    let rev = run(true)?;
+    same_relation(&fwd, &rev)?;
+
+    // 1. Cross-horizon fixing-order binary SemanticWalls emit in production (`walls > 0`) and
+    //    lower into certified Γ factors:
+    //    `touch_hi_yr >= touch_hi_dec`, `touch_hi_dec >= touch_lo_dec`, `touch_hi_yr >= touch_lo_dec`.
+    let binary_walls: Vec<_> = fwd.walls.iter().filter(|w| w.coords.len() == 2).collect();
+    assert_eq!(
+        binary_walls.len(),
+        3,
+        "expected exactly 3 certified cross-horizon ordering walls (yr>=dec, dec_max>=dec_min, yr_max>=dec_min), got {}",
+        binary_walls.len()
+    );
+    assert!(
+        binary_walls
+            .iter()
+            .all(|w| matches!(w.authority, WallAuthority::Compiled { .. })),
+        "cross-horizon ordering walls on certified fixings must carry Compiled authority"
+    );
+
+    let ck = |code: &str| ClaimKey {
+        registry: "polymarket-us market".into(),
+        code: code.into(),
+    };
+    let yr_k = ck("cpc-btc-reach-yr-2026-45000");
+    let dec_k = ck("cpc-btc-reach-dec-2026-45000");
+    let dip_k = ck("cpc-btc-dip-dec-2026-45000");
+    let hr_k = ck("cpc-btc-above-hr-2026-12-17-1600z-42800");
+    let cash = |v: u64| NormativeOutcome::Cash(Q::from_u64(v));
+
+    let yr_dec_factor = fwd
+        .factors
+        .iter()
+        .find(|f| f.claims.contains(&yr_k) && f.claims.contains(&dec_k))
+        .ok_or("missing certified Γ factor coupling nested running_max touch_hi_yr >= touch_hi_dec")?;
+    assert!(yr_dec_factor.authorities.iter().all(WallAuthority::certified));
+    let Allowed::Rows(rows) = &yr_dec_factor.allowed else {
+        return Err("expected Rows".into());
+    };
+    let i_yr = yr_dec_factor.claims.iter().position(|c| c == &yr_k).ok_or("yr")?;
+    let i_dec = yr_dec_factor.claims.iter().position(|c| c == &dec_k).ok_or("dec")?;
+    assert!(
+        rows.iter().all(|r| !(r[i_yr] == cash(0) && r[i_dec] == cash(1))),
+        "nested running_max must forbid (yr_reach=0, dec_reach=1)"
+    );
+    assert!(
+        rows.iter().any(|r| r[i_yr] == cash(1) && r[i_dec] == cash(0)),
+        "yr_reach=1 with dec_reach=0 must stay admissible"
+    );
+
+    // 3. Overlapping running_max >= running_min: if max < 45000 (reach=0) then min <= max < 45000
+    //    so dip (min <= 45000) MUST pay 1! Hence (dec_reach=0, dec_dip=0) is strictly forbidden!
+    let max_min_factor = fwd
+        .factors
+        .iter()
+        .find(|f| f.claims.contains(&dec_k) && f.claims.contains(&dip_k))
+        .ok_or("missing certified Γ factor coupling overlapping running_max >= running_min")?;
+    let Allowed::Rows(mm_rows) = &max_min_factor.allowed else {
+        return Err("expected Rows".into());
+    };
+    let j_max = max_min_factor.claims.iter().position(|c| c == &dec_k).ok_or("max")?;
+    let j_min = max_min_factor.claims.iter().position(|c| c == &dip_k).ok_or("min")?;
+    assert!(
+        mm_rows.iter().all(|r| !(r[j_max] == cash(0) && r[j_min] == cash(0))),
+        "overlapping max >= min at equal strike must forbid (reach=0, dip=0)"
+    );
+
+    // 4. Adversarial control: `touch_hi_yr` uses 20% trimmed mean whereas `above-hr` uses simple
+    //    untrimmed mean — different base statistics MUST NOT be joined by a bogus ordering wall!
+    assert!(
+        !fwd.factors.iter().any(|f| f.claims.contains(&yr_k) && f.claims.contains(&hr_k)),
+        "20%-trimmed running_max must NEVER emit an unsound ordering wall against untrimmed simple mean"
     );
     Ok(())
 }
