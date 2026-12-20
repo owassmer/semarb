@@ -1286,8 +1286,55 @@ pub type GroupRow = Vec<Vec<NormativeOutcome>>;
 /// One group's programs, each bound for each of its members, with the cells of what it reads.
 type GroupBound<'a> = Vec<Vec<(Bound<'a>, cells::Cells)>>;
 
+fn wall_input_index(key: &str) -> Option<usize> {
+    let bytes = key.as_bytes();
+    let (first, tail) = bytes.split_first()?;
+    if *first != b'x' || tail.is_empty() {
+        return None;
+    }
+    // classified(wire_fact): base-10 positional radix for coordinate index `x{i}`
+    const RADIX: usize = 10;
+    let mut idx: usize = 0;
+    for &b in tail {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        idx = idx.checked_mul(RADIX)?.checked_add(usize::from(b - b'0'))?;
+    }
+    Some(idx)
+}
+
+struct WallInputs<'a>(&'a [&'a Q]);
+
+impl exact::amount::Inputs<String> for WallInputs<'_> {
+    fn value(&self, key: &String) -> Q {
+        if let Some(idx) = wall_input_index(key) {
+            if let Some(q) = self.0.get(idx) {
+                return (*q).clone();
+            }
+        }
+        Q::zero()
+    }
+}
+
+/// Evaluate a [`LoweredWall`] coordinate predicate (`x0`, `x1`, ...) in exact rational arithmetic.
+/// A wall admits the point iff its predicate evaluates strictly positive (`> 0`).
+pub fn eval_wall_predicate(predicate: &ValueExpr, values: &[&Q]) -> bool {
+    let env = WallInputs(values);
+    predicate.eval(&env).is_positive()
+}
+
+fn wall_unary_knots(predicates: &[ValueExpr]) -> Vec<Q> {
+    let mut knots = Vec::new();
+    for pred in predicates {
+        let pieces = cells::Cells::of(&[pred], "x0");
+        knots.extend(pieces.knots().iter().cloned());
+    }
+    knots
+}
+
 pub fn joint_rows(groups: &[Group<'_>]) -> Result<Result<Vec<GroupRow>, Unlowered>, String> {
-    joint_rows_on(groups, None)
+    joint_rows_on(groups, None, &[])
 }
 
 /// Per-member rounding on a class sharing one certified pre-rounding underlying statistic:
@@ -1379,6 +1426,7 @@ fn raw_worlds_for(raw_knots: &[Q], all_flat: bool) -> Vec<Q> {
 fn joint_rows_on(
     groups: &[Group<'_>],
     roundings: Option<&[Vec<MemberRounding>]>,
+    unary_walls: &[ValueExpr],
 ) -> Result<Result<Vec<GroupRow>, Unlowered>, String> {
     let stated = port_name(Port::Stated);
     let mut statements = Vec::new();
@@ -1626,9 +1674,12 @@ fn joint_rows_on(
             }
         };
 
+        let extra_wall_knots = wall_unary_knots(unary_walls);
+        let wall_allows = |x: &Q| unary_walls.iter().all(|w| eval_wall_predicate(w, &[x]));
+
         match roundings {
             None => {
-                let mut all_knots: Vec<Q> = Vec::new();
+                let mut all_knots: Vec<Q> = extra_wall_knots;
                 for programs in &deduped {
                     for members in programs {
                         for func in members {
@@ -1644,11 +1695,14 @@ fn joint_rows_on(
                     .map(|ps| ps.iter().map(|ms| vec![0usize; ms.len()]).collect())
                     .collect();
                 for x in &sweep_worlds {
+                    if !wall_allows(x) {
+                        continue;
+                    }
                     push_step_world(&mut |g, p, m, func| func.eval_monotone(x, &mut cursors[g][p][m]));
                 }
             }
             Some(per_group) => {
-                let mut raw_knots = Vec::new();
+                let mut raw_knots = extra_wall_knots;
                 for (g, programs) in deduped.iter().enumerate() {
                     for members in programs {
                         for (m, func) in members.iter().enumerate() {
@@ -1672,6 +1726,9 @@ fn joint_rows_on(
                 raw_knots.dedup();
                 let raw_worlds = raw_worlds_for(&raw_knots, true);
                 for x in &raw_worlds {
+                    if !wall_allows(x) {
+                        continue;
+                    }
                     let mut ties: Vec<(&str, u32)> = Vec::new();
                     let applied: Vec<Vec<RoundedChoice>> = per_group
                         .iter()
@@ -1829,15 +1886,43 @@ fn joint_rows_on(
         Ok(None)
     };
 
+    let extra_wall_knots = wall_unary_knots(unary_walls);
+    let wall_allows = |x: &Q| unary_walls.iter().all(|w| eval_wall_predicate(w, &[x]));
+
     match roundings {
         None => {
             let worlds = match cells::worlds(&statements, &stated, &Bindings::new()) {
                 Ok(w) => w,
                 Err(why) => return Ok(Err(Unlowered::NotPiecewise(why))),
             };
-            for (x, _) in &worlds {
-                if let Some(why) = eval_world(WorldValues::Shared(x))? {
-                    return Ok(Err(why));
+            if unary_walls.is_empty() {
+                for (x, _) in &worlds {
+                    if let Some(why) = eval_world(WorldValues::Shared(x))? {
+                        return Ok(Err(why));
+                    }
+                }
+            } else {
+                let mut merged_knots: Vec<Q> = extra_wall_knots;
+                for programs in &bound {
+                    for members in programs {
+                        for (_, pieces) in members {
+                            merged_knots.extend(pieces.knots().iter().cloned());
+                        }
+                    }
+                }
+                merged_knots.sort_by(order_q);
+                merged_knots.dedup();
+                let mut all_points: Vec<Q> = worlds.into_iter().map(|(x, _)| x).collect();
+                all_points.extend(raw_worlds_for(&merged_knots, false));
+                all_points.sort_by(order_q);
+                all_points.dedup();
+                for x in &all_points {
+                    if !wall_allows(x) {
+                        continue;
+                    }
+                    if let Some(why) = eval_world(WorldValues::Shared(x))? {
+                        return Ok(Err(why));
+                    }
                 }
             }
         }
@@ -1845,7 +1930,7 @@ fn joint_rows_on(
             // Pull every member's knots back through its own rounding rule onto the shared raw
             // underlying axis, then evaluate each raw knot and interval under every admissible
             // tie assignment of any unspecified-tie (`Nearest`) venue.
-            let mut raw_knots = Vec::new();
+            let mut raw_knots = extra_wall_knots;
             let mut all_flat = true;
             for (g, programs) in bound.iter().enumerate() {
                 for members in programs {
@@ -1873,6 +1958,9 @@ fn joint_rows_on(
             raw_knots.dedup();
             let raw_worlds = raw_worlds_for(&raw_knots, all_flat);
             for x in &raw_worlds {
+                if !wall_allows(x) {
+                    continue;
+                }
                 let mut ties: Vec<(&str, u32)> = Vec::new();
                 let applied: Vec<Vec<RoundedChoice>> = per_group
                     .iter()
@@ -1988,6 +2076,8 @@ struct CertifiedRows {
     inputs: Vec<RowInput>,
     /// Each member's rounding rule on the shared certified pre-rounding statistic, if any.
     roundings: Option<SharedRoundings>,
+    /// Unary `SemanticWall` predicates applied to this coordinate class when lowering `result`.
+    unary_walls: Vec<ValueExpr>,
     result: Result<Allowed, Unlowered>,
 }
 
@@ -2833,6 +2923,7 @@ impl CredalEGraph {
                 clauses.insert(clause.clone());
             }
         }
+        self.connected(&mut clauses);
         clauses
     }
 
@@ -3183,13 +3274,43 @@ impl CredalEGraph {
             }
             authorities
         };
+        // Collect unary `SemanticWall` predicates per coordinate class (`Γ` vs `K` kept strictly apart).
+        let mut certified_unary: BTreeMap<CoordSpan, (Vec<ValueExpr>, Vec<WallAuthority>)> =
+            BTreeMap::new();
+        for wall in &out.walls {
+            if wall.coords.len() == 1 {
+                let entry = certified_unary.entry(wall.coords[0].clone()).or_default();
+                if !entry.0.contains(&wall.predicate) {
+                    entry.0.push(wall.predicate.clone());
+                }
+                if !entry.1.contains(&wall.authority) {
+                    entry.1.push(wall.authority.clone());
+                }
+            }
+        }
+        let mut credal_unary: BTreeMap<CoordSpan, (Vec<ValueExpr>, Vec<WallAuthority>)> =
+            BTreeMap::new();
+        for wall in &out.credal_walls {
+            if wall.coords.len() == 1 {
+                let entry = credal_unary.entry(wall.coords[0].clone()).or_default();
+                if !entry.0.contains(&wall.predicate) {
+                    entry.0.push(wall.predicate.clone());
+                }
+                if !entry.1.contains(&wall.authority) {
+                    entry.1.push(wall.authority.clone());
+                }
+            }
+        }
         // Outer domains and bindings are one-off queries, never published.
         let keep = domain.is_empty() && fixed.is_empty();
         let mut kept: BTreeMap<ClauseId, FactorRows> = BTreeMap::new();
         let mut work = self.factor_work.get();
-        let mut rows_of = |claims: &[LoweredClaim], members: &[usize]| -> Result<Result<Allowed, Unlowered>, String> {
+        let mut rows_of = |claims: &[LoweredClaim],
+                           members: &[usize],
+                           unary_walls: &[ValueExpr]|
+         -> Result<Result<Allowed, Unlowered>, String> {
             if !keep {
-                return factor_over(claims, members);
+                return factor_over_with_walls(claims, members, unary_walls);
             }
             work.visited += 1;
             let mut key = RowsKey::with_capacity(members.len());
@@ -3204,10 +3325,13 @@ impl CredalEGraph {
             });
             let roundings = shared_roundings(claims, members);
             if let Some(found) = &cached {
-                if found.roundings == roundings && found.inputs.iter().zip(members).all(|(input, &i)| {
-                    let c = &claims[i];
-                    input.matches(c, self.revisions[&c.clause])
-                }) {
+                if found.roundings == roundings
+                    && found.unary_walls == unary_walls
+                    && found.inputs.iter().zip(members).all(|(input, &i)| {
+                        let c = &claims[i];
+                        input.matches(c, self.revisions[&c.clause])
+                    })
+                {
                     work.reused += 1;
                     work.unchanged += 1;
                     rows.insert(key, found.clone());
@@ -3215,7 +3339,7 @@ impl CredalEGraph {
                 }
                 work.invalidated += 1;
             }
-            let result = factor_over(claims, members)?;
+            let result = factor_over_with_walls(claims, members, unary_walls)?;
             work.recomputed += 1;
             work.unchanged += usize::from(cached.is_some_and(|old| old.result == result));
             let inputs = members.iter().map(|&i| {
@@ -3226,7 +3350,15 @@ impl CredalEGraph {
                     construction: c.construction.clone(), programs: row_programs(c).to_vec(),
                 }
             }).collect();
-            rows.insert(key, std::sync::Arc::new(CertifiedRows { inputs, roundings, result: result.clone() }));
+            rows.insert(
+                key,
+                std::sync::Arc::new(CertifiedRows {
+                    inputs,
+                    roundings,
+                    unary_walls: unary_walls.to_vec(),
+                    result: result.clone(),
+                }),
+            );
             Ok(result)
         };
         let mut certified_factors = Vec::new();
@@ -3236,13 +3368,24 @@ impl CredalEGraph {
             if members.len() < 2 {
                 continue;
             }
-            let formed_by = match formed.get(root) {
+            let mut formed_by = match formed.get(root) {
                 Some(a) => a.clone(),
                 // Claims whose texts are one verbatim span read one observation by that text.
                 None => vec![WallAuthority::Compiled {
                     compiler: VERBATIM.into(),
                     evidence: vec![String::from(&root.layer)],
                 }],
+            };
+            let cert_preds: &[ValueExpr] = match certified_unary.get(root) {
+                Some((preds, auths)) => {
+                    for a in auths {
+                        if !formed_by.contains(a) {
+                            formed_by.push(a.clone());
+                        }
+                    }
+                    preds.as_slice()
+                }
+                None => &[],
             };
             // The members whose own programs are certified: on a class certified unifications
             // formed, they admit their rows in `Γ` whatever the others' programs rest on.
@@ -3255,14 +3398,16 @@ impl CredalEGraph {
                 && has_pair
                 && certain.len() < members.len();
             let authorities = bases(members, formed_by.clone());
-            match rows_of(&out.claims, members)? {
+            let mut base_allowed: Option<Allowed> = None;
+            match rows_of(&out.claims, members, cert_preds)? {
                 Ok(allowed) => {
+                    base_allowed = Some(allowed.clone());
                     let factor = JointFactor {
                         declared_by: None,
                         claims: members.iter().map(|&i| out.claims[i].claim.clone()).collect(),
                         observation: Some(root.clone()),
                         allowed,
-                        authorities,
+                        authorities: authorities.clone(),
                     };
                     if factor.authorities.iter().all(WallAuthority::certified) {
                         certified_factors.push(factor);
@@ -3273,20 +3418,203 @@ impl CredalEGraph {
                 Err(why) => out.unlowered.push((root.clone(), why)),
             }
             if sub {
-                match rows_of(&out.claims, &certain)? {
+                match rows_of(&out.claims, &certain, cert_preds)? {
                     Ok(allowed) => certified_factors.push(JointFactor {
                         declared_by: None,
                         claims: certain.iter().map(|&i| out.claims[i].claim.clone()).collect(),
                         observation: Some(root.clone()),
                         allowed,
-                        authorities: bases(&certain, formed_by),
+                        authorities: bases(&certain, formed_by.clone()),
                     }),
                     Err(why) => out.unlowered.push((root.clone(), why)),
+                }
+            }
+            // Inferred unary walls NEVER shrink `Γ`: when they strictly narrow the admissible
+            // rows on `root`, emit the narrowed restriction into `K` with calibrated authorities.
+            if let Some((inferred_preds, inferred_auths)) = credal_unary.get(root) {
+                let mut combined_preds = cert_preds.to_vec();
+                for p in inferred_preds {
+                    if !combined_preds.contains(p) {
+                        combined_preds.push(p.clone());
+                    }
+                }
+                if let Ok(allowed) = factor_over_with_walls(&out.claims, members, &combined_preds)? {
+                    let nonempty = match &allowed {
+                        Allowed::Rows(r) => !r.is_empty(),
+                        Allowed::Function { .. } => true,
+                    };
+                    let narrows = match &base_allowed {
+                        Some(base) => base != &allowed,
+                        None => true,
+                    };
+                    if nonempty && narrows {
+                        let mut wall_auths = authorities;
+                        for a in inferred_auths {
+                            if !wall_auths.contains(a) {
+                                wall_auths.push(a.clone());
+                            }
+                        }
+                        credal_factors.push(JointFactor {
+                            declared_by: None,
+                            claims: members.iter().map(|&i| out.claims[i].claim.clone()).collect(),
+                            observation: Some(root.clone()),
+                            allowed,
+                            authorities: wall_auths,
+                        });
+                    }
                 }
             }
         }
         out.factors.extend(certified_factors);
         out.credal_factors.extend(credal_factors);
+        // Binary coordinate-relation `SemanticWall`s (e.g. running extremum `x0 >= x1` across
+        // distinct observation classes): certified walls enter `Γ` (with `K` fallback for mixed
+        // inferred-basis claims), while inferred walls enter `K` only and never shrink `Γ`.
+        // classified(wire_fact): binary wall connects exactly 2 coordinate classes
+        const BINARY_ARITY: usize = 2;
+        type BinaryWallEntry = (CoordSpan, CoordSpan, ValueExpr, bool, Vec<WallAuthority>);
+        let mut binary_walls: Vec<BinaryWallEntry> = Vec::new();
+        for (wall_certified, list) in [(true, &out.walls), (false, &out.credal_walls)] {
+            for wall in list {
+                if wall.coords.len() != BINARY_ARITY || wall.coords[0] == wall.coords[1] {
+                    continue;
+                }
+                let c0 = &wall.coords[0];
+                let c1 = &wall.coords[1];
+                if let Some(existing) = binary_walls.iter_mut().find(|(a, b, p, cert, _)| {
+                    a == c0 && b == c1 && p == &wall.predicate && *cert == wall_certified
+                }) {
+                    if !existing.4.contains(&wall.authority) {
+                        existing.4.push(wall.authority.clone());
+                    }
+                } else {
+                    binary_walls.push((
+                        c0.clone(),
+                        c1.clone(),
+                        wall.predicate.clone(),
+                        wall_certified,
+                        vec![wall.authority.clone()],
+                    ));
+                }
+            }
+        }
+        for (c0, c1, predicate, wall_certified, wall_auths) in binary_walls {
+            let (Some(left_members), Some(right_members)) = (on.get(&c0), on.get(&c1)) else {
+                continue;
+            };
+            if left_members.is_empty() || right_members.is_empty() {
+                continue;
+            }
+            let (left_unary, left_uauth): (&[ValueExpr], &[WallAuthority]) =
+                match certified_unary.get(&c0) {
+                    Some((p, a)) => (p.as_slice(), a.as_slice()),
+                    None => (&[], &[]),
+                };
+            let (right_unary, right_uauth): (&[ValueExpr], &[WallAuthority]) =
+                match certified_unary.get(&c1) {
+                    Some((p, a)) => (p.as_slice(), a.as_slice()),
+                    None => (&[], &[]),
+                };
+            let mut base_auths = wall_auths;
+            for src in [
+                formed.get(&c0).map(Vec::as_slice),
+                formed.get(&c1).map(Vec::as_slice),
+                Some(left_uauth),
+                Some(right_uauth),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for a in src {
+                    if !base_auths.contains(a) {
+                        base_auths.push(a.clone());
+                    }
+                }
+            }
+            let combined: Vec<usize> = left_members
+                .iter()
+                .chain(right_members.iter())
+                .copied()
+                .collect();
+            let full_authorities = bases(&combined, base_auths.clone());
+            match binary_wall_rows(
+                &out.claims,
+                left_members,
+                right_members,
+                &predicate,
+                left_unary,
+                right_unary,
+            )? {
+                Ok(allowed) => {
+                    let nonempty = match &allowed {
+                        Allowed::Rows(r) => !r.is_empty(),
+                        Allowed::Function { .. } => true,
+                    };
+                    if nonempty {
+                        let factor = JointFactor {
+                            declared_by: None,
+                            claims: combined
+                                .iter()
+                                .map(|&i| out.claims[i].claim.clone())
+                                .collect(),
+                            observation: None,
+                            allowed,
+                            authorities: full_authorities,
+                        };
+                        if wall_certified && factor.authorities.iter().all(WallAuthority::certified) {
+                            out.factors.push(factor);
+                        } else {
+                            out.credal_factors.push(factor);
+                        }
+                    }
+                }
+                Err(why) => out.unlowered.push((c0.clone(), why)),
+            }
+            if wall_certified && base_auths.iter().all(WallAuthority::certified) {
+                let cert_l: Vec<usize> = left_members
+                    .iter()
+                    .copied()
+                    .filter(|&i| out.claims[i].basis.as_ref().is_some_and(WallAuthority::certified))
+                    .collect();
+                let cert_r: Vec<usize> = right_members
+                    .iter()
+                    .copied()
+                    .filter(|&i| out.claims[i].basis.as_ref().is_some_and(WallAuthority::certified))
+                    .collect();
+                if !cert_l.is_empty()
+                    && !cert_r.is_empty()
+                    && (cert_l.len() < left_members.len() || cert_r.len() < right_members.len())
+                {
+                    let cert_combined: Vec<usize> =
+                        cert_l.iter().chain(cert_r.iter()).copied().collect();
+                    if let Ok(allowed) = binary_wall_rows(
+                        &out.claims,
+                        &cert_l,
+                        &cert_r,
+                        &predicate,
+                        left_unary,
+                        right_unary,
+                    )? {
+                        let nonempty = match &allowed {
+                            Allowed::Rows(r) => !r.is_empty(),
+                            Allowed::Function { .. } => true,
+                        };
+                        if nonempty {
+                            out.factors.push(JointFactor {
+                                declared_by: None,
+                                claims: cert_combined
+                                    .iter()
+                                    .map(|&i| out.claims[i].claim.clone())
+                                    .collect(),
+                                observation: None,
+                                allowed,
+                                authorities: bases(&cert_combined, base_auths),
+                            });
+                        }
+                    }
+                }
+            }
+        }
         // `K`: certified observations an inferred unification joins, read as one.
         let mut joined = CoordClasses::default();
         for (a, b, _) in &inferred {
@@ -3312,7 +3640,7 @@ impl CredalEGraph {
             }
             let joined_by = authorities_by_root.remove(&root).ok_or("a joined class without authority")?;
             let authorities = bases(&idx, joined_by);
-            match rows_of(&out.claims, &idx)? {
+            match rows_of(&out.claims, &idx, &[])? {
                 Ok(allowed) => out.credal_factors.push(JointFactor {
                     declared_by: None,
                     claims: idx.iter().map(|&i| out.claims[i].claim.clone()).collect(),
@@ -3346,14 +3674,12 @@ impl CredalEGraph {
 /// The compiler of a class no unification formed: claims whose texts are one verbatim span.
 const VERBATIM: &str = "one verbatim text";
 
-/// The rows the claims at `members` admit, or why they admit none as rows: a collapsed claim
-/// pays by its one program, and the claims of one construction by whichever one of its programs
-/// they all pay by.
-fn factor_over(
-    claims: &[LoweredClaim],
+#[allow(clippy::type_complexity)]
+fn build_factor_groups<'a>(
+    claims: &'a [LoweredClaim],
     members: &[usize],
-) -> Result<Result<Allowed, Unlowered>, String> {
-    let mut groups: Vec<Group<'_>> = Vec::new();
+) -> Result<(Vec<Group<'a>>, Vec<(usize, usize)>, Option<Vec<Vec<MemberRounding>>>), String> {
+    let mut groups: Vec<Group<'a>> = Vec::new();
     let mut by_construction: BTreeMap<&str, usize> = BTreeMap::new();
     let mut positions: Vec<(usize, usize)> = Vec::with_capacity(members.len());
     for &i in members {
@@ -3401,13 +3727,305 @@ fn factor_over(
         }
         grouped
     });
-    Ok(joint_rows_on(&groups, per_group.as_deref())?.map(|rows| {
+    Ok((groups, positions, per_group))
+}
+
+/// The rows the claims at `members` admit under optional unary `SemanticWall` predicates, or why
+/// they admit none as rows.
+fn factor_over_with_walls(
+    claims: &[LoweredClaim],
+    members: &[usize],
+    unary_walls: &[ValueExpr],
+) -> Result<Result<Allowed, Unlowered>, String> {
+    let (groups, positions, per_group) = build_factor_groups(claims, members)?;
+    Ok(joint_rows_on(&groups, per_group.as_deref(), unary_walls)?.map(|rows| {
         Allowed::Rows(
             rows.into_iter()
                 .map(|r| positions.iter().map(|&(g, m)| r[g][m].clone()).collect())
                 .collect(),
         )
     }))
+}
+
+struct PreparedSide<'a> {
+    positions: Vec<(usize, usize)>,
+    bound: Vec<GroupBound<'a>>,
+    roundings: Option<Vec<Vec<MemberRounding>>>,
+    knots: Vec<Q>,
+}
+
+fn prepare_side<'a>(
+    claims: &'a [LoweredClaim],
+    members: &[usize],
+    unary_walls: &[ValueExpr],
+) -> Result<Result<PreparedSide<'a>, Unlowered>, String> {
+    let (groups, positions, roundings) = build_factor_groups(claims, members)?;
+    let stated = port_name(Port::Stated);
+    let mut bound: Vec<GroupBound<'a>> = Vec::with_capacity(groups.len());
+    let mut knots = wall_unary_knots(unary_walls);
+    for (g_idx, g) in groups.iter().enumerate() {
+        let mut programs: GroupBound<'a> = Vec::with_capacity(g.programs.len());
+        for p in &g.programs {
+            let mut bound_members = Vec::with_capacity(g.members.len());
+            for (m_idx, m) in g.members.iter().enumerate() {
+                let table = ports(m.slots);
+                let written = written_slots(m.fixed, m.slots);
+                let mut own: Vec<ValueExpr> = Vec::new();
+                for f in &p.flows {
+                    let when = match over_observation(&f.when, &table, &written) {
+                        Ok(e) => e,
+                        Err(why) => return Ok(Err(why)),
+                    };
+                    let amount = match over_observation(&f.amount, &table, &written) {
+                        Ok(e) => e,
+                        Err(why) => return Ok(Err(why)),
+                    };
+                    own.push(when);
+                    own.push(amount);
+                }
+                for r in &p.requirements {
+                    match over_observation(&r.when, &table, &written) {
+                        Ok(e) => own.push(e),
+                        Err(why) => return Ok(Err(why)),
+                    }
+                }
+                let refs: Vec<&ValueExpr> = own.iter().collect();
+                let pieces = cells::Cells::of(&refs, &stated);
+                let round = roundings
+                    .as_ref()
+                    .and_then(|rg| rg[g_idx][m_idx].1);
+                for k in pieces.knots() {
+                    match round {
+                        Some(r) => {
+                            let (first, second) = r.pullback_knots(k);
+                            knots.push(first);
+                            if let Some(s) = second {
+                                knots.push(s);
+                            }
+                        }
+                        None => knots.push(k.clone()),
+                    }
+                }
+                bound_members.push((bind(p, m), pieces));
+            }
+            programs.push(bound_members);
+        }
+        bound.push(programs);
+    }
+    Ok(Ok(PreparedSide {
+        positions,
+        bound,
+        roundings,
+        knots,
+    }))
+}
+
+#[allow(clippy::type_complexity)]
+fn evaluate_side_on_axis(
+    side: &PreparedSide<'_>,
+    unary_walls: &[ValueExpr],
+    axis_worlds: &[Q],
+) -> Result<Result<(Vec<Vec<NormativeOutcome>>, Vec<(usize, Vec<usize>)>), Unlowered>, String> {
+    let mut unique_rows: Vec<Vec<NormativeOutcome>> = Vec::new();
+    let mut row_ids: BTreeMap<Vec<usize>, usize> = BTreeMap::new();
+    let mut by_world: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut outcomes: Vec<NormativeOutcome> = Vec::new();
+    let place = |outcomes: &mut Vec<NormativeOutcome>, o: NormativeOutcome| -> usize {
+        match outcomes.iter().position(|held| *held == o) {
+            Some(i) => i,
+            None => {
+                outcomes.push(o);
+                outcomes.len() - 1
+            }
+        }
+    };
+    let n_groups = side.bound.len();
+    for (wi, x) in axis_worlds.iter().enumerate() {
+        if !unary_walls.iter().all(|w| eval_wall_predicate(w, &[x])) {
+            continue;
+        }
+        let mut world_ids: Vec<usize> = Vec::new();
+        let mut eval_one = |values_for: &dyn Fn(usize, usize) -> Q| -> Result<Option<Unlowered>, String> {
+            let mut per_group_options: Vec<Vec<Vec<usize>>> = Vec::with_capacity(n_groups);
+            for (g, programs) in side.bound.iter().enumerate() {
+                let mut options: Vec<Vec<usize>> = Vec::new();
+                let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
+                for members in programs {
+                    let mut paid = Vec::with_capacity(members.len());
+                    for (m, (b, _)) in members.iter().enumerate() {
+                        let v = values_for(g, m);
+                        let at = match pay(b, &v)? {
+                            Ok(o) => place(&mut outcomes, o),
+                            Err(why) => return Ok(Some(why)),
+                        };
+                        paid.push(at);
+                    }
+                    if seen.insert(paid.clone()) {
+                        options.push(paid);
+                    }
+                }
+                if options.is_empty() {
+                    return Ok(None);
+                }
+                per_group_options.push(options);
+            }
+            let mut indices = vec![0usize; n_groups];
+            loop {
+                let flat_idx: Vec<usize> = side
+                    .positions
+                    .iter()
+                    .map(|&(g, m)| per_group_options[g][indices[g]][m])
+                    .collect();
+                let id = match row_ids.get(&flat_idx) {
+                    Some(&id) => id,
+                    None => {
+                        let id = unique_rows.len();
+                        let flat: Vec<NormativeOutcome> =
+                            flat_idx.iter().map(|&i| outcomes[i].clone()).collect();
+                        unique_rows.push(flat);
+                        row_ids.insert(flat_idx, id);
+                        id
+                    }
+                };
+                if !world_ids.contains(&id) {
+                    world_ids.push(id);
+                }
+                let mut advanced = false;
+                for g in (0..n_groups).rev() {
+                    indices[g] += 1;
+                    if indices[g] < per_group_options[g].len() {
+                        advanced = true;
+                        break;
+                    }
+                    indices[g] = 0;
+                }
+                if !advanced {
+                    break;
+                }
+            }
+            Ok(None)
+        };
+        match &side.roundings {
+            None => {
+                if let Some(why) = eval_one(&|_, _| x.clone())? {
+                    return Ok(Err(why));
+                }
+            }
+            Some(per_group) => {
+                let mut ties: Vec<(&str, u32)> = Vec::new();
+                let applied: Vec<Vec<RoundedChoice>> = per_group
+                    .iter()
+                    .map(|gm| {
+                        gm.iter()
+                            .map(|(origin, round)| match round {
+                                None => (x.clone(), None),
+                                Some(r) => {
+                                    let (low, high) = r.apply(x);
+                                    match high {
+                                        None => (low, None),
+                                        Some(hi) => {
+                                            let key = (origin.as_str(), r.places);
+                                            let bit = match ties.iter().position(|t| *t == key) {
+                                                Some(idx) => idx,
+                                                None => {
+                                                    ties.push(key);
+                                                    ties.len() - 1
+                                                }
+                                            };
+                                            (low, Some((bit, hi)))
+                                        }
+                                    }
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                // classified(measured_machine): bound simultaneous distinct Nearest tie keys.
+                if ties.len() > 16 {
+                    return Err("too many simultaneous rounding ties at one raw world".into());
+                }
+                let masks = 1usize << ties.len();
+                for mask in 0..masks {
+                    if let Some(why) = eval_one(&|g, m| match &applied[g][m] {
+                        (low, None) => low.clone(),
+                        (low, Some((bit, high))) => {
+                            if (mask & (1usize << bit)) != 0 {
+                                high.clone()
+                            } else {
+                                low.clone()
+                            }
+                        }
+                    })? {
+                        return Ok(Err(why));
+                    }
+                }
+            }
+        }
+        if !world_ids.is_empty() {
+            by_world.push((wi, world_ids));
+        }
+    }
+    Ok(Ok((unique_rows, by_world)))
+}
+
+/// Exact joint resolution rows over two distinct coordinate classes coupled by a binary
+/// `SemanticWall` predicate `predicate(x0, x1) > 0` (such as `running_max >= point_fixing`).
+fn binary_wall_rows(
+    claims: &[LoweredClaim],
+    left_members: &[usize],
+    right_members: &[usize],
+    predicate: &ValueExpr,
+    left_unary: &[ValueExpr],
+    right_unary: &[ValueExpr],
+) -> Result<Result<Allowed, Unlowered>, String> {
+    let left_side = match prepare_side(claims, left_members, left_unary)? {
+        Ok(s) => s,
+        Err(why) => return Ok(Err(why)),
+    };
+    let right_side = match prepare_side(claims, right_members, right_unary)? {
+        Ok(s) => s,
+        Err(why) => return Ok(Err(why)),
+    };
+    let mut axis_knots = Vec::with_capacity(left_side.knots.len() + right_side.knots.len() + 1);
+    axis_knots.extend(left_side.knots.iter().cloned());
+    axis_knots.extend(right_side.knots.iter().cloned());
+    axis_knots.push(Q::zero());
+    axis_knots.sort_by(order_q);
+    axis_knots.dedup();
+    // Two distinct ordered interior probes per interval + all knots + both tails guarantee
+    // exact coverage of both strict (`>`, `<`) and non-strict (`>=`, `<=`) coordinate order walls.
+    let axis_worlds = raw_worlds_for(&axis_knots, false);
+    let (left_unique, left_eval) = match evaluate_side_on_axis(&left_side, left_unary, &axis_worlds)? {
+        Ok(pair) => pair,
+        Err(why) => return Ok(Err(why)),
+    };
+    let (right_unique, right_eval) = match evaluate_side_on_axis(&right_side, right_unary, &axis_worlds)? {
+        Ok(pair) => pair,
+        Err(why) => return Ok(Err(why)),
+    };
+    let mut seen_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut rows: Vec<Vec<NormativeOutcome>> = Vec::new();
+    for (w0, l_ids) in &left_eval {
+        let x0 = &axis_worlds[*w0];
+        for (w1, r_ids) in &right_eval {
+            let x1 = &axis_worlds[*w1];
+            if !eval_wall_predicate(predicate, &[x0, x1]) {
+                continue;
+            }
+            for &li in l_ids {
+                for &ri in r_ids {
+                    if seen_pairs.insert((li, ri)) {
+                        let mut combined =
+                            Vec::with_capacity(left_unique[li].len() + right_unique[ri].len());
+                        combined.extend(left_unique[li].iter().cloned());
+                        combined.extend(right_unique[ri].iter().cloned());
+                        rows.push(combined);
+                    }
+                }
+            }
+        }
+    }
+    Ok(Ok(Allowed::Rows(rows)))
 }
 
 #[path = "root/egraph.rs"]
@@ -4362,5 +4980,275 @@ mod tests {
             lowered.unlowered.as_slice(),
             [(_, Unlowered::UnwrittenSlot(_))]
         ));
+    }
+
+    #[test]
+    fn semantic_walls_enforce_unary_domain_and_binary_order_preserving_strict_gamma_vs_k_and_incremental_parity() {
+        let gt_slot = || {
+            let doc = Document::field(b"layer", b"terms", Arc::from(b"payoff".as_slice())).unwrap();
+            let ev = vec![doc.passage(0..6).unwrap().into()];
+            let stated = E::Input { name: port_name(Port::Stated) };
+            let slot0 = E::Input { name: port_name(Port::Slot(0)) };
+            // Pays 1 iff stated >= slot0 (IfLe(slot0, stated, 1, 0)).
+            let cond = E::IfLe {
+                a: Box::new(slot0),
+                b: Box::new(stated),
+                when_le: Box::new(E::Const { value: Q::one() }),
+                otherwise: Box::new(E::Const { value: Q::zero() }),
+            };
+            let asset = (b"currency".to_vec(), b"USD".to_vec());
+            let graph = Graph {
+                requirements: vec![Requirement {
+                    obligation: "pay".into(),
+                    when: cond.clone(),
+                    evidence: ev.clone(),
+                }],
+                flows: vec![Flow {
+                    key: FlowKey {
+                        obligation: "pay".into(),
+                        asset,
+                        observation: Clock::Event("settle".into()),
+                        due: Clock::Event("settle".into()),
+                    },
+                    when: cond,
+                    amount: E::Const { value: Q::one() },
+                    evidence: ev,
+                }],
+            };
+            Program::new(graph)
+        };
+        let prog = gt_slot();
+        let make_reading = |code: &str, obs: &CoordSpan, slot: &CoordSpan, cert: bool| HyperEdge {
+            id: format!("read-{code}"),
+            stratum: Stratum::NormativeConsequence,
+            kind: HyperEdgeKind::NormativeReading {
+                claim: ClaimKey { registry: "market".into(), code: code.into() },
+                construction: None,
+                basis: Some(if cert {
+                    WallAuthority::Compiled { compiler: "test".into(), evidence: vec!["ev".into()] }
+                } else {
+                    WallAuthority::Inferred {
+                        reader_version: "v1".into(),
+                        kind: "k".into(),
+                        pairs: 100,
+                        disagreements: 0,
+                    }
+                }),
+                coords: vec![obs.clone(), slot.clone()],
+                alternatives: Arc::from([CredalAlternative {
+                    label: "ge".into(),
+                    weight: Q::one(),
+                    program: prog.clone(),
+                }]),
+            },
+        };
+        let write_val = |id: &str, slot: &CoordSpan, val: &str| HyperEdge {
+            id: id.into(),
+            stratum: Stratum::FactualRecord,
+            kind: HyperEdgeKind::FactualObservation {
+                coord: slot.clone(),
+                value: quantity(val).expect("q"),
+            },
+        };
+        let non_neg_pred = E::IfLe {
+            a: Box::new(E::Const { value: Q::zero() }),
+            b: Box::new(E::Input { name: "x0".into() }),
+            when_le: Box::new(E::Const { value: Q::one() }),
+            otherwise: Box::new(E::Const { value: Q::zero() }),
+        };
+        let ge_pred = E::IfLe {
+            a: Box::new(E::Input { name: "x1".into() }),
+            b: Box::new(E::Input { name: "x0".into() }),
+            when_le: Box::new(E::Const { value: Q::one() }),
+            otherwise: Box::new(E::Const { value: Q::zero() }),
+        };
+        let cash = |n: u64| NormativeOutcome::Cash(Q::from_u64(n));
+
+        // 1. Unary wall: claims `x >= -5` and `x >= 10` on one observation.
+        // Without a wall, x = -6 produces (0, 0), x = 0 produces (1, 0), x = 15 produces (1, 1) -> 3 rows.
+        // With a certified `x0 >= 0` wall, x < 0 is eliminated -> strictly 2 rows: {(1,0), (1,1)}.
+        let obs = span("sha-u", 0, 8);
+        let s_neg5 = span("sha-u", 10, 14);
+        let s_pos10 = span("sha-u", 20, 24);
+        let mut eg_unary = CredalEGraph::default();
+        eg_unary
+            .apply_clause_delta(
+                clause("sha-u", 0, 50),
+                vec![
+                    make_reading("GE-NEG5", &obs, &s_neg5, true),
+                    write_val("w-neg5", &s_neg5, "-5"),
+                    make_reading("GE-POS10", &obs, &s_pos10, true),
+                    write_val("w-pos10", &s_pos10, "10"),
+                ],
+            )
+            .unwrap();
+        let unrestricted = eg_unary.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        let Allowed::Rows(r_unr) = &unrestricted.factors[0].allowed else { panic!("rows") };
+        assert_eq!(r_unr.len(), 3, "unrestricted real line admits (0,0), (1,0), (1,1)");
+
+        // Add INFERRED unary `x0 >= 0`: must NEVER shrink Γ (still 3 rows), enters K with 2 rows!
+        eg_unary
+            .apply_clause_delta(
+                clause("sha-u-inf", 0, 10),
+                vec![HyperEdge {
+                    id: "inferred-nonneg".into(),
+                    stratum: Stratum::NormativeConsequence,
+                    kind: HyperEdgeKind::SemanticWall {
+                        coords: vec![obs.clone()],
+                        predicate: non_neg_pred.clone(),
+                        authority: WallAuthority::Inferred {
+                            reader_version: "v1".into(),
+                            kind: "nonneg".into(),
+                            pairs: 200,
+                            disagreements: 0,
+                        },
+                    },
+                }],
+            )
+            .unwrap();
+        let with_inf = eg_unary.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        assert_eq!(with_inf.walls.len(), 0);
+        assert_eq!(with_inf.credal_walls.len(), 1);
+        let Allowed::Rows(r_gamma) = &with_inf.factors[0].allowed else { panic!("rows") };
+        assert_eq!(r_gamma.len(), 3, "inferred SemanticWall must NEVER shrink Γ");
+        assert_eq!(with_inf.credal_factors.len(), 1);
+        let Allowed::Rows(r_k) = &with_inf.credal_factors[0].allowed else { panic!("rows") };
+        assert_eq!(r_k.len(), 2, "inferred unary wall narrows K to {{(1,0), (1,1)}}");
+        assert!(!r_k.contains(&vec![cash(0), cash(0)]));
+
+        // Replace with CERTIFIED VenueEnforced `x0 >= 0`: now Γ itself drops (0, 0)!
+        eg_unary
+            .apply_clause_delta(
+                clause("sha-u-inf", 0, 10),
+                vec![HyperEdge {
+                    id: "venue-nonneg".into(),
+                    stratum: Stratum::DefinitionalEquality,
+                    kind: HyperEdgeKind::SemanticWall {
+                        coords: vec![obs.clone()],
+                        predicate: non_neg_pred,
+                        authority: WallAuthority::VenueEnforced { source: "venue:non_negative".into() },
+                    },
+                }],
+            )
+            .unwrap();
+        let with_cert = eg_unary.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        assert_eq!(with_cert.walls.len(), 1);
+        assert_eq!(with_cert.credal_walls.len(), 0);
+        let Allowed::Rows(r_cert) = &with_cert.factors[0].allowed else { panic!("rows") };
+        assert_eq!(r_cert.len(), 2, "certified non_negative wall eliminates (0,0) from Γ");
+        assert!(!r_cert.contains(&vec![cash(0), cash(0)]));
+
+        // 2. Binary ordering wall `x0 >= x1` across two distinct coordinates (running_max >= point).
+        let c_max = span("sha-max", 0, 8);
+        let s_max100 = span("sha-max", 10, 15);
+        let c_day = span("sha-day", 0, 8);
+        let s_day100 = span("sha-day", 10, 15);
+        let s_day90 = span("sha-day", 20, 25);
+        let mut eg_bin = CredalEGraph::default();
+        eg_bin
+            .apply_clause_delta(
+                clause("sha-max", 0, 40),
+                vec![
+                    make_reading("MAX-100", &c_max, &s_max100, true),
+                    write_val("w-m100", &s_max100, "100"),
+                ],
+            )
+            .unwrap();
+        eg_bin
+            .apply_clause_delta(
+                clause("sha-day", 0, 40),
+                vec![
+                    make_reading("DAY-100", &c_day, &s_day100, true),
+                    write_val("w-d100", &s_day100, "100"),
+                    make_reading("DAY-90", &c_day, &s_day90, true),
+                    write_val("w-d90", &s_day90, "90"),
+                ],
+            )
+            .unwrap();
+        let mut incremental = eg_bin.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        let _ = eg_bin.take_changed();
+
+        // Add certified `c_max >= c_day` wall -> must couple MAX-100 with DAY-100 and DAY-90 in Γ.
+        eg_bin
+            .apply_clause_delta(
+                clause("sha-order", 0, 10),
+                vec![HyperEdge {
+                    id: "max-ge-day".into(),
+                    stratum: Stratum::DefinitionalEquality,
+                    kind: HyperEdgeKind::SemanticWall {
+                        coords: vec![c_max.clone(), c_day.clone()],
+                        predicate: ge_pred.clone(),
+                        authority: WallAuthority::Compiled {
+                            compiler: "fixing-order".into(),
+                            evidence: vec!["max".into(), "day".into()],
+                        },
+                    },
+                }],
+            )
+            .unwrap();
+        let delta_scope = eg_bin.take_changed();
+        let delta_rel = eg_bin.lower_changed(&delta_scope).unwrap();
+        incremental.replace(&delta_scope, delta_rel);
+        let cold = eg_bin.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        assert_eq!(incremental.factors.len(), cold.factors.len());
+        assert_eq!(incremental.walls.len(), 1);
+
+        let bin_factor = cold
+            .factors
+            .iter()
+            .find(|f| f.claims.len() == 3)
+            .expect("binary SemanticWall must lower into a 3-claim certified JointFactor in Γ");
+        let Allowed::Rows(brows) = &bin_factor.allowed else { panic!("rows") };
+        let i_max = bin_factor.claims.iter().position(|c| c.code == "MAX-100").unwrap();
+        let i_d100 = bin_factor.claims.iter().position(|c| c.code == "DAY-100").unwrap();
+        let i_d90 = bin_factor.claims.iter().position(|c| c.code == "DAY-90").unwrap();
+        // Positive: DAY-100=1 implies MAX-100=1 (so (MAX=0, DAY100=1) is strictly excluded).
+        assert!(
+            brows.iter().all(|r| !(r[i_max] == cash(0) && r[i_d100] == cash(1))),
+            "x0 >= x1 must forbid MAX-100=0 when DAY-100=1"
+        );
+        // Adversarial: DAY-90=1 does NOT imply MAX-100=1 (90 <= x1 <= x0 < 100 is feasible!).
+        assert!(
+            brows.iter().any(|r| r[i_max] == cash(0) && r[i_d90] == cash(1) && r[i_d100] == cash(0)),
+            "x0 >= x1 must STILL admit MAX-100=0, DAY-90=1, DAY-100=0"
+        );
+        // Incremental retraction parity: removing the binary wall removes the 3-claim factor identically.
+        eg_bin.apply_clause_delta(clause("sha-order", 0, 10), vec![]).unwrap();
+        let del_scope = eg_bin.take_changed();
+        let del_rel = eg_bin.lower_changed(&del_scope).unwrap();
+        incremental.replace(&del_scope, del_rel);
+        let after_del = eg_bin.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        assert_eq!(incremental.factors.len(), after_del.factors.len());
+        assert!(!after_del.factors.iter().any(|f| f.claims.len() == 3));
+
+        // 3. Inferred binary ordering wall enters K ONLY, NEVER Γ.
+        eg_bin
+            .apply_clause_delta(
+                clause("sha-order", 0, 10),
+                vec![HyperEdge {
+                    id: "inferred-max-ge-day".into(),
+                    stratum: Stratum::NormativeConsequence,
+                    kind: HyperEdgeKind::SemanticWall {
+                        coords: vec![c_max, c_day],
+                        predicate: ge_pred,
+                        authority: WallAuthority::Inferred {
+                            reader_version: "v1".into(),
+                            kind: "inferred fixing order".into(),
+                            pairs: 50,
+                            disagreements: 0,
+                        },
+                    },
+                }],
+            )
+            .unwrap();
+        let inf_bin = eg_bin.lower_joint_relation(&[], &Bindings::new()).unwrap();
+        assert!(!inf_bin.factors.iter().any(|f| f.claims.len() == 3), "inferred binary wall must never enter Γ");
+        assert!(
+            inf_bin.credal_factors.iter().any(|f| {
+                f.claims.len() == 3
+                    && f.authorities.iter().any(|a| matches!(a, WallAuthority::Inferred { pairs: 50, .. }))
+            }),
+            "inferred binary wall must enter K with calibrated authority"
+        );
     }
 }
