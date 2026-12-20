@@ -30,7 +30,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{fence, Ordering};
+use std::sync::atomic::{fence, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use super::changes::ChangesWriter;
@@ -343,6 +343,70 @@ struct Alloc {
     levels: Cursor,
 }
 
+/// Exclusive writer guard over one SHM slot's seqlock (`D_SEQ`). Acquires the odd state via
+/// atomic CAS (`even -> even + 1`) so concurrent writers targeting the same slot (e.g. multi-shard
+/// WS streams publishing the same benchmark series or overlapping rollover books) can never race
+/// `load(odd) -> store(even) -> store(odd)` and leave `D_SEQ` permanently odd. Restores an even
+/// sequence on drop if an early error or unwind happens before `commit`.
+struct SeqLockGuard<'a> {
+    seq: &'a AtomicU64,
+    at: u64,
+    touched: bool,
+    committed: bool,
+}
+
+impl<'a> SeqLockGuard<'a> {
+    fn acquire(seq: &'a AtomicU64) -> Self {
+        let at = loop {
+            let cur = seq.load(Ordering::Acquire);
+            if cur & 1 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if seq
+                .compare_exchange_weak(
+                    cur,
+                    cur.wrapping_add(1),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                break cur;
+            }
+        };
+        // The odd sequence is visible before any word of the slot changes.
+        fence(Ordering::Release);
+        Self {
+            seq,
+            at,
+            touched: false,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) -> u64 {
+        let next = self.at.wrapping_add(2);
+        // Every word is in place before the even sequence that publishes them.
+        self.seq.store(next, Ordering::Release);
+        self.committed = true;
+        next
+    }
+}
+
+impl Drop for SeqLockGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let restore = if self.touched {
+                self.at.wrapping_add(2)
+            } else {
+                self.at
+            };
+            self.seq.store(restore, Ordering::Release);
+        }
+    }
+}
+
 /// Book cells, written by every socket that holds a book and by the lane's marks, with the change
 /// feed beside them that every writer publishes its changes to ([`super::changes`]). Shared by
 /// the threads of the process that writes them.
@@ -537,11 +601,12 @@ impl Cells {
     }
 
     /// Publish `book` as the state of `slot`, every level of it, and say the slot's sequence after
-    /// it. Only the slot's one writer calls this. A book deeper than its region moves to a new
-    /// region twice as deep, in the same publication.
+    /// it. Multi-writer safe via atomic CAS seqlock acquisition. A book deeper than its region
+    /// moves to a new region twice as deep, in the same publication.
     pub fn write(&self, slot: u32, book: &CellBook<'_>) -> io::Result<u64> {
         let (map, base) = self.desc(slot);
         let word = |offset: usize| map.atomic_u64(base + offset);
+        let mut guard = SeqLockGuard::acquire(word(D_SEQ));
         let need = book.bids.len().max(book.asks.len());
         let region = word(D_REGION).load(Ordering::Relaxed);
         let depth = usize::try_from(region & 0xffff_ffff).expect("u32 fits usize");
@@ -558,11 +623,7 @@ impl Cells {
         let segment = usize::try_from((region >> 32) - 1).expect("u32 fits usize");
         let levels = self.levels.get(segment);
         let start = usize::try_from(offset).expect("offset fits usize");
-        let seq = word(D_SEQ);
-        let at = seq.load(Ordering::Relaxed);
-        seq.store(at.wrapping_add(1), Ordering::Relaxed);
-        // The odd sequence is visible before any word of the state changes.
-        fence(Ordering::Release);
+        guard.touched = true;
         word(D_BOOK_SEQUENCE).store(book.book_sequence, Ordering::Relaxed);
         word(D_RECEIPT).store(book.receipt, Ordering::Relaxed);
         word(D_EPOCH).store(book.epoch, Ordering::Relaxed);
@@ -582,9 +643,7 @@ impl Cells {
             levels.atomic_u64(level).store(price.cast_unsigned(), Ordering::Relaxed);
             levels.atomic_u64(level + 8).store(qty.cast_unsigned(), Ordering::Relaxed);
         }
-        // Every word is in place before the even sequence that publishes them.
-        seq.store(at.wrapping_add(2), Ordering::Release);
-        Ok(at.wrapping_add(2))
+        Ok(guard.commit())
     }
 
     /// The book of `slot` has ended: its listing will trade no more. A reader shows no book there
@@ -680,15 +739,12 @@ impl Cells {
     }
 
     /// Publish `value` as the latest of `slot`'s series, and say the slot's sequence after it.
-    /// Only the slot's one writer calls this.
+    /// Multi-writer safe via atomic CAS seqlock acquisition.
     pub fn write_series(&self, slot: u32, value: &SeriesValue) -> u64 {
         let (map, base) = self.desc(slot);
         let word = |offset: usize| map.atomic_u64(base + offset);
-        let seq = word(D_SEQ);
-        let at = seq.load(Ordering::Relaxed);
-        seq.store(at.wrapping_add(1), Ordering::Relaxed);
-        // The odd sequence is visible before any word of the value changes.
-        fence(Ordering::Release);
+        let mut guard = SeqLockGuard::acquire(word(D_SEQ));
+        guard.touched = true;
         word(S_VALUE).store(value.value.cast_unsigned(), Ordering::Relaxed);
         word(S_SCALE).store(u64::from_le_bytes([value.scale, value.flags, 0, 0, 0, 0, 0, 0]), Ordering::Relaxed);
         word(S_VALID).store(value.valid_ns, Ordering::Relaxed);
@@ -696,9 +752,7 @@ impl Cells {
         word(D_WALL).store(value.wall_ns, Ordering::Relaxed);
         word(D_MONOTONIC).store(value.monotonic_ns, Ordering::Relaxed);
         word(D_STREAM).store(value.stream_id, Ordering::Relaxed);
-        // Every word is in place before the even sequence that publishes them.
-        seq.store(at.wrapping_add(2), Ordering::Release);
-        at.wrapping_add(2)
+        guard.commit()
     }
 }
 
@@ -1926,6 +1980,122 @@ mod series_tests {
         }
         let last = reader.series((b"party", b"p"), (b"quantity", b"q"), b"69999").expect("the last series is named");
         assert!(reader.read_series(last, &mut got) && got.value == 69_999);
+        drop(cells);
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(file.with_extension("changes"));
+        for kind in ['d', 'n', 'l'] {
+            let mut index = 0;
+            while std::fs::remove_file(segment_path(&file, kind, index)).is_ok() {
+                index += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_writers_on_same_series_and_book_slots_never_leave_odd_seqlock() {
+        use std::sync::atomic::AtomicBool;
+        let file = std::env::temp_dir().join(format!(
+            "semarb-cells-multiwriter-test-{}",
+            std::process::id()
+        ));
+        let cells = Arc::new(Cells::create(&file, 11).expect("create"));
+        let series_slot = cells
+            .series((b"party", b"cf benchmarks"), (b"quantity", b"BRTI"), b"BRTI", b"USD")
+            .expect("series slot");
+        let book_slot = cells
+            .slot("kalshi", b"kalshi market", b"KXBTC-RACE")
+            .expect("book slot");
+
+        let writers = 4usize;
+        let iters = 2_000usize;
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_file = file.clone();
+        let reader_done = Arc::clone(&done);
+        let reader_handle = std::thread::spawn(move || {
+            let mut reader = CellsReader::open(&reader_file).expect("open reader");
+            let mut sv = SeriesValue::default();
+            let mut bv = CellRead::default();
+            let mut reads = 0usize;
+            while !reader_done.load(Ordering::Acquire) {
+                if reader.read_series(series_slot, &mut sv) {
+                    assert_eq!(sv.seq & 1, 0, "reader must only ever observe even series seq");
+                    assert_eq!(
+                        sv.receipt,
+                        u64::try_from(sv.value).expect("nonnegative value"),
+                        "reader must never observe torn series payload"
+                    );
+                    reads += 1;
+                }
+                if reader.read(book_slot, &mut bv) {
+                    assert_eq!(bv.seq & 1, 0, "reader must only ever observe even book seq");
+                    assert_eq!(
+                        bv.book_sequence, bv.receipt,
+                        "reader must never observe torn book payload"
+                    );
+                    reads += 1;
+                }
+            }
+            reads
+        });
+
+        std::thread::scope(|scope| {
+            for w in 0..writers {
+                let c = Arc::clone(&cells);
+                scope.spawn(move || {
+                    for k in 1..=iters {
+                        let tag = u64::try_from(w * iters + k).expect("tag fits u64");
+                        let s_seq = c.write_series(
+                            series_slot,
+                            &SeriesValue {
+                                value: i64::try_from(tag).expect("tag fits i64"),
+                                scale: 2,
+                                flags: 0,
+                                valid_ns: tag,
+                                receipt: tag,
+                                wall_ns: tag,
+                                monotonic_ns: tag,
+                                stream_id: u64::try_from(w + 1).expect("w fits u64"),
+                                seq: 0,
+                            },
+                        );
+                        assert_eq!(s_seq & 1, 0, "write_series must always publish even seq");
+                        let bids = [(i64::try_from(k).expect("k"), 10)];
+                        let asks = [(i64::try_from(k + 1).expect("k+1"), 10)];
+                        let b_seq = c
+                            .write(
+                                book_slot,
+                                &CellBook {
+                                    book_sequence: tag,
+                                    receipt: tag,
+                                    epoch: 1,
+                                    wall_ns: tag,
+                                    monotonic_ns: tag,
+                                    stream_id: u64::try_from(w + 1).expect("w fits u64"),
+                                    bid_scales: (2, 0),
+                                    ask_scales: (2, 0),
+                                    flags: 0,
+                                    bids: &bids,
+                                    asks: &asks,
+                                },
+                            )
+                            .expect("book write");
+                        assert_eq!(b_seq & 1, 0, "write must always publish even seq");
+                    }
+                });
+            }
+        });
+        done.store(true, Ordering::Release);
+        let _ = reader_handle.join().expect("reader thread did not livelock");
+
+        let mut reader = CellsReader::open(&file).expect("final reader");
+        let mut sv = SeriesValue::default();
+        let mut bv = CellRead::default();
+        assert!(reader.read_series(series_slot, &mut sv));
+        assert!(reader.read(book_slot, &mut bv));
+        let expected_seq = u64::try_from(2 * writers * iters).expect("expected seq");
+        assert_eq!(sv.seq, expected_seq, "series slot must reflect every concurrent write without odd corruption");
+        assert_eq!(bv.seq, expected_seq, "book slot must reflect every concurrent write without odd corruption");
+
         drop(cells);
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(file.with_extension("changes"));
