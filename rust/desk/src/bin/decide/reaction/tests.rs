@@ -349,8 +349,8 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     }
     assert_eq!(economic.inputs.reads, 1);
     let (bid, ask) = books.touch(&book_key).unwrap();
-    assert!(bid == &external.bid);
-    assert!(ask == &external.ask);
+    assert!(bid == external.bid);
+    assert!(ask == external.ask);
     touches.insert(book_key.0.clone(), book_key.1.clone(), external);
     economic.inputs.finish(&touches);
     drop(touches);
