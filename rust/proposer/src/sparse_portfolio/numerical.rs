@@ -208,6 +208,12 @@ enum OptOutcome {
     Stalled,
 }
 
+#[derive(Clone, Copy)]
+struct GswStart {
+    rows_stale: bool,
+    had_rows: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExactStep {
     Pivoted,
@@ -703,7 +709,7 @@ impl Dictionary {
             c,
             native,
             use_column_cache.then_some(&mut checked),
-            rows_stale,
+            GswStart { rows_stale, had_rows },
         );
         if use_column_cache {
             self.checked = checked;
@@ -719,8 +725,10 @@ impl Dictionary {
         c: &[Q],
         native: usize,
         mut checked: Option<&mut Option<std::sync::Arc<Columns>>>,
-        mut rows_stale: bool,
+        start: GswStart,
     ) -> Result<(SparseSolution, Vec<usize>)> {
+        let mut rows_stale = start.rows_stale;
+        let had_rows = start.had_rows;
         // Pre-index row slices once (`matrix.coefficients` is sorted by `(row, column)`),
         // so computing `rc = c - A^T dual` touches only nonzero dual rows instead of scanning
         // all `matrix.coefficients` on every refinement round.
@@ -843,11 +851,13 @@ impl Dictionary {
                     ));
                 }
 
-                // Before switching to single-step exact Dixon on a drifted warm `GrowingMaster`,
-                // rebuild `self.rows` cleanly from exact `matrix` once so f64 jumps directly to
-                // the optimal face without accumulated elimination drift.
+                // If a warm reused `GrowingMaster` (`had_rows`) missed exact optimality on round 0
+                // because `self.rows` accumulated elimination drift across prior cuts, rebuild
+                // `self.rows` cleanly from exact `matrix` ONCE before running zoomed GSW rounds.
+                // Never run unzoomed `select_outcome` after zoomed GSW has already moved the basis
+                // (`gsw_round >= 1`), which would revert zoomed progress.
                 let repeated_basis = !seen_bases.insert(self.basic.clone());
-                if !rows_stale && !tried_fresh_f64 && (gsw_round == 1 || repeated_basis) {
+                if !rows_stale && !tried_fresh_f64 && had_rows && gsw_round == 0 {
                     tried_fresh_f64 = true;
                     let saved_basic = self.basic.clone();
                     self.reset_preserving_cache(1.0);
@@ -935,7 +945,7 @@ impl Dictionary {
 
             // Primal infeasible (`max_p_viol > 0`): skip `verify_solution` completely.
             let repeated_basis = !seen_bases.insert(self.basic.clone());
-            if !rows_stale && !tried_fresh_f64 && (gsw_round == 1 || repeated_basis) {
+            if !rows_stale && !tried_fresh_f64 && had_rows && gsw_round == 0 {
                 tried_fresh_f64 = true;
                 let saved_basic = self.basic.clone();
                 self.reset_preserving_cache(1.0);
