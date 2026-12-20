@@ -3,6 +3,7 @@
 //! `intake::Fold` transition record by record.
 
 pub use ::catalog::{catalog, source_epoch, startup, tape_bodies, tapes_bodies};
+pub mod engine;
 pub mod history;
 pub use intake::hot_path;
 pub mod markout;

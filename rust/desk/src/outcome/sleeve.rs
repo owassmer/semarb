@@ -452,6 +452,17 @@ impl SleeveLedger {
         self.pending_sides().chain(self.policy.values().flatten().map(|order| &order.leg))
     }
 
+    /// Direct in-process sleeve attribution update from a raw tape [`tape::record::Record`].
+    pub fn observe_record(
+        &mut self,
+        record: &tape::record::Record,
+        seq: u64,
+        run: Option<(u64, u64)>,
+    ) -> Result<(), String> {
+        let receipt = Receipt::of(record);
+        self.observe_receipt(&receipt, seq, run)
+    }
+
     /// Only the custody activation transfers the surviving rights. Staging,
     /// retry and retention cannot retire attribution for an earlier exercise.
     pub fn observe_receipt(&mut self, receipt: &Receipt, seq: u64, run: Option<(u64, u64)>) -> Result<(), String> {

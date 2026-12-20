@@ -522,6 +522,112 @@ impl Routes {
             venue_error_ns,
         }
     }
+    /// Direct in-process route timing observation from a raw tape [`tape::record::Record`] and its
+    /// [`intake::FoldOutcome`] (zero `intake::bus::Receipt` wrapper).
+    pub fn observe_record(
+        &mut self,
+        record: &tape::record::Record,
+        out: &intake::FoldOutcome,
+    ) -> Result<(), String> {
+        let t = &out.transition;
+        let at = Stamp {
+            wall_ns: out.stamp.wall_ns,
+            monotonic_ns: out.stamp.monotonic_ns,
+        };
+        if matches!(
+            record,
+            tape::record::Record::Began { .. } | tape::record::Record::Stopped { .. }
+        ) {
+            self.clock = None;
+            self.rtts.clear();
+            self.outbound.clear();
+            self.run_start = t.cut;
+            self.censored += u64::try_from(self.requests.len()).map_err(|_| "request count")?;
+            self.requests.clear();
+            self.seen.clear();
+        }
+        for event in t.events() {
+            if let Event::ClockReading {
+                offset_ns: Some(offset),
+                uncertainty_ns: Some(error),
+                ..
+            } = event
+            {
+                self.clock = Some(Clock {
+                    cut: t.cut,
+                    offset: *offset,
+                    error: *error,
+                })
+            }
+        }
+        if let tape::record::Record::Frame {
+            direction: Direction::Out,
+            ..
+        } = record
+        {
+            if out.decode_error.is_none() {
+                for request in &out.requests {
+                    let key = (
+                        request.stream_id,
+                        request.origin.clone(),
+                        request.account.clone(),
+                        request.channel.clone(),
+                    );
+                    if self.requests.insert(key, at).is_some() {
+                        self.censored += 1;
+                    }
+                }
+            }
+        }
+        let tape::record::Record::Frame {
+            origin,
+            channel,
+            stream_id,
+            account,
+            direction: Direction::In,
+            ..
+        } = record
+        else {
+            return Ok(());
+        };
+        if !self.requests.is_empty() {
+            let key = (*stream_id, origin.clone(), account.clone(), channel.clone());
+            if let Some(start) = self.requests.remove(&key) {
+                if let Some(elapsed) = at
+                    .monotonic_ns
+                    .checked_sub(start.monotonic_ns)
+                    .filter(|_| out.decode_error.is_none())
+                {
+                    self.measure(
+                        origin,
+                        channel,
+                        "request_to_delivery",
+                        "history/request",
+                        Delay {
+                            cut: t.cut,
+                            delta_ns: i128::from(elapsed),
+                            precision_ns: 1,
+                            clock_cut: None,
+                            local_error_ns: None,
+                            venue_error_ns: None,
+                        },
+                    );
+                } else {
+                    self.censored += 1;
+                }
+            }
+        }
+        for route in &out.routes {
+            self.route(t.cut, at, channel, route)?;
+        }
+        if out.decode_error.is_some() {
+            self.invalid += 1;
+            return Ok(());
+        }
+        self.inbound(t, origin, channel, out.trade.as_ref());
+        Ok(())
+    }
+
     /// What one receipt tells of the routes' timing, read from the receipt and its step alone, as
     /// every process that follows the steps reads it: a run's start, the clock readings it
     /// applies, the account-history requests capture states it sent, the replies that answer
