@@ -477,12 +477,67 @@ impl Program {
             payout_business_days,
         }))
     }
+}
 
-    /// The active window `(period_start_ns, period_end_ns, effective_end_ns)` at `now`, where
-    /// `period_end_ns - period_start_ns` is the full denominator of the period's snapshots and
-    /// `effective_end_ns` is when accrual ends (clamped by market close for recurring pools).
-    /// `None` where the program is not active at `now`.
-    pub fn window_at(&self, now: &Q) -> Option<(Q, Q, Q)> {
+struct DayCache(Vec<(chrono_tz::Tz, Option<(Q, Q)>)>);
+
+impl DayCache {
+    fn insert_tz(&mut self, tz: chrono_tz::Tz, now: &Q) {
+        if !self.0.iter().any(|(existing, _)| *existing == tz) {
+            self.0.push((tz, local_day_bounds_ns(now, tz)));
+        }
+    }
+
+    fn for_programs(programs: &BTreeMap<Key, Program>, now: &Q) -> Self {
+        let mut cache = Self(Vec::new());
+        for program in programs.values() {
+            if let Period::RecurringLocalDay { tz, .. } = program.period {
+                cache.insert_tz(tz, now);
+            }
+        }
+        cache
+    }
+
+    fn for_markets(
+        programs: &BTreeMap<Key, Program>,
+        of_market: &BTreeMap<Key, Vec<Key>>,
+        markets: &BTreeSet<Key>,
+        now: &Q,
+    ) -> Self {
+        let mut cache = Self(Vec::new());
+        for market in markets {
+            if let Some(ids) = of_market.get(market) {
+                for id in ids {
+                    if let Some(Program {
+                        period: Period::RecurringLocalDay { tz, .. },
+                        ..
+                    }) = programs.get(id)
+                    {
+                        cache.insert_tz(*tz, now);
+                    }
+                }
+            }
+        }
+        cache
+    }
+
+    fn bounds(&self, tz: chrono_tz::Tz, now: &Q) -> Option<(Q, Q)> {
+        match self.0.iter().find(|(existing, _)| *existing == tz) {
+            Some((_, cached)) => cached.clone(),
+            None => local_day_bounds_ns(now, tz),
+        }
+    }
+}
+
+fn min_boundary(cur: Option<Q>, next: Q) -> Option<Q> {
+    Some(match cur {
+        Some(prev) => prev.min(&next),
+        None => next,
+    })
+}
+
+impl Program {
+    fn window_at_cached(&self, now: &Q, days: &DayCache) -> Option<(Q, Q, Q)> {
         match &self.period {
             Period::Fixed { start, end, until } => {
                 let s = start.ticks_ns().to_q();
@@ -506,7 +561,7 @@ impl Program {
                         return None;
                     }
                 }
-                let (day_start, day_end) = local_day_bounds_ns(now, *tz)?;
+                let (day_start, day_end) = days.bounds(*tz, now)?;
                 if day_end.compare(&day_start) != Cmp::Greater
                     || day_end.compare(now) != Cmp::Greater
                 {
@@ -522,6 +577,46 @@ impl Program {
                 Some((day_start, day_end, effective_end))
             }
         }
+    }
+
+    fn next_activation_after(&self, now: &Q) -> Option<Q> {
+        match &self.period {
+            Period::Fixed { start, end, until } => {
+                let s = start.ticks_ns().to_q();
+                let effective_end = match until {
+                    Some(close) => end.ticks_ns().to_q().min(&close.ticks_ns().to_q()),
+                    None => end.ticks_ns().to_q(),
+                };
+                (s.compare(now) == Cmp::Greater && effective_end.compare(&s) == Cmp::Greater)
+                    .then_some(s)
+            }
+            Period::RecurringLocalDay { since, until, .. } => {
+                let s = since.ticks_ns().to_q();
+                let still_open = until
+                    .as_ref()
+                    .is_none_or(|close| close.ticks_ns().to_q().compare(&s) == Cmp::Greater);
+                (s.compare(now) == Cmp::Greater && still_open).then_some(s)
+            }
+        }
+    }
+
+    fn side_snapshot_for_window(&self, start: &Q, period_end: &Q, per_second: &PosQ) -> Q {
+        let secs = period_end.sub(start).over(Sign::Pos, per_second);
+        let Some(period) = positive(&secs) else {
+            return Q::zero();
+        };
+        self.reward
+            .mul(&self.snapshot_seconds.to_q())
+            .over(Sign::Pos, &period)
+            .mul(&self.side_share)
+    }
+
+    /// The active window `(period_start_ns, period_end_ns, effective_end_ns)` at `now`, where
+    /// `period_end_ns - period_start_ns` is the full denominator of the period's snapshots and
+    /// `effective_end_ns` is when accrual ends (clamped by market close for recurring pools).
+    /// `None` where the program is not active at `now`.
+    pub fn window_at(&self, now: &Q) -> Option<(Q, Q, Q)> {
+        self.window_at_cached(now, &DayCache(Vec::new()))
     }
 
     /// The period's length in seconds at `now`.
@@ -914,10 +1009,10 @@ fn best_reserve_efficient_price(
 
 /// A credit can settle in a different asset from the traded claim.
 /// Include those marks even for prices chosen away from the anchor.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Anchors {
-    pub quotes: BTreeMap<(String, Key, bool), Vec<AnchorQuote>>,
-    pub(super) assets: BTreeMap<Key, BTreeSet<Key>>,
+    pub quotes: Arc<BTreeMap<(String, Key, bool), Vec<AnchorQuote>>>,
+    pub(super) assets: Arc<BTreeMap<Key, BTreeSet<Key>>>,
 }
 
 /// One active reward program's anchor price and concave sizing knee (`S / m`: matching the
@@ -935,9 +1030,25 @@ pub struct AnchorQuote {
 struct AnchorPair {
     program: Program,
     grid: VenueGrid,
+    cell: std::sync::Weak<view::market::Cell>,
     bids: view::Ladder,
     asks: view::Ladder,
     quotes: Vec<(bool, AnchorQuote)>,
+    /// Precomputed `base.min(target)` quotes valid whenever `minimum_payout == 0` or
+    /// `pool >= 2 * minimum_payout` (algebraically exact, zero per-cut `Q` pool divisions).
+    default_quotes: Vec<(bool, AnchorQuote)>,
+}
+
+pub(super) struct AnchorState {
+    snapshot_id: (u64, u64, u64),
+    programs: std::sync::Weak<BTreeMap<Key, Program>>,
+    at_ns: Q,
+    issued_ns: u64,
+    next_boundary_ns: Option<Q>,
+    future_full_min_ns: Option<u64>,
+    tail_markets: BTreeSet<Key>,
+    market_keys: BTreeMap<Key, BTreeSet<(String, bool)>>,
+    anchors: Anchors,
 }
 
 /// Program-declared competing score floor (`target * discount`, i.e., one tick behind target
@@ -952,10 +1063,16 @@ fn competition_floor(program: &Program) -> Q {
 }
 
 impl AnchorPair {
-    fn build(program: &Program, grid: &VenueGrid, book: &view::SocketBook) -> Self {
+    fn build_for_cell(
+        program: &Program,
+        grid: &VenueGrid,
+        cell: std::sync::Weak<view::market::Cell>,
+        book: &view::SocketBook,
+    ) -> Self {
         let (tick, step) = grid;
         let floor = competition_floor(program);
         let mut quotes = Vec::new();
+        let mut default_quotes = Vec::new();
         for (buy, levels, opposite) in [
             (true, &book.bids, &book.asks),
             (false, &book.asks, &book.bids),
@@ -968,11 +1085,77 @@ impl AnchorPair {
             let m = multiplier(program, tick, buy, &w, &limit);
             let effective_scores = w.scores(program, tick, buy).max(&floor);
             let knee_size = positive(&m).map(|size| effective_scores.over(Sign::Pos, &size));
+            let default_knee = knee_size.as_ref().and_then(|base| {
+                let size = if program.target.is_positive() {
+                    base.min(&program.target)
+                } else {
+                    base.clone()
+                };
+                size.is_positive().then_some(size)
+            });
+            default_quotes.push((buy, AnchorQuote { limit: limit.clone(), knee_size: default_knee }));
             quotes.push((buy, AnchorQuote { limit, knee_size }));
         }
         Self {
-            program: program.clone(), grid: grid.clone(), bids: book.bids.clone(), asks: book.asks.clone(), quotes,
+            program: program.clone(),
+            grid: grid.clone(),
+            cell,
+            bids: book.bids.clone(),
+            asks: book.asks.clone(),
+            quotes,
+            default_quotes,
         }
+    }
+
+    #[cfg(test)]
+    fn build(program: &Program, grid: &VenueGrid, book: &view::SocketBook) -> Self {
+        Self::build_for_cell(program, grid, std::sync::Weak::new(), book)
+    }
+
+    /// Exact quotes at `now` for `(start, period_end, effective_end)` plus the earliest timestamp
+    /// at which the returned quotes can change (`None` when currently inside the `pool < 2*min`
+    /// tail where `knee_size` moves continuously with `now`).
+    fn quotes_at(
+        &self,
+        now: &Q,
+        start: &Q,
+        period_end: &Q,
+        effective_end: &Q,
+        per_second: &PosQ,
+    ) -> (Vec<(bool, AnchorQuote)>, Option<Q>) {
+        if !self.program.minimum_payout.is_positive() {
+            return (self.default_quotes.clone(), Some(effective_end.clone()));
+        }
+        let total_pool = self.program.reward.mul(&self.program.side_share);
+        let Some(total_pos) = positive(&total_pool) else {
+            let empty = self
+                .quotes
+                .iter()
+                .map(|(buy, q)| (*buy, AnchorQuote { limit: q.limit.clone(), knee_size: None }))
+                .collect();
+            return (empty, Some(effective_end.clone()));
+        };
+        let two_min = self.program.minimum_payout.add(&self.program.minimum_payout);
+        let span_ns = period_end.sub(start);
+        let tail_ns = two_min.mul(&span_ns).over(Sign::Pos, &total_pos);
+        let t_knee = effective_end.sub(&tail_ns);
+        if now.compare(&t_knee) != Cmp::Greater {
+            return (self.default_quotes.clone(), Some(t_knee));
+        }
+        let left = effective_end.sub(now).over(Sign::Pos, per_second);
+        let pool = self
+            .program
+            .side_snapshot_for_window(start, period_end, per_second)
+            .mul(&left)
+            .over(Sign::Pos, &self.program.snapshot_seconds);
+        let quotes = self
+            .quotes
+            .iter()
+            .map(|(buy, quote)| {
+                (*buy, AnchorQuote { limit: quote.limit.clone(), knee_size: self.knee(quote, &pool) })
+            })
+            .collect();
+        (quotes, None)
     }
 
     fn knee(&self, quote: &AnchorQuote, pool: &Q) -> Option<Q> {
@@ -2495,18 +2678,179 @@ impl Rewards {
     /// by `(origin, market, buy)`. `Scoped::from_view` includes these beside `[touch, touch + 1 tick]`
     /// sized to the pool's concave efficiency knee `S / m` rather than saturating a thin pool with
     /// 100% of cash.
-    pub fn anchors(&self, snapshot: &super::menu::PricingSnapshot, at: &UtcInstant, issued_ns: u64, index: &mut RewardIndex) -> Anchors {
+    pub fn anchors(
+        &self,
+        snapshot: &super::menu::PricingSnapshot,
+        at: &UtcInstant,
+        issued_ns: u64,
+        index: &mut RewardIndex,
+    ) -> Anchors {
         let books = &*snapshot.index;
         let now = &at.ticks_ns().to_q();
-        let mut out = Anchors::default();
         let per_second = PosQ::whole(PosMag::from_u64(NS_PER_SECOND).expect("positive seconds"));
+        let merge_quote = |quotes_map: &mut BTreeMap<(String, Key, bool), Vec<AnchorQuote>>,
+                           origin: &str,
+                           market: &Key,
+                           buy: bool,
+                           quote: AnchorQuote| {
+            let entry = quotes_map
+                .entry((origin.to_owned(), market.clone(), buy))
+                .or_default();
+            if let Some(existing) = entry.iter_mut().find(|a| a.limit == quote.limit) {
+                if let Some(size) = quote.knee_size {
+                    if existing
+                        .knee_size
+                        .as_ref()
+                        .is_none_or(|cur| size.compare(cur) == Cmp::Greater)
+                    {
+                        existing.knee_size = Some(size);
+                    }
+                }
+            } else {
+                entry.push(quote);
+            }
+        };
+
+        let can_incremental = index.anchor_state.as_ref().is_some_and(|state| {
+            snapshot.snapshot_id.0 != 0
+                && state.snapshot_id.0 == snapshot.snapshot_id.0
+                && state.snapshot_id.1 == snapshot.snapshot_id.1
+                && state.snapshot_id.2.checked_add(1) == Some(snapshot.snapshot_id.2)
+                && state.programs.ptr_eq(&Arc::downgrade(&self.programs))
+                && now.compare(&state.at_ns) != Cmp::Less
+                && issued_ns >= state.issued_ns
+                && state
+                    .next_boundary_ns
+                    .as_ref()
+                    .is_none_or(|b| now.compare(b) == Cmp::Less)
+                && state.future_full_min_ns.is_none_or(|t| issued_ns < t)
+        });
+        if can_incremental {
+            let state = index.anchor_state.as_mut().expect("checked incremental anchor state");
+            let mut dirty_markets: BTreeSet<Key> = BTreeSet::new();
+            for (_, market) in snapshot.changed.keys() {
+                if self.of_market.contains_key(market) {
+                    dirty_markets.insert(market.clone());
+                }
+            }
+            for listing in &snapshot.listings {
+                if self.of_market.contains_key(listing) {
+                    dirty_markets.insert(listing.clone());
+                }
+            }
+            for market in &state.tail_markets {
+                dirty_markets.insert(market.clone());
+            }
+            state.snapshot_id = snapshot.snapshot_id;
+            state.at_ns = now.clone();
+            state.issued_ns = issued_ns;
+            state.future_full_min_ns = books.next_full_after(issued_ns);
+            if dirty_markets.is_empty() {
+                return state.anchors.clone();
+            }
+            let days = DayCache::for_markets(&self.programs, &self.of_market, &dirty_markets, now);
+            let assets_map = Arc::make_mut(&mut state.anchors.assets);
+            let quotes_map = Arc::make_mut(&mut state.anchors.quotes);
+            for market in dirty_markets {
+                assets_map.remove(&market);
+                state.tail_markets.remove(&market);
+                if let Some(old_keys) = state.market_keys.remove(&market) {
+                    for (origin, buy) in old_keys {
+                        quotes_map.remove(&(origin, market.clone(), buy));
+                    }
+                }
+                let Some(ids) = self.of_market.get(&market) else { continue };
+                let mut slots: Vec<usize> = books.slots(&market).collect();
+                slots.sort_unstable();
+                let mut new_keys: BTreeSet<(String, bool)> = BTreeSet::new();
+                for slot in slots {
+                    let Some(cell) = books.cell_at(slot) else { continue };
+                    let Some(book) = cell.book.as_ref() else { continue };
+                    if book.updated_at.monotonic_ns > issued_ns {
+                        continue;
+                    }
+                    let grid_cell = std::cell::OnceCell::new();
+                    for id in ids {
+                        let Some(program) = self.programs.get(id) else { continue };
+                        let Some((start, period_end, effective_end)) =
+                            program.window_at_cached(now, &days)
+                        else {
+                            continue;
+                        };
+                        assets_map
+                            .entry(market.clone())
+                            .or_default()
+                            .insert(program.asset.clone());
+                        let key = (slot, id.clone());
+                        let Some(grid) = grid_cell
+                            .get_or_init(|| snapshot.grid(&(cell.origin.clone(), market.clone())))
+                        else {
+                            state.next_boundary_ns =
+                                min_boundary(state.next_boundary_ns.take(), effective_end);
+                            continue;
+                        };
+                        let saved = index.anchors.get(&key).filter(|old| {
+                            old.program == *program
+                                && old.grid == *grid
+                                && (old
+                                    .cell
+                                    .upgrade()
+                                    .is_some_and(|prior_cell| Arc::ptr_eq(&prior_cell, cell))
+                                    || (old.bids == book.bids && old.asks == book.asks))
+                        });
+                        let pair = match saved {
+                            Some(row) => Arc::clone(row),
+                            None => Arc::new(AnchorPair::build_for_cell(
+                                program,
+                                grid,
+                                Arc::downgrade(cell),
+                                book,
+                            )),
+                        };
+                        let (quotes, valid_until) =
+                            pair.quotes_at(now, &start, &period_end, &effective_end, &per_second);
+                        match valid_until {
+                            Some(until) => {
+                                state.next_boundary_ns =
+                                    min_boundary(state.next_boundary_ns.take(), until);
+                            }
+                            None => {
+                                state.tail_markets.insert(market.clone());
+                                state.next_boundary_ns =
+                                    min_boundary(state.next_boundary_ns.take(), effective_end);
+                            }
+                        }
+                        index.anchors.insert(key, pair);
+                        for (buy, quote) in quotes {
+                            new_keys.insert((cell.origin.clone(), buy));
+                            merge_quote(quotes_map, &cell.origin, &market, buy, quote);
+                        }
+                    }
+                }
+                if !new_keys.is_empty() {
+                    state.market_keys.insert(market, new_keys);
+                }
+            }
+            return state.anchors.clone();
+        }
+
+        let days = DayCache::for_programs(&self.programs, now);
+        let mut next_boundary_ns: Option<Q> = None;
+        for program in self.programs.values() {
+            if let Some(start) = program.next_activation_after(now) {
+                next_boundary_ns = min_boundary(next_boundary_ns, start);
+            }
+        }
         // Preserve market-slot order through parallel reads. Account and
         // venue terms can revise the grid without any book publication.
         let mut visited = 0usize;
-        let mut markets: Vec<_> = books.current_full(issued_ns).filter_map(|(market, slot)| {
-            visited += 1;
-            self.of_market.get(market).map(|ids| (market, ids, slot))
-        }).collect();
+        let mut markets: Vec<_> = books
+            .current_full(issued_ns)
+            .filter_map(|(market, slot)| {
+                visited += 1;
+                self.of_market.get(market).map(|ids| (market, ids, slot))
+            })
+            .collect();
         markets.sort_unstable_by_key(|&(market, _, slot)| (market, slot));
         let prior = &index.anchors;
         let build = |chunk: &[(&Key, &Vec<Key>, usize)], _: &mut ()| {
@@ -2517,48 +2861,84 @@ impl Rewards {
                 let grid = std::cell::OnceCell::new();
                 for id in ids {
                     let Some(program) = self.programs.get(id) else { continue };
-                    let Some((_, _, end)) = program.window_at(now) else { continue };
-                    let key = (slot, id.clone());
-                    let Some(grid) = grid.get_or_init(|| snapshot.grid(&(cell.origin.clone(), market.clone()))) else {
-                        rows.push((market.clone(), program.asset.clone(), key, None));
+                    let Some((start, period_end, effective_end)) =
+                        program.window_at_cached(now, &days)
+                    else {
                         continue;
                     };
-                    let saved = prior.get(&key).filter(|old| old.program == *program && old.grid == *grid
-                        && old.bids == book.bids && old.asks == book.asks);
+                    let key = (slot, id.clone());
+                    let Some(grid) =
+                        grid.get_or_init(|| snapshot.grid(&(cell.origin.clone(), market.clone())))
+                    else {
+                        rows.push((
+                            market.clone(),
+                            program.asset.clone(),
+                            key,
+                            Some(effective_end),
+                            None,
+                        ));
+                        continue;
+                    };
+                    let saved = prior.get(&key).filter(|old| {
+                        old.program == *program
+                            && old.grid == *grid
+                            && (old
+                                .cell
+                                .upgrade()
+                                .is_some_and(|prior_cell| Arc::ptr_eq(&prior_cell, cell))
+                                || (old.bids == book.bids && old.asks == book.asks))
+                    });
                     let pair = match saved {
                         Some(row) => Arc::clone(row),
-                        None => Arc::new(AnchorPair::build(program, grid, book)),
+                        None => Arc::new(AnchorPair::build_for_cell(
+                            program,
+                            grid,
+                            Arc::downgrade(cell),
+                            book,
+                        )),
                     };
-                    let left = end.sub(now).over(Sign::Pos, &per_second);
-                    let pool = program.side_snapshot_at(now).mul(&left).over(Sign::Pos, &program.snapshot_seconds);
-                    let quotes = pair.quotes.iter().map(|(buy, quote)| {
-                        (*buy, AnchorQuote { limit: quote.limit.clone(), knee_size: pair.knee(quote, &pool) })
-                    }).collect::<Vec<_>>();
-                    rows.push((market.clone(), program.asset.clone(), key, Some((pair, quotes, saved.is_some()))));
+                    let (quotes, valid_until) =
+                        pair.quotes_at(now, &start, &period_end, &effective_end, &per_second);
+                    let boundary = match valid_until {
+                        Some(until) => (Some(until), false),
+                        None => (Some(effective_end), true),
+                    };
+                    rows.push((
+                        market.clone(),
+                        program.asset.clone(),
+                        key,
+                        boundary.0,
+                        Some((pair, quotes, saved.is_some(), boundary.1)),
+                    ));
                 }
             }
             rows
         };
         let batches = pricing::ordered("anchors", &markets, build);
         let mut next = BTreeMap::new();
+        let mut assets_map: BTreeMap<Key, BTreeSet<Key>> = BTreeMap::new();
+        let mut quotes_map: BTreeMap<(String, Key, bool), Vec<AnchorQuote>> = BTreeMap::new();
+        let mut market_keys: BTreeMap<Key, BTreeSet<(String, bool)>> = BTreeMap::new();
+        let mut tail_markets: BTreeSet<Key> = BTreeSet::new();
         let mut unchanged = 0;
-        for (market, asset, key, row) in batches.into_iter().flatten() {
-            out.assets.entry(market.clone()).or_default().insert(asset);
-            let Some((pair, quotes, reused)) = row else { continue };
+        for (market, asset, key, boundary, row) in batches.into_iter().flatten() {
+            if let Some(b) = boundary {
+                next_boundary_ns = min_boundary(next_boundary_ns, b);
+            }
+            assets_map.entry(market.clone()).or_default().insert(asset);
+            let Some((pair, quotes, reused, in_tail)) = row else { continue };
             unchanged += usize::from(reused);
+            if in_tail {
+                tail_markets.insert(market.clone());
+            }
             let Some(origin) = books.cell_at(key.0).map(|cell| &cell.origin) else { continue };
             next.insert(key, pair);
             for (buy, quote) in quotes {
-                let entry = out.quotes.entry((origin.clone(), market.clone(), buy)).or_default();
-                if let Some(existing) = entry.iter_mut().find(|a| a.limit == quote.limit) {
-                    if let Some(size) = quote.knee_size {
-                        if existing.knee_size.as_ref().is_none_or(|cur| size.compare(cur) == Cmp::Greater) {
-                            existing.knee_size = Some(size);
-                        }
-                    }
-                } else {
-                    entry.push(quote);
-                }
+                market_keys
+                    .entry(market.clone())
+                    .or_default()
+                    .insert((origin.clone(), buy));
+                merge_quote(&mut quotes_map, origin, &market, buy, quote);
             }
         }
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
@@ -2568,8 +2948,27 @@ impl Rewards {
                 "recomputed": next.len() - unchanged, "unchanged": unchanged,
             }));
         }
+        let anchors = Anchors {
+            quotes: Arc::new(quotes_map),
+            assets: Arc::new(assets_map),
+        };
         index.anchors = next;
-        out
+        index.anchor_state = if snapshot.snapshot_id.0 != 0 {
+            Some(AnchorState {
+                snapshot_id: snapshot.snapshot_id,
+                programs: Arc::downgrade(&self.programs),
+                at_ns: now.clone(),
+                issued_ns,
+                next_boundary_ns,
+                future_full_min_ns: books.next_full_after(issued_ns),
+                tail_markets,
+                market_keys,
+                anchors: anchors.clone(),
+            })
+        } else {
+            None
+        };
+        anchors
     }
 
     /// Price each eligible resting quote at its actual score and horizon.
@@ -2635,13 +3034,22 @@ impl Rewards {
             levels: std::cell::OnceCell<std::sync::Arc<(view::Ladder, view::Ladder)>>,
             walks: BTreeMap<Key, (PosQ, QuotedSide, QuotedSide)>,
         }
-        // Pre-compute calendar payout release dates once per distinct `(period_end_ns, days)`
-        // instead of repeating `after_business_days` across ~28k quotes every cut.
+        // Cache local-day bounds once per distinct timezone and pre-compute payout release dates
+        // and remaining-window seconds once per distinct period end instead of repeating across
+        // ~60k programs and quotes every cut.
+        let day_cache = DayCache::for_programs(&self.programs, now);
         let mut payout_days: BTreeMap<(super::credal::OrderedQ<Q>, u32), Q> = BTreeMap::new();
+        let mut left_by_end: BTreeMap<super::credal::OrderedQ<Q>, Q> = BTreeMap::new();
         for program in self.programs.values() {
-            if let (Some(days), Some((_, period_end_ns, _))) =
-                (program.payout_business_days, program.window_at(now))
-            {
+            let Some((_, period_end_ns, effective_end_ns)) = program.window_at_cached(now, &day_cache)
+            else {
+                continue;
+            };
+            let end_key = super::credal::OrderedQ(effective_end_ns.clone());
+            if let std::collections::btree_map::Entry::Vacant(slot) = left_by_end.entry(end_key) {
+                slot.insert(effective_end_ns.sub(now).over(Sign::Pos, &per_second));
+            }
+            if let Some(days) = program.payout_business_days {
                 let key = (super::credal::OrderedQ(period_end_ns.clone()), days);
                 if let std::collections::btree_map::Entry::Vacant(slot) = payout_days.entry(key) {
                     let release = super::joint::after_business_days(&period_end_ns, days)?
@@ -2826,11 +3234,13 @@ impl Rewards {
                         let Some(program) = self.programs.get(id) else {
                             continue;
                         };
-                        let Some((start, period_end_ns, effective_end_ns)) = program.window_at(now) else {
+                        let Some((start, period_end_ns, effective_end_ns)) =
+                            program.window_at_cached(now, &day_cache)
+                        else {
                             continue;
                         };
                         any_active_program = true;
-                        let period = (start, period_end_ns.clone());
+                        let period = (start.clone(), period_end_ns.clone());
                         let saved = previous.and_then(|old| old.rates.iter().find(|row| {
                             row.id == *id && *row.program == *program && row.period == period
                         }));
@@ -2869,12 +3279,17 @@ impl Rewards {
                             if mine.is_zero() && effective.is_zero() {
                                 continue;
                             }
-                            let pool = program.side_snapshot_at(now).over(Sign::Pos, &program.snapshot_seconds);
+                            let pool = program
+                                .side_snapshot_for_window(&start, &period_end_ns, &per_second)
+                                .over(Sign::Pos, &program.snapshot_seconds);
                             (share_rate(&pool, &mine, &effective)?, std::sync::Arc::new(program.clone()))
                         };
                         scoring.visited += 1;
                         rates.push(QuoteRate { id: id.clone(), program: program_arc, period, rate: rate.clone() });
-                        let left = effective_end_ns.sub(now).over(Sign::Pos, &per_second);
+                        let left = match left_by_end.get(&super::credal::OrderedQ(effective_end_ns.clone())) {
+                            Some(cached) => cached.clone(),
+                            None => effective_end_ns.sub(now).over(Sign::Pos, &per_second),
+                        };
                         let credited = match program.payout_business_days {
                             Some(days) => {
                                 let key = (super::credal::OrderedQ(period_end_ns.clone()), days);
@@ -4791,6 +5206,91 @@ mod tests {
             assert!(
                 knee.compare(&Q::from_u64(150)) != Cmp::Less,
                 "dust-tip knee must reflect target*discount=150 floor"
+            );
+        }
+    }
+
+    #[test]
+    fn anchor_pair_quotes_at_matches_exact_knee_across_threshold_and_tail() {
+        let listing = exact::name::Agreement::of(exact::name::Scoped::of(
+            b"polymarket-us market",
+            b"KNEE-TEST",
+        ));
+        let market = view::scoped_key(listing.id());
+        let asset: Key = (b"currency".to_vec(), b"USD".to_vec());
+        let utc_at = |secs: u64| view::terms::utc_from_wall_ns(secs * NS_PER_SECOND);
+        // 1000 s period, $100 reward, side_share = 1/2 -> $50 side pool, minimum_payout = $5
+        // -> pool >= 2*min ($10) for first 800 s (now <= t_knee = 1_000_800s), tail for last 200 s.
+        let t_start = 1_000_000u64;
+        let t_end = 1_001_000u64;
+        let program = Program {
+            market,
+            reward: Q::from_u64(100),
+            asset,
+            period: Period::Fixed {
+                start: utc_at(t_start),
+                end: utc_at(t_end),
+                until: None,
+            },
+            target: Q::from_u64(500),
+            discount: Q::from_u64_ratio(Sign::Pos, 9, PosMag::from_u64(10).unwrap()),
+            max_spread: None,
+            snapshot_seconds: PosQ::whole(PosMag::from_u64(10).unwrap()),
+            anchor_share: Q::zero(),
+            both_sides: false,
+            side_share: Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(2).unwrap()),
+            whole_level: true,
+            minimum_payout: Q::from_u64(5),
+            payout_business_days: None,
+        };
+        let mut view = Folded::default();
+        let bids = vec![BookLevel { price: q(50, 100), qty: Q::from_u64(50) }];
+        let asks = vec![BookLevel { price: q(51, 100), qty: Q::from_u64(50) }];
+        view.market.snapshot(
+            "polymarket-us",
+            1,
+            &listing,
+            exact::schema::BookExtent::Full,
+            &bids,
+            &asks,
+            None,
+            view::OriginState { epoch: 0, in_maintenance: false },
+            false,
+            None,
+            1,
+            view::Stamp { wall_ns: 1, monotonic_ns: 1 },
+            None,
+        );
+        let book = view.market.book("polymarket-us", &listing).unwrap();
+        let pair = AnchorPair::build(&program, &(cent(), None), book);
+        let per_second = PosQ::whole(PosMag::from_u64(NS_PER_SECOND).unwrap());
+        let day_cache = DayCache(Vec::new());
+        for (sec, expect_tail) in [
+            (1_000_100u64, false),
+            (1_000_800u64, false),
+            (1_000_850u64, true),
+            (1_000_920u64, true),
+            (1_000_950u64, true),
+        ] {
+            let now = utc_at(sec).ticks_ns().to_q();
+            let (s, e, eff) = program.window_at_cached(&now, &day_cache).expect("active");
+            let (fast, valid_until) = pair.quotes_at(&now, &s, &e, &eff, &per_second);
+            assert_eq!(valid_until.is_none(), expect_tail, "tail flag mismatch at {sec}");
+            let left = eff.sub(&now).over(Sign::Pos, &per_second);
+            let pool = program
+                .side_snapshot_at(&now)
+                .mul(&left)
+                .over(Sign::Pos, &program.snapshot_seconds);
+            let reference: Vec<(bool, AnchorQuote)> = pair
+                .quotes
+                .iter()
+                .map(|(buy, q)| {
+                    (*buy, AnchorQuote { limit: q.limit.clone(), knee_size: pair.knee(q, &pool) })
+                })
+                .collect();
+            assert!(
+                fast == reference,
+                "quotes_at must match exact knee reference bit-for-bit at {sec}"
             );
         }
     }

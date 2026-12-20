@@ -1791,45 +1791,49 @@ impl Scoped {
                     }
                 }
             }
-            let mut anchors_changed = false;
-            for (k, v) in &reward_anchors.quotes {
-                if state.warm.anchors_quotes.get(k) != Some(v) {
-                    anchors_changed = true;
-                    if let Some(jobs) = state.warm.job_by_book.get(&(k.0.clone(), k.1.clone())) {
-                        dirty_jobs.extend(jobs.iter().copied());
+            if !Arc::ptr_eq(&state.warm.anchors_quotes, &reward_anchors.quotes) {
+                let mut anchors_changed = false;
+                for (k, v) in reward_anchors.quotes.iter() {
+                    if state.warm.anchors_quotes.get(k) != Some(v) {
+                        anchors_changed = true;
+                        if let Some(jobs) = state.warm.job_by_book.get(&(k.0.clone(), k.1.clone())) {
+                            dirty_jobs.extend(jobs.iter().copied());
+                        }
                     }
                 }
-            }
-            for k in state.warm.anchors_quotes.keys() {
-                if !reward_anchors.quotes.contains_key(k) {
-                    anchors_changed = true;
-                    if let Some(jobs) = state.warm.job_by_book.get(&(k.0.clone(), k.1.clone())) {
-                        dirty_jobs.extend(jobs.iter().copied());
+                for k in state.warm.anchors_quotes.keys() {
+                    if !reward_anchors.quotes.contains_key(k) {
+                        anchors_changed = true;
+                        if let Some(jobs) = state.warm.job_by_book.get(&(k.0.clone(), k.1.clone())) {
+                            dirty_jobs.extend(jobs.iter().copied());
+                        }
                     }
                 }
-            }
-            if anchors_changed {
-                state.warm.anchors_quotes = reward_anchors.quotes.clone();
-            }
-            let mut assets_changed = false;
-            for (k, v) in &reward_anchors.assets {
-                if state.warm.anchors_assets.get(k) != Some(v) {
-                    assets_changed = true;
-                    if let Some(jobs) = state.warm.job_by_listing.get(k) {
-                        dirty_jobs.extend(jobs.iter().copied());
-                    }
+                if anchors_changed {
+                    state.warm.anchors_quotes = Arc::clone(&reward_anchors.quotes);
                 }
             }
-            for k in state.warm.anchors_assets.keys() {
-                if !reward_anchors.assets.contains_key(k) {
-                    assets_changed = true;
-                    if let Some(jobs) = state.warm.job_by_listing.get(k) {
-                        dirty_jobs.extend(jobs.iter().copied());
+            if !Arc::ptr_eq(&state.warm.anchors_assets, &reward_anchors.assets) {
+                let mut assets_changed = false;
+                for (k, v) in reward_anchors.assets.iter() {
+                    if state.warm.anchors_assets.get(k) != Some(v) {
+                        assets_changed = true;
+                        if let Some(jobs) = state.warm.job_by_listing.get(k) {
+                            dirty_jobs.extend(jobs.iter().copied());
+                        }
                     }
                 }
-            }
-            if assets_changed {
-                state.warm.anchors_assets = reward_anchors.assets.clone();
+                for k in state.warm.anchors_assets.keys() {
+                    if !reward_anchors.assets.contains_key(k) {
+                        assets_changed = true;
+                        if let Some(jobs) = state.warm.job_by_listing.get(k) {
+                            dirty_jobs.extend(jobs.iter().copied());
+                        }
+                    }
+                }
+                if assets_changed {
+                    state.warm.anchors_assets = Arc::clone(&reward_anchors.assets);
+                }
             }
             for &j in &state.warm.exposed_jobs {
                 dirty_jobs.insert(j);
@@ -2025,26 +2029,30 @@ impl Scoped {
                 }
                 let mut dirty_anchor_assets: std::collections::HashSet<&Key> =
                     std::collections::HashSet::new();
-                for (k, v) in &reward_anchors.assets {
-                    if state.warm.anchors_assets.get(k) != Some(v) {
-                        dirty_anchor_assets.insert(k);
+                if !Arc::ptr_eq(&state.warm.anchors_assets, &reward_anchors.assets) {
+                    for (k, v) in reward_anchors.assets.iter() {
+                        if state.warm.anchors_assets.get(k) != Some(v) {
+                            dirty_anchor_assets.insert(k);
+                        }
                     }
-                }
-                for k in state.warm.anchors_assets.keys() {
-                    if !reward_anchors.assets.contains_key(k) {
-                        dirty_anchor_assets.insert(k);
+                    for k in state.warm.anchors_assets.keys() {
+                        if !reward_anchors.assets.contains_key(k) {
+                            dirty_anchor_assets.insert(k);
+                        }
                     }
                 }
                 let mut dirty_anchor_quotes: std::collections::HashSet<(&str, &Key)> =
                     std::collections::HashSet::new();
-                for (k, v) in &reward_anchors.quotes {
-                    if state.warm.anchors_quotes.get(k) != Some(v) {
-                        dirty_anchor_quotes.insert((k.0.as_str(), &k.1));
+                if !Arc::ptr_eq(&state.warm.anchors_quotes, &reward_anchors.quotes) {
+                    for (k, v) in reward_anchors.quotes.iter() {
+                        if state.warm.anchors_quotes.get(k) != Some(v) {
+                            dirty_anchor_quotes.insert((k.0.as_str(), &k.1));
+                        }
                     }
-                }
-                for k in state.warm.anchors_quotes.keys() {
-                    if !reward_anchors.quotes.contains_key(k) {
-                        dirty_anchor_quotes.insert((k.0.as_str(), &k.1));
+                    for k in state.warm.anchors_quotes.keys() {
+                        if !reward_anchors.quotes.contains_key(k) {
+                            dirty_anchor_quotes.insert((k.0.as_str(), &k.1));
+                        }
                     }
                 }
                 let mut prior_by_key: std::collections::HashMap<JobPtrKey, usize> =
@@ -2281,8 +2289,8 @@ impl Scoped {
                 job_books,
                 job_has_factors,
                 numeraire: bankroll.numeraire.clone(),
-                anchors_assets: reward_anchors.assets.clone(),
-                anchors_quotes: reward_anchors.quotes.clone(),
+                anchors_assets: Arc::clone(&reward_anchors.assets),
+                anchors_quotes: Arc::clone(&reward_anchors.quotes),
                 exposed_jobs,
                 had_solicitations: !snapshot.solicitations.is_empty(),
                 scopes: warm_entries,
@@ -3442,7 +3450,8 @@ mod tests {
         let (rebound, _) = build(&mut directory, 2, &rewards, &funding);
         assert!(!Arc::ptr_eq(&next.domain, &rebound.domain));
         assert_eq!(next.id, rebound.id);
-        rewards.assets.insert(name.1.clone(), BTreeSet::from([funds.numeraire.clone()]));
+        Arc::make_mut(&mut rewards.assets)
+            .insert(name.1.clone(), BTreeSet::from([funds.numeraire.clone()]));
         let (changed, _) = build(&mut directory, 2, &rewards, &funding);
         assert!(!Arc::ptr_eq(&rebound.domain, &changed.domain));
         let mut other = scope::Funding::default();
@@ -4303,7 +4312,7 @@ mod tests {
                 .collect();
 
             let mut anchors4 = Anchors::default();
-            anchors4.assets.insert(
+            Arc::make_mut(&mut anchors4.assets).insert(
                 (b"kalshi market".to_vec(), b"UNRELATED-ANCHOR".to_vec()),
                 BTreeSet::from([(b"currency".to_vec(), b"USD".to_vec())]),
             );
@@ -4379,11 +4388,8 @@ mod tests {
             // Adversarial control (Cut 6): adding a non-numeraire `anchors_assets` entry on one
             // scope's OWN listing must dirty that scope and register it in `mark_jobs`.
             let target_listing = cut5.menus[0].domain.claims[0].listing.clone();
-            let mut anchors6 = Anchors {
-                assets: anchors4.assets.clone(),
-                quotes: anchors4.quotes.clone(),
-            };
-            anchors6.assets.insert(
+            let mut anchors6 = anchors4.clone();
+            Arc::make_mut(&mut anchors6.assets).insert(
                 target_listing.clone(),
                 BTreeSet::from([(b"currency".to_vec(), b"EUR".to_vec())]),
             );

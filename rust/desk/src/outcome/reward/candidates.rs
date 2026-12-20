@@ -61,6 +61,7 @@ pub struct RewardIndex {
         std::collections::HashMap<Key, Vec<std::sync::Arc<super::Scored>>>,
     >,
     pub(super) anchors: BTreeMap<(usize, Key), std::sync::Arc<super::AnchorPair>>,
+    pub(super) anchor_state: Option<super::AnchorState>,
 }
 
 impl RewardIndex {
