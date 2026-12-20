@@ -395,6 +395,58 @@ impl GuardBook {
         }
     }
 
+    /// Incrementally apply `O(|Δ|)` `SemGen` upserts and removals pushed from `DirectSystemOne`
+    /// at `cut`, updating only touched keys in `live_semgens` and checking only resting orders
+    /// indexed under those changed keys in `by_semgen` (zero full-table clones on quiet ticks).
+    pub fn observe_semgen_delta(&self, cut: u64, upserts: &[(u64, u64)], removals: &[u64]) {
+        if upserts.is_empty() && removals.is_empty() {
+            return;
+        }
+        let mut index = self.lock();
+        index.last_cut = index.last_cut.max(cut);
+        index.semgen_cut = index.semgen_cut.max(cut);
+        let mut touched: Vec<u64> = Vec::new();
+        for &(k, v) in upserts {
+            let changed = index.live_semgens.insert(k, v) != Some(v);
+            if changed {
+                touched.push(k);
+            }
+        }
+        for &k in removals {
+            if index.live_semgens.remove(&k).is_some() {
+                touched.push(k);
+            }
+        }
+        if touched.is_empty() || index.by_semgen.is_empty() {
+            return;
+        }
+        let mut breached: Vec<Order> = Vec::new();
+        for key_hash in touched {
+            if let Some(orders) = index.by_semgen.get(&key_hash) {
+                for order in orders {
+                    let Some((_, guard)) = index.semantic_orders.get(order) else { continue };
+                    let mismatch = guard.sem_gens.iter().any(|&(kh, expected)| {
+                        index.live_semgens.get(&kh) != Some(&expected)
+                    });
+                    if mismatch {
+                        breached.push(order.clone());
+                    }
+                }
+            }
+        }
+        if breached.is_empty() {
+            return;
+        }
+        let breach_cut = cut.max(index.semgen_cut);
+        let sent = self.emit_breaches(&mut index, breached, breach_cut);
+        drop(index);
+        if sent {
+            if let Some(wake) = self.wake.get() {
+                wake();
+            }
+        }
+    }
+
     /// Route `ListingDeclared` / `AgreementTerms` digest updates exclusively through
     /// [`Self::observe_declarations`] from the authoritative `View` fold (which holds checkpointed
     /// standing state across restarts) instead of reconstructing partial events on `MarketLane`.
@@ -1483,6 +1535,52 @@ mod tests {
         guards.observe_semgens(13, BTreeMap::from([(k1, d1_new)]));
         let b = breaches.try_recv().expect("evicted semgen key must breach");
         assert_eq!((b.client_order_id.as_str(), b.cut), ("ord-k2", 13));
+        assert!(!guards.has_semgen_guards());
+        assert_eq!(
+            guards.check_semantic_pre_send(&guard_missing, 100),
+            Err("semantic_guard_semgen_changed")
+        );
+
+        // Incremental O(|Δ|) `observe_semgen_delta`: upsert `k2`, preserve `k1`, mutate `k1`, remove `k2`.
+        let guard_k1_new = SemanticGuard {
+            declarations: Vec::new(),
+            open_listings: Vec::new(),
+            sources: Vec::new(),
+            valid_until_ns: None,
+            sem_gens: vec![(k1, d1_new)],
+        };
+        guards.observe_semgen_delta(14, &[(k2, d2)], &[]);
+        assert_eq!(guards.check_semantic_pre_send(&guard_k1_new, 100), Ok(()));
+        assert_eq!(guards.check_semantic_pre_send(&guard_missing, 100), Ok(()));
+        guards.register_semantic(
+            "ord-delta-k1".to_owned(),
+            "kalshi".to_owned(),
+            "acct-1".to_owned(),
+            guard_k1_new.clone(),
+        );
+        guards.register_semantic(
+            "ord-delta-k2".to_owned(),
+            "kalshi".to_owned(),
+            "acct-1".to_owned(),
+            guard_missing.clone(),
+        );
+        // No-op upsert (same value) causes zero breach.
+        guards.observe_semgen_delta(15, &[(k1, d1_new)], &[]);
+        assert!(breaches.try_recv().is_err());
+        // Mutating `k1` via delta breaches ONLY `ord-delta-k1`, leaving `ord-delta-k2` alive.
+        guards.observe_semgen_delta(16, &[(k1, d1)], &[]);
+        let b = breaches.try_recv().expect("delta upsert mutation must breach");
+        assert_eq!((b.client_order_id.as_str(), b.cut), ("ord-delta-k1", 16));
+        assert!(breaches.try_recv().is_err());
+        assert_eq!(
+            guards.check_semantic_pre_send(&guard_k1_new, 100),
+            Err("semantic_guard_semgen_changed")
+        );
+        assert_eq!(guards.check_semantic_pre_send(&guard_missing, 100), Ok(()));
+        // Removing `k2` via delta immediately breaches `ord-delta-k2` and fails pre-send closed.
+        guards.observe_semgen_delta(17, &[], &[k2]);
+        let b = breaches.try_recv().expect("delta removal must breach");
+        assert_eq!((b.client_order_id.as_str(), b.cut), ("ord-delta-k2", 17));
         assert!(!guards.has_semgen_guards());
         assert_eq!(
             guards.check_semantic_pre_send(&guard_missing, 100),
