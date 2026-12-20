@@ -548,6 +548,13 @@ impl Ladder {
 /// bounds what the whole market keeps of this: at most one cut per receipt inside it.
 pub const CHANGE_WINDOW: u64 = 1 << 20;
 
+/// Scope bytes of authoritative fixing publisher streams, retained across arbitrary horizons.
+const PUBLISHER_SCOPE: &[u8] = b"publisher";
+
+// classified(estimated_band): non-publisher continuous telemetry (such as play-by-play game stats and per-market venue counters) expires after 15 minutes without updates, keeping Market::ticks bounded while preserving live indicative quotes and IV streams (which refresh every few seconds) and all authoritative publisher fixing streams indefinitely
+/// Retention horizon for non-publisher continuous stream ticks without fresh updates (15 minutes).
+const TELEMETRY_TICK_HORIZON_NS: u64 = 900_000_000_000;
+
 /// A full book as one socket states it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SocketBook {
@@ -866,6 +873,9 @@ pub struct Market {
     /// Which cells each socket carries the top of book of.
     top_sockets: BTreeSet<(String, u64, usize)>,
     ticks: BTreeMap<StreamTickKey, StreamTickState>,
+    /// Deterministic expiry index `(last_wall_ns, key)` for non-publisher telemetry ticks,
+    /// rebuilt from `ticks` on decode so checkpoints and live folds evict identically.
+    tick_deadlines: BTreeSet<(u64, StreamTickKey)>,
     trade_prints: u64,
     /// Listings that ended, and those whose cells retired ([`Market::retire_ended`]).
     ending: Ending,
@@ -931,6 +941,7 @@ impl Market {
             return;
         }
         self.retire_ended(cut);
+        self.evict_stale_ticks(stamp.wall_ns);
         if let Some(listing) = event.ends() {
             self.ending.ended.insert((cut, scoped_key(listing.id())));
         }
@@ -1383,10 +1394,30 @@ impl Market {
         }
     }
 
+    fn is_retained_indefinitely(key: &StreamTickKey) -> bool {
+        key.0 .0 == PUBLISHER_SCOPE
+    }
+
+    fn evict_stale_ticks(&mut self, wall_ns: u64) {
+        let Some(cutoff) = wall_ns.checked_sub(TELEMETRY_TICK_HORIZON_NS) else {
+            return;
+        };
+        while let Some((ts, key)) = self.tick_deadlines.first().cloned() {
+            if ts >= cutoff {
+                break;
+            }
+            self.tick_deadlines.remove(&(ts, key.clone()));
+            if self.ticks.remove(&key).is_some() {
+                self.changed.series.insert((key.0, key.1));
+            }
+        }
+    }
+
     /// One tick of a published series: the latest by its stated instant stands.
     pub fn tick(&mut self, key: StreamTickKey, state: StreamTickState) {
         // Even an older valid_at can replace the physical cell behind a grant.
         self.changed.series.insert((key.0.clone(), key.1.clone()));
+        let expirable = !Self::is_retained_indefinitely(&key);
         match self.ticks.get_mut(&key) {
             Some(existing) => {
                 let older = match (&existing.valid_at, &state.valid_at) {
@@ -1394,6 +1425,10 @@ impl Market {
                     (Some(_), None) | (None, Some(_)) | (None, None) => false,
                 };
                 if !older {
+                    if expirable {
+                        self.tick_deadlines.remove(&(existing.stamp.wall_ns, key.clone()));
+                        self.tick_deadlines.insert((state.stamp.wall_ns, key));
+                    }
                     existing.value = state.value;
                     existing.unit = state.unit;
                     existing.valid_at = state.valid_at;
@@ -1402,6 +1437,9 @@ impl Market {
                 }
             }
             None => {
+                if expirable {
+                    self.tick_deadlines.insert((state.stamp.wall_ns, key.clone()));
+                }
                 self.ticks.insert(key, state);
             }
         }
@@ -2230,6 +2268,75 @@ mod tests {
         let top = f.market.top("venue", &m).expect("the top stands");
         assert!(top.bids.first() == Some(BookLevel { price: ratio(1, 7), qty: Q::from_u64(u64::MAX) }));
     }
+
+    #[test]
+    fn stale_non_publisher_telemetry_ticks_evict_deterministically_while_publisher_fixings_stay() {
+        use crate::encoding::{decode_all, Encoded};
+        use exact::name::{Asset, Party, Quantity};
+        use exact::unit::{Denominator, Dimension, UnitSpec};
+        let unit = UnitSpec::of(
+            Dimension::Asset { asset: Asset::of(Scoped::of(b"iso", b"USD")) },
+            Denominator::One,
+            exact::num::PosQ::one(),
+        );
+        let pub_party = Party::of(Scoped::of(b"publisher", b"spdji"));
+        let pub_qty = Quantity::of(Scoped::of(b"index", b"SPX"));
+        let tel_party = Party::of(Scoped::of(b"venue", b"kalshi"));
+        let stale_qty = Quantity::of(Scoped::of(b"kalshi game_stats", b"g1:pl1:pts"));
+        let fresh_qty = Quantity::of(Scoped::of(b"kalshi game_stats", b"g1:pl2:pts"));
+        let tick = |party: &Party, quantity: &Quantity, v: u64| Event::StreamTick {
+            party: party.clone(),
+            quantity: quantity.clone(),
+            stream_label: "v".to_owned(),
+            value: Q::from_u64(v),
+            unit: unit.clone(),
+            valid_at: None,
+        };
+        let t0: u64 = 1_797_200_000_000_000_000;
+        let mut f = Folded::default();
+        let mut clocks = MarketClockIndex::default();
+        f.apply(1, stamp(t0), &tick(&pub_party, &pub_qty, 6000));
+        f.apply(2, stamp(t0), &tick(&tel_party, &stale_qty, 1));
+        f.apply(3, stamp(t0), &tick(&tel_party, &fresh_qty, 2));
+        let cut1 = f.cut_u64();
+        let _ = clocks.freeze(&mut f.market, cut1, &BTreeSet::new());
+        assert_eq!(f.market.stream_ticks().len(), 3);
+
+        // Refresh fresh_qty mid-horizon so it survives past t0 + horizon.
+        let t_mid = t0 + TELEMETRY_TICK_HORIZON_NS / 2;
+        f.apply(4, stamp(t_mid), &tick(&tel_party, &fresh_qty, 3));
+
+        // Encode/decode checkpoint and verify identical deterministic eviction across both.
+        let mut bytes = Vec::new();
+        f.market.encode(&mut bytes);
+        let mut restored = decode_all::<Market>(&bytes).unwrap();
+        let t_late = t0 + TELEMETRY_TICK_HORIZON_NS + 1;
+        let noop = Event::TradePrint {
+            origin: "kalshi".to_owned(),
+            listing: mkt("K"),
+            price: Q::one(),
+            qty: Q::one(),
+            side: None,
+            trade_id: String::new(),
+            event_ts: None,
+            sending_ts: None,
+        };
+        f.apply(5, stamp(t_late), &noop);
+        restored.apply_delivery(5, stamp(t_late), &noop, false, None, |_| OriginState {
+            epoch: 0,
+            in_maintenance: false,
+        });
+        assert_eq!(f.market.stream_ticks().len(), 2);
+        assert_eq!(restored.stream_ticks().len(), 2);
+        assert_eq!(f.market.stream_ticks_of(&pub_qty).len(), 1, "publisher fixing must stay forever");
+        assert_eq!(f.market.stream_ticks_of(&fresh_qty).len(), 1, "refreshed telemetry must stay");
+        assert!(f.market.stream_ticks_of(&stale_qty).is_empty(), "stale telemetry must evict");
+
+        let cut2 = f.cut_u64();
+        let snap = clocks.freeze(&mut f.market, cut2, &BTreeSet::new());
+        assert_eq!(snap.stream(&(scoped_key(tel_party.id()), scoped_key(stale_qty.id()))), None);
+        assert!(snap.stream(&(scoped_key(pub_party.id()), scoped_key(pub_qty.id()))).is_some());
+    }
 }
 
 // ---- The market's byte form ([`crate::encoding`]): a checkpoint is the whole fold, the market
@@ -2252,7 +2359,7 @@ crate::encoding::record!(Folded { view, market });
 /// appended (a cell's slot is its place), so they are rebuilt and never written.
 impl crate::encoding::Encoded for Market {
     fn encode(&self, out: &mut Vec<u8>) {
-        let Market { changed: _, slots: _, by_origin: _, cells, sockets, top_sockets, ticks, trade_prints, ending, apart: _ } = self;
+        let Market { changed: _, slots: _, by_origin: _, cells, sockets, top_sockets, ticks, tick_deadlines: _, trade_prints, ending, apart: _ } = self;
         cells.encode(out);
         sockets.encode(out);
         top_sockets.encode(out);
@@ -2272,6 +2379,15 @@ impl crate::encoding::Encoded for Market {
             }
             by_origin.entry(cell.origin.clone()).or_default().push(slot);
         }
+        let sockets: BTreeSet<(String, u64, usize)> = crate::encoding::Encoded::decode(input)?;
+        let top_sockets: BTreeSet<(String, u64, usize)> = crate::encoding::Encoded::decode(input)?;
+        let ticks: BTreeMap<StreamTickKey, StreamTickState> = crate::encoding::Encoded::decode(input)?;
+        let mut tick_deadlines = BTreeSet::new();
+        for (key, state) in &ticks {
+            if !Self::is_retained_indefinitely(key) {
+                tick_deadlines.insert((state.stamp.wall_ns, key.clone()));
+            }
+        }
         Ok(Market {
             changed: ChangedSlots {
                 series: BTreeSet::new(),
@@ -2281,9 +2397,10 @@ impl crate::encoding::Encoded for Market {
             slots,
             by_origin,
             cells,
-            sockets: crate::encoding::Encoded::decode(input)?,
-            top_sockets: crate::encoding::Encoded::decode(input)?,
-            ticks: crate::encoding::Encoded::decode(input)?,
+            sockets,
+            top_sockets,
+            ticks,
+            tick_deadlines,
             trade_prints: crate::encoding::Encoded::decode(input)?,
             ending: crate::encoding::Encoded::decode(input)?,
             apart: false,
@@ -2293,7 +2410,7 @@ impl crate::encoding::Encoded for Market {
         use crate::encoding::field;
         // Every field is written or rebuilt: one added stops the build here.
         let _ = |market: Market| {
-            let Market { changed: _, slots: _, by_origin: _, cells: _, sockets: _, top_sockets: _, ticks: _, trade_prints: _, ending: _, apart: _ } = market;
+            let Market { changed: _, slots: _, by_origin: _, cells: _, sockets: _, top_sockets: _, ticks: _, tick_deadlines: _, trade_prints: _, ending: _, apart: _ } = market;
         };
         form.record(
             std::any::type_name::<Self>(),

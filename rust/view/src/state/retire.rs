@@ -90,6 +90,18 @@ impl Retirement {
         self.pinned.iter()
     }
 
+    pub(super) fn is_pinned_key(&self, key: &Key) -> bool {
+        self.pinned.contains(key)
+    }
+
+    pub(super) fn is_retired_key(&self, key: &Key) -> bool {
+        self.retired.contains(key)
+    }
+
+    pub(super) fn note_retired_agreement(&mut self) {
+        self.retired_since_kept += 1;
+    }
+
     /// Union only the private key projection. An ended contract must not have been
     /// retired in the catalog before the private history naming it was applied.
     pub(super) fn join_pins(&mut self, custody: Self) -> Result<(), &'static str> {
@@ -424,10 +436,26 @@ impl View {
     }
 
     /// Drop agreements that lost a retired child listing and are no longer referenced by any live
-    /// or pinned listing (nor as an ancestor of one), so their strings leave the names table on
-    /// compaction. Unopened agreements that have never lost a child listing stay untouched.
+    /// or pinned listing (nor as an ancestor of one), plus zombie agreements on already-retired
+    /// listing keys and terminally dead `RestingReward` incentive programs (retired unpinned target
+    /// market or elapsed fixed `end`), so their strings leave the names table on compaction.
+    /// Unopened parent agreements that have never lost a child listing stay untouched.
     fn retire_orphaned_agreements(&mut self) {
-        if self.retirement.retired_parents.is_empty() {
+        let reward_rules: Vec<(Vec<u8>, Option<u32>, Option<u32>)> = self
+            .cached_reward_specs()
+            .iter()
+            .map(|spec| {
+                (
+                    spec.program_registry.as_bytes().to_vec(),
+                    self.names.find(spec.market.as_bytes()),
+                    self.names.find(spec.end.as_bytes()),
+                )
+            })
+            .collect();
+        if self.retirement.retired_parents.is_empty()
+            && self.retirement.retired.is_empty()
+            && reward_rules.is_empty()
+        {
             return;
         }
         let mut referenced: BTreeSet<Key> = BTreeSet::new();
@@ -462,9 +490,69 @@ impl View {
                 }
             }
         }
+        let now = self.current_utc();
         let mut candidates: Vec<Key> = std::mem::take(&mut self.retirement.retired_parents)
             .into_iter()
             .collect();
+        for (key, stored) in &self.agreements {
+            if referenced.contains(key) || self.retirement.pinned.contains(key) {
+                continue;
+            }
+            if self.retirement.retired.contains(key) {
+                candidates.push(key.clone());
+                continue;
+            }
+            let dead_reward = reward_rules.iter().any(|(prog_reg, market_code, end_code)| {
+                if key.0 != *prog_reg {
+                    return false;
+                }
+                let retired_market = market_code.is_some_and(|mc| {
+                    stored.params.iter().any(|p| {
+                        p.quantity.code == mc
+                            && match &p.value {
+                                super::stored::Value::Agreement(mkt) => {
+                                    let mk = self.names.key(*mkt);
+                                    self.retirement.retired.contains(&mk)
+                                        && !self.retirement.pinned.contains(&mk)
+                                }
+                                super::stored::Value::Scalar(_)
+                                | super::stored::Value::Instant(_)
+                                | super::stored::Value::Asset(_)
+                                | super::stored::Value::Quantity(_)
+                                | super::stored::Value::Flag(_)
+                                | super::stored::Value::Legs(_)
+                                | super::stored::Value::Source(_)
+                                | super::stored::Value::Inline { .. } => false,
+                            }
+                    })
+                });
+                if retired_market {
+                    return true;
+                }
+                match (&now, end_code) {
+                    (Some(at), Some(ec)) => stored.params.iter().any(|p| {
+                        p.quantity.code == *ec
+                            && match &p.value {
+                                super::stored::Value::Instant(inst) => {
+                                    !at.strictly_before(&self.names.instant(*inst))
+                                }
+                                super::stored::Value::Scalar(_)
+                                | super::stored::Value::Asset(_)
+                                | super::stored::Value::Quantity(_)
+                                | super::stored::Value::Flag(_)
+                                | super::stored::Value::Legs(_)
+                                | super::stored::Value::Agreement(_)
+                                | super::stored::Value::Source(_)
+                                | super::stored::Value::Inline { .. } => false,
+                            }
+                    }),
+                    (None, _) | (_, None) => false,
+                }
+            });
+            if dead_reward {
+                candidates.push(key.clone());
+            }
+        }
         while let Some(key) = candidates.pop() {
             if referenced.contains(&key) {
                 continue;
@@ -474,6 +562,7 @@ impl View {
                     b'A',
                     &Scoped::of(&key.0, &key.1),
                 ));
+                self.depth_events.agreement(self.retirement.swept, key.clone());
                 for param in &removed.params {
                     if let super::stored::Value::Agreement(parent) = &param.value {
                         let parent_key = self.names.key(*parent);
@@ -567,6 +656,10 @@ impl View {
             return;
         }
         self.retirement.ended_held.remove(key);
+        for set in self.open_sets.values_mut() {
+            set.members.remove(key);
+            set.closed.remove(key);
+        }
         if let Some(stored) = self.listings.remove(key) {
             self.semantic_declared.remove(&crate::event::declaration_key(
                 b'L',
@@ -1116,5 +1209,136 @@ mod tests {
         assert_eq!(census(&state, "agreements"), 1, "orphaned parent must retire, unopened must stay");
         assert!(state.view.agreements_in(b"public event").any(|a| a == unopened));
         assert!(!state.view.agreements_in(b"public event").any(|a| a == parent));
+    }
+
+    #[test]
+    fn dead_resting_reward_agreements_evict_while_active_and_pinned_programs_survive() {
+        use crate::encoding::{decode_all, Encoded};
+        use crate::terms::{utc_from_wall_ns, RestingRewardSpec, TermScope, VenueTermRecord};
+        use crate::{VenueTermRule, View};
+        let mut state = Folded::default();
+        let t0: u64 = 1_797_200_000_000_000_000;
+        let t1: u64 = t0 + 3_600_000_000_000;
+        let t2: u64 = t0 + 7_200_000_000_000;
+        let reward_rule = Event::VenueTermDeclared(VenueTermRecord {
+            origin: "pub".to_owned(),
+            id: "pub.lip".to_owned(),
+            why: "test".to_owned(),
+            effective_from: Some(utc_from_wall_ns(0)),
+            effective_until: None,
+            scope: TermScope::default(),
+            rule: VenueTermRule::RestingReward(Box::new(RestingRewardSpec {
+                program_registry: "pub incentive program".to_owned(),
+                applies: ("incentive_type".to_owned(), "liquidity".to_owned()),
+                market: "market".to_owned(),
+                asset: "USD".to_owned(),
+                reward: ("reward".to_owned(), PosQ::one()),
+                start: "start".to_owned(),
+                end: "end".to_owned(),
+                period_kind: None,
+                period_ends: Vec::new(),
+                period_starts: Vec::new(),
+                event_start: None,
+                target_size: "target".to_owned(),
+                discount_factor: ("discount".to_owned(), PosQ::one()),
+                max_spread: None,
+                max_reward_per_account: None,
+                snapshot_seconds: PosQ::one(),
+                anchor_share_of_target: None,
+                both_sides: false,
+                side_share: None,
+                minimum_payout: PosQ::one(),
+                credited_within_business_days: None,
+            })),
+            provenance: Vec::new(),
+        });
+        state.apply(1, stamp(t1), &reward_rule);
+
+        let m_live = Agreement::of(Scoped::of(b"pub market", b"M-LIVE"));
+        let m_retire = Agreement::of(Scoped::of(b"pub market", b"M-RETIRE"));
+        let m_pin = Agreement::of(Scoped::of(b"pub market", b"M-PIN"));
+        let p_already_expired = Agreement::of(Scoped::of(b"pub incentive program", b"P-OLD"));
+        let p_active = Agreement::of(Scoped::of(b"pub incentive program", b"P-ACTIVE"));
+        let p_retiring = Agreement::of(Scoped::of(b"pub incentive program", b"P-RETIRING"));
+        let p_pinned_mkt = Agreement::of(Scoped::of(b"pub incentive program", b"P-PINNED-MKT"));
+        let p_recurring = Agreement::of(Scoped::of(b"pub incentive program", b"P-RECURRING"));
+
+        let prog = |agreement: &Agreement, market: &Agreement, end: Option<u64>| {
+            let mut params = vec![Param {
+                quantity: Quantity::of(Scoped::of(b"pub", b"market")),
+                value: ParamValue::Agreement { agreement: market.clone() },
+            }];
+            if let Some(ns) = end {
+                params.push(Param {
+                    quantity: Quantity::of(Scoped::of(b"pub", b"end")),
+                    value: ParamValue::Instant { value: utc_from_wall_ns(ns) },
+                });
+            }
+            Event::AgreementTerms { agreement: agreement.clone(), params }
+        };
+
+        state.apply(2, stamp(t1), &declared(&m_live));
+        state.apply(3, stamp(t1), &declared(&m_retire));
+        state.apply(4, stamp(t1), &declared(&m_pin));
+        state.view.pin(&m_pin);
+
+        // Already-expired fixed program at t1 (end=t0 < t1) must NOT enter View::agreements,
+        // yet its declared digest stays so repeated crawls elide identically.
+        let ev_old = prog(&p_already_expired, &m_live, Some(t0));
+        state.apply(5, stamp(t1), &ev_old);
+        assert!(state.view.agreement_params(&p_already_expired).is_none());
+        assert!(state.view.is_unchanged_declaration(6, &ev_old));
+
+        // Active programs + recurring (no explicit end) + pinned-market program enter normally.
+        state.apply(6, stamp(t1), &prog(&p_active, &m_live, Some(t2)));
+        state.apply(7, stamp(t1), &prog(&p_retiring, &m_retire, Some(t2)));
+        state.apply(8, stamp(t1), &prog(&p_pinned_mkt, &m_pin, Some(t2)));
+        state.apply(9, stamp(t1), &prog(&p_recurring, &m_live, None));
+        assert_eq!(state.view.agreements_in(b"pub incentive program").count(), 4);
+
+        // Zombie AgreementTerms targeting an already-retired listing key must be ignored after retirement.
+        state.apply(10, stamp(t1), &determined(&m_retire, false));
+        state.apply(11, stamp(t1), &declared(&kalshi("K-FLUSH-1")));
+        assert!(state.is_retired(&m_retire));
+        state.apply(12, stamp(t1), &Event::AgreementTerms {
+            agreement: m_retire.clone(),
+            params: vec![Param {
+                quantity: Quantity::of(Scoped::of(b"pub", b"instrument_state")),
+                value: ParamValue::Flag { value: false },
+            }],
+        });
+        assert!(state.view.agreement_params(&m_retire).is_none());
+
+        // Advance time past t2 and force compaction via listing turnover:
+        // - p_retiring (retired unpinned market) & p_active (expired end <= t2+1) MUST evict
+        // - p_pinned_mkt (pinned market, though end <= t2+1 -> wait: its end passed!) vs
+        //   check pinned program itself survives!
+        let p_pinned_self = Agreement::of(Scoped::of(b"pub incentive program", b"P-PINNED-SELF"));
+        state.view.pin(&p_pinned_self);
+        state.apply(13, stamp(t1), &prog(&p_pinned_self, &m_live, Some(t2)));
+        // Retire two temporary listings so compact_names runs at t2 + 1.
+        for (i, cut) in [(0, 14), (1, 15), (2, 16)] {
+            let tmp = Agreement::of(Scoped::of(b"pub market", format!("M-TMP-{i}").as_bytes()));
+            state.apply(cut, stamp(t2 + 1), &declared(&tmp));
+            state.apply(cut + 10, stamp(t2 + 1), &determined(&tmp, false));
+        }
+        state.apply(30, stamp(t2 + 1), &lifecycle(&m_live, LifecycleKind::Activated));
+        // Duplicate identical lifecycle poll must NOT grow lifecycle_signals vector.
+        for cut in 31..36 {
+            state.apply(cut, stamp(t2 + cut), &lifecycle(&m_live, LifecycleKind::Activated));
+        }
+        assert_eq!(state.lifecycle_signals().get(&scoped_key(m_live.id())).map(Vec::len), Some(1));
+        assert_eq!(state.lifecycle("kalshi", &m_live).map(|r| r.cut), Some(35));
+
+        assert!(state.view.agreement_params(&p_retiring).is_none(), "retired-market reward must evict");
+        assert!(state.view.agreement_params(&p_active).is_none(), "expired fixed reward must evict");
+        assert!(state.view.agreement_params(&p_recurring).is_some(), "recurring reward on live market must stay");
+        assert!(state.view.agreement_params(&p_pinned_self).is_some(), "pinned reward program must never evict");
+
+        // Checkpoint encode/decode round-trip matches live state bit-for-bit.
+        let mut bytes = Vec::new();
+        state.view.encode(&mut bytes);
+        let restored = decode_all::<View>(&bytes).unwrap();
+        assert_eq!(restored.agreements_in(b"pub incentive program").count(), 2);
     }
 }

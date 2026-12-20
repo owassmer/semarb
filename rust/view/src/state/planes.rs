@@ -219,6 +219,7 @@ impl View {
             term_changes: Default::default(),
             rfq_deadlines: Default::default(),
             structural_terms_cache: Default::default(),
+            reward_specs_cache: Default::default(),
             semantic_declared: Default::default(),
             custody_only: false,
         };

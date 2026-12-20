@@ -129,6 +129,11 @@ impl Names {
         self.decoded(number)
     }
 
+    /// The instant a stored instant holds.
+    pub(crate) fn instant(&self, number: u32) -> UtcInstant {
+        self.decoded(number)
+    }
+
     pub(crate) fn name(&mut self, id: &Scoped) -> Name {
         Name {
             registry: self.number(id.registry()),

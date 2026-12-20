@@ -1356,19 +1356,20 @@ impl Event {
         }
     }
 
-    /// The listing this event restates, where it restates one: its declaration, a lifecycle
-    /// signal, or a forecast of it. For a retired listing such an event changes nothing
-    /// ([`crate::View::is_retired`]). A determination or a settlement's finality is not one: it
-    /// refines the listing's outcome, which retirement keeps, so a venue's later statement of the
-    /// value it settled on (Kalshi's `expiration_value`, read after its lifecycle stream's settle)
-    /// or a conflicting final still reaches it.
+    /// The listing this event restates, where it restates one: its declaration, standing
+    /// agreement terms attached directly to its key, a lifecycle signal, or a forecast of it.
+    /// For a retired listing such an event changes nothing ([`crate::View::is_retired`]). A
+    /// determination or a settlement's finality is not one: it refines the listing's outcome,
+    /// which retirement keeps, so a venue's later statement of the value it settled on (Kalshi's
+    /// `expiration_value`, read after its lifecycle stream's settle) or a conflicting final still
+    /// reaches it.
     pub fn restates_listing(&self) -> Option<&Agreement> {
         match self {
             Event::ListingDeclared { listing, .. } | Event::ForecastIssued { listing, .. } => Some(listing),
+            Event::AgreementTerms { agreement, .. } => Some(agreement),
             Event::LifecycleSignal { target, .. } => Some(target),
             Event::Determination { .. }
             | Event::SettlementFinalized { .. }
-            | Event::AgreementTerms { .. }
             | Event::AccountTerms { .. }
             | Event::AccountLifecycle { .. }
             | Event::VenueTermDeclared(_)

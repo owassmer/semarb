@@ -2358,6 +2358,32 @@ impl Rewards {
         }
     }
 
+    fn remove_program(&mut self, id: &Key) {
+        self.remove_refusal(id);
+        self.open.remove(id);
+        let Some(removed) = self.programs.get(id).cloned() else {
+            return;
+        };
+        std::sync::Arc::make_mut(&mut self.programs).remove(id);
+        if let Some(commitment) = self.program_commitment.get_mut() {
+            commitment.set(program_key_hash(id), None);
+        }
+        std::sync::Arc::make_mut(&mut self.market_revisions).mark(removed.market.clone());
+        if let Some(ids) = std::sync::Arc::make_mut(&mut self.of_market).get_mut(&removed.market) {
+            ids.retain(|key| key != id);
+            if ids.is_empty() {
+                std::sync::Arc::make_mut(&mut self.of_market).remove(&removed.market);
+                self.dirty_grid_markets.insert(removed.market.clone());
+            }
+        }
+        if let Some(waiters) = self.waiting.get_mut(&removed.market) {
+            waiters.retain(|(key, _, _)| key != id);
+            if waiters.is_empty() {
+                self.waiting.remove(&removed.market);
+            }
+        }
+    }
+
     /// Apply only declaration events from `step` (resting-reward rules, agreement terms, and
     /// listings), skipping book scoring. Used during steady-state observation.
     pub fn observe_declarations(&mut self, view: &View, step: &intake::FoldOutcome) {
@@ -2367,15 +2393,32 @@ impl Rewards {
                     self.insert_rule(spec.program_registry.as_bytes().to_vec(), (**spec).clone());
                 }
             }
-            if let Event::AgreementTerms { agreement, params } = event {
+            if let Event::AgreementTerms { agreement, .. } = event {
                 let key = scoped_key(agreement.id());
-                self.read(view, agreement, params);
-                self.retry(view, &key);
+                match view.agreement_params(agreement) {
+                    Some(params) => {
+                        self.read(view, agreement, &params);
+                        self.retry(view, &key);
+                    }
+                    None => self.remove_program(&key),
+                }
             }
             if let Event::ListingDeclared { listing, .. } = event {
                 let key = scoped_key(listing.id());
                 self.remove_refusal(&key);
                 self.retry(view, &key);
+            }
+        }
+        if let Some(changes) = view.menu_changes_since(step.cut) {
+            for key in &changes.agreements {
+                if self.programs.contains_key(key) || self.refused.contains_key(key) {
+                    let agreement = exact::name::Agreement::of(exact::name::Scoped::of(
+                        &key.0, &key.1,
+                    ));
+                    if view.agreement_params(&agreement).is_none() {
+                        self.remove_program(key);
+                    }
+                }
             }
         }
     }

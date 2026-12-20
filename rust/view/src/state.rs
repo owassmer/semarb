@@ -1799,6 +1799,7 @@ pub struct View {
     /// `RestingReward` incentive periods with zero per-lookup allocation.
     structural_venue_terms: BTreeMap<String, BTreeSet<(String, String)>>,
     structural_terms_cache: std::sync::OnceLock<BTreeMap<String, Vec<VenueTermRecord>>>,
+    reward_specs_cache: std::sync::OnceLock<Vec<crate::terms::RestingRewardSpec>>,
     venue_term_records: BTreeMap<(String, String), Vec<Mag>>,
     rfqs: BTreeMap<(String, String), RfqRecord>,
     rfq_deadlines: RfqDeadlines,
@@ -2776,7 +2777,8 @@ impl View {
         }
         if let Event::AgreementTerms { agreement, params } = event {
             let Some(entry) = self.agreements.get(&key) else {
-                return false;
+                return self.is_dead_reward_agreement_params(&key, params)
+                    && *prev_digest == event.declaration_digest();
             };
             if entry.records.is_empty() {
                 return false;
@@ -2862,6 +2864,91 @@ impl View {
         self.cached_structural_terms()
             .values()
             .flat_map(|terms| terms.iter())
+    }
+
+    pub(super) fn cached_reward_specs(&self) -> &[crate::terms::RestingRewardSpec] {
+        self.reward_specs_cache.get_or_init(|| {
+            self.venue_terms
+                .values()
+                .filter_map(|record| match &record.rule {
+                    VenueTermRule::RestingReward(spec) => Some((**spec).clone()),
+                    VenueTermRule::PostingFormula(_)
+                    | VenueTermRule::FeeFormula(_)
+                    | VenueTermRule::OrderFeeFold(_)
+                    | VenueTermRule::Rebate(_)
+                    | VenueTermRule::BalancePrecision { .. }
+                    | VenueTermRule::LeastFill { .. }
+                    | VenueTermRule::PriceTick { .. }
+                    | VenueTermRule::TradingClose { .. }
+                    | VenueTermRule::ContractSpec(_)
+                    | VenueTermRule::OrderEndpoints(_)
+                    | VenueTermRule::RateQuota(_)
+                    | VenueTermRule::SharedBookMirror(_)
+                    | VenueTermRule::CashHistoryStreams(_)
+                    | VenueTermRule::FeedManifest(_)
+                    | VenueTermRule::CapitalEnvironment(_)
+                    | VenueTermRule::TransferEndpoint(_)
+                    | VenueTermRule::ConversionEndpoint(_) => None,
+                })
+                .collect()
+        })
+    }
+
+    /// Whether an incoming `AgreementTerms` belongs to a declared `RestingReward` incentive
+    /// program registry that can never pay future resting rewards — either because its target
+    /// market has already retired (and is unpinned) or its explicit fixed period `end` has
+    /// already elapsed at `current_utc` — while the program itself is not pinned.
+    pub(super) fn is_dead_reward_agreement_params(&self, key: &Key, params: &[Param]) -> bool {
+        if self.retirement.is_pinned_key(key) {
+            return false;
+        }
+        let specs = self.cached_reward_specs();
+        if specs.is_empty() {
+            return false;
+        }
+        let now = self.current_utc();
+        specs.iter().any(|spec| {
+            if key.0 != spec.program_registry.as_bytes() {
+                return false;
+            }
+            let market_retired = params.iter().any(|p| {
+                p.quantity.id().code() == spec.market.as_bytes()
+                    && match &p.value {
+                        ParamValue::Agreement { agreement } => {
+                            let mk = scoped_key(agreement.id());
+                            self.retirement.is_retired_key(&mk)
+                                && !self.retirement.is_pinned_key(&mk)
+                        }
+                        ParamValue::Scalar { .. }
+                        | ParamValue::Instant { .. }
+                        | ParamValue::Asset { .. }
+                        | ParamValue::Quantity { .. }
+                        | ParamValue::Flag { .. }
+                        | ParamValue::Legs { .. }
+                        | ParamValue::Source { .. }
+                        | ParamValue::Inline { .. } => false,
+                    }
+            });
+            if market_retired {
+                return true;
+            }
+            now.as_ref().is_some_and(|at| {
+                params.iter().any(|p| {
+                    p.quantity.id().code() == spec.end.as_bytes()
+                        && match &p.value {
+                            ParamValue::Instant { value: end } => !at.strictly_before(end),
+                            ParamValue::Scalar { .. }
+                            | ParamValue::Asset { .. }
+                            | ParamValue::Quantity { .. }
+                            | ParamValue::Flag { .. }
+                            | ParamValue::Legs { .. }
+                            | ParamValue::Agreement { .. }
+                            | ParamValue::Source { .. }
+                            | ParamValue::Inline { .. } => false,
+                        }
+                })
+            })
+        })
     }
 
     pub fn venue_term_records(&self, origin: &str, term_id: &str) -> &[Mag] {
@@ -3213,6 +3300,20 @@ impl View {
             }
             Event::AgreementTerms { agreement, params } => {
                 let key = scoped_key(agreement.id());
+                if self.is_dead_reward_agreement_params(&key, params) {
+                    if let Some((entity, digest)) = event.declares() {
+                        self.declared.insert(entity, digest);
+                    }
+                    if self.agreements.remove(&key).is_some() {
+                        self.semantic_declared.remove(&crate::event::declaration_key(
+                            b'A',
+                            agreement.id(),
+                        ));
+                        self.depth_events.agreement(cut, key);
+                        self.retirement.note_retired_agreement();
+                    }
+                    return;
+                }
                 let mut stated: Vec<stored::StoredParam> = Vec::with_capacity(params.len());
                 stored::upsert(
                     &mut stated,
@@ -3326,11 +3427,18 @@ impl View {
                 }
                 self.depth_events.terms(cut, record.origin.clone());
                 let is_reward = matches!(record.rule, VenueTermRule::RestingReward(_));
+                let was_reward = self
+                    .venue_terms
+                    .get(&key)
+                    .is_some_and(|prev| matches!(prev.rule, VenueTermRule::RestingReward(_)));
                 let was_structural = self
                     .structural_venue_terms
                     .get(&record.origin)
                     .is_some_and(|keys| keys.contains(&key));
                 self.venue_terms.insert(key.clone(), record.clone());
+                if is_reward || was_reward {
+                    self.reward_specs_cache = std::sync::OnceLock::new();
+                }
                 if is_reward {
                     if let Some(keys) = self.structural_venue_terms.get_mut(&record.origin) {
                         keys.remove(&key);
@@ -3516,23 +3624,34 @@ impl View {
                     }
                 }
                 let records = self.lifecycle_signals.entry(key.clone()).or_default();
-                let lifecycle_changed = !records.iter().rev().find(|r| r.origin == *origin).is_some_and(
-                    |prev| {
+                let same_pos = records
+                    .iter()
+                    .rposition(|r| r.origin == *origin)
+                    .filter(|&pos| {
+                        let prev = &records[pos];
                         prev.kind == *kind
                             && prev.detail == *detail
                             && prev.effective_at == *effective_at
-                    },
-                );
-                records.push(LifecycleRecord {
-                    origin: origin.clone(),
-                    target: target.clone(),
-                    kind: *kind,
-                    detail: detail.clone(),
-                    effective_at: effective_at.clone(),
-                    stamp,
-                    cut,
-                });
-                if lifecycle_changed {
+                    });
+                if let Some(pos) = same_pos {
+                    let mut rec = if pos + 1 == records.len() {
+                        records.pop().expect("valid lifecycle index")
+                    } else {
+                        records.remove(pos)
+                    };
+                    rec.stamp = stamp;
+                    rec.cut = cut;
+                    records.push(rec);
+                } else {
+                    records.push(LifecycleRecord {
+                        origin: origin.clone(),
+                        target: target.clone(),
+                        kind: *kind,
+                        detail: detail.clone(),
+                        effective_at: effective_at.clone(),
+                        stamp,
+                        cut,
+                    });
                     self.depth_events.lifecycle(cut, key);
                 }
             }
@@ -13446,5 +13565,5 @@ crate::encoding::record!(WordState { acting, started_cut, custody });
 crate::encoding::record!(Reserve { client_order_id, origin, account, asset, worst_debit, original_debit, worst_loss, order_intent, listing, body_sha256, body_bytes, governing_term_sources, dispatch_status, terminal_filled_cut });
 crate::encoding::record!(OrderPostingClosure { asset, posting_ids, remaining_debit });
 crate::encoding::record!(ForecastRecord { cut, model_training_cut, listing, probabilities, stamp });
-crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived cash_readers, term_changes, funding_index, depth_events, deliveries, bindings, adoption, reservation_index, reserve_notices, rfq_deadlines, structural_terms_cache, semantic_declared });
+crate::encoding::record!(View { cut, session_start, declared, decision_receipt, last_stamp, names, listings, listing_codes, agreements, account_terms, keeper_reports, account_lifecycles, venue_terms, structural_venue_terms, venue_term_records, rfqs, quotes, liquidity_reservations, liquidity_reservation_conflicts, liquidity_dispatches, origin_epoch, maintenance_active, payout_fixes, official_releases, observations, lifecycle_signals, clock_truths, accounts, account_positions, source_lineages, account_evidence_lineages, word, open_reserves, order_posting_closures, recoveries, order_id_to_client, order_addresses, released_zero_fill_reserves, committed_filled_loss, forecasts, history_revisions, account_changes, retirement, pinned, open_sets, custody_only; derived cash_readers, term_changes, funding_index, depth_events, deliveries, bindings, adoption, reservation_index, reserve_notices, rfq_deadlines, structural_terms_cache, reward_specs_cache, semantic_declared });
 crate::encoding::record!(OpenSet { members, completed, closed });
