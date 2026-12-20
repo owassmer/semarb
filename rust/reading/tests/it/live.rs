@@ -4091,3 +4091,32 @@ fn evict_ended_absorbs_sufficient_statistics_retracts_dead_clauses_and_matches_c
     assert_eq!(booted.graph().clause_count(), 0);
     Ok(())
 }
+
+#[test]
+fn teach_without_keeping_matches_kept_taught_counts_on_real_fixture() -> Result<(), String> {
+    let run = |keep: bool| -> Result<SystemOne, String> {
+        let (mut view, mut one) = folded_on(&[]);
+        if keep {
+            one.keep_lessons();
+        }
+        let fixture: Value = serde_json::from_str(LADDER).map_err(|e| e.to_string())?;
+        let series = serde_json::to_vec(&fixture["series"]).map_err(|e| e.to_string())?;
+        let event = serde_json::to_vec(&fixture["events_settled"]).map_err(|e| e.to_string())?;
+        frame(&mut view, &mut one, "kalshi", "rest/series", &series);
+        frame(&mut view, &mut one, "kalshi", "rest/events_settled", &event);
+        Ok(one)
+    };
+    let mut kept = run(true)?;
+    let unkept = run(false)?;
+    assert_eq!(
+        unkept.census().lessons,
+        kept.census().lessons,
+        "non-keeping fast path must record identical taught counts without cloning BindingTarget edges"
+    );
+    assert!(
+        !kept.take_lessons().is_empty() || kept.census().lessons.is_empty(),
+        "kept lessons queue must match recorded counts"
+    );
+    same_relation(&unkept.lowered()?, &kept.lowered()?)?;
+    Ok(())
+}

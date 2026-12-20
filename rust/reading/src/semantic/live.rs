@@ -4728,6 +4728,38 @@ impl SystemOne {
         if alternatives.len() != admitted.len() {
             return Err("a narrowing whose programs and verdicts differ in number".into());
         }
+        if !self.keeping {
+            if !listed.layers().iter().any(|(_, len)| *len > 0) {
+                return Err("a case whose texts are all empty".into());
+            }
+            let leaves = crate::semantic::determination::leaves_over(&listed.slots()?);
+            let mut seen = BTreeSet::new();
+            let mut distinct = 0usize;
+            let mut compatible = 0usize;
+            for g in alternatives {
+                let target = crate::semantic::determination::program_target(&g, &leaves)?;
+                if !seen.insert(target) {
+                    continue;
+                }
+                distinct += 1;
+                if pays(&g, trial) {
+                    compatible += 1;
+                }
+            }
+            // classified(wire_fact): a choice is between two alternatives at least
+            if distinct < 2 {
+                return Ok(());
+            }
+            if compatible == 0 {
+                return Err(format!(
+                    "all {distinct} candidate interpretations refuted by observed outcomes"
+                ));
+            }
+            if compatible < distinct {
+                *self.taught.entry(TASK.into()).or_default() += 1;
+            }
+            return Ok(());
+        }
         let mut candidates: Vec<CandidateInterpretation> = Vec::new();
         for g in alternatives {
             let edges = listed.edges(&g)?;
@@ -4788,6 +4820,13 @@ impl SystemOne {
         let compatible: Vec<bool> = programs.iter().map(|g| pays(g, trial)).collect();
         // classified(wire_fact): a choice is between two alternatives at least
         if programs.len() < 2 || !compatible.contains(&true) || !compatible.contains(&false) {
+            return Ok(());
+        }
+        if !self.keeping {
+            if !listed.layers().iter().any(|(_, len)| *len > 0) {
+                return Err("a case whose texts are all empty".into());
+            }
+            *self.taught.entry(READING_TASK.into()).or_default() += 1;
             return Ok(());
         }
         let claim_key = self.claims.key(claim);
