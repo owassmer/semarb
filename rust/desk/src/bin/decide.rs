@@ -5371,13 +5371,11 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
         {
             // classified(measured_machine): cap one batched empirical pause during ledger bursts so `<ring>.changes` never laps
             const EMP_BATCH_MAX: Duration = Duration::from_millis(250);
-            let mut emp_batch: Option<(empirical::DecisionGuard<'_>, bool, Instant)> = None;
+            let mut emp_batch: Option<(empirical::DecisionGuard<'_>, empirical::GridDirty, Instant)> = None;
             loop {
                 if until == Some(tally.cut) {
                     if let Some((mut guard, dirty, _)) = emp_batch.take() {
-                        if dirty {
-                            guard.refresh_grids(follower.view());
-                        }
+                        guard.refresh_grids(follower.view(), &dirty);
                     }
                 }
                 deliver(&mut tally, chain)?;
@@ -5394,19 +5392,22 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                         if let Some(emp) = &empirical {
                             let (guard, dirty, started_batch) = match emp_batch.as_mut() {
                                 Some(batch) => batch,
-                                None => emp_batch.insert((emp.pause_for_decision()?, false, Instant::now())),
+                                None => emp_batch.insert((
+                                    emp.pause_for_decision()?,
+                                    empirical::GridDirty::default(),
+                                    Instant::now(),
+                                )),
                             };
-                            *dirty |= guard.apply_step(
+                            guard.apply_step(
                                 prior_cut,
                                 &applied.receipt,
                                 &mut follower,
                                 &applied.outcome,
+                                dirty,
                             )?;
                             if started_batch.elapsed() >= EMP_BATCH_MAX {
                                 if let Some((mut guard, dirty, _)) = emp_batch.take() {
-                                    if dirty {
-                                        guard.refresh_grids(follower.view());
-                                    }
+                                    guard.refresh_grids(follower.view(), &dirty);
                                 }
                             }
                         }
@@ -5416,9 +5417,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                     Followed::Gap { .. } => {
                         // Flush any dirty grids and drop the batched guard before `emp.jump` reacquires.
                         if let Some((mut guard, dirty, _)) = emp_batch.take() {
-                            if dirty {
-                                guard.refresh_grids(follower.view());
-                            }
+                            guard.refresh_grids(follower.view(), &dirty);
                         }
                         // The rings overwrote steps decide had not taken. Stand at the stores'
                         // newest frontier instead of reading the history between.
@@ -5447,9 +5446,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 }
             }
             if let Some((mut guard, dirty, _)) = emp_batch.take() {
-                if dirty {
-                    guard.refresh_grids(follower.view());
-                }
+                guard.refresh_grids(follower.view(), &dirty);
             }
         }
         let terminal = until == Some(tally.cut);

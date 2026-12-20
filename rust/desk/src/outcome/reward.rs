@@ -878,6 +878,13 @@ pub(crate) type VenueGrid = (PosQ, Option<ReserveStep>);
 #[derive(Clone, Default)]
 pub struct RewardGridSnapshot {
     cut: u64,
+    origins: BTreeSet<String>,
+    /// Reverse index: ancestor agreement key -> active reward markets inheriting from it.
+    by_ancestor: BTreeMap<Key, BTreeSet<Key>>,
+    /// Forward index: active reward market -> its last resolved ancestor keys.
+    ancestors_of: BTreeMap<Key, Vec<Key>>,
+    /// Earliest future `VenueTermDeclared` effective window boundary (`> snapshot_at_ns`).
+    next_term_boundary_ns: Option<u64>,
     grids: std::collections::HashMap<(String, Key), Option<VenueGrid>>,
 }
 
@@ -1323,6 +1330,9 @@ pub struct Rewards {
     grid_cache_cut: u64,
     grid_cache: BTreeMap<(String, Key), Option<VenueGrid>>,
     grid_time_bounded: BTreeMap<String, bool>,
+    // Derived delta of `of_market` keys added/removed since the last `RewardGridSnapshot` refresh.
+    dirty_grid_markets: BTreeSet<Key>,
+    dirty_grid_reset: bool,
 }
 
 fn horizon_ns(octave: u32) -> Option<u64> {
@@ -1924,6 +1934,8 @@ impl Rewards {
         self.of_market = Default::default();
         self.bindings = Default::default();
         self.refused.clear();
+        self.dirty_grid_markets.clear();
+        self.dirty_grid_reset = true;
     }
 
     /// Record one declaration event (`VenueTermDeclared` or `AgreementTerms`) without touching
@@ -1959,6 +1971,8 @@ impl Rewards {
         self.of_market = Default::default();
         self.bindings = Default::default();
         self.refused.clear();
+        self.dirty_grid_markets.clear();
+        self.dirty_grid_reset = true;
         for (agreement, params) in agreements.values() {
             self.read(view, agreement, params);
         }
@@ -2046,6 +2060,8 @@ impl Rewards {
             grid_cache_cut: 0,
             grid_cache: BTreeMap::new(),
             grid_time_bounded: BTreeMap::new(),
+            dirty_grid_markets: BTreeSet::new(),
+            dirty_grid_reset: false,
         }
     }
 
@@ -2164,14 +2180,17 @@ impl Rewards {
         self.first_print_ns.clear();
     }
 
-    fn venue_grid(
+    fn venue_grid_with_resolver(
         view: &View,
+        resolver: &mut view::ListingResolver<'_>,
         origin: &str,
         listing: &exact::name::Agreement,
         at: &UtcInstant,
-    ) -> Option<VenueGrid> {
-        let declared = view.listing(listing)?;
-        match crate::markout::Fold::venue_for(view, origin, &declared, None, at) {
+    ) -> (Option<VenueGrid>, Vec<Key>) {
+        let Some((declared, lineage)) = resolver.listing_with_lineage(listing) else {
+            return (None, Vec::new());
+        };
+        let grid = match crate::markout::Fold::venue_for(view, origin, &declared, None, at) {
             Ok((venue_res, _, tick, _, _)) => {
                 let step = match venue_res {
                     Ok(crate::markout::cash::Venue::Claim(terms)) => reserve_step_for_terms(&terms),
@@ -2183,7 +2202,18 @@ impl Rewards {
                 Some((tick, step))
             }
             Err(_) => None,
-        }
+        };
+        (grid, lineage)
+    }
+
+    fn venue_grid(
+        view: &View,
+        origin: &str,
+        listing: &exact::name::Agreement,
+        at: &UtcInstant,
+    ) -> Option<VenueGrid> {
+        let mut resolver = view.listing_resolver();
+        Self::venue_grid_with_resolver(view, &mut resolver, origin, listing, at).0
     }
 
     /// A gap clears open windows. Prints drained before a full reread
@@ -2253,32 +2283,206 @@ impl Rewards {
         }
     }
 
-    /// Snapshot the resolved price-tick grids for every market covered by an active reward
-    /// program so an off-thread empirical accumulator can fold market changes without borrowing
-    /// or cloning `view::View`.
-    pub fn snapshot_grids(&self, view: &View, at: &UtcInstant) -> RewardGridSnapshot {
+    fn snapshot_origins(view: &View) -> BTreeSet<String> {
         let mut origins: BTreeSet<String> = view
             .venue_terms()
             .values()
             .map(|t| t.origin.clone())
             .collect();
         origins.extend(view.origin_states().into_keys());
-        let mut grids = std::collections::HashMap::new();
+        origins
+    }
+
+    fn next_term_boundary_ns(view: &View, at: &UtcInstant) -> Option<u64> {
+        let at_ns = word(at.ticks_ns())?;
+        let mut earliest: Option<u64> = None;
+        for term in view.venue_terms().values() {
+            for bound in term.effective_from.iter().chain(&term.effective_until) {
+                if let Some(ns) = word(bound.ticks_ns()) {
+                    if ns > at_ns {
+                        earliest = Some(match earliest {
+                            Some(prev) => prev.min(ns),
+                            None => ns,
+                        });
+                    }
+                }
+            }
+        }
+        earliest
+    }
+
+    fn record_market_ancestors(
+        market: &Key,
+        lineage: Vec<Key>,
+        by_ancestor: &mut BTreeMap<Key, BTreeSet<Key>>,
+        ancestors_of: &mut BTreeMap<Key, Vec<Key>>,
+    ) {
+        if let Some(old_lineage) = ancestors_of.remove(market) {
+            for anc in old_lineage {
+                if let Some(children) = by_ancestor.get_mut(&anc) {
+                    children.remove(market);
+                    if children.is_empty() {
+                        by_ancestor.remove(&anc);
+                    }
+                }
+            }
+        }
+        if !lineage.is_empty() {
+            for anc in &lineage {
+                by_ancestor
+                    .entry(anc.clone())
+                    .or_default()
+                    .insert(market.clone());
+            }
+            ancestors_of.insert(market.clone(), lineage);
+        }
+    }
+
+    /// Clear tracked reward-market membership deltas after building a fresh cold snapshot.
+    pub fn clear_grid_dirty(&mut self) {
+        self.dirty_grid_markets.clear();
+        self.dirty_grid_reset = false;
+    }
+
+    /// Whether any reward market entered, left, or reset since the last grid refresh.
+    pub fn has_dirty_grid_markets(&self) -> bool {
+        self.dirty_grid_reset || !self.dirty_grid_markets.is_empty()
+    }
+
+    /// Snapshot the resolved price-tick grids for every market covered by an active reward
+    /// program so an off-thread empirical accumulator can fold market changes without borrowing
+    /// or cloning `view::View`. Shares one [`view::ListingResolver`] across all markets.
+    pub fn snapshot_grids(&self, view: &View, at: &UtcInstant) -> RewardGridSnapshot {
+        let origins = Self::snapshot_origins(view);
+        let next_term_boundary_ns = Self::next_term_boundary_ns(view, at);
+        let mut resolver = view.listing_resolver();
+        let mut grids = std::collections::HashMap::with_capacity(self.of_market.len());
+        let mut by_ancestor: BTreeMap<Key, BTreeSet<Key>> = BTreeMap::new();
+        let mut ancestors_of: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
         for market in self.of_market.keys() {
             let listing = exact::name::Agreement::of(exact::name::Scoped::of(&market.0, &market.1));
+            let mut recorded_lineage = false;
             for origin in &origins {
                 if !view::Listing::registry_belongs_to(&market.0, origin) {
                     continue;
                 }
                 let cache_key = (origin.clone(), market.clone());
-                grids
-                    .entry(cache_key)
-                    .or_insert_with(|| Self::venue_grid(view, origin, &listing, at));
+                if let std::collections::hash_map::Entry::Vacant(slot) = grids.entry(cache_key) {
+                    let (grid, lineage) = Self::venue_grid_with_resolver(
+                        view,
+                        &mut resolver,
+                        origin,
+                        &listing,
+                        at,
+                    );
+                    if !recorded_lineage {
+                        Self::record_market_ancestors(
+                            market,
+                            lineage,
+                            &mut by_ancestor,
+                            &mut ancestors_of,
+                        );
+                        recorded_lineage = true;
+                    }
+                    slot.insert(grid);
+                }
             }
         }
         RewardGridSnapshot {
             cut: view.cut_u64(),
+            origins,
+            by_ancestor,
+            ancestors_of,
+            next_term_boundary_ns,
             grids,
+        }
+    }
+
+    /// Incrementally refresh `snap` in place in `O(|Δ|)` time, touching only reward markets
+    /// affected by `dirty_listings`, `dirty_agreements` (via `by_ancestor`), or `of_market`
+    /// membership changes. Falls back to a full `ListingResolver`-backed rebuild only when
+    /// `full` is set, `of_market` was reset, the active origin set changed, or a time-bounded
+    /// venue term boundary was crossed. Bit-for-bit identical to [`Self::snapshot_grids`].
+    pub fn refresh_grids_in_place(
+        &mut self,
+        snap: &mut RewardGridSnapshot,
+        view: &View,
+        at: &UtcInstant,
+        full: bool,
+        dirty_listings: &BTreeSet<Key>,
+        dirty_agreements: &BTreeSet<Key>,
+    ) {
+        let reset = std::mem::take(&mut self.dirty_grid_reset);
+        let dirty_members = std::mem::take(&mut self.dirty_grid_markets);
+        let at_ns = word(at.ticks_ns());
+        let crossed_boundary = snap
+            .next_term_boundary_ns
+            .is_some_and(|b| at_ns.is_none_or(|now| now >= b));
+        let current_origins = Self::snapshot_origins(view);
+        if full || reset || crossed_boundary || current_origins != snap.origins {
+            *snap = self.snapshot_grids(view, at);
+            return;
+        }
+        snap.cut = view.cut_u64();
+        let mut to_update: BTreeSet<Key> = BTreeSet::new();
+        for market in dirty_members {
+            to_update.insert(market);
+        }
+        for listing in dirty_listings {
+            if self.of_market.contains_key(listing) {
+                to_update.insert(listing.clone());
+            }
+        }
+        for agreement in dirty_agreements {
+            if self.of_market.contains_key(agreement) {
+                to_update.insert(agreement.clone());
+            }
+            if let Some(children) = snap.by_ancestor.get(agreement) {
+                for child in children {
+                    if self.of_market.contains_key(child) {
+                        to_update.insert(child.clone());
+                    }
+                }
+            }
+        }
+        if to_update.is_empty() {
+            return;
+        }
+        let mut resolver = view.listing_resolver();
+        for market in to_update {
+            if !self.of_market.contains_key(&market) {
+                for origin in &snap.origins {
+                    if view::Listing::registry_belongs_to(&market.0, origin) {
+                        snap.grids.remove(&(origin.clone(), market.clone()));
+                    }
+                }
+                Self::record_market_ancestors(
+                    &market,
+                    Vec::new(),
+                    &mut snap.by_ancestor,
+                    &mut snap.ancestors_of,
+                );
+                continue;
+            }
+            let listing = exact::name::Agreement::of(exact::name::Scoped::of(&market.0, &market.1));
+            let mut recorded_lineage = false;
+            for origin in &snap.origins {
+                if !view::Listing::registry_belongs_to(&market.0, origin) {
+                    continue;
+                }
+                let (grid, lineage) =
+                    Self::venue_grid_with_resolver(view, &mut resolver, origin, &listing, at);
+                if !recorded_lineage {
+                    Self::record_market_ancestors(
+                        &market,
+                        lineage,
+                        &mut snap.by_ancestor,
+                        &mut snap.ancestors_of,
+                    );
+                    recorded_lineage = true;
+                }
+                snap.grids.insert((origin.clone(), market.clone()), grid);
+            }
         }
     }
 
@@ -2455,17 +2659,22 @@ impl Rewards {
                     ids.retain(|key| key != &id);
                     if ids.is_empty() {
                         std::sync::Arc::make_mut(&mut self.of_market).remove(&previous.market);
+                        self.dirty_grid_markets.insert(previous.market.clone());
                     }
                 }
             }
         }
         self.program_prefix.take();
         std::sync::Arc::make_mut(&mut self.bindings).mark(id.clone());
+        let is_new_market = !self.of_market.contains_key(&program.market);
         let listed = std::sync::Arc::make_mut(&mut self.of_market)
             .entry(program.market.clone())
             .or_default();
         if !listed.contains(&id) {
             listed.push(id.clone());
+        }
+        if is_new_market {
+            self.dirty_grid_markets.insert(program.market.clone());
         }
         std::sync::Arc::make_mut(&mut self.programs).insert(id, program);
     }
@@ -5294,6 +5503,103 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn incremental_reward_grid_refresh_matches_cold_across_unrelated_listing_ancestor_and_program_changes()
+    {
+        let (fold, listing, _, _, _, _, _) = crate::outcome::tests::eth_market();
+        let mut view = Folded { view: fold.view().clone(), market: Default::default() };
+        let at = view.view.current_utc().expect("recorded market utc");
+        let m_key = scoped_key(listing.id());
+
+        let mut rewards = Rewards::default();
+        let mut p1 = program(1000, q(1, 2), Q::zero(), false, None);
+        p1.market = m_key.clone();
+        rewards.state((b"prog".to_vec(), b"p1".to_vec()), p1.clone());
+
+        let mut snap = rewards.snapshot_grids(&view.view, &at);
+        rewards.clear_grid_dirty();
+        let cold0 = rewards.snapshot_grids(&view.view, &at);
+        assert!(snap.grids == cold0.grids);
+        assert!(
+            snap.grids.values().any(Option::is_some),
+            "resolved VenueGrid must be Some at recorded 2026 UTC instant"
+        );
+
+        // 1. Unrelated listing/agreement edits leave grids bit-exact with zero dirty recomputation.
+        let other_key = (m_key.0.clone(), b"UNRELATED-MKT".to_vec());
+        let unrelated_listings: BTreeSet<Key> = [other_key.clone()].into();
+        let unrelated_agreements: BTreeSet<Key> = [(b"ev".to_vec(), b"UNRELATED-EV".to_vec())].into();
+        rewards.refresh_grids_in_place(
+            &mut snap,
+            &view.view,
+            &at,
+            false,
+            &unrelated_listings,
+            &unrelated_agreements,
+        );
+        assert!(snap.grids == cold0.grids);
+
+        // 2. Direct ListingDeclared tick change on a reward market refreshes that market incrementally.
+        // `eth_market()` has Kalshi `price_ranges` with step `0.001` at band 0 (`price range step[0]`);
+        // updating both `price range step[0]`/`[1]`/`[2]` and `price_tick` to `0.005` visibly moves the grid.
+        let src = view
+            .view
+            .listing(&listing)
+            .expect("declared listing")
+            .constituting_source;
+        let new_tick = Q::from_u64_ratio(Sign::Pos, 5, PosMag::from_u64(1000).unwrap());
+        let step_param = |name: &[u8]| exact::schema::Param {
+            quantity: exact::name::Quantity::of(exact::name::Scoped::of(b"term", name)),
+            value: exact::schema::ParamValue::Scalar { value: new_tick.clone() },
+        };
+        let decl_update = Event::ListingDeclared {
+            listing: listing.clone(),
+            constituting_source: src,
+            params: vec![
+                step_param(b"price_tick"),
+                step_param(b"price range step[0]"),
+                step_param(b"price range step[1]"),
+                step_param(b"price range step[2]"),
+            ],
+            legs: Vec::new(),
+        };
+        let next_cut = view.cut_u64() + 1;
+        view.apply(
+            next_cut,
+            view::Stamp { wall_ns: 3 * NS_PER_SECOND, monotonic_ns: 3 * NS_PER_SECOND },
+            &decl_update,
+        );
+        let dirty_listings: BTreeSet<Key> = [m_key.clone()].into();
+        rewards.refresh_grids_in_place(
+            &mut snap,
+            &view.view,
+            &at,
+            false,
+            &dirty_listings,
+            &BTreeSet::new(),
+        );
+        let cold1 = rewards.snapshot_grids(&view.view, &at);
+        assert!(snap.grids == cold1.grids, "incremental tick update must equal cold snapshot bit-for-bit");
+        assert!(snap.grids != cold0.grids, "tick mutation must visibly change resolved VenueGrid");
+
+        // 3. Moving program to a new market adds the new market and removes the old one cleanly.
+        let mut p1_moved = p1;
+        p1_moved.market = other_key;
+        rewards.state((b"prog".to_vec(), b"p1".to_vec()), p1_moved);
+        assert!(rewards.has_dirty_grid_markets());
+        rewards.refresh_grids_in_place(
+            &mut snap,
+            &view.view,
+            &at,
+            false,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+        let cold2 = rewards.snapshot_grids(&view.view, &at);
+        assert!(snap.grids == cold2.grids, "program market move must equal cold snapshot bit-for-bit");
+        assert!(!rewards.has_dirty_grid_markets());
+    }
 }
 
 mod checkpoint {
@@ -5306,7 +5612,7 @@ mod checkpoint {
     record!(Window { start_ns, price, tail_price, scores, spread_tier, last_ns, factor, integral, filled });
     record!(Program { market, reward, asset, period, target, discount, max_spread, snapshot_seconds,
         anchor_share, both_sides, side_share, whole_level, minimum_payout, payout_business_days });
-    record!(Rewards { rules, waiting, programs, of_market, open, kinds, first_print_ns, refused; derive program_prefix, retention, bindings, grid_cache_cut, grid_cache, grid_time_bounded });
+    record!(Rewards { rules, waiting, programs, of_market, open, kinds, first_print_ns, refused; derive program_prefix, retention, bindings, grid_cache_cut, grid_cache, grid_time_bounded, dirty_grid_markets, dirty_grid_reset });
 
     impl Store for Period {
         fn save(&self, out: &mut impl Write) -> io::Result<()> {

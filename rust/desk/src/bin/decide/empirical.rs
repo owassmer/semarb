@@ -72,16 +72,66 @@ fn current_utc(view: &View) -> exact::instant::UtcInstant {
     }
 }
 
-fn step_moves_reward_grids(step: &FoldOutcome) -> bool {
-    step.events.iter().any(|event| {
-        matches!(
-            event,
-            Event::VenueTermDeclared(_)
-                | Event::ListingDeclared { .. }
-                | Event::AgreementTerms { .. }
-                | Event::Maintenance { .. }
-        )
-    })
+/// Incremental reward-grid invalidation accumulated across a contiguous `poll_through` batch.
+#[derive(Default)]
+pub(super) struct GridDirty {
+    full: bool,
+    listings: std::collections::BTreeSet<view::Key>,
+    agreements: std::collections::BTreeSet<view::Key>,
+}
+
+impl GridDirty {
+    pub(super) fn is_empty(&self) -> bool {
+        !self.full && self.listings.is_empty() && self.agreements.is_empty()
+    }
+
+    pub(super) fn record_step(&mut self, step: &FoldOutcome) {
+        if self.full {
+            return;
+        }
+        for event in &step.events {
+            match event {
+                Event::VenueTermDeclared(_) | Event::Maintenance { .. } => {
+                    self.full = true;
+                    self.listings.clear();
+                    self.agreements.clear();
+                    return;
+                }
+                Event::ListingDeclared { listing, .. } => {
+                    self.listings.insert(view::scoped_key(listing.id()));
+                }
+                Event::AgreementTerms { agreement, .. } => {
+                    self.agreements.insert(view::scoped_key(agreement.id()));
+                }
+                Event::AccountTerms { .. }
+                | Event::AccountLifecycle { .. }
+                | Event::BookSnapshot { .. }
+                | Event::BookUpdates { .. }
+                | Event::TradePrint { .. }
+                | Event::RfqSignal { .. }
+                | Event::Determination { .. }
+                | Event::SettlementFinalized { .. }
+                | Event::StreamTick { .. }
+                | Event::OfficialRelease { .. }
+                | Event::LifecycleSignal { .. }
+                | Event::ClockReading { .. }
+                | Event::BalanceAttested { .. }
+                | Event::PositionAttested { .. }
+                | Event::CashPosting { .. }
+                | Event::OrderState { .. }
+                | Event::Fill { .. }
+                | Event::SourceServed { .. }
+                | Event::AccountSourceServed { .. }
+                | Event::SourceUnavailable { .. }
+                | Event::WordStated { .. }
+                | Event::OrderSubmitted { .. }
+                | Event::OrderDispatched { .. }
+                | Event::AccountEvidence { .. }
+                | Event::PositionEvidence { .. }
+                | Event::ForecastIssued { .. } => {}
+            }
+        }
+    }
 }
 
 /// Exclusive paused view over [`Core`] while the background empirical worker is parked between
@@ -190,15 +240,15 @@ impl DecisionGuard<'_> {
 
     /// Apply one verified catalog/custody ledger step to `prediction` against the exact
     /// empirical lane market while the background worker stays parked across a contiguous
-    /// `poll_through` batch. Returns `true` when the step may affect resolved reward grids so
-    /// the caller can rebuild `core.grids` once at the end of the batch.
+    /// `poll_through` batch, recording affected reward-grid keys into `dirty`.
     pub(super) fn apply_step(
         &mut self,
         prior_cut: u64,
         receipt: &Receipt,
         follower: &mut Follower,
         step: &FoldOutcome,
-    ) -> Result<bool, String> {
+        dirty: &mut GridDirty,
+    ) -> Result<(), String> {
         let core = self.core_mut();
         core.lane.apply_transition(&step.transition);
         core.prediction.cover(prior_cut, step.cut)?;
@@ -207,15 +257,26 @@ impl DecisionGuard<'_> {
         std::mem::swap(follower.market_mut(), &mut core.lane.market);
         applied?;
         core.cut = core.prediction.next();
-        Ok(step_moves_reward_grids(step))
+        dirty.record_step(step);
+        Ok(())
     }
 
-    /// Refresh the resolved reward tick-grid snapshot once after a contiguous batch of
-    /// catalog/custody steps before resuming the background empirical worker.
-    pub(super) fn refresh_grids(&mut self, view: &View) {
+    /// Incrementally refresh the resolved reward tick-grid snapshot in `O(|Δ|)` after a
+    /// contiguous batch of catalog/custody steps before resuming the background empirical worker.
+    pub(super) fn refresh_grids(&mut self, view: &View, dirty: &GridDirty) {
         let core = self.core_mut();
+        if dirty.is_empty() && !core.prediction.rewards.has_dirty_grid_markets() {
+            return;
+        }
         let now = current_utc(view);
-        core.grids = Arc::new(core.prediction.rewards.snapshot_grids(view, &now));
+        core.prediction.rewards.refresh_grids_in_place(
+            Arc::make_mut(&mut core.grids),
+            view,
+            &now,
+            dirty.full,
+            &dirty.listings,
+            &dirty.agreements,
+        );
     }
 
     /// Capture the exact decision-boundary CoW empirical snapshot and [`market::Read`] while the
@@ -278,7 +339,7 @@ pub(super) struct Handle {
 
 impl Handle {
     pub(super) fn start(
-        prediction: prediction::State,
+        mut prediction: prediction::State,
         feed: market::Feed,
         emp_market: Market,
         view: &View,
@@ -287,6 +348,7 @@ impl Handle {
         let run = feed.source.run();
         let now = current_utc(view);
         let grids = Arc::new(prediction.rewards.snapshot_grids(view, &now));
+        prediction.rewards.clear_grid_dirty();
         let lane = Lane::of(emp_market, view);
         let core = Arc::new(Mutex::new(Core {
             prediction,
@@ -409,6 +471,7 @@ impl Handle {
         core.lane = Lane::of(folded.market.clone(), &folded.view);
         let now = current_utc(&folded.view);
         core.grids = Arc::new(core.prediction.rewards.snapshot_grids(&folded.view, &now));
+        core.prediction.rewards.clear_grid_dirty();
         core.last_fills_snapshot = None;
         core.epoch = core.epoch.wrapping_add(1);
         core.cut = to;
