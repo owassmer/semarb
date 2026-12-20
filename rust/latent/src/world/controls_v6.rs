@@ -294,7 +294,27 @@ fn control_3_step0_isotropic_whitened_recall_retrieves_cfb_and_coinbase_for_kxbt
         cut += 1;
     }
 
-    // 2. Live upstream Reported(cfbenchmarks, BRTI)
+    // 2. Live upstream Reported(cfbenchmarks, BRTI) + ended historical OfficialRelease distractor
+    // (proving ended one-shot releases never pollute bulk coding or whiten while live StreamTicks do).
+    let bls_party = Party::of(Scoped::of(b"party", b"bls"));
+    let cpi_qty = Quantity::of(Scoped::of(b"release", b"CPI-HIST-2020"));
+    step_event(
+        &mut folded,
+        &mut history,
+        cut,
+        4_500_000_000,
+        Event::OfficialRelease {
+            party: bls_party,
+            quantity: cpi_qty,
+            period: "2020-01".into(),
+            value: Q::from_u64(260),
+            unit: usd_unit.clone(),
+            revision_seq: 0,
+            published_at: None,
+            valid_at: None,
+        },
+    );
+    cut += 1;
     let cfb_party = Party::of(Scoped::of(b"party", b"cfbenchmarks"));
     let brti_qty = Quantity::of(Scoped::of(b"index", b"BRTI"));
     step_event(

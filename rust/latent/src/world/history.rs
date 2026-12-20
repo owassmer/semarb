@@ -234,7 +234,7 @@ pub struct History {
     /// Newly tracked subjects awaiting text coding: listings, governing sources, and reported series.
     uncoded: Vec<(Subject, usize)>,
     last_scale: BTreeMap<Key, f32>,
-    reported_by_quantity: BTreeMap<Key, BTreeSet<Vec<u8>>>,
+    reported_by_quantity: BTreeMap<Key, BTreeMap<Vec<u8>, Subject>>,
     /// Verbatim stream labels seen on `Event::StreamTick` keyed by subject key.
     stream_labels: BTreeMap<Vec<u8>, String>,
     /// Declarative series metadata keyed by `(publisher, measure)`.
@@ -836,7 +836,7 @@ impl History {
                         self.reported_by_quantity
                             .entry(scoped_key(quantity.id()))
                             .or_default()
-                            .insert(key_buf.clone());
+                            .insert(key_buf.clone(), subject.clone());
                     }
                     if let Event::StreamTick { stream_label, .. } = event {
                         if !stream_label.is_empty()
@@ -913,9 +913,16 @@ impl History {
                             track.has_market_activity = true;
                         }
                         let queue_now = !track.queued_for_coding
-                            && matches!(subject, Subject::Agreement(_))
-                            && track.has_market_activity
-                            && !ended;
+                            && !ended
+                            && match &subject {
+                                Subject::Agreement(_) => track.has_market_activity,
+                                // An earlier one-shot `OfficialRelease` promoted live by a
+                                // continuous `StreamTick` enters bulk coding immediately.
+                                Subject::Reported { .. } => true,
+                                Subject::Source(_) | Subject::Intervention(_) | Subject::Desk => {
+                                    false
+                                }
+                            };
                         if queue_now {
                             track.queued_for_coding = true;
                         }
@@ -948,7 +955,11 @@ impl History {
                         let ended = anchor.ended;
                         let activity = event_carries_market_activity(event);
                         let queue_now = match &subject {
-                            Subject::Source(_) | Subject::Reported { .. } => true,
+                            Subject::Source(_) => true,
+                            // Skip bulk coding of 50k+ ended one-shot historical OfficialReleases
+                            // (live StreamTicks have ended == false and are coded immediately;
+                            // explicitly cited OfficialReleases are coded on demand in observe()).
+                            Subject::Reported { .. } => !ended,
                             Subject::Agreement(_) => activity && !ended,
                             Subject::Intervention(_) | Subject::Desk => false,
                         };
@@ -1314,8 +1325,14 @@ impl History {
                     if let Some(reporters) =
                         self.reported_by_quantity.get(&scoped_key(quantity.id()))
                     {
-                        for rep in reporters {
-                            record_link(&mut declared, &mut declared_subjects, None, rep.clone(), 0);
+                        for (rep_key, rep_subj) in reporters {
+                            record_link(
+                                &mut declared,
+                                &mut declared_subjects,
+                                Some(rep_subj.clone()),
+                                rep_key.clone(),
+                                0,
+                            );
                         }
                     }
                 }
