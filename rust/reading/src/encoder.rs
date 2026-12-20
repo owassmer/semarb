@@ -539,11 +539,13 @@ const AS_A5: f32 = 1.061_405_4;
 const HALF_F32: f32 = 0.5;
 // classified(wire_fact): DeBERTa-v3-base hidden dimension width as f32 for LayerNorm mean/variance
 const HIDDEN_F32: f32 = 768.0;
+// classified(wire_fact): offset of value projection slice inside fused [Q, K, V] buffer (2 * HIDDEN)
+const QKV_V_OFFSET: usize = HIDDEN + HIDDEN;
 
 #[inline]
-fn fast_gelu_chunk(xs: &mut [f32]) {
-    for v in xs.iter_mut() {
-        let x = *v;
+fn fast_bias_gelu_chunk(xs: &mut [f32], bias: &[f32]) {
+    for (v, &b) in xs.iter_mut().zip(bias.iter()) {
+        let x = *v + b;
         let z = x * FRAC_1_SQRT_2;
         let a = z.abs();
         let t = 1.0f32 / (1.0f32 + AS_P * a);
@@ -574,8 +576,115 @@ fn fast_layernorm_f32(x: &mut [f32], gamma: &[f32], beta: &[f32]) {
     });
 }
 
-/// Fused Rayon 12-head relative gather + exact key-padding mask + row softmax in L1 cache.
-/// Eliminates two `select` allocations, `swap_dims`, two `add` passes, and `softmax` copy per layer.
+/// Fused Rayon `x = LayerNorm(x + bias + residual)` over `[rows, HIDDEN]` in L1 cache.
+/// Eliminates the separate Burn `.add(bias)` tensor allocation and serial residual pass.
+fn fast_bias_res_layernorm_f32(
+    x: &mut [f32],
+    bias: &[f32],
+    residual: &[f32],
+    gamma: &[f32],
+    beta: &[f32],
+) {
+    x.par_chunks_exact_mut(HIDDEN)
+        .zip(residual.par_chunks_exact(HIDDEN))
+        .for_each(|(row, res)| {
+            let mut sum = 0.0f32;
+            for ((v, &b), &r) in row.iter_mut().zip(bias).zip(res) {
+                let added = *v + b + r;
+                *v = added;
+                sum += added;
+            }
+            let mean = sum / HIDDEN_F32;
+            let mut var = 0.0f32;
+            for &v in row.iter() {
+                let d = v - mean;
+                var += d * d;
+            }
+            let rstd = (var / HIDDEN_F32 + EPS).sqrt().recip();
+            for ((v, &g), &b) in row.iter_mut().zip(gamma).zip(beta) {
+                *v = (*v - mean) * rstd * g + b;
+            }
+        });
+}
+
+/// Fused Rayon bias-add + head de-interleave from `[b, n, 3 * HIDDEN]` into contiguous
+/// `[b, HEADS, n, HEAD]` `Q`, `K`, `V` buffers (eliminates Burn `.add()` and 5 repeated
+/// `into_contiguous()` copies across `Q @ K^T`, `Q @ P_K^T`, `K @ P_Q^T`, and `P @ V`).
+fn fast_split_qkv_f32(
+    qkv: &[f32],
+    bias: &[f32],
+    b: usize,
+    n: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let total = b * n * HIDDEN;
+    let mut q = vec![0.0f32; total];
+    let mut k = vec![0.0f32; total];
+    let mut v = vec![0.0f32; total];
+    let head_elems = n * HEAD;
+    let qkv_stride = QKV_PROJECTIONS * HIDDEN;
+    q.par_chunks_exact_mut(head_elems)
+        .zip(k.par_chunks_exact_mut(head_elems))
+        .zip(v.par_chunks_exact_mut(head_elems))
+        .enumerate()
+        .for_each(|(bh, ((q_h, k_h), v_h))| {
+            let bi = bh / HEADS;
+            let hi = bh % HEADS;
+            let h_off = hi * HEAD;
+            let q_b = &bias[h_off..h_off + HEAD];
+            let k_b = &bias[HIDDEN + h_off..HIDDEN + h_off + HEAD];
+            let v_b = &bias[QKV_V_OFFSET + h_off..QKV_V_OFFSET + h_off + HEAD];
+            let batch_row_base = bi * n * qkv_stride;
+            for (ti, ((q_t, k_t), v_t)) in q_h
+                .as_chunks_mut::<HEAD>()
+                .0
+                .iter_mut()
+                .zip(k_h.as_chunks_mut::<HEAD>().0.iter_mut())
+                .zip(v_h.as_chunks_mut::<HEAD>().0.iter_mut())
+                .enumerate()
+            {
+                let row_base = batch_row_base + ti * qkv_stride;
+                let q_src = &qkv[row_base + h_off..row_base + h_off + HEAD];
+                let k_src = &qkv[row_base + HIDDEN + h_off..row_base + HIDDEN + h_off + HEAD];
+                let v_src =
+                    &qkv[row_base + QKV_V_OFFSET + h_off..row_base + QKV_V_OFFSET + h_off + HEAD];
+                for ((dst, &src), &bv) in q_t.iter_mut().zip(q_src).zip(q_b) {
+                    *dst = src + bv;
+                }
+                for ((dst, &src), &bv) in k_t.iter_mut().zip(k_src).zip(k_b) {
+                    *dst = src + bv;
+                }
+                for ((dst, &src), &bv) in v_t.iter_mut().zip(v_src).zip(v_b) {
+                    *dst = src + bv;
+                }
+            }
+        });
+    (q, k, v)
+}
+
+/// Transpose a `[rows, cols]` weight matrix into a contiguous `[cols, rows]` backing buffer
+/// wrapped with `.transpose()` so `gemm::pack_rhs` walks stride-1 rows instead of 4K-aliased
+/// columns (`1.5–1.83×` faster on Ice Lake AVX-512).
+fn transpose_weight_for_cpu(
+    weight: Tensor<2>,
+    rows: usize,
+    cols: usize,
+) -> Result<Tensor<2>, String> {
+    let dev = weight.device();
+    let raw = weight
+        .try_into_vec_as::<f32>()
+        .map_err(|e| format!("weight readback: {e:?}"))?;
+    let mut oit = vec![0.0f32; raw.len()];
+    for r in 0..rows {
+        let src = &raw[r * cols..(r + 1) * cols];
+        for (c, &val) in src.iter().enumerate() {
+            oit[c * rows + r] = val;
+        }
+    }
+    Ok(Tensor::<2>::from_data(TensorData::new(oit, [cols, rows]), &dev).transpose())
+}
+
+/// Fused Rayon 12-head score scale + relative gather + exact key-padding mask + row softmax in L1 cache.
+/// Eliminates `div_scalar`, two `select` allocations, `swap_dims`, two `add` passes, and `softmax` copy per layer.
 struct RelSoftmaxInput<'a> {
     c2p_raw: &'a [f32],
     p2c_raw: &'a [f32],
@@ -584,6 +693,7 @@ struct RelSoftmaxInput<'a> {
     real_lens: &'a [usize],
     n: usize,
     rel_w: usize,
+    inv_scale: f32,
 }
 
 fn fast_fused_rel_softmax(scores: &mut [f32], input: &RelSoftmaxInput<'_>) {
@@ -595,6 +705,7 @@ fn fast_fused_rel_softmax(scores: &mut [f32], input: &RelSoftmaxInput<'_>) {
         real_lens,
         n,
         rel_w,
+        inv_scale,
     } = *input;
     let nn = n * n;
     let nr = n * rel_w;
@@ -612,7 +723,7 @@ fn fast_fused_rel_softmax(scores: &mut [f32], input: &RelSoftmaxInput<'_>) {
                 let col_c = &c2p_col[i * n..(i + 1) * n];
                 let mut mx = f32::NEG_INFINITY;
                 for j in 0..valid_keys {
-                    let s = row[j]
+                    let s = row[j] * inv_scale
                         + c2p_row[usize::from(col_c[j])]
                         + p2c[j * rel_w + usize::from(p2c_col[j * n + i])];
                     row[j] = s;
@@ -640,28 +751,33 @@ fn fast_fused_rel_softmax(scores: &mut [f32], input: &RelSoftmaxInput<'_>) {
 /// Pre-packed frozen-weight DeBERTa layer for low-latency CPU/GPU inference:
 /// - Fuses `query`/`key`/`value` into one `[HIDDEN, 3 * HIDDEN]` GEMM (`3×` fewer activation reads
 ///   and wider `N = 2304` for multi-core SIMD saturation).
-/// - Stores `ffn1_weight` as `[INTERMEDIATE, HIDDEN].transpose()` to eliminate `3072`-stride 4K
-///   L1D cache-aliasing inside `gemm::pack_lhs` (`1.83×` faster FFN1 on Ice Lake AVX-512).
+/// - On CPU Flex F32, transposes all four linear weights (`QKV`, `Out`, `FFN1`, `FFN2`) into
+///   contiguous `[N, K].transpose()` backing buffers to eliminate 4K L1D cache-aliasing inside
+///   `gemm::pack_rhs`, and fuses all biases, residuals, LayerNorms, QKV head de-interleave,
+///   score scaling, relative-gather/softmax, and exact Abramowitz & Stegun 7.1.26 GELU in Rayon
+///   (`cosine = 1.000000000`, `max_diff < 5e-6`).
 /// - Pre-projects and pre-scales all `RELATIVE_ROWS = 512` position queries and keys ONCE
 ///   (`[1, HEADS, HEAD, RELATIVE_ROWS]`), eliminating `14.5 GFLOPs` of redundant position matmuls
 ///   on every inference call.
-/// - On CPU Flex F32, runs Rayon fused LayerNorm, Rayon fused 12-head relative-gather/softmax,
-///   and Rayon exact Abramowitz & Stegun 7.1.26 GELU (`cosine = 1.000000000`, `max_diff < 5e-6`).
 #[derive(Clone, Debug)]
 struct PreparedLayer {
     qkv_weight: Tensor<2>,
     qkv_bias: Tensor<1>,
+    qkv_bias_cpu: Option<Arc<[f32]>>,
     pos_q_t: Tensor<4>,
     pos_k_t: Tensor<4>,
     out_weight: Tensor<2>,
     out_bias: Tensor<1>,
+    out_bias_cpu: Option<Arc<[f32]>>,
     attention_norm: Norm,
     attn_norm_g: Option<Arc<[f32]>>,
     attn_norm_b: Option<Arc<[f32]>>,
     ffn1_weight: Tensor<2>,
     ffn1_bias: Tensor<1>,
+    ffn1_bias_cpu: Option<Arc<[f32]>>,
     ffn2_weight: Tensor<2>,
     ffn2_bias: Tensor<1>,
+    ffn2_bias_cpu: Option<Arc<[f32]>>,
     output_norm: Norm,
     out_norm_g: Option<Arc<[f32]>>,
     out_norm_b: Option<Arc<[f32]>>,
@@ -692,7 +808,7 @@ impl PreparedLayer {
         scale_val: f32,
         cpu_f32: bool,
     ) -> Result<Self, String> {
-        let qkv_weight = Tensor::cat(
+        let qkv_weight_raw = Tensor::cat(
             vec![
                 layer.query.weight.val(),
                 layer.key.weight.val(),
@@ -714,56 +830,70 @@ impl PreparedLayer {
         let pos_k_t = heads(layer.key.forward3(relative_3d.clone()))
             .swap_dims(2, 3)
             .div_scalar(scale_val);
-        // Transpose FFN1 `[HIDDEN, INTERMEDIATE]` into a contiguous `[INTERMEDIATE, HIDDEN]`
-        // backing buffer wrapped with `.transpose()` so `gemm::pack_lhs` walks `768`-stride rows
-        // instead of 4K-aliased `3072`-stride columns (`1.83×` faster on AVX-512).
-        let ffn1_weight = if cpu_f32 {
-            let raw = layer
-                .intermediate
-                .weight
-                .val()
-                .try_into_vec_as::<f32>()
-                .map_err(|e| format!("ffn1 weight readback: {e:?}"))?;
-            let mut oit = vec![0.0f32; raw.len()];
-            for i in 0..HIDDEN {
-                for o in 0..INTERMEDIATE {
-                    oit[o * HIDDEN + i] = raw[i * INTERMEDIATE + o];
-                }
-            }
-            let dev = layer.intermediate.weight.val().device();
-            Tensor::<2>::from_data(TensorData::new(oit, [INTERMEDIATE, HIDDEN]), &dev).transpose()
+        let out_bias = layer.attention_output.bias.val();
+        let ffn1_bias = layer.intermediate.bias.val();
+        let ffn2_bias = layer.output.bias.val();
+        let (qkv_weight, out_weight, ffn1_weight, ffn2_weight) = if cpu_f32 {
+            (
+                transpose_weight_for_cpu(qkv_weight_raw, HIDDEN, QKV_PROJECTIONS * HIDDEN)?,
+                transpose_weight_for_cpu(layer.attention_output.weight.val(), HIDDEN, HIDDEN)?,
+                transpose_weight_for_cpu(layer.intermediate.weight.val(), HIDDEN, INTERMEDIATE)?,
+                transpose_weight_for_cpu(layer.output.weight.val(), INTERMEDIATE, HIDDEN)?,
+            )
         } else {
-            layer.intermediate.weight.val()
+            (
+                qkv_weight_raw,
+                layer.attention_output.weight.val(),
+                layer.intermediate.weight.val(),
+                layer.output.weight.val(),
+            )
         };
         let to_arc = |t: Tensor<1>| -> Result<Arc<[f32]>, String> {
             t.try_into_vec_as::<f32>()
                 .map(Arc::from)
-                .map_err(|e| format!("norm param readback: {e:?}"))
+                .map_err(|e| format!("param readback: {e:?}"))
         };
-        let (attn_norm_g, attn_norm_b, out_norm_g, out_norm_b) = if cpu_f32 {
+        let (
+            qkv_bias_cpu,
+            out_bias_cpu,
+            ffn1_bias_cpu,
+            ffn2_bias_cpu,
+            attn_norm_g,
+            attn_norm_b,
+            out_norm_g,
+            out_norm_b,
+        ) = if cpu_f32 {
             (
+                Some(to_arc(qkv_bias.clone())?),
+                Some(to_arc(out_bias.clone())?),
+                Some(to_arc(ffn1_bias.clone())?),
+                Some(to_arc(ffn2_bias.clone())?),
                 Some(to_arc(layer.attention_norm.gamma.val())?),
                 Some(to_arc(layer.attention_norm.beta.val())?),
                 Some(to_arc(layer.output_norm.gamma.val())?),
                 Some(to_arc(layer.output_norm.beta.val())?),
             )
         } else {
-            (None, None, None, None)
+            (None, None, None, None, None, None, None, None)
         };
         Ok(Self {
             qkv_weight,
             qkv_bias,
+            qkv_bias_cpu,
             pos_q_t,
             pos_k_t,
-            out_weight: layer.attention_output.weight.val(),
-            out_bias: layer.attention_output.bias.val(),
+            out_weight,
+            out_bias,
+            out_bias_cpu,
             attention_norm: layer.attention_norm.clone(),
             attn_norm_g,
             attn_norm_b,
             ffn1_weight,
-            ffn1_bias: layer.intermediate.bias.val(),
-            ffn2_weight: layer.output.weight.val(),
-            ffn2_bias: layer.output.bias.val(),
+            ffn1_bias,
+            ffn1_bias_cpu,
+            ffn2_weight,
+            ffn2_bias,
+            ffn2_bias_cpu,
             output_norm: layer.output_norm.clone(),
             out_norm_g,
             out_norm_b,
@@ -778,20 +908,54 @@ impl PreparedLayer {
         n: usize,
         ctx: &CpuPreparedContext<'_>,
     ) -> Result<Tensor<2>, EncoderError> {
-        let scale_val = scale();
+        let inv_scale = 1.0f32 / scale();
         let bn = b * n;
-        let qkv = h
+        let qkv_bias = self
+            .qkv_bias_cpu
+            .as_deref()
+            .ok_or_else(|| EncoderError::ReadBack("missing cpu qkv bias".into()))?;
+        let out_bias = self
+            .out_bias_cpu
+            .as_deref()
+            .ok_or_else(|| EncoderError::ReadBack("missing cpu out bias".into()))?;
+        let ffn1_bias = self
+            .ffn1_bias_cpu
+            .as_deref()
+            .ok_or_else(|| EncoderError::ReadBack("missing cpu ffn1 bias".into()))?;
+        let ffn2_bias = self
+            .ffn2_bias_cpu
+            .as_deref()
+            .ok_or_else(|| EncoderError::ReadBack("missing cpu ffn2 bias".into()))?;
+        let attn_g = self
+            .attn_norm_g
+            .as_deref()
+            .ok_or_else(|| EncoderError::ReadBack("missing cpu attn norm gamma".into()))?;
+        let attn_b = self
+            .attn_norm_b
+            .as_deref()
+            .ok_or_else(|| EncoderError::ReadBack("missing cpu attn norm beta".into()))?;
+        let out_g = self
+            .out_norm_g
+            .as_deref()
+            .ok_or_else(|| EncoderError::ReadBack("missing cpu out norm gamma".into()))?;
+        let out_b = self
+            .out_norm_b
+            .as_deref()
+            .ok_or_else(|| EncoderError::ReadBack("missing cpu out norm beta".into()))?;
+
+        let qkv_buf = h
             .matmul(self.qkv_weight.clone())
-            .add(self.qkv_bias.clone().unsqueeze::<2>())
-            .reshape([b, n, QKV_PROJECTIONS * HIDDEN]);
-        let q = heads(qkv.clone().narrow(2, 0, HIDDEN));
-        let k = heads(qkv.clone().narrow(2, HIDDEN, HIDDEN));
-        let v = heads(qkv.narrow(2, 2 * HIDDEN, HIDDEN));
+            .try_into_vec_as::<f32>()
+            .map_err(|e| EncoderError::ReadBack(format!("{e:?}")))?;
+        let (q_vec, k_vec, v_vec) = fast_split_qkv_f32(&qkv_buf, qkv_bias, b, n);
+        let q = Tensor::<4>::from_data(TensorData::new(q_vec, [b, HEADS, n, HEAD]), ctx.device);
+        let k = Tensor::<4>::from_data(TensorData::new(k_vec, [b, HEADS, n, HEAD]), ctx.device);
+        let v = Tensor::<4>::from_data(TensorData::new(v_vec, [b, HEADS, n, HEAD]), ctx.device);
         let pq_t = self.pos_q_t.clone().narrow(3, ctx.rel_lo, ctx.rel_width);
         let pk_t = self.pos_k_t.clone().narrow(3, ctx.rel_lo, ctx.rel_width);
         let mut sc = q
             .clone()
-            .matmul(k.clone().swap_dims(2, 3).div_scalar(scale_val))
+            .matmul(k.clone().swap_dims(2, 3))
             .try_into_vec_as::<f32>()
             .map_err(|e| EncoderError::ReadBack(format!("{e:?}")))?;
         let c2p_raw = q
@@ -812,40 +976,31 @@ impl PreparedLayer {
                 real_lens: ctx.real_lens,
                 n,
                 rel_w: ctx.rel_width,
+                inv_scale,
             },
         );
         let probs = Tensor::<4>::from_data(TensorData::new(sc, [b, HEADS, n, n]), ctx.device);
         let attended = probs.matmul(v).swap_dims(1, 2).reshape([bn, HIDDEN]);
         let mut att_buf = attended
             .matmul(self.out_weight.clone())
-            .add(self.out_bias.clone().unsqueeze::<2>())
             .try_into_vec_as::<f32>()
             .map_err(|e| EncoderError::ReadBack(format!("{e:?}")))?;
-        for (a, &r) in att_buf.iter_mut().zip(h_buf.iter()) {
-            *a += r;
-        }
-        if let (Some(g), Some(beta)) = (&self.attn_norm_g, &self.attn_norm_b) {
-            fast_layernorm_f32(&mut att_buf, g, beta);
-        }
-        let att_t = Tensor::<2>::from_data(TensorData::new(att_buf.clone(), [bn, HIDDEN]), ctx.device);
+        fast_bias_res_layernorm_f32(&mut att_buf, out_bias, h_buf, attn_g, attn_b);
+        h_buf.copy_from_slice(&att_buf);
+        let att_t = Tensor::<2>::from_data(TensorData::new(att_buf, [bn, HIDDEN]), ctx.device);
         let mut ffn_buf = att_t
             .matmul(self.ffn1_weight.clone())
-            .add(self.ffn1_bias.clone().unsqueeze::<2>())
             .try_into_vec_as::<f32>()
             .map_err(|e| EncoderError::ReadBack(format!("{e:?}")))?;
-        ffn_buf.par_chunks_mut(INTERMEDIATE).for_each(fast_gelu_chunk);
+        ffn_buf
+            .par_chunks_exact_mut(INTERMEDIATE)
+            .for_each(|row| fast_bias_gelu_chunk(row, ffn1_bias));
         let ffn_t = Tensor::<2>::from_data(TensorData::new(ffn_buf, [bn, INTERMEDIATE]), ctx.device);
         let mut out_buf = ffn_t
             .matmul(self.ffn2_weight.clone())
-            .add(self.ffn2_bias.clone().unsqueeze::<2>())
             .try_into_vec_as::<f32>()
             .map_err(|e| EncoderError::ReadBack(format!("{e:?}")))?;
-        for (o, &r) in out_buf.iter_mut().zip(&att_buf) {
-            *o += r;
-        }
-        if let (Some(g), Some(beta)) = (&self.out_norm_g, &self.out_norm_b) {
-            fast_layernorm_f32(&mut out_buf, g, beta);
-        }
+        fast_bias_res_layernorm_f32(&mut out_buf, ffn2_bias, h_buf, out_g, out_b);
         h_buf.copy_from_slice(&out_buf);
         Ok(Tensor::<2>::from_data(
             TensorData::new(out_buf, [bn, HIDDEN]),

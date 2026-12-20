@@ -1682,17 +1682,35 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
     };
     // The evidence a training prefix rests on, named by the publisher's chain through the last
     // step of it: the input every step stands for, as the one process that read it named it.
-    let mut prefix = opened.initial_chain;
+    let mut frozen_prefix: Option<[u8; 32]> = run
+        .report
+        .trained_through
+        .is_some_and(|c| opened.start_cut > c)
+        .then_some(opened.initial_chain);
     let mut next = opened.start_cut;
     if opened.start_cut > 0 {
         run.history.reset(opened.start_cut)?;
     }
     let start = std::time::Instant::now();
     let mut first = None;
-    let mut prev_cut: Option<(u64, [u8; 32])> = None;
+    let mut prev_seq: Option<u64> = None;
     loop {
         let read = std::time::Instant::now();
-        let Some(applied) = opened.source.next_applied()? else {
+        // Capture the chain through `prev_seq` before folding the next step if the open segment
+        // will seal once a strictly later cut arrives.
+        let pending_seal_prefix = if let (Some(rows), Some(_)) = (&run.rows, prev_seq) {
+            if rows.will_seal() {
+                Some(match frozen_prefix {
+                    Some(p) => p,
+                    None => opened.source.chain()?,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(mut stepped) = opened.source.next_step()? else {
             if let Some(why) = opened.source.ended_reason() {
                 return Err(format!("the tape's store stops before its end: {why}"));
             }
@@ -1701,15 +1719,23 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
                 None => break,
             }
         };
-        let out = &applied.outcome;
-        let seq = out.transition.cut;
+        let seq = stepped.outcome.transition.cut;
         run.report.first_seq.get_or_insert(seq);
         run.report.last_seq = Some(seq);
-        if run.report.trained_through.is_none_or(|c| seq <= c) {
-            prefix = applied.chain;
-        }
-        if previous == Some(seq) && prefix != previous_prefix {
-            return Err("checkpoint belongs to another evidence prefix".into());
+        let need_chain_now = previous == Some(seq)
+            || run.report.trained_through == Some(seq)
+            || (run.rows.is_none()
+                && run.report.model_invalidated_at.is_none()
+                && run.report.trained_through.is_some_and(|c| seq > c));
+        if need_chain_now {
+            let chain_now = opened.source.ensure_chain(&mut stepped)?;
+            if run.report.trained_through == Some(seq) {
+                frozen_prefix = Some(chain_now);
+            }
+            if previous == Some(seq) && chain_now != previous_prefix {
+                return Err("checkpoint belongs to another evidence prefix".into());
+            }
+            run.chain = chain_now;
         }
         if seq < next {
             return Err("noncontiguous training prefix".into());
@@ -1717,15 +1743,18 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
         next = seq + 1;
         // Seal any ready segment from the previous cut only once a strictly later cut arrives,
         // so end-of-tape censoring at `end` lands inside the final segment sealed by `finish`.
-        if let (Some(rows), Some((prev_seq, prev_prefix))) = (&mut run.rows, prev_cut) {
-            rows.cut(prev_seq, || prev_prefix)?;
+        if let (Some(rows), Some(prev), Some(prev_prefix)) =
+            (&mut run.rows, prev_seq, pending_seal_prefix)
+        {
+            rows.cut(prev, || prev_prefix)?;
         }
         run.report.fold_ns += read.elapsed().as_nanos();
+        let out = &stepped.outcome;
         let begin = *first.get_or_insert(out.stamp.wall_ns);
         if out.stamp.wall_ns >= begin {
             run.report.evidence_ns = run.report.evidence_ns.max(out.stamp.wall_ns - begin);
         }
-        if matches!(applied.receipt, Receipt::Began { .. } | Receipt::Stopped { .. }) {
+        if matches!(stepped.receipt, Receipt::Began { .. } | Receipt::Stopped { .. }) {
             if seq > 0 {
                 run.report.gaps += 1;
             }
@@ -1744,14 +1773,13 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
         }
         let (origin, stream) = if let Receipt::Frame {
             origin, stream_id, ..
-        } = &applied.receipt
+        } = &stepped.receipt
         {
             (Some(origin.as_str()), Some(*stream_id))
         } else {
             (None, None)
         };
-        run.chain = applied.chain;
-        run.panel.routes_mut().observe(&applied.receipt, out)?;
+        run.panel.routes_mut().observe(&stepped.receipt, out)?;
         let emit = run.options.from_cut.is_none_or(|from| seq >= from)
             && run
                 .options
@@ -1760,11 +1788,17 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
         let folded = opened.source.folded();
         run.transition(folded, &out.transition, origin, stream, emit)?;
         run.sample(folded, &out.transition, emit)?;
-        prev_cut = Some((seq, prefix));
+        let step_wall_ns = out.transition.stamp.wall_ns;
+        opened.source.commit(stepped)?;
+        prev_seq = Some(seq);
         if run.queue.len() >= run.options.batch {
             run.flush(seq)?;
         }
         if run.options.through == Some(seq) {
+            let prefix = match frozen_prefix {
+                Some(p) => p,
+                None => opened.source.chain()?,
+            };
             if let Some(refit) = run.refit.take() {
                 if refit.prefix != prefix || refit.removed != run.removed {
                     return Err("the corrected training prefix changed".into());
@@ -1778,7 +1812,8 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
                 return Ok(Some((run.options, Refit { prefix, removed: run.removed })));
             }
             run.writer = run.options.reads.as_deref().map(create).transpose()?.map(BufWriter::new);
-            run.freeze(seq, prefix, out.transition.stamp.wall_ns)?;
+            run.freeze(seq, prefix, step_wall_ns)?;
+            frozen_prefix = Some(prefix);
         }
         run.report.wall_ns = start.elapsed().as_nanos();
         // Every run states its progress at each power-of-two cut: a long training run that dies
@@ -1803,6 +1838,10 @@ fn pass(mut options: Options, refit: Option<Refit>) -> Result<Option<(Options, R
         }
     }
     let end = run.report.last_seq.ok_or("a recording of no records")?;
+    let prefix = match frozen_prefix {
+        Some(p) => p,
+        None => opened.source.chain()?,
+    };
     if previous.is_some_and(|trained| trained >= end) {
         return Err("checkpoint is not before the tape's end".into());
     }

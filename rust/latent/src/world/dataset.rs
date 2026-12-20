@@ -1486,6 +1486,10 @@ impl Writer {
     /// The writer has read the recording through `through` and written every label usable by
     /// it: where the open segment has its rows, it ends here. `prefix` gives the digest of the
     /// recording through that cut, and is asked only when a segment is sealed.
+    /// Whether calling [`Self::cut`] at the next cut will seal the open segment.
+    pub fn will_seal(&self) -> bool {
+        self.open.rows >= self.rows_per_segment || !self.withdrawals.is_empty()
+    }
     pub fn cut(&mut self, through: u64, prefix: impl FnOnce() -> [u8; 32]) -> Result<(), String> {
         if self.open.rows >= self.rows_per_segment || !self.withdrawals.is_empty() {
             let started = std::time::Instant::now();
