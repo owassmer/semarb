@@ -18,7 +18,6 @@ mimalloc = "0.1.52"
 sha2 = "0.10"
 sha2_checkpoint = { package = "sha2", version = "=0.11.3" }
 libm = "0.2.16"
-catalog = { path = "../catalog" }
 exact = { path = "../exact" }
 intake = { path = "../intake" }
 latent = { path = "../latent" }

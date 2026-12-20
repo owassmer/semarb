@@ -2,9 +2,7 @@
 //! It never links wire or capture or holds a venue connection. Both sources use the identical
 //! `intake::Fold` transition record by record.
 
-pub use ::catalog::{catalog, source_epoch, startup, tape_bodies, tapes_bodies};
 pub mod engine;
-pub mod history;
 pub use intake::hot_path;
 pub mod markout;
 pub mod outcome;
@@ -12,6 +10,38 @@ pub mod parallel;
 mod publication;
 
 pub use proposer;
+
+/// The blob read of a tape: the bytes its blob store holds under a SHA-256, for reading the
+/// governing bodies a view folded from the tape keeps by digest.
+pub fn tape_bodies(blobs: tape::blob::BlobStore) -> reading::corpus::Bodies {
+    tapes_bodies(vec![blobs])
+}
+
+/// The blob read of several tapes folded into one view, in order.
+pub fn tapes_bodies(stores: Vec<tape::blob::BlobStore>) -> reading::corpus::Bodies {
+    std::sync::Arc::new(move |digest: &[u8; 32]| {
+        for blobs in &stores {
+            let path = blobs.path_for(digest);
+            match std::fs::read(&path) {
+                Ok(bytes) => return Ok(bytes),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(format!("{}: {err}", path.display())),
+            }
+        }
+        Err(format!("no blob store of the {} tapes holds it", stores.len()))
+    })
+}
+
+/// Digest of the first recorded permanent envelope (genesis `Record::Began`), skipping rolling
+/// `seg_*.zst` market segments.
+pub fn source_epoch(tape: &Path) -> Result<[u8; 32], String> {
+    let first = tape::store::TapeReader::open_at_permanent(tape, tape::record::Seq(0))
+        .and_then(|mut reader| reader.read_next())
+        .map_err(|error| error.to_string())?
+        .ok_or("semantic tape has no genesis")?;
+    let bytes = tape::record::encode_envelope(&first).map_err(|error| error.to_string())?;
+    Ok(tape::blob::sha256_bytes(&bytes))
+}
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

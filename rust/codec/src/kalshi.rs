@@ -705,10 +705,15 @@ fn decode_orders(
             "remaining_count",
             val.get("remaining_count").expect("checked is_some"),
         )?;
-        let limit = match val.get("average_fill_price").filter(|v| !v.is_null()) {
-            Some(v) => parse_q_value(ORIGIN, channel, "average_fill_price", v)?,
-            None => Q::zero(),
-        };
+        // Kalshi V2 `CreateOrderV2Response` carries only fill/remaining counts and optional
+        // `average_fill_price` (execution fill average, NOT the order's limit price) and omits
+        // `side`/`action` (and often `ticker`). Validate `average_fill_price` when present, but
+        // emit `limit: Q::zero()` so `View` resolves the WAL-verified submitted limit & intent via
+        // `acknowledged_terms` instead of misreading fill average / zero as an amended order limit.
+        if let Some(v) = val.get("average_fill_price").filter(|v| !v.is_null()) {
+            let _ = parse_q_value(ORIGIN, channel, "average_fill_price", v)?;
+        }
+        let limit = Q::zero();
         let qty = fill_count.add(&remaining_count);
         let terminal = remaining_count.is_zero();
         let status = if terminal {

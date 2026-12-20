@@ -1,7 +1,6 @@
 //! Time to a named remote event. Local wall time + the observer's UTC
 //! offset and the venue stamp form a signed observation. RTT is a different
 //! experiment. Neither a print nor half an RTT is an order arrival.
-use intake::bus::Receipt;
 use intake::Route;
 use serde::Serialize;
 use std::{
@@ -628,108 +627,6 @@ impl Routes {
         Ok(())
     }
 
-    /// What one receipt tells of the routes' timing, read from the receipt and its step alone, as
-    /// every process that follows the steps reads it: a run's start, the clock readings it
-    /// applies, the account-history requests capture states it sent, the replies that answer
-    /// them, capture's route reports and order transports, and the venue's stamp on what it sent.
-    pub fn observe(&mut self, receipt: &Receipt, out: &intake::FoldOutcome) -> Result<(), String> {
-        let t = &out.transition;
-        let at = Stamp {
-            wall_ns: out.stamp.wall_ns,
-            monotonic_ns: out.stamp.monotonic_ns,
-        };
-        if matches!(receipt, Receipt::Began { .. } | Receipt::Stopped { .. }) {
-            self.clock = None;
-            self.rtts.clear();
-            self.outbound.clear();
-            self.run_start = t.cut;
-            self.censored += u64::try_from(self.requests.len()).map_err(|_| "request count")?;
-            self.requests.clear();
-            self.seen.clear();
-        }
-        for event in t.events() {
-            if let Event::ClockReading {
-                offset_ns: Some(offset),
-                uncertainty_ns: Some(error),
-                ..
-            } = event
-            {
-                self.clock = Some(Clock {
-                    cut: t.cut,
-                    offset: *offset,
-                    error: *error,
-                })
-            }
-        }
-        // The recorder's request witness precedes governor admission. This interval includes
-        // queuing; it is not a socket RTT or a write.
-        if let Receipt::Frame {
-            direction: Direction::Out,
-            ..
-        } = receipt
-        {
-            if out.decode_error.is_none() {
-                for request in &out.requests {
-                    let key = (
-                        request.stream_id,
-                        request.origin.clone(),
-                        request.account.clone(),
-                        request.channel.clone(),
-                    );
-                    if self.requests.insert(key, at).is_some() {
-                        self.censored += 1;
-                    }
-                }
-            }
-        }
-        let Receipt::Frame {
-            origin,
-            channel,
-            stream_id,
-            account,
-            direction: Direction::In,
-            ..
-        } = receipt
-        else {
-            return Ok(());
-        };
-        if !self.requests.is_empty() {
-            let key = (*stream_id, origin.clone(), account.clone(), channel.clone());
-            if let Some(start) = self.requests.remove(&key) {
-                if let Some(elapsed) = at
-                    .monotonic_ns
-                    .checked_sub(start.monotonic_ns)
-                    .filter(|_| out.decode_error.is_none())
-                {
-                    self.measure(
-                        origin,
-                        channel,
-                        "request_to_delivery",
-                        "history/request",
-                        Delay {
-                            cut: t.cut,
-                            delta_ns: i128::from(elapsed),
-                            precision_ns: 1,
-                            clock_cut: None,
-                            local_error_ns: None,
-                            venue_error_ns: None,
-                        },
-                    );
-                } else {
-                    self.censored += 1;
-                }
-            }
-        }
-        for route in &out.routes {
-            self.route(t.cut, at, channel, route)?;
-        }
-        if out.decode_error.is_some() {
-            self.invalid += 1;
-            return Ok(());
-        }
-        self.inbound(t, origin, channel, out.trade.as_ref());
-        Ok(())
-    }
     fn inbound(
         &mut self,
         t: &Transition,

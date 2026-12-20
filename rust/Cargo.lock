@@ -2524,7 +2524,6 @@ dependencies = [
 name = "desk"
 version = "0.0.0"
 dependencies = [
- "catalog",
  "chrono",
  "chrono-tz",
  "evidence",

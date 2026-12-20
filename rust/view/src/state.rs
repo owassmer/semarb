@@ -3949,10 +3949,12 @@ impl View {
                         None => String::new(),
                     }
                 };
-                let submitted = if listing.id().code().is_empty() && !resolved_cid.is_empty() {
+                let unstated_ticket = listing.id().code().is_empty() || limit.is_zero();
+                let submitted = if unstated_ticket && !resolved_cid.is_empty() {
                     self.acknowledged_terms(
                         &(origin.clone(), account.clone(), resolved_cid.clone()), asset, qty,
                     )
+                    .filter(|(listed, _, _)| listing.id().code().is_empty() || listing == listed)
                 } else {
                     None
                 };
@@ -4046,8 +4048,12 @@ impl View {
                     }
                 } else {
                     let (listing, side, intent, limit) = match (&submitted, previous) {
-                        (_, Some(old)) if listing.id().code().is_empty()
-                            && !old.listing.id().code().is_empty() => {
+                        (_, Some(old))
+                            if unstated_ticket
+                                && !old.listing.id().code().is_empty()
+                                && !old.limit.is_zero()
+                                && (listing.id().code().is_empty() || *listing == old.listing) =>
+                        {
                             (&old.listing, old.side, old.intent, &old.limit)
                         }
                         (Some((listed, direction, price)), _) => {
@@ -13336,6 +13342,164 @@ mod tests {
             assert_eq!(f.view.unreserved_orders().count(), 0);
             assert!(f.view.check_own_fills().is_ok());
         }
+    }
+
+    #[test]
+    fn count_only_order_ack_with_omitted_limit_or_ticker_binds_wal_terms_and_rejects_mismatches() {
+        let origin = "kalshi";
+        let account = "kalshi-acct";
+        let usd = || Asset::of(Scoped::of(b"asset", b"USD"));
+        let st = |n: u64| Stamp { wall_ns: n, monotonic_ns: n };
+        let ratio = |num: u64, den: u64| {
+            Q::Of {
+                sign: Sign::Pos,
+                size: PosQ::of(
+                    PosMag::from_u64(num).expect("num"),
+                    PosMag::from_u64(den).expect("den"),
+                ),
+            }
+        };
+        let kxka = Agreement::of(Scoped::of(b"kalshi market", b"KXKA"));
+        let other = Agreement::of(Scoped::of(b"kalshi market", b"OTHER"));
+        let limit = ratio(45, 100);
+        let qty = Q::from_u64(5);
+
+        let setup = |cid: &str, intent: OrderIntent, accepted: bool| {
+            let mut f = crate::Folded::default();
+            let key = (origin.to_owned(), account.to_owned(), cid.to_owned());
+            f.apply(1, st(1), &Event::WordStated { acting: vec![origin.to_owned()] });
+            f.apply(
+                2,
+                st(2),
+                &Event::OrderSubmitted {
+                    origin: origin.to_owned(),
+                    account: account.to_owned(),
+                    client_order_id: cid.to_owned(),
+                    asset: usd(),
+                    worst_debit: Q::from_u64(3),
+                    worst_loss: Q::from_u64(3),
+                    order_intent: Some(intent),
+                    listing: Some(kxka.clone()),
+                    body_sha256: Some(Digest::from_bytes(&[0xab; 32]).expect("32-byte digest")),
+                    body_bytes: 10,
+                    governing_term_sources: Vec::new(),
+                },
+            );
+            f.view
+                .record_order_limit(key.clone(), 2, qty.clone(), limit.clone())
+                .expect("record limit");
+            if accepted {
+                f.apply(
+                    3,
+                    st(3),
+                    &Event::OrderDispatched {
+                        origin: origin.to_owned(),
+                        account: account.to_owned(),
+                        client_order_id: cid.to_owned(),
+                        outcome: DispatchOutcome::Accepted,
+                    },
+                );
+            }
+            f
+        };
+
+        // Positive 1: Kalshi V2 resting ack with ticker present + limit 0 (no average_fill_price)
+        // on a BuyShort order resolves WAL listing, BuyShort intent, and 0.45 limit -> 0 unreserved.
+        let mut f1 = setup("cid-with-ticker", OrderIntent::BuyShort, true);
+        f1.apply(
+            4,
+            st(4),
+            &Event::OrderState {
+                origin: origin.to_owned(),
+                account: account.to_owned(),
+                asset: usd(),
+                listing: kxka.clone(),
+                order_id: "ex-1".to_owned(),
+                client_order_id: "cid-with-ticker".to_owned(),
+                side: Side::Buy,
+                intent: OrderIntent::BuyLong,
+                limit: Q::zero(),
+                qty: qty.clone(),
+                filled: Some(Q::zero()),
+                terminal: false,
+                status: "resting".to_owned(),
+            },
+        );
+        let ord1 = &f1.view.account(origin, account, &usd()).expect("ledger").orders["ex-1"];
+        assert!(ord1.listing == kxka && ord1.limit == limit && ord1.intent == OrderIntent::BuyShort);
+        assert_eq!(f1.view.unreserved_orders().count(), 0);
+
+        // Positive 2: Kalshi V2 resting ack with empty ticker + limit 0 binds identically.
+        let mut f2 = setup("cid-empty-ticker", OrderIntent::SellLong, true);
+        f2.apply(
+            4,
+            st(4),
+            &Event::OrderState {
+                origin: origin.to_owned(),
+                account: account.to_owned(),
+                asset: usd(),
+                listing: Agreement::of(Scoped::of(b"kalshi market", b"")),
+                order_id: "ex-2".to_owned(),
+                client_order_id: "cid-empty-ticker".to_owned(),
+                side: Side::Buy,
+                intent: OrderIntent::BuyLong,
+                limit: Q::zero(),
+                qty: qty.clone(),
+                filled: Some(Q::zero()),
+                terminal: false,
+                status: "resting".to_owned(),
+            },
+        );
+        let ord2 = &f2.view.account(origin, account, &usd()).expect("ledger").orders["ex-2"];
+        assert!(ord2.listing == kxka && ord2.limit == limit && ord2.intent == OrderIntent::SellLong);
+        assert_eq!(f2.view.unreserved_orders().count(), 0);
+
+        // Adversarial 1: conflicting ticker (`OTHER` != `KXKA`) MUST NOT inherit WAL terms and
+        // MUST surface as an unreserved order (fail closed!).
+        let mut f_bad_ticker = setup("cid-bad-ticker", OrderIntent::BuyLong, true);
+        f_bad_ticker.apply(
+            4,
+            st(4),
+            &Event::OrderState {
+                origin: origin.to_owned(),
+                account: account.to_owned(),
+                asset: usd(),
+                listing: other,
+                order_id: "ex-bad-1".to_owned(),
+                client_order_id: "cid-bad-ticker".to_owned(),
+                side: Side::Buy,
+                intent: OrderIntent::BuyLong,
+                limit: Q::zero(),
+                qty: qty.clone(),
+                filled: Some(Q::zero()),
+                terminal: false,
+                status: "resting".to_owned(),
+            },
+        );
+        assert_eq!(f_bad_ticker.view.unreserved_orders().count(), 1);
+
+        // Adversarial 2: pre-Accepted count-only ack MUST fail closed (unreserved order).
+        let mut f_unaccepted = setup("cid-unaccepted", OrderIntent::BuyLong, false);
+        f_unaccepted.apply(
+            4,
+            st(4),
+            &Event::OrderState {
+                origin: origin.to_owned(),
+                account: account.to_owned(),
+                asset: usd(),
+                listing: kxka,
+                order_id: "ex-bad-2".to_owned(),
+                client_order_id: "cid-unaccepted".to_owned(),
+                side: Side::Buy,
+                intent: OrderIntent::BuyLong,
+                limit: Q::zero(),
+                qty,
+                filled: Some(Q::zero()),
+                terminal: false,
+                status: "resting".to_owned(),
+            },
+        );
+        assert_eq!(f_unaccepted.view.unreserved_orders().count(), 1);
     }
 
     #[test]
