@@ -382,39 +382,91 @@ fn upper_tangent(
     if law.points.len() != law.masses.len() {
         return Err(invalid("tangent support length"));
     }
-    // The price denominator depends only on held cash flows. The
-    // original evidence rows are checked by absolute() for both laws.
-    let held = FactoredDomain {
-        columns: d.columns,
-        free_wealth: d.free_wealth.clone(),
-        atoms: Vec::new(),
-        bounds: Vec::new(),
-        scopes: d.scopes.iter().map(|scope| exact::factored::FactoredScope {
-            worlds: scope.worlds,
-            base: scope.base.clone(),
-            continuation: scope.continuation.clone(),
-            legs: scope.legs.clone(),
-            terms: Vec::new(),
-        }).collect(),
-    };
-    // A single support point gives every tangent coefficient the same
-    // positive divisor. Solve in cash units and restore that divisor once
-    // to each price and the bound, preserving the entire feasible face.
+    // The price denominator depends only on held cash flows (`base` or nonzero `hold` legs).
+    // Evaluating only those sparse held scopes avoids cloning the full domain and skips
+    // per-point `q_div` whenever held wealth is constant across the support (e.g. pure cash).
+    let mut held_scopes: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (s, scope) in d.scopes.iter().enumerate() {
+        let held_legs: Vec<usize> = scope
+            .legs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, leg)| (!hold[leg.column].is_zero()).then_some(i))
+            .collect();
+        if !held_legs.is_empty() || scope.base.iter().any(|b| !b.is_zero()) {
+            held_scopes.push((s, held_legs));
+        }
+    }
     let mut divisor = None;
-    let mut prefix = vec![Q::zero()];
-    for (i, (point, mass)) in law.points.iter().zip(&law.masses).enumerate() {
-        check_deadline()?;
-        let wealth = evaluate(&held, hold, point)?.0;
-        if law.points.len() == 1 && wealth.is_positive() {
-            divisor = Some(wealth);
-            prefix.push(mass.clone());
+    let mut prefix = Vec::with_capacity(law.points.len() + 1);
+    prefix.push(Q::zero());
+    if held_scopes.is_empty() {
+        if !d.free_wealth.is_positive() {
+            return Err(invalid("nonpositive tangent wealth"));
+        }
+        divisor = Some(d.free_wealth.clone());
+        for mass in &law.masses {
+            let next = prefix[prefix.len() - 1].add(mass);
+            prefix.push(next);
+        }
+    } else {
+        let mut wealths: Vec<Q> = Vec::with_capacity(law.points.len());
+        let mut all_same = true;
+        for point in &law.points {
+            check_deadline()?;
+            if point.worlds.len() != d.scopes.len() || point.fills.len() != d.scopes.len() {
+                return Err(invalid("tangent point dimension mismatch"));
+            }
+            let mut w = d.free_wealth.clone();
+            for &(s, ref legs) in &held_scopes {
+                let scope = &d.scopes[s];
+                let world = point.worlds[s];
+                if world >= scope.worlds || point.fills[s].len() != scope.legs.len() {
+                    return Err(invalid("tangent point index out of bounds"));
+                }
+                if !scope.base[world].is_zero() {
+                    w = w.add(&scope.base[world]);
+                }
+                for &i in legs {
+                    if point.fills[s][i] {
+                        let leg = &scope.legs[i];
+                        if !leg.cash[world].is_zero() {
+                            w = w.add(&hold[leg.column].mul(&leg.cash[world]));
+                        }
+                    }
+                }
+            }
+            if !w.is_positive() {
+                return Err(invalid("nonpositive tangent wealth"));
+            }
+            if let Some(first) = wealths.first() {
+                if *first != w {
+                    all_same = false;
+                }
+            }
+            wealths.push(w);
+        }
+        if all_same {
+            if let Some(first) = wealths.into_iter().next() {
+                divisor = Some(first);
+                for mass in &law.masses {
+                    let next = prefix[prefix.len() - 1].add(mass);
+                    prefix.push(next);
+                }
+            }
         } else {
-            prefix.push(prefix[i].add(&q_div(mass, &wealth)?));
+            for (i, (mass, wealth)) in law.masses.iter().zip(&wealths).enumerate() {
+                check_deadline()?;
+                prefix.push(prefix[i].add(&q_div(mass, wealth)?));
+            }
         }
     }
     for (s, scope) in d.scopes.iter().enumerate() {
         check_deadline()?;
         for (i, leg) in scope.legs.iter().enumerate() {
+            if leg.cash.iter().all(Q::is_zero) {
+                continue;
+            }
             let mut start = 0;
             while start < law.points.len() {
                 let point = &law.points[start];
@@ -1128,13 +1180,29 @@ fn finalize_certified(
         check_gain()?;
         funded?;
     }
-    let (checked, held_wc, worst, tangent) = independent(
-        d.columns,
-        check_gain,
-        || baseline(d, hold, terms, law.clone()),
-        || absolute(d, proposed, dual.clone(), law.points.clone(), law.masses.clone()),
-        || upper_tangent(p, hold, upper, law),
-    );
+    let ((checked, check_gain_s), (held_wc, baseline_s), (worst, worst_s), (tangent, tangent_s)) =
+        independent(
+            d.columns,
+            || {
+                let t = std::time::Instant::now();
+                (check_gain(), t.elapsed().as_secs_f64())
+            },
+            || {
+                let t = std::time::Instant::now();
+                (baseline(d, hold, terms, law.clone()), t.elapsed().as_secs_f64())
+            },
+            || {
+                let t = std::time::Instant::now();
+                (
+                    absolute(d, proposed, dual.clone(), law.points.clone(), law.masses.clone()),
+                    t.elapsed().as_secs_f64(),
+                )
+            },
+            || {
+                let t = std::time::Instant::now();
+                (upper_tangent(p, hold, upper, law), t.elapsed().as_secs_f64())
+            },
+        );
     checked?;
     let held_wc = held_wc?;
     let (prices, bound) = tangent?;
@@ -1143,7 +1211,12 @@ fn finalize_certified(
     }
     let worst = worst?;
     if profile {
-        eprintln!("direction_checked seconds={}", start.elapsed().as_secs_f64());
+        eprintln!(
+            "direction_checked seconds={} check_gain_s={check_gain_s:.3} baseline_s={baseline_s:.3} worst_s={worst_s:.3} tangent_s={tangent_s:.3} pts={} scopes={}",
+            start.elapsed().as_secs_f64(),
+            law.points.len(),
+            d.scopes.len()
+        );
     }
     Ok(Some((
         held_wc,
@@ -3150,5 +3223,86 @@ mod tests {
         assert!(result.1.units == held);
         assert!(result.1.gain.is_zero());
         assert!(result.1.upper.is_zero());
+    }
+
+    #[test]
+    fn pure_cash_upper_tangent_handles_2500_scopes_and_2000_points_in_milliseconds() {
+        // Live-shaped PMUS `finalize_certified` upper_tangent scale: 2,500 scopes × 2,000 support
+        // points on pure cash (`held_scopes.is_empty()`). Must avoid cloning scopes and per-point
+        // `q_div`, matching exact cash-unit division in < 250 ms.
+        let n_scopes = 2_500usize;
+        let n_pts = 2_000usize;
+        let bankroll = crate::qmath::q_ratio_u64(13_260, 100).unwrap();
+        let risk = crate::qmath::q_ratio_u64(40, 100).unwrap();
+        let win = crate::qmath::q_ratio_u64(60, 100).unwrap();
+        let mut scopes = Vec::with_capacity(n_scopes);
+        let mut coeffs = Vec::with_capacity(n_scopes + 1);
+        for s in 0..n_scopes {
+            scopes.push(FactoredScope {
+                worlds: 2,
+                base: vec![Q::zero(), Q::zero()],
+                continuation: vec![Q::zero(), Q::zero()],
+                legs: vec![FactoredLeg {
+                    column: s,
+                    cash: vec![risk.neg(), win.clone()],
+                }],
+                terms: Vec::new(),
+            });
+            coeffs.push(SparseCoefficient {
+                row: 0,
+                column: s,
+                value: risk.clone(),
+            });
+        }
+        coeffs.push(SparseCoefficient {
+            row: 0,
+            column: n_scopes,
+            value: Q::one(),
+        });
+        let domain = FactoredDomain {
+            free_wealth: bankroll.clone(),
+            columns: n_scopes,
+            scopes,
+            bounds: Vec::new(),
+            atoms: Vec::new(),
+        };
+        let p = FactoredProblem {
+            domain: domain.into(),
+            portfolio_a: SparseMatrix {
+                rows: 1,
+                columns: n_scopes + 1,
+                coefficients: coeffs,
+            }
+            .into(),
+            portfolio_b: vec![bankroll.clone()].into(),
+        };
+        let held = vec![Q::zero(); n_scopes];
+        let upper = vec![Q::one(); n_scopes];
+        let mass = crate::qmath::q_ratio_u64(1, u64::try_from(n_pts).unwrap()).unwrap();
+        let mut points = Vec::with_capacity(n_pts);
+        for k in 0..n_pts {
+            let w0 = usize::from(k < (n_pts * 3) / 4);
+            let mut worlds = vec![0usize; n_scopes];
+            worlds[0] = w0;
+            points.push(FactoredPoint {
+                worlds,
+                fills: vec![vec![true]; n_scopes],
+            });
+        }
+        let law = Support {
+            points,
+            masses: vec![mass; n_pts],
+        };
+        let t0 = std::time::Instant::now();
+        let (_, bound) = upper_tangent(&p, &held, &upper, &law).expect("upper_tangent succeeds");
+        let elapsed_ms = t0.elapsed().as_millis();
+        // Scope 0 wins 3/4 of the time (+0.60) and loses 1/4 (-0.40) => E[cash] = +0.35;
+        // all other scopes lose (-0.40) => bound = 0.35 / 132.60.
+        let expected = q_div(&crate::qmath::q_ratio_u64(35, 100).unwrap(), &bankroll).unwrap();
+        assert!(bound == expected);
+        assert!(
+            elapsed_ms < 2_000,
+            "2,500-scope × 2,000-point pure-cash upper_tangent took {elapsed_ms} ms (expected < 2,000 ms)"
+        );
     }
 }

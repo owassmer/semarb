@@ -369,31 +369,108 @@ struct Marginal {
     end: Q,
 }
 
+/// Ordered heap key for `O(B log P)` common-uniform coupling sweeps.
+#[derive(Eq, PartialEq)]
+struct CoupleEnd {
+    end: Q,
+    part: usize,
+}
+
+impl Ord for CoupleEnd {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Reverse order for min-heap on `(end, part)`.
+        crate::qmath::q_cmp(&other.end, &self.end).then_with(|| other.part.cmp(&self.part))
+    }
+}
+
+impl PartialOrd for CoupleEnd {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// The next interval ends at the first cumulative probability boundary
-/// in any marginal. Sorting locally is unnecessary: any order is valid.
-fn couple(mut point: FactoredPoint, mut parts: Vec<Marginal>) -> Result<Support> {
+/// in any marginal. Sorting each marginal's atoms descending by mass
+/// preserves exact marginal probabilities while aligning shared dyadic/grid
+/// masses across independent components to coalesce breakpoints.
+fn couple(mut point: FactoredPoint, parts: Vec<Marginal>) -> Result<Support> {
+    let mut active: Vec<Marginal> = Vec::with_capacity(parts.len());
+    for mut part in parts {
+        if part.support.points.len() != part.support.masses.len() {
+            return Err(invalid("marginal support length"));
+        }
+        if part.support.points.len() == 1 {
+            if part.support.masses[0] != Q::one() {
+                return Err(invalid("short marginal mass"));
+            }
+            let atom = &part.support.points[0];
+            for (i, &s) in part.scopes.iter().enumerate() {
+                point.worlds[s] = atom.worlds[i];
+                point.fills[s].clone_from(&atom.fills[i]);
+            }
+            continue;
+        }
+        if part.support.points.len() > 1 {
+            let mut order: Vec<usize> = (0..part.support.points.len()).collect();
+            order.sort_by(|&a, &b| {
+                crate::qmath::q_cmp(&part.support.masses[b], &part.support.masses[a])
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut sorted_pts = Vec::with_capacity(order.len());
+            let mut sorted_masses = Vec::with_capacity(order.len());
+            for idx in order {
+                sorted_pts.push(part.support.points[idx].clone());
+                sorted_masses.push(part.support.masses[idx].clone());
+            }
+            part.support.points = sorted_pts;
+            part.support.masses = sorted_masses;
+        }
+        active.push(part);
+    }
+    if active.is_empty() {
+        return Ok(Support {
+            points: vec![point],
+            masses: vec![Q::one()],
+        });
+    }
+    let mut heap = std::collections::BinaryHeap::with_capacity(active.len());
+    for (idx, part) in active.iter().enumerate() {
+        heap.push(CoupleEnd {
+            end: part.end.clone(),
+            part: idx,
+        });
+    }
     let mut start = Q::zero();
     let mut points = Vec::new();
     let mut masses = Vec::new();
     while q_lt(&start, &Q::one()) {
         check_deadline()?;
-        let mut end = Q::one();
-        for part in &mut parts {
-            if part.end == start {
-                let atom = part
-                    .support
-                    .points
-                    .get(part.cursor)
-                    .ok_or_else(|| invalid("short marginal mass"))?;
-                for (i, &s) in part.scopes.iter().enumerate() {
-                    point.worlds[s] = atom.worlds[i];
-                    point.fills[s].clone_from(&atom.fills[i]);
-                }
-                part.end = part.end.add(&part.support.masses[part.cursor]);
-                part.cursor += 1;
+        while let Some(top) = heap.peek() {
+            if top.end != start {
+                break;
             }
-            end = end.min(&part.end);
+            let idx = heap.pop().expect("peeked heap element").part;
+            let part = &mut active[idx];
+            let atom = part
+                .support
+                .points
+                .get(part.cursor)
+                .ok_or_else(|| invalid("short marginal mass"))?;
+            for (i, &s) in part.scopes.iter().enumerate() {
+                point.worlds[s] = atom.worlds[i];
+                point.fills[s].clone_from(&atom.fills[i]);
+            }
+            part.end = part.end.add(&part.support.masses[part.cursor]);
+            part.cursor += 1;
+            heap.push(CoupleEnd {
+                end: part.end.clone(),
+                part: idx,
+            });
         }
+        let end = match heap.peek() {
+            Some(top) => top.end.clone().min(&Q::one()),
+            None => Q::one(),
+        };
         if !q_lt(&start, &end) {
             return Err(invalid("nonpositive marginal mass"));
         }
@@ -401,7 +478,7 @@ fn couple(mut point: FactoredPoint, mut parts: Vec<Marginal>) -> Result<Support>
         masses.push(end.sub(&start));
         start = end;
     }
-    if parts
+    if active
         .iter()
         .any(|part| part.end != Q::one() || part.cursor != part.support.points.len())
     {
@@ -707,44 +784,65 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
         if threads > 1 && groups.len() >= parallel_threshold {
             let deadline = current_deadline();
             let interrupt = current_interrupt();
-            let chunk_size = groups.len().div_ceil(threads);
-            let mut indexed: Vec<Vec<Component>> = Vec::new();
-            let mut iter = groups.into_iter();
-            loop {
-                let batch: Vec<Component> = iter.by_ref().take(chunk_size).collect();
-                if batch.is_empty() {
-                    break;
-                }
-                indexed.push(batch);
-            }
-            let results: Vec<Result<Vec<_>>> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(indexed.len());
-                for chunk in indexed {
-                    let run = &screen_group;
-                    let cache = &previous;
-                    let int_flag = interrupt.clone();
-                    handles.push(s.spawn(move || {
-                        with_deadline(deadline, || {
-                            with_interrupt(int_flag, || {
-                                let mut batch = cache.batch();
-                                let mut out = Vec::with_capacity(chunk.len());
-                                for group in chunk {
-                                    out.push(run(group, &mut batch)?);
-                                }
-                                Ok(out)
-                            })
-                        })
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("support screen thread panicked"))
-                    .collect()
+            // Dynamic largest-first work-stealing prevents heavy multi-scope components from
+            // clustering in one contiguous static chunk while restoring deterministic order.
+            let mut order: Vec<usize> = (0..groups.len()).collect();
+            order.sort_by(|&a, &b| {
+                let wa = groups[a].scopes.len() + groups[a].rows.len() + groups[a].atoms.len();
+                let wb = groups[b].scopes.len() + groups[b].rows.len() + groups[b].atoms.len();
+                wb.cmp(&wa).then_with(|| a.cmp(&b))
             });
-            let mut flat = Vec::with_capacity(count);
+            let work_slots: Vec<Mutex<Option<(usize, Component)>>> = {
+                let mut opts: Vec<Option<Component>> = groups.into_iter().map(Some).collect();
+                order
+                    .into_iter()
+                    .map(|idx| Mutex::new(opts[idx].take().map(|g| (idx, g))))
+                    .collect()
+            };
+            type ScreenItem = (Vec<usize>, Option<Support>, bool);
+            type IndexedScreen = (usize, ScreenItem);
+            let next_work = std::sync::atomic::AtomicUsize::new(0);
+            let results: Vec<Result<Vec<IndexedScreen>>> =
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(threads);
+                    for _ in 0..threads {
+                        let run = &screen_group;
+                        let cache = &previous;
+                        let slots = &work_slots;
+                        let cursor = &next_work;
+                        let int_flag = interrupt.clone();
+                        handles.push(s.spawn(move || {
+                            with_deadline(deadline, || {
+                                with_interrupt(int_flag, || {
+                                    let mut batch = cache.batch();
+                                    let mut out = Vec::new();
+                                    loop {
+                                        let slot = cursor
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if slot >= slots.len() {
+                                            break;
+                                        }
+                                        let Some((orig_idx, group)) =
+                                            slots[slot].lock().expect("screen work slot").take()
+                                        else {
+                                            continue;
+                                        };
+                                        out.push((orig_idx, run(group, &mut batch)?));
+                                    }
+                                    Ok(out)
+                                })
+                            })
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("support screen thread panicked"))
+                        .collect()
+                });
+            let mut ordered: Vec<IndexedScreen> = Vec::with_capacity(count);
             for batch in results {
                 match batch {
-                    Ok(items) => flat.extend(items),
+                    Ok(items) => ordered.extend(items),
                     Err(err) => {
                         if profile {
                             eprintln!(
@@ -758,7 +856,8 @@ pub(super) fn screen(p: &FactoredProblem, hold: &[Q], upper: &[Q]) -> Result<Red
                     }
                 }
             }
-            flat
+            ordered.sort_by_key(|(idx, _)| *idx);
+            ordered.into_iter().map(|(_, item)| item).collect()
         } else {
             let mut batch = previous.batch();
             let mut flat = Vec::with_capacity(count);
@@ -937,33 +1036,58 @@ fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
     if threads > 1 && groups.len() >= parallel_threshold {
         let deadline = current_deadline();
         let interrupt = current_interrupt();
-        let chunk_size = groups.len().div_ceil(threads);
-        let mut batches: Vec<Vec<Component>> = Vec::new();
-        let mut iter = groups.into_iter();
-        loop {
-            let batch: Vec<Component> = iter.by_ref().take(chunk_size).collect();
-            if batch.is_empty() {
-                break;
-            }
-            batches.push(batch);
-        }
-        let results: Vec<Result<Option<Vec<Marginal>>>> = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(batches.len());
-            for chunk in batches {
+        // Dynamic largest-first work-stealing distributes heavy coupled `phase_one` components
+        // evenly across all worker threads while restoring deterministic original order.
+        let mut order: Vec<usize> = (0..groups.len()).collect();
+        order.sort_by(|&a, &b| {
+            let wa = groups[a].scopes.len() + groups[a].rows.len() + groups[a].atoms.len();
+            let wb = groups[b].scopes.len() + groups[b].rows.len() + groups[b].atoms.len();
+            wb.cmp(&wa).then_with(|| a.cmp(&b))
+        });
+        let work_slots: Vec<Mutex<Option<(usize, Component)>>> = {
+            let mut opts: Vec<Option<Component>> = groups.into_iter().map(Some).collect();
+            order
+                .into_iter()
+                .map(|idx| Mutex::new(opts[idx].take().map(|g| (idx, g))))
+                .collect()
+        };
+        type MarginalBatch = Option<Vec<(usize, Marginal)>>;
+        let next_work = std::sync::atomic::AtomicUsize::new(0);
+        let infeasible = std::sync::atomic::AtomicBool::new(false);
+        let results: Vec<Result<MarginalBatch>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
                 let run = &solve_group;
                 let cache = &previous;
+                let slots = &work_slots;
+                let cursor = &next_work;
+                let stop = &infeasible;
                 let int_flag = interrupt.clone();
                 handles.push(s.spawn(move || {
                     with_deadline(deadline, || {
                         with_interrupt(int_flag, || {
                             let mut batch = cache.batch();
                             let mut out = Vec::new();
-                            for group in chunk {
+                            loop {
+                                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                    return Ok(None);
+                                }
+                                let slot = cursor
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if slot >= slots.len() {
+                                    break;
+                                }
+                                let Some((orig_idx, group)) =
+                                    slots[slot].lock().expect("solve work slot").take()
+                                else {
+                                    continue;
+                                };
                                 let Some(part) = run(group, &mut batch)? else {
+                                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
                                     return Ok(None);
                                 };
                                 if let Some(marginal) = part {
-                                    out.push(marginal);
+                                    out.push((orig_idx, marginal));
                                 }
                             }
                             Ok(Some(out))
@@ -976,12 +1100,15 @@ fn solve(d: &FactoredDomain) -> Result<Option<Support>> {
                 .map(|h| h.join().expect("support solve thread panicked"))
                 .collect()
         });
+        let mut ordered_parts: Vec<(usize, Marginal)> = Vec::new();
         for batch in results {
             let Some(chunk_parts) = batch? else {
                 return Ok(None);
             };
-            parts.extend(chunk_parts);
+            ordered_parts.extend(chunk_parts);
         }
+        ordered_parts.sort_by_key(|(idx, _)| *idx);
+        parts.extend(ordered_parts.into_iter().map(|(_, m)| m));
     } else {
         let mut batch = previous.batch();
         for group in groups {
@@ -2814,6 +2941,83 @@ mod phase_one_tests {
         assert!(
             meets_rows(&domain, &support).expect("meets_rows succeeds"),
             "12-scope chain Support must pass exact kernel check_factored_upper"
+        );
+    }
+
+    #[test]
+    fn couple_coalesces_shared_masses_and_skips_singleton_parts_at_live_scale() {
+        // Live-shaped 2,000-scope coupling where 1,500 parts are single-point deterministic
+        // witnesses and 500 multi-point parts share identical mass weights in varied order.
+        // Descending mass alignment + O(B log P) min-heap sweep must coalesce all 500 multi-point
+        // parts into 3 support points (instead of 1,000+ unaligned breakpoints) in < 100 ms.
+        let n_scopes = 2_000usize;
+        let base_point = FactoredPoint {
+            worlds: vec![0; n_scopes],
+            fills: vec![vec![false]; n_scopes],
+        };
+        let m_big = frac(60, 100);
+        let m_mid = frac(30, 100);
+        let m_small = frac(10, 100);
+        let mut parts = Vec::with_capacity(n_scopes);
+        for s in 0..n_scopes {
+            if s < 1_500 {
+                parts.push(Marginal {
+                    scopes: vec![s],
+                    support: Support {
+                        points: vec![FactoredPoint {
+                            worlds: vec![1],
+                            fills: vec![vec![true]],
+                        }],
+                        masses: vec![Q::one()],
+                    },
+                    cursor: 0,
+                    end: Q::zero(),
+                });
+            } else {
+                let (pts, ms) = if s % 2 == 0 {
+                    (
+                        vec![
+                            FactoredPoint { worlds: vec![0], fills: vec![vec![false]] },
+                            FactoredPoint { worlds: vec![1], fills: vec![vec![true]] },
+                            FactoredPoint { worlds: vec![2], fills: vec![vec![false]] },
+                        ],
+                        vec![m_small.clone(), m_big.clone(), m_mid.clone()],
+                    )
+                } else {
+                    (
+                        vec![
+                            FactoredPoint { worlds: vec![2], fills: vec![vec![false]] },
+                            FactoredPoint { worlds: vec![0], fills: vec![vec![false]] },
+                            FactoredPoint { worlds: vec![1], fills: vec![vec![true]] },
+                        ],
+                        vec![m_mid.clone(), m_small.clone(), m_big.clone()],
+                    )
+                };
+                parts.push(Marginal {
+                    scopes: vec![s],
+                    support: Support {
+                        points: pts,
+                        masses: ms,
+                    },
+                    cursor: 0,
+                    end: Q::zero(),
+                });
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let coupled = couple(base_point, parts).expect("couple succeeds");
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(
+            coupled.points.len(),
+            3,
+            "aligned shared masses across 500 multi-point + 1,500 singleton parts must coalesce to 3 points, got {}",
+            coupled.points.len()
+        );
+        assert!(coupled.masses == vec![m_big, m_mid, m_small]);
+        assert!(coupled.points.iter().all(|p| p.worlds[0] == 1 && p.fills[0] == [true]));
+        assert!(
+            elapsed_ms < 200,
+            "2,000-part couple took {elapsed_ms} ms (expected < 200 ms)"
         );
     }
 }

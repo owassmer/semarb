@@ -416,30 +416,51 @@ pub(super) fn reduce(
     dual.rows = ext.rows.restore(&dual.rows);
     let units = &best.units;
     let compositional = best.worst.support.is_empty() && best.worst.law.is_empty();
-    let (incumbent, worst, gain, primal) = direction::independent(
+    let pts = best.worst.support.len();
+    let (
+        (incumbent, restore_inc_s),
+        (worst, restore_worst_s),
+        (gain, gain_s),
+        (primal, primal_s),
+    ) = direction::independent(
         d.columns,
-        || ext.restore(d, hold, baseline),
-        || ext.restore(d, units, best.worst),
         || {
-            if units == hold || compositional {
-                Ok(best.gain)
-            } else {
-                let mesh = verdict_to_result(same_law_lower(d, units, hold, &dual))?;
-                if mesh.is_positive() || !best.gain.is_positive() {
-                    return Ok(mesh);
-                }
-                // A screened incumbent can be certified by the endpoint
-                // slopes. Recompute on the full domain and restored prices.
-                let gain = direction::endpoint_floor(d, units, hold, &dual.rows)?;
-                if q_lt(&best.upper, &gain) {
-                    return Err(invalid("restored endpoint gain exceeds upper bound"));
-                }
-                Ok(mesh.max(&gain))
-            }
+            let t = std::time::Instant::now();
+            (ext.restore(d, hold, baseline), t.elapsed().as_secs_f64())
         },
         || {
-            let primal = hold_point(p, units)?;
-            verdict_to_result(check_sparse_primal(&p.portfolio_a, &p.portfolio_b, &primal))
+            let t = std::time::Instant::now();
+            (ext.restore(d, units, best.worst), t.elapsed().as_secs_f64())
+        },
+        || {
+            let t = std::time::Instant::now();
+            let res: Result<Q> = (|| {
+                if units == hold || compositional {
+                    Ok(best.gain)
+                } else {
+                    let mesh = verdict_to_result(same_law_lower(d, units, hold, &dual))?;
+                    if mesh.is_positive() || !best.gain.is_positive() {
+                        Ok(mesh)
+                    } else {
+                        // A screened incumbent can be certified by the endpoint
+                        // slopes. Recompute on the full domain and restored prices.
+                        let gain = direction::endpoint_floor(d, units, hold, &dual.rows)?;
+                        if q_lt(&best.upper, &gain) {
+                            return Err(invalid("restored endpoint gain exceeds upper bound"));
+                        }
+                        Ok(mesh.max(&gain))
+                    }
+                }
+            })();
+            (res, t.elapsed().as_secs_f64())
+        },
+        || {
+            let t = std::time::Instant::now();
+            let res = (|| {
+                let primal = hold_point(p, units)?;
+                verdict_to_result(check_sparse_primal(&p.portfolio_a, &p.portfolio_b, &primal))
+            })();
+            (res, t.elapsed().as_secs_f64())
         },
     );
     let incumbent = incumbent?;
@@ -447,7 +468,11 @@ pub(super) fn reduce(
     best.worst = worst?;
     best.gain = gain?;
     if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
-        eprintln!("extension_checked seconds={}", started.elapsed().as_secs_f64());
+        eprintln!(
+            "extension_checked seconds={} restore_inc_s={restore_inc_s:.3} restore_worst_s={restore_worst_s:.3} gain_s={gain_s:.3} primal_s={primal_s:.3} pts={pts} scopes={}",
+            started.elapsed().as_secs_f64(),
+            d.scopes.len()
+        );
     }
     Ok(Some((incumbent, best)))
 }
