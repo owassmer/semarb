@@ -4547,7 +4547,7 @@ mod plane1_custody_drills {
                     kind: 200,
                     payload: json!({ "markets": noise_markets }).to_string().into_bytes(),
                 },
-                StorageClass::Rolling,
+                StorageClass::Permanent,
             )
             .expect("noise catalog frame");
 

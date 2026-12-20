@@ -692,9 +692,11 @@ impl Authorization {
 /// Independent catalog and custody publishers for the exclusive cuts in decision order.
 /// Never advance custody to read a decision digest. A rewind gets a separate
 /// reader, preserving the high-water cursor for subsequent orders.
+type TapeChainCursor = (TapeReader, Box<Publishers>, Option<tape::record::Envelope>, u64);
+
 #[derive(Default)]
 pub(crate) struct TapeChain {
-    cursor: Option<(TapeReader, Box<Publishers>)>,
+    cursor: Option<TapeChainCursor>,
 }
 
 impl TapeChain {
@@ -705,29 +707,83 @@ impl TapeChain {
         blobs: &tape::blob::BlobStore,
         cut: u64,
     ) -> Result<[u8; 32], String> {
-        let rewind = self.cursor.as_ref().is_some_and(|(r, _)| r.next_seq().0 > cut);
+        let rewind = self
+            .cursor
+            .as_ref()
+            .is_some_and(|(_, _, _, through)| *through > cut);
         // A failed take can have advanced the reader without a matching
         // digest. Restore the pair only after the complete prefix succeeds.
         let current = if rewind { None } else { self.cursor.take() };
-        let (mut reader, mut publisher) = match current {
-            Some(pair) => pair,
+        let (mut reader, mut publisher, mut peeked, mut through) = match current {
+            Some(state) => state,
             None => {
-                let reader = match archive {
-                    Some(path) => TapeReader::open_with_archive(dir, path),
-                    None => TapeReader::open(dir),
-                }.map_err(|e| format!("open publisher for cut {cut}: {e}"))?;
-                (reader, Box::new(Publishers::new(blobs.clone())))
+                let reader = TapeReader::open_at_permanent_with_archive(dir, archive, Seq(0))
+                    .map_err(|e| format!("open publisher for cut {cut}: {e}"))?;
+                (reader, Box::new(Publishers::new(blobs.clone())), None, 0u64)
             }
         };
-        while reader.next_seq().0 < cut {
-            let at = reader.next_seq();
-            let env = reader.read_next().map_err(|e| format!("read publisher at {at:?}: {e}"))?
-                .ok_or_else(|| format!("tape ends at {at:?} before decision cut {cut}"))?;
-            publisher.take(&env).map_err(|e| format!("publish at {at:?}: {e}"))?;
+        let mut saw_at_or_after = false;
+        while through < cut {
+            let env = match peeked.take() {
+                Some(env) => env,
+                None => {
+                    let at = reader.next_seq();
+                    match reader
+                        .read_next()
+                        .map_err(|e| format!("read publisher at {at:?}: {e}"))?
+                    {
+                        Some(env) => env,
+                        None => break,
+                    }
+                }
+            };
+            if env.seq.0 >= cut {
+                saw_at_or_after = true;
+                peeked = Some(env);
+                break;
+            }
+            let at = env.seq;
+            publisher
+                .take(&env)
+                .map_err(|e| format!("publish at {at:?}: {e}"))?;
+            through = at.0 + 1;
         }
+        if !saw_at_or_after && through < cut {
+            // Permanent stores hit EOF before `cut`. Verify whether the tape actually contains a
+            // rolling record at `cut - 1` by seeking directly to `Seq(cut - 1)` (never scanning
+            // earlier rolling segments), failing closed if `cut` is past the tape's true end.
+            let target = cut.checked_sub(1).ok_or("invalid zero cut")?;
+            let mut probe = match archive {
+                Some(path) => TapeReader::open_with_archive(dir, path),
+                None => TapeReader::open_at(dir, Seq(target)),
+            }
+            .map_err(|e| format!("probe tape end before decision cut {cut}: {e}"))?;
+            let found = if archive.is_some() {
+                let mut ok = false;
+                while let Some(env) = probe
+                    .read_next()
+                    .map_err(|e| format!("probe archive before decision cut {cut}: {e}"))?
+                {
+                    if env.seq.0 >= target {
+                        ok = true;
+                        break;
+                    }
+                }
+                ok
+            } else {
+                probe
+                    .read_next()
+                    .map_err(|e| format!("probe tape at seq {target}: {e}"))?
+                    .is_some_and(|env| env.seq.0 >= target)
+            };
+            if !found {
+                return Err(format!("tape ends at {:?} before decision cut {cut}", Seq(through)));
+            }
+        }
+        through = through.max(cut);
         let chain = publisher.chain();
         if !rewind {
-            self.cursor = Some((reader, publisher));
+            self.cursor = Some((reader, publisher, peeked, through));
         }
         Ok(chain)
     }
@@ -895,7 +951,7 @@ mod tests {
         let blobs = writer.blob_store();
         let first = tape.at(&dir, None, &blobs, through).expect("first cut");
         assert_eq!(first, published.chain());
-        let cursor = tape.cursor.as_ref().map(|(_, p)| std::ptr::from_ref(p.as_ref()));
+        let cursor = tape.cursor.as_ref().map(|(_, p, _, _)| std::ptr::from_ref(p.as_ref()));
         assert_eq!(tape.at(&dir, None, &blobs, through), Ok(first));
         let next = writer.append_durable(Record::Began {
             run_id: run + 1,
@@ -907,7 +963,8 @@ mod tests {
         assert_ne!(last, first);
         assert_eq!(tape.at(&dir, None, &blobs, next.seq.0 + 1), Ok(last));
         assert_eq!(tape.at(&dir, None, &blobs, through), Ok(first));
-        let (reader, retained) = tape.cursor.as_ref().expect("cached exact publisher");
+        let (reader, retained, _, through_pos) = tape.cursor.as_ref().expect("cached exact publisher");
+        assert_eq!(*through_pos, next.seq.0 + 1);
         assert_eq!(reader.next_seq().0, next.seq.0 + 1);
         assert_eq!(cursor, Some(std::ptr::from_ref(retained.as_ref())));
         assert!(tape.at(&dir, None, &blobs, next.seq.0 + 2).is_err());

@@ -3120,6 +3120,17 @@ impl TapeReader {
         Self::open_inner(dir, None, Some(0), false)?.at(seq, false)
     }
 
+    /// Archive-aware [`Self::open_at_permanent`]: reads only permanent `custody_*` + `ledger_*`
+    /// records from `dir` (and pruned permanent segments from `archive_dir` when supplied),
+    /// skipping all rolling `seg_*` market-data segments (`max_rolling = 0`).
+    pub fn open_at_permanent_with_archive(
+        dir: &Path,
+        archive_dir: Option<&Path>,
+        seq: Seq,
+    ) -> io::Result<Self> {
+        Self::open_inner(dir, archive_dir.map(Path::to_path_buf), Some(0), false)?.at(seq, false)
+    }
+
     /// Open a tape directory at `seq` for custody-plane recovery:
     /// - Always skips rolling `seg_*` market-data segments (`max_rolling = 0`).
     /// - When the dedicated `custody_*` lane was activated at `since_seq` (`CustodyLaneActivated`),
@@ -3128,6 +3139,17 @@ impl TapeReader {
     ///   `ledger_*` + `custody_*` while still skipping all rolling `seg_*` segments.
     pub fn open_at_custody(dir: &Path, seq: Seq) -> io::Result<Self> {
         Self::open_inner(dir, None, Some(0), true)?.at(seq, false)
+    }
+
+    /// Archive-aware [`Self::open_at_custody`]: reads only custody-plane records (`custody_*`,
+    /// plus pre-activation `ledger_*`) from `dir` (and `archive_dir` when supplied), skipping all
+    /// rolling `seg_*` market-data segments (`max_rolling = 0`).
+    pub fn open_at_custody_with_archive(
+        dir: &Path,
+        archive_dir: Option<&Path>,
+        seq: Seq,
+    ) -> io::Result<Self> {
+        Self::open_inner(dir, archive_dir.map(Path::to_path_buf), Some(0), true)?.at(seq, false)
     }
 
     /// [`Self::open_at_run`], reading at most `max_rolling` rolling records. With 0 it reads the

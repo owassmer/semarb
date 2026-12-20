@@ -94,6 +94,8 @@ pub struct Auditor {
     tape_digest: Option<[u8; 32]>,
     releases: Releases,
     replay: TapeReader,
+    replay_peeked: Option<Envelope>,
+    replay_cursor: u64,
     fold: Publisher,
     custody_only: bool,
     undecoded: Undecoded,
@@ -140,9 +142,15 @@ impl Auditor {
         blobs: BlobStore,
         custody_only: bool,
     ) -> io::Result<Self> {
-        let open = || match archive {
-            Some(archive) => TapeReader::open_with_archive(dir, archive),
-            None => TapeReader::open(dir),
+        let open = || {
+            if custody_only {
+                TapeReader::open_at_custody_with_archive(dir, archive, Seq(0))
+            } else {
+                match archive {
+                    Some(archive) => TapeReader::open_with_archive(dir, archive),
+                    None => TapeReader::open(dir),
+                }
+            }
         };
         let fold = Self::audit_fold(custody_only, blobs.clone());
         Ok(Self {
@@ -153,6 +161,8 @@ impl Auditor {
             tape_digest: None,
             releases: Releases::Single,
             replay: open()?,
+            replay_peeked: None,
+            replay_cursor: 0,
             fold: Publisher::new(fold),
             custody_only,
             undecoded: Undecoded::default(),
@@ -178,13 +188,31 @@ impl Auditor {
 
     /// Fold the replay forward until it holds every receipt before `cut`.
     fn replay_to(&mut self, cut: u64) -> Result<(), String> {
-        while self.replay.next_seq().0 < cut {
-            let at = self.replay.next_seq();
-            let before = self
-                .replay
-                .read_next()
-                .map_err(|err| format!("replay the tape at {at:?}: {err}"))?
-                .ok_or_else(|| format!("the tape ends at {at:?}, before cut {cut}"))?;
+        while self.replay_cursor < cut {
+            let before = match self.replay_peeked.take() {
+                Some(env) => env,
+                None => {
+                    let at = self.replay.next_seq();
+                    match self
+                        .replay
+                        .read_next()
+                        .map_err(|err| format!("replay the tape at {at:?}: {err}"))?
+                    {
+                        Some(env) => env,
+                        None => {
+                            if self.custody_only {
+                                break;
+                            }
+                            return Err(format!("the tape ends at {at:?}, before cut {cut}"));
+                        }
+                    }
+                }
+            };
+            if before.seq.0 >= cut {
+                self.replay_peeked = Some(before);
+                break;
+            }
+            let at = before.seq;
             // The fold reads by its session's plane: custody's alone where the audit is custody's.
             let step = self
                 .fold
@@ -194,7 +222,12 @@ impl Auditor {
                 self.undecoded
                     .note(&before, published.step.decode_error.as_ref());
             }
+            self.replay_cursor = at.0 + 1;
         }
+        if self.custody_only && self.fold.taken() < cut {
+            self.fold.pass(cut);
+        }
+        self.replay_cursor = self.replay_cursor.max(cut);
         Ok(())
     }
 
@@ -322,7 +355,7 @@ impl Auditor {
                     let retain_cut = if self.guard_cancel_jumped {
                         self.last_non_guard_cut
                     } else {
-                        self.replay.next_seq().0
+                        self.replay_cursor
                     };
                     self.pending_tape.retain(|intent| intent.seq >= retain_cut);
                     return Ok(Some(finding));
@@ -454,16 +487,16 @@ impl Auditor {
             return Ok(finding(Verdict::Contradicted(format!(
                 "admitted at cut {}, outside {}..={}",
                 reading.cut,
-                self.replay.next_seq().0,
+                self.replay_cursor,
                 env.seq.0
             ))));
         }
         let backward_ok = self.guard_cancel_jumped && reading.cut >= self.last_non_guard_cut;
-        if reading.cut < self.replay.next_seq().0 && !backward_ok {
+        if reading.cut < self.replay_cursor && !backward_ok {
             return Ok(finding(Verdict::Contradicted(format!(
                 "admitted at cut {}, outside {}..={}",
                 reading.cut,
-                self.replay.next_seq().0,
+                self.replay_cursor,
                 env.seq.0
             ))));
         }
@@ -525,26 +558,44 @@ impl Auditor {
             };
             authorized = Some(exercise.request);
         }
-        let temp_replay = if reading.cut < self.replay.next_seq().0 {
-            let mut reader = match &self.archive {
-                Some(archive) => TapeReader::open_with_archive(&self.dir, archive),
-                None => TapeReader::open(&self.dir),
+        let temp_replay = if reading.cut < self.replay_cursor {
+            let mut reader = if self.custody_only {
+                TapeReader::open_at_custody_with_archive(&self.dir, self.archive.as_deref(), Seq(0))
+            } else {
+                match &self.archive {
+                    Some(archive) => TapeReader::open_with_archive(&self.dir, archive),
+                    None => TapeReader::open(&self.dir),
+                }
             }
             .map_err(|err| format!("open the tape again for cut {}: {err}", reading.cut))?;
             let mut publisher = Publisher::new(Self::audit_fold(self.custody_only, self.blobs.clone()));
             let mut undecoded = Undecoded::default();
-            while reader.next_seq().0 < reading.cut {
+            let mut cursor = 0u64;
+            while cursor < reading.cut {
                 let at = reader.next_seq();
-                let record = reader
+                let Some(record) = reader
                     .read_next()
                     .map_err(|err| format!("refold the tape at {at:?}: {err}"))?
-                    .ok_or_else(|| format!("the tape ends at {at:?}, before cut {}", reading.cut))?;
+                else {
+                    if self.custody_only {
+                        break;
+                    }
+                    return Err(format!("the tape ends at {at:?}, before cut {}", reading.cut));
+                };
+                if record.seq.0 >= reading.cut {
+                    break;
+                }
+                let seq = record.seq;
                 let step = publisher
                     .take(&record)
-                    .map_err(|err| format!("refold {at:?}: {err}"))?;
+                    .map_err(|err| format!("refold {seq:?}: {err}"))?;
                 if let Some(published) = step {
                     undecoded.note(&record, published.step.decode_error.as_ref());
                 }
+                cursor = seq.0 + 1;
+            }
+            if self.custody_only && publisher.taken() < reading.cut {
+                publisher.pass(reading.cut);
             }
             Some((publisher, undecoded))
         } else {
@@ -800,7 +851,7 @@ impl Auditor {
             self.guard_cancel_jumped = true;
         } else {
             self.last_non_guard_cut = self.last_non_guard_cut.max(reading.cut);
-            if self.last_non_guard_cut >= self.replay.next_seq().0 {
+            if self.last_non_guard_cut >= self.replay_cursor {
                 self.guard_cancel_jumped = false;
             }
         }
@@ -832,4 +883,157 @@ pub(super) fn check_intent_identity(
         return Err("missing decision citation");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod custody_lane_tests {
+    use super::*;
+    use intake::bus::join::Publishers;
+    use tape::record::Direction;
+    use tape::retention::StorageClass;
+    use tape::store::{TapeConfig, TapeWriter};
+
+    #[test]
+    fn custody_auditor_and_tape_chain_skip_rolling_market_segments_with_exact_parity() {
+        let dir = std::env::temp_dir().join(format!("semarb-w62-audit-custody-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("create tape");
+        let run = 42u64;
+        let began = writer
+            .append_with_class(
+                Record::Began {
+                    run_id: run,
+                    monotonic_clock: tape::clock::MONOTONIC_CLOCK.into(),
+                    binary_sha256: [0; 32],
+                },
+                StorageClass::Custody,
+            )
+            .expect("began");
+        // Seed declared codecs so `intake::Session::reads` classifies Kalshi `ws/v2`
+        // `orderbook_delta` strictly as `Place::one(Plane::Market)` (matching live capture).
+        let sources_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+        for frame in intake::provenance::load_scoped_bundle(&sources_dir, |_| false)
+            .expect("load sources bundle")
+            .frames
+        {
+            if frame.origin == "kalshi" || frame.origin == intake::provenance::DOCUMENT_ORIGIN {
+                writer
+                    .append_with_class(
+                        Record::Frame {
+                            stream_id: 99,
+                            origin: frame.origin,
+                            channel: frame.channel,
+                            account: String::new(),
+                            direction: Direction::In,
+                            kind: 200,
+                            payload: frame.payload,
+                        },
+                        StorageClass::Permanent,
+                    )
+                    .expect("declaration bundle frame");
+            }
+        }
+        // Write rolling market-only frames (`seg_*.zst`) interleaved between permanent records.
+        for i in 0..8u64 {
+            writer
+                .append_with_class(
+                    Record::Frame {
+                        stream_id: 7,
+                        origin: "kalshi".to_owned(),
+                        channel: "ws/v2".to_owned(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 0,
+                        payload: format!(
+                            "{{\"type\":\"orderbook_delta\",\"sid\":1,\"seq\":{},\"msg\":{{\"market_ticker\":\"KXW62\",\"price_dollars\":\"0.5000\",\"delta_fp\":\"1.00\",\"side\":\"yes\"}}}}",
+                            i + 1
+                        )
+                        .into_bytes(),
+                    },
+                    StorageClass::Rolling,
+                )
+                .expect("rolling market frame");
+        }
+        let ledger_rec = writer
+            .append_with_class(
+                Record::Frame {
+                    stream_id: 1,
+                    origin: "kalshi".to_owned(),
+                    channel: "ws/v2".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 0,
+                    payload: br#"{"type":"market_lifecycle_v2","sid":2,"seq":1,"msg":{"market_ticker":"KXW62","event_type":"activated"}}"#.to_vec(),
+                },
+                StorageClass::Permanent,
+            )
+            .expect("ledger frame");
+        let after_rolling = writer
+            .append_with_class(
+                Record::Began {
+                    run_id: run + 1,
+                    monotonic_clock: tape::clock::MONOTONIC_CLOCK.into(),
+                    binary_sha256: [0; 32],
+                },
+                StorageClass::Custody,
+            )
+            .expect("second began");
+        writer.close("done").expect("close");
+
+        // Reference chain via full `TapeReader::open` scanning all rolling segments.
+        let blobs = BlobStore::for_tape_dir(&dir);
+        let mut full_reader = TapeReader::open(&dir).expect("open full");
+        let mut full_pub = Publishers::new(blobs.clone());
+        let mut expected_at_ledger = [0u8; 32];
+        let mut expected_at_end = [0u8; 32];
+        while let Some(env) = full_reader.read_next().expect("read full") {
+            full_pub.take(&env).expect("publish full");
+            if env.seq == ledger_rec.seq {
+                expected_at_ledger = full_pub.chain();
+            }
+            if env.seq == after_rolling.seq {
+                expected_at_end = full_pub.chain();
+            }
+        }
+        assert_ne!(expected_at_end, [0u8; 32]);
+
+        // Physically remove all rolling `seg_*.zst` files: `TapeChain::at` and `Auditor::open_custody`
+        // MUST NEVER open rolling segments and must reproduce the exact chain digests!
+        let mut removed_segs = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("read_dir") {
+            let path = entry.expect("entry").path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.split('_').next() == Some("seg"))
+            {
+                std::fs::remove_file(&path).expect("remove rolling seg");
+                removed_segs += 1;
+            }
+        }
+        assert!(removed_segs > 0, "expected rolling seg_*.zst to exist before removal");
+
+        let mut chain = crate::decisions::grants::TapeChain::default();
+        assert_eq!(
+            chain.at(&dir, None, &blobs, ledger_rec.seq.0 + 1).expect("chain at ledger"),
+            expected_at_ledger
+        );
+        assert_eq!(
+            chain.at(&dir, None, &blobs, after_rolling.seq.0 + 1).expect("chain at end"),
+            expected_at_end
+        );
+        // Rewind to earlier cut also matches with zero rolling segments on disk.
+        assert_eq!(
+            chain.at(&dir, None, &blobs, began.seq.0 + 1).expect("rewind chain"),
+            chain.at(&dir, None, &blobs, began.seq.0 + 1).expect("repeat chain")
+        );
+        // Adversarial: future cut past tape end (remember `writer.close` wrote `Stopped` at
+        // `after_rolling.seq.0 + 1`, so exclusive end is `after_rolling.seq.0 + 2`) still fails closed.
+        assert!(chain.at(&dir, None, &blobs, after_rolling.seq.0 + 3).is_err());
+
+        // `Auditor::open_custody` opens and scans cleanly to EOF with zero rolling segments on disk.
+        let mut auditor = Auditor::open_custody(&dir, None, blobs).expect("open_custody");
+        assert!(auditor.judge_next().expect("judge_next").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
