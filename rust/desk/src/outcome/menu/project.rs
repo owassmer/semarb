@@ -636,6 +636,8 @@ impl Projector {
                 }
             }
         }
+        let series_len = self.series.len();
+        let ticks_shared = Arc::strong_count(&self.ticks);
         self.step_ticks(view, reread);
         let t_ticks = profile.then(|| started.elapsed().as_secs_f64());
         let slots = std::mem::take(&mut self.slots);
@@ -997,7 +999,7 @@ impl Projector {
             (t_ticks, t_inv, t_slots, t_resolve, t_books, t_claims)
         {
             eprintln!(
-                "projector_advance cut={} reread={} invalid={} resolve={} resolved={} changed={} slots={} fast_skipped={} dirty_slots={} moved_series={} ticks_len={} secs={:.3} ticks_s={:.3} inv={:.3} slots_s={:.3} res_s={:.3} books_s={:.3} claims_s={:.3} reaches_s={:.3} depth_s={:.3} reserved_s={:.3}",
+                "projector_advance cut={} reread={} invalid={} resolve={} resolved={} changed={} slots={} fast_skipped={} dirty_slots={} moved_series={} series_len={} ticks_shared={} ticks_len={} secs={:.3} ticks_s={:.3} inv={:.3} slots_s={:.3} res_s={:.3} books_s={:.3} claims_s={:.3} reaches_s={:.3} depth_s={:.3} reserved_s={:.3}",
                 view.cut_u64(),
                 reread,
                 invalid_count,
@@ -1008,6 +1010,8 @@ impl Projector {
                 fast_skipped,
                 dirty_slots.len(),
                 moved_series_batches,
+                series_len,
+                ticks_shared,
                 self.ticks.len(),
                 started.elapsed().as_secs_f64(),
                 ticks_s,
@@ -1054,6 +1058,9 @@ impl Projector {
     /// diffs against retained ticks to report every moved series, and a normal linked step
     /// re-reads only the series moved since the last step, under every label.
     fn step_ticks(&mut self, view: &view::Folded, reread: bool) {
+        if self.cut.is_some() && !reread && self.series.is_empty() {
+            return;
+        }
         let published = view.market.stream_ticks();
         let ticks = Arc::make_mut(&mut self.ticks);
         if self.cut.is_none() {
@@ -1082,12 +1089,19 @@ impl Projector {
         for (party, quantity) in &self.series {
             let start = (party.clone(), quantity.clone(), String::new());
             let within = |key: &view::state::StreamTickKey| key.0 == *party && key.1 == *quantity;
-            let stale: Vec<_> = ticks.range(start.clone()..).map(|(key, _)| key).take_while(|key| within(key)).cloned().collect();
+            let stale: Vec<_> = ticks
+                .range(start.clone()..)
+                .take_while(|(key, _)| within(key))
+                .filter(|(key, _)| !published.contains_key(*key))
+                .map(|(key, _)| key.clone())
+                .collect();
             for key in stale {
                 ticks.remove(&key);
             }
             for (key, value) in published.range(start..).take_while(|(key, _)| within(key)) {
-                ticks.insert(key.clone(), value.clone());
+                if ticks.get(key) != Some(value) {
+                    ticks.insert(key.clone(), value.clone());
+                }
             }
         }
     }

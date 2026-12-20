@@ -219,12 +219,15 @@ impl State {
         let mut sources = BTreeSet::new();
         let mut declarations = BTreeSet::new();
         if reset {
-            sources.extend(
-                cut.view
-                    .stream_ticks()
-                    .keys()
-                    .map(|(p, q, _)| (p.clone(), q.clone())),
-            );
+            // Deduplicate consecutive `(party, quantity)` prefixes while scanning the sorted
+            // `stream_ticks` map so 400k+ labels collapse without 400k redundant key clones.
+            let mut prev: Option<(&Key, &Key)> = None;
+            for (p, q, _) in cut.view.stream_ticks().keys() {
+                if prev != Some((p, q)) {
+                    sources.insert((p.clone(), q.clone()));
+                    prev = Some((p, q));
+                }
+            }
         } else if let Some(change) = cut.changes.filter(|_| snapshot.menu_changed) {
             sources.clone_from(change.streams);
             declarations.clone_from(change.declarations);

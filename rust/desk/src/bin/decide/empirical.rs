@@ -226,15 +226,33 @@ impl DecisionGuard<'_> {
     }
 
     /// Copy any newer stream ticks (such as exact `NOT_INTEGER` rationals that only travel via
-    /// `<ring>.changes`) from the empirical lane's market into `target`.
-    pub(super) fn sync_non_integer_series(&self, target: &mut Market) {
-        for (key, tick) in self.core().lane.market.stream_ticks() {
-            let needs = match target.stream_ticks().get(key) {
+    /// `<ring>.changes`) from the empirical lane's market into `target` in `O(|dirty_series_ticks|)`
+    /// instead of scanning all 400k+ historical venue ticks on every cut.
+    pub(super) fn sync_non_integer_series(&mut self, target: &mut Market) {
+        let core = self.core_mut();
+        let (full, dirty) = core.feed.take_dirty_series_ticks();
+        if full {
+            for (key, tick) in core.lane.market.stream_ticks() {
+                let needs = match target.stream_ticks().get(key) {
+                    Some(existing) => tick.cut > existing.cut,
+                    None => true,
+                };
+                if needs {
+                    target.tick(key.clone(), tick.clone());
+                }
+            }
+            return;
+        }
+        for key in dirty {
+            let Some(tick) = core.lane.market.stream_ticks().get(&key) else {
+                continue;
+            };
+            let needs = match target.stream_ticks().get(&key) {
                 Some(existing) => tick.cut > existing.cut,
                 None => true,
             };
             if needs {
-                target.tick(key.clone(), tick.clone());
+                target.tick(key, tick.clone());
             }
         }
     }
@@ -491,6 +509,7 @@ impl Handle {
         let core = paused.core_mut();
         core.prediction.jump(to, folded)?;
         core.lane = Lane::of(folded.market.clone(), &folded.view);
+        core.feed.clear_dirty_series_ticks();
         let now = current_utc(&folded.view);
         core.grids = Arc::new(core.prediction.rewards.snapshot_grids(&folded.view, &now));
         core.prediction.rewards.clear_grid_dirty();

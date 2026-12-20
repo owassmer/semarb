@@ -214,6 +214,8 @@ pub(super) struct Feed {
     pending: Option<(u64, u64, usize, usize)>,
     schedule: Vec<Arc<Drain>>,
     gaps: Vec<(u64, u64, u64)>,
+    dirty_series_ticks: std::collections::BTreeSet<view::state::StreamTickKey>,
+    dirty_series_full: bool,
 }
 
 /// Everything since the last acknowledged read travels with the delivered
@@ -269,6 +271,8 @@ impl Retained {
             // The first overlay supersedes them with what the cells hold now.
             schedule: Vec::new(),
             gaps: self.gaps,
+            dirty_series_ticks: std::collections::BTreeSet::new(),
+            dirty_series_full: true,
         })
     }
 }
@@ -371,7 +375,22 @@ impl Feed {
             latest: None,
             last_ns: 0,
             gaps: Vec::new(),
+            dirty_series_ticks: std::collections::BTreeSet::new(),
+            dirty_series_full: true,
         }
+    }
+
+    pub(super) fn take_dirty_series_ticks(
+        &mut self,
+    ) -> (bool, std::collections::BTreeSet<view::state::StreamTickKey>) {
+        let full = std::mem::take(&mut self.dirty_series_full);
+        let keys = std::mem::take(&mut self.dirty_series_ticks);
+        (full, keys)
+    }
+
+    pub(super) fn clear_dirty_series_ticks(&mut self) {
+        self.dirty_series_full = false;
+        self.dirty_series_ticks.clear();
     }
 
     /// Bounded slow-path empirical drain executed on the dedicated background `empirical` thread:
@@ -420,7 +439,18 @@ impl Feed {
                             &print.quantity,
                         );
                     }
-                    Observed::Series(tick) => record(tick.made),
+                    Observed::Series(tick) => {
+                        record(tick.made);
+                        if !self.dirty_series_full {
+                            if let Ok(label) = std::str::from_utf8(&tick.name.label) {
+                                self.dirty_series_ticks.insert((
+                                    tick.name.party.clone(),
+                                    tick.name.quantity.clone(),
+                                    label.to_owned(),
+                                ));
+                            }
+                        }
+                    }
                     Observed::Origin { made, .. }
                     | Observed::Ended { made, .. }
                     | Observed::Lifecycle { made, .. } => record(made),
@@ -439,6 +469,10 @@ impl Feed {
         self.last_ns = last_ns;
         let end = self.source.position();
         let runs = overlaid.runs;
+        if overlaid.reread {
+            self.dirty_series_full = true;
+            self.dirty_series_ticks.clear();
+        }
         let changed = overlaid.reread || !runs.is_empty() || previous_gaps != self.gaps.len();
         if changed {
             for witness in &overlaid.reads {
@@ -493,7 +527,18 @@ impl Feed {
                                 .fills
                                 .print(&origin, scoped_key(listing.id()), print.side, &print.price, &print.quantity);
                         }
-                        Observed::Series(tick) => record(tick.made),
+                        Observed::Series(tick) => {
+                        record(tick.made);
+                        if !self.dirty_series_full {
+                            if let Ok(label) = std::str::from_utf8(&tick.name.label) {
+                                self.dirty_series_ticks.insert((
+                                    tick.name.party.clone(),
+                                    tick.name.quantity.clone(),
+                                    label.to_owned(),
+                                ));
+                            }
+                        }
+                    }
                         Observed::Origin { made, .. }
                         | Observed::Ended { made, .. }
                         | Observed::Lifecycle { made, .. } => record(made),

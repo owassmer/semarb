@@ -5759,7 +5759,7 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             // CoW `FillsSnapshot`) so `live_cells >= emp_fold` and `seal_read` monotonicity stay
             // 100% replay-exact, then unpause `empirical` IMMEDIATELY before `folding.freeze()`
             // (`projector_advance`) so `<ring>.changes` never laps.
-            let emp_guard = empirical.pause_for_decision()?;
+            let mut emp_guard = empirical.pause_for_decision()?;
             let t_paused = profile.then(|| refreshing.elapsed().as_secs_f64());
             let _ = live_cells
                 .sync(follower.market_mut())

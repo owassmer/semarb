@@ -1790,7 +1790,19 @@ impl Head {
             return Ok(None);
         }
         let mut pending: Vec<(i64, u64, Series, &view::StreamTickState)> = Vec::new();
-        for tick in view.stream_ticks().values() {
+        // Range-scan strictly over `party.0 == PUBLISHER` (~30 entries) instead of scanning all
+        // 400k+ venue-emitted `StreamTick`s (e.g. Kalshi live game_stats) on every cut.
+        let publisher_start = (
+            (PUBLISHER.to_vec(), Vec::new()),
+            (Vec::new(), Vec::new()),
+            String::new(),
+        );
+        for ((party, _, _), tick) in view
+            .stream_ticks()
+            .range(publisher_start..)
+            .take_while(|((p, _, _), _)| p.0.as_slice() == PUBLISHER)
+        {
+            let _ = party;
             let Some(at) = &tick.valid_at else {
                 continue;
             };
