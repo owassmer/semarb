@@ -372,6 +372,16 @@ impl History {
             .and_then(|t| t.anchor.tick_step)
     }
 
+    /// Strictly ex-ante scheduled time-to-expiry in nanoseconds for `listing` at `wall_ns`
+    /// (`None` when unscheduled, `can_close_early`, or already past scheduled expiry).
+    pub fn ex_ante_tte_ns(&self, listing: &Agreement, wall_ns: u64) -> Option<u64> {
+        let exp = self
+            .track(&Subject::Agreement(listing.clone()).key())?
+            .anchor
+            .ex_ante_expiry_ns?;
+        exp.checked_sub(wall_ns)
+    }
+
     fn blob_read(&self) -> Option<view::BlobRead<'_>> {
         match &self.loader {
             Some(load) => Some(load.as_ref()),
@@ -500,6 +510,16 @@ impl History {
         let coder = Arc::clone(self.coder.as_ref().ok_or("subjects to code, and no coder")?);
         let mut stated: Vec<(usize, Vec<Text>)> = Vec::new();
         for (subject, row) in &uncoded {
+            // Skip bulk DeBERTa coding for agreements that were ALREADY closed/settled/finalized
+            // before ever being observed (e.g. 450k+ historical Kalshi parlays in genesis). Live
+            // contracts are coded immediately while active and stay coded in STRATUM_ENDED after
+            // settling; explicitly queried subjects (`only.is_some()`) are always coded.
+            if only.is_none()
+                && matches!(subject, Subject::Agreement(_))
+                && self.tracks[*row].anchor.ended
+            {
+                continue;
+            }
             let texts = self.statements(view, subject, processor)?;
             if !texts.is_empty() {
                 stated.push((*row, texts));

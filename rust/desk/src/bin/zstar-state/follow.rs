@@ -588,6 +588,7 @@ impl FollowState {
                         chain: self.tracker.market_chain,
                         training: false,
                         context: Some(order_ctx),
+                        ex_ante_tte_ns: self.tracker.history.ex_ante_tte_ns(&listing, t.stamp.wall_ns),
                     }, |row| publish(&mut self.writer, &mut self.report, row))?;
                 }
                 Emitted::Label(label) => {

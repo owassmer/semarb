@@ -86,6 +86,7 @@ impl Fixture {
             basis: Basis::Displayed,
             one_in: 1,
             context: None,
+            ex_ante_tte_ns: None,
         };
         fs::write(path.join("forecast"), []).unwrap();
         Self {
@@ -269,7 +270,7 @@ fn withdrawal_fixes_only_the_award_of_a_known_trial() -> Result<(), String> {
 #[test]
 fn withdrawal_invalidates_just_the_dependent_calibration() -> Result<(), String> {
     // Use one recorded determination per event. The two controlled order
-    // probes have different limits and share no calibration observations.
+    // probes have distinct sides (buy vs sell) and share no calibration observations.
     let f = Fixture::new();
     let source =
         include_bytes!("../../../../../reading/tests/fixtures/kalshi_kxhighny_settled.json");
@@ -290,6 +291,7 @@ fn withdrawal_invalidates_just_the_dependent_calibration() -> Result<(), String>
         account: None,
         basis: Basis::Displayed,
         horizon_ns: f.market.horizon_ns,
+        route_rtt: false,
         max_age_ns: 1000,
         drift: "1/100".into(),
         risk_rank: 0,
@@ -299,12 +301,12 @@ fn withdrawal_invalidates_just_the_dependent_calibration() -> Result<(), String>
     let open = || Reader::open(&f.path, f.path.join("forecast"), Some(&plan)).unwrap();
     let mut reader = open();
     let mut w = f.writer();
-    let issue = |n, listing: &[u8], limit: &str| {
+    let issue = |n, listing: &[u8], buy: bool| {
         let Publication::Issue(mut row) = f.issue(n) else {
             unreachable!()
         };
         row.orders[0].listing.1 = listing.to_vec();
-        row.orders[0].limit = limit.into();
+        row.orders[0].buy = buy;
         row.cells = CELLS
             .map(|bits| (vec![bits], if bits.1 { "1/12" } else { "5/12" }.into()))
             .into();
@@ -320,16 +322,16 @@ fn withdrawal_invalidates_just_the_dependent_calibration() -> Result<(), String>
             result => return Err(format!("unexpected result {result}")),
         };
         let settlement = tape::blob::sha256_bytes(&serde_json::to_vec(market).map_err(reason)?);
-        let limit = if i % 2 == 0 { "1/2" } else { "1/4" };
-        append(&mut w, &issue(n, ticker.as_bytes(), limit))?;
+        let buy = i % 2 == 0;
+        append(&mut w, &issue(n, ticker.as_bytes(), buy))?;
         append(&mut w, &outcome(n, n + 1, settlement, i % 4 < 2, paid))?;
         settlements.push(settlement);
         n += 2;
     }
     // The most recent witnesses have one prospective bound per stratum.
     let listing = f.market.listing.1.as_slice();
-    append(&mut w, &issue(n, listing, "1/2"))?;
-    append(&mut w, &issue(n + 1, listing, "1/4"))?;
+    append(&mut w, &issue(n, listing, true))?;
+    append(&mut w, &issue(n + 1, listing, false))?;
     let before = reader.poll(n + 2)?.clone();
     assert_eq!(before.active.len(), 2);
     assert!(Arc::ptr_eq(&before.active, &reader.poll(n + 2)?.active));
@@ -415,7 +417,7 @@ fn withdrawal_invalidates_just_the_dependent_calibration() -> Result<(), String>
     // The original execution is immutable. A corrected award restores
     // that same trial, and can inform the next forecast only.
     append(&mut w, &outcome(1, n + 3, action(n + 3), true, true))?;
-    append(&mut w, &issue(n + 4, listing, "1/2"))?;
+    append(&mut w, &issue(n + 4, listing, true))?;
     let fixed = restored.poll(n + 5)?;
     assert_eq!(fixed.active.len(), 2);
     assert!(fixed.active.iter().all(|b| b.receipt > n));
@@ -443,7 +445,7 @@ fn withdrawal_invalidates_just_the_dependent_calibration() -> Result<(), String>
     let mut reopened = open();
     reopened.resume(head)?;
     assert!(reopened.poll(n + 6)?.active.is_empty());
-    append(&mut w, &issue(n + 6, listing, "1/2"))?;
+    append(&mut w, &issue(n + 6, listing, true))?;
     assert!(reader.poll(n + 7).is_err());
     assert!(reopened.poll(n + 7).is_err());
     Ok(())
@@ -558,6 +560,7 @@ fn cross_tape_wall_clock_causal_issue_is_accepted_and_past_or_missing_wall_is_re
         account: None,
         basis: f.market.basis,
         horizon_ns: f.market.horizon_ns,
+        route_rtt: false,
         max_age_ns: 60_000_000_000,
         drift: "1/20".into(),
         risk_rank: 0,
@@ -658,6 +661,7 @@ fn multi_design_covers_multiple_origins_and_bases_and_refuses_duplicate_ranks_or
         account: None,
         basis,
         horizon_ns,
+        route_rtt: false,
         max_age_ns: 60_000_000_000,
         drift: "1/20".into(),
         risk_rank,
@@ -722,5 +726,144 @@ fn multi_design_covers_multiple_origins_and_bases_and_refuses_duplicate_ranks_or
     ];
     fs::write(&p_dup_scope, serde_json::to_vec(&dup_scope).map_err(reason)?).map_err(reason)?;
     assert!(Reader::open(&f.path, f.path.join("forecast"), Some(&p_dup_scope)).is_err());
+    Ok(())
+}
+
+#[test]
+fn economic_strata_coalesce_varying_price_size_and_jittering_rtt_and_isolate_yearly_contracts()
+-> Result<(), String> {
+    let f = Fixture::new();
+    let evidence_sha256 = BlobStore::for_tape_dir(&f.path)
+        .put(b"route-rtt-coalescence-evidence")
+        .map_err(reason)?;
+    let design = Design {
+        model: f.model.clone(),
+        registered_through: 0,
+        evidence_sha256,
+        origin: f.market.origin.clone(),
+        account: None,
+        basis: Basis::Displayed,
+        horizon_ns: 0,
+        route_rtt: true,
+        max_age_ns: 60_000_000_000,
+        drift: "1/100".into(),
+        risk_rank: 0,
+    };
+    let plan = f.path.join("rtt_design.json");
+    fs::write(&plan, serde_json::to_vec(&design).map_err(reason)?).map_err(reason)?;
+    let mut reader = Reader::open(&f.path, f.path.join("forecast"), Some(&plan))?;
+    let mut w = f.writer();
+
+    // First enroll an unresolved 365-day contract (tte_octave = Some(4)) — must NOT block
+    // subsequent 15-minute contracts (tte_octave = Some(0)) from calibrating and narrowing!
+    let mut yearly_subj = f.market.clone();
+    yearly_subj.action_id = action(1);
+    yearly_subj.listing.1 = b"YEARLY-2027".to_vec();
+    yearly_subj.arrival_ns = Some(15_100_000);
+    yearly_subj.horizon_ns = 15_100_000;
+    yearly_subj.ex_ante_tte_ns = Some(365 * 24 * 3600 * 1_000_000_000);
+    append(
+        &mut w,
+        &Publication::Issue(Issue {
+            monotonic_ns: 1,
+            wall_ns: None,
+            evidence: 1,
+            chain: f.chain,
+            model: f.model.clone(),
+            orders: vec![yearly_subj],
+            cells: CELLS.map(|b| (vec![b], "1/4".into())).into(),
+            lineage: vec![vec![f.chain]],
+            missing_sources: vec![0],
+            epistemic: None,
+        }),
+    )?;
+
+    // Now run 200 sequential 15-minute trials with DIFFERENT limit prices, DIFFERENT sizes,
+    // DIFFERENT one_in weights, and DIFFERENT microsecond-jittering route RTTs — all must
+    // coalesce into one HorizonBand::RouteRtt + tte_octave=Some(0) martingale and narrow radius < 1!
+    let mut cut = 2u64;
+    for i in 0..200u64 {
+        let rtt = 15_000_000 + i * 7_331;
+        let mut subj = f.market.clone();
+        subj.action_id = action(10 + i);
+        subj.listing.1 = format!("KXBTC15M-{i}").into_bytes();
+        let cents = 10 + (i % 80);
+        subj.limit = format_ratio(&exact::num::Q::from_u64_ratio(
+            exact::num::Sign::Pos,
+            cents,
+            exact::num::PosMag::from_u64(100).unwrap(),
+        ));
+        subj.quantity = format!("{}", 1 + (i % 25));
+        subj.one_in = 1 + (i % 5);
+        subj.arrival_ns = Some(rtt);
+        subj.horizon_ns = rtt;
+        subj.ex_ante_tte_ns = Some(600_000_000_000); // 10 min -> octave 0
+        append(
+            &mut w,
+            &Publication::Issue(Issue {
+                monotonic_ns: cut,
+                wall_ns: None,
+                evidence: cut,
+                chain: f.chain,
+                model: f.model.clone(),
+                orders: vec![subj],
+                cells: CELLS
+                    .map(|b| (vec![b], if b == (true, true) { "9/10" } else { "1/30" }.into()))
+                    .into(),
+                lineage: vec![vec![f.chain]],
+                missing_sources: vec![0],
+                epistemic: None,
+            }),
+        )?;
+        let settlement = tape::blob::sha256_bytes(&format!("settle-{i}").into_bytes());
+        let paid = i % 10 != 0; // matches 90% predicted probability closely
+        append(
+            &mut w,
+            &Publication::Outcome {
+                evidence: cut + 1,
+                action: action(10 + i),
+                horizon_ns: rtt,
+                fill: settlement,
+                settlement,
+                whole: paid,
+                paid,
+            },
+        )?;
+        cut += 2;
+    }
+
+    // Issue one final prospective 15-min order at a brand-new price/size/RTT and verify it
+    // receives a genuinely narrowed active CredalSet law (not stuck at radius == 1)!
+    let mut probe = f.market.clone();
+    probe.action_id = action(999);
+    probe.listing.1 = b"KXBTC15M-LIVE".to_vec();
+    probe.limit = "73/100".into();
+    probe.quantity = "19".into();
+    probe.arrival_ns = Some(16_421_999);
+    probe.horizon_ns = 16_421_999;
+    probe.ex_ante_tte_ns = Some(300_000_000_000);
+    append(
+        &mut w,
+        &Publication::Issue(Issue {
+            monotonic_ns: cut,
+            wall_ns: None,
+            evidence: cut,
+            chain: f.chain,
+            model: f.model.clone(),
+            orders: vec![probe],
+            cells: CELLS
+                .map(|b| (vec![b], if b == (true, true) { "9/10" } else { "1/30" }.into()))
+                .into(),
+            lineage: vec![vec![f.chain]],
+            missing_sources: vec![0],
+            epistemic: None,
+        }),
+    )?;
+    let snap = reader.poll(cut + 1)?;
+    assert_eq!(
+        snap.active.len(),
+        1,
+        "coalesced RouteRtt octave-0 stratum must emit an active narrowed CredalSet law despite open yearly contract"
+    );
     Ok(())
 }

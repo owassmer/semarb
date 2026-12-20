@@ -222,6 +222,7 @@ impl Run {
                         baseline: &case.baseline, table: &self.table, model, chain: self.chain,
                         training: self.rows.is_some() || self.options.through.is_some_and(|end| t.cut < end),
                         context: Some(case.context),
+                        ex_ante_tte_ns: self.history.ex_ante_tte_ns(&a, t.stamp.wall_ns),
                     }, |row| publish(&mut self.writer, &mut self.report, row))?;
                 }
                 if scored || self.rows.is_some() {

@@ -195,8 +195,13 @@ impl Ledger {
             if !seen_ranks.insert(design.risk_rank) {
                 return Err("duplicate risk_rank across authorized transport designs".into());
             }
-            if !seen_scopes.insert((design.origin.clone(), design.basis, design.horizon_ns)) {
-                return Err("overlapping (origin, basis, horizon_ns) transport designs".into());
+            if !seen_scopes.insert((
+                design.origin.clone(),
+                design.basis,
+                design.route_rtt,
+                design.horizon_ns,
+            )) {
+                return Err("overlapping (origin, basis, horizon) transport designs".into());
             }
             let proof = blobs
                 .get_verified(&design.evidence_sha256)

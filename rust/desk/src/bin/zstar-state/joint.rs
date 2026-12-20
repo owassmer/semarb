@@ -125,6 +125,7 @@ pub(super) struct AtIssue<'a> {
     pub chain: Digest,
     pub training: bool,
     pub context: Option<OrderContext>,
+    pub ex_ante_tte_ns: Option<u64>,
 }
 
 impl Panel {
@@ -178,6 +179,7 @@ impl Panel {
             chain,
             training,
             context,
+            ex_ante_tte_ns,
         } = at;
         // An exchange of assets has no binary claim on an issuer.
         if (observation.payout_limit.is_none() && observation.settlement_scale.is_none())
@@ -190,7 +192,8 @@ impl Panel {
         }
         let id = action.id();
         for &h in action.horizons.iter() {
-            let subject = Subject::of_with_context(action, h, context)?;
+            let subject = Subject::of_with_context(action, h, context)?
+                .with_ex_ante_tte(ex_ante_tte_ns);
             let reference_probs = table
                 .for_action(action, baseline, h)
                 .filter(|cell| cell.determinations > 0)

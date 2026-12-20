@@ -173,11 +173,20 @@ pub struct Subject {
     pub one_in: u64,
     #[serde(default)]
     pub context: Option<ExecutionContext>,
+    /// Strictly ex-ante scheduled time-to-expiry at issuance (`None` if unscheduled or early-closable),
+    /// used by `Calibration` to isolate fast 5m/15m/1h martingales from long-dated contracts.
+    #[serde(default)]
+    pub ex_ante_tte_ns: Option<u64>,
 }
 
 impl Subject {
     pub fn of(action: &Action, horizon_ns: u64) -> Result<Self, String> {
         Self::of_with_context(action, horizon_ns, None)
+    }
+
+    pub fn with_ex_ante_tte(mut self, ex_ante_tte_ns: Option<u64>) -> Self {
+        self.ex_ante_tte_ns = ex_ante_tte_ns;
+        self
     }
 
     pub fn of_with_context(
@@ -209,6 +218,7 @@ impl Subject {
             basis,
             one_in: action.one_in,
             context: context.map(ExecutionContext::from),
+            ex_ante_tte_ns: None,
         })
     }
 

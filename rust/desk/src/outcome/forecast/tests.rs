@@ -37,6 +37,7 @@ fn identical_marginals_can_reverse_the_funded_kalshi_decision() {
         basis: Basis::Displayed,
         one_in: 1,
         context: None,
+        ex_ante_tte_ns: None,
     };
     let issue = |equal: bool| Issue {
         monotonic_ns: 1,

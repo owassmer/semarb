@@ -32,6 +32,11 @@ pub struct Design {
     pub account: Option<String>,
     pub basis: Basis,
     pub horizon_ns: u64,
+    /// When true, this design covers instantaneous `Basis::Displayed` route-RTT takes
+    /// (`arrival_ns == Some(horizon_ns)`) across microsecond-jittering RTTs without requiring
+    /// exact nanosecond equality (`horizon_ns` must be `0` when `route_rtt` is true).
+    #[serde(default)]
+    pub route_rtt: bool,
     pub max_age_ns: u64,
     pub drift: String,
     pub risk_rank: u64,
@@ -42,13 +47,18 @@ impl Design {
         let shift = number(&self.drift)?;
         let same_tape = self.model.tape == tape;
         let cross_tape_causal = !same_tape && self.model.max_maturity_wall_ns.is_some();
+        let horizon_valid = if self.route_rtt {
+            self.basis == Basis::Displayed && self.horizon_ns == 0
+        } else {
+            self.horizon_ns > 0
+        };
         if (!same_tape && !cross_tape_causal)
             || self.evidence_sha256 == [0; 32]
             || self.model.weights_sha256 == [0; 32]
             || (same_tape && self.registered_through < self.model.trained_through)
             || self.origin.is_empty()
             || self.account.as_ref().is_some_and(String::is_empty)
-            || self.horizon_ns == 0
+            || !horizon_valid
             || self.max_age_ns == 0
             || format_ratio(&shift) != self.drift
             || shift.is_negative()
@@ -66,11 +76,16 @@ impl Design {
                 self.registered_through >= self.model.trained_through
             }
         };
+        let horizon_matches = if self.route_rtt {
+            order.basis == Basis::Displayed && order.arrival_ns == Some(order.horizon_ns)
+        } else {
+            self.horizon_ns == order.horizon_ns
+        };
         self.model == issue.model
             && issue.evidence > self.registered_through
             && wall_causal
             && self.origin == order.origin
-            && self.horizon_ns == order.horizon_ns
+            && horizon_matches
             && self.basis == order.basis
             && issue.missing_sources.iter().all(|&n| n == 0)
     }
@@ -78,33 +93,76 @@ impl Design {
 
 type Question = (Digest, u64);
 
+/// Execution-horizon regime for martingale calibration: fixed registered horizons stay distinct,
+/// while microsecond-jittering `Basis::Displayed` route-RTT takes coalesce into `RouteRtt`.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug)]
+pub enum HorizonBand {
+    Fixed(u64),
+    RouteRtt,
+}
+
+// classified(estimated_band): 15-minute ex-ante maturity octave isolating 5m/15m binaries
+const TTE_15M_NS: u64 = 15 * 60 * 1_000_000_000;
+// classified(estimated_band): 1-hour ex-ante maturity octave isolating hourly binaries
+const TTE_1H_NS: u64 = 60 * 60 * 1_000_000_000;
+// classified(estimated_band): 1-day ex-ante maturity octave isolating daily contracts
+const TTE_1D_NS: u64 = 24 * 60 * 60 * 1_000_000_000;
+// classified(estimated_band): 7-day ex-ante maturity octave separating weekly vs long-dated contracts
+const TTE_7D_NS: u64 = 7 * 24 * 60 * 60 * 1_000_000_000;
+
+/// Coarse ex-ante maturity octave so long-dated (e.g. yearly) contracts can never head-of-line
+/// block 5m/15m/1h sequential martingale calibration (`cell.pending.is_none()`).
+fn tte_octave(tte_ns: Option<u64>) -> Option<u8> {
+    let tte = tte_ns?;
+    if tte <= TTE_15M_NS {
+        Some(0)
+    } else if tte <= TTE_1H_NS {
+        Some(1)
+    } else if tte <= TTE_1D_NS {
+        // classified(estimated_band): octave index 2 for <= 1 day scheduled maturity
+        const OCT_1D: u8 = 2;
+        Some(OCT_1D)
+    } else if tte <= TTE_7D_NS {
+        // classified(estimated_band): octave index 3 for <= 7 day scheduled maturity
+        const OCT_7D: u8 = 3;
+        Some(OCT_7D)
+    } else {
+        // classified(estimated_band): octave index 4 for > 7 day scheduled maturity
+        const OCT_LONG: u8 = 4;
+        Some(OCT_LONG)
+    }
+}
+
+/// Economic martingale stratum: pools trials across varying penny `limit`, `quantity`, `one_in`,
+/// and microsecond-jittering `arrival_ns` (which martingale residual calibration does not require
+/// to match) while isolating execution regime `(origin, basis, horizon, buy, immediate, post_only)`
+/// and ex-ante maturity octave `tte_octave`.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone)]
 pub struct Stratum {
     origin: String,
     basis: Basis,
-    horizon_ns: u64,
+    horizon: HorizonBand,
     buy: bool,
     immediate: bool,
     post_only: bool,
-    limit: String,
-    quantity: String,
-    arrival_ns: Option<u64>,
-    one_in: u64,
+    tte_octave: Option<u8>,
 }
 
 impl From<&Subject> for Stratum {
     fn from(q: &Subject) -> Self {
+        let horizon = if q.basis == Basis::Displayed && q.arrival_ns == Some(q.horizon_ns) {
+            HorizonBand::RouteRtt
+        } else {
+            HorizonBand::Fixed(q.horizon_ns)
+        };
         Self {
             origin: q.origin.clone(),
             basis: q.basis,
-            horizon_ns: q.horizon_ns,
+            horizon,
             buy: q.buy,
             immediate: q.immediate,
             post_only: q.post_only,
-            limit: q.limit.clone(),
-            quantity: q.quantity.clone(),
-            arrival_ns: q.arrival_ns,
-            one_in: q.one_in,
+            tte_octave: tte_octave(q.ex_ante_tte_ns),
         }
     }
 }
@@ -442,6 +500,7 @@ mod tests {
             account: None,
             basis: Basis::Displayed,
             horizon_ns: 60_000_000_000,
+            route_rtt: false,
             max_age_ns: 10_000_000_000,
             drift: "1/100".into(),
             risk_rank: 0,
@@ -464,6 +523,7 @@ mod tests {
             basis: Basis::Displayed,
             one_in: 1,
             context: None,
+            ex_ante_tte_ns: None,
         }
     }
 
