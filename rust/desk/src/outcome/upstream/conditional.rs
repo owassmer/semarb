@@ -35,18 +35,18 @@ struct Exposure<'a> {
 
 pub(in crate::outcome) struct Template {
     pub next: i64,
-    pub claims: Vec<Claim>,
-    guards: Vec<QuoteGuard>,
-    pub credal: CredalSet,
+    pub claims: std::sync::Arc<Vec<Claim>>,
+    guards: std::sync::Arc<[QuoteGuard]>,
+    pub credal: std::sync::Arc<CredalSet>,
 }
 
 impl Template {
     pub fn issue(&self, valid_until_ns: u64) -> ConditionalLaw {
         ConditionalLaw {
-            claims: self.claims.clone(),
-            guards: self.guards.clone(),
+            claims: std::sync::Arc::clone(&self.claims),
+            guards: std::sync::Arc::clone(&self.guards),
             valid_until_ns,
-            credal: self.credal.clone(),
+            credal: std::sync::Arc::clone(&self.credal),
         }
     }
 }
@@ -113,7 +113,8 @@ impl Joint {
         let parallel_threshold = 4usize;
         for stream in streams.into_values() {
             let Some(next) = stream.next else { continue };
-            let claims: Vec<Claim> = stream.affected.into_iter().collect();
+            let claims: std::sync::Arc<Vec<Claim>> =
+                std::sync::Arc::new(stream.affected.into_iter().collect());
             let groups = &stream.groups;
             let claims_ref = &claims;
             let eval_guards = |slice: &[&QuoteGuard]| -> (Vec<Template>, Vec<&'static str>) {
@@ -132,9 +133,9 @@ impl Joint {
                     if !laws.is_empty() {
                         local_templates.push(Template {
                             next,
-                            claims: claims_ref.clone(),
-                            guards: vec![(**guard).clone()],
-                            credal: CredalSet { laws },
+                            claims: std::sync::Arc::clone(claims_ref),
+                            guards: std::sync::Arc::from([(**guard).clone()]),
+                            credal: std::sync::Arc::new(CredalSet { laws }),
                         });
                     }
                 }

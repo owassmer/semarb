@@ -117,7 +117,7 @@ impl Family<'_> {
         let mut conditional = BTreeSet::new();
         for branch in self.branches {
             budget.check()?;
-            for (_, key) in &branch.claims {
+            for (_, key) in branch.claims.iter() {
                 conditional.insert(key);
             }
         }

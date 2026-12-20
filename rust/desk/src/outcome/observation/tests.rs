@@ -1692,7 +1692,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
             issued.monotonic_ns + 1_000_000_000 - 124
         );
         assert_eq!(
-            branch.claims,
+            branch.claims.as_slice(),
             [
                 (origin.clone(), key.clone()),
                 (origin.clone(), other.clone())
@@ -2695,7 +2695,7 @@ fn check_output_deltas(branches: &[ConditionalLaw], fixings: &Fixings) {
     let mut laws = branches[0].credal.laws.clone();
     let claim = branches[0].claims[0].clone();
     let sibling = branches[0].claims[1].clone();
-    let guards = BTreeMap::from([(claim.clone(), branches[0].guards.clone())]);
+    let guards = BTreeMap::from([(claim.clone(), branches[0].guards.to_vec())]);
     let first = publish(true, &laws, branches, &guards, fixings);
     assert!(first.parent.is_none() && &first.changed == first.incidence());
     let same = publish(false, &laws, branches, &guards, fixings);

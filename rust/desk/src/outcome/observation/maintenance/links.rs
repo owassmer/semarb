@@ -386,16 +386,22 @@ impl Links {
         let Some(first) = templates.first() else {
             return;
         };
-        let shared = templates.iter().all(|t| t.claims == first.claims);
+        let shared = templates
+            .iter()
+            .all(|t| std::sync::Arc::ptr_eq(&t.claims, &first.claims) || t.claims == first.claims);
         if !shared {
             for template in templates {
-                self.cover(&mut template.claims, &mut template.credal, refusals);
+                self.cover(
+                    std::sync::Arc::make_mut(&mut template.claims),
+                    std::sync::Arc::make_mut(&mut template.credal),
+                    refusals,
+                );
             }
             return;
         }
         let mut domains = BTreeSet::new();
         let mut base_covered = BTreeSet::new();
-        for claim in &first.claims {
+        for claim in first.claims.iter() {
             base_covered.insert(claim.clone());
             for domain in self.incident.get(claim).into_iter().flatten() {
                 domains.insert(domain);
@@ -411,10 +417,12 @@ impl Links {
         if domains.is_empty() {
             return;
         }
+        let base_covered_arc = std::sync::Arc::new(base_covered.iter().cloned().collect::<Vec<_>>());
         let empty_guards = BTreeMap::new();
         let mut empty_out = BTreeMap::new();
         for template in templates {
-            let mut covered = base_covered.clone();
+            let mut extra_covered = false;
+            let mut covered = BTreeSet::new();
             let mut projected = Vec::new();
             for &id in &domains {
                 empty_out.clear();
@@ -428,11 +436,25 @@ impl Links {
                     false,
                     |why| *refusals.entry(why.to_owned()).or_default() += 1,
                 );
-                covered.extend(links.into_values().flatten());
+                for target in links.into_values().flatten() {
+                    if !base_covered.contains(&target) {
+                        if !extra_covered {
+                            covered.clone_from(&base_covered);
+                            extra_covered = true;
+                        }
+                        covered.insert(target);
+                    }
+                }
                 projected.extend(rows);
             }
-            template.credal.laws.extend(projected);
-            template.claims = covered.into_iter().collect();
+            if !projected.is_empty() {
+                std::sync::Arc::make_mut(&mut template.credal).laws.extend(projected);
+            }
+            template.claims = if extra_covered {
+                std::sync::Arc::new(covered.into_iter().collect())
+            } else {
+                std::sync::Arc::clone(&base_covered_arc)
+            };
         }
     }
 
@@ -532,19 +554,23 @@ mod tests {
             let cache = cross::DomainCache::new(&domain);
             links.domains.insert(source.clone(), (domain, cache));
             let mut branch = ConditionalLaw {
-                claims: vec![source.clone()],
-                guards: vec![],
+                claims: std::sync::Arc::new(vec![source.clone()]),
+                guards: std::sync::Arc::from([]),
                 valid_until_ns: 1,
-                credal: CredalSet {
+                credal: std::sync::Arc::new(CredalSet {
                     laws: vec![Law::World {
                         at: std::sync::Arc::from([(source.0.clone(), source.1.clone(), yes.clone())]),
                         lower: Q::one(),
                         upper: Q::one(),
                     }],
-                },
+                }),
             };
             let mut out = Block::default();
-            links.cover(&mut branch.claims, &mut branch.credal, &mut out.refusals);
+            links.cover(
+                std::sync::Arc::make_mut(&mut branch.claims),
+                std::sync::Arc::make_mut(&mut branch.credal),
+                &mut out.refusals,
+            );
             assert!(out.refusals.is_empty());
             assert!(branch.claims.contains(&target));
             let forced=branch.credal.laws.iter().any(|law|matches!(law,Law::World{at,lower,..}

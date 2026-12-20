@@ -278,7 +278,7 @@ fn affected_claims<'a>(
 ) -> BTreeSet<(&'a String, &'a Key)> {
     let mut affected = BTreeSet::new();
     let mut pending = Vec::new();
-    for (origin, key) in &law.claims {
+    for (origin, key) in law.claims.iter() {
         if listings
             .get(key)
             .is_some_and(|origins| origins.contains(origin))
@@ -1864,17 +1864,17 @@ mod tests {
             bound(vec![event("other")]),
         ];
         let mut branch = ConditionalLaw {
-            claims: vec![("observed".into(), listing.clone())],
-            guards: Vec::new(),
+            claims: Arc::new(vec![("observed".into(), listing.clone())]),
+            guards: Arc::from([]),
             valid_until_ns: 1,
-            credal: desk::outcome::credal::CredalSet::vacuous(),
+            credal: Arc::new(desk::outcome::credal::CredalSet::vacuous()),
         };
         let book = LawBook::new(&prior, &[]);
         let revised = book.replace(&branch).unwrap();
         assert!(
             matches!(revised.settlement().collect::<Vec<_>>().as_slice(), [Law::World { at, .. }] if at.as_ref() == [event("other")])
         );
-        branch.credal.laws.push(bound(vec![event("other")]));
+        Arc::make_mut(&mut branch.credal).laws.push(bound(vec![event("other")]));
         assert!(book.replace(&branch).is_err());
     }
 }

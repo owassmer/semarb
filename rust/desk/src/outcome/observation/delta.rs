@@ -190,15 +190,16 @@ pub(super) fn same_world(left: &CredalLaw, right: &CredalLaw) -> bool {
 
 pub(super) fn same_branch(left: &ConditionalLaw, right: &ConditionalLaw) -> bool {
     left.valid_until_ns == right.valid_until_ns
-        && left.claims == right.claims
-        && left.guards == right.guards
-        && left.credal.laws.len() == right.credal.laws.len()
-        && left
-            .credal
-            .laws
-            .iter()
-            .zip(&right.credal.laws)
-            .all(|(l, r)| same_world(l, r))
+        && (Arc::ptr_eq(&left.claims, &right.claims) || left.claims == right.claims)
+        && (Arc::ptr_eq(&left.guards, &right.guards) || left.guards == right.guards)
+        && (Arc::ptr_eq(&left.credal, &right.credal)
+            || (left.credal.laws.len() == right.credal.laws.len()
+                && left
+                    .credal
+                    .laws
+                    .iter()
+                    .zip(&right.credal.laws)
+                    .all(|(l, r)| same_world(l, r))))
 }
 
 #[derive(Default)]
@@ -259,7 +260,7 @@ fn incidence(
     }
     for (i, branch) in branches.iter().enumerate() {
         // Include every withdrawal even where the triggered bound is vacuous.
-        for claim in &branch.claims {
+        for claim in branch.claims.iter() {
             let indices = &mut rows.entry(claim.clone()).or_default().conditional;
             if indices.last() != Some(&i) {
                 indices.push(i);

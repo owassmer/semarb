@@ -10,10 +10,10 @@ use view::{GuardSource, Key, QuoteGuard};
 
 #[derive(Clone)]
 pub struct ConditionalLaw {
-    pub claims: Vec<(String, Key)>,
-    pub guards: Vec<QuoteGuard>,
+    pub claims: std::sync::Arc<Vec<(String, Key)>>,
+    pub guards: std::sync::Arc<[QuoteGuard]>,
     pub valid_until_ns: u64,
-    pub credal: CredalSet,
+    pub credal: std::sync::Arc<CredalSet>,
 }
 
 /// Frozen contiguous view for the policy compiler. Unchanged publications

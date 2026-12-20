@@ -4781,7 +4781,7 @@ fn collect_replacements<'a>(
     let mut conditional_keys = std::collections::HashSet::<&'a Key>::new();
     let mut guard_cache = GuardCache::default();
     for law in conditional {
-        for (_, key) in &law.claims {
+        for (_, key) in law.claims.iter() {
             conditional_keys.insert(key);
         }
         if law.valid_until_ns <= at_mono || law.guards.is_empty() {
@@ -4791,7 +4791,7 @@ fn collect_replacements<'a>(
         else {
             continue;
         };
-        for (origin, key) in &law.claims {
+        for (origin, key) in law.claims.iter() {
             let entry = replacements.entry((origin.as_str(), key)).or_default();
             if let Some((_, existing_until)) = entry.iter_mut().find(|(g, _)| *g == guard_oldest) {
                 if law.valid_until_ns > *existing_until {
@@ -5651,15 +5651,18 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
             let cut = follower.view().cut_u64();
             let custody = follower.view().last_stamp().ok_or("decision without a receipt stamp")?;
             let refreshing = Instant::now();
+            let profile = std::env::var_os("SEMARB_DESK_PROFILE").is_some();
             // Park the background empirical worker strictly across the `< 5 ms` atomic CoW
             // boundary capture (`live_cells.sync` + `slot_witnesses` + `seal_read` + `O(|dirty|)`
             // CoW `FillsSnapshot`) so `live_cells >= emp_fold` and `seal_read` monotonicity stay
             // 100% replay-exact, then unpause `empirical` IMMEDIATELY before `folding.freeze()`
             // (`projector_advance`) so `<ring>.changes` never laps.
             let emp_guard = empirical.pause_for_decision()?;
+            let t_paused = profile.then(|| refreshing.elapsed().as_secs_f64());
             let _ = live_cells
                 .sync(follower.market_mut())
                 .map_err(|e| format!("live cells sync: {e}"))?;
+            let t_synced = profile.then(|| refreshing.elapsed().as_secs_f64());
             emp_guard.sync_non_integer_series(follower.market_mut());
             let emp_witnesses = emp_guard.slot_witnesses();
             let ahead = live_cells.witnesses_ahead_of(&emp_witnesses);
@@ -5678,14 +5681,28 @@ fn live(mut fields: BTreeMap<String, String>) -> Result<(), String> {
                 // `capture_boundary` consumes `emp_guard`, immediately unpausing `empirical`.
                 emp_guard.capture_boundary(cut, observed.wall_ns, observed.monotonic_ns, live_read)
             };
+            let t_boundary = profile.then(|| refreshing.elapsed().as_secs_f64());
             let (clocks, changed) = folding.observe(
                 follower.market_mut(),
                 cut,
                 std::mem::take(&mut tally.reset_market),
                 std::mem::take(&mut tally.reread_market),
             );
+            let t_observe = profile.then(|| refreshing.elapsed().as_secs_f64());
             snapshot.refresh(&follower.folded().market, live_cells, &clocks, &changed)?;
             let refresh = refreshing.elapsed();
+            if profile {
+                eprintln!("refresh_stage {}", json!({
+                    "cut": cut,
+                    "pause_s": t_paused,
+                    "sync_s": t_synced.zip(t_paused).map(|(b, a)| b - a),
+                    "boundary_s": t_boundary.zip(t_synced).map(|(b, a)| b - a),
+                    "observe_s": t_observe.zip(t_boundary).map(|(b, a)| b - a),
+                    "snapshot_s": t_observe.map(|a| refresh.as_secs_f64() - a),
+                    "total_s": refresh.as_secs_f64(),
+                    "changed_slots": changed.len(),
+                }));
+            }
             let frozen = match boundary {
                 Ok(boundary) => {
                     let issued = view::Stamp {
@@ -8360,14 +8377,14 @@ mod tests {
         // second qualifying crossing cannot sell the same inventory twice.
         let claim = ("polymarket-us".to_string(), listing_key);
         let branch = |low| desk::outcome::observation::ConditionalLaw {
-            claims: vec![claim.clone()],
-            guards: vec![QuoteGuard {
+            claims: Arc::new(vec![claim.clone()]),
+            guards: Arc::from([QuoteGuard {
                 source: GuardSource::Book { origin: claim.0.clone(), listing: listing_ag.clone() },
                 low: Some(low),
                 high: None,
-            }],
+            }]),
             valid_until_ns: stamp.monotonic_ns + 1000,
-            credal: CredalSet { laws: vec![fill_laws.laws.last().unwrap().clone()] },
+            credal: Arc::new(CredalSet { laws: vec![fill_laws.laws.last().unwrap().clone()] }),
         };
         let contingent = [branch(q(55, 100)), branch(q(56, 100))];
         let times = InputTimes::at(&folded);
@@ -8407,7 +8424,7 @@ mod tests {
                 replay_after: force_budget_hit.then_some(0),
                 times,
                 fixings: &Fixings::new(),
-                dependencies: &BTreeMap::from([(claim.clone(), contingent[1].guards.clone())]),
+                dependencies: &BTreeMap::from([(claim.clone(), contingent[1].guards.to_vec())]),
                 semantic_guards: &BTreeMap::new(),
                 issued: stamp,
                 menu: [0; 32],
@@ -8443,7 +8460,7 @@ mod tests {
         assert_eq!(armed.requests.len(), 1);
         assert_eq!(armed.acts.len(), 1);
         assert_eq!(armed.sleeve_orders.len(), 1);
-        assert!(armed.requests[0].guards == contingent[0].guards);
+        assert!(armed.requests[0].guards.as_slice() == &*contingent[0].guards);
         assert_eq!(armed.requests[0].deadline_monotonic_ns, contingent[0].valid_until_ns);
         assert_eq!(armed.branches[1]["refusal"], "shared exposure or depth");
         let record = json!({"cut": 1, "menu": "menu", "chain": "chain",
@@ -8461,7 +8478,7 @@ mod tests {
         let fresh = price(vec![], false, &times, &scoped, &prior, &renewed);
         assert!(armed.priced.joint.shares_exposure(&fresh.priced.joint));
         assert_eq!(fresh.requests.len(), 1);
-        assert!(renewed.iter().any(|law| fresh.requests[0].guards == law.guards));
+        assert!(renewed.iter().any(|law| fresh.requests[0].guards.as_slice() == &*law.guards));
         let survivor = price(vec![0], false, &times, &scoped, &prior, &contingent);
         let stopped = price_with_replay(
             vec![], BTreeMap::from([(0, 0)]), false, None, &times, &scoped, &prior, &contingent,
@@ -8471,7 +8488,7 @@ mod tests {
         assert_eq!(stopped.branches[0]["search_budget_hit"], true);
         assert!(stopped.requests == survivor.requests);
         assert_eq!(survivor.requests.len(), 1);
-        assert!(survivor.requests[0].guards == contingent[1].guards);
+        assert!(survivor.requests[0].guards.as_slice() == &*contingent[1].guards);
         let timeout = price(vec![], true, &times, &scoped, &prior, &contingent);
         assert!(timeout.priced.decision.timed_out);
         assert!(timeout.requests == armed.requests);
@@ -8481,7 +8498,7 @@ mod tests {
         // A stronger later bid must displace an earlier bid for the same
         // inventory, including an already profitable active decision.
         let mut competing = [branch(q(55, 100)), branch(q(56, 100))];
-        let desk::outcome::credal::Law::World { lower, .. } = &mut competing[0].credal.laws[0]
+        let desk::outcome::credal::Law::World { lower, .. } = &mut Arc::make_mut(&mut competing[0].credal).laws[0]
             else { panic!("expected settlement bound") };
         *lower = q(6, 10);
         let mut weaker = prior.clone();
@@ -8552,7 +8569,7 @@ mod tests {
             replay_after: None,
             times: &times,
             fixings: &Fixings::new(),
-            dependencies: &BTreeMap::from([(claim.clone(), competing[1].guards.clone())]),
+            dependencies: &BTreeMap::from([(claim.clone(), competing[1].guards.to_vec())]),
             semantic_guards: &BTreeMap::new(),
             issued: stamp,
             menu: [0; 32],
@@ -8600,7 +8617,7 @@ mod tests {
         let contact = desk::outcome::credal::OrderRef::of(&second.legs[0]);
         offers.push(second);
         let mut bands = contingent;
-        let desk::outcome::credal::Law::World { lower, .. } = &mut bands[0].credal.laws[0]
+        let desk::outcome::credal::Law::World { lower, .. } = &mut Arc::make_mut(&mut bands[0].credal).laws[0]
             else { panic!("expected settlement bound") };
         *lower = q(6, 10);
         let mut measured = prior.clone();
@@ -8913,56 +8930,56 @@ mod tests {
         let laws = vec![
             // Same guard clock (500) with shorter and longer valid_until_ns -> keeps max.
             ConditionalLaw {
-                claims: vec![key.clone()],
-                guards: vec![QuoteGuard {
+                claims: Arc::new(vec![key.clone()]),
+                guards: Arc::from([QuoteGuard {
                     source: GuardSource::Book { origin: "kalshi".into(), listing: second_ag.clone() },
                     low: None,
                     high: None,
-                }],
+                }]),
                 valid_until_ns: at_rep + 100,
-                credal: desk::outcome::credal::CredalSet::vacuous(),
+                credal: Arc::new(desk::outcome::credal::CredalSet::vacuous()),
             },
             ConditionalLaw {
-                claims: vec![key.clone()],
-                guards: vec![QuoteGuard {
+                claims: Arc::new(vec![key.clone()]),
+                guards: Arc::from([QuoteGuard {
                     source: GuardSource::Book { origin: "kalshi".into(), listing: second_ag.clone() },
                     low: None,
                     high: None,
-                }],
+                }]),
                 valid_until_ns: at_rep + 900,
-                credal: desk::outcome::credal::CredalSet::vacuous(),
+                credal: Arc::new(desk::outcome::credal::CredalSet::vacuous()),
             },
             // Distinct guard clock (1) with even longer valid_until_ns -> retained separately.
             ConditionalLaw {
-                claims: vec![key.clone()],
-                guards: vec![QuoteGuard {
+                claims: Arc::new(vec![key.clone()]),
+                guards: Arc::from([QuoteGuard {
                     source: GuardSource::Book { origin: "kalshi".into(), listing: first_ag },
                     low: None,
                     high: None,
-                }],
+                }]),
                 valid_until_ns: at_rep + 2_000,
-                credal: desk::outcome::credal::CredalSet::vacuous(),
+                credal: Arc::new(desk::outcome::credal::CredalSet::vacuous()),
             },
             // Expired and missing-guard laws must be excluded.
             ConditionalLaw {
-                claims: vec![key.clone()],
-                guards: vec![QuoteGuard {
+                claims: Arc::new(vec![key.clone()]),
+                guards: Arc::from([QuoteGuard {
                     source: GuardSource::Book { origin: "kalshi".into(), listing: second_ag },
                     low: None,
                     high: None,
-                }],
+                }]),
                 valid_until_ns: at_rep,
-                credal: desk::outcome::credal::CredalSet::vacuous(),
+                credal: Arc::new(desk::outcome::credal::CredalSet::vacuous()),
             },
             ConditionalLaw {
-                claims: vec![key.clone()],
-                guards: vec![QuoteGuard {
+                claims: Arc::new(vec![key.clone()]),
+                guards: Arc::from([QuoteGuard {
                     source: GuardSource::Book { origin: "kalshi".into(), listing: missing_ag },
                     low: None,
                     high: None,
-                }],
+                }]),
                 valid_until_ns: at_rep + 5_000,
-                credal: desk::outcome::credal::CredalSet::vacuous(),
+                credal: Arc::new(desk::outcome::credal::CredalSet::vacuous()),
             },
         ];
         let times_rep = InputTimes::at(&folded_rep);

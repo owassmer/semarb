@@ -338,7 +338,7 @@ impl<'a> LawBook<'a> {
                     }
                     for listing in claims {
                         let mut matched_any = false;
-                        for (origin, key) in &branch.claims {
+                        for (origin, key) in branch.claims.iter() {
                             if key == listing {
                                 withdrawn_fills.remove(&(origin, key));
                                 matched_any = true;
@@ -490,7 +490,7 @@ impl<'a> LawBook<'a> {
             return Err("pricing law outside the projected family".into());
         }
         if let Some(branch) = self.replacement {
-            for (_, key) in &branch.claims {
+            for (_, key) in branch.claims.iter() {
                 if projection.world(key).is_some() {
                     return Err("conditional observation outside the projected family".into());
                 }
