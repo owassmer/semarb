@@ -1,11 +1,63 @@
 //! Book evidence may survive a read. The socket clock and all admission
 //! decisions are read again on each cut, even on an unchanged book.
 use super::{BookIndex, Key, MakerTouch};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 type Book = (String, Key);
 type Socket = (u64, u64);
-pub(super) type Touches = Arc<HashMap<String, HashMap<Key, MakerTouch>>>;
+// classified(measured_machine): 256 CoW shards per origin (~650 entries/shard at 168k books) so concurrent search workers never wipe alone_cached
+const TOUCH_SHARDS: usize = 256;
+
+fn touch_shard(key: &Key) -> usize {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    let mask = u64::try_from(TOUCH_SHARDS - 1).expect("shard mask fits u64");
+    usize::try_from(h.finish() & mask).expect("shard index fits usize")
+}
+
+type TouchShard = Arc<HashMap<Key, MakerTouch>>;
+type OriginTouchShards = Box<[TouchShard]>;
+
+#[derive(Clone, Default)]
+pub(super) struct Touches {
+    by_origin: HashMap<String, OriginTouchShards>,
+}
+
+impl Touches {
+    pub(super) fn get(&self, origin: &str, listing: &Key) -> Option<&MakerTouch> {
+        let shards = self.by_origin.get(origin)?;
+        shards[touch_shard(listing)].get(listing)
+    }
+
+    pub(super) fn insert(&mut self, origin: String, listing: Key, touch: MakerTouch) {
+        let idx = touch_shard(&listing);
+        let shards = self.by_origin.entry(origin).or_insert_with(|| {
+            (0..TOUCH_SHARDS)
+                .map(|_| Arc::new(HashMap::new()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        Arc::make_mut(&mut shards[idx]).insert(listing, touch);
+    }
+
+    fn remove(&mut self, origin: &str, listing: &Key) {
+        let Some(shards) = self.by_origin.get_mut(origin) else {
+            return;
+        };
+        let idx = touch_shard(listing);
+        if shards[idx].contains_key(listing) {
+            Arc::make_mut(&mut shards[idx]).remove(listing);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_origin.is_empty()
+    }
+}
 type Check = Option<Result<usize, String>>;
 
 /// Each mode's check, alone and as one leg of a simultaneous multi-leg take:
@@ -97,24 +149,16 @@ impl Index {
             self.last = None;
             self.socket_ids.clear();
             self.socket_obs.clear();
-            self.touches = Arc::default();
+            self.touches = Touches::default();
         }
-        // A timed-out solver may still own the last touches. Rebuild lazily
-        // rather than cloning its entire snapshot or sharing mutable state.
-        let mut touches = std::mem::take(&mut self.touches);
-        if Arc::get_mut(&mut touches).is_none() {
-            touches = Arc::default();
-            for row in &mut self.rows {
-                row.maker_sides = None;
-                row.alone_valid_at = 0;
-                row.alone_cached = AloneCached::default();
-            }
-        }
-        let rows = Arc::get_mut(&mut touches).expect("exclusive touches");
+        // Sharded CoW clone: concurrent search workers may still own the previous cut's `Touches`;
+        // cloning `Arc` shard handles per origin takes microseconds and preserves `alone_cached`
+        // across all ~210k unaffected quiet books instead of wiping the universe.
+        let mut touches = self.touches.clone();
         self.changed = 0;
         self.last = None;
         for &slot in &delta.changed_slots {
-            if self.native.is_empty() && rows.is_empty() {
+            if self.native.is_empty() && touches.is_empty() {
                 break;
             }
             let Some((origin, listing)) = name(slot) else { continue };
@@ -126,9 +170,7 @@ impl Index {
                     }
                 }
             }
-            if let Some(by_listing) = rows.get_mut(origin) {
-                by_listing.remove(listing);
-            }
+            touches.remove(origin, listing);
         }
         self.socket_obs.fill(None);
         self.revision = delta.revision;
@@ -147,7 +189,7 @@ impl Index {
     }
 
     pub(super) fn finish(&mut self, touches: &Touches) {
-        self.touches = Arc::clone(touches);
+        self.touches = touches.clone();
     }
 
     #[cfg(test)]
@@ -415,5 +457,85 @@ impl Index {
             row.maker_sides = Some(sides);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::num::Q;
+    use view::Folded;
+
+    #[test]
+    fn inputs_preserves_alone_cache_while_concurrent_worker_holds_touches_arc() {
+        let mut index = Index::default();
+        let books = BookIndex::at(&Folded::default());
+        let listing_a: Key = (b"polymarket-us market".to_vec(), b"QUIET-A".to_vec());
+        let listing_b: Key = (b"polymarket-us market".to_vec(), b"DIRTY-B".to_vec());
+        let mut delta1 = desk::outcome::menu::MenuDelta::default();
+        delta1.revision = 1;
+        delta1.parent = None;
+        let mut touches1 = index.begin(|_| None, &delta1, 1_000);
+        touches1.insert(
+            "polymarket-us".into(),
+            listing_a.clone(),
+            MakerTouch { bid: Some(Q::one()), ask: Some(Q::one()) },
+        );
+        touches1.insert(
+            "polymarket-us".into(),
+            listing_b.clone(),
+            MakerTouch { bid: Some(Q::one()), ask: Some(Q::one()) },
+        );
+        let mut evals_a = 0usize;
+        let mut evals_b = 0usize;
+        let _ = index
+            .check_with(("polymarket-us", &listing_a), &books, false, true, false, || false, |_, _, _, slot| {
+                evals_a += 1;
+                Ok((slot, Some((true, true))))
+            })
+            .unwrap();
+        let _ = index
+            .check_with(("polymarket-us", &listing_b), &books, false, true, false, || false, |_, _, _, slot| {
+                evals_b += 1;
+                Ok((slot, Some((true, true))))
+            })
+            .unwrap();
+        index.rows[0].alone_valid_at = 1_000;
+        index.rows[0].alone_cached.set(false, true, Ok(()));
+        index.rows[1].alone_valid_at = 1_000;
+        index.rows[1].alone_cached.set(false, true, Ok(()));
+        index.finish(&touches1);
+
+        // Hold an active clone simulating an in-flight background search worker.
+        let held_by_worker = touches1.clone();
+        assert!(held_by_worker.get("polymarket-us", &listing_a).is_some());
+
+        let mut delta2 = desk::outcome::menu::MenuDelta::default();
+        delta2.revision = 2;
+        delta2.parent = Some(1);
+        delta2.changed_slots.insert(1);
+        let name_b = ("polymarket-us".to_owned(), listing_b.clone());
+        let touches2 = index.begin(|slot| (slot == 1).then_some(&name_b), &delta2, 2_000);
+        // Dirty B was removed from `touches2` while `held_by_worker` retains its immutable snapshot,
+        // and quiet A stayed in `touches2` AND kept its `alone_cached` hit (0 re-evaluations!).
+        assert!(touches2.get("polymarket-us", &listing_b).is_none());
+        assert!(held_by_worker.get("polymarket-us", &listing_b).is_some());
+        assert!(touches2.get("polymarket-us", &listing_a).is_some());
+        let _ = index
+            .check_with(("polymarket-us", &listing_a), &books, false, true, false, || false, |_, _, _, slot| {
+                evals_a += 1;
+                Ok((slot, Some((true, true))))
+            })
+            .unwrap();
+        assert_eq!(evals_a, 1, "quiet book must reuse alone_cached while worker holds Touches clone");
+
+        // Adversarial control: dirty book B MUST re-evaluate on cut 2 instead of reusing stale cache.
+        let _ = index
+            .check_with(("polymarket-us", &listing_b), &books, false, true, false, || false, |_, _, _, slot| {
+                evals_b += 1;
+                Ok((slot, Some((true, true))))
+            })
+            .unwrap();
+        assert_eq!(evals_b, 2, "dirty book must invalidate alone_cached and re-evaluate");
     }
 }

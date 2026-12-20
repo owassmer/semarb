@@ -351,11 +351,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
     let (bid, ask) = books.touch(&book_key).unwrap();
     assert!(bid == &external.bid);
     assert!(ask == &external.ask);
-    Arc::get_mut(&mut touches)
-        .unwrap()
-        .entry(book_key.0.clone())
-        .or_default()
-        .insert(book_key.1.clone(), external);
+    touches.insert(book_key.0.clone(), book_key.1.clone(), external);
     economic.inputs.finish(&touches);
     drop(touches);
     let clocks = books.clocks.clone();
@@ -905,7 +901,7 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         let names = names(&market);
         economic.inputs.begin(|slot| names.get(slot)?.as_ref(), &delta, 0)
     };
-    assert!(previous_touches.get(&book_key.0).is_some_and(|m| m.contains_key(&book_key.1)));
+    assert!(previous_touches.get(&book_key.0, &book_key.1).is_some());
     economic.inputs.check((&book_key.0, &book_key.1), &next, false, true, false, |observed| {
         assert_eq!(observed, Some(stamp.monotonic_ns));
         Ok(1)
@@ -948,8 +944,8 @@ fn run_crossing(sweep: bool, passive: bool, peer_column: Option<u64>, refuse_pee
         let names = names(&market);
         economic.inputs.begin(|slot| names.get(slot)?.as_ref(), &delta, 0)
     };
-    assert!(previous_touches.get(&book_key.0).is_some_and(|m| m.contains_key(&book_key.1)));
-    assert!(!retired.get(&book_key.0).is_some_and(|m| m.contains_key(&book_key.1)));
+    assert!(previous_touches.get(&book_key.0, &book_key.1).is_some());
+    assert!(retired.get(&book_key.0, &book_key.1).is_none());
     economic.inputs.check((&book_key.0, &book_key.1), &next, false, true, false, |observed| {
         assert_eq!(observed, None);
         Ok(0)

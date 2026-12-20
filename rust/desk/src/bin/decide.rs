@@ -2664,8 +2664,7 @@ fn order_guards(
         let listing = Agreement::of(Name::of(&leg.listing.0, &leg.listing.1));
         let touch = times
             .makers
-            .get(leg.origin.as_str())
-            .and_then(|by_listing| by_listing.get(&leg.listing))
+            .get(leg.origin.as_str(), &leg.listing)
             .ok_or("maker lacks priced book")?;
         guards.push(touch.guard(&leg.origin, listing, leg.side, &leg.limit)?);
     }
@@ -4483,6 +4482,7 @@ fn needs_ledger_poll(through: u64, published: u64, covered: u64) -> bool {
     through >= published || covered < through
 }
 
+#[derive(Clone)]
 struct MakerTouch {
     bid: Option<Q>,
     ask: Option<Q>,
@@ -4625,7 +4625,7 @@ impl InputTimes {
     }
 
     fn from_clocks(clocks: Arc<view::market::MarketClocks>) -> Self {
-        Self { latest: None, horizons: [None; 2], clocks, makers: Arc::default(), dispatch: Default::default(), conditional_only: Default::default() }
+        Self { latest: None, horizons: [None; 2], clocks, makers: inputs::Touches::default(), dispatch: Default::default(), conditional_only: Default::default() }
     }
 
     fn book(&self, origin: &str, listing: &Agreement) -> Result<u64, String> {
@@ -4848,7 +4848,7 @@ impl InputTimes {
                     Side::Sell if !has_ask => return Err("maker lacks ask".into()),
                     Side::Buy | Side::Sell => {}
                 }
-            } else if let Some(touch) = self.makers.get(origin).and_then(|m| m.get(listing)) {
+            } else if let Some(touch) = self.makers.get(origin, listing) {
                 let sides = (touch.bid.is_some(), touch.ask.is_some());
                 touch.own(leg.side)?;
                 learned_sides = Some(sides);
@@ -4858,11 +4858,7 @@ impl InputTimes {
                 let touch = MakerTouch { bid: bid.clone(), ask: ask.clone() };
                 let sides = (touch.bid.is_some(), touch.ask.is_some());
                 touch.own(leg.side)?;
-                Arc::get_mut(&mut self.makers)
-                    .ok_or("maker snapshot already issued")?
-                    .entry(key.0)
-                    .or_default()
-                    .insert(key.1, touch);
+                self.makers.insert(key.0, key.1, touch);
                 learned_sides = Some(sides);
             }
         }
@@ -7890,11 +7886,11 @@ mod tests {
             region(Some(q(4_999_970, 100)), None),
         ])]);
         let mut times = InputTimes::at(&Folded::default());
-        Arc::get_mut(&mut times.makers)
-            .unwrap()
-            .entry(key.0.clone())
-            .or_default()
-            .insert(key.1.clone(), MakerTouch { bid: Some(q(45, 100)), ask: None });
+        times.makers.insert(
+            key.0.clone(),
+            key.1.clone(),
+            MakerTouch { bid: Some(q(45, 100)), ask: None },
+        );
         let (taking, deadline) = order_guards(&ioc, &times, fixings.get(&key).map(Vec::as_slice), issued, 0).unwrap();
         assert_eq!(deadline, 1_000_000_016);
         assert!(matches!(
