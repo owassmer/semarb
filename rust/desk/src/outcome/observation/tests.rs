@@ -922,12 +922,7 @@ fn publication_guard_tracks_the_cell_quantity_and_the_actual_clock() {
         &tick,
     );
     let guard = regions::publication(&folded, &brti(), path, &law).unwrap();
-    let Event::StreamTick { unit, valid_at, .. } = &tick else { panic!() };
-    let cell = intake::book_cells::series_value(
-        &cents, unit, valid_at.as_ref(), 1, tape::clock::Stamp { wall_ns: 1, monotonic_ns: 1 }, 1,
-    );
-    let normalized = intake::book_cells::series_quantity(cell.value, cell.scale, cell.flags);
-    assert!(guard.low == normalized && normalized.as_ref() == Some(&row.value));
+    assert!(guard.low.as_ref() == Some(&row.value));
     assert!(guard.high == guard.low);
     folded.apply(
         2,

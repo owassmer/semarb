@@ -3,7 +3,6 @@
 
 use crate::{markout::Sha256, outcome::observation::q_f64};
 use exact::num::Q;
-use intake::bus::Receipt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use view::{scoped_key, Event, Key, OrderIntent, View};
@@ -268,126 +267,6 @@ impl<'de> Deserialize<'de> for SleeveLedger {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Staged {
-    seq: u64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    scope: String,
-    binding: intake::execution::PolicyBinding,
-    columns: BTreeMap<String, u64>,
-    incomplete: BTreeSet<String>,
-    orders: BTreeMap<String, Vec<AttributedOrder>>,
-}
-
-impl Staged {
-    fn new(seq: u64, digest: [u8; 32], clients: &[String], orders: &str,
-        cursor: &intake::execution::PolicyCursor, run: Option<(u64, u64)>) -> Result<Self, String> {
-        if run != Some((cursor.owner.epoch, cursor.owner.run)) || seq <= cursor.owner.epoch
-            || cursor.prior.as_ref().is_some_and(|prior| prior.seq >= seq) {
-            return Err("foreign or stale policy staging".into());
-        }
-        let members = clients.iter().cloned().collect::<BTreeSet<_>>();
-        if members.is_empty() || members.len() != clients.len() || members.iter().any(String::is_empty) {
-            return Err("invalid policy membership".into());
-        }
-        #[derive(Deserialize)]
-        struct Act { column: u64, kind: Option<String> }
-        #[derive(Deserialize)]
-        struct Grant { client_order_id: String, alternative: u64, pin: Option<(String, Key)> }
-        type AttributionPayload3 = (Option<Vec<AttributedOrder>>, Vec<Act>, Vec<Grant>);
-        type AttributionPayload4 = (Option<Vec<AttributedOrder>>, Vec<Act>, Vec<Grant>, String);
-        let (legs, acts, grants, scope) = match serde_json::from_str::<AttributionPayload4>(orders) {
-            Ok((legs, acts, grants, scope)) => (legs, acts, grants, scope),
-            Err(_) => {
-                let (legs, acts, grants) = serde_json::from_str::<AttributionPayload3>(orders)
-                    .map_err(|e| format!("invalid order attribution: {e}"))?;
-                (legs, acts, grants, cursor.scope.clone())
-            }
-        };
-        let binding = intake::execution::PolicyBinding::successor_for_scope(
-            &cursor.owner,
-            &scope,
-            cursor.policy(),
-            digest,
-        )?;
-        let mut kinds = BTreeMap::new();
-        for act in acts {
-            if kinds.insert(act.column, act.kind).is_some() {
-                return Err("duplicate policy column".into());
-            }
-        }
-        let mut policy = BTreeMap::<String, Vec<AttributedOrder>>::new();
-        for order in legs.into_iter().flatten() {
-            if order.leg.missing_complement() {
-                return Err("short order without declared complementary payoff".into());
-            }
-            if !members.contains(&order.leg.client_order_id) {
-                return Err("attribution outside the staged policy".into());
-            }
-            let sides = policy.entry(order.leg.client_order_id.clone()).or_default();
-            if sides.first().is_some_and(|first| first.forecast != order.forecast) {
-                return Err("conflicting forecast attribution for one order".into());
-            }
-            if let Some(first) = sides.first() {
-                let a = &first.leg;
-                let b = &order.leg;
-                if sides.len() != 1 || a.origin != b.origin || a.account != b.account
-                    || a.listing != b.listing || a.is_short_leg == b.is_short_leg
-                {
-                    return Err("ambiguous order attribution".into());
-                }
-            }
-            sides.push(order);
-        }
-        let mut columns = BTreeMap::new();
-        let mut incomplete = BTreeSet::new();
-        let rfq = format!("{:?}", super::menu::ActKind::RfqQuote);
-        for grant in grants {
-            let id = grant.client_order_id;
-            let kind = kinds.get(&grant.alternative).ok_or("missing policy column")?;
-            if !members.contains(&id) || columns.insert(id.clone(), grant.alternative).is_some() {
-                return Err("invalid policy authorization".into());
-            }
-            let complete = policy.get(&id).is_some_and(|sides| {
-                kind.as_ref().is_some_and(|kind| sides.len() == if kind == &rfq { 2 } else { 1 })
-                    && grant.pin.as_ref().is_some_and(|(origin, listing)|
-                        sides.iter().all(|a| &a.leg.origin == origin && &a.leg.listing == listing))
-            });
-            if !complete {
-                incomplete.insert(id);
-            }
-        }
-        if columns.len() != clients.len() {
-            return Err("missing policy authorization".into());
-        }
-        Ok(Self { seq, scope, binding, columns, incomplete, orders: policy })
-    }
-
-    fn verify(&self, grant: &intake::execution::GrantReady) -> Result<(), String> {
-        if grant.binding != self.binding {
-            return Err("activation differs from staged owner or payload".into());
-        }
-        if grant.seq != self.seq || grant.ready.len() + grant.failed.len() != self.columns.len() {
-            return Err("activation differs from its staged membership".into());
-        }
-        let mut ready = BTreeMap::new();
-        for id in grant.ready.iter().chain(grant.failed.keys()) {
-            let column = *self.columns.get(id).ok_or("foreign activation order")?;
-            let available = !grant.failed.contains_key(id);
-            if ready.insert(column, available).is_some_and(|old| old != available) {
-                return Err("partial policy column activation".into());
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Serving {
-    seq: u64,
-    unattributed: BTreeSet<String>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SleeveState {
     #[serde(default)]
@@ -396,14 +275,8 @@ pub struct SleeveState {
     commitments: std::sync::Arc<BTreeMap<view::ReserveKey, Commitment>>,
     #[serde(default, serialize_with = "map_as_pairs::serialize", deserialize_with = "map_as_pairs::shared", skip_serializing_if = "BTreeMap::is_empty")]
     release_wall_ns: std::sync::Arc<BTreeMap<u64, u64>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    staged: Option<Staged>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    staged_scopes: BTreeMap<u64, Staged>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    serving: Option<Serving>,
-    /// Attribution for the current grant set, replaced at the same WAL boundary as
-    /// capture's grants. A bilateral quote has two legs under one client ID.
+    /// Direct ONE-`View` order attribution for active islands, scoped by `scope_origins`.
+    /// A bilateral quote has two legs under one client ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     policy: BTreeMap<String, Vec<AttributedOrder>>,
     /// Keep orders across restarts and late fills. Only keeper evidence retires them.
@@ -454,39 +327,77 @@ impl SleeveLedger {
 
     /// Direct in-process sleeve attribution update from a raw tape [`tape::record::Record`].
     ///
-    /// Supports both single-process ONE-`View` `Record::EconomicDecision` records carrying direct
-    /// `order_attribution` (with no legacy `issuance`/`GrantActivation` staging dance) and legacy
-    /// staged/activated decision records identically across live execution and deterministic replay.
+    /// Replaces active policy attribution strictly for `scope_origins` on each
+    /// `Record::EconomicDecision` (and clears all active policy attribution on run boundaries),
+    /// identically across live ONE-`View` execution and deterministic tape replay.
     pub fn observe_record(
         &mut self,
         record: &tape::record::Record,
-        seq: u64,
-        run: Option<(u64, u64)>,
+        _seq: u64,
+        _run: Option<(u64, u64)>,
     ) -> Result<(), String> {
-        if let tape::record::Record::EconomicDecision {
-            schema: tape::record::ECONOMIC_INLINE_SCHEMA,
-            payload,
-            ..
-        } = record
-        {
-            #[derive(serde::Deserialize)]
-            struct DirectDecision {
-                #[serde(default)]
-                issuance: Option<serde_json::Value>,
-                #[serde(default)]
-                order_attribution: Vec<AttributedOrder>,
-                #[serde(default)]
-                scope_origins: BTreeSet<String>,
+        match record {
+            tape::record::Record::EconomicDecision {
+                schema: tape::record::ECONOMIC_INLINE_SCHEMA,
+                payload,
+                ..
+            } => {
+                #[derive(serde::Deserialize)]
+                struct DirectDecision {
+                    #[serde(default)]
+                    order_attribution: Vec<AttributedOrder>,
+                    #[serde(default)]
+                    scope_origins: BTreeSet<String>,
+                }
+                let direct: DirectDecision = serde_json::from_slice(payload)
+                    .map_err(|e| format!("invalid economic decision attribution: {e}"))?;
+                let mut validated = BTreeMap::<String, Vec<AttributedOrder>>::new();
+                for order in direct.order_attribution {
+                    if order.leg.missing_complement() {
+                        return Err("short order without declared complementary payoff".into());
+                    }
+                    let sides = validated
+                        .entry(order.leg.client_order_id.clone())
+                        .or_default();
+                    if sides
+                        .first()
+                        .is_some_and(|first| first.forecast != order.forecast)
+                    {
+                        return Err("conflicting forecast attribution for one order".into());
+                    }
+                    if let Some(first) = sides.first() {
+                        let a = &first.leg;
+                        let b = &order.leg;
+                        if sides.len() != 1
+                            || a.origin != b.origin
+                            || a.account != b.account
+                            || a.listing != b.listing
+                            || a.is_short_leg == b.is_short_leg
+                        {
+                            return Err("ambiguous order attribution".into());
+                        }
+                    }
+                    sides.push(order);
+                }
+                self.apply_direct_attribution(
+                    &direct.scope_origins,
+                    validated.into_values().flatten().collect(),
+                );
             }
-            if let Ok(direct) = serde_json::from_slice::<DirectDecision>(payload) {
-                if direct.issuance.is_none() && !direct.scope_origins.is_empty() {
-                    self.apply_direct_attribution(&direct.scope_origins, direct.order_attribution);
-                    return Ok(());
+            tape::record::Record::EconomicDecision { .. }
+            | tape::record::Record::Began { .. }
+            | tape::record::Record::Stopped { .. } => {
+                if !self.policy.is_empty() {
+                    self.policy.clear();
                 }
             }
+            tape::record::Record::Frame { .. }
+            | tape::record::Record::OrderIntent { .. }
+            | tape::record::Record::OrderOutcome { .. }
+            | tape::record::Record::Forecast { .. }
+            | tape::record::Record::Word { .. } => {}
         }
-        let receipt = Receipt::of(record);
-        self.observe_receipt(&receipt, seq, run)
+        Ok(())
     }
 
     /// Install direct ONE-`View` order attribution for `scope_origins` into `self.policy`.
@@ -496,7 +407,9 @@ impl SleeveLedger {
         orders: Vec<AttributedOrder>,
     ) {
         if scope_origins.is_empty() {
-            self.policy.clear();
+            if !self.policy.is_empty() || !orders.is_empty() {
+                self.policy.clear();
+            }
         } else {
             self.policy.retain(|_, legs| {
                 legs.iter()
@@ -509,83 +422,6 @@ impl SleeveLedger {
                 .or_default()
                 .push(order);
         }
-    }
-
-    /// Only the custody activation transfers the surviving rights. Staging,
-    /// retry and retention cannot retire attribution for an earlier exercise.
-    pub fn observe_receipt(&mut self, receipt: &Receipt, seq: u64, run: Option<(u64, u64)>) -> Result<(), String> {
-        if self.staged.is_some() {
-            if let Some(legacy) = self.staged.take() {
-                self.staged_scopes.entry(legacy.seq).or_insert(legacy);
-            }
-        }
-        match receipt {
-            Receipt::RejectedDecision { .. } => return Err("malformed policy receipt".into()),
-            Receipt::StagedDecision { digest, clients, orders, cursor } => {
-                let staged = Staged::new(seq, *digest, clients, orders, cursor, run)?;
-                if staged.scope.is_empty() {
-                    self.staged_scopes.clear();
-                }
-                // Do not evict an earlier in-flight staged policy for the same scope before its
-                // `GrantActivation` lands: concurrent island submissions can stage decision #2
-                // while decision #1's custody activation is still in flight.
-                self.staged_scopes.insert(seq, staged);
-            }
-            Receipt::GrantActivation { payload } => {
-                let grant = intake::execution::GrantReady::decode_activation_body(payload, seq, run)?;
-                let next = self.staged_scopes.get(&grant.seq).ok_or("activation without a staged policy")?;
-                next.verify(&grant)?;
-                let mut next = self.staged_scopes.remove(&grant.seq).expect("validated activation");
-                // Retire only strictly older unactivated stagings for the same scope.
-                self.staged_scopes.retain(|&other_seq, existing| {
-                    other_seq > grant.seq || existing.scope != next.scope
-                });
-                for id in grant.failed.keys() {
-                    next.orders.remove(id);
-                }
-                let unattributed = grant.ready.into_iter().filter(|id| next.incomplete.contains(id)).collect();
-                self.serving = Some(Serving { seq: next.seq, unattributed });
-                if next.scope.is_empty() {
-                    self.policy = next.orders;
-                } else {
-                    let scope_origins: BTreeSet<&str> = next.scope.split('+').collect();
-                    self.policy.retain(|_, legs| {
-                        legs.iter()
-                            .all(|order| !scope_origins.contains(order.leg.origin.as_str()))
-                    });
-                    self.policy.extend(next.orders);
-                }
-            }
-            Receipt::Began { .. } | Receipt::Stopped { .. } | Receipt::EconomicDecision => {
-                if !self.staged_scopes.is_empty() || self.serving.is_some() || !self.policy.is_empty() {
-                    self.staged_scopes.clear();
-                    self.serving = None;
-                    self.policy.clear();
-                }
-            }
-            Receipt::RetainedDecision | Receipt::Frame { .. } | Receipt::OrderIntent | Receipt::OrderOutcome
-            | Receipt::Forecast | Receipt::Word => {}
-        }
-        Ok(())
-    }
-
-    /// A halted hypothesis can only leave the other rights alive when
-    /// every outstanding order has complete, still-eligible attribution.
-    pub fn retained_policy(&self) -> Option<(u64, Vec<&str>)> {
-        let active = self.serving.as_ref()?;
-        let safe = |policy: &BTreeMap<String, Vec<AttributedOrder>>| {
-            policy.values().all(|legs| !legs.is_empty()
-                && legs.iter().all(|order| self.is_active(order.leg.sleeve)))
-        };
-        if !active.unattributed.is_empty() || self.policy.is_empty() || !safe(&self.policy)
-            || self.staged.as_ref().is_some_and(|next|
-                !next.incomplete.is_empty() || !safe(&next.orders))
-            || self.staged_scopes.values().any(|next|
-                !next.incomplete.is_empty() || !safe(&next.orders))
-        {
-            return None;
-        }
-        Some((active.seq, self.policy.keys().map(String::as_str).collect()))
     }
 
     fn retire_order(&mut self, origin: &str, account: &str, client: &str) {
@@ -676,14 +512,8 @@ impl SleeveLedger {
                         commitment.sleeves.extend(legs.iter().map(|order| order.leg.sleeve));
                         commitment.forecast = legs.first().and_then(|order| order.forecast.clone());
                     }
-                    if let Some(active) = &mut self.serving {
-                        active.unattributed.remove(client_order_id);
-                    }
                     for order in self.policy.remove(client_order_id).expect("matched policy") {
                         self.register_order(order.leg);
-                    }
-                    if self.policy.is_empty() && self.serving.as_ref().is_some_and(|s| s.unattributed.is_empty()) {
-                        self.serving = None;
                     }
                 }
                 Event::OrderState {
@@ -1355,177 +1185,28 @@ mod tests {
         }
     }
 
-    fn stage(orders: &[AttributedOrder], clients: &[&str]) -> Receipt {
-        let clients = clients.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let owner = intake::execution::PolicyOwner { tape: [1; 32], epoch: 0, run: 1 };
-        let mut acts = Vec::new();
-        let mut grants = Vec::new();
-        for (column, client) in clients.iter().enumerate() {
-            let sides = orders.iter().filter(|o| &o.leg.client_order_id == client).collect::<Vec<_>>();
-            let kind = if sides.len() == 2 { "RfqQuote" } else { "Take" };
-            let pin = sides.first().map(|o| (&o.leg.origin, &o.leg.listing));
-            acts.push(serde_json::json!({"kind":kind, "column":column}));
-            grants.push(serde_json::json!({"client_order_id":client,"alternative":column,"pin":pin}));
-        }
+    fn decision_record(scope: &[&str], orders: &[AttributedOrder]) -> tape::record::Record {
         let payload = serde_json::to_vec(&serde_json::json!({
-            "orders": clients, "order_attribution": orders, "acts": acts, "authorizations": grants,
-            "issuance": intake::execution::Issuance {
-                cursor: intake::execution::PolicyCursor::new(owner), content: [1;32],
-            }
-        })).unwrap();
-        Receipt::of(&tape::record::Record::EconomicDecision {
-            cut: tape::record::Seq(1), schema: tape::record::ECONOMIC_INLINE_SCHEMA, payload,
-        })
-    }
-
-    fn activate(ledger: &mut SleeveLedger, ready: &[&str], failed: &[&str]) -> Result<(), String> {
-        use intake::execution::GrantReady;
-        let staged = ledger.staged_scopes.values().next_back().unwrap();
-        let through = staged.seq + 1;
-        let grant = GrantReady {
-            seq: staged.seq,
-            through,
-            binding: staged.binding.clone(),
-            orders: u64::try_from(ready.len() + failed.len()).unwrap(),
-            ready: ready.iter().map(|s| s.to_string()).collect(),
-            failed: failed.iter().map(|s| (s.to_string(), "withdrawn".to_owned())).collect(),
-        };
-        ledger.observe_receipt(&Receipt::of(&grant.activation()?), through, Some((0, 1)))
+            "scope_origins": scope,
+            "order_attribution": orders,
+        }))
+        .unwrap();
+        tape::record::Record::EconomicDecision {
+            cut: tape::record::Seq(1),
+            schema: tape::record::ECONOMIC_INLINE_SCHEMA,
+            payload,
+        }
     }
 
     fn publish(ledger: &mut SleeveLedger, orders: &[SleeveOrderRecord]) -> Result<(), String> {
-        let sides = orders.iter().map(|order| AttributedOrder {
-            leg: order.clone(), forecast: None,
-        }).collect::<Vec<_>>();
-        ledger.observe_receipt(&stage(&sides, &["quote"]), 1, Some((0, 1)))?;
-        activate(ledger, &["quote"], &[])
-    }
-
-    #[test]
-    fn retention_tracks_activated_sides_and_spending_while_another_policy_is_staged() {
-        let mut ledger = SleeveLedger::new();
-        ledger.sleeves.entry(Sleeve::LipQuoting).or_default().halted = true;
-        let old = AttributedOrder { leg: quote(false), forecast: None };
-        let mut failed = old.clone();
-        failed.leg.client_order_id = "failed".into();
-        failed.leg.sleeve = Sleeve::LipQuoting;
-        ledger.observe_receipt(&stage(&[old.clone(), failed.clone()], &["quote", "failed"]), 1, Some((0, 1))).unwrap();
-        assert!(ledger.retained_policy().is_none());
-        activate(&mut ledger, &["quote"], &["failed"]).unwrap();
-        assert_eq!(ledger.retained_policy(), Some((1, vec!["quote"])));
-        let mut next = failed;
-        next.leg.client_order_id = "next".into();
-        let mut unsafe_stage = ledger.clone();
-        unsafe_stage.observe_receipt(&stage(&[next.clone()], &["next"]), 3, Some((0, 1))).unwrap();
-        assert!(unsafe_stage.retained_policy().is_none());
-        activate(&mut unsafe_stage, &["next"], &[]).unwrap();
-        assert!(unsafe_stage.retained_policy().is_none());
-        next.leg.sleeve = Sleeve::CryptoUpstream;
-        ledger.observe_receipt(&stage(&[next], &["next"]), 3, Some((0, 1))).unwrap();
-        ledger.observe_receipt(&Receipt::RetainedDecision, 4, Some((0, 1))).unwrap();
-        assert!(activate(&mut ledger, &["wrong"], &[]).is_err());
-        assert_eq!(ledger.retained_policy(), Some((1, vec!["quote"])));
-        let mut restored: SleeveLedger = serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
-        assert_eq!(restored.digest(), ledger.digest());
-        restored.observe_step(&View::default(), &submit("account", Some(OrderIntent::BuyLong)));
-        assert_eq!(restored.pending_orders["quote"].sleeve, Sleeve::MveRfq);
-        assert!(restored.retained_policy().is_none());
-        activate(&mut restored, &["next"], &[]).unwrap();
-        assert_eq!(restored.retained_policy(), Some((3, vec!["next"])));
-        restored.sleeves.entry(Sleeve::CryptoUpstream).or_default().halted = true;
-        assert!(restored.retained_policy().is_none());
-        assert_eq!(restored.pending_orders["quote"].sleeve, Sleeve::MveRfq);
-        ledger.observe_receipt(&stage(&[], &["unclassified"]), 5, Some((0, 1))).unwrap();
-        activate(&mut ledger, &["unclassified"], &[]).unwrap();
-        assert!(ledger.retained_policy().is_none());
-        ledger.observe_receipt(&stage(&[old], &["quote"]), 7, Some((0, 1))).unwrap();
-        ledger.observe_receipt(&Receipt::EconomicDecision, 8, Some((0, 1))).unwrap();
-        assert!(ledger.staged_scopes.is_empty() && ledger.staged.is_none() && ledger.serving.is_none());
-    }
-
-    #[test]
-    fn serving_membership_survives_partial_spend_restart_and_rejects_foreign_activation() {
-        use intake::execution::GrantReady;
-        use tape::record::{Direction, Record};
-        use view::encoding::{decode_all, Encoded};
-        let mut ledger = SleeveLedger::new();
-        ledger.sleeves.entry(Sleeve::LipQuoting).or_default().halted = true;
-        let old = AttributedOrder { leg: quote(false), forecast: None };
-        let mut other = old.clone();
-        other.leg.client_order_id = "other".into();
-        let stage = stage(&[old, other], &["quote", "other"]);
-        let through_ring = |receipt: &Receipt| {
-            let mut bytes = Vec::new();
-            receipt.encode(&mut bytes);
-            let decoded = decode_all::<Receipt>(&bytes).unwrap();
-            assert_eq!(&decoded, receipt);
-            decoded
-        };
-        let run = Some((0, 1));
-        ledger.observe_receipt(&through_ring(&stage), 1, run).unwrap();
-        let grant = GrantReady {
-            binding: ledger.staged_scopes.values().next_back().unwrap().binding.clone(), seq: 1, through: 2, orders: 2,
-            ready: vec!["quote".into(), "other".into()], failed: BTreeMap::new(),
-        };
-        let snapshot = ledger.clone();
-        for i in 0..6 {
-            let mut altered = grant.activation().unwrap();
-            let Record::Frame { origin, channel, stream_id, account, direction, kind, .. } = &mut altered else { unreachable!() };
-            match i {
-                0 => origin.push('x'),
-                1 => channel.push('x'),
-                2 => *stream_id += 1,
-                3 => account.push('x'),
-                4 => *direction = Direction::Out,
-                5 => *kind += 1,
-                _ => unreachable!(),
-            }
-            assert!(!matches!(Receipt::of(&altered), Receipt::GrantActivation { .. }));
-        }
-        let receipt = through_ring(&Receipt::of(&grant.activation().unwrap()));
-        assert!(ledger.observe_receipt(&receipt, 2, Some((0, 2))).is_err());
-        assert!(ledger.observe_receipt(&receipt, 1, run).is_err());
-        let mut altered = grant.clone();
-        altered.binding.policy.digest[0] ^= 1;
-        assert!(ledger.observe_receipt(&Receipt::of(&altered.activation().unwrap()), 2, run).is_err());
-        assert_eq!(ledger, snapshot);
-        ledger.observe_receipt(&receipt, 2, run).unwrap();
-        assert!(ledger.observe_receipt(&receipt, 3, run).is_err());
-        assert_eq!(ledger.retained_policy(), Some((1, vec!["other", "quote"])));
-        ledger.observe_step(&View::default(), &submit("account", Some(OrderIntent::BuyLong)));
-        ledger.observe_receipt(&Receipt::RetainedDecision, 4, run).unwrap();
-        let mut restored: SleeveLedger = serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
-        assert_eq!(restored.digest(), ledger.digest());
-        assert_eq!(restored.retained_policy(), Some((1, vec!["other"])));
-        assert_eq!(restored.pending_orders["quote"].sleeve, Sleeve::MveRfq);
-        let malformed = Receipt::of(&Record::EconomicDecision {
-            cut: tape::record::Seq(4), schema: tape::record::ECONOMIC_INLINE_SCHEMA,
-            payload: br#"{"orders":["broken"]}"#.to_vec(),
-        });
-        assert!(restored.observe_receipt(&malformed, 5, run).is_err());
-        assert_eq!(ledger, restored);
-        let archived = tape::record::EconomicBlobRef { sha256: [3; 32], bytes: 100 };
-        let archived = Receipt::of(&Record::EconomicDecision {
-            cut: tape::record::Seq(4), schema: tape::record::ECONOMIC_BLOB_SCHEMA, payload: archived.encode(),
-        });
-        restored.observe_receipt(&archived, 6, run).unwrap();
-        assert!(restored.retained_policy().is_none());
-        assert_eq!(restored.pending_orders["quote"].sleeve, Sleeve::MveRfq);
-    }
-
-    #[test]
-    fn retention_checks_the_other_rfq_exercise_and_incomplete_successors() {
-        let mut ledger = SleeveLedger::new();
-        ledger.sleeves.entry(Sleeve::LipQuoting).or_default().halted = true;
-        let mut second = quote(true);
-        second.sleeve = Sleeve::LipQuoting;
-        publish(&mut ledger, &[quote(false), second]).unwrap();
-        assert!(ledger.retained_policy().is_none());
-        publish(&mut ledger, &[quote(false), quote(true)]).unwrap();
-        assert_eq!(ledger.retained_policy(), Some((1, vec!["quote"])));
-        let incomplete = stage(&[], &["missing"]);
-        ledger.observe_receipt(&incomplete, 3, Some((0, 1))).unwrap();
-        assert!(ledger.retained_policy().is_none());
+        let sides = orders
+            .iter()
+            .map(|order| AttributedOrder {
+                leg: order.clone(),
+                forecast: None,
+            })
+            .collect::<Vec<_>>();
+        ledger.observe_record(&decision_record(&["test"], &sides), 1, Some((0, 1)))
     }
 
     fn submit(account: &str, intent: Option<OrderIntent>) -> intake::FoldOutcome {
@@ -1588,10 +1269,13 @@ mod tests {
             modeled_discounted_net_lower_usd: None,
         };
         let order = AttributedOrder { leg: quote(false), forecast: Some(attribution.clone()) };
-        ledger.observe_receipt(&stage(std::slice::from_ref(&order), &["quote"]), 1, Some((0, 1))).unwrap();
-        activate(&mut ledger, &["quote"], &[]).unwrap();
+        ledger
+            .observe_record(&decision_record(&["test"], std::slice::from_ref(&order)), 1, Some((0, 1)))
+            .unwrap();
         let conflict = AttributedOrder { leg: quote(true), forecast: None };
-        assert!(ledger.observe_receipt(&stage(&[order, conflict], &["quote"]), 3, Some((0, 1))).is_err());
+        assert!(ledger
+            .observe_record(&decision_record(&["test"], &[order, conflict]), 3, Some((0, 1)))
+            .is_err());
         ledger = serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
         let mut order = submit("account", Some(OrderIntent::BuyLong));
         if let Event::OrderSubmitted { body_sha256, .. } = &mut order.events[0] {
@@ -1640,13 +1324,21 @@ mod tests {
         publish(&mut ledger, &legs).unwrap();
         assert_eq!(ledger.pending_sides().count(), 0);
         let mut unchanged = ledger.clone();
-        unchanged.observe_receipt(&Receipt::Word, 3, Some((0, 1))).unwrap();
+        let word = tape::record::Record::Word {
+            said: String::new(),
+            at: String::new(),
+            given_in: String::new(),
+            acting: Vec::new(),
+            withdrawn_bound: None,
+        };
+        unchanged.observe_record(&word, 3, Some((0, 1))).unwrap();
         assert!(std::sync::Arc::ptr_eq(&ledger.0, &unchanged.0));
         let committed = ledger.digest();
         assert_eq!(unchanged.0.digest.get(), Some(&committed));
         assert_eq!(serde_json::to_vec(&ledger).unwrap(), serde_json::to_vec(&*ledger).unwrap());
         let mut superseded = ledger.clone();
-        superseded.observe_receipt(&Receipt::EconomicDecision, 4, Some((0, 1))).unwrap();
+        let hold = decision_record(&["test"], &[]);
+        superseded.observe_record(&hold, 4, Some((0, 1))).unwrap();
         assert!(superseded.0.digest.get().is_none());
         assert_ne!(superseded.digest(), committed);
         assert_eq!(ledger.digest(), committed);
@@ -1656,7 +1348,7 @@ mod tests {
         assert!(ledger.pending_orders.is_empty());
         ledger = serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
         ledger.observe_step(&view, &intent);
-        ledger.observe_receipt(&Receipt::EconomicDecision, 4, Some((0, 1))).unwrap();
+        ledger.observe_record(&hold, 4, Some((0, 1))).unwrap();
         assert_eq!(ledger.pending_sides().count(), 2);
 
         let encoded = serde_json::to_vec(&ledger).unwrap();
@@ -1784,60 +1476,34 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_scoped_decisions_roundtrip_without_form_change_and_activate_independently() {
-        use intake::execution::{GrantReady, Issuance, PolicyCursor, PolicyOwner};
-        use view::encoding::{decode_all, Encoded};
-
-        let owner = PolicyOwner { tape: [1; 32], epoch: 0, run: 1 };
-        let mk_receipt = |scope: &str, client: &str, mut order: SleeveOrderRecord| {
+    fn concurrent_scoped_decisions_attribute_and_hold_independently() {
+        let mk_order = |scope: &str, client: &str| {
+            let mut order = quote(false);
             order.client_order_id = client.into();
             order.origin = scope.into();
-            let attributed = AttributedOrder { leg: order, forecast: None };
-            let payload = serde_json::to_vec(&serde_json::json!({
-                "orders": [client],
-                "acts": [{"column": 0, "kind": "passive_quote"}],
-                "authorizations": [{"client_order_id": client, "alternative": 0, "pin": null}],
-                "order_attribution": [attributed],
-                "issuance": Issuance {
-                    cursor: PolicyCursor::for_scope(owner.clone(), scope),
-                    content: [1; 32],
-                },
-            }))
-            .unwrap();
-            let r = Receipt::of(&tape::record::Record::EconomicDecision {
-                cut: tape::record::Seq(1),
-                schema: tape::record::ECONOMIC_INLINE_SCHEMA,
-                payload,
-            });
-            let mut bytes = Vec::new();
-            r.encode(&mut bytes);
-            let decoded = decode_all::<Receipt>(&bytes).unwrap();
-            assert_eq!(decoded, r, "scoped receipt must roundtrip identically via 3-field PolicyCursor form");
-            decoded
+            AttributedOrder {
+                leg: order,
+                forecast: None,
+            }
         };
 
         let mut ledger = SleeveLedger::new();
-        let r_k = mk_receipt("kalshi", "k-1", quote(false));
-        let r_p = mk_receipt("polymarket-us", "p-1", quote(false));
-        ledger.observe_receipt(&r_k, 1, Some((0, 1))).unwrap();
-        ledger.observe_receipt(&r_p, 2, Some((0, 1))).unwrap();
-        assert_eq!(ledger.staged_scopes.len(), 2, "both disjoint scopes stay concurrently staged");
+        let rec_k = decision_record(&["kalshi"], &[mk_order("kalshi", "k-1")]);
+        let rec_p = decision_record(&["polymarket-us"], &[mk_order("polymarket-us", "p-1")]);
+        ledger.observe_record(&rec_k, 1, Some((0, 1))).unwrap();
+        ledger.observe_record(&rec_p, 2, Some((0, 1))).unwrap();
+        assert!(ledger.policy.contains_key("k-1") && ledger.policy.contains_key("p-1"));
 
-        // Activate PMUS (seq 2) BEFORE Kalshi (seq 1) — both succeed and stay in `policy`.
-        let p_binding = ledger.staged_scopes[&2].binding.clone();
-        let k_binding = ledger.staged_scopes[&1].binding.clone();
-        assert_ne!(p_binding.policy.scope, k_binding.policy.scope);
-        let p_ack = GrantReady {
-            binding: p_binding, seq: 2, through: 3, orders: 1,
-            ready: vec!["p-1".into()], failed: BTreeMap::new(),
+        // Empty Hold on Kalshi clears only Kalshi, preserving Polymarket US attribution.
+        let hold_k = decision_record(&["kalshi"], &[]);
+        ledger.observe_record(&hold_k, 3, Some((0, 1))).unwrap();
+        assert!(!ledger.policy.contains_key("k-1") && ledger.policy.contains_key("p-1"));
+
+        // Run boundary (`Record::Stopped`) clears all remaining active policy entries.
+        let stopped = tape::record::Record::Stopped {
+            reason: "shutdown".into(),
         };
-        ledger.observe_receipt(&Receipt::of(&p_ack.activation().unwrap()), 3, Some((0, 1))).unwrap();
-        let k_ack = GrantReady {
-            binding: k_binding, seq: 1, through: 4, orders: 1,
-            ready: vec!["k-1".into()], failed: BTreeMap::new(),
-        };
-        ledger.observe_receipt(&Receipt::of(&k_ack.activation().unwrap()), 4, Some((0, 1))).unwrap();
-        assert!(ledger.policy.contains_key("p-1") && ledger.policy.contains_key("k-1"));
-        assert!(ledger.staged_scopes.is_empty());
+        ledger.observe_record(&stopped, 4, Some((0, 1))).unwrap();
+        assert!(ledger.policy.is_empty());
     }
 }

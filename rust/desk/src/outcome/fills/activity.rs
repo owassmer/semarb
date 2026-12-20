@@ -12,11 +12,17 @@ use crate::outcome::{
     sleeve::u64_to_f64,
 };
 use exact::{name::Agreement, num::Q};
-use intake::markets::Observed;
 use sha2_checkpoint::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use tape::shm::changes::Made;
 use view::{Op, Transition};
+
+/// Stamp of one accepted book update on one socket stream.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Made {
+    pub(super) stream_id: u64,
+    pub(super) receipt: u64,
+    pub(super) monotonic_ns: u64,
+}
 
 /// Changes counted and nanoseconds covered.
 type Exposure = (u64, u64);
@@ -748,6 +754,7 @@ impl Activity {
     /// observed and restart its coverage at its socket's next publication.
     /// Open post-jump trigger intervals are archived under `gap_epoch` so
     /// unobserved time never dilutes conditional depletion rates.
+    #[cfg(test)]
     fn gap(&mut self) {
         let any_triggered = self.series_trackers.iter().any(|t| !t.intervals.is_empty());
         let epoch = self.gap_epoch;
@@ -849,6 +856,7 @@ impl Activity {
     /// What the change feed states it did not deliver. Nothing skipped keeps
     /// every window. A new run closes them; skipped changes within the run
     /// restart them. Says whether coverage was interrupted.
+    #[cfg(test)]
     pub(super) fn discontinuity(&mut self, run: u64, skipped: bool) -> bool {
         if self.run != Some(run) {
             self.close_all();
@@ -869,7 +877,7 @@ impl Activity {
     }
 
     /// A listing's end or lifecycle change: its history no longer describes it.
-    fn retire(&mut self, origin: &str, listing: &Agreement) {
+    pub(super) fn retire(&mut self, origin: &str, listing: &Agreement) {
         let key = view::scoped_key(listing.id());
         let target = (origin.to_owned(), key.clone());
         let banked = self.banked.remove(&target).is_some();
@@ -1484,62 +1492,8 @@ impl Activity {
 }
 
 impl Fills {
-    /// Observe the ordered feed before its book writes are coalesced. Every
-    /// stamped observation extends the print flow's observed coverage.
-    pub fn market_change(&mut self, change: &Observed) {
-        match change {
-            Observed::Book {
-                origin,
-                listing,
-                top,
-                made,
-                depth,
-                ..
-            } => {
-                self.flow.start(made.monotonic_ns);
-                // Closing the selected socket can restore an older ladder.
-                // A closure is no observation from the restored socket.
-                if top.held && depth.stream_id == made.stream_id {
-                    self.activity.publish(origin, listing, top.epoch, *made);
-                } else {
-                    self.activity.retire(origin, listing);
-                }
-            }
-            Observed::Origin { origin, made, .. } => {
-                self.flow.start(made.monotonic_ns);
-                self.activity.retire_origin(origin);
-            }
-            Observed::Ended {
-                origin, listing, made,
-            }
-            | Observed::Lifecycle {
-                origin, listing, made, ..
-            } => {
-                self.flow.start(made.monotonic_ns);
-                self.activity.retire(origin, listing);
-            }
-            Observed::Discontinuity { run, from, to } => {
-                if self.activity.discontinuity(*run, from < to) {
-                    self.flow.gap();
-                    self.open.clear();
-                }
-            }
-            Observed::Print { made, .. } => self.flow.start(made.monotonic_ns),
-            Observed::Series(tick) => {
-                self.flow.start(tick.made.monotonic_ns);
-                let value = tick.unit.quantity(&tick.value);
-                self.activity.series_tick(
-                    &tick.name.party,
-                    &tick.name.quantity,
-                    tick.made.monotonic_ns,
-                    &value,
-                );
-            }
-        }
-    }
-
-    /// In tape-order shadow mode books arrive in transitions instead of
-    /// shared cells. Only an accepted update of the selected book counts.
+    /// Fold book updates directly from canonical ONE-`View` transitions. Only an accepted update
+    /// of the selected book counts.
     pub fn transition_books(&mut self, folded: &Folded, transition: &Transition) {
         self.flow.start(transition.stamp.monotonic_ns);
         for op in &transition.ops {
@@ -1618,7 +1572,6 @@ impl Fills {
                             stream_id,
                             receipt,
                             monotonic_ns: transition.stamp.monotonic_ns,
-                            wall_ns: transition.stamp.wall_ns,
                         },
                     );
                 }
@@ -1727,11 +1680,11 @@ mod tests {
         // book 0 ticks at 101s and 102s (extending socket 7's `through = 102s` across all 50 books).
         for i in 0..50u64 {
             let listing = Agreement::of(Scoped::of(b"kalshi market", format!("M-{i}").as_bytes()));
-            act.publish("kalshi", &listing, 1, Made { receipt: 1 + i * 2, stream_id: 7, wall_ns: 90_000_000_000, monotonic_ns: 90_000_000_000 });
+            act.publish("kalshi", &listing, 1, Made { receipt: 1 + i * 2, stream_id: 7, monotonic_ns: 90_000_000_000 });
         }
         let m0_listing = Agreement::of(Scoped::of(b"kalshi market", b"M-0"));
-        act.publish("kalshi", &m0_listing, 1, Made { receipt: 200, stream_id: 7, wall_ns: 101_000_000_000, monotonic_ns: 101_000_000_000 });
-        act.publish("kalshi", &m0_listing, 1, Made { receipt: 201, stream_id: 7, wall_ns: 102_000_000_000, monotonic_ns: 102_000_000_000 });
+        act.publish("kalshi", &m0_listing, 1, Made { receipt: 200, stream_id: 7, monotonic_ns: 101_000_000_000 });
+        act.publish("kalshi", &m0_listing, 1, Made { receipt: 201, stream_id: 7, monotonic_ns: 102_000_000_000 });
         // Gap at t = 102s: banked_windows is O(|books|) = 50, NOT 50 * 2 = 100, and
         // cond_banked_events only stores the 1 sparse book with non-zero counts!
         act.gap();
@@ -1771,13 +1724,13 @@ mod tests {
             crate::outcome::observation::checkpoint::Store::load(&mut buf.as_slice()).unwrap();
         assert!(restored.max_trigger_end_ns.is_none());
         let m1 = Agreement::of(Scoped::of(b"kalshi market", b"M-1"));
-        restored.publish("kalshi", &m1, 1, Made { receipt: 300, stream_id: 8, wall_ns: 199_000_000_000, monotonic_ns: 199_000_000_000 });
+        restored.publish("kalshi", &m1, 1, Made { receipt: 300, stream_id: 8, monotonic_ns: 199_000_000_000 });
         // Tick inside the earlier [200s, 205s] interval (strictly before last_start = 220s).
-        restored.publish("kalshi", &m1, 1, Made { receipt: 301, stream_id: 8, wall_ns: 202_000_000_000, monotonic_ns: 202_000_000_000 });
+        restored.publish("kalshi", &m1, 1, Made { receipt: 301, stream_id: 8, monotonic_ns: 202_000_000_000 });
         // Tick outside any interval (210s) must NOT increment.
-        restored.publish("kalshi", &m1, 1, Made { receipt: 302, stream_id: 8, wall_ns: 210_000_000_000, monotonic_ns: 210_000_000_000 });
+        restored.publish("kalshi", &m1, 1, Made { receipt: 302, stream_id: 8, monotonic_ns: 210_000_000_000 });
         // Tick inside the latest [220s, 225s] interval must increment.
-        restored.publish("kalshi", &m1, 1, Made { receipt: 303, stream_id: 8, wall_ns: 221_000_000_000, monotonic_ns: 221_000_000_000 });
+        restored.publish("kalshi", &m1, 1, Made { receipt: 303, stream_id: 8, monotonic_ns: 221_000_000_000 });
         let win_m1 = &restored.books["kalshi"].registries[b"kalshi market".as_slice()][b"M-1".as_slice()];
         assert_eq!(win_m1.cond_events, vec![(sid_a, 2)]);
     }

@@ -260,7 +260,7 @@ impl Routes {
         let mut routes = Self::default();
         while let Some(env) = reader.read_next().map_err(|e| e.to_string())? {
             let outcome = fold.take(&env);
-            routes.observe(&Receipt::of(&env.record), &outcome)?;
+            routes.observe_record(&env.record, &outcome)?;
             if env.seq.0 == through {
                 return Ok(
                     serde_json::json!({"through":through,"at":env.stamp.wall_ns,"measurements":routes.report()}),

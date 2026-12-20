@@ -1240,8 +1240,8 @@ mod tests {
         let now = books.observed(&name).unwrap();
         let listing = exact::name::Agreement::of(exact::name::Scoped::of(&name.1.0, &name.1.1));
         for (receipt, monotonic_ns) in [(0, now - 1_000_000_000), (1, now)] {
-            fills.activity.publish(&name.0, &listing, epoch, tape::shm::changes::Made {
-                stream_id, receipt, monotonic_ns, wall_ns: 0,
+            fills.activity.publish(&name.0, &listing, epoch, activity::Made {
+                stream_id, receipt, monotonic_ns,
             });
         }
         fills

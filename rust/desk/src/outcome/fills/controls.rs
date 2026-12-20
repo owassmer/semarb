@@ -9,7 +9,118 @@ use crate::outcome::{
     tests::{decision::one_take, eth_market},
 };
 use exact::schema::{BookExtent, BookLevel};
-use intake::markets::Observed;
+
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+struct Made {
+    stream_id: u64,
+    receipt: u64,
+    wall_ns: u64,
+    monotonic_ns: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+#[allow(dead_code)]
+struct Top {
+    epoch: u64,
+    held: bool,
+    bid: Option<u64>,
+    ask: Option<u64>,
+}
+
+#[derive(Default)]
+#[allow(dead_code)]
+struct CellRead {
+    stream_id: u64,
+    epoch: u64,
+}
+
+#[allow(dead_code)]
+struct SeriesName {
+    party: Key,
+    quantity: Key,
+    label: Vec<u8>,
+}
+
+#[allow(dead_code)]
+struct SeriesTick {
+    name: Arc<SeriesName>,
+    unit: Arc<exact::unit::UnitSpec>,
+    value: Q,
+    valid_ns: Option<u64>,
+    made: Made,
+}
+
+#[allow(dead_code)]
+enum Observed<'a> {
+    Book {
+        slot: u32,
+        origin: Arc<str>,
+        listing: Arc<exact::name::Agreement>,
+        top: Top,
+        made: Made,
+        depth: &'a CellRead,
+    },
+    Ended {
+        origin: Arc<str>,
+        listing: Arc<exact::name::Agreement>,
+        made: Made,
+    },
+    Discontinuity {
+        run: u64,
+        from: u64,
+        to: u64,
+    },
+    Series(SeriesTick),
+}
+
+trait TestMarketChange {
+    fn market_change(&mut self, change: &Observed<'_>);
+}
+
+impl TestMarketChange for Fills {
+    fn market_change(&mut self, change: &Observed<'_>) {
+        match change {
+            Observed::Book { origin, listing, top, made, depth, .. } => {
+                self.flow.start(made.monotonic_ns);
+                if top.held && depth.stream_id == made.stream_id {
+                    self.activity.publish(
+                        origin,
+                        listing,
+                        top.epoch,
+                        super::activity::Made {
+                            stream_id: made.stream_id,
+                            receipt: made.receipt,
+                            monotonic_ns: made.monotonic_ns,
+                        },
+                    );
+                } else {
+                    self.activity.retire(origin, listing);
+                }
+            }
+            Observed::Ended { origin, listing, made } => {
+                self.flow.start(made.monotonic_ns);
+                self.activity.retire(origin, listing);
+            }
+            Observed::Discontinuity { run, from, to } => {
+                if self.activity.discontinuity(*run, from < to) {
+                    self.flow.gap();
+                    self.open.clear();
+                }
+            }
+            Observed::Series(tick) => {
+                self.flow.start(tick.made.monotonic_ns);
+                let value = tick.unit.quantity(&tick.value);
+                self.activity.series_tick(
+                    &tick.name.party,
+                    &tick.name.quantity,
+                    tick.made.monotonic_ns,
+                    &value,
+                );
+            }
+        }
+    }
+}
 
 type Floors = Vec<(Option<bool>, Q)>;
 
@@ -200,7 +311,6 @@ fn cold_ioc_follows_size_timing_coverage_and_first_peer_across_attach() {
 #[test]
 fn market_change_feed_and_tape_order_share_coverage_until_a_gap() {
     use crate::markout::tests::coinbase_book;
-    use tape::shm::changes::{Made, Top};
     use view::{LevelOp, LevelUpdate, Op, Transition};
     let (mut fold, first) = coinbase_book();
     let listing = fold
@@ -212,7 +322,7 @@ fn market_change_feed_and_tape_order_share_coverage_until_a_gap() {
     let (stream_id, epoch) = (book.stream_id, book.epoch);
     let ask = book.asks.first().unwrap();
     let bid = book.bids.first().unwrap();
-    let depth = tape::shm::cells::CellRead {stream_id, epoch, ..Default::default()};
+    let depth = CellRead { stream_id, epoch };
     let change = |step: &Transition| Observed::Book {
         depth: &depth,
         slot: 0,
@@ -286,8 +396,8 @@ fn market_change_feed_and_tape_order_share_coverage_until_a_gap() {
     split.market_change(&change(&delta));
     assert_eq!(split.activity.span(&name, &after), None);
     split.market_change(&Observed::Ended {
-        origin: name.0.clone(),
-        listing,
+        origin: name.0.clone().into(),
+        listing: Arc::new(listing),
         made: Made {
             stream_id,
             receipt: delta.cut + 1,
@@ -318,7 +428,6 @@ fn resting_without_prints_is_distinct_from_a_cold_take() {
 
 #[test]
 fn only_selected_stream_coverage_survives_attach_and_shadow_retirement() {
-    use tape::shm::changes::Made;
     use view::{Op, Transition};
     let (scoped, _, leg) = one_take(10);
     let (_, listing, _, _, _, ask, bid) = eth_market();
@@ -368,11 +477,10 @@ fn only_selected_stream_coverage_survives_attach_and_shadow_retirement() {
     assert_eq!(model.activity.digest(), initial);
     assert_eq!(model.activity.span(&name, &index), span);
 
-    let next = |receipt, monotonic_ns| Made {
+    let next = |receipt, monotonic_ns| super::activity::Made {
         stream_id: 31,
         receipt,
         monotonic_ns,
-        wall_ns: stamp.wall_ns,
     };
     view.apply(4, ahead, &event(31));
     let selected = BookIndex::at(&view);
@@ -420,7 +528,6 @@ fn only_selected_stream_coverage_survives_attach_and_shadow_retirement() {
 mod coverage {
     use super::*;
     use crate::markout::tests::coinbase_book;
-    use tape::shm::changes::{Made, Top};
     use view::{LevelOp, LevelUpdate, LifecycleKind, Op, Transition};
 
     // classified(wire_fact): SI nanoseconds in one second
@@ -436,7 +543,7 @@ mod coverage {
         stream_id: u64,
         epoch: u64,
         ask: Q,
-        cell: tape::shm::cells::CellRead,
+        cell: CellRead,
     }
 
     impl Socket {
@@ -474,7 +581,7 @@ mod coverage {
             Self {
                 btc: ("coinbase".to_owned(), scoped_key(btc_listing.id())),
                 quiet: ("coinbase".to_owned(), scoped_key(quiet_listing.id())),
-                cell: tape::shm::cells::CellRead { stream_id, epoch, ..Default::default() },
+                cell: CellRead { stream_id, epoch },
                 fold,
                 first,
                 btc_listing,
@@ -712,14 +819,14 @@ mod coverage {
             origin: "coinbase".into(),
             slot: 99,
             listing: Arc::new(rest_listing),
-            made: tape::shm::changes::Made {
+            made: Made {
                 receipt: socket.first.cut + 2,
                 stream_id: 0,
                 monotonic_ns: socket.first.stamp.monotonic_ns,
                 wall_ns: socket.first.stamp.wall_ns,
             },
-            top: tape::shm::changes::Top { epoch: 0, held: true, bid: None, ask: None },
-            depth: &tape::shm::cells::CellRead::default(),
+            top: Top { epoch: 0, held: true, bid: None, ask: None },
+            depth: &CellRead::default(),
         });
         // The active neighbour updates 3 s later on the same unbroken push socket.
         let books = socket.update(socket.first.cut + 3, 3, 25);
@@ -741,11 +848,6 @@ mod coverage {
             name::{Asset, Party, Quantity, Scoped as NameScoped},
             num::{PosMag, PosQ, Sign},
             unit::{Dimension, UnitSpec},
-        };
-        use intake::markets::SeriesTick;
-        use tape::shm::{
-            cells::{CellRead, SeriesName},
-            changes::{Made, Top},
         };
         use view::{LevelOp, LevelUpdate, Op, Transition};
 
@@ -813,7 +915,6 @@ mod coverage {
         let depth = CellRead {
             stream_id,
             epoch,
-            ..Default::default()
         };
         let top = Top {
             epoch,
@@ -1258,11 +1359,6 @@ mod coverage {
             world::{BankrollState, PoolAccount},
         };
         use exact::schema::{BookExtent, BookLevel};
-        use intake::markets::Observed;
-        use tape::shm::{
-            cells::CellRead,
-            changes::{Made, Top},
-        };
         use view::{Event, LevelOp, LevelUpdate, Op, Transition};
 
         let mut socket = Socket::new();
@@ -1362,7 +1458,6 @@ mod coverage {
         let unseq_cell = CellRead {
             stream_id: unseq_stream,
             epoch: 0,
-            ..Default::default()
         };
         for l in [&unseq_listing, &unseq_other] {
             fills.market_change(&Observed::Book {
@@ -1623,7 +1718,6 @@ mod coverage {
 
     #[test]
     fn quiet_book_on_unbroken_live_socket_without_local_delta_prices_cold_ioc_and_clears_on_gap() {
-        use tape::shm::changes::{Made, Top};
         let (mut scoped, _, leg) = one_take(10);
         let (_, listing, _, _, _, ask, bid) = eth_market();
         let t0 = 13_303_485_448_681u64;
@@ -1657,10 +1751,9 @@ mod coverage {
             );
             view
         };
-        let depth = tape::shm::cells::CellRead {
+        let depth = CellRead {
             stream_id: 30,
             epoch: 0,
-            ..Default::default()
         };
         let sibling_change = |receipt: u64, ns: u64| Observed::Book {
             depth: &depth,

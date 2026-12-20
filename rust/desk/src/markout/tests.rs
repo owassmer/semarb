@@ -1219,7 +1219,7 @@ fn on_request_sampling_and_scaling_controls() {
     let lat_out = f.take(&lat_env);
     let t = lat_out.transition.clone();
     routes
-        .observe(&intake::bus::Receipt::of(&lat_env.record), &lat_out)
+        .observe_record(&lat_env.record, &lat_out)
         .unwrap();
     assert_eq!(routes.arrival_ns("coinbase", t.cut), Some(5));
     let mut every = Fold::new(vec![20, 100], routes.clone()).unwrap();
