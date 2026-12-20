@@ -107,6 +107,16 @@ impl std::ops::Deref for Column {
     }
 }
 
+/// Per-scope `#![no_std]` tail-solvency check context retained only for scopes that hold at
+/// least one unbounded `MeasuredAward` (`upper == None`). Empty for all bounded scopes.
+#[derive(Clone)]
+struct TailScopeCheck {
+    domain: Arc<WorldDomain>,
+    held_signed: Vec<Q>,
+    /// `(column_idx, claim_idx, signed_unit_contracts)` for every leg touching this scope.
+    col_legs: Vec<(usize, usize, Q)>,
+}
+
 /// A decision problem assembled from a cut's scopes, ready for the factored search.
 #[derive(Clone)]
 pub struct Joint {
@@ -134,9 +144,37 @@ pub struct Joint {
     /// Latest stated release across all filled outcomes of each column.
     /// Unknown if a reachable release has no stated date.
     pub release: Vec<Option<Q>>,
+    /// Scopes containing unbounded `MeasuredAward` claims checked via `#![no_std]`
+    /// `WorldDomain::check_tail_solvency` before certifying any non-empty portfolio change.
+    tail_checks: Arc<[TailScopeCheck]>,
+    /// Closing `SellLong` columns on unbounded claims under unresolved finite truncation, locked
+    /// at `hold` so finite truncation can never falsely justify prematurely selling an open tail.
+    blocked_unbounded_close: Arc<BTreeSet<usize>>,
 }
 
 impl Joint {
+    /// Verify `#![no_std]` tail-ray solvency (`exact::certificate::check_multi_basis_payoff_infimum`)
+    /// across every scope containing an unbounded `MeasuredAward` (`upper == None`).
+    pub fn verify_tail_solvency(&self, units: &[Q]) -> Result<(), String> {
+        if self.tail_checks.is_empty() {
+            return Ok(());
+        }
+        if units.len() != self.columns.len() {
+            return Err("wrong portfolio dimension for tail solvency check".into());
+        }
+        for scope in self.tail_checks.iter() {
+            let mut signed = scope.held_signed.clone();
+            for (col, claim_idx, unit_signed) in &scope.col_legs {
+                let qty = &units[*col];
+                if !qty.is_zero() {
+                    signed[*claim_idx] = signed[*claim_idx].add(&qty.mul(unit_signed));
+                }
+            }
+            scope.domain.check_tail_solvency(&signed)?;
+        }
+        Ok(())
+    }
+
     /// Same retained coordinates for all prices and residual resizes of this cut.
     pub fn classifications(&self) -> Arc<[Sleeve]> {
         self.classifications.clone()
@@ -554,14 +592,14 @@ fn held_wealth(
     total: &PosQ,
     clock: &Clock<'_>,
     menu: &Menu,
+    domain: &WorldDomain,
     w: usize,
 ) -> Result<Q, String> {
-    let world = &menu.domain.worlds[w];
+    let world = &domain.worlds[w];
     let mut wealth = Q::zero();
     for &h in &menu.holdings {
         let held = &bankroll.holdings[h];
-        let i = menu
-            .domain
+        let i = domain
             .claim_index(&held.origin, &held.holding.listing)
             .ok_or("a held claim is not in its scope's worlds")?;
         let paid = match &world.resolutions[i] {
@@ -576,7 +614,7 @@ fn held_wealth(
         };
         let asset = view::scoped_key(held.settlement.asset.id());
         let value = in_numeraire(bankroll, world, &held.origin, Some(&held.account), &asset, &paid)?;
-        let release = release_seconds(clock.now, &menu.domain.claims[i], &world.basis_tags[i])?;
+        let release = release_seconds(clock.now, &domain.claims[i], &world.basis_tags[i])?;
         let rate = rate_of(clock.rates, &held.origin, Some(&held.account), &asset, &clock.zero);
         wealth = wealth.add(&discounted(&value, release.as_ref(), rate, &clock.precision)?);
     }
@@ -1070,10 +1108,125 @@ impl Credal {
     }
 }
 
+type RefinedMeasuredDomains = (BTreeMap<usize, Arc<WorldDomain>>, BTreeSet<(usize, usize)>);
+
+/// Refine scopes containing sloped [`view::terms::MeasuredAward`] claims by admitting exact
+/// `MeasuredAward::contains`-verified milestone outcomes cited in `laws`, returning both the
+/// refined domains and the set of `(scope, claim)` unbounded claims whose laws are unresolved
+/// finite truncations (rather than a single resolved exact point mass).
+fn refine_measured_domains<'law>(
+    scoped: &Scoped,
+    laws: impl Iterator<Item = &'law Law>,
+    funding: &Funding,
+) -> Result<RefinedMeasuredDomains, BuildError> {
+    let by_listing = &funding.claims.positions;
+    let mut extra: BTreeMap<usize, BTreeMap<usize, Vec<Q>>> = BTreeMap::new();
+    let mut unbounded_exact_resolved: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut unbounded_has_truncated: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for law in laws {
+        match law {
+            Law::World { at, lower, .. } => {
+                for (origin, listing, resolution) in at.iter() {
+                    let Resolution::Determined(val) = resolution else {
+                        continue;
+                    };
+                    if let Some(locs) = by_listing.get(listing) {
+                        for &(s, i) in locs {
+                            let claim = &scoped.menus[s].domain.claims[i];
+                            if claim.origin != *origin {
+                                continue;
+                            }
+                            let Some(measured) = claim.settlement.measurement() else {
+                                continue;
+                            };
+                            let has_slope = measured
+                                .legs()
+                                .any(|l| !l.left_slope.is_zero() || !l.piece.slope.is_zero());
+                            if !has_slope {
+                                continue;
+                            }
+                            if measured.upper.is_none() && !val.is_zero() && lower.is_positive() {
+                                unbounded_exact_resolved.insert((s, i));
+                            }
+                            extra.entry(s).or_default().entry(i).or_default().push(val.clone());
+                        }
+                    }
+                }
+            }
+            Law::Rows {
+                claims,
+                rows: allowed_rows,
+                ..
+            } => {
+                for (k, listing) in claims.iter().enumerate() {
+                    let Some(locs) = by_listing.get(listing) else {
+                        continue;
+                    };
+                    for &(s, i) in locs {
+                        let claim = &scoped.menus[s].domain.claims[i];
+                        let Some(measured) = claim.settlement.measurement() else {
+                            continue;
+                        };
+                        let has_slope = measured
+                            .legs()
+                            .any(|l| !l.left_slope.is_zero() || !l.piece.slope.is_zero());
+                        if !has_slope {
+                            continue;
+                        }
+                        if measured.upper.is_none() {
+                            unbounded_has_truncated.insert((s, i));
+                        }
+                        let slot = extra.entry(s).or_default().entry(i).or_default();
+                        for row in allowed_rows {
+                            if let Some(Some(Resolution::Determined(val))) = row.get(k) {
+                                slot.push(val.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Law::Combination { .. }
+            | Law::Event { .. }
+            | Law::Contact { .. }
+            | Law::ConditionalFill { .. }
+            | Law::SequentialFill { .. }
+            | Law::SequentialConditionalFill { .. }
+            | Law::Accrual(_) => {}
+        }
+    }
+    let mut refined = BTreeMap::new();
+    for (s, per_claim) in extra {
+        let updated = scoped.menus[s]
+            .domain
+            .with_measured_outcomes(&per_claim)?;
+        if updated.worlds.len() != scoped.menus[s].domain.worlds.len() {
+            refined.insert(s, Arc::new(updated));
+        }
+    }
+    // Any unbounded claim with truncated multi-milestone laws (not a single resolved point mass)
+    // stays marked truncated so closing `SellLong` cannot exploit finite truncation.
+    for key in unbounded_exact_resolved {
+        unbounded_has_truncated.remove(&key);
+    }
+    Ok((refined, unbounded_has_truncated))
+}
+
+fn scope_domain<'a>(
+    scoped: &'a Scoped,
+    refined: &'a BTreeMap<usize, Arc<WorldDomain>>,
+    scope: usize,
+) -> &'a WorldDomain {
+    match refined.get(&scope) {
+        Some(domain) => domain.as_ref(),
+        None => scoped.menus[scope].domain.as_ref(),
+    }
+}
+
 /// Bind `Law::World`, `Law::Rows` (single- or multi-scope), and certified `Law::Combination`
 /// Fréchet constraints once across scopes without materializing Cartesian world tables.
 fn world_events<'a, 'law>(
     scoped: &Scoped,
+    refined: &BTreeMap<usize, Arc<WorldDomain>>,
     laws: impl Iterator<Item = &'law Law>,
     funding: &'a Funding,
     rows: &mut Credal,
@@ -1100,7 +1253,7 @@ fn world_events<'a, 'law>(
                 let mut predicates = BTreeMap::new();
                 for (origin, listing, resolution) in at.iter() {
                     let mut claims = by_listing.get(listing).into_iter().flatten()
-                        .filter(|&&(s, i)| scoped.menus[s].domain.claims[i].origin == *origin)
+                        .filter(|&&(s, i)| scope_domain(scoped, refined, s).claims[i].origin == *origin)
                         .peekable();
                     if claims.peek().is_none() {
                         return Err(format!("unbound settlement event at {origin} {listing:?}").into());
@@ -1116,8 +1269,8 @@ fn world_events<'a, 'law>(
                 let tests: Vec<_> = predicates
                     .into_iter()
                     .map(|(scope, matches)| {
-                        let worlds = scoped.menus[scope]
-                            .domain
+                        let domain = scope_domain(scoped, refined, scope);
+                        let worlds = domain
                             .worlds
                             .iter()
                             .enumerate()
@@ -1174,10 +1327,10 @@ fn world_events<'a, 'law>(
                 }
                 if by_scope.len() == 1 {
                     let (&s, held) = by_scope.iter().next().expect("single scope");
-                    let menu = &scoped.menus[s];
-                    let inside: Vec<usize> = (0..menu.domain.worlds.len())
+                    let domain = scope_domain(scoped, refined, s);
+                    let inside: Vec<usize> = (0..domain.worlds.len())
                         .filter(|&w| {
-                            let at = &menu.domain.worlds[w].resolutions;
+                            let at = &domain.worlds[w].resolutions;
                             allowed_rows.iter().any(|row| {
                                 held.iter().all(|&(k, i)| match (&row[k], &at[i]) {
                                     (Some(r), held_r) => r == held_r,
@@ -1206,10 +1359,10 @@ fn world_events<'a, 'law>(
                         let mut tests = Vec::with_capacity(scopes_list.len());
                         let mut empty = false;
                         for (s, held) in &scopes_list {
-                            let menu = &scoped.menus[*s];
-                            let worlds: Vec<usize> = (0..menu.domain.worlds.len())
+                            let domain = scope_domain(scoped, refined, *s);
+                            let worlds: Vec<usize> = (0..domain.worlds.len())
                                 .filter(|&w| {
-                                    let at = &menu.domain.worlds[w].resolutions;
+                                    let at = &domain.worlds[w].resolutions;
                                     held.iter().all(|&(k, i)| match (&allowed[k], &at[i]) {
                                         (Some(r), held_r) => r == held_r,
                                         (None, Resolution::Determined(_)) => true,
@@ -1327,7 +1480,7 @@ fn world_events<'a, 'law>(
             if !needed.contains(&s_out) {
                 continue;
             }
-            let out_worlds = &scoped.menus[s_out].domain.worlds;
+            let out_worlds = &scope_domain(scoped, refined, s_out).worlds;
             let mut out_yes = Vec::new();
             let mut out_void = Vec::new();
             for (w, pt) in out_worlds.iter().enumerate() {
@@ -1342,7 +1495,7 @@ fn world_events<'a, 'law>(
                 let mut hit = Vec::new();
                 let mut miss = Vec::new();
                 let mut undet = Vec::new();
-                for (w, pt) in scoped.menus[s_leg].domain.worlds.iter().enumerate() {
+                for (w, pt) in scope_domain(scoped, refined, s_leg).worlds.iter().enumerate() {
                     match &pt.resolutions[i_leg] {
                         Resolution::Determined(v) => {
                             if v.is_positive() == target_yes {
@@ -2341,6 +2494,8 @@ fn assemble_until(
     if let Some(family) = &cut.family {
         credal.validate(family.active, &funding.projected)?;
     }
+    let (refined_domains, truncated_unbounded) =
+        refine_measured_domains(scoped, credal.settlement(), &funding)?;
     let settlement = credal.settlement();
     let threads = match std::thread::available_parallelism() {
         Ok(n) => n.get(),
@@ -2358,7 +2513,8 @@ fn assemble_until(
         terms: BTreeMap::new(),
     };
     let events_start = Instant::now();
-    let (mut atoms, needed) = world_events(scoped, settlement, &funding, &mut credal_rows, budget)?;
+    let (mut atoms, needed) =
+        world_events(scoped, &refined_domains, settlement, &funding, &mut credal_rows, budget)?;
     let kept = needed.ordered();
     let events_end = Instant::now();
     struct LocalScopeBuilt {
@@ -2375,17 +2531,19 @@ fn assemble_until(
     let build_one_scope = |s: usize| -> Result<LocalScopeBuilt, BuildError> {
         budget.check()?;
         let menu = &scoped.menus[s];
+        let is_refined = refined_domains.contains_key(&s);
+        let domain = scope_domain(scoped, &refined_domains, s);
         let clock = Clock {
             now: &menu.now,
             rates,
             precision: enclosure.clone(),
             zero: Q::zero(),
         };
-        let worlds = menu.domain.worlds.len();
+        let worlds = domain.worlds.len();
         let mut base = Vec::with_capacity(worlds);
         for w in 0..worlds {
             budget.check()?;
-            base.push(held_wealth(bankroll, scale, &clock, menu, w)?);
+            base.push(held_wealth(bankroll, scale, &clock, menu, domain, w)?);
         }
         let mut legs: Vec<FactoredLeg> = Vec::new();
         let mut orders: Vec<(usize, &Leg)> = Vec::new();
@@ -2405,9 +2563,9 @@ fn assemble_until(
         for c in span {
             budget.check()?;
             let column = &columns[c];
-            let slot = (cut.state.is_some() && rates.is_empty()).then_some(&column.spot);
+            let slot = (cut.state.is_some() && rates.is_empty() && !is_refined).then_some(&column.spot);
             let prior = slot.and_then(OnceLock::get)
-                .filter(|profile| profile.current(&menu.domain, scale, &column.unit));
+                .filter(|profile| profile.current(domain, scale, &column.unit));
             let first_leg = legs.len();
             let mut latest: Option<Q> = Some(Q::zero());
             for (i, leg) in columns[c].unit.iter().enumerate() {
@@ -2426,18 +2584,18 @@ fn assemble_until(
                                 std::collections::btree_map::Entry::Vacant(row) => {
                                     let mut last = Some(Q::zero());
                                     for w in 0..worlds {
-                                        let due = leg_release(&clock, &menu.domain, w, leg)?;
+                                        let due = leg_release(&clock, domain, w, leg)?;
                                         last = last.zip(due).map(|(a, b)| a.max(&b));
                                     }
                                     row.insert(last).clone()
                                 }
                             }
                         }
-                        None => leg_release(&clock, &menu.domain, 0, leg)?,
+                        None => leg_release(&clock, domain, 0, leg)?,
                     };
                     (saved.cash[i].clone(), last)
                 } else {
-                    leg_profile(bankroll, scale, &clock, &menu.domain, leg, compiled)?
+                    leg_profile(bankroll, scale, &clock, domain, leg, compiled)?
                 };
                 latest = latest.zip(last).map(|(a, b)| a.max(&b));
                 legs.push(FactoredLeg { column: c, cash });
@@ -2452,11 +2610,11 @@ fn assemble_until(
             }
             if let Some(slot) = slot {
                 slot.get_or_init(|| Box::new(SpotProfile {
-                    grid: menu.domain.grid_identity(),
+                    grid: domain.grid_identity(),
                     credit: Default::default(),
                     scale: scale.clone(),
                     claims: column.unit.iter()
-                        .map(|leg| menu.domain.claim_index(&leg.origin, &leg.listing))
+                        .map(|leg| domain.claim_index(&leg.origin, &leg.listing))
                         .collect(),
                     cash: legs[first_leg..].iter().map(|leg| leg.cash.clone()).collect(),
                 }));
@@ -2548,7 +2706,7 @@ fn assemble_until(
                         for w in 0..worlds {
                             budget.check()?;
                             let Resolution::Determined(award) =
-                                resolution_of(&menu.domain, &menu.domain.worlds[w], leg)?
+                                resolution_of(domain, &domain.worlds[w], leg)?
                             else {
                                 continue;
                             };
@@ -2613,7 +2771,7 @@ fn assemble_until(
                             vec![discounted(&part, release.as_ref(), rate, &clock.precision)?; worlds]
                         } else {
                             let mut cash = Vec::with_capacity(worlds);
-                            for world in &menu.domain.worlds {
+                            for world in &domain.worlds {
                                 let value = in_numeraire(
                                     bankroll, world, &leg.origin, leg.account.as_deref(), asset, &part,
                                 )?;
@@ -2682,7 +2840,7 @@ fn assemble_until(
                                 for w in 0..worlds {
                                     budget.check()?;
                                     let Resolution::Determined(award) =
-                                        resolution_of(&menu.domain, &menu.domain.worlds[w], child_leg)?
+                                        resolution_of(domain, &domain.worlds[w], child_leg)?
                                     else {
                                         continue;
                                     };
@@ -2747,11 +2905,11 @@ fn assemble_until(
                             ));
                         }
                         for (row, sign) in bound_rows {
-                            for (w, world) in menu.domain.worlds.iter().enumerate() {
+                            for (w, world) in domain.worlds.iter().enumerate() {
                                 let mut holds = true;
                                 for (part, &l) in parts.iter().zip(&matched) {
                                     if let Some(paid) = part.paid {
-                                        if pays(&menu.domain, world, orders[l].1)? != paid {
+                                        if pays(domain, world, orders[l].1)? != paid {
                                             holds = false;
                                         }
                                     }
@@ -2889,6 +3047,61 @@ fn assemble_until(
         eprintln!("assemble: {native} cols, {} scopes, funding={:?} pricing={:?}",
                   scopes.len(), t_funded - t_start, t_funded.elapsed());
     }
+    // Build `#![no_std]` tail-solvency monitors and unbounded-close guards strictly for scopes
+    // carrying at least one unbounded `MeasuredAward` (`upper == None`).
+    let mut tail_checks: Vec<TailScopeCheck> = Vec::new();
+    let mut blocked_unbounded_close: BTreeSet<usize> = BTreeSet::new();
+    for &s in kept.as_ref() {
+        let menu = &scoped.menus[s];
+        let domain_arc = match refined_domains.get(&s) {
+            Some(d) => Arc::clone(d),
+            None => Arc::clone(&menu.domain),
+        };
+        let has_unbounded = domain_arc
+            .claims
+            .iter()
+            .any(|c| c.settlement.measurement().is_some_and(|m| m.upper.is_none()));
+        if !has_unbounded {
+            continue;
+        }
+        let mut held_signed = vec![Q::zero(); domain_arc.claims.len()];
+        for &h in &menu.holdings {
+            let held = &bankroll.holdings[h];
+            if let Some(i) = domain_arc.claim_index(&held.origin, &held.holding.listing) {
+                let delta = match held.holding.side {
+                    exact::schema::Side::Buy => held.holding.quantity.clone(),
+                    exact::schema::Side::Sell => held.holding.quantity.neg(),
+                };
+                held_signed[i] = held_signed[i].add(&delta);
+            }
+        }
+        let mut col_legs = Vec::new();
+        if let Some(span) = funding.spans.get(&s) {
+            for c in span.range.clone() {
+                for leg in &columns[c].unit {
+                    if let Some(i) = domain_arc.claim_index(&leg.origin, &leg.listing) {
+                        let signed_qty = match leg.side {
+                            exact::schema::Side::Buy => leg.quantity.clone(),
+                            exact::schema::Side::Sell => leg.quantity.neg(),
+                        };
+                        col_legs.push((c, i, signed_qty));
+                        if leg.closing
+                            && leg.side == exact::schema::Side::Sell
+                            && truncated_unbounded.contains(&(s, i))
+                        {
+                            blocked_unbounded_close.insert(c);
+                        }
+                    }
+                }
+            }
+        }
+        tail_checks.push(TailScopeCheck {
+            domain: domain_arc,
+            held_signed,
+            col_legs,
+        });
+    }
+
     Ok(Joint {
         version: funding.version.clone(),
         classifications: funding.classifications.clone(),
@@ -2914,6 +3127,8 @@ fn assemble_until(
         refusals: funding.refusals.clone(),
         pool_rows: funding.pool_rows.clone(),
         release,
+        tail_checks: Arc::from(tail_checks),
+        blocked_unbounded_close: Arc::new(blocked_unbounded_close),
     })
 }
 

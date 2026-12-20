@@ -16,6 +16,14 @@ fn phi(x: f64) -> f64 {
 }
 
 impl Lognormal {
+    pub(crate) fn mean(&self) -> (f64, f64) {
+        self.mean
+    }
+
+    pub(crate) fn variance(&self) -> (f64, f64) {
+        self.variance
+    }
+
     /// Reflection principle for a mean-preserving lognormal path in variance
     /// time. The running extreme can only move farther as that clock advances.
     /// A maximum (minimum) of rolling averages cannot exceed the maximum

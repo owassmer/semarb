@@ -1,8 +1,11 @@
 //! Bind the published statistic separately from the contractual payout. A declared strike
 //! supplies the payout even when the reader learned only what quantity the issuer reports.
 use super::{
-    evaluate_claim_regions, ClaimRegions, LoweredClaim, Refusal, Resolution, WallAuthority,
+    evaluate_claim_regions, ClaimRegions, LinearPayoff, LoweredClaim, Refusal, Resolution,
+    WallAuthority,
 };
+use exact::certificate::UnderlyingDomain;
+use exact::num::{Cmp, Q};
 use view::terms::{Fixing, MeasuredAward, PaysOn};
 use view::{scoped_key, Key};
 
@@ -70,12 +73,12 @@ pub(super) fn bind<'a>(
 }
 
 fn declared(award: &MeasuredAward) -> Result<ClaimRegions, Refusal> {
-    if award.legs().any(|leg| !leg.left_slope.is_zero() || !leg.piece.slope.is_zero()) {
-        return Err("observation: measured award varies inside an open interval");
-    }
+    let has_slope = award
+        .legs()
+        .any(|leg| !leg.left_slope.is_zero() || !leg.piece.slope.is_zero());
     // The kernel has already converted the strike and all three awards to contract units.
     // An alternative payment basis only forces mass when it gives the same award.
-    let cell = |normal: &exact::num::Q| {
+    let cell = |normal: &Q| {
         let mut values = vec![Some(Resolution::Determined(normal.clone()))];
         if let Some((_, delayed)) = &award.delayed {
             values.push(Some(Resolution::Determined(delayed.clone())));
@@ -89,33 +92,89 @@ fn declared(award: &MeasuredAward) -> Result<ClaimRegions, Refusal> {
         }
         values
     };
-    // Every leg's knot cuts the line; each cell pays the sum of the legs there: below the first
-    // knot, at each knot, and on each open interval after it.
-    let mut knots: Vec<exact::num::Q> = award.legs().map(|leg| leg.piece.start_knot.clone()).collect();
+    let mut knots: Vec<Q> = award
+        .legs()
+        .map(|leg| leg.piece.start_knot.clone())
+        .collect();
+    if has_slope && matches!(award.domain, UnderlyingDomain::NonNegative) {
+        knots.push(Q::zero());
+    }
     knots.sort_by(|a, b| match a.compare(b) {
-        exact::num::Cmp::Less => std::cmp::Ordering::Less,
-        exact::num::Cmp::Equal => std::cmp::Ordering::Equal,
-        exact::num::Cmp::Greater => std::cmp::Ordering::Greater,
+        Cmp::Less => std::cmp::Ordering::Less,
+        Cmp::Equal => std::cmp::Ordering::Equal,
+        Cmp::Greater => std::cmp::Ordering::Greater,
     });
     knots.dedup();
-    let paid = |at: &dyn Fn(&exact::payout::measured::Measured) -> exact::num::Q| {
-        award.legs().fold(exact::num::Q::zero(), |sum, leg| sum.add(&at(leg)))
+
+    let linear = LinearPayoff {
+        upper: award.upper.clone(),
+        domain: award.domain,
+        legs: award.legs().cloned().collect(),
+        delayed: award.delayed.as_ref().map(|(_, q)| q.clone()),
+        determination: award.determination.clone(),
+        rounding: None,
     };
-    let side = |leg: &exact::payout::measured::Measured, x: &exact::num::Q| match x.compare(&leg.piece.start_knot) {
-        exact::num::Cmp::Less => leg.left_limit.clone(),
-        exact::num::Cmp::Equal => leg.piece.at_knot.clone(),
-        exact::num::Cmp::Greater => leg.piece.right_limit.clone(),
-    };
-    let mut cells = Vec::with_capacity(2 * knots.len() + 1);
-    // Below the first knot every leg pays its left limit.
-    cells.push(cell(&paid(&|leg| leg.left_limit.clone())));
-    for k in &knots {
-        cells.push(cell(&paid(&|leg| side(leg, k))));
-        // Just past k: a leg whose knot is k or below pays its right limit, one above, its left.
-        cells.push(cell(&paid(&|leg| match leg.piece.start_knot.compare(k) {
-            exact::num::Cmp::Less | exact::num::Cmp::Equal => leg.piece.right_limit.clone(),
-            exact::num::Cmp::Greater => leg.left_limit.clone(),
-        })));
+
+    if !has_slope {
+        let mut cells = Vec::with_capacity(2 * knots.len() + 1);
+        let left_val = match knots.first() {
+            Some(first) => linear.eval_left_limit(first),
+            None => Q::zero(),
+        };
+        cells.push(cell(&left_val));
+        for k in &knots {
+            cells.push(cell(&linear.eval_point(k)));
+            cells.push(cell(&linear.eval_right_limit(k)));
+        }
+        return Ok(ClaimRegions {
+            knots,
+            cells,
+            linear: None,
+        });
     }
-    Ok(ClaimRegions { knots, cells })
+
+    // Retain exact flat-wing extreme outcomes (`0` and `upper`) in `cells` for flat-wing joint
+    // coupling and `regions::compile` guards, leaving interior/sloped cells open (`None`) while
+    // `linear` supplies exact adaptive quadrature and multi-milestone Local-Jensen credal laws.
+    let is_extreme = |val: &Q| val.is_zero() || award.upper.as_ref() == Some(val);
+    let mut cells = Vec::with_capacity(2 * knots.len() + 1);
+    let left_ray_slope = linear.slope_on_interval(None);
+    if left_ray_slope.is_zero() {
+        let v = match knots.first() {
+            Some(first) => linear.eval_left_limit(first),
+            None => Q::zero(),
+        };
+        if is_extreme(&v) {
+            cells.push(cell(&v));
+        } else {
+            cells.push(vec![None]);
+        }
+    } else {
+        cells.push(vec![None]);
+    }
+    for k in &knots {
+        let at_v = linear.eval_point(k);
+        if is_extreme(&at_v) {
+            cells.push(cell(&at_v));
+        } else {
+            cells.push(vec![None]);
+        }
+        let interval_slope = linear.slope_on_interval(Some(k));
+        if interval_slope.is_zero() {
+            let v = linear.eval_right_limit(k);
+            if is_extreme(&v) {
+                cells.push(cell(&v));
+            } else {
+                cells.push(vec![None]);
+            }
+        } else {
+            cells.push(vec![None]);
+        }
+    }
+
+    Ok(ClaimRegions {
+        knots,
+        cells,
+        linear: Some(linear),
+    })
 }

@@ -1826,6 +1826,7 @@ fn general_1d_graph_lowering_bounds_binary_thresholds_and_range_buckets_on_real_
     let digital = |knot: Q, at: u64| ClaimRegions {
         knots: vec![knot],
         cells: [0, at, 1].iter().map(|&v| vec![Some(Resolution::Determined(Q::from_u64(v)))]).collect(),
+        linear: None,
     };
     let kalshi_key = (b"kalshi market".to_vec(), b"KXBTCD-TEST-T.99".to_vec());
     let pmus_key = (b"polymarket-us market".to_vec(), b"cpc-btc-above-hr-test".to_vec());
@@ -3218,6 +3219,7 @@ fn rounding_modes_and_one_touch_inside_windows_bind_exact_ties_and_exclude_pre_w
     let digital = |knot: Q, at: u64| ClaimRegions {
         knots: vec![knot],
         cells: [0, at, 1].iter().map(|&v| vec![Some(Resolution::Determined(Q::from_u64(v)))]).collect(),
+        linear: None,
     };
     let k_key = (b"kalshi market".to_vec(), b"KXBTCD-TIE".to_vec());
     let p_key = (b"polymarket-us market".to_vec(), b"cpc-btc-tie".to_vec());
@@ -3585,4 +3587,531 @@ fn value_at_and_first_open_session_mid_price_chainlink_asset_prices_and_refuse_g
     // Published priceToBeat = 6969.13 (c[T]), refuting c[T-1] = 6967.90!
     assert!(s_law.recorded_below(&q("6969.13"), true).unwrap() == (Q::zero(), Q::zero()));
     assert!(s_law.recorded_below(&q("6969.14"), true).unwrap() == (Q::one(), Q::one()));
+}
+
+/// W6.3 positive + adversarial controls on real recorded `0436Z` BRTI data:
+/// 1. Bounded monotone put (`max(0, K - X)`): cap-free adaptive outward Abel-summation bounds,
+///    exact resolved-fixing collapse, and multi-milestone Local-Jensen `Law::Rows`.
+/// 2. Bounded non-monotone tent + `delayed`/`determination` fallback conservation.
+/// 3. Unbounded call (`max(0, X - K)`, `upper = None`) and linear future (`0.01 * X`, `upper = None`):
+///    multi-milestone survival `Law::Rows` with zero artificial upper cap, `WorldDomain::with_measured_outcomes`
+///    refinement verified by `#![no_std]` `exact::payout::measured::preimage`, and `#![no_std]`
+///    `WorldDomain::check_tail_solvency` establishing long & vertical spreads while refuting naked shorts.
+#[test]
+fn linear_piecewise_affine_bounded_and_unbounded_observation_pricing_and_tail_solvency() {
+    use exact::certificate::UnderlyingDomain;
+    use exact::payout::measured::Shape;
+    use view::terms::{MeasuredAward, PaysOn};
+
+    let rows = rows();
+    let mut head = fed(&rows, None, None);
+    let end = rows[2000].ms;
+    let calibrated = head
+        .law(&fixing(end), &instant(end - 12_000))
+        .expect("calibrated 12s lead");
+    let resolved = head
+        .law(&fixing(end), &instant(end))
+        .expect("resolved fixing at window end");
+    let spot_here = &rows[2000].value;
+    let two_pos = PosQ::whole(PosMag::from_u64(2).unwrap());
+    let half_spot = spot_here.over(Sign::Pos, &two_pos);
+    let hundred = Q::from_u64(100);
+    // Deep ITM put (`K = 1.5 * spot`, intrinsic ~33% of `K`, well above cold-start measurement error)
+    // and ITM call (`K = spot - 100`, intrinsic ~$100).
+    let put_strike = spot_here.add(&half_spot);
+    let call_strike = spot_here.sub(&hundred);
+    let fix = fixing(end);
+
+    // 1. Bounded monotone put: `max(0, K - X)` on NonNegative (`upper = K`).
+    let put_shape = Shape {
+        below_slope: Q::one().neg(),
+        below: Q::zero(),
+        at_knot: Q::zero(),
+        above: Q::zero(),
+        above_slope: Q::zero(),
+    };
+    let put_award = MeasuredAward {
+        pays_on: PaysOn::Observation(fix.clone()),
+        domain: UnderlyingDomain::NonNegative,
+        upper: Some(put_strike.clone()),
+        normal: put_shape.bind(&put_strike, &PosQ::one(), &PosQ::one()),
+        payment_business_days: None,
+        delayed: None,
+        determination: None,
+        further: Vec::new(),
+    };
+    let put_key = (b"ibkr option".to_vec(), b"XSP-PUT-TEST".to_vec());
+    let put_pricing = pricing::bind(&put_key, Some(&put_award), &[]).expect("bounded put binds");
+    assert!(put_pricing.regions.linear.is_some());
+
+    // Cap-free adaptive outward Abel-summation on `{0, K}`:
+    let put_bounds = region_resolution_bounds(&put_pricing.regions, &calibrated, 0.0)
+        .expect("adaptive put bounds");
+    let put_cap_bound = put_bounds
+        .iter()
+        .find(|(r, _)| *r == Resolution::Determined(put_strike.clone()))
+        .expect("put upper bound");
+    let put_zero_bound = put_bounds
+        .iter()
+        .find(|(r, _)| *r == Resolution::Determined(Q::zero()))
+        .expect("put zero bound");
+    assert!(put_cap_bound.1 .0.compare(&put_cap_bound.1 .1) != Cmp::Greater);
+    assert!(put_cap_bound.1 .0.is_positive(), "ITM put must have positive lower bound");
+    assert!(put_zero_bound.1 .0.add(&put_cap_bound.1 .1) == Q::one());
+
+    // Exact resolved fixing collapses adaptive bounds tightly around exact `max(0, K - mean) / K`:
+    let exact_mean = resolved.exact_fixing().expect("exact").expect("resolved mean");
+    let expected_put = put_strike.sub(&exact_mean).max(&Q::zero());
+    let expected_frac = expected_put.over(
+        Sign::Pos,
+        match &put_strike {
+            Q::Of { sign: Sign::Pos, size } => size,
+            Q::Zero | Q::Of { sign: Sign::Neg, .. } => panic!("positive strike"),
+        },
+    );
+    let resolved_bounds = region_resolution_bounds(&put_pricing.regions, &resolved, 0.0)
+        .expect("resolved put bounds");
+    let resolved_cap = resolved_bounds
+        .iter()
+        .find(|(r, _)| *r == Resolution::Determined(put_strike.clone()))
+        .expect("resolved cap");
+    assert!(resolved_cap.1 .0.compare(&expected_frac) != Cmp::Greater);
+    assert!(resolved_cap.1 .1.compare(&expected_frac) != Cmp::Less);
+
+    // Multi-milestone Local-Jensen `push_linear_laws` emits endogenous intermediate milestones
+    // (both survival `>= y_j` and CDF `<= y_j` rows) instead of collapsing to `{0, K}`:
+    let mut put_laws = Vec::new();
+    let mut q_cache = std::collections::HashMap::new();
+    let put_emitted = crate::outcome::upstream::push_linear_laws(
+        put_pricing.regions.linear.as_ref().expect("linear"),
+        &[("ibkr".to_owned(), put_key.clone())],
+        &calibrated,
+        0.0,
+        &mut put_laws,
+        &mut q_cache,
+    )
+    .expect("push put laws");
+    assert!(put_emitted);
+    let put_milestones: std::collections::BTreeSet<Resolution> = put_laws
+        .iter()
+        .flat_map(|law| {
+            if let CredalLaw::Rows { rows, .. } = law {
+                rows.iter()
+                    .filter_map(|r| r.first().and_then(|o| o.clone()))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    assert!(
+        put_milestones.len() >= 3,
+        "multi-milestone Local-Jensen must retain intermediate interior outcomes, got {}",
+        put_milestones.len()
+    );
+
+    // 2. Adversarial fallback conservation: adding `delayed = (5, 0)` and `determination = (0, K)`
+    // must pull the lower bound all the way to 0 (failing closed on discretion/delayed bases).
+    let mut fallback_put = put_award.clone();
+    fallback_put.delayed = Some((5, Q::zero()));
+    fallback_put.determination = Some((Q::zero(), put_strike.clone()));
+    let fb_pricing = pricing::bind(&put_key, Some(&fallback_put), &[]).expect("fallback put binds");
+    let fb_bounds = region_resolution_bounds(&fb_pricing.regions, &calibrated, 0.0)
+        .expect("fallback bounds");
+    let fb_cap = fb_bounds
+        .iter()
+        .find(|(r, _)| *r == Resolution::Determined(put_strike.clone()))
+        .expect("fb cap");
+    assert!(fb_cap.1 .0.is_zero(), "discretion [0, K] must force lower bound to 0");
+    assert!(fb_cap.1 .1 == Q::one(), "discretion [0, K] must force upper bound to 1");
+
+    // 3. Unbounded call (`max(0, X - K)`, `upper = None`) + Coinbase-style linear future (`0.01 * X`):
+    let call_shape = Shape {
+        below_slope: Q::zero(),
+        below: Q::zero(),
+        at_knot: Q::zero(),
+        above: Q::zero(),
+        above_slope: Q::one(),
+    };
+    let call_award = MeasuredAward {
+        pays_on: PaysOn::Observation(fix.clone()),
+        domain: UnderlyingDomain::NonNegative,
+        upper: None,
+        normal: call_shape.bind(&call_strike, &PosQ::one(), &PosQ::one()),
+        payment_business_days: None,
+        delayed: None,
+        determination: None,
+        further: Vec::new(),
+    };
+    let call_key = (b"ibkr option".to_vec(), b"XSP-CALL-TEST".to_vec());
+    let call_pricing = pricing::bind(&call_key, Some(&call_award), &[]).expect("unbounded call binds");
+    let mut call_laws = Vec::new();
+    let call_emitted = crate::outcome::upstream::push_linear_laws(
+        call_pricing.regions.linear.as_ref().expect("call linear"),
+        &[("ibkr".to_owned(), call_key.clone())],
+        &calibrated,
+        0.0,
+        &mut call_laws,
+        &mut q_cache,
+    )
+    .expect("push call laws");
+    assert!(call_emitted);
+    // Unbounded call MUST emit positive survival `Law::Rows` (never a capped `P(Y <= y_j)` upper bound!).
+    let mut call_positive_vals = Vec::new();
+    for law in &call_laws {
+        if let CredalLaw::Rows { rows, lower, .. } = law {
+            assert!(lower.is_positive());
+            for row in rows {
+                if let Some(Some(Resolution::Determined(v))) = row.first() {
+                    assert!(
+                        v.is_positive(),
+                        "unbounded call Law::Rows must only emit lower survival tails (y_j > 0), never upper caps containing 0"
+                    );
+                    call_positive_vals.push(v.clone());
+                }
+            }
+        }
+    }
+    assert!(!call_positive_vals.is_empty(), "ITM unbounded call must emit positive survival milestones");
+
+    // Coinbase CDE linear future (`0.01 * X`, `start_knot = 0`, `upper = None`):
+    let hundredth = PosQ::of(PosMag::one(), PosMag::from_u64(100).unwrap());
+    let future_award = MeasuredAward {
+        pays_on: PaysOn::Observation(fix),
+        domain: UnderlyingDomain::NonNegative,
+        upper: None,
+        normal: call_shape.bind(&Q::zero(), &PosQ::one(), &hundredth),
+        payment_business_days: None,
+        delayed: None,
+        determination: None,
+        further: Vec::new(),
+    };
+    let fut_key = (b"coinbase product".to_vec(), b"BIT-TEST-CDE".to_vec());
+    let fut_pricing = pricing::bind(&fut_key, Some(&future_award), &[]).expect("CDE future binds");
+    let mut fut_laws = Vec::new();
+    let fut_emitted = crate::outcome::upstream::push_linear_laws(
+        fut_pricing.regions.linear.as_ref().expect("future linear"),
+        &[("coinbase".to_owned(), fut_key.clone())],
+        &calibrated,
+        0.0,
+        &mut fut_laws,
+        &mut q_cache,
+    )
+    .expect("push future laws");
+    assert!(fut_emitted);
+    assert!(fut_laws.iter().any(|l| matches!(l, CredalLaw::Rows { .. })));
+
+    // 4. `WorldDomain::with_measured_outcomes` + `#![no_std]` `check_tail_solvency` end-to-end:
+    let (scoped, _, _) = crate::outcome::tests::decision::one_take(10);
+    let mut call_claim = scoped.menus[0].domain.claims[0].clone();
+    call_claim.origin = "ibkr".into();
+    call_claim.listing = call_key.clone();
+    call_claim.admits_void_refund = false;
+    call_claim.settlement = std::sync::Arc::new(reading::outcome::Settlement {
+        listing: call_key,
+        origin: "ibkr".into(),
+        term_id: "ibkr.xsp_call".into(),
+        law: reading::outcome::Law::Premium {
+            multiplier: Q::one(),
+            measured: Box::new(call_award.clone()),
+        },
+        quotation_multiplier: Some(Q::one()),
+        ..(*call_claim.settlement).clone()
+    });
+    let base_domain = crate::outcome::world::WorldDomain::compile(vec![call_claim.clone()], &[], &[])
+        .expect("compile unbounded call domain");
+    assert_eq!(base_domain.worlds.len(), 1, "unbounded base domain starts with Determined(0)");
+    let mut extra = BTreeMap::new();
+    let mut with_invalid = call_positive_vals.clone();
+    with_invalid.push(Q::one().neg()); // Adversarial: negative award MUST be ignored by MeasuredAward::contains!
+    extra.insert(0usize, with_invalid);
+    let refined = base_domain
+        .with_measured_outcomes(&extra)
+        .expect("refine unbounded call domain");
+    assert!(refined.worlds.len() > 1, "verified positive milestones must enter WorldDomain");
+    assert!(
+        refined.worlds.iter().any(|w| w.resolutions[0] == Resolution::Determined(Q::zero())),
+        "refinement must never remove Determined(0) from Gamma"
+    );
+    assert!(
+        refined.worlds.iter().all(|w| !matches!(&w.resolutions[0], Resolution::Determined(v) if v.is_negative())),
+        "out-of-range negative milestone must never enter WorldDomain"
+    );
+    // Tail solvency in `#![no_std]` exact:
+    // - Long +1 unbounded call: Established!
+    assert!(refined.check_tail_solvency(&[Q::one()]).is_ok());
+    // - Adversarial naked short -1 unbounded call: Refuted along RightTailRay!
+    assert!(
+        refined.check_tail_solvency(&[Q::one().neg()]).is_err(),
+        "naked short unbounded call MUST be refuted by exact::certificate RightTailRay"
+    );
+    // - Hedged vertical spread (+1 K_lo call, -1 K_hi call on one certified fixing): Established!
+    let mut high_call_award = call_award.clone();
+    high_call_award.normal = call_shape.bind(&put_strike, &PosQ::one(), &PosQ::one());
+    let mut high_claim = call_claim.clone();
+    high_claim.listing = (b"ibkr option".to_vec(), b"XSP-CALL-HI".to_vec());
+    high_claim.settlement = std::sync::Arc::new(reading::outcome::Settlement {
+        law: reading::outcome::Law::Premium {
+            multiplier: Q::one(),
+            measured: Box::new(high_call_award),
+        },
+        ..(*call_claim.settlement).clone()
+    });
+    let factor = crate::outcome::world::ScopeFactor::Rows {
+        claims: vec![0, 1],
+        rows: vec![vec![Some(Resolution::Determined(Q::zero())), Some(Resolution::Determined(Q::zero()))]],
+        observation: true,
+    };
+    let spread_domain = crate::outcome::world::WorldDomain::compile(
+        vec![call_claim, high_claim],
+        &[factor],
+        &[],
+    )
+    .expect("compile hedged vertical");
+    assert!(
+        spread_domain.check_tail_solvency(&[Q::one(), Q::one().neg()]).is_ok(),
+        "hedged call vertical spread (+1 K_lo, -1 K_hi) must pass exact tail solvency"
+    );
+    assert!(
+        spread_domain
+            .check_tail_solvency(&[Q::from_u64(2).neg(), Q::one()])
+            .is_err(),
+        "net-short ratio spread (-2 K_lo, +1 K_hi) must be refuted along RightTailRay"
+    );
+
+    // 5. Full end-to-end `joint::compile` + `joint::decide` + `#![no_std]` `exact::certificate`
+    //    verification on real recorded BRTI across:
+    //    (a) Bounded XSP Put (cheap ask certifies BuyLong; overpriced ask holds),
+    //    (b) Unbounded XSP Call (cheap ask certifies BuyLong via `with_measured_outcomes` +
+    //        `check_tail_solvency`; overpriced ask holds; existing long holding `SellLong`
+    //        stays blocked under unresolved truncation!),
+    //    (c) Unbounded Coinbase CDE Future (`0.01 * X`: cheap ask certifies BuyLong; overpriced holds).
+    let (base_scoped, base_bankroll, _) = crate::outcome::tests::decision::one_take(10);
+    let base_menu = &base_scoped.menus[0];
+    let base_claim = &base_menu.domain.claims[0];
+    let exact_fill = |leg: &crate::outcome::Leg| CredalLaw::Event {
+        parts: vec![crate::outcome::credal::Part {
+            order: crate::outcome::credal::OrderRef::of(leg),
+            filled: Some(true),
+            paid: None,
+        }],
+        lower: Q::one(),
+        upper: Q::one(),
+    };
+    let build_premium_case = |origin: &str,
+                              listing_key: &Key,
+                              award: &MeasuredAward,
+                              ask_price: Q,
+                              existing_long_bid: Option<Q>| {
+        let crate::markout::cash::Venue::Claim(base_terms) = base_claim.venue.as_ref() else {
+            panic!("claim venue");
+        };
+        let mut terms = base_terms.clone();
+        terms.is_binary = false;
+        terms.short_unbounded = award.upper.is_none();
+        terms.full_payout = award.upper.clone();
+        terms.contract_size = Q::one();
+        terms.order_fold = view::terms::OrderFeeFoldSpec::PerFill;
+        terms.measured = Some(Box::new(award.clone()));
+        terms.taker_fee = Ok(exact::fees::FeeSchedule::Zero);
+        terms.maker_fee = Some(exact::fees::FeeSchedule::Zero);
+        let venue = std::sync::Arc::new(crate::markout::cash::Venue::Claim(terms));
+        let settlement = std::sync::Arc::new(reading::outcome::Settlement {
+            listing: listing_key.clone(),
+            origin: origin.to_owned(),
+            term_id: format!("{origin}.measured"),
+            law: reading::outcome::Law::Premium {
+                multiplier: Q::one(),
+                measured: Box::new(award.clone()),
+            },
+            quotation_multiplier: Some(Q::one()),
+            ..(*base_claim.settlement).clone()
+        });
+        let claim = crate::outcome::world::ClaimEntry {
+            origin: origin.to_owned(),
+            listing: listing_key.clone(),
+            venue: venue.clone(),
+            settlement: settlement.clone(),
+            admits_void_refund: false,
+            close: base_claim.close.clone(),
+        };
+        let domain =
+            crate::outcome::world::WorldDomain::compile(vec![claim], &[], &[]).expect("domain");
+        let pool_cash = Q::from_u64(1_000_000);
+        let buy_leg = crate::outcome::Leg::claim(
+            crate::outcome::Order {
+                origin: origin.to_owned(),
+                listing: listing_key.clone(),
+                side: exact::schema::Side::Buy,
+                mode: crate::outcome::LimitMode::IOC,
+                limit: ask_price,
+                quantity: Q::one(),
+                closing: false,
+            },
+            venue.clone(),
+            settlement.clone(),
+        )
+        .expect("buy leg");
+        let mut alts = vec![
+            crate::outcome::menu::Alternative::hold(),
+            crate::outcome::menu::Alternative::orders(
+                crate::outcome::menu::ActKind::Take,
+                vec![buy_leg.clone()],
+                vec![PosQ::one()],
+                Vec::new(),
+            )
+            .expect("buy take"),
+        ];
+        let mut holdings = Vec::new();
+        let mut holding_indices = Vec::new();
+        let mut extra_fill_legs = vec![buy_leg];
+        if let Some(bid_price) = existing_long_bid {
+            holdings.push(crate::outcome::world::HeldClaim {
+                origin: origin.to_owned(),
+                account: "acct-1".to_owned(),
+                holding: crate::outcome::Holding {
+                    listing: listing_key.clone(),
+                    side: exact::schema::Side::Buy,
+                    quantity: Q::one(),
+                },
+                venue: venue.clone(),
+                settlement: settlement.clone(),
+                principal_basis: Q::from_u64(50),
+            });
+            holding_indices.push(0usize);
+            let close_leg = crate::outcome::Leg::claim(
+                crate::outcome::Order {
+                    origin: origin.to_owned(),
+                    listing: listing_key.clone(),
+                    side: exact::schema::Side::Sell,
+                    mode: crate::outcome::LimitMode::IOC,
+                    limit: bid_price,
+                    quantity: Q::one(),
+                    closing: true,
+                },
+                venue,
+                settlement,
+            )
+            .expect("close leg");
+            extra_fill_legs.push(close_leg.clone());
+            alts.push(
+                crate::outcome::menu::Alternative::orders(
+                    crate::outcome::menu::ActKind::Take,
+                    vec![close_leg],
+                    vec![PosQ::one()],
+                    Vec::new(),
+                )
+                .expect("close take"),
+            );
+        }
+        let bankroll = crate::outcome::world::BankrollState::new(
+            base_bankroll.numeraire.clone(),
+            vec![crate::outcome::world::PoolAccount {
+                origin: origin.to_owned(),
+                account: "acct-1".to_owned(),
+                asset: base_bankroll.numeraire.clone(),
+                available_cash: pool_cash,
+                numeraire_rate: Q::one(),
+                maintenance_floor: Q::zero(),
+            }],
+            holdings,
+            Vec::new(),
+        )
+        .expect("bankroll");
+        let menu = crate::outcome::menu::Menu::build(
+            1,
+            base_menu.at,
+            base_menu.now.clone(),
+            [0; 32],
+            base_bankroll.numeraire.clone(),
+            domain,
+            base_menu.inventory.clone(),
+            std::sync::Arc::new(Vec::new()),
+            alts,
+            holding_indices,
+            Vec::new(),
+        )
+        .expect("menu");
+        let scoped = crate::outcome::menu::Scoped {
+            cut: 1,
+            chain: [0; 32],
+            menus: vec![menu],
+            refusals: BTreeMap::new(),
+            timing: BTreeMap::new(),
+        };
+        (scoped, bankroll, extra_fill_legs)
+    };
+    let decide_case = |origin: &str,
+                       listing_key: &Key,
+                       award: &MeasuredAward,
+                       obs_laws: &[CredalLaw],
+                       ask_price: Q,
+                       existing_long_bid: Option<Q>| {
+        let (scoped, bankroll, legs) =
+            build_premium_case(origin, listing_key, award, ask_price, existing_long_bid);
+        let mut all_laws = obs_laws.to_vec();
+        for leg in &legs {
+            all_laws.push(exact_fill(leg));
+        }
+        let credal = crate::outcome::credal::CredalSet { laws: all_laws };
+        let joint = crate::outcome::joint::assemble(&scoped, &bankroll, &credal, &BTreeMap::new())
+            .expect("joint assemble");
+        crate::outcome::joint::decide(&joint).expect("joint decide")
+    };
+
+    // (a) Bounded XSP Put (`intrinsic ~ half_spot`): cheap ask = 100 certifies BuyLong;
+    //     overpriced ask = put_strike holds cleanly.
+    let put_cheap = decide_case("ibkr", &put_key, &put_award, &put_laws, Q::from_u64(100), None);
+    assert!(
+        put_cheap.tier == Some(crate::outcome::joint::Tier::CredalGrowth)
+            && !put_cheap.changed.is_empty()
+            && put_cheap.same_law_lower.as_ref().is_some_and(Q::is_positive),
+        "cheap bounded XSP Put must certify positive CredalGrowth BuyLong end-to-end"
+    );
+    let put_overpriced =
+        decide_case("ibkr", &put_key, &put_award, &put_laws, put_strike.clone(), None);
+    assert!(put_overpriced.changed.is_empty(), "overpriced XSP Put must hold");
+
+    // (b) Unbounded XSP Call (`intrinsic ~ 100`, `upper = None`):
+    //     - cheap ask = 10 certifies BuyLong via `with_measured_outcomes` + `check_tail_solvency`!
+    //     - overpriced ask = 50_000 holds cleanly!
+    //     - existing long holding + high bid = 50_000 stays BLOCKED (`blocked_unbounded_close`)
+    //       so finite truncation never prematurely sells an open unbounded upside!
+    let call_key_e2e = (b"ibkr option".to_vec(), b"XSP-CALL-TEST".to_vec());
+    let call_cheap = decide_case("ibkr", &call_key_e2e, &call_award, &call_laws, Q::from_u64(10), None);
+    assert!(
+        call_cheap.tier == Some(crate::outcome::joint::Tier::CredalGrowth)
+            && !call_cheap.changed.is_empty()
+            && call_cheap.same_law_lower.as_ref().is_some_and(Q::is_positive),
+        "cheap unbounded XSP Call must certify positive CredalGrowth BuyLong end-to-end"
+    );
+    let call_overpriced =
+        decide_case("ibkr", &call_key_e2e, &call_award, &call_laws, Q::from_u64(50_000), None);
+    assert!(call_overpriced.changed.is_empty(), "overpriced unbounded XSP Call must hold");
+    let call_close_blocked = decide_case(
+        "ibkr",
+        &call_key_e2e,
+        &call_award,
+        &call_laws,
+        Q::from_u64(50_000),
+        Some(Q::from_u64(50_000)),
+    );
+    assert!(
+        call_close_blocked.changed.is_empty(),
+        "SellLong on existing unbounded call holding MUST stay blocked under unresolved truncation"
+    );
+
+    // (c) Unbounded Coinbase CDE Future (`0.01 * X`, intrinsic ~ spot/100 ~ $800, `upper = None`):
+    //     cheap ask = 100 certifies BuyLong end-to-end; overpriced ask = 50_000 holds cleanly!
+    let fut_cheap =
+        decide_case("coinbase", &fut_key, &future_award, &fut_laws, Q::from_u64(100), None);
+    assert!(
+        fut_cheap.tier == Some(crate::outcome::joint::Tier::CredalGrowth)
+            && !fut_cheap.changed.is_empty()
+            && fut_cheap.same_law_lower.as_ref().is_some_and(Q::is_positive),
+        "cheap unbounded Coinbase CDE Future must certify positive CredalGrowth BuyLong end-to-end"
+    );
+    let fut_overpriced =
+        decide_case("coinbase", &fut_key, &future_award, &fut_laws, Q::from_u64(50_000), None);
+    assert!(fut_overpriced.changed.is_empty(), "overpriced Coinbase CDE Future must hold");
 }

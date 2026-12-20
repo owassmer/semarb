@@ -767,6 +767,92 @@ impl WorldDomain {
         })))
     }
 
+    /// Refine a scope's [`WorldDomain`] by admitting exact `Resolution::Determined(val)` payoff
+    /// milestones for sloped [`view::terms::MeasuredAward`] claims (bounded or unbounded
+    /// nonnegative) without removing any existing world from `Γ`. Every added amount is verified
+    /// by `#![no_std]` `exact::payout::measured::preimage` via [`view::terms::MeasuredAward::contains`].
+    pub fn with_measured_outcomes(
+        &self,
+        extra: &BTreeMap<usize, Vec<Q>>,
+    ) -> Result<Self, String> {
+        let n_claims = self.claims.len();
+        let mut additions: Vec<(usize, Vec<Q>)> = Vec::new();
+        for (&claim_idx, vals) in extra {
+            let entry = self
+                .claims
+                .get(claim_idx)
+                .ok_or("measured outcome refinement names claim outside scope")?;
+            let Some(measured) = entry.settlement.measurement() else {
+                continue;
+            };
+            let has_slope = measured
+                .legs()
+                .any(|leg| !leg.left_slope.is_zero() || !leg.piece.slope.is_zero());
+            if !has_slope {
+                continue;
+            }
+            let mut present: BTreeSet<Resolution> = self
+                .worlds
+                .iter()
+                .map(|w| w.resolutions[claim_idx].clone())
+                .collect();
+            let mut fresh = Vec::new();
+            for val in vals {
+                if !measured.contains(val) {
+                    continue;
+                }
+                let res = Resolution::Determined(val.clone());
+                if present.insert(res) {
+                    fresh.push(val.clone());
+                }
+            }
+            if !fresh.is_empty() {
+                additions.push((claim_idx, fresh));
+            }
+        }
+        if additions.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut worlds = self.worlds.clone();
+        for (claim_idx, fresh) in additions {
+            let snapshot_len = worlds.len();
+            for idx in 0..snapshot_len {
+                for val in &fresh {
+                    let mut next = worlds[idx].clone();
+                    next.resolutions[claim_idx] = Resolution::Determined(val.clone());
+                    next.basis_tags[claim_idx] = RuleBasisTag::Nominal;
+                    if !worlds.contains(&next) {
+                        worlds.push(next);
+                    }
+                }
+            }
+        }
+        let mut closure = OutcomeClosure::default();
+        let mut full_rows: Vec<Vec<usize>> = Vec::new();
+        let mut seen_rows: BTreeSet<Vec<usize>> = BTreeSet::new();
+        for w in &worlds {
+            let mut syms = Vec::with_capacity(n_claims);
+            for (res, tag) in w.resolutions.iter().zip(&w.basis_tags) {
+                syms.push(closure.symbol((res.clone(), tag.clone())));
+            }
+            if seen_rows.insert(syms.clone()) {
+                full_rows.push(syms);
+            }
+        }
+        let mdd = WorldMdd::from_rows(n_claims, closure.outcomes, &full_rows);
+        Ok(Self::bind(
+            self.claims.clone(),
+            Arc::new(WorldGrid {
+                assets: self.assets.clone(),
+                worlds,
+                mdd,
+                observed_with: self.observed_with.clone(),
+                baskets: Default::default(),
+                retired: Default::default(),
+            }),
+        ))
+    }
+
     /// Verify in `#![no_std]` `exact` (`joint_basis` + `check_multi_basis_payoff_infimum`)
     /// that a portfolio's net signed claim quantities (`signed_contracts` per
     /// claim in `self.claims`, including held inventory + executed legs) have

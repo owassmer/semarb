@@ -1885,6 +1885,148 @@ impl Head {
     }
 }
 
+/// Exact piecewise-affine `MeasuredAward` retained on [`ClaimRegions`] for both bounded
+/// (`upper = Some(U)`) and unbounded nonnegative (`upper = None`) sloped contracts (e.g. IBKR
+/// XSP puts/calls, capped spreads, scalar ranges, Coinbase CDE futures).
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct LinearPayoff {
+    /// Exact certified upper payout `U > 0` for bounded awards, or `None` for unbounded
+    /// nonnegative awards (`0 <= f(x) < +inf`).
+    pub(super) upper: Option<Q>,
+    /// Underlying domain (`NonNegative` or `FullLine`).
+    pub(super) domain: exact::certificate::UnderlyingDomain,
+    /// Exact piecewise-affine payout legs (`f(x) = sum_j leg_j.amount(x)`).
+    pub(super) legs: Vec<exact::payout::measured::Measured>,
+    /// Optional delayed-payment fallback award (admitted inside `[0, U]` when bounded).
+    pub(super) delayed: Option<Q>,
+    /// Optional review/discretion interval `[lo, hi]`.
+    pub(super) determination: Option<(Q, Q)>,
+    /// Contractual fixing rounding mode preserved when `ClaimRegions` has been pulled back to
+    /// the raw measurement axis (`Joint::add` clears `calibrated.law.program.rounding`).
+    pub(super) rounding: Option<view::terms::FixingRounding>,
+}
+
+impl LinearPayoff {
+    pub(super) fn eval_point(&self, x: &Q) -> Q {
+        self.legs
+            .iter()
+            .fold(Q::zero(), |sum, leg| sum.add(&leg.amount(x)))
+    }
+
+    pub(super) fn eval_left_limit(&self, x: &Q) -> Q {
+        self.legs.iter().fold(Q::zero(), |sum, leg| {
+            let val = match x.compare(&leg.piece.start_knot) {
+                exact::num::Cmp::Equal => leg.left_limit.clone(),
+                exact::num::Cmp::Less | exact::num::Cmp::Greater => leg.amount(x),
+            };
+            sum.add(&val)
+        })
+    }
+
+    pub(super) fn eval_right_limit(&self, x: &Q) -> Q {
+        self.legs.iter().fold(Q::zero(), |sum, leg| {
+            let val = match x.compare(&leg.piece.start_knot) {
+                exact::num::Cmp::Equal => leg.piece.right_limit.clone(),
+                exact::num::Cmp::Less | exact::num::Cmp::Greater => leg.amount(x),
+            };
+            sum.add(&val)
+        })
+    }
+
+    pub(super) fn slope_on_interval(&self, lo_knot: Option<&Q>) -> Q {
+        self.legs.iter().fold(Q::zero(), |sum, leg| {
+            let s = match lo_knot {
+                None => &leg.left_slope,
+                Some(k) => match leg.piece.start_knot.compare(k) {
+                    exact::num::Cmp::Less | exact::num::Cmp::Equal => &leg.piece.slope,
+                    exact::num::Cmp::Greater => &leg.left_slope,
+                },
+            };
+            sum.add(s)
+        })
+    }
+
+    pub(super) fn base_knots(&self) -> Vec<Q> {
+        let mut knots: Vec<Q> = self
+            .legs
+            .iter()
+            .map(|leg| leg.piece.start_knot.clone())
+            .collect();
+        if matches!(self.domain, exact::certificate::UnderlyingDomain::NonNegative) {
+            knots.push(Q::zero());
+        }
+        knots.sort_by(|a, b| match a.compare(b) {
+            exact::num::Cmp::Less => std::cmp::Ordering::Less,
+            exact::num::Cmp::Equal => std::cmp::Ordering::Equal,
+            exact::num::Cmp::Greater => std::cmp::Ordering::Greater,
+        });
+        knots.dedup();
+        knots
+    }
+
+    /// Exact rational crossing points `x` where `f(x) == target` on every sloped interval/ray.
+    pub(super) fn inverse_crossings(&self, target: &Q) -> Vec<Q> {
+        let knots = self.base_knots();
+        let mut out = Vec::new();
+        let Some(first) = knots.first() else {
+            return out;
+        };
+        let left_slope = self.slope_on_interval(None);
+        if !left_slope.is_zero() {
+            // f(x) = f(first^-) + left_slope * (x - first) == target  =>  x = first + (target - f(first^-)) / left_slope
+            let v_right = self.eval_left_limit(first);
+            let diff = target.sub(&v_right);
+            if let Q::Of { sign, size } = &left_slope {
+                let x = first.add(&diff.over(*sign, size));
+                if x.compare(first) == exact::num::Cmp::Less
+                    && (!matches!(self.domain, exact::certificate::UnderlyingDomain::NonNegative)
+                        || !x.is_negative())
+                {
+                    out.push(x);
+                }
+            }
+        }
+        for (idx, k) in knots.iter().enumerate() {
+            let slope = self.slope_on_interval(Some(k));
+            if slope.is_zero() {
+                continue;
+            }
+            let v_left = self.eval_right_limit(k);
+            let diff = target.sub(&v_left);
+            if let Q::Of { sign, size } = &slope {
+                let x = k.add(&diff.over(*sign, size));
+                let above_k = x.compare(k) == exact::num::Cmp::Greater;
+                let below_next = knots
+                    .get(idx + 1)
+                    .is_none_or(|next| x.compare(next) == exact::num::Cmp::Less);
+                if above_k && below_next {
+                    out.push(x);
+                }
+            }
+        }
+        out
+    }
+
+    /// Conservative `[lo, hi]` payoff envelope across nominal, delayed fallback, and review bases.
+    pub(super) fn range_with_bases(&self, lo_raw: &Q, hi_raw: &Q) -> (Q, Q) {
+        let mut lo = lo_raw.max(&Q::zero());
+        let mut hi = hi_raw.max(&Q::zero());
+        if let Some(upper) = &self.upper {
+            lo = lo.min(upper);
+            hi = hi.min(upper);
+        }
+        if let Some(delayed) = &self.delayed {
+            lo = lo.min(delayed);
+            hi = hi.max(delayed);
+        }
+        if let Some((d_lo, d_hi)) = &self.determination {
+            lo = lo.min(d_lo);
+            hi = hi.max(d_hi);
+        }
+        (lo, hi)
+    }
+}
+
 /// Elementary partition of `ℝ` induced by a claim's compiled 1D payout programs:
 /// `knots` in strictly increasing order (`k_0 < ... < k_{m-1}`), and `2m + 1` elementary cells:
 /// even index `2j` = open interval `(k_{j-1}, k_j)`, odd index `2j + 1` = point `{k_j}`.
@@ -1895,6 +2037,9 @@ pub(super) struct ClaimRegions {
     /// Per elementary cell (`2 * knots.len() + 1` entries): for each program, the resolution it
     /// produces on that cell (`None` if requirement failed / ambiguous / open).
     pub(super) cells: Vec<Vec<Option<Resolution>>>,
+    /// Present for sloped `MeasuredAward`s (both bounded and unbounded nonnegative), carrying the
+    /// exact piecewise-affine legs for adaptive quadrature and multi-milestone Local-Jensen laws.
+    pub(super) linear: Option<LinearPayoff>,
 }
 
 fn substitute_slots(
@@ -2066,6 +2211,7 @@ fn evaluate_claim_regions(claim: &LoweredClaim) -> Result<Option<ClaimRegions>, 
     Ok(Some(ClaimRegions {
         knots,
         cells: cells_out,
+        linear: None,
     }))
 }
 
@@ -2160,6 +2306,42 @@ impl Calibrated {
         let lower = u64::try_from((i128::from(lo) - i128::from(m)).max(0)).expect("grid bound");
         let upper = (hi + m).min(GRID);
         Ok((grid_q(lower), grid_q(upper)))
+    }
+
+    /// Exact resolved fixing mean when every contractual sample is already published.
+    pub(super) fn exact_fixing(&self) -> Result<Option<Q>, Refusal> {
+        self.statistic.exact(&self.law)
+    }
+
+    /// Current conditional `(center, log_std)` of the fixing distribution for endogenous
+    /// multi-milestone support placement (never a hardcoded dollar scale).
+    pub(super) fn support_scale(&self) -> Option<(f64, f64)> {
+        if let Some(trig) = &self.trigger {
+            let (lo, hi) = trig.mean();
+            let center = if lo.is_finite() && hi.is_finite() && lo > 0.0 && hi > 0.0 {
+                (lo * hi).sqrt()
+            } else if lo.is_finite() && lo > 0.0 {
+                lo
+            } else if hi.is_finite() && hi > 0.0 {
+                hi
+            } else {
+                return None;
+            };
+            let sigma = trig.variance().1.max(0.0).sqrt();
+            return Some((center, sigma));
+        }
+        let n_win = self.law.n_window;
+        let center = if n_win > 0 && self.law.n_observed < n_win {
+            let n_rem = f(n_win - self.law.n_observed);
+            (self.law.observed_sum_f64 + n_rem * self.law.reference) / f(n_win)
+        } else {
+            self.law.reference
+        };
+        if !center.is_finite() || center <= 0.0 {
+            return None;
+        }
+        let sigma = self.law.s2_hi.max(0.0).sqrt();
+        Some((center, sigma))
     }
 
     /// Push the recorded variable through a whole event before applying the chance

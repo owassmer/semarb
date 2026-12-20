@@ -616,11 +616,26 @@ impl Price {
     ) -> Result<(), Refusal> {
         let regions = &self.plan.regions;
         let (engines, mut guards) = market.condition(&self.series, calibrated, &regions.knots)?;
-        let bounds = region_resolution_bounds(regions, calibrated, self.plan.error)?;
-        if !bounds
-            .iter()
-            .any(|(_, (lo, hi))| lo.is_positive() || *hi != exact::num::Q::one())
-        {
+        let mut linear_laws = Vec::new();
+        let mut linear_cache = std::collections::HashMap::new();
+        let (has_informative, bounds) = if let Some(linear) = &regions.linear {
+            let emitted = crate::outcome::upstream::push_linear_laws(
+                linear,
+                std::slice::from_ref(name),
+                calibrated,
+                self.plan.error,
+                &mut linear_laws,
+                &mut linear_cache,
+            )?;
+            (emitted, Vec::new())
+        } else {
+            let bounds = region_resolution_bounds(regions, calibrated, self.plan.error)?;
+            let informative = bounds
+                .iter()
+                .any(|(_, (lo, hi))| lo.is_positive() || *hi != exact::num::Q::one());
+            (informative, bounds)
+        };
+        if !has_informative {
             return Ok(());
         }
         let law = &calibrated.law;
@@ -652,6 +667,7 @@ impl Price {
         if !guards.is_empty() {
             out.guards.insert(name.clone(), guards);
         }
+        out.laws.extend(linear_laws);
         for (resolution, (lower, upper)) in bounds {
             if lower.is_positive() || upper != exact::num::Q::one() {
                 out.laws.push(CredalLaw::World {

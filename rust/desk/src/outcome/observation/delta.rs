@@ -159,11 +159,33 @@ fn count(total: &mut Counts, counts: &Counts, add: bool) {
     }
 }
 pub(super) fn same_world(left: &CredalLaw, right: &CredalLaw) -> bool {
-    let CredalLaw::World { at, lower, upper } = left else {
-        return false;
-    };
-    matches!(right, CredalLaw::World { at: a, lower: l, upper: u }
-        if lower == l && upper == u && (Arc::ptr_eq(at, a) || at == a))
+    match left {
+        CredalLaw::World { at, lower, upper } => {
+            matches!(
+                right,
+                CredalLaw::World { at: a, lower: l, upper: u }
+                    if lower == l && upper == u && (Arc::ptr_eq(at, a) || at == a)
+            )
+        }
+        CredalLaw::Rows {
+            claims,
+            rows,
+            lower,
+        } => {
+            matches!(
+                right,
+                CredalLaw::Rows { claims: c, rows: r, lower: l }
+                    if lower == l && claims == c && rows == r
+            )
+        }
+        CredalLaw::Combination { .. }
+        | CredalLaw::Event { .. }
+        | CredalLaw::Contact { .. }
+        | CredalLaw::ConditionalFill { .. }
+        | CredalLaw::SequentialFill { .. }
+        | CredalLaw::SequentialConditionalFill { .. }
+        | CredalLaw::Accrual(_) => false,
+    }
 }
 
 pub(super) fn same_branch(left: &ConditionalLaw, right: &ConditionalLaw) -> bool {
@@ -186,6 +208,7 @@ struct LocalRows {
 }
 
 fn incidence(
+    segment_id: &SegmentId,
     laws: &[CredalLaw],
     branches: &[ConditionalLaw],
     guards: &Dependencies,
@@ -193,19 +216,44 @@ fn incidence(
 ) -> Result<BTreeMap<Claim, LocalRows>, Refusal> {
     let mut rows = BTreeMap::<Claim, LocalRows>::new();
     for (i, law) in laws.iter().enumerate() {
-        let CredalLaw::World { at, .. } = law else {
-            return Err("observation: non-settlement law in forecast");
-        };
-        if at.is_empty() {
-            return Err("observation: empty settlement event");
-        }
-        for (origin, listing, _) in at.iter() {
-            let indices = &mut rows
-                .entry((origin.clone(), listing.clone()))
-                .or_default()
-                .laws;
-            if indices.last() != Some(&i) {
-                indices.push(i);
+        match law {
+            CredalLaw::World { at, .. } => {
+                if at.is_empty() {
+                    return Err("observation: empty settlement event");
+                }
+                for (origin, listing, _) in at.iter() {
+                    let indices = &mut rows
+                        .entry((origin.clone(), listing.clone()))
+                        .or_default()
+                        .laws;
+                    if indices.last() != Some(&i) {
+                        indices.push(i);
+                    }
+                }
+            }
+            CredalLaw::Rows { claims, .. } => {
+                if claims.is_empty() {
+                    return Err("observation: empty settlement rows law");
+                }
+                let SegmentId::Marginal(claim) = segment_id else {
+                    return Err("observation: non-marginal rows law in forecast");
+                };
+                if claims.as_slice() != std::slice::from_ref(&claim.1) {
+                    return Err("observation: marginal rows law targets foreign claim");
+                }
+                let indices = &mut rows.entry(claim.clone()).or_default().laws;
+                if indices.last() != Some(&i) {
+                    indices.push(i);
+                }
+            }
+            CredalLaw::Combination { .. }
+            | CredalLaw::Event { .. }
+            | CredalLaw::Contact { .. }
+            | CredalLaw::ConditionalFill { .. }
+            | CredalLaw::SequentialFill { .. }
+            | CredalLaw::SequentialConditionalFill { .. }
+            | CredalLaw::Accrual(_) => {
+                return Err("observation: non-settlement law in forecast");
             }
         }
     }
@@ -339,7 +387,7 @@ impl Publisher {
                 affected.extend(old.rows.into_keys());
             }
             if existed {
-                loc.rows = incidence(&next.laws, &next.branches, &next.guards, &next.regions)?;
+                loc.rows = incidence(&id, &next.laws, &next.branches, &next.guards, &next.regions)?;
                 count(&mut self.refusals, &next.refusals, true);
                 count(&mut self.engines, &next.engines, true);
                 for claim in loc.rows.keys() {

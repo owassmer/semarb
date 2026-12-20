@@ -320,17 +320,44 @@ impl<'a> LawBook<'a> {
         let affected: BTreeSet<_> = branch.claims.iter().map(|(o, k)| (o, k)).collect();
         let mut withdrawn_fills = affected.clone();
         for replacement in &branch.credal.laws {
-            let Law::World { at, .. } = replacement else {
-                return Err("conditional observation must price settlement events".into());
-            };
-            if at.is_empty() {
-                return Err("conditional settlement event has no claims".into());
-            }
-            for (origin, listing, _) in at.iter() {
-                if !affected.contains(&(origin, listing)) {
-                    return Err("conditional law prices a claim outside its coverage".into());
+            match replacement {
+                Law::World { at, .. } => {
+                    if at.is_empty() {
+                        return Err("conditional settlement event has no claims".into());
+                    }
+                    for (origin, listing, _) in at.iter() {
+                        if !affected.contains(&(origin, listing)) {
+                            return Err("conditional law prices a claim outside its coverage".into());
+                        }
+                        withdrawn_fills.remove(&(origin, listing));
+                    }
                 }
-                withdrawn_fills.remove(&(origin, listing));
+                Law::Rows { claims, .. } => {
+                    if claims.is_empty() {
+                        return Err("conditional settlement rows law has no claims".into());
+                    }
+                    for listing in claims {
+                        let mut matched_any = false;
+                        for (origin, key) in &branch.claims {
+                            if key == listing {
+                                withdrawn_fills.remove(&(origin, key));
+                                matched_any = true;
+                            }
+                        }
+                        if !matched_any {
+                            return Err("conditional law prices a claim outside its coverage".into());
+                        }
+                    }
+                }
+                Law::Combination { .. }
+                | Law::Event { .. }
+                | Law::Contact { .. }
+                | Law::ConditionalFill { .. }
+                | Law::SequentialFill { .. }
+                | Law::SequentialConditionalFill { .. }
+                | Law::Accrual(_) => {
+                    return Err("conditional observation must price settlement events".into());
+                }
             }
         }
         Ok(Self {
@@ -351,20 +378,39 @@ impl<'a> LawBook<'a> {
     }
 
     fn allows_law(&self, law: &Law) -> bool {
-        if let Law::World { at, .. } = law {
-            if let Some(ref origins) = self.scope_origins {
-                if !at.iter().all(|(o, _, _)| origins.contains(o)) {
-                    return false;
+        match law {
+            Law::World { at, .. } => {
+                if let Some(ref origins) = self.scope_origins {
+                    if !at.iter().all(|(o, _, _)| origins.contains(o)) {
+                        return false;
+                    }
+                }
+                if let Some(ref claims) = self.scope_claims {
+                    if !at
+                        .iter()
+                        .all(|(o, k, _)| claims.contains(&(o.clone(), k.clone())))
+                    {
+                        return false;
+                    }
                 }
             }
-            if let Some(ref claims) = self.scope_claims {
-                if !at
-                    .iter()
-                    .all(|(o, k, _)| claims.contains(&(o.clone(), k.clone())))
-                {
-                    return false;
+            Law::Rows { claims: row_claims, .. } => {
+                if let Some(ref claims) = self.scope_claims {
+                    if !row_claims
+                        .iter()
+                        .all(|k| claims.iter().any(|(_, ck)| ck == k))
+                    {
+                        return false;
+                    }
                 }
             }
+            Law::Combination { .. }
+            | Law::Event { .. }
+            | Law::Contact { .. }
+            | Law::ConditionalFill { .. }
+            | Law::SequentialFill { .. }
+            | Law::SequentialConditionalFill { .. }
+            | Law::Accrual(_) => {}
         }
         true
     }
@@ -384,10 +430,26 @@ impl<'a> LawBook<'a> {
                 if !self.allows_law(law) {
                     return false;
                 }
-                if let (Some(branch), Law::World { at, .. }) = (self.replacement, law) {
-                    return !at.iter().any(|(o, k, _)| {
-                        branch.claims.iter().any(|(origin, key)| o == origin && k == key)
-                    });
+                if let Some(branch) = self.replacement {
+                    match law {
+                        Law::World { at, .. } => {
+                            return !at.iter().any(|(o, k, _)| {
+                                branch.claims.iter().any(|(origin, key)| o == origin && k == key)
+                            });
+                        }
+                        Law::Rows { claims, .. } => {
+                            return !claims.iter().any(|k| {
+                                branch.claims.iter().any(|(_, key)| k == key)
+                            });
+                        }
+                        Law::Combination { .. }
+                        | Law::Event { .. }
+                        | Law::Contact { .. }
+                        | Law::ConditionalFill { .. }
+                        | Law::SequentialFill { .. }
+                        | Law::SequentialConditionalFill { .. }
+                        | Law::Accrual(_) => {}
+                    }
                 }
                 true
             });

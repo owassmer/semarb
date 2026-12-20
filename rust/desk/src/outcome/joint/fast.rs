@@ -147,11 +147,17 @@ pub(super) fn decide_exact(
         problem: &joint.problem, hold: &joint.hold, precision: &joint.precision, depth: &joint.depth,
     };
     let eligible = |j: usize| column_sleeves.get(j).is_none_or(|&s| sleeves.is_active(s));
-    let unavailable = |j: usize| residual.is_some_and(|plan| {
-        plan.added.contains_key(&j) || (plan.unavailable)(&joint.columns[j])
-    });
+    let unavailable = |j: usize| {
+        joint.blocked_unbounded_close.contains(&j)
+            || residual.is_some_and(|plan| {
+                plan.added.contains_key(&j) || (plan.unavailable)(&joint.columns[j])
+            })
+    };
     match optimize(&kernel, eligible, unavailable, residual, deadline, goal) {
         Ok(Some(mut decision)) => {
+            if !decision.changed.is_empty() {
+                joint.verify_tail_solvency(&decision.units)?;
+            }
             decision.refusals.clone_from(&joint.refusals);
             Ok(decision)
         }
@@ -183,6 +189,9 @@ pub(super) fn decide_exact(
                 goal,
             ) {
                 Ok(Some(mut decision)) => {
+                    if !decision.changed.is_empty() {
+                        joint.verify_tail_solvency(&decision.units)?;
+                    }
                     decision.refusals.clone_from(&joint.refusals);
                     *decision
                         .refusals

@@ -1,7 +1,7 @@
 //! Price one stream publication over its entire normalized guard interval.
 //! The pre-armed model uses the fixing alone. It never inherits a spot or
 //! option observation that could move independently before exercise.
-use super::{grid_q_cached, marginal_grid_with_atoms, Group, Joint, Law, GRID};
+use super::{grid_q_cached, marginal_grid_with_atoms, push_linear_laws, Group, Joint, Law, GRID};
 use crate::outcome::{
     credal::CredalSet,
     observation::{ConditionalLaw, Fixings, Refusal, Series},
@@ -142,6 +142,17 @@ impl Group {
         let forecast = self.calibrated.triggered(low, high)?;
         let mut priced = Vec::new();
         for reading in &self.readings {
+            if let Some(linear) = &reading.regions.linear {
+                push_linear_laws(
+                    linear,
+                    &reading.claims,
+                    &forecast,
+                    reading.error,
+                    &mut priced,
+                    q_cache,
+                )?;
+                continue;
+            }
             for (targets, lower, upper) in marginal_grid_with_atoms(
                 &reading.regions,
                 reading.single_atoms(),
