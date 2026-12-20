@@ -140,13 +140,31 @@ impl Engine {
         // Taking the parent before mutation makes an interrupted transaction
         // force reconstruction on the next issue, including its plan index.
         let previous = state.previous.take();
-        let reset = !matches!((cut.changes,previous),(Some(change),Some(old)) if change.follows(old))
-            || state.wall_ms.is_some_and(|last| at_ms < last)
-            || head.signals.revision < state.signals
-            || head.public.aliases.revision < state.alias_revision
-            || head.public.leads.revision < state.lead_revision;
+        let reset_follows = !matches!((cut.changes, previous), (Some(change), Some(old)) if change.follows(old));
+        let reset_wall = state.wall_ms.is_some_and(|last| at_ms < last);
+        let reset_signals = head.signals.revision < state.signals;
+        let reset_alias = head.public.aliases.revision < state.alias_revision;
+        let reset_lead = head.public.leads.revision < state.lead_revision;
+        let reset = reset_follows || reset_wall || reset_signals || reset_alias || reset_lead;
         let previous_prices = state.prices.len();
         if reset {
+            if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
+                eprintln!(
+                    "forecast_reset {}",
+                    serde_json::json!({
+                        "cut": cut.scoped.cut,
+                        "follows": reset_follows,
+                        "wall": reset_wall,
+                        "signals": reset_signals,
+                        "alias": reset_alias,
+                        "lead": reset_lead,
+                        "prev_menu": previous.map(|r| (r.cut, r.menu)),
+                        "cur_menu": cut.changes.map(|c| (c.current.cut, c.current.menu, c.parent_cut)),
+                        "prev_sem": previous.map(|r| r.semantics),
+                        "cur_sem": cut.changes.map(|c| (c.current.semantics, c.parent_semantics)),
+                    })
+                );
+            }
             state.publisher.reset();
             let publisher = std::mem::take(&mut state.publisher);
             *state = State {
@@ -154,13 +172,15 @@ impl Engine {
                 ..State::default()
             };
         }
+        let t_plans = std::time::Instant::now();
         let snapshot = head.plans.resolve(
             cut.lowered,
             cut.scoped,
             cut.changes,
             reset,
         )?;
-        let forecast = state.update(head, &cut, snapshot, live_series, at_ms, reset, kinds)?;
+        let plans_s = t_plans.elapsed().as_secs_f64();
+        let forecast = state.update(head, &cut, snapshot, live_series, at_ms, reset, kinds, plans_s)?;
         if std::env::var_os("SEMARB_DESK_PROFILE").is_some() {
             let unchanged = state.prices.len() - state.evaluated;
             eprintln!("forecast_marginals {}", serde_json::json!({
@@ -186,7 +206,9 @@ impl State {
         at_ms: i64,
         reset: bool,
         kinds: &mut BTreeMap<String, u64>,
+        plans_s: f64,
     ) -> Result<Forecast, String> {
+        let t_update_start = std::time::Instant::now();
         let mut affected: BTreeSet<Series> = live_series.iter().cloned().collect();
         for series in live_series {
             affected.extend(head.public.publisher_users(series).cloned());
@@ -513,10 +535,12 @@ impl State {
             groups.insert(price.series.clone());
             updates.insert(id, Some(output));
         }
+        let t_rebuild_start = std::time::Instant::now();
         for series in groups {
             self.rebuild(&series, &market, &mut updates)?;
         }
-        let projections = self.links.advance(
+        let rebuild_s = t_rebuild_start.elapsed().as_secs_f64();
+        let (projections, links_timing) = self.links.advance(
             cut,
             &snapshot,
             &market,
@@ -532,6 +556,9 @@ impl State {
         // Complete each conditional distribution once per evidence or
         // settlement revision. Clock-only updates reissue its deadline.
         let eval_secs = t_eval_start.map(|t| t.elapsed().as_secs_f64());
+        let eval_only_s = t_eval_start
+            .and_then(|t| t_rebuild_start.checked_duration_since(t))
+            .map(|d| d.as_secs_f64());
         let t_templates_start = profile.then(std::time::Instant::now);
         let mut templates_count = 0usize;
         for series in &triggers {
@@ -563,15 +590,8 @@ impl State {
                 self.scheduled.insert(series.clone());
             }
         }
-        if profile {
-            eprintln!("forecast_stage {}", serde_json::json!({
-                "cut": cut.scoped.cut,
-                "eval_s": eval_secs,
-                "templates_and_cover_s": t_templates_start.map(|t| t.elapsed().as_secs_f64()),
-                "triggers": triggers.len(),
-                "templates": templates_count,
-            }));
-        }
+        let templates_s = t_templates_start.map(|t| t.elapsed().as_secs_f64());
+        let triggers_count = triggers.len();
         let bound = cut.view.clock_bound_ns();
         let offset = bound.map(|b| {
             i128::from(cut.issued.monotonic_ns) - i128::from(cut.issued.wall_ns) - i128::from(b)
@@ -628,9 +648,31 @@ impl State {
                 .expect("future wall timer")
                 .checked_mul(1_000_000)
         });
-        Ok(self
+        let t_pub = std::time::Instant::now();
+        let published = self
             .publisher
-            .publish(updates, reset, snapshot.refusals, (monotonic, wall))?)
+            .publish(updates, reset, snapshot.refusals, (monotonic, wall))?;
+        if profile {
+            eprintln!("forecast_stage {}", serde_json::json!({
+                "cut": cut.scoped.cut,
+                "plans_s": plans_s,
+                "prep_s": t_eval_start.and_then(|e| e.checked_duration_since(t_update_start)).map(|d| d.as_secs_f64()),
+                "eval_only_s": eval_only_s,
+                "rebuild_s": rebuild_s,
+                "links_factors_s": links_timing.factors_s,
+                "links_domains_s": links_timing.domains_s,
+                "links_transport_s": links_timing.transport_s,
+                "links_project_s": links_timing.project_s,
+                "links_targets": links_timing.targets,
+                "links_dirty_domains": links_timing.dirty_domains,
+                "eval_s": eval_secs,
+                "templates_and_cover_s": templates_s,
+                "publish_s": t_pub.elapsed().as_secs_f64(),
+                "triggers": triggers_count,
+                "templates": templates_count,
+            }));
+        }
+        Ok(published)
     }
 }
 
@@ -945,6 +987,7 @@ pub(super) fn check_replay(
                     at,
                     reset,
                     &mut BTreeMap::new(),
+                    0.0,
                 )
                 .unwrap()
         };
@@ -1126,6 +1169,7 @@ fn removed_changed_slot_retires_via_delta_name_while_unknown_slot_errors() {
         1_000,
         false,
         &mut BTreeMap::new(),
+        0.0,
     );
     if let Err(why) = ok {
         panic!("removed projected slot named by MenuDelta must not fail: {why}");
@@ -1171,6 +1215,7 @@ fn removed_changed_slot_retires_via_delta_name_while_unknown_slot_errors() {
         1_000,
         false,
         &mut BTreeMap::new(),
+        0.0,
     );
     match err {
         Err(why) => assert_eq!(why, "changed slot outside frozen market"),

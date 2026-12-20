@@ -16,6 +16,19 @@ use std::{
 };
 use view::Key;
 
+// classified(measured_machine): parallelize dirty domain cross-projections when enough domains are dirty to amortize scoped worker startup
+const PARALLEL_PROJECT_DOMAINS: usize = 8;
+
+#[derive(Default)]
+pub(super) struct LinksTiming {
+    pub factors_s: f64,
+    pub domains_s: f64,
+    pub transport_s: f64,
+    pub project_s: f64,
+    pub targets: usize,
+    pub dirty_domains: usize,
+}
+
 struct FactorSlot {
     sources: Vec<Key>,
     targets: BTreeSet<Key>,
@@ -254,16 +267,19 @@ impl Links {
         inputs: (&BTreeSet<Key>, &BTreeSet<Vec<u8>>),
         reset: bool,
         publication: (&Publisher, &mut Updates),
-    ) -> BTreeSet<Name> {
+    ) -> (BTreeSet<Name>, LinksTiming) {
+        let t0 = std::time::Instant::now();
         let (market_keys, labels) = inputs;
         let (prior, updates) = publication;
         let mut targets = self.refresh_factors(cut, reset, snapshot.listings.clone());
+        let t_factors = t0.elapsed().as_secs_f64();
         let mut changed = BTreeSet::new();
         let mut dirty = if snapshot.menu_changed {
             self.refresh_domains(cut, reset, &mut changed)
         } else {
             BTreeSet::new()
         };
+        let t_domains = t0.elapsed().as_secs_f64();
         // A structural revision can alter a conditional projection even
         // when the current marginal happens to be unchanged.
         for id in &dirty {
@@ -297,9 +313,11 @@ impl Links {
                 }
             }
         }
+        let target_count = targets.len();
         let mut affected = BTreeSet::new();
         let mut transported =
             market.transport_batch(&targets, &self.factors, &snapshot.projection);
+        let t_transport = t0.elapsed().as_secs_f64();
         for key in targets {
             let id = SegmentId::Transport(key.clone());
             if let Some(old) = prior.block(&id) {
@@ -320,16 +338,11 @@ impl Links {
                 dirty.extend(ids.iter().cloned());
             }
         }
-        for id in dirty {
-            let output_id = SegmentId::Projection(id.clone());
-            let old = self.projected.remove(&id);
-            let Some((domain, cache)) = self.domains.get(&id) else {
-                if let Some(previous) = old {
-                    changed.extend(previous.into_keys());
-                }
-                updates.insert(output_id, None);
-                continue;
-            };
+        let dirty_list: Vec<Name> = dirty.into_iter().collect();
+        let dirty_domains = dirty_list.len();
+        type ProjectedDomain = Option<(Block, BTreeMap<Name, Vec<Name>>)>;
+        let project_one = |id: &Name| -> ProjectedDomain {
+            let (domain, cache) = self.domains.get(id)?;
             let mut refs = Vec::new();
             let mut guards = BTreeMap::<Name, Vec<view::QuoteGuard>>::new();
             for claim in &domain.claims {
@@ -366,6 +379,43 @@ impl Links {
                 |why| *output.refusals.entry(why.to_owned()).or_default() += 1,
             );
             output.laws = rows;
+            Some((output, links))
+        };
+        let workers = match std::thread::available_parallelism() {
+            Ok(n) => n.get(),
+            Err(_) => 1,
+        };
+        let projected_results: Vec<ProjectedDomain> =
+            if workers > 1 && dirty_list.len() >= PARALLEL_PROJECT_DOMAINS {
+                let chunk_size = dirty_list.len().div_ceil(workers);
+                let chunks: Vec<&[Name]> = dirty_list.chunks(chunk_size).collect();
+                let run_chunk = |slice: &[Name]| -> Vec<ProjectedDomain> {
+                    slice.iter().map(project_one).collect()
+                };
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunks[1..]
+                        .iter()
+                        .map(|&chunk| scope.spawn(move || run_chunk(chunk)))
+                        .collect();
+                    let mut out = run_chunk(chunks[0]);
+                    for handle in handles {
+                        out.extend(handle.join().expect("links project worker"));
+                    }
+                    out
+                })
+            } else {
+                dirty_list.iter().map(project_one).collect()
+            };
+        for (id, result) in dirty_list.into_iter().zip(projected_results) {
+            let output_id = SegmentId::Projection(id.clone());
+            let old = self.projected.remove(&id);
+            let Some((output, links)) = result else {
+                if let Some(previous) = old {
+                    changed.extend(previous.into_keys());
+                }
+                updates.insert(output_id, None);
+                continue;
+            };
             if old.as_ref() != Some(&links) {
                 if let Some(previous) = old {
                     changed.extend(previous.into_keys());
@@ -375,7 +425,16 @@ impl Links {
             self.projected.insert(id, links);
             updates.insert(output_id, Some(output));
         }
-        changed
+        let t_project = t0.elapsed().as_secs_f64();
+        let timing = LinksTiming {
+            factors_s: t_factors,
+            domains_s: t_domains - t_factors,
+            transport_s: t_transport - t_domains,
+            project_s: t_project - t_transport,
+            targets: target_count,
+            dirty_domains,
+        };
+        (changed, timing)
     }
 
     pub(super) fn cover_batch(
