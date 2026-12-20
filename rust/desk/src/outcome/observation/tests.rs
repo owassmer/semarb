@@ -3756,8 +3756,11 @@ fn linear_piecewise_affine_bounded_and_unbounded_observation_pricing_and_tail_so
     )
     .expect("push call laws");
     assert!(call_emitted);
-    // Unbounded call MUST emit positive survival `Law::Rows` (never a capped `P(Y <= y_j)` upper bound!).
+    // Unbounded call MUST emit positive survival `Law::Rows` (never a capped `P(Y <= y_j)` upper bound!),
+    // stay bounded within real structured-tail multiples (never drifting to `10^308` under `jump_mass`),
+    // and populate multiple adaptive interior milestones around spot!
     let mut call_positive_vals = Vec::new();
+    let max_reasonable_call = spot_here.mul(&Q::from_u64(16));
     for law in &call_laws {
         if let CredalLaw::Rows { rows, lower, .. } = law {
             assert!(lower.is_positive());
@@ -3767,12 +3770,24 @@ fn linear_piecewise_affine_bounded_and_unbounded_observation_pricing_and_tail_so
                         v.is_positive(),
                         "unbounded call Law::Rows must only emit lower survival tails (y_j > 0), never upper caps containing 0"
                     );
+                    assert!(
+                        v.compare(&max_reasonable_call) != Cmp::Greater,
+                        "adaptive tail expansion must stop at structured tail above jump_mass, never drifting to 10^308"
+                    );
                     call_positive_vals.push(v.clone());
                 }
             }
         }
     }
-    assert!(!call_positive_vals.is_empty(), "ITM unbounded call must emit positive survival milestones");
+    let distinct_call_milestones: std::collections::BTreeSet<Resolution> = call_positive_vals
+        .iter()
+        .map(|v| Resolution::Determined(v.clone()))
+        .collect();
+    assert!(
+        distinct_call_milestones.len() >= 2,
+        "adaptive milestone refinement must populate multiple positive interior milestones on ITM call, got {}",
+        distinct_call_milestones.len()
+    );
 
     // Coinbase CDE linear future (`0.01 * X`, `start_knot = 0`, `upper = None`):
     let hundredth = PosQ::of(PosMag::one(), PosMag::from_u64(100).unwrap());
@@ -3799,7 +3814,32 @@ fn linear_piecewise_affine_bounded_and_unbounded_observation_pricing_and_tail_so
     )
     .expect("push future laws");
     assert!(fut_emitted);
-    assert!(fut_laws.iter().any(|l| matches!(l, CredalLaw::Rows { .. })));
+    let fut_milestones: std::collections::BTreeSet<Resolution> = fut_laws
+        .iter()
+        .flat_map(|l| {
+            if let CredalLaw::Rows { rows, .. } = l {
+                rows.iter()
+                    .filter_map(|r| r.first().and_then(|o| o.clone()))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    assert!(
+        fut_milestones.len() >= 3,
+        "adaptive CDE future must populate multiple interior milestones around spot (not starved by 10^308 tail), got {}",
+        fut_milestones.len()
+    );
+    let max_reasonable_fut = spot_here.mul(&Q::from_u64(16)).mul(&hundredth.to_q());
+    for res in &fut_milestones {
+        if let Resolution::Determined(v) = res {
+            assert!(
+                v.compare(&max_reasonable_fut) != Cmp::Greater,
+                "CDE future milestone exceeded 16x spot — tail expansion failed to stop above jump_mass"
+            );
+        }
+    }
 
     // 4. `WorldDomain::with_measured_outcomes` + `#![no_std]` `check_tail_solvency` end-to-end:
     let (scoped, _, _) = crate::outcome::tests::decision::one_take(10);
@@ -3877,6 +3917,25 @@ fn linear_piecewise_affine_bounded_and_unbounded_observation_pricing_and_tail_so
             .check_tail_solvency(&[Q::from_u64(2).neg(), Q::one()])
             .is_err(),
         "net-short ratio spread (-2 K_lo, +1 K_hi) must be refuted along RightTailRay"
+    );
+    // Coupled multi-claim `WorldDomain::with_measured_outcomes` propagates exact preimage sibling
+    // payoffs across claims sharing `observed_with == Some(0)` (e.g. Call Vertical `+K_lo / -K_hi`):
+    // adding a high K_lo call payoff where `x > put_strike` must evaluate the K_hi call at `x - put_strike > 0`,
+    // never creating an impossible off-factor world where K_lo pays `2 * half_spot` while K_hi pays `0`!
+    let high_k_lo_payoff = half_spot.add(&half_spot).add(&hundred); // x = put_strike + half_spot => K_hi pays half_spot > 0
+    let mut spread_extra = BTreeMap::new();
+    spread_extra.insert(0usize, vec![high_k_lo_payoff.clone()]);
+    let spread_refined = spread_domain
+        .with_measured_outcomes(&spread_extra)
+        .expect("refine coupled vertical");
+    let coupled_world = spread_refined
+        .worlds
+        .iter()
+        .find(|w| w.resolutions[0] == Resolution::Determined(high_k_lo_payoff.clone()))
+        .expect("coupled vertical milestone world");
+    assert!(
+        coupled_world.resolutions[1] == Resolution::Determined(half_spot.clone()),
+        "coupled vertical sibling K_hi must resolve to exact preimage payoff f_hi(x) = half_spot"
     );
 
     // 5. Full end-to-end `joint::compile` + `joint::decide` + `#![no_std]` `exact::certificate`

@@ -554,6 +554,13 @@ pub(super) fn push_linear_laws(
     } else {
         GRID >> 10
     };
+    // `Stratum::calibrated` always reserves `jump = arbitrary_mass_grid()` on both tails
+    // (`c_lo = (1 - jump) * lo`, `c_hi = (1 - jump) * hi + jump`), so `GRID - f_lo >= jump_grid`
+    // and `f_hi >= jump_grid` hold for every finite `x`. Measure remaining structured tail mass
+    // strictly above `jump_grid` (plus a flat-improvement guard once past the median so empirical
+    // breach slack can never drive doubling/halving toward extreme 10^308 / 10^-308 exponents).
+    let jump_grid = calibrated.arbitrary_mass_grid();
+    let tail_ceiling = jump_grid.min(GRID - tail_tol) + tail_tol;
     // classified(wire_fact): exact dyadic midpoint / doubling factor 2.
     let two_q = Q::from_u64(2);
     // classified(wire_fact): exact midpoint divisor 2.
@@ -566,31 +573,49 @@ pub(super) fn push_linear_laws(
     if let Some((center, _)) = calibrated.support_scale() {
         if let Some(c_q) = compact_positive_q(center) {
             sample_x.push(c_q.clone());
-            // Expand upward by exact powers of 2 until `1 - F_lo(x_hi) <= tail_tol`.
+            // Expand upward by exact powers of 2 until remaining structured tail <= `tail_tol`.
             let mut hi = c_q.clone();
+            let (mut prev_f_lo, _) =
+                recorded_below_with_rounding(calibrated, linear.rounding, &hi, false)?;
             loop {
-                let (f_lo, _) = recorded_below_with_rounding(calibrated, linear.rounding, &hi, false)?;
-                if GRID - f_lo <= tail_tol {
+                if GRID - prev_f_lo <= tail_ceiling {
                     break;
                 }
                 let next = hi.mul(&two_q);
                 if !q_f64(&next).is_finite() || q_f64(&next) == q_f64(&hi) {
                     break;
                 }
+                let (next_f_lo, _) =
+                    recorded_below_with_rounding(calibrated, linear.rounding, &next, false)?;
+                let flat_tail = prev_f_lo > (GRID >> 1)
+                    && next_f_lo <= prev_f_lo.min(GRID - tail_tol) + tail_tol;
                 hi = next;
+                prev_f_lo = next_f_lo;
+                if flat_tail {
+                    break;
+                }
             }
-            // Expand downward by exact halves until `F_hi(x_lo) <= tail_tol`.
+            // Expand downward by exact halves until remaining structured left tail <= `tail_tol`.
             let mut lo = c_q;
+            let (_, mut prev_f_hi) =
+                recorded_below_with_rounding(calibrated, linear.rounding, &lo, true)?;
             loop {
-                let (_, f_hi) = recorded_below_with_rounding(calibrated, linear.rounding, &lo, true)?;
-                if f_hi <= tail_tol {
+                if prev_f_hi <= tail_ceiling {
                     break;
                 }
                 let next = lo.over(Sign::Pos, &two_pos);
                 if !q_f64(&next).is_finite() || q_f64(&next) <= 0.0 || q_f64(&next) == q_f64(&lo) {
                     break;
                 }
+                let (_, next_f_hi) =
+                    recorded_below_with_rounding(calibrated, linear.rounding, &next, true)?;
+                let flat_tail = prev_f_hi < (GRID >> 1)
+                    && prev_f_hi <= next_f_hi.min(GRID - tail_tol) + tail_tol;
                 lo = next;
+                prev_f_hi = next_f_hi;
+                if flat_tail {
+                    break;
+                }
             }
             sample_x.push(lo.clone());
             sample_x.push(hi.clone());

@@ -815,12 +815,48 @@ impl WorldDomain {
         }
         let mut worlds = self.worlds.clone();
         for (claim_idx, fresh) in additions {
+            let coupled_factor = self.observed_with[claim_idx];
+            let primary_measured = self.claims[claim_idx].settlement.measurement();
             let snapshot_len = worlds.len();
             for idx in 0..snapshot_len {
                 for val in &fresh {
                     let mut next = worlds[idx].clone();
                     next.resolutions[claim_idx] = Resolution::Determined(val.clone());
                     next.basis_tags[claim_idx] = RuleBasisTag::Nominal;
+                    // When sibling claims share one certified fixing (`observed_with[j] == Some(f)`)
+                    // and `claim_idx` is a single-leg one-sided sloped award (`f_i(x) == val` has a
+                    // unique exact rational preimage `x` via `#![no_std]` `preimage`), propagate the
+                    // exact coupled sibling payoff `f_j(x)` on nominal sibling branches instead of
+                    // creating off-factor Cartesian worlds (keeping `VoidRefund` branches intact).
+                    if let (Some(factor_id), Some(measured)) = (coupled_factor, primary_measured) {
+                        let one_sided_sloped = measured.further.is_empty()
+                            && (measured.normal.left_slope.is_zero()
+                                != measured.normal.piece.slope.is_zero());
+                        if one_sided_sloped {
+                            if let exact::opt::Opt::Some { value: x } =
+                                exact::payout::measured::preimage(
+                                    measured.domain,
+                                    std::slice::from_ref(&measured.normal),
+                                    std::slice::from_ref(val),
+                                )
+                            {
+                                for (sib_idx, sib_claim) in self.claims.iter().enumerate() {
+                                    if sib_idx == claim_idx
+                                        || self.observed_with[sib_idx] != Some(factor_id)
+                                        || next.resolutions[sib_idx] == Resolution::VoidRefund
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(sib_measured) = sib_claim.settlement.measurement() {
+                                        let sib_val = sib_measured.amount(&x);
+                                        next.resolutions[sib_idx] =
+                                            Resolution::Determined(sib_val);
+                                        next.basis_tags[sib_idx] = RuleBasisTag::Nominal;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if !worlds.contains(&next) {
                         worlds.push(next);
                     }
