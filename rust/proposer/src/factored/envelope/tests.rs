@@ -1202,3 +1202,72 @@ fn large_coupled_atoms_component_resolves_fast_and_separates_non_comonotonic_ato
         exact::certificate::Verdict::Established { .. }
     ));
 }
+
+#[test]
+fn tangent_outward_dyadic_grid_stays_single_limb_and_soundly_bounds_log_growth() {
+    use crate::qmath::q_ratio_u64;
+    // Non-dyadic anchor + held wealth at `terms = 12` previously emitted 20-40 limb Taylor
+    // denominators in `Cut::height` and arbitrary prime denominators in `Cut::neg_flow_nz`,
+    // stalling `Search::solve -> refine_gsw -> solve_face` on live PMUS and Kalshi.
+    let d = FactoredDomain {
+        free_wealth: q_ratio_u64(1325999, 10000).unwrap(),
+        columns: 2,
+        scopes: vec![FactoredScope {
+            worlds: 2,
+            base: vec![q_ratio_u64(17, 13).unwrap(), q_ratio_u64(31, 19).unwrap()],
+            continuation: vec![Q::zero(), Q::zero()],
+            legs: vec![
+                FactoredLeg {
+                    column: 0,
+                    cash: vec![q_ratio_u64(43, 100).unwrap().neg(), q_ratio_u64(57, 100).unwrap()],
+                },
+                FactoredLeg {
+                    column: 1,
+                    cash: vec![q_ratio_u64(61, 100).unwrap(), q_ratio_u64(39, 100).unwrap().neg()],
+                },
+            ],
+            terms: Vec::new(),
+        }],
+        bounds: Vec::new(),
+        atoms: Vec::new(),
+    };
+    let hold = vec![Q::one(), Q::zero()];
+    let world = FactoredPoint {
+        worlds: vec![0],
+        fills: vec![vec![true, true]],
+    };
+    let at = q_ratio_u64(13317, 101).unwrap();
+    let cut = tangent(&d, world.clone(), &at, 12, &hold).expect("tangent succeeds");
+    let limb_len = |q: &Q| match q {
+        Q::Zero => 0,
+        Q::Of { size, .. } => size.denom().as_mag().limb_len(),
+    };
+    assert!(
+        limb_len(&cut.height) <= 1,
+        "tangent height denominator must stay single-limb, got {} limbs",
+        limb_len(&cut.height)
+    );
+    for (_, neg_flow) in &cut.neg_flow_nz {
+        assert!(
+            limb_len(neg_flow) <= 1,
+            "tangent neg_flow denominator must stay single-limb, got {} limbs",
+            limb_len(neg_flow)
+        );
+    }
+    // Verify soundness: for arbitrary x >= 0, `cut.height + dot_neg_flow(&cut.neg_flow_nz, &x)`
+    // must strictly upper-bound `log(W(x)/W(hold))`.
+    let held_w = evaluate(&d, &hold, &world).unwrap().0;
+    for &(x0, x1) in &[(0u64, 0u64), (1, 0), (10, 5), (0, 20), (50, 50)] {
+        let x = vec![Q::from_u64(x0), Q::from_u64(x1)];
+        let wx = evaluate(&d, &x, &world).unwrap().0;
+        let ratio = q_div(&wx, &held_w).unwrap();
+        let Opt::Some { value: exact_log } = log_interval(&ratio, 12) else {
+            panic!("positive wealth ratio");
+        };
+        let upper_cut = cut.height.add(&dot_neg_flow(&cut.neg_flow_nz, &x));
+        assert!(
+            !q_lt(&upper_cut, &exact_log.lower),
+            "rounded outer tangent must never fall below exact log(W(x)/W(hold))"
+        );
+    }
+}

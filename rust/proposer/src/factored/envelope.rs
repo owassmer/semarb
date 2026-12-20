@@ -241,12 +241,11 @@ fn tangent(
     // A tangent at *any* positive anchor bounds log globally. Round only that
     // anchor, not the portfolio or payment. Feeding the previous LP vertex's
     // denominator back as a coefficient compounds its bit length every round.
-    let grid = super::two_to(
-        u32::try_from(terms)
-            .map_err(|_| invalid("tangent precision"))?
-            .checked_mul(2)
-            .ok_or_else(|| invalid("tangent precision overflow"))?,
-    );
+    let grid_bits = u32::try_from(terms)
+        .map_err(|_| invalid("tangent precision"))?
+        .checked_mul(2)
+        .ok_or_else(|| invalid("tangent precision overflow"))?;
+    let grid = super::two_to(grid_bits);
     let mut scale = grid;
     let anchor = loop {
         let v = crate::qmath::q_floor_on_grid(at, &scale);
@@ -267,16 +266,31 @@ fn tangent(
     let Opt::Some { value } = log_interval(at, terms) else {
         return Err(invalid("nonpositive tangent"));
     };
-    let height = value
+    // Outward 1-limb dyadic rounding for the outer upper-bound LP cut:
+    // In `Rows::solve`, every cut enforces `t <= height - sum_j neg_flow_nz[j] * x_j - a · y`
+    // with `x_j >= 0`. Rounding `height` UP (`ceil`) and `neg_flow_nz[j] = -(flow_j / at)` DOWN
+    // (`floor`, equivalently rounding `+(flow_j / at)` UP) strictly preserves the global outer
+    // upper bound while collapsing 40-limb `log_interval` Taylor denominators and arbitrary-prime
+    // `1/at` denominators to a single power-of-two grid (`2^-B`, >= 2^-48), eliminating
+    // multi-limb `Mag::div_rem` blowups in `Search::solve -> refine_gsw -> solve_face`.
+    // classified(measured_machine): 48-bit dyadic outer tangent grid (~3.5e-15) keeps LP coefficients 1-limb while staying orders of magnitude finer than tick tolerance
+    const MIN_TANGENT_GRID_BITS: u32 = 48;
+    let cut_grid = super::two_to(grid_bits.max(MIN_TANGENT_GRID_BITS));
+    let ceil_grid = |v: &Q| crate::qmath::q_floor_on_grid(&v.neg(), &cut_grid).neg();
+    let raw_height = value
         .upper
         .sub(&Q::one())
         .add(&q_div(&base, at)?)
         .sub(&baseline.lower);
+    let height = ceil_grid(&raw_height);
     let neg_flow_nz: Vec<(usize, Q)> = cash(d, &world)
         .into_iter()
         .enumerate()
         .filter(|(_, v)| !v.is_zero())
-        .map(|(j, v)| Ok((j, q_div(&v, at)?.neg())))
+        .map(|(j, v)| {
+            let neg_slope = q_div(&v, at)?.neg();
+            Ok((j, crate::qmath::q_floor_on_grid(&neg_slope, &cut_grid)))
+        })
         .collect::<Result<_>>()?;
     let activity_nz: Vec<(usize, Q)> = activity
         .into_iter()
