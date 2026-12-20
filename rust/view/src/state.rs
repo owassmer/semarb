@@ -7889,6 +7889,25 @@ impl View {
         &self.open_reserves
     }
 
+    /// Settlement/funding asset of an order that has already left `open_reserves` via terminal
+    /// fill (`committed_filled_loss`) or terminal zero-fill release (`released_zero_fill_reserves`).
+    pub fn closed_order_asset(
+        &self,
+        origin: &str,
+        account: &str,
+        client_order_id: &str,
+    ) -> Option<&Asset> {
+        let key = (
+            origin.to_owned(),
+            account.to_owned(),
+            client_order_id.to_owned(),
+        );
+        self.committed_filled_loss
+            .get(&key)
+            .or_else(|| self.released_zero_fill_reserves.get(&key))
+            .map(|(asset, _)| asset)
+    }
+
     pub fn forecasts(&self) -> &[ForecastRecord] {
         &self.forecasts
     }

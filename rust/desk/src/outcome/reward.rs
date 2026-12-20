@@ -2353,8 +2353,10 @@ impl Rewards {
         self.refused = Default::default();
         self.dirty_grid_markets.clear();
         self.dirty_grid_reset = true;
-        for (agreement, params) in agreements.values() {
-            self.read(view, agreement, params);
+        for (agreement, _params) in agreements.values() {
+            if let Some(params) = view.agreement_params(agreement) {
+                self.read(view, agreement, &params);
+            }
         }
     }
 
@@ -2409,16 +2411,22 @@ impl Rewards {
                 self.retry(view, &key);
             }
         }
-        if let Some(changes) = view.menu_changes_since(step.cut) {
-            for key in &changes.agreements {
-                if self.programs.contains_key(key) || self.refused.contains_key(key) {
+        if !self.programs.is_empty() || !self.refused.is_empty() {
+            let evicted: Vec<Key> = view
+                .changed_agreements_since(step.cut)
+                .into_iter()
+                .flatten()
+                .filter(|key| self.programs.contains_key(*key) || self.refused.contains_key(*key))
+                .filter(|key| {
                     let agreement = exact::name::Agreement::of(exact::name::Scoped::of(
                         &key.0, &key.1,
                     ));
-                    if view.agreement_params(&agreement).is_none() {
-                        self.remove_program(key);
-                    }
-                }
+                    view.agreement_params(&agreement).is_none()
+                })
+                .cloned()
+                .collect();
+            for key in &evicted {
+                self.remove_program(key);
             }
         }
     }

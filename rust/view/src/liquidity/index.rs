@@ -62,6 +62,27 @@ fn mirror_rules(view: &View, at: &UtcInstant) -> BTreeMap<String, Vec<Rule>> {
     rules
 }
 
+fn close_rules(view: &View) -> BTreeMap<String, Vec<(VenueTermRecord, bool)>> {
+    let at = view.current_utc();
+    let mut rules = BTreeMap::<String, Vec<(VenueTermRecord, bool)>>::new();
+    for term in view.all_structural_venue_terms() {
+        if !matches!(
+            term.rule,
+            VenueTermRule::TradingClose { .. } | VenueTermRule::ContractSpec(_)
+        ) {
+            continue;
+        }
+        let active = at
+            .as_ref()
+            .is_none_or(|now| crate::terms::is_term_active_at(term, now));
+        rules
+            .entry(term.origin.clone())
+            .or_default()
+            .push((term.clone(), active));
+    }
+    rules
+}
+
 /// One latest receipt per input identity. Reader cursors are independent,
 /// so a failed or skipped valuation never drains another reader's interval.
 #[derive(Default, Clone)]
@@ -113,6 +134,20 @@ impl View {
         Some(self.changes_since(first)?.filter_map(|change| match change {
             Change::Listing(key) | Change::Agreement(key) | Change::Source(key) => Some(key),
             Change::Lifecycle(_) | Change::Account(..) | Change::Origin(_) | Change::Terms(_) | Change::Funding => None,
+        }))
+    }
+
+    /// Borrow changed agreement identities since `first` without allocating intermediate sets.
+    pub fn changed_agreements_since(&self, first: u64) -> Option<impl Iterator<Item = &Key>> {
+        Some(self.changes_since(first)?.filter_map(|change| match change {
+            Change::Agreement(key) => Some(key),
+            Change::Listing(_)
+            | Change::Source(_)
+            | Change::Lifecycle(_)
+            | Change::Account(..)
+            | Change::Origin(_)
+            | Change::Terms(_)
+            | Change::Funding => None,
         }))
     }
 
@@ -274,6 +309,48 @@ impl DepthEvents {
     }
 }
 
+/// Cached resolved listing metadata for a native (non-mirrored) book, invalidated strictly by
+/// declaration, ancestor agreement, origin, or trading-close rule changes so steady-state price
+/// and quantity ticks never re-resolve listing inheritance lineages.
+#[derive(Clone)]
+struct NativeMeta {
+    exists: bool,
+    close: crate::ScheduledTradingClose,
+    targets: Vec<Key>,
+    records: Arc<[Mag]>,
+}
+
+impl NativeMeta {
+    fn from_listing(key: &BookKey, row: Option<Listing>) -> (Self, Schedule) {
+        let Some(row) = row else {
+            let targets = vec![key.1.clone()];
+            let schedule = Schedule { targets: targets.clone(), close: None };
+            return (
+                Self {
+                    exists: false,
+                    close: crate::ScheduledTradingClose::Absent,
+                    targets,
+                    records: Arc::from([]),
+                },
+                schedule,
+            );
+        };
+        let close = row.scheduled_trading_close();
+        let boundary = match &close {
+            crate::ScheduledTradingClose::Declared(at) => Some(Boundary(at.ticks_ns().clone())),
+            crate::ScheduledTradingClose::Conflicting(_)
+            | crate::ScheduledTradingClose::Absent => None,
+        };
+        let targets = lifecycle_targets(&row);
+        let schedule = Schedule { targets: targets.clone(), close: boundary };
+        let records: Arc<[Mag]> = Arc::from(row.records);
+        (
+            Self { exists: true, close, targets, records },
+            schedule,
+        )
+    }
+}
+
 /// One index per receipt history. All consumers see immutable snapshots.
 /// IDs stay valid for unchanged domains. Superseded ranges are never reused.
 #[derive(Default)]
@@ -283,6 +360,8 @@ pub struct DepthIndex {
     groups: BTreeMap<BookKey, BTreeSet<BookKey>>,
     authority: BTreeMap<BookKey, BookKey>,
     rules: BTreeMap<String, Vec<Rule>>,
+    close_rules: BTreeMap<String, Vec<(VenueTermRecord, bool)>>,
+    native_meta: BTreeMap<BookKey, NativeMeta>,
     closes: BTreeMap<Boundary, BTreeSet<BookKey>>,
     scheduled: BTreeMap<BookKey, Boundary>,
     previous_end: Option<Boundary>,
@@ -333,41 +412,88 @@ impl LiquidityInventory {
     // One native ladder has unique prices in side order, so there is no
     // alias resolution, resource join or conflict sort. Number sell levels
     // by ascending price, then buy levels, as in the dense inventory.
-    fn native(view: &View, market: &Market, at: &UtcInstant, origin: &str,
-              listing: &Agreement, row: Option<Listing>, reach: Option<&OrderReach>) -> Self {
+    fn native_from_meta(
+        view: &View,
+        market: &Market,
+        at: &UtcInstant,
+        origin: &str,
+        listing: &Agreement,
+        meta: &NativeMeta,
+        reach: Option<&OrderReach>,
+    ) -> Self {
         let mut out = Self::default();
-        if view.is_in_maintenance(origin) { return out }
-        let Some(book) = market.book(origin, listing) else { return out };
-        let Some(row) = row else { return out };
-        if retired(view, origin, &row, at) { return out }
+        if !meta.exists || view.is_in_maintenance(origin) {
+            return out;
+        }
+        let Some(book) = market.book(origin, listing) else {
+            return out;
+        };
+        if retired_parts(view, origin, listing, &meta.close, &meta.targets, at) {
+            return out;
+        }
         let origin = origin.to_owned();
-        let observation = BookObservation::of(&origin, listing, book);
-        let records: Arc<[Mag]> = Arc::from(row.records);
-        out.eligible_books.insert((origin.clone(), scoped_key(listing.id())), listing.clone());
+        let observation = Arc::new(BookObservation::of(&origin, listing, book));
+        let records = Arc::clone(&meta.records);
+        out.eligible_books
+            .insert((origin.clone(), scoped_key(listing.id())), listing.clone());
         for (side, levels, mut left) in [
             (Side::Sell, &book.bids, reach.map(|r| r.sell.clone())),
             (Side::Buy, &book.asks, reach.map(|r| r.buy.clone())),
         ] {
-            let mut prefix = Vec::new();
-            for level in levels.iter() {
+            let mut prefix = Vec::with_capacity(levels.len());
+            for idx in 0..levels.len() {
+                let Some(level) = levels.get(idx) else {
+                    break;
+                };
                 if let Some(q) = &mut left {
-                    if !q.is_positive() { break }
+                    if !q.is_positive() {
+                        break;
+                    }
                     *q = q.sub(&level.qty);
                 }
                 prefix.push(level);
             }
-            if side == Side::Sell { prefix.reverse(); }
+            if side == Side::Sell {
+                prefix.reverse();
+            }
             for level in prefix {
                 let id = u64::try_from(out.routes.len()).expect("inventory fits u64") + 1;
-                let key = NativeRouteKey { origin: origin.clone(), listing: listing.clone(), side, price: level.price };
+                let key = NativeRouteKey {
+                    origin: origin.clone(),
+                    listing: listing.clone(),
+                    side,
+                    price: level.price,
+                };
                 let resource_key = resource_key(&key);
-                out.resources.push(ResourceCapacity { id, source: 1, observation: 1, capacity: level.qty.clone() });
-                out.routes.push(RouteCapacity { id, resource_id: id, source: 1, observation: 1,
-                    units: Q::one(), capacity: level.qty });
-                out.resource_bindings.push(ResourceBinding { id, key: resource_key.clone(),
-                    observation: observation.clone(), records: records.clone() });
-                out.route_bindings.push(RouteBinding { id, key, resource_key, authoritative: observation.clone(),
-                    native_observation: Some(observation.clone()), mirror: None, records: records.clone() });
+                out.resources.push(ResourceCapacity {
+                    id,
+                    source: 1,
+                    observation: 1,
+                    capacity: level.qty.clone(),
+                });
+                out.routes.push(RouteCapacity {
+                    id,
+                    resource_id: id,
+                    source: 1,
+                    observation: 1,
+                    units: Q::one(),
+                    capacity: level.qty,
+                });
+                out.resource_bindings.push(ResourceBinding {
+                    id,
+                    key: resource_key.clone(),
+                    observation: Arc::clone(&observation),
+                    records: Arc::clone(&records),
+                });
+                out.route_bindings.push(RouteBinding {
+                    id,
+                    key,
+                    resource_key,
+                    authoritative: Arc::clone(&observation),
+                    native_observation: Some(Arc::clone(&observation)),
+                    mirror: None,
+                    records: Arc::clone(&records),
+                });
             }
         }
         out
@@ -397,6 +523,7 @@ impl DepthIndex {
     }
 
     fn forget(&mut self, key: &BookKey) {
+        self.native_meta.remove(key);
         if let Some(targets) = self.targets.remove(key) {
             for target in targets {
                 let readers = self.readers.get_mut(&target).expect("registered target");
@@ -448,27 +575,50 @@ impl DepthIndex {
         }
     }
 
+    fn invalidate_origin_meta(&mut self, origin: &str) {
+        for scope in [&self.roster, &self.extra] {
+            if let Some(books) = scope.get(origin) {
+                for key in books.keys() {
+                    self.native_meta.remove(&(origin.to_owned(), key.clone()));
+                }
+            }
+        }
+    }
+
     fn advance(&mut self, view: &View, at: &UtcInstant, dirty: &mut BTreeSet<BookKey>) {
         if let Some(first) = self.previous_cut.replace(view.cut_u64()) {
             if let Some(changes) = view.menu_changes_since(first) {
                 for origin in &changes.origins {
+                    self.invalidate_origin_meta(origin);
                     for scope in [&self.roster, &self.extra] {
                         if let Some(books) = scope.get(origin) {
                             dirty.extend(books.keys().map(|key| (origin.clone(), key.clone())));
                         }
                     }
                 }
-                for target in changes
-                    .listings
-                    .iter()
-                    .chain(&changes.agreements)
-                    .chain(&changes.lifecycle)
-                {
+                for target in changes.listings.iter().chain(&changes.agreements) {
+                    if let Some(keys) = self.readers.get(target) {
+                        for key in keys {
+                            self.native_meta.remove(key);
+                            dirty.insert(key.clone());
+                        }
+                    }
+                }
+                for target in &changes.lifecycle {
+                    if let Some(events) = view.lifecycle_signals().get(target) {
+                        for effective_at in events.iter().filter_map(|event| event.effective_at.as_ref()) {
+                            self.effective
+                                .entry(Boundary(effective_at.ticks_ns().clone()))
+                                .or_default()
+                                .insert(target.clone());
+                        }
+                    }
                     if let Some(keys) = self.readers.get(target) {
                         dirty.extend(keys.iter().cloned());
                     }
                 }
             } else {
+                self.native_meta.clear();
                 dirty.extend(self.targets.keys().cloned());
             }
         }
@@ -562,16 +712,28 @@ impl DepthIndex {
         }
         self.extra = extra;
         let rules = mirror_rules(view, at);
+        let mut changed_rule_origins = Vec::new();
         for origin in rules.keys().chain(self.rules.keys()) {
             if rules.get(origin) != self.rules.get(origin) {
-                for scope in [&self.roster, &self.extra] {
-                    if let Some(books) = scope.get(origin) {
-                        dirty.extend(books.keys().map(|key| (origin.clone(), key.clone())));
-                    }
+                changed_rule_origins.push(origin.clone());
+            }
+        }
+        let close = close_rules(view);
+        for origin in close.keys().chain(self.close_rules.keys()) {
+            if close.get(origin) != self.close_rules.get(origin) {
+                changed_rule_origins.push(origin.clone());
+            }
+        }
+        for origin in changed_rule_origins {
+            self.invalidate_origin_meta(&origin);
+            for scope in [&self.roster, &self.extra] {
+                if let Some(books) = scope.get(&origin) {
+                    dirty.extend(books.keys().map(|key| (origin.clone(), key.clone())));
                 }
             }
         }
         self.rules = rules;
+        self.close_rules = close;
         self.advance(view, at, &mut dirty);
         self.rebuild(view, market, at, dirty);
         self.current.clone()
@@ -665,57 +827,53 @@ impl DepthIndex {
             Arc::make_mut(&mut self.current).native.remove(key);
         }
         // Each canonical book owns all of its aliases. Build only touched
-        // groups independently. Assign IDs in the original sorted order.
+        // groups independently with a single shared ListingResolver (reusing parent walks
+        // across sibling listings) and cached NativeMeta (zero view.listing() re-merges on
+        // steady-state price/qty ticks and zero ephemeral OS threads).
         let mut jobs = Vec::with_capacity(touched.len());
+        let mut resolver = view.listing_resolver();
+        let mut native_reads = 0usize;
         for group in touched {
             if self.groups[&group].is_empty() {
                 self.groups.remove(&group);
-            } else {
-                jobs.push((group, LiquidityInventory::default(), None));
+                continue;
             }
+            let keys = &self.groups[&group];
+            let (depth, schedule) =
+                if keys.len() == 1 && keys.contains(&group) && !self.rules.contains_key(&group.0) {
+                    let (listing, reach) = self.selected(&group).expect("native roster").clone();
+                    let (meta, schedule) = match self.native_meta.get(&group) {
+                        Some(cached) => (cached, None),
+                        None => {
+                            native_reads += 1;
+                            let row = resolver.listing_with_lineage(&listing).map(|(row, _)| row);
+                            let (meta, schedule) = NativeMeta::from_listing(&group, row);
+                            let entry = self.native_meta.entry(group.clone()).or_insert(meta);
+                            (&*entry, Some(schedule))
+                        }
+                    };
+                    let depth = LiquidityInventory::native_from_meta(
+                        view,
+                        market,
+                        at,
+                        &group.0,
+                        &listing,
+                        meta,
+                        reach.as_ref(),
+                    );
+                    (depth, schedule)
+                } else {
+                    let selected = keys
+                        .iter()
+                        .map(|key| (key.1.clone(), self.selected(key).expect("active route").clone()))
+                        .collect();
+                    let scope = Scope::from([(group.0.clone(), selected)]);
+                    (LiquidityInventory::compile(view, market, at, Some(&scope), &mirrors), None)
+                };
+            jobs.push((group, depth, schedule));
         }
-        let build = |group: &BookKey| {
-            let keys = &self.groups[group];
-            if keys.len() == 1 && keys.contains(group) && !self.rules.contains_key(&group.0) {
-                let (listing, reach) = self.selected(group).expect("native roster");
-                let row = view.listing(listing);
-                let schedule = Schedule::of(group, row.as_ref());
-                let depth = LiquidityInventory::native(view, market, at, &group.0, listing, row, reach.as_ref());
-                (depth, Some(schedule))
-            } else {
-                let selected = keys.iter().map(|key|
-                    (key.1.clone(), self.selected(key).expect("active route").clone())
-                ).collect();
-                let scope = Scope::from([(group.0.clone(), selected)]);
-                (LiquidityInventory::compile(view, market, at, Some(&scope), &mirrors), None)
-            }
-        };
-        let fill = |batch: &mut [(BookKey, LiquidityInventory, Option<Schedule>)]| {
-            for (key, result, clock) in batch {
-                (*result, *clock) = build(key);
-            }
-        };
-        // classified(measured_machine): amortize scoped worker startup on a large book burst.
-        let batch_minimum = 128usize;
-        if jobs.len() <= batch_minimum {
-            fill(&mut jobs);
-        } else {
-            let threads = match std::thread::available_parallelism() {
-                Ok(count) => count.get(),
-                Err(_) => 1,
-            };
-            let chunk = jobs.len().div_ceil(threads).max(batch_minimum);
-            std::thread::scope(|scope| {
-                for batch in jobs.chunks_mut(chunk) {
-                    let work = &fill;
-                    scope.spawn(move || work(batch));
-                }
-            });
-        }
-        let mut native_reads = 0usize;
         for (group, depth, schedule) in jobs {
             if let Some(schedule) = schedule {
-                native_reads += 1;
                 self.install(view, &group, schedule);
             }
             let keys = &self.groups[&group];

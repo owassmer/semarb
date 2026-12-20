@@ -538,7 +538,7 @@ fn project_decoded(
         recorded.push(RecordedRouteUse {
             native: route.key.clone(),
             resource: route.resource_key.clone(),
-            observation: route.authoritative.clone(),
+            observation: (*route.authoritative).clone(),
             quantity: take,
             mirror_term: route.mirror.as_ref().map(|m| m.term.clone()),
         });

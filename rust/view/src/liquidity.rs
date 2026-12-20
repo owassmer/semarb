@@ -158,7 +158,7 @@ pub enum MirrorResolutionError {
 pub struct ResourceBinding {
     pub id: u64,
     pub key: SharedResourceKey,
-    pub observation: BookObservation,
+    pub observation: Arc<BookObservation>,
     pub records: Arc<[Mag]>,
 }
 
@@ -167,8 +167,8 @@ pub struct RouteBinding {
     pub id: u64,
     pub key: NativeRouteKey,
     pub resource_key: SharedResourceKey,
-    pub authoritative: BookObservation,
-    pub native_observation: Option<BookObservation>,
+    pub authoritative: Arc<BookObservation>,
+    pub native_observation: Option<Arc<BookObservation>>,
     pub mirror: Option<Arc<SharedBookMirrorBinding>>,
     pub records: Arc<[Mag]>,
 }
@@ -313,18 +313,22 @@ fn lifecycle_targets(listing: &Listing) -> Vec<Key> {
     targets
 }
 
-/// Lifecycle is checked at query time as well as when frames are folded. A delayed snapshot
-/// after a halt cannot make the listing executable again without an observed activation/resume.
-pub fn retired(view: &View, origin: &str, listing: &Listing, at: &UtcInstant) -> bool {
-    if view.is_in_maintenance(origin) || view.payout_fix(&listing.agreement).is_some() {
+pub(crate) fn retired_parts(
+    view: &View,
+    origin: &str,
+    agreement: &Agreement,
+    close: &crate::ScheduledTradingClose,
+    targets: &[Key],
+    at: &UtcInstant,
+) -> bool {
+    if view.is_in_maintenance(origin) || view.payout_fix(agreement).is_some() {
         return true;
     }
-    match listing.scheduled_trading_close() {
-        crate::ScheduledTradingClose::Declared(close) if !at.strictly_before(&close) => return true,
+    match close {
+        crate::ScheduledTradingClose::Declared(close) if !at.strictly_before(close) => return true,
         crate::ScheduledTradingClose::Conflicting(_) => return true,
         crate::ScheduledTradingClose::Declared(_) | crate::ScheduledTradingClose::Absent => {}
     }
-    let targets = lifecycle_targets(listing);
     targets.iter().any(|key| {
         view.lifecycle_signals()
             .get(key)
@@ -347,6 +351,14 @@ pub fn retired(view: &View, origin: &str, listing: &Listing, at: &UtcInstant) ->
                 )
             })
     })
+}
+
+/// Lifecycle is checked at query time as well as when frames are folded. A delayed snapshot
+/// after a halt cannot make the listing executable again without an observed activation/resume.
+pub fn retired(view: &View, origin: &str, listing: &Listing, at: &UtcInstant) -> bool {
+    let close = listing.scheduled_trading_close();
+    let targets = lifecycle_targets(listing);
+    retired_parts(view, origin, &listing.agreement, &close, &targets, at)
 }
 
 /// A native price and an execution resource have distinct identities. For
@@ -741,16 +753,19 @@ impl LiquidityInventory {
                     selected[&origin].get(&scoped_key(listing.agreement.id()))?.1.as_ref()
                 });
                 for side in [Side::Buy, Side::Sell] {
-                    let levels = if matches!(side, Side::Buy) {
-                        authority.asks.iter()
+                    let ladder = if matches!(side, Side::Buy) {
+                        &authority.asks
                     } else {
-                        authority.bids.iter()
+                        &authority.bids
                     };
                     let mut remaining = reach.map(|r| match side {
                         Side::Buy => r.buy.clone(),
                         Side::Sell => r.sell.clone(),
                     });
-                    for level in levels {
+                    for idx in 0..ladder.len() {
+                        let Some(level) = ladder.get(idx) else {
+                            break;
+                        };
                         if let Some(left) = &mut remaining {
                             if !left.is_positive() {
                                 break;
@@ -881,7 +896,7 @@ impl LiquidityInventory {
                     canonical_side: key.side,
                     canonical_price: key.price,
                 },
-                observation: pending.observation.as_ref().clone(),
+                observation: Arc::clone(&pending.observation),
                 records: pending.records,
             });
         }
@@ -909,8 +924,8 @@ impl LiquidityInventory {
                 id,
                 key,
                 resource_key: inventory.resource_bindings[index].key.clone(),
-                authoritative: pending.observation.as_ref().clone(),
-                native_observation: pending.native_observation.as_deref().cloned(),
+                authoritative: Arc::clone(&pending.observation),
+                native_observation: pending.native_observation,
                 mirror: pending.mirror,
                 records: pending.records,
             });
@@ -1812,7 +1827,7 @@ mod tests {
                 uses: vec![RecordedRouteUse {
                     native,
                     resource: route.resource_key.clone(),
-                    observation: route.authoritative.clone(),
+                    observation: (*route.authoritative).clone(),
                     quantity: q("2"),
                     mirror_term: route.mirror.as_ref().map(|m| m.term.clone()),
                 }],
@@ -2622,7 +2637,7 @@ mod tests {
                 uses: vec![RecordedRouteUse {
                     native,
                     resource: route.resource_key.clone(),
-                    observation: route.authoritative.clone(),
+                    observation: (*route.authoritative).clone(),
                     quantity: q("2"),
                     mirror_term: route.mirror.as_ref().map(|m| m.term.clone()),
                 }],
@@ -2891,5 +2906,135 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn depth_index_reuses_native_meta_on_book_ticks_shares_observation_arc_and_invalidates_on_parent_or_effective_halt() {
+        let utc = |ns: u64| crate::terms::utc_from_wall_ns(ns);
+        let mut f = Folded::default();
+        let parent = Agreement::of(Scoped::of(b"pub event", b"EV-1"));
+        let listing = agreement("M-CACHE");
+        f.apply(
+            1,
+            stamp(10),
+            &Event::AgreementTerms {
+                agreement: parent.clone(),
+                params: vec![],
+            },
+        );
+        f.apply(
+            2,
+            stamp(20),
+            &Event::ListingDeclared {
+                listing: listing.clone(),
+                constituting_source: Source::of(Scoped::of(b"source", b"pub")),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"parent")),
+                    value: ParamValue::Agreement { agreement: parent.clone() },
+                }],
+                legs: vec![],
+            },
+        );
+        let snap_book = |f: &mut Folded, cut: u64, bid_px: &str, ask_px: &str| {
+            f.apply(
+                cut,
+                stamp(cut * 10),
+                &Event::BookSnapshot {
+                    origin: "venue".to_owned(),
+                    stream_id: 1,
+                    listing: listing.clone(),
+                    extent: BookExtent::Full,
+                    bids: vec![
+                        BookLevel { price: q(bid_px), qty: q("5") },
+                        BookLevel { price: q("0.30"), qty: q("7") },
+                    ],
+                    asks: vec![
+                        BookLevel { price: q(ask_px), qty: q("4") },
+                        BookLevel { price: q("0.80"), qty: q("6") },
+                    ],
+                    sequence: Some(cut),
+                },
+            );
+        };
+        snap_book(&mut f, 3, "0.40", "0.60");
+
+        let mut index = DepthIndex::default();
+        let changed = f.market.take_changed_slots();
+        let inv1 = index.snapshot(
+            &f.view,
+            &f.market,
+            &utc(30),
+            &changed,
+            [("venue".to_owned(), listing.clone(), vec![None])],
+        );
+        let cold1 = LiquidityInventory::at(&f, &utc(30));
+        let k_bid1 = NativeRouteKey { origin: "venue".into(), listing: listing.clone(), side: Side::Sell, price: q("0.40") };
+        let k_bid2 = NativeRouteKey { origin: "venue".into(), listing: listing.clone(), side: Side::Sell, price: q("0.30") };
+        let r1 = inv1.lookup(&k_bid1).expect("bid1").1;
+        let r2 = inv1.lookup(&k_bid2).expect("bid2").1;
+        assert!(Arc::ptr_eq(&r1.authoritative, &r2.authoritative), "levels on one book must share Arc<BookObservation>");
+        assert!(r1.authoritative == cold1.route(&k_bid1).expect("cold bid1").authoritative);
+
+        // Steady-state price/qty tick hits cached NativeMeta and still matches cold compile bit-for-bit.
+        snap_book(&mut f, 4, "0.45", "0.55");
+        let changed = f.market.take_changed_slots();
+        let inv2 = index.snapshot(&f.view, &f.market, &utc(40), &changed, []);
+        let cold2 = LiquidityInventory::at(&f, &utc(40));
+        let k_new = NativeRouteKey { origin: "venue".into(), listing: listing.clone(), side: Side::Sell, price: q("0.45") };
+        assert!(
+            inv2.lookup(&k_new).expect("new bid").1.authoritative
+                == cold2.route(&k_new).expect("cold new bid").authoritative,
+        );
+
+        // Future-dated parent halt arriving without any listing change MUST register effective_at
+        // boundary and retire the book once query time reaches effective_at = 100.
+        f.apply(
+            5,
+            stamp(50),
+            &Event::LifecycleSignal {
+                origin: "venue".to_owned(),
+                target: parent.clone(),
+                kind: LifecycleKind::Halted,
+                detail: "scheduled_halt".to_owned(),
+                effective_at: Some(utc(100)),
+            },
+        );
+        let changed = f.market.take_changed_slots();
+        let inv_before = index.snapshot(&f.view, &f.market, &utc(99), &changed, []);
+        assert!(inv_before.lookup(&k_new).is_some(), "halt not yet effective at 99");
+        let inv_after = index.snapshot(&f.view, &f.market, &utc(100), &BTreeSet::new(), []);
+        assert!(inv_after.lookup(&k_new).is_none(), "effective_at boundary must retire cached book at 100");
+        assert!(LiquidityInventory::at(&f, &utc(100)).route(&k_new).is_none());
+
+        // Parent agreement update must invalidate NativeMeta records.
+        f.apply(
+            6,
+            stamp(60),
+            &Event::LifecycleSignal {
+                origin: "venue".to_owned(),
+                target: parent.clone(),
+                kind: LifecycleKind::Activated,
+                detail: "resumed".to_owned(),
+                effective_at: None,
+            },
+        );
+        f.apply(
+            7,
+            stamp(70),
+            &Event::AgreementTerms {
+                agreement: parent,
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"tick")),
+                    value: ParamValue::Scalar { value: q("0.01") },
+                }],
+            },
+        );
+        let changed = f.market.take_changed_slots();
+        let inv_resumed = index.snapshot(&f.view, &f.market, &utc(110), &changed, []);
+        let cold_resumed = LiquidityInventory::at(&f, &utc(110));
+        assert!(
+            inv_resumed.lookup(&k_new).expect("resumed").1.records
+                == cold_resumed.route(&k_new).expect("cold resumed").records,
+        );
     }
 }
