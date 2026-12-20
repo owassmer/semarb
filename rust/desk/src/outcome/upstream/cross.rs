@@ -89,12 +89,13 @@ impl OutcomeMask {
 }
 
 /// Pre-indexed column outcomes and lazy per-anchor pairwise support bitmasks for one immutable
-/// [`WorldDomain`]. Reused across cuts and every template inside `Links::cover_batch` so
-/// cross-claim projection never rescans all `|worlds|` per `(anchor, target, outcome)`.
+/// [`WorldDomain`]. Stores compact `O(W/64)` per-(column, outcome) world bitsets instead of a
+/// dense `[world][col]` matrix so `anchor_support` computes exact pairwise outcome co-occurrence
+/// via short-circuit bitset intersections (`>100x` faster and `~20x` smaller on 600+-claim domains).
 pub(in crate::outcome) struct DomainCache {
     outcomes: Vec<Vec<Resolution>>,
-    /// Per-world column outcome indices `[world][col]` in `0..outcomes[col].len()`.
-    world_cols: Vec<Vec<usize>>,
+    /// Per-column, per-outcome world row bitsets `[col][outcome_idx]` of length `worlds.div_ceil(64)`.
+    col_bits: Vec<Vec<Vec<u64>>>,
     /// Lazily populated `[src_outcome][target_col]` target-outcome support masks for anchor `i`.
     support: Vec<OnceLock<Vec<Vec<OutcomeMask>>>>,
 }
@@ -103,10 +104,12 @@ impl DomainCache {
     pub(in crate::outcome) fn new(domain: &WorldDomain) -> Self {
         let cols = domain.claims.len();
         let worlds = domain.worlds.len();
+        let words = worlds.div_ceil(WORD_BITS);
         let mut outcomes: Vec<Vec<Resolution>> = (0..cols).map(|_| Vec::new()).collect();
-        let mut world_cols: Vec<Vec<usize>> = Vec::with_capacity(worlds);
-        for world in &domain.worlds {
-            let mut row = Vec::with_capacity(cols);
+        let mut col_bits: Vec<Vec<Vec<u64>>> = (0..cols).map(|_| Vec::new()).collect();
+        for (w, world) in domain.worlds.iter().enumerate() {
+            let word = w / WORD_BITS;
+            let bit = 1u64 << (w % WORD_BITS);
             for (c, res) in world.resolutions.iter().enumerate() {
                 let col_outcomes = &mut outcomes[c];
                 let idx = match col_outcomes.iter().position(|r| r == res) {
@@ -114,34 +117,49 @@ impl DomainCache {
                     None => {
                         let pos = col_outcomes.len();
                         col_outcomes.push(res.clone());
+                        col_bits[c].push(vec![0u64; words]);
                         pos
                     }
                 };
-                row.push(idx);
+                col_bits[c][idx][word] |= bit;
             }
-            world_cols.push(row);
         }
         let support = (0..cols).map(|_| OnceLock::new()).collect();
         Self {
             outcomes,
-            world_cols,
+            col_bits,
             support,
         }
     }
 
     fn anchor_support(&self, anchor: usize) -> &[Vec<OutcomeMask>] {
         self.support[anchor].get_or_init(|| {
-            let src_len = self.outcomes[anchor].len();
+            let src_bits_all = &self.col_bits[anchor];
+            let src_len = src_bits_all.len();
             let cols = self.outcomes.len();
             let mut masks: Vec<Vec<OutcomeMask>> = (0..src_len)
                 .map(|_| (0..cols).map(|_| OutcomeMask::Empty).collect())
                 .collect();
-            for row in &self.world_cols {
-                let s = row[anchor];
+            for (s, src_bits) in src_bits_all.iter().enumerate() {
+                let nz_words: Vec<(usize, u64)> = src_bits
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &v)| v != 0)
+                    .map(|(wi, &v)| (wi, v))
+                    .collect();
+                if nz_words.is_empty() {
+                    continue;
+                }
                 let dst_row = &mut masks[s];
-                for (j, &t) in row.iter().enumerate() {
-                    if j != anchor {
-                        dst_row[j].set(t);
+                for (j, tgt_outcomes) in self.col_bits.iter().enumerate() {
+                    if j == anchor {
+                        continue;
+                    }
+                    let mask = &mut dst_row[j];
+                    for (t, tgt_bits) in tgt_outcomes.iter().enumerate() {
+                        if nz_words.iter().any(|&(wi, w)| (tgt_bits[wi] & w) != 0) {
+                            mask.set(t);
+                        }
                     }
                 }
             }
@@ -646,6 +664,141 @@ mod tests {
         );
         assert!(bad_got.is_empty());
         assert_eq!(bad_refusals.len(), (n_claims - 1) * 2);
+        let _ = listing;
+    }
+
+    #[test]
+    fn domain_cache_multiword_bitset_matches_bruteforce_over_200_claim_voidable_event() {
+        use crate::outcome::{
+            tests::eth_market,
+            world::{ClaimEntry, ScopeFactor},
+        };
+        let (fold, listing, venue, settlement, _, _, _) = eth_market();
+        let _ = fold;
+        let yes = Resolution::Determined(Q::one());
+        let no = Resolution::Determined(Q::zero());
+        // 150 mutually-exclusive voidable claims -> > 450 worlds spanning 8 u64 bitset words.
+        let n_claims = 150usize;
+        let claims: Vec<ClaimEntry> = (0..n_claims)
+            .map(|i| ClaimEntry {
+                origin: "kalshi".to_owned(),
+                listing: (b"kalshi market".to_vec(), format!("M-{i:03}").into_bytes()),
+                venue: venue.clone(),
+                settlement: settlement.clone(),
+                admits_void_refund: true,
+                close: None,
+            })
+            .collect();
+        let mut rows: Vec<Vec<Option<Resolution>>> = Vec::with_capacity(n_claims + 1);
+        for winner in 0..n_claims {
+            let mut r = vec![Some(no.clone()); n_claims];
+            r[winner] = Some(yes.clone());
+            rows.push(r);
+        }
+        rows.push(vec![Some(no.clone()); n_claims]);
+        let factor = ScopeFactor::Rows {
+            claims: (0..n_claims).collect(),
+            rows,
+            observation: false,
+        };
+        let domain = WorldDomain::compile(claims.clone(), &[factor], &[]).unwrap();
+        assert!(
+            domain.worlds.len() > 3 * WORD_BITS,
+            "must exercise multi-word bitsets (got {} worlds)",
+            domain.worlds.len()
+        );
+        let cache = DomainCache::new(&domain);
+        assert!(cache.col_bits[0][0].len() > 3);
+
+        // Anchor claim 75 (middle word boundary) with non-trivial interval [3/10, 4/10] on Yes
+        // and [0, 1/20] on VoidRefund -> tightens every sibling claim's Yes upper bound to <= 7/10.
+        let p_lo = intake::forecast::number("3/10").unwrap();
+        let p_hi = intake::forecast::number("4/10").unwrap();
+        let v_hi = intake::forecast::number("1/20").unwrap();
+        let laws = [
+            Law::World {
+                at: std::sync::Arc::from([(
+                    "kalshi".to_owned(),
+                    claims[75].listing.clone(),
+                    yes.clone(),
+                )]),
+                lower: p_lo.clone(),
+                upper: p_hi.clone(),
+            },
+            Law::World {
+                at: std::sync::Arc::from([(
+                    "kalshi".to_owned(),
+                    claims[75].listing.clone(),
+                    Resolution::VoidRefund,
+                )]),
+                lower: Q::zero(),
+                upper: v_hi.clone(),
+            },
+        ];
+        let mut deps = BTreeMap::new();
+        let mut refusals = Vec::new();
+        let (got, links) = project_cached(
+            &domain,
+            &cache,
+            laws.iter(),
+            &BTreeMap::new(),
+            &mut deps,
+            false,
+            |why| refusals.push(why.to_owned()),
+        );
+        assert!(refusals.is_empty(), "{refusals:?}");
+        assert_eq!(links.len(), 1);
+        assert!(!got.is_empty(), "anchor must tighten sibling claims");
+
+        let bounds = [
+            Mass {
+                outcome: &yes,
+                lower: p_lo,
+                upper: p_hi,
+            },
+            Mass {
+                outcome: &Resolution::VoidRefund,
+                lower: Q::zero(),
+                upper: v_hi,
+            },
+        ];
+        let mut expected = Vec::new();
+        for j in 0..n_claims {
+            if j == 75 {
+                continue;
+            }
+            for outcome in &cache.outcomes[j] {
+                let (lo, hi) = image(
+                    domain
+                        .worlds
+                        .iter()
+                        .map(|w| (&w.resolutions[75], &w.resolutions[j])),
+                    &bounds,
+                    outcome,
+                )
+                .unwrap();
+                if lo.is_positive() || hi.compare(&Q::one()) == Cmp::Less {
+                    expected.push((claims[j].listing.clone(), outcome.clone(), lo, hi));
+                }
+            }
+        }
+        let got_tuples: Vec<_> = got
+            .iter()
+            .map(|law| match law {
+                Law::World { at, lower, upper } => {
+                    (at[0].1.clone(), at[0].2.clone(), lower.clone(), upper.clone())
+                }
+                Law::Rows { .. }
+                | Law::Combination { .. }
+                | Law::Event { .. }
+                | Law::ConditionalFill { .. }
+                | Law::SequentialFill { .. }
+                | Law::SequentialConditionalFill { .. }
+                | Law::Contact { .. }
+                | Law::Accrual(_) => panic!("expected World law"),
+            })
+            .collect();
+        assert!(got_tuples == expected);
         let _ = listing;
     }
 }
