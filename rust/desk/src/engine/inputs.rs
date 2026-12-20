@@ -12,7 +12,7 @@ use exact::name::{Agreement, Scoped as Name};
 use exact::num::Q;
 use exact::schema::Side;
 use view::market::MarketClocks;
-use view::{scoped_key, GuardSource, Key, QuoteGuard, Stamp};
+use view::{scoped_key, Act, GuardSource, Key, OrderRequest, QuoteGuard, Stamp};
 
 use crate::outcome::menu::{BookIndex, DispatchOrder, MenuDelta};
 use crate::outcome::observation::{ConditionalLaw, Fixings};
@@ -611,6 +611,94 @@ impl InputTimes {
             first = first.min(observed);
         }
         Ok(first)
+    }
+
+    pub(super) fn aged_flags<'a>(
+        requests: impl Iterator<Item = &'a OrderRequest> + Clone,
+    ) -> BTreeMap<String, bool> {
+        let mut counts = BTreeMap::<(u64, u64), usize>::new();
+        let mut parents = BTreeSet::<String>::new();
+        for req in requests.clone() {
+            if let Some(d) = &req.decision {
+                *counts.entry((d.cut, d.alternative)).or_default() += 1;
+            }
+            if let Some(p) = &req.contingent {
+                parents.insert(p.client_order_id.clone());
+            }
+        }
+        let mut aged = BTreeMap::<String, bool>::new();
+        for req in requests {
+            let is_aged = match &req.act {
+                Act::RfqQuote { .. } => true,
+                Act::Cancel { .. } => false,
+                Act::Enter { .. } => {
+                    if req.contingent.is_some() {
+                        true
+                    } else if parents.contains(&req.client_order_id) {
+                        false
+                    } else {
+                        req.decision.as_ref().is_some_and(|d| {
+                            counts
+                                .get(&(d.cut, d.alternative))
+                                .copied()
+                                .is_some_and(|n| n > 1)
+                        })
+                    }
+                }
+            };
+            aged.insert(req.client_order_id.clone(), is_aged);
+        }
+        aged
+    }
+
+    pub(super) fn observed_with_age(
+        &self,
+        req: &OrderRequest,
+        at: u64,
+        aged: bool,
+    ) -> Result<u64, String> {
+        let mut own_unaged = None;
+        let first = match &req.act {
+            Act::Enter { listing, .. } => {
+                let book_ns = self.book(&req.origin, listing)?;
+                if book_ns > at {
+                    return Err("order cites a future book".into());
+                }
+                if aged {
+                    book_ns
+                } else {
+                    own_unaged = Some((req.origin.as_str(), listing));
+                    at
+                }
+            }
+            Act::RfqQuote { observed, .. } => observed.monotonic_ns,
+            Act::Cancel { .. } => at,
+        };
+        let mut oldest = first;
+        if oldest > at {
+            return Err("order cites a future book".into());
+        }
+        for guard in &req.guards {
+            let observed = match &guard.source {
+                GuardSource::Book { origin, listing } => self.book(origin, listing)?,
+                GuardSource::Stream { party, quantity } => self
+                    .clocks
+                    .stream(&(scoped_key(party.id()), scoped_key(quantity.id())))
+                    .ok_or("guard lacks a unique publisher observation")?,
+            };
+            if observed > at {
+                return Err("guard cites future evidence".into());
+            }
+            let is_own_unaged = matches!(
+                (&guard.source, own_unaged),
+                (GuardSource::Book { origin, listing }, Some((req_origin, req_listing)))
+                    if origin == req_origin && listing == req_listing
+            );
+            if !is_own_unaged {
+                oldest = oldest.min(observed);
+            }
+        }
+        Ok(oldest)
     }
 
     #[allow(clippy::too_many_arguments)]

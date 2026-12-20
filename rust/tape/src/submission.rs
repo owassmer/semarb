@@ -149,8 +149,27 @@ impl Submissions {
     pub fn try_begin(&self) -> io::Result<Option<Incoming>> {
         match self.listener.accept() {
             Ok((stream, _)) => {
-                stream.set_nonblocking(true)?;
-                stream.set_write_timeout(Some(IO_TIMEOUT))?;
+                for res in [
+                    stream.set_nonblocking(true),
+                    stream.set_write_timeout(Some(IO_TIMEOUT)),
+                ] {
+                    match res {
+                        Ok(()) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::InvalidInput
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::BrokenPipe
+                            ) =>
+                        {
+                            // macOS XNU returns EINVAL/ECONNRESET/EPIPE when a peer drops a
+                            // UnixStream before `accept()` completes; discard the dead connection.
+                            return Ok(None);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
                 Ok(Some(Incoming {
                     stream,
                     expires: Instant::now() + IO_TIMEOUT,

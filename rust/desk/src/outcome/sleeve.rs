@@ -453,14 +453,62 @@ impl SleeveLedger {
     }
 
     /// Direct in-process sleeve attribution update from a raw tape [`tape::record::Record`].
+    ///
+    /// Supports both single-process ONE-`View` `Record::EconomicDecision` records carrying direct
+    /// `order_attribution` (with no legacy `issuance`/`GrantActivation` staging dance) and legacy
+    /// staged/activated decision records identically across live execution and deterministic replay.
     pub fn observe_record(
         &mut self,
         record: &tape::record::Record,
         seq: u64,
         run: Option<(u64, u64)>,
     ) -> Result<(), String> {
+        if let tape::record::Record::EconomicDecision {
+            schema: tape::record::ECONOMIC_INLINE_SCHEMA,
+            payload,
+            ..
+        } = record
+        {
+            #[derive(serde::Deserialize)]
+            struct DirectDecision {
+                #[serde(default)]
+                issuance: Option<serde_json::Value>,
+                #[serde(default)]
+                order_attribution: Vec<AttributedOrder>,
+                #[serde(default)]
+                scope_origins: BTreeSet<String>,
+            }
+            if let Ok(direct) = serde_json::from_slice::<DirectDecision>(payload) {
+                if direct.issuance.is_none() && !direct.scope_origins.is_empty() {
+                    self.apply_direct_attribution(&direct.scope_origins, direct.order_attribution);
+                    return Ok(());
+                }
+            }
+        }
         let receipt = Receipt::of(record);
         self.observe_receipt(&receipt, seq, run)
+    }
+
+    /// Install direct ONE-`View` order attribution for `scope_origins` into `self.policy`.
+    pub fn apply_direct_attribution(
+        &mut self,
+        scope_origins: &BTreeSet<String>,
+        orders: Vec<AttributedOrder>,
+    ) {
+        if scope_origins.is_empty() {
+            self.policy.clear();
+        } else {
+            self.policy.retain(|_, legs| {
+                legs.iter()
+                    .all(|order| !scope_origins.contains(order.leg.origin.as_str()))
+            });
+        }
+        for order in orders {
+            self.policy
+                .entry(order.leg.client_order_id.clone())
+                .or_default()
+                .push(order);
+        }
     }
 
     /// Only the custody activation transfers the surviving rights. Staging,

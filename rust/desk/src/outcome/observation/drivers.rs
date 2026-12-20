@@ -344,55 +344,11 @@ impl Anchors {
         out
     }
 
+    #[cfg(test)]
     pub(super) fn index(&self, public: &mut Public) {
         for (origin, key) in self.0.keys() {
             public.index_book(origin, key);
         }
-    }
-
-    pub(super) fn book(
-        &mut self,
-        origin: &str,
-        listing: &Agreement,
-        top: tape::shm::changes::Top,
-        made: tape::shm::changes::Made,
-    ) -> Book {
-        let key = (origin.to_owned(), scoped_key(listing.id()));
-        let mid = match (top.held, top.bid, top.ask) {
-            (true, Some(bid), Some(ask))
-                if bid.quantity > 0 && ask.quantity > 0 && bid.price > 0 =>
-            {
-                let price = |level: tape::shm::changes::Level| {
-                    // classified(wire_fact): cell prices are decimal integers scaled by 10^price_scale
-                    let ten = 10.0_f64;
-                    super::fi(level.price) / ten.powi(i32::from(level.price_scale))
-                };
-                let (b, a) = (price(bid), price(ask));
-                // classified(wire_fact): arithmetic midpoint coefficient
-                let half = 0.5_f64;
-                (b <= a).then_some(Midpoint {
-                    value: (b + a) * half,
-                    cut: made.receipt,
-                    wall_ns: made.wall_ns,
-                    monotonic_ns: made.monotonic_ns,
-                    at_ms: None,
-                })
-            }
-            _ => None,
-        };
-        match mid {
-            Some(m) => {
-                if let Some(current) = self.0.get_mut(&key) {
-                    *current = m;
-                } else {
-                    self.0.insert(key.clone(), m);
-                }
-            }
-            None => {
-                self.0.remove(&key);
-            }
-        }
-        key
     }
 }
 
@@ -846,6 +802,7 @@ impl Public {
         self.vintages = Default::default();
     }
 
+    #[cfg(test)]
     pub(super) fn retire(
         &mut self,
         anchors: &mut Anchors,
@@ -1035,25 +992,6 @@ impl Public {
                 })
             },
             events,
-            cut,
-            stamp,
-            paths,
-            units,
-        )
-    }
-
-    pub(super) fn publication(
-        &mut self,
-        anchors: &Anchors,
-        event: &Event,
-        cut: u64,
-        stamp: view::Stamp,
-        paths: &BTreeMap<Series, Path>,
-        units: &BTreeMap<Series, UnitSpec>,
-    ) -> Result<(), String> {
-        self.record_at(
-            |book| anchors.0.get(book).copied(),
-            std::slice::from_ref(event),
             cut,
             stamp,
             paths,

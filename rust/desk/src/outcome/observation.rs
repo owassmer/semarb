@@ -63,7 +63,6 @@ mod drivers;
 mod graph;
 pub(super) mod revisions;
 mod maintenance;
-mod overlay;
 mod plans;
 mod pricing;
 mod regions;
@@ -1489,6 +1488,12 @@ impl Head {
             incompatible: std::collections::BTreeSet::new(),
             risk: q_f64(risk) / 2.0,
         }
+    }
+
+    /// Drop in-flight anchor windows and basis across a run boundary or restart.
+    pub fn interrupt_market(&mut self) {
+        self.anchors = drivers::Anchors::new(None);
+        self.public.reset_basis();
     }
 
     /// Whether the listing `key` names is indexed for observation.

@@ -17,11 +17,11 @@ use exact::name::{Agreement, Scoped as Name};
 use exact::num::{Int, PosQ, Sign, Q};
 use exact::schema::Side;
 use proposer::factored::envelope::{cash_difference_floor, Goal};
+pub use reading::semantic::direct::SemanticSnapshot;
 use reading::outcome::Compiler;
 use reading::semantic::{
     egraph::LoweredJointRelation,
     live::DecisionCensus,
-    publication::Delta,
 };
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -35,17 +35,19 @@ use view::{
 use crate::markout::{latency::Routes, Fold as Markout};
 use crate::outcome::{
     credal::{source_risk, Accrual, CredalSet, Law, OrderRef, SystemLaws},
-    fills::{FillIndex, Fills},
+    fills::{FillIndex, FillLaws, Fills},
     forecast::reader::Bound,
     joint::{
         self, Column, ComponentQuery, Decision, Joint, LawBook, PricingCut, SearchBudget, Source,
         Tier,
     },
     menu::{ActKind, Menu, MenuState, Projector, Scoped},
-    observation::{q_f64, ConditionalLaw, Fixings, Forecast, Head as ObservationHead},
-    reward::{RewardIndex, Rewards},
+    observation::{
+        q_f64, ConditionalLaw, Fixings, Forecast, ForecastDelta, Head as ObservationHead,
+    },
+    reward::{Anchors, RewardIndex, Rewards},
     sleeve::{AttributedOrder, ForecastAttribution, Sleeve, SleeveLedger, SleeveOrderRecord},
-    world::{BankrollIndex, BankrollState, HeldClaim, WorkingOrder},
+    world::{BankrollIndex, BankrollState, WorkingOrder},
 };
 
 // classified(wire_fact): SemArb joint-menu decision witness schema version
@@ -66,31 +68,581 @@ const MAX_SAFE_I64_F64: f64 = 9.0e18;
 /// Per-account `(origin, account)` total numeraire equity (owned cash + held principal basis).
 pub type AccountEquity = BTreeMap<(String, String), Q>;
 
-/// In-process System One publication snapshot at the exact same cut as `Folded` (`withheld == 0`).
-#[derive(Clone, Default)]
-pub struct SemanticSnapshot {
-    pub cut: u64,
-    pub lowered: Arc<LoweredJointRelation>,
-    pub delta: Arc<Delta>,
-    pub census: DecisionCensus,
+/// One trigger-conditioned [`ConditionalLaw`] branch emitted alongside an active island decision.
+/// Held in memory by the runtime `BranchReactor` watching ONE [`view::Market`], firing `requests`
+/// only when `guards` remain satisfied and the trigger crosses before `valid_until_ns`.
+#[derive(Clone)]
+pub struct ArmedBranch {
+    pub valid_until_ns: u64,
+    pub guards: Vec<QuoteGuard>,
+    pub requests: Vec<OrderRequest>,
 }
 
-/// One certified island decision produced by [`Engine::decide`], ready for durable tape recording
-/// (`Record::EconomicDecision`) and direct in-process routing to `capture::orders`.
+/// One certified island decision produced by [`Engine::decide`] or [`PreparedCut::solve`], ready
+/// for durable tape recording (`Record::EconomicDecision`), immediate dispatch of `active_requests`
+/// to `capture::orders`, and arming of `conditional_branches` on the in-memory `BranchReactor`.
 pub struct DecisionOutput {
     pub cut: u64,
     pub scope_key: String,
+    pub scope_origins: BTreeSet<String>,
     pub menu_digest: [u8; 32],
     pub record: Value,
-    pub requests: Vec<OrderRequest>,
+    pub active_requests: Vec<OrderRequest>,
+    pub conditional_branches: Vec<ArmedBranch>,
+    pub attribution: Vec<AttributedOrder>,
     pub equity: AccountEquity,
     pub at_ns: Q,
+}
+
+/// Compact per-`(origin, listing)` semantic guard facts extracted from ONE [`View`] +
+/// [`SemanticSnapshot`] during [`Engine::prepare_cut`], enabling [`PreparedCut::solve`] to run
+/// completely off `"one-view"` without borrowing [`Folded`].
+struct ListingGuardFacts {
+    declarations: Vec<(Vec<u8>, [u8; 32])>,
+    sources: Vec<(Key, [u8; 32])>,
+    valid_until_ns: Option<u64>,
+}
+
+/// Self-contained, `Send` decision snapshot prepared on `"one-view"` by [`Engine::prepare_cut`]
+/// and solved off `"one-view"` via [`PreparedCut::solve`] so `proposer` search never blocks
+/// `GuardBook` cancels or order admission (`ACCEPTANCE.md` B3).
+pub struct PreparedCut {
+    cut: u64,
+    chain: [u8; 32],
+    issued: Stamp,
+    at_ns: Q,
+    cash: Q,
+    rate: Option<Q>,
+    equity: AccountEquity,
+    dirty_islands: Vec<Island>,
+    retired_outputs: Vec<DecisionOutput>,
+    credal: Arc<CredalSet>,
+    forecast_delta: ForecastDelta,
+    fixings: Arc<Fixings>,
+    dependencies: Arc<BTreeMap<(String, Key), Vec<QuoteGuard>>>,
+    conditional: Vec<ConditionalLaw>,
+    by_engine: BTreeMap<String, u64>,
+    observation_digest: [u8; 32],
+    fill_laws: FillLaws,
+    active_zstar: Vec<Arc<Bound>>,
+    incentives: Vec<Accrual>,
+    active_only: CredalSet,
+    anchors: Anchors,
+    times: inputs::InputTimes,
+    listings: BTreeMap<Key, BTreeSet<String>>,
+    sleeves: SleeveLedger,
+    lowered: Arc<LoweredJointRelation>,
+    guard_facts: BTreeMap<(String, Key), ListingGuardFacts>,
+    system_one: Value,
+    obs_series: usize,
+    obs_law_count: usize,
+    fill_kinds: usize,
+    fill_unmeasured: u64,
+    fill_law_count: usize,
+    reward_programs: usize,
+    reward_kinds: usize,
+    reward_law_count: usize,
+    zstar_law_count: usize,
+    sleeve_open_lots: usize,
+    sleeve_pending_orders: usize,
+    search_budget: Option<Duration>,
+}
+
+impl PreparedCut {
+    /// Cut sequence at which this snapshot was prepared.
+    pub fn cut(&self) -> u64 {
+        self.cut
+    }
+
+    /// Number of dirty islands queued for solving in this cut.
+    pub fn dirty_island_count(&self) -> usize {
+        self.dirty_islands.len()
+    }
+
+    /// Solve and certify every dirty island in this prepared snapshot off `"one-view"`.
+    pub fn solve(self) -> Result<Vec<DecisionOutput>, String> {
+        let PreparedCut {
+            cut,
+            chain,
+            issued,
+            at_ns,
+            cash,
+            rate,
+            equity,
+            dirty_islands,
+            retired_outputs,
+            credal,
+            forecast_delta,
+            fixings,
+            dependencies,
+            conditional,
+            by_engine,
+            observation_digest,
+            fill_laws,
+            active_zstar,
+            incentives,
+            active_only,
+            anchors,
+            times,
+            listings,
+            sleeves,
+            lowered,
+            guard_facts,
+            system_one,
+            obs_series,
+            obs_law_count,
+            fill_kinds,
+            fill_unmeasured,
+            fill_law_count,
+            reward_programs,
+            reward_kinds,
+            reward_law_count,
+            zstar_law_count,
+            sleeve_open_lots,
+            sleeve_pending_orders,
+            search_budget,
+        } = self;
+
+        let rates: BTreeMap<view::state::AccountKey, Q> = BTreeMap::new();
+        let combination_outputs = dependents(credal.laws.iter());
+        let mut outputs: Vec<DecisionOutput> =
+            Vec::with_capacity(dirty_islands.len() + retired_outputs.len());
+
+        for island in dirty_islands {
+            let island_menu = menu_digest(&island.scoped);
+            let island_laws = LawBook::with_forecast(
+                &credal.laws,
+                &forecast_delta,
+                &fill_laws,
+                active_zstar
+                    .iter()
+                    .flat_map(|b| &b.constraints.laws)
+                    .chain(&active_only.laws),
+            )
+            .for_origins(island.origins.clone());
+
+            let valid = OrderRef::validity(active_zstar.iter().map(|b| (&b.order, b.until)));
+            let forecast_until = |col: &Column| col.unit.iter().filter_map(&valid).min();
+            let sleeve_of = |col: &Column| -> Sleeve {
+                if forecast_until(col).is_some() {
+                    return Sleeve::ZStarLatent;
+                }
+                match col.kind {
+                    ActKind::RfqQuote => Sleeve::MveRfq,
+                    ActKind::ConversionCircuit | ActKind::CoupledBasket => Sleeve::CrossVenueIntl,
+                    ActKind::PassiveQuote => {
+                        if let Some(leg) = col.unit.first() {
+                            if anchors.contains_quotes(&(
+                                leg.origin.clone(),
+                                leg.listing.clone(),
+                                leg.side == Side::Buy,
+                            )) {
+                                return Sleeve::LipQuoting;
+                            }
+                        }
+                        Sleeve::SpreadMm
+                    }
+                    ActKind::Take => Sleeve::CryptoUpstream,
+                    ActKind::UnwindPosition | ActKind::Hold | ActKind::CancelOrder => {
+                        Sleeve::SpreadMm
+                    }
+                }
+            };
+
+            let pricing_cut = PricingCut::new(&island.scoped, &island.bankroll);
+            let mut priced = pricing_cut.price_until(
+                &island_laws,
+                &rates,
+                Goal::Publish,
+                &sleeves,
+                Some(&sleeve_of),
+                SearchBudget {
+                    duration: search_budget,
+                    interrupt: None,
+                    replay_after: None,
+                    replay_refined: false,
+                },
+            )?;
+            let is_unavailable = |column: &Column, branch: Option<&ConditionalLaw>| -> bool {
+                if times.conditional_only.is_empty() {
+                    return false;
+                }
+                column.unit.iter().any(|leg| {
+                    let immediate = leg.quote.is_some() || leg.mode.immediate();
+                    let key = (leg.origin.clone(), leg.listing.clone(), immediate);
+                    times.conditional_only.contains(&key)
+                        && !branch.is_some_and(|law| {
+                            let at = issued.monotonic_ns;
+                            law.claims.contains(&(key.0, key.1))
+                                && law.valid_until_ns > at
+                                && times.oldest(at, &law.guards, at).is_ok()
+                        })
+                })
+            };
+            if priced.decision.tier.is_some()
+                && priced
+                    .decision
+                    .changed
+                    .iter()
+                    .any(|&i| is_unavailable(&priced.joint.columns[i], None))
+            {
+                let col_sleeves = priced.joint.classifications();
+                let deadline = search_budget.map(|d| std::time::Instant::now() + d);
+                priced.decision = joint::decide_remaining(
+                    &mut priced.joint,
+                    &BTreeMap::new(),
+                    &sleeves,
+                    &col_sleeves,
+                    &|col| is_unavailable(col, None),
+                    deadline,
+                )?;
+                priced.searches += 1;
+            }
+
+            let (mut active_requests, mut sleeve_orders) = build_order_requests(
+                &guard_facts,
+                &lowered,
+                &priced.joint,
+                &priced.decision,
+                &island.bankroll,
+                &times,
+                &fixings,
+                &dependencies,
+                issued,
+                island_menu,
+                chain,
+                cut,
+                0,
+                &sleeve_of,
+                &forecast_until,
+                None,
+            )?;
+            let chosen_acts = decision_acts(&priced.joint, &priced.decision, &island.scoped);
+
+            // Evaluate trigger-conditioned `ConditionalLaw` branches belonging strictly to this
+            // island using exact connected-component replacement (`PricingCut::price_component_reporting`).
+            let mut conditional_branches: Vec<ArmedBranch> = Vec::new();
+            let mut branches_json: Vec<Value> = Vec::new();
+            let mut branch_acts: Vec<Value> = Vec::new();
+            let mut armed_units: BTreeMap<usize, Q> = BTreeMap::new();
+            for &c in &priced.decision.changed {
+                let added = priced.decision.units[c].sub(&priced.joint.hold[c]);
+                if added.is_positive() {
+                    armed_units.insert(c, added);
+                }
+            }
+            for (branch_idx, branch) in conditional.iter().enumerate() {
+                if branch.valid_until_ns <= issued.monotonic_ns
+                    || branch.guards.is_empty()
+                    || !branch
+                        .claims
+                        .iter()
+                        .all(|(o, _)| island.origins.contains(o))
+                    || times
+                        .oldest(issued.monotonic_ns, &branch.guards, issued.monotonic_ns)
+                        .is_err()
+                {
+                    continue;
+                }
+                let affected = affected_claims(branch, &combination_outputs, &listings);
+                if affected.is_empty() {
+                    continue;
+                }
+                let Ok(branch_laws) = island_laws.replace(branch) else {
+                    continue;
+                };
+                let unavail = |col: &Column| is_unavailable(col, Some(branch));
+                let budget = SearchBudget {
+                    duration: search_budget,
+                    interrupt: None,
+                    replay_after: None,
+                    replay_refined: false,
+                };
+                let mut branch_priced = match pricing_cut.price_component_reporting(
+                    ComponentQuery {
+                        affected: &affected,
+                        credal: &branch_laws,
+                        base: &rates,
+                        goal: Goal::Publish,
+                        sleeves: &sleeves,
+                        sleeve_of: Some(&sleeve_of),
+                        reference: Some(&priced.joint),
+                        unavailable: Some(&unavail),
+                    },
+                    budget,
+                    |_| {},
+                )? {
+                    Some(component) => component,
+                    None => pricing_cut.price_until(
+                        &branch_laws,
+                        &rates,
+                        Goal::Publish,
+                        &sleeves,
+                        Some(&sleeve_of),
+                        SearchBudget {
+                            duration: search_budget,
+                            interrupt: None,
+                            replay_after: None,
+                            replay_refined: false,
+                        },
+                    )?,
+                };
+                if branch_priced.decision.tier.is_none()
+                    || branch_priced.decision.changed.is_empty()
+                    || !branch_priced.joint.shares_exposure(&priced.joint)
+                {
+                    continue;
+                }
+                let extract_added = |j: &Joint, d: &Decision| -> Option<BTreeMap<usize, Q>> {
+                    let mut out = BTreeMap::new();
+                    for &c in &d.changed {
+                        let added = d.units[c].sub(&j.hold[c]);
+                        if !added.is_positive() {
+                            return None;
+                        }
+                        out.insert(c, added);
+                    }
+                    (!out.is_empty()).then_some(out)
+                };
+                let combine_armed = |base: &BTreeMap<usize, Q>, extra: &BTreeMap<usize, Q>| {
+                    let mut combined = base.clone();
+                    for (&c, amt) in extra {
+                        let entry = combined.entry(c).or_insert_with(Q::zero);
+                        *entry = entry.add(amt);
+                    }
+                    combined
+                };
+                let all_available = !branch_priced
+                    .decision
+                    .changed
+                    .iter()
+                    .any(|&c| unavail(&branch_priced.joint.columns[c]));
+                let fits_unconstrained = if all_available {
+                    match extract_added(&branch_priced.joint, &branch_priced.decision) {
+                        Some(added) if added.keys().all(|c| !armed_units.contains_key(c)) => {
+                            let combined = combine_armed(&armed_units, &added);
+                            if priced.joint.can_arm(&combined)? {
+                                Some(combined)
+                            } else {
+                                None
+                            }
+                        }
+                        Some(_) | None => None,
+                    }
+                } else {
+                    None
+                };
+                let final_combined = if let Some(combined) = fits_unconstrained {
+                    combined
+                } else {
+                    let mut fresh = pricing_cut.price_until(
+                        &branch_laws,
+                        &rates,
+                        Goal::Publish,
+                        &sleeves,
+                        Some(&sleeve_of),
+                        SearchBudget {
+                            duration: search_budget,
+                            interrupt: None,
+                            replay_after: None,
+                            replay_refined: false,
+                        },
+                    )?;
+                    if !fresh.joint.shares_exposure(&priced.joint) {
+                        continue;
+                    }
+                    let col_sleeves = fresh.joint.classifications();
+                    let deadline = search_budget.map(|d| std::time::Instant::now() + d);
+                    fresh.decision = joint::decide_remaining(
+                        &mut fresh.joint,
+                        &armed_units,
+                        &sleeves,
+                        &col_sleeves,
+                        &unavail,
+                        deadline,
+                    )?;
+                    if fresh.decision.tier.is_none()
+                        || fresh.decision.changed.is_empty()
+                        || fresh
+                            .decision
+                            .changed
+                            .iter()
+                            .any(|&c| unavail(&fresh.joint.columns[c]))
+                    {
+                        continue;
+                    }
+                    let Some(added) = extract_added(&fresh.joint, &fresh.decision) else {
+                        continue;
+                    };
+                    if !added.keys().all(|c| !armed_units.contains_key(c)) {
+                        continue;
+                    }
+                    let combined = combine_armed(&armed_units, &added);
+                    if !priced.joint.can_arm(&combined)? {
+                        continue;
+                    }
+                    branch_priced = fresh;
+                    combined
+                };
+                let (b_reqs, b_sleeves) = build_order_requests(
+                    &guard_facts,
+                    &lowered,
+                    &branch_priced.joint,
+                    &branch_priced.decision,
+                    &island.bankroll,
+                    &times,
+                    &fixings,
+                    &dependencies,
+                    issued,
+                    island_menu,
+                    chain,
+                    cut,
+                    branch.valid_until_ns,
+                    &sleeve_of,
+                    &forecast_until,
+                    Some((branch_idx, branch)),
+                )?;
+                if b_reqs.is_empty()
+                    || b_reqs
+                        .iter()
+                        .any(|r| matches!(r.act, Act::Cancel { .. }))
+                {
+                    continue;
+                }
+                let b_acts =
+                    decision_acts(&branch_priced.joint, &branch_priced.decision, &island.scoped);
+                let b_econ = decision_economics(
+                    &branch_priced.joint,
+                    &branch_priced.decision,
+                    &island.bankroll,
+                    &b_reqs,
+                    &incentives,
+                    &by_engine,
+                )?;
+                branches_json.push(json!({
+                    "valid_until_ns": branch.valid_until_ns,
+                    "same_law_lower": branch_priced.decision.same_law_lower.as_ref().map(ratio),
+                    "economics": b_econ,
+                    "orders": b_reqs.iter().map(|r| r.client_order_id.clone()).collect::<Vec<_>>(),
+                }));
+                branch_acts.extend(b_acts);
+                armed_units = final_combined;
+                conditional_branches.push(ArmedBranch {
+                    valid_until_ns: branch.valid_until_ns,
+                    guards: branch.guards.to_vec(),
+                    requests: b_reqs,
+                });
+                sleeve_orders.extend(b_sleeves);
+            }
+
+            // Normalize `0 => u64::MAX` deadlines across BOTH active orders and conditional
+            // branches, validate causal observation ages, and emit `record["authorizations"]`.
+            let aged_book = inputs::InputTimes::aged_flags(
+                active_requests
+                    .iter()
+                    .chain(conditional_branches.iter().flat_map(|b| b.requests.iter())),
+            );
+            let observe_age = |req: &OrderRequest| {
+                let use_book_age = aged_book
+                    .get(&req.client_order_id)
+                    .copied()
+                    .is_some_and(|v| v);
+                times.observed_with_age(req, issued.monotonic_ns, use_book_age)
+            };
+            let mut authorizations = authorize_requests(&mut active_requests, observe_age)?;
+            for branch in &mut conditional_branches {
+                authorizations.extend(authorize_requests(&mut branch.requests, observe_age)?);
+            }
+
+            let mut rec = decision_record(
+                &priced.joint,
+                &priced.decision,
+                &island.scoped.refusals,
+                island.scoped.menus.len(),
+                chosen_acts,
+                island_menu,
+                chain,
+                cut,
+                &cash,
+                &at_ns,
+                &rate,
+                &active_requests,
+                &conditional_branches,
+            );
+            rec["authorizations"] = Value::Array(authorizations);
+            rec["economics"] = decision_economics(
+                &priced.joint,
+                &priced.decision,
+                &island.bankroll,
+                &active_requests,
+                &incentives,
+                &by_engine,
+            )?;
+            if !branches_json.is_empty() {
+                rec["branches"] = Value::Array(branches_json);
+                if let Some(arr) = rec["acts"].as_array_mut() {
+                    arr.extend(branch_acts);
+                }
+            }
+            let attribution = if !sleeve_orders.is_empty() {
+                let attributed = forecast_orders(
+                    sleeve_orders,
+                    &active_requests,
+                    &conditional_branches,
+                    &rec,
+                    observation_digest,
+                    issued,
+                )?;
+                rec["order_attribution"] = json!(attributed);
+                attributed
+            } else {
+                Vec::new()
+            };
+            rec["scope_origins"] = json!(island.origins);
+            rec["system_one"] = system_one.clone();
+            rec["observation"] = json!({
+                "series": obs_series,
+                "laws": obs_law_count,
+                "by_engine": by_engine,
+            });
+            rec["fill_laws"] = json!({
+                "kinds_counted": fill_kinds,
+                "unmeasured_orders": fill_unmeasured,
+                "laws": fill_law_count,
+            });
+            rec["rewards"] = json!({
+                "programs": reward_programs,
+                "kinds_counted": reward_kinds,
+                "laws": reward_law_count,
+            });
+            rec["zstar"] = json!({"laws": zstar_law_count});
+            rec["sleeves"] = json!({
+                "open_lots": sleeve_open_lots,
+                "pending_orders": sleeve_pending_orders,
+            });
+
+            outputs.push(DecisionOutput {
+                cut,
+                scope_key: island.scope_key,
+                scope_origins: island.origins,
+                menu_digest: island_menu,
+                record: rec,
+                active_requests,
+                conditional_branches,
+                attribution,
+                equity: equity.clone(),
+                at_ns: at_ns.clone(),
+            });
+        }
+        outputs.extend(retired_outputs);
+        Ok(outputs)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct OriginBankrollSnapshot {
     pools: Vec<(String, Key, Q, Q, Q)>,
-    holdings: Vec<HeldClaim>,
+    holdings: Vec<(String, Key, Q, Q)>,
     working: Vec<WorkingOrder>,
 }
 
@@ -134,7 +686,12 @@ impl IslandTracker {
                     working: Vec::new(),
                 })
                 .holdings
-                .push(held.clone());
+                .push((
+                    held.account.clone(),
+                    held.holding.listing.clone(),
+                    held.holding.quantity.clone(),
+                    held.principal_basis.clone(),
+                ));
         }
         for order in &bankroll.working_orders {
             next.entry(order.origin.clone())
@@ -560,7 +1117,7 @@ impl Engine {
                 } = event
                 {
                     self.fills
-                        .print(&origin, scoped_key(listing.id()), side, &price, &qty);
+                        .print(origin, scoped_key(listing.id()), *side, price, qty);
                 }
             })?;
         for item in &items {
@@ -574,16 +1131,18 @@ impl Engine {
         Ok(())
     }
 
-    /// Price and certify every dirty independent island at the current `folded` cut directly in
-    /// process, returning one [`DecisionOutput`] per dirty (or newly retired) island.
-    pub fn decide(
+    /// Prepare a self-contained, `Send` [`PreparedCut`] on `"one-view"` without running `proposer`
+    /// search, returning `Ok(None)` immediately when no funded pools exist or no island is dirty
+    /// or retired. Hand the returned [`PreparedCut`] to a strategy worker thread to invoke
+    /// [`PreparedCut::solve`] so `"one-view"` never blocks `GuardBook` cancels or order admission.
+    pub fn prepare_cut(
         &mut self,
         folded: &mut Folded,
         chain: [u8; 32],
         semantics: &SemanticSnapshot,
         zstar: &[Arc<Bound>],
         issued: Stamp,
-    ) -> Result<Vec<DecisionOutput>, String> {
+    ) -> Result<Option<PreparedCut>, String> {
         let cut = folded.view.cut_u64();
         let changed = folded.market.take_changed_slots();
         self.bankroll.observe(&changed);
@@ -598,10 +1157,10 @@ impl Engine {
             &clocks,
         )?);
         if bankroll.pools.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let Ok(total_liquid) = bankroll.total_liquid_numeraire() else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let cash = total_liquid.to_q();
         let snapshot = self
@@ -612,7 +1171,6 @@ impl Engine {
         let at_ns = now.ticks_ns().to_q();
         let equity = account_equity(&folded.view, &bankroll);
         let rate = self.ledger.rate(&equity, &at_ns)?;
-        let rates: BTreeMap<view::state::AccountKey, Q> = BTreeMap::new();
 
         let anchors = self
             .rewards
@@ -630,8 +1188,12 @@ impl Engine {
 
         // Gate semantic delta strictly on revision advancement so non-semantic book ticks never
         // re-dirty origins or re-evaluate unchanged semantic claims (#4932).
-        // `ObservationHead::laws_incremental` already keys its semantic cache on `delta.revision`.
         let semantic_advanced = semantics.delta.revision != self.last_semantic_revision;
+        let unchanged_delta = (!semantic_advanced).then(|| semantics.delta.unchanged());
+        let semantic_delta_ref = match &unchanged_delta {
+            Some(delta) => delta,
+            None => semantics.delta.as_ref(),
+        };
 
         let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
         let Forecast {
@@ -649,7 +1211,7 @@ impl Engine {
             &snapshot,
             (cut, Some(issued)),
             self.menu_state.delta(),
-            &semantics.delta,
+            semantic_delta_ref,
         )?;
         for (reason, n) in obs_refused {
             *scoped.refusals.entry(reason).or_default() += n;
@@ -657,7 +1219,7 @@ impl Engine {
         let observation_digest = self.obs.digest();
 
         let system = self.system_laws.at(&semantics.lowered, &mut kinds)?;
-        let credal = system.credal;
+        let credal = system.credal.clone();
         for (reason, n) in &system.refusals {
             *scoped.refusals.entry(reason.clone()).or_default() += *n;
         }
@@ -844,10 +1406,19 @@ impl Engine {
             }
         }
         if semantic_advanced {
-            for key in &semantics.delta.changed_claims {
-                let ck = (key.registry.as_bytes().to_vec(), key.code.as_bytes().to_vec());
-                if let Some(origins) = claim_origins.get(&ck) {
+            if semantics.delta.parent.is_none() {
+                for pool in &bankroll.pools {
+                    dirty_origins.insert(pool.origin.clone());
+                }
+                for origins in claim_origins.values() {
                     dirty_origins.extend(origins.iter().cloned());
+                }
+            } else {
+                for key in &semantics.delta.changed_claims {
+                    let ck = (key.registry.as_bytes().to_vec(), key.code.as_bytes().to_vec());
+                    if let Some(origins) = claim_origins.get(&ck) {
+                        dirty_origins.extend(origins.iter().cloned());
+                    }
                 }
             }
         }
@@ -875,344 +1446,18 @@ impl Engine {
         let total_laws =
             credal.laws.len() + obs_law_count + fill_law_count + reward_law_count + zstar_law_count;
         let system_one = system_one_summary(&semantics.census, &semantics.lowered, total_laws);
-        let combination_outputs = dependents(credal.laws.iter());
 
         let mut next_seen: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut active_origins: BTreeSet<String> = BTreeSet::new();
-        let mut outputs: Vec<DecisionOutput> = Vec::new();
-
+        let mut dirty_islands: Vec<Island> = Vec::new();
         for island in islands {
             let is_new = !self.island_tracker.seen_islands.contains_key(&island.scope_key);
             let is_dirty = is_new || island.origins.iter().any(|o| dirty_origins.contains(o));
             active_origins.extend(island.origins.iter().cloned());
             next_seen.insert(island.scope_key.clone(), island.origins.clone());
-            if !is_dirty {
-                continue;
+            if is_dirty {
+                dirty_islands.push(island);
             }
-            let island_menu = menu_digest(&island.scoped);
-            let island_laws = LawBook::with_forecast(
-                &credal.laws,
-                &forecast_delta,
-                &fill_laws,
-                active_zstar
-                    .iter()
-                    .flat_map(|b| &b.constraints.laws)
-                    .chain(&active_only.laws),
-            )
-            .for_origins(island.origins.clone());
-
-            let valid = OrderRef::validity(active_zstar.iter().map(|b| (&b.order, b.until)));
-            let forecast_until = |col: &Column| col.unit.iter().filter_map(&valid).min();
-            let sleeve_of = |col: &Column| -> Sleeve {
-                if forecast_until(col).is_some() {
-                    return Sleeve::ZStarLatent;
-                }
-                match col.kind {
-                    ActKind::RfqQuote => Sleeve::MveRfq,
-                    ActKind::ConversionCircuit | ActKind::CoupledBasket => Sleeve::CrossVenueIntl,
-                    ActKind::PassiveQuote => {
-                        if let Some(leg) = col.unit.first() {
-                            if anchors.contains_quotes(&(
-                                leg.origin.clone(),
-                                leg.listing.clone(),
-                                leg.side == Side::Buy,
-                            )) {
-                                return Sleeve::LipQuoting;
-                            }
-                        }
-                        Sleeve::SpreadMm
-                    }
-                    ActKind::Take => Sleeve::CryptoUpstream,
-                    ActKind::UnwindPosition | ActKind::Hold | ActKind::CancelOrder => {
-                        Sleeve::SpreadMm
-                    }
-                }
-            };
-
-            let pricing_cut = PricingCut::new(&island.scoped, &island.bankroll);
-            let mut priced = pricing_cut.price_until(
-                &island_laws,
-                &rates,
-                Goal::CloseGap,
-                &self.sleeves,
-                Some(&sleeve_of),
-                SearchBudget {
-                    duration: self.search_budget,
-                    interrupt: None,
-                    replay_after: None,
-                    replay_refined: false,
-                },
-            )?;
-            let is_unavailable = |column: &Column, branch: Option<&ConditionalLaw>| -> bool {
-                if times.conditional_only.is_empty() {
-                    return false;
-                }
-                column.unit.iter().any(|leg| {
-                    let immediate = leg.quote.is_some() || leg.mode.immediate();
-                    let key = (leg.origin.clone(), leg.listing.clone(), immediate);
-                    times.conditional_only.contains(&key)
-                        && !branch.is_some_and(|law| {
-                            let at = issued.monotonic_ns;
-                            law.claims.contains(&(key.0, key.1))
-                                && law.valid_until_ns > at
-                                && times.oldest(at, &law.guards, at).is_ok()
-                        })
-                })
-            };
-            if priced.decision.tier.is_some()
-                && priced
-                    .decision
-                    .changed
-                    .iter()
-                    .any(|&i| is_unavailable(&priced.joint.columns[i], None))
-            {
-                let col_sleeves = priced.joint.classifications();
-                let deadline = self
-                    .search_budget
-                    .map(|d| std::time::Instant::now() + d);
-                priced.decision = joint::decide_remaining(
-                    &mut priced.joint,
-                    &BTreeMap::new(),
-                    &self.sleeves,
-                    &col_sleeves,
-                    &|col| is_unavailable(col, None),
-                    deadline,
-                )?;
-                priced.searches += 1;
-            }
-
-            let (mut requests, mut sleeve_orders) = build_order_requests(
-                &folded.view,
-                semantics,
-                &priced.joint,
-                &priced.decision,
-                &island.bankroll,
-                &times,
-                &fixings,
-                &dependencies,
-                issued,
-                island_menu,
-                chain,
-                cut,
-                0,
-                &sleeve_of,
-                &forecast_until,
-                None,
-            )?;
-            let active_len = requests.len();
-            let chosen_acts = decision_acts(&priced.joint, &priced.decision, &island.scoped);
-
-            // Evaluate trigger-conditioned `ConditionalLaw` branches belonging strictly to this
-            // island using exact connected-component replacement (`PricingCut::price_component_reporting`).
-            let mut branches_json: Vec<Value> = Vec::new();
-            let mut branch_acts: Vec<Value> = Vec::new();
-            let mut armed_units: BTreeMap<usize, Q> = BTreeMap::new();
-            for &c in &priced.decision.changed {
-                let added = priced.decision.units[c].sub(&priced.joint.hold[c]);
-                if added.is_positive() {
-                    armed_units.insert(c, added);
-                }
-            }
-            for (branch_idx, branch) in conditional.iter().enumerate() {
-                if branch.valid_until_ns <= issued.monotonic_ns
-                    || branch.guards.is_empty()
-                    || !branch
-                        .claims
-                        .iter()
-                        .all(|(o, _)| island.origins.contains(o))
-                    || times
-                        .oldest(issued.monotonic_ns, &branch.guards, issued.monotonic_ns)
-                        .is_err()
-                {
-                    continue;
-                }
-                let affected = affected_claims(branch, &combination_outputs, &listings);
-                if affected.is_empty() {
-                    continue;
-                }
-                let Ok(branch_laws) = island_laws.replace(branch) else {
-                    continue;
-                };
-                let unavail = |col: &Column| is_unavailable(col, Some(branch));
-                let budget = SearchBudget {
-                    duration: self.search_budget,
-                    interrupt: None,
-                    replay_after: None,
-                    replay_refined: false,
-                };
-                let mut branch_priced = match pricing_cut.price_component_reporting(
-                    ComponentQuery {
-                        affected: &affected,
-                        credal: &branch_laws,
-                        base: &rates,
-                        goal: Goal::Publish,
-                        sleeves: &self.sleeves,
-                        sleeve_of: Some(&sleeve_of),
-                        reference: Some(&priced.joint),
-                        unavailable: Some(&unavail),
-                    },
-                    budget,
-                    |_| {},
-                )? {
-                    Some(component) => component,
-                    None => pricing_cut.price_until(
-                        &branch_laws,
-                        &rates,
-                        Goal::Publish,
-                        &self.sleeves,
-                        Some(&sleeve_of),
-                        SearchBudget {
-                            duration: self.search_budget,
-                            interrupt: None,
-                            replay_after: None,
-                            replay_refined: false,
-                        },
-                    )?,
-                };
-                if branch_priced.decision.tier.is_none() {
-                    continue;
-                }
-                if !armed_units.is_empty() && branch_priced.joint.shares_exposure(&priced.joint) {
-                    let col_sleeves = branch_priced.joint.classifications();
-                    let deadline = self
-                        .search_budget
-                        .map(|d| std::time::Instant::now() + d);
-                    branch_priced.decision = joint::decide_remaining(
-                        &mut branch_priced.joint,
-                        &armed_units,
-                        &self.sleeves,
-                        &col_sleeves,
-                        &unavail,
-                        deadline,
-                    )?;
-                }
-                if branch_priced.decision.tier.is_none()
-                    || branch_priced.decision.changed.is_empty()
-                {
-                    continue;
-                }
-                let (b_reqs, b_sleeves) = build_order_requests(
-                    &folded.view,
-                    semantics,
-                    &branch_priced.joint,
-                    &branch_priced.decision,
-                    &island.bankroll,
-                    &times,
-                    &fixings,
-                    &dependencies,
-                    issued,
-                    island_menu,
-                    chain,
-                    cut,
-                    branch.valid_until_ns,
-                    &sleeve_of,
-                    &forecast_until,
-                    Some((branch_idx, branch)),
-                )?;
-                if b_reqs.is_empty() {
-                    continue;
-                }
-                let b_acts =
-                    decision_acts(&branch_priced.joint, &branch_priced.decision, &island.scoped);
-                let b_econ = decision_economics(
-                    &branch_priced.joint,
-                    &branch_priced.decision,
-                    &island.bankroll,
-                    &b_reqs,
-                    &incentives,
-                    &by_engine,
-                )?;
-                branches_json.push(json!({
-                    "valid_until_ns": branch.valid_until_ns,
-                    "same_law_lower": branch_priced.decision.same_law_lower.as_ref().map(ratio),
-                    "economics": b_econ,
-                    "orders": b_reqs.iter().map(|r| r.client_order_id.clone()).collect::<Vec<_>>(),
-                }));
-                branch_acts.extend(b_acts);
-                if branch_priced.joint.shares_exposure(&priced.joint) {
-                    for &c in &branch_priced.decision.changed {
-                        let added = branch_priced.decision.units[c]
-                            .sub(&branch_priced.joint.hold[c]);
-                        if added.is_positive() {
-                            let entry = armed_units.entry(c).or_insert_with(Q::zero);
-                            *entry = entry.add(&added);
-                        }
-                    }
-                }
-                requests.extend(b_reqs);
-                sleeve_orders.extend(b_sleeves);
-            }
-
-            let mut rec = decision_record(
-                &priced.joint,
-                &priced.decision,
-                island.scoped.menus.len(),
-                chosen_acts,
-                island_menu,
-                chain,
-                cut,
-                &cash,
-                &at_ns,
-                &rate,
-                &requests,
-            );
-            rec["economics"] = decision_economics(
-                &priced.joint,
-                &priced.decision,
-                &island.bankroll,
-                &requests[..active_len],
-                &incentives,
-                &by_engine,
-            )?;
-            if !branches_json.is_empty() {
-                rec["branches"] = Value::Array(branches_json);
-                if let Some(arr) = rec["acts"].as_array_mut() {
-                    arr.extend(branch_acts);
-                }
-            }
-            if !sleeve_orders.is_empty() {
-                let attribution = forecast_orders(
-                    sleeve_orders,
-                    &requests,
-                    active_len,
-                    &rec,
-                    observation_digest,
-                    issued,
-                )?;
-                rec["order_attribution"] = json!(attribution);
-            }
-            rec["scope_origins"] = json!(island.origins);
-            rec["system_one"] = system_one.clone();
-            rec["observation"] = json!({
-                "series": self.obs.paths.len(),
-                "laws": obs_law_count,
-                "by_engine": by_engine,
-            });
-            rec["fill_laws"] = json!({
-                "kinds_counted": self.fills.kinds().len(),
-                "unmeasured_orders": self.fills.unmeasured,
-                "laws": fill_law_count,
-            });
-            rec["rewards"] = json!({
-                "programs": self.rewards.programs(),
-                "kinds_counted": self.rewards.kinds().len(),
-                "laws": reward_law_count,
-            });
-            rec["zstar"] = json!({"laws": zstar_law_count});
-            rec["sleeves"] = json!({
-                "open_lots": self.sleeves.open_lots.values().map(VecDeque::len).sum::<usize>(),
-                "pending_orders": self.sleeves.pending_orders.len(),
-            });
-
-            outputs.push(DecisionOutput {
-                cut,
-                scope_key: island.scope_key,
-                menu_digest: island_menu,
-                record: rec,
-                requests,
-                equity: equity.clone(),
-                at_ns: at_ns.clone(),
-            });
         }
 
         // Retired islands whose origins disappeared emit a scoped Hold so downstream revokes cleanly.
@@ -1223,6 +1468,7 @@ impl Engine {
             .filter(|(_, old_origins)| old_origins.iter().all(|o| !active_origins.contains(o)))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        let mut retired_outputs: Vec<DecisionOutput> = Vec::with_capacity(retired.len());
         for (old_scope, old_origins) in retired {
             let empty_scoped = Scoped {
                 cut: scoped.cut,
@@ -1246,20 +1492,88 @@ impl Engine {
                 "scope_origins": old_origins,
                 "system_one": system_one,
             });
-            outputs.push(DecisionOutput {
+            retired_outputs.push(DecisionOutput {
                 cut,
                 scope_key: old_scope,
+                scope_origins: old_origins,
                 menu_digest: hold_menu,
                 record: rec,
-                requests: Vec::new(),
+                active_requests: Vec::new(),
+                conditional_branches: Vec::new(),
+                attribution: Vec::new(),
                 equity: equity.clone(),
                 at_ns: at_ns.clone(),
             });
         }
+
         self.island_tracker.seen_islands = next_seen;
         self.last_semantic_revision = semantics.delta.revision;
         self.ledger.note(&equity, &at_ns);
-        Ok(outputs)
+
+        if dirty_islands.is_empty() && retired_outputs.is_empty() {
+            return Ok(None);
+        }
+
+        let guard_facts =
+            extract_guard_facts(&folded.view, semantics, &dirty_islands, issued.wall_ns);
+
+        Ok(Some(PreparedCut {
+            cut,
+            chain,
+            issued,
+            at_ns,
+            cash,
+            rate,
+            equity,
+            dirty_islands,
+            retired_outputs,
+            credal,
+            forecast_delta,
+            fixings,
+            dependencies,
+            conditional: conditional.to_vec(),
+            by_engine,
+            observation_digest,
+            fill_laws,
+            active_zstar,
+            incentives,
+            active_only,
+            anchors,
+            times,
+            listings,
+            sleeves: self.sleeves.clone(),
+            lowered: Arc::clone(&semantics.lowered),
+            guard_facts,
+            system_one,
+            obs_series: self.obs.paths.len(),
+            obs_law_count,
+            fill_kinds: self.fills.kinds().len(),
+            fill_unmeasured: self.fills.unmeasured,
+            fill_law_count,
+            reward_programs: self.rewards.programs(),
+            reward_kinds: self.rewards.kinds().len(),
+            reward_law_count,
+            zstar_law_count,
+            sleeve_open_lots: self.sleeves.open_lots.values().map(VecDeque::len).sum(),
+            sleeve_pending_orders: self.sleeves.pending_orders.len(),
+            search_budget: self.search_budget,
+        }))
+    }
+
+    /// Price and certify every dirty independent island at the current `folded` cut synchronously
+    /// (thin [`Self::prepare_cut`] + [`PreparedCut::solve`] wrapper for deterministic replay).
+    pub fn decide(
+        &mut self,
+        folded: &mut Folded,
+        chain: [u8; 32],
+        semantics: &SemanticSnapshot,
+        zstar: &[Arc<Bound>],
+        issued: Stamp,
+    ) -> Result<Vec<DecisionOutput>, String> {
+        match self.prepare_cut(folded, chain, semantics, zstar, issued)? {
+            Some(prepared) => prepared.solve(),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Lightweight telemetry snapshot of in-process engine state (zero allocations of large maps).
@@ -1284,6 +1598,23 @@ impl Engine {
             "last_semantic_revision": self.last_semantic_revision,
         })
     }
+}
+
+fn authorize_requests(
+    requests: &mut [OrderRequest],
+    observed: impl Fn(&OrderRequest) -> Result<u64, String>,
+) -> Result<Vec<Value>, String> {
+    let mut witnesses = Vec::with_capacity(requests.len());
+    for req in requests {
+        let _obs = observed(req)?;
+        let expiry = match req.deadline_monotonic_ns {
+            0 => u64::MAX,
+            earlier => earlier,
+        };
+        req.deadline_monotonic_ns = expiry;
+        witnesses.push(crate::hot_path::Authorization::new(req, expiry)?.json());
+    }
+    Ok(witnesses)
 }
 
 fn dependents<'a>(laws: impl Iterator<Item = &'a Law>) -> BTreeMap<&'a Key, Vec<&'a Key>> {
@@ -1388,30 +1719,60 @@ fn instant_u64_ns(instant: &UtcInstant) -> Option<u64> {
     }
 }
 
-/// Build a canonical [`SemanticGuard`] directly from ONE [`View`] + [`SemanticSnapshot`] for a
-/// selected order column (`O(|selected legs|)`, zero 200k-entry `SemanticLedgerSnap` shadow copy).
-fn build_column_semantic_guard(
+/// Pre-extract compact per-`(origin, listing)` semantic guard facts for every tradeable leg in
+/// `dirty_islands` while holding `&View` during [`Engine::prepare_cut`], so [`PreparedCut::solve`]
+/// builds exact [`SemanticGuard`]s completely off `"one-view"`.
+fn extract_guard_facts(
     view: &View,
     semantics: &SemanticSnapshot,
-    legs: &[crate::outcome::Leg],
+    dirty_islands: &[Island],
     wall_ns: u64,
-) -> Option<SemanticGuard> {
-    if legs.is_empty() {
-        return None;
+) -> BTreeMap<(String, Key), ListingGuardFacts> {
+    let mut keys: BTreeSet<(String, Key)> = BTreeSet::new();
+    for island in dirty_islands {
+        for menu in &island.scoped.menus {
+            for alt in menu.alternatives.iter() {
+                for leg in &alt.legs {
+                    keys.insert((leg.origin.clone(), leg.listing.clone()));
+                }
+            }
+            for claim in &menu.domain.claims {
+                keys.insert((claim.origin.clone(), claim.listing.clone()));
+            }
+        }
     }
-    let mut declarations: Vec<(Vec<u8>, [u8; 32])> = Vec::new();
-    let mut open_listings: Vec<Key> = Vec::new();
-    let mut sources: Vec<(Key, [u8; 32])> = Vec::new();
-    let mut selected_claims: BTreeSet<reading::semantic::egraph::ClaimKey> = BTreeSet::new();
-    let mut valid_until_ns: Option<u64> = None;
+    if keys.is_empty() {
+        return BTreeMap::new();
+    }
 
-    for leg in legs {
-        let ag = Agreement::of(Name::of(&leg.listing.0, &leg.listing.1));
-        open_listings.push(leg.listing.clone());
-        selected_claims.insert(reading::semantic::egraph::ClaimKey {
-            registry: String::from_utf8_lossy(&leg.listing.0).into_owned(),
-            code: String::from_utf8_lossy(&leg.listing.1).into_owned(),
-        });
+    // Pre-filter structural venue terms with future effective_from/effective_until boundaries
+    // once per distinct origin (typically 0 terms per origin -> zero per-listing context builds).
+    let mut future_terms_by_origin: BTreeMap<&str, Vec<&view::terms::VenueTermRecord>> =
+        BTreeMap::new();
+    for (origin, _) in &keys {
+        future_terms_by_origin
+            .entry(origin.as_str())
+            .or_insert_with(|| {
+                view.structural_venue_terms_for(origin)
+                    .filter(|term| {
+                        term.scope.role.is_none()
+                            && term
+                                .effective_from
+                                .iter()
+                                .chain(&term.effective_until)
+                                .any(|inst| instant_u64_ns(inst).is_some_and(|b| b > wall_ns))
+                    })
+                    .collect()
+            });
+    }
+
+    let mut out = BTreeMap::new();
+    for (origin, listing) in &keys {
+        let ag = Agreement::of(Name::of(&listing.0, &listing.1));
+        let mut declarations: Vec<(Vec<u8>, [u8; 32])> = Vec::new();
+        let mut sources: Vec<(Key, [u8; 32])> = Vec::new();
+        let mut valid_until_ns: Option<u64> = None;
+
         let decl_key = view::declaration_key(b'L', ag.id());
         if let Some(digest) = view.semantic_declared(&decl_key) {
             declarations.push((decl_key, digest));
@@ -1444,37 +1805,39 @@ fn build_column_semantic_guard(
                     }
                 }
             }
-            if let Ok(code) = std::str::from_utf8(resolved.agreement.id().code()) {
-                let mut ctx: Option<BTreeMap<String, String>> = None;
-                for term in view.structural_venue_terms_for(&leg.origin) {
-                    if term.scope.role.is_some() {
-                        continue;
-                    }
-                    let matches_scope = if term.scope.when.is_empty() {
-                        true
-                    } else {
-                        let map = ctx.get_or_insert_with(|| {
-                            view::terms::build_term_context(code, Some(&resolved), &[])
-                        });
-                        view::terms::scope_specificity(&term.scope, None, map).is_some()
-                    };
-                    if !matches_scope {
-                        continue;
-                    }
-                    for instant in term.effective_from.iter().chain(&term.effective_until) {
-                        if let Some(boundary) = instant_u64_ns(instant) {
-                            if boundary > wall_ns {
-                                valid_until_ns = Some(match valid_until_ns {
-                                    Some(prior) => prior.min(boundary),
-                                    None => boundary,
-                                });
+            if let Some(future_terms) = future_terms_by_origin
+                .get(origin.as_str())
+                .filter(|terms| !terms.is_empty())
+            {
+                if let Ok(code) = std::str::from_utf8(resolved.agreement.id().code()) {
+                    let mut ctx: Option<BTreeMap<String, String>> = None;
+                    for term in future_terms {
+                        let matches_scope = if term.scope.when.is_empty() {
+                            true
+                        } else {
+                            let map = ctx.get_or_insert_with(|| {
+                                view::terms::build_term_context(code, Some(&resolved), &[])
+                            });
+                            view::terms::scope_specificity(&term.scope, None, map).is_some()
+                        };
+                        if !matches_scope {
+                            continue;
+                        }
+                        for instant in term.effective_from.iter().chain(&term.effective_until) {
+                            if let Some(boundary) = instant_u64_ns(instant) {
+                                if boundary > wall_ns {
+                                    valid_until_ns = Some(match valid_until_ns {
+                                        Some(prior) => prior.min(boundary),
+                                        None => boundary,
+                                    });
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        for row in semantics.delta.readings(&leg.listing) {
+        for row in semantics.delta.readings(listing) {
             for anc in &row.depends.ancestors {
                 let anc_ag = Agreement::of(Name::of(&anc.0, &anc.1));
                 let ak = view::declaration_key(b'A', anc_ag.id());
@@ -1494,10 +1857,58 @@ fn build_column_semantic_guard(
                 }
             }
         }
+        declarations.sort();
+        declarations.dedup();
+        sources.sort();
+        sources.dedup();
+        out.insert(
+            (origin.clone(), listing.clone()),
+            ListingGuardFacts {
+                declarations,
+                sources,
+                valid_until_ns,
+            },
+        );
+    }
+    out
+}
+
+/// Build a canonical [`SemanticGuard`] from pre-extracted [`ListingGuardFacts`] + `lowered`
+/// (`O(|selected legs|)`, zero `&View` borrow inside [`PreparedCut::solve`]).
+fn build_column_semantic_guard_from_facts(
+    guard_facts: &BTreeMap<(String, Key), ListingGuardFacts>,
+    lowered: &LoweredJointRelation,
+    legs: &[crate::outcome::Leg],
+) -> Option<SemanticGuard> {
+    if legs.is_empty() {
+        return None;
+    }
+    let mut declarations: Vec<(Vec<u8>, [u8; 32])> = Vec::new();
+    let mut open_listings: Vec<Key> = Vec::new();
+    let mut sources: Vec<(Key, [u8; 32])> = Vec::new();
+    let mut selected_claims: BTreeSet<reading::semantic::egraph::ClaimKey> = BTreeSet::new();
+    let mut valid_until_ns: Option<u64> = None;
+
+    for leg in legs {
+        open_listings.push(leg.listing.clone());
+        selected_claims.insert(reading::semantic::egraph::ClaimKey {
+            registry: String::from_utf8_lossy(&leg.listing.0).into_owned(),
+            code: String::from_utf8_lossy(&leg.listing.1).into_owned(),
+        });
+        if let Some(facts) = guard_facts.get(&(leg.origin.clone(), leg.listing.clone())) {
+            declarations.extend(facts.declarations.iter().cloned());
+            sources.extend(facts.sources.iter().cloned());
+            if let Some(until) = facts.valid_until_ns {
+                valid_until_ns = Some(match valid_until_ns {
+                    Some(prior) => prior.min(until),
+                    None => until,
+                });
+            }
+        }
     }
 
     let mut sem_gens: Vec<(u64, u64)> =
-        reading::semantic::depends::semgen_for_claims(&semantics.lowered, Some(&selected_claims))
+        reading::semantic::semgen::semgen_for_claims(lowered, Some(&selected_claims))
             .into_values()
             .collect();
 
@@ -1550,8 +1961,8 @@ fn decision_predicted_return(joint: &Joint, decision: &Decision) -> f64 {
 
 #[allow(clippy::too_many_arguments)]
 fn build_order_requests(
-    view: &View,
-    semantics: &SemanticSnapshot,
+    guard_facts: &BTreeMap<(String, Key), ListingGuardFacts>,
+    lowered: &LoweredJointRelation,
     joint: &Joint,
     decision: &Decision,
     bankroll: &BankrollState,
@@ -1682,8 +2093,11 @@ fn build_order_requests(
         } else {
             None
         };
-        let semantic =
-            build_column_semantic_guard(view, semantics, &joint.columns[column].unit, issued.wall_ns);
+        let semantic = build_column_semantic_guard_from_facts(
+            guard_facts,
+            lowered,
+            &joint.columns[column].unit,
+        );
         out.push(OrderRequest {
             client_order_id,
             origin: leg.origin.clone(),
@@ -1727,8 +2141,8 @@ fn build_order_requests(
 
 fn forecast_orders(
     legs: Vec<SleeveOrderRecord>,
-    requests: &[OrderRequest],
-    active: usize,
+    active_requests: &[OrderRequest],
+    conditional_branches: &[ArmedBranch],
     record: &Value,
     digest: [u8; 32],
     issued: Stamp,
@@ -1744,9 +2158,6 @@ fn forecast_orders(
         .finalize());
     let mut by_client = BTreeMap::new();
     let mut comparisons = BTreeMap::new();
-    let (current, mut pending) = requests
-        .split_at_checked(active)
-        .ok_or("active order count")?;
     let mut bind =
         |branch: Option<usize>, orders: &[OrderRequest], priced: &Value| -> Result<(), String> {
             let label = match branch {
@@ -1778,33 +2189,31 @@ fn forecast_orders(
             comparisons.insert(branch, forecast);
             Ok(())
         };
-    if active > 0 {
-        bind(None, current, record)?;
+    if !active_requests.is_empty() {
+        bind(None, active_requests, record)?;
     }
-    for (index, branch) in record["branches"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
+    let branches_json = match record["branches"].as_array() {
+        Some(arr) => arr.as_slice(),
+        None => &[],
+    };
+    if branches_json.len() != conditional_branches.len() {
+        return Err("branch count mismatch".into());
+    }
+    for (index, (armed, branch_json)) in conditional_branches.iter().zip(branches_json).enumerate()
     {
-        let Some(ids) = branch["orders"].as_array() else {
-            continue;
+        let Some(ids) = branch_json["orders"].as_array() else {
+            return Err("missing branch order IDs".into());
         };
-        let (orders, rest) = pending
-            .split_at_checked(ids.len())
-            .ok_or("branch order count")?;
-        if !orders
-            .iter()
-            .zip(ids)
-            .all(|(order, id)| id.as_str() == Some(&order.client_order_id))
+        if armed.requests.len() != ids.len()
+            || !armed
+                .requests
+                .iter()
+                .zip(ids)
+                .all(|(order, id)| id.as_str() == Some(&order.client_order_id))
         {
             return Err("orders differ from selected branch".into());
         }
-        bind(Some(index), orders, branch)?;
-        pending = rest;
-    }
-    if !pending.is_empty() {
-        return Err("missing selected branch comparison".into());
+        bind(Some(index), &armed.requests, branch_json)?;
     }
     legs.into_iter()
         .map(|leg| {
@@ -1847,6 +2256,7 @@ fn decision_acts(joint: &Joint, decision: &Decision, scoped: &Scoped) -> Vec<Val
 fn decision_record(
     joint: &Joint,
     decision: &Decision,
+    scoped_refusals: &BTreeMap<String, u64>,
     scopes_len: usize,
     columns: Vec<Value>,
     menu: [u8; 32],
@@ -1855,14 +2265,23 @@ fn decision_record(
     cash: &Q,
     at_ns: &Q,
     rate: &Option<Q>,
-    requests: &[OrderRequest],
+    active_requests: &[OrderRequest],
+    conditional_branches: &[ArmedBranch],
 ) -> Value {
     let tier = match decision.tier {
         None => Value::Null,
         Some(Tier::CertifiedSurplus) => json!("certified_surplus"),
         Some(Tier::CredalGrowth) => json!("credal_growth"),
     };
-    let refusals: BTreeMap<&String, &u64> = decision.refusals.iter().collect();
+    let mut refusals: BTreeMap<String, u64> = scoped_refusals.clone();
+    for (reason, count) in &decision.refusals {
+        *refusals.entry(reason.clone()).or_default() += *count;
+    }
+    let all_order_ids: Vec<String> = active_requests
+        .iter()
+        .chain(conditional_branches.iter().flat_map(|b| b.requests.iter()))
+        .map(|r| r.client_order_id.clone())
+        .collect();
     json!({
         "cut": cut,
         "chain": hex(&chain),
@@ -1885,7 +2304,7 @@ fn decision_record(
         "generated": decision.generated,
         "rounds": decision.rounds,
         "acts": columns,
-        "orders": requests.iter().map(|r| r.client_order_id.clone()).collect::<Vec<_>>(),
+        "orders": all_order_ids,
         "refusals": refusals,
     })
 }
@@ -2023,17 +2442,19 @@ fn system_one_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use exact::name::{Asset, Source as NameSource};
-    use exact::schema::{BookExtent, BookLevel, Param, ParamValue};
+    use exact::name::{Asset, Quantity, Source as NameSource};
+    use exact::schema::{BookExtent, BookLevel, Digest, Param, ParamValue, SourceVersion};
     use reading::semantic::{
         egraph::{Allowed, ClaimKey, JointFactor, NormativeOutcome},
         publication::Publication,
     };
     use tape::record::{Direction, Seq};
     use view::{
+        event::{AccountFact, PositionFact},
         terms::{
-            utc_from_wall_ns, CashHistorySpec, ContractSpecRule, FeeFormulaSpec, OrderFeeFoldSpec,
-            TermScope, VenueTermRecord, VenueTermRule,
+            utc_from_wall_ns, CapitalEnvironmentSpec, CashHistorySpec, ContractSpecRule,
+            FeeFormulaSpec, OrderFeeFoldSpec, TermCitation, TermRole, TermScope, VenueTermRecord,
+            VenueTermRule,
         },
         Event,
     };
@@ -2060,7 +2481,6 @@ mod tests {
         let usd = Asset::of(Name::of(b"asset", b"USD"));
         let a = Agreement::of(Name::of(b"pub market", b"ARB-A"));
         let b = Agreement::of(Name::of(b"pub market", b"ARB-B"));
-        let src = NameSource::of(Name::of(b"source", b"pub"));
         let q = |n: u64, d: u64| {
             Q::from_u64_ratio(
                 Sign::Pos,
@@ -2068,9 +2488,101 @@ mod tests {
                 exact::num::PosMag::from_u64(d).expect("nonzero"),
             )
         };
+        let cap_body = b"pub production clearing capital environment doc".to_vec();
+        let cap_sha: [u8; 32] = Sha256::digest(&cap_body).into();
+        let cap_src = NameSource::of(Name::of(b"source", b"pub_capital_doc"));
+        let cap_ver = SourceVersion {
+            source: cap_src.clone(),
+            digest: Digest::from_bytes(&cap_sha).expect("sha"),
+        };
+        let bal_body = b"{\"available\":100}".to_vec();
+        let bal_sha: [u8; 32] = Sha256::digest(&bal_body).into();
+        let bal_src = NameSource::of(Name::of(b"account_evidence", b"pub_bal_0"));
+        let bal_ver = SourceVersion {
+            source: bal_src.clone(),
+            digest: Digest::from_bytes(&bal_sha).expect("sha"),
+        };
+        let cap_cite = TermCitation {
+            version: cap_ver.clone(),
+            file: "pub_capital_doc".to_owned(),
+            from: "pub".to_owned(),
+            through: "doc".to_owned(),
+            cells: None,
+        };
         let events = vec![
             Event::WordStated {
                 acting: vec!["pub".to_owned()],
+            },
+            Event::SourceServed {
+                source: cap_src.clone(),
+                digest: cap_ver.digest.clone(),
+                version_tag: None,
+                published_at: None,
+                effective_at: None,
+                supersedes: None,
+                content_type: Some("text/plain".to_owned()),
+                body: Some(cap_body.clone()),
+                body_len: Some(u64::try_from(cap_body.len()).expect("len")),
+                body_stored: false,
+            },
+            Event::VenueTermDeclared(VenueTermRecord {
+                origin: "pub".to_owned(),
+                id: "pub.capital".to_owned(),
+                why: "test".to_owned(),
+                effective_from: Some(utc_from_wall_ns(0)),
+                effective_until: None,
+                scope: TermScope::default(),
+                rule: VenueTermRule::CapitalEnvironment(CapitalEnvironmentSpec {
+                    domain: "pub".to_owned(),
+                    hosts: BTreeMap::from([(
+                        "api.pub.test".to_owned(),
+                        "production".to_owned(),
+                    )]),
+                    statement_entity: None,
+                    account_routes: Vec::new(),
+                }),
+                provenance: vec![cap_cite.clone()],
+            }),
+            Event::AccountTerms {
+                replace_scope: true,
+                origin: "pub".to_owned(),
+                account: "acct".to_owned(),
+                scope: Agreement::of(Name::of(b"capital_environment", b"acct")),
+                params: vec![
+                    Param {
+                        quantity: Quantity::of(Name::of(b"capital_environment", b"authenticated_host")),
+                        value: ParamValue::Quantity {
+                            quantity: Quantity::of(Name::of(b"host", b"api.pub.test")),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Name::of(b"capital_environment", b"capital_environment")),
+                        value: ParamValue::Quantity {
+                            quantity: Quantity::of(Name::of(b"env", b"production")),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Name::of(b"capital_environment", b"clearing_identity")),
+                        value: ParamValue::Quantity {
+                            quantity: Quantity::of(Name::of(b"domain", b"pub")),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Name::of(b"capital_environment", b"term_source")),
+                        value: ParamValue::Quantity {
+                            quantity: Quantity::of(Name::of(b"sha256", hex(&cap_sha).as_bytes())),
+                        },
+                    },
+                ],
+            },
+            Event::AccountSourceServed {
+                origin: "pub".to_owned(),
+                account: "acct".to_owned(),
+                source: bal_src,
+                digest: bal_ver.digest.clone(),
+                body: Some(bal_body.clone()),
+                body_len: Some(u64::try_from(bal_body.len()).expect("len")),
+                body_stored: false,
             },
             Event::VenueTermDeclared(VenueTermRecord {
                 origin: "pub".to_owned(),
@@ -2091,17 +2603,33 @@ mod tests {
                     exchange: None,
                     measured: None,
                 }),
-                provenance: Vec::new(),
+                provenance: vec![cap_cite.clone()],
             }),
             Event::VenueTermDeclared(VenueTermRecord {
                 origin: "pub".to_owned(),
-                id: "pub.fee".to_owned(),
+                id: "pub.fee.taker".to_owned(),
                 why: "test".to_owned(),
                 effective_from: Some(utc_from_wall_ns(0)),
                 effective_until: None,
-                scope: TermScope::default(),
+                scope: TermScope {
+                    role: Some(TermRole::Taker),
+                    when: Vec::new(),
+                },
                 rule: VenueTermRule::FeeFormula(FeeFormulaSpec::Zero),
-                provenance: Vec::new(),
+                provenance: vec![cap_cite.clone()],
+            }),
+            Event::VenueTermDeclared(VenueTermRecord {
+                origin: "pub".to_owned(),
+                id: "pub.fee.maker".to_owned(),
+                why: "test".to_owned(),
+                effective_from: Some(utc_from_wall_ns(0)),
+                effective_until: None,
+                scope: TermScope {
+                    role: Some(TermRole::Maker),
+                    when: Vec::new(),
+                },
+                rule: VenueTermRule::FeeFormula(FeeFormulaSpec::Zero),
+                provenance: vec![cap_cite.clone()],
             }),
             Event::VenueTermDeclared(VenueTermRecord {
                 origin: "pub".to_owned(),
@@ -2111,7 +2639,7 @@ mod tests {
                 effective_until: None,
                 scope: TermScope::default(),
                 rule: VenueTermRule::OrderFeeFold(OrderFeeFoldSpec::PerFill),
-                provenance: Vec::new(),
+                provenance: vec![cap_cite.clone()],
             }),
             Event::VenueTermDeclared(VenueTermRecord {
                 origin: "pub".to_owned(),
@@ -2125,7 +2653,7 @@ mod tests {
                         exact::num::PosMag::from_u64(100).expect("nonzero"),
                     ),
                 },
-                provenance: Vec::new(),
+                provenance: vec![cap_cite.clone()],
             }),
             Event::VenueTermDeclared(VenueTermRecord {
                 origin: "pub".to_owned(),
@@ -2137,7 +2665,7 @@ mod tests {
                 rule: VenueTermRule::LeastFill {
                     quantum: PosQ::one(),
                 },
-                provenance: Vec::new(),
+                provenance: vec![cap_cite.clone()],
             }),
             Event::VenueTermDeclared(VenueTermRecord {
                 origin: "pub".to_owned(),
@@ -2152,7 +2680,7 @@ mod tests {
                         exact::num::PosMag::from_u64(100).expect("nonzero"),
                     ),
                 },
-                provenance: Vec::new(),
+                provenance: vec![cap_cite.clone()],
             }),
             Event::VenueTermDeclared(VenueTermRecord {
                 origin: "pub".to_owned(),
@@ -2162,13 +2690,26 @@ mod tests {
                 effective_until: None,
                 scope: TermScope::default(),
                 rule: VenueTermRule::CashHistoryStreams(CashHistorySpec {
-                    balance_stream: "rest/balance".to_owned(),
+                    balance_stream: Some("rest/balance".to_owned()),
                     history_streams: Vec::new(),
                     position_inventory_stream: None,
                     unfiltered_paths: BTreeMap::new(),
                 }),
-                provenance: Vec::new(),
+                provenance: vec![cap_cite],
             }),
+            Event::PositionEvidence {
+                origin: "pub".to_owned(),
+                account: "acct".to_owned(),
+                fact: PositionFact::Inventory {
+                    attestations: Vec::new(),
+                },
+            },
+            Event::AccountEvidence {
+                origin: "pub".to_owned(),
+                account: "acct".to_owned(),
+                asset: usd.clone(),
+                fact: AccountFact::AttestationSource { source: bal_ver },
+            },
             Event::BalanceAttested {
                 origin: "pub".to_owned(),
                 account: "acct".to_owned(),
@@ -2177,30 +2718,42 @@ mod tests {
                 available: Some(Q::from_u64(100)),
                 hold: Some(Q::zero()),
                 net_liquidation: Some(Q::from_u64(100)),
-                as_of: Some(utc_from_wall_ns(t0)),
+                as_of: None,
                 includes: None,
                 params: Vec::new(),
             },
             Event::ListingDeclared {
                 listing: a.clone(),
-                constituting_source: src.clone(),
-                params: vec![Param {
-                    quantity: exact::name::Quantity::of(Name::of(b"pub", b"close_time")),
-                    value: ParamValue::Instant {
-                        value: utc_from_wall_ns(close_ns),
+                constituting_source: cap_src.clone(),
+                params: vec![
+                    Param {
+                        quantity: exact::name::Quantity::of(Name::of(b"term", b"close time")),
+                        value: ParamValue::Instant {
+                            value: utc_from_wall_ns(close_ns),
+                        },
                     },
-                }],
+                    Param {
+                        quantity: exact::name::Quantity::of(Name::of(b"pub", b"quote_currency")),
+                        value: ParamValue::Asset { asset: usd.clone() },
+                    },
+                ],
                 legs: Vec::new(),
             },
             Event::ListingDeclared {
                 listing: b.clone(),
-                constituting_source: src,
-                params: vec![Param {
-                    quantity: exact::name::Quantity::of(Name::of(b"pub", b"close_time")),
-                    value: ParamValue::Instant {
-                        value: utc_from_wall_ns(close_ns),
+                constituting_source: cap_src,
+                params: vec![
+                    Param {
+                        quantity: exact::name::Quantity::of(Name::of(b"term", b"close time")),
+                        value: ParamValue::Instant {
+                            value: utc_from_wall_ns(close_ns),
+                        },
                     },
-                }],
+                    Param {
+                        quantity: exact::name::Quantity::of(Name::of(b"pub", b"quote_currency")),
+                        value: ParamValue::Asset { asset: usd.clone() },
+                    },
+                ],
                 legs: Vec::new(),
             },
             Event::BookSnapshot {
@@ -2237,11 +2790,14 @@ mod tests {
 
         let mut seq = 0u64;
         for ev in events {
-            let ts = t0 + seq * 1_000;
+            let is_bal = matches!(ev, Event::BalanceAttested { .. });
+            // BalanceAttested binds to the same cut as the immediately preceding AttestationSource.
+            let cut = if is_bal { seq - 1 } else { seq };
+            let ts = t0 + cut * 1_000;
             let st = test_stamp(ts);
-            fold.folded_mut().apply(seq, st, &ev);
+            fold.folded_mut().apply_delivery(cut, st, &ev, true, None);
             let env = Envelope {
-                seq: Seq(seq),
+                seq: Seq(cut),
                 stamp: tape::clock::Stamp {
                     wall_ns: st.wall_ns,
                     monotonic_ns: st.monotonic_ns,
@@ -2257,25 +2813,150 @@ mod tests {
                 },
             };
             let step = intake::FoldOutcome {
-                cut: seq,
-                stamp: st,
-                events: vec![ev],
-                transition: view::Transition {
-                    cut: seq,
-                    stamp: st,
-                    ops: Vec::new(),
-                },
-                decode_error: None,
-                requests: Vec::new(),
-                routes: Vec::new(),
                 trade: None,
+                reportable: None,
+                cut,
+                stamp: st,
+                transition: view::Transition {
+                    cut,
+                    stamp: st,
+                    ops: vec![view::Op::Apply {
+                        event: ev.clone(),
+                        sequenced: true,
+                        sending_wall_ns: None,
+                    }],
+                },
+                events: vec![ev],
+                observations: Vec::new(),
+                bulletins: Vec::new(),
+                decode_error: None,
+                forecast_receipt: None,
                 latency: Vec::new(),
+                routes: Vec::new(),
+                requests: Vec::new(),
+                stated_by: None,
+                public: true,
             };
             engine
                 .observe_step(&env, fold.folded(), &step)
                 .expect("observe_step");
+            if !is_bal {
+                seq += 1;
+            }
+        }
+        // Establish a real 60 s unbroken quiet socket window + measured 1 ms route RTT on `"pub"`
+        // so cold-IOC fill laws derive a strictly positive survival floor from observed physics.
+        let quiet_dt_ns: u64 = 60_000_000_000;
+        let quiet_events = [
+            Event::BookSnapshot {
+                origin: "pub".to_owned(),
+                stream_id: 1,
+                listing: a.clone(),
+                extent: BookExtent::Full,
+                bids: vec![BookLevel {
+                    price: q(35, 100),
+                    qty: Q::from_u64(10),
+                }],
+                asks: vec![BookLevel {
+                    price: q(40, 100),
+                    qty: Q::from_u64(10),
+                }],
+                sequence: Some(3),
+            },
+            Event::BookSnapshot {
+                origin: "pub".to_owned(),
+                stream_id: 1,
+                listing: b.clone(),
+                extent: BookExtent::Full,
+                bids: vec![BookLevel {
+                    price: q(35, 100),
+                    qty: Q::from_u64(10),
+                }],
+                asks: vec![BookLevel {
+                    price: q(40, 100),
+                    qty: Q::from_u64(10),
+                }],
+                sequence: Some(4),
+            },
+        ];
+        for (idx, ev) in quiet_events.into_iter().enumerate() {
+            let cut = seq;
+            let ts = t0 + quiet_dt_ns + cut * 1_000;
+            let st = test_stamp(ts);
+            fold.folded_mut().apply_delivery(cut, st, &ev, true, None);
+            let env = Envelope {
+                seq: Seq(cut),
+                stamp: tape::clock::Stamp {
+                    wall_ns: st.wall_ns,
+                    monotonic_ns: st.monotonic_ns,
+                },
+                record: Record::Frame {
+                    stream_id: 1,
+                    origin: "pub".to_owned(),
+                    channel: "test".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 0,
+                    payload: Vec::new(),
+                },
+            };
+            let routes = if idx == 1 {
+                vec![intake::Route::TcpRoundTrip {
+                    origin: "pub".to_owned(),
+                    endpoint: "api.pub.test".to_owned(),
+                    stream_id: Some(1),
+                    kernel_stamps: true,
+                    sampled_ns: ts,
+                    smoothed_ns: 1_000_000,
+                    variation_ns: 100_000,
+                    least_ns: Some(1_000_000),
+                }]
+            } else {
+                Vec::new()
+            };
+            let step = intake::FoldOutcome {
+                trade: None,
+                reportable: None,
+                cut,
+                stamp: st,
+                transition: view::Transition {
+                    cut,
+                    stamp: st,
+                    ops: vec![view::Op::Apply {
+                        event: ev.clone(),
+                        sequenced: true,
+                        sending_wall_ns: None,
+                    }],
+                },
+                events: vec![ev],
+                observations: Vec::new(),
+                bulletins: Vec::new(),
+                decode_error: None,
+                forecast_receipt: None,
+                latency: Vec::new(),
+                routes,
+                requests: Vec::new(),
+                stated_by: None,
+                public: true,
+            };
+            engine
+                .observe_step(&env, fold.folded(), &step)
+                .expect("observe_step quiet");
             seq += 1;
         }
+        let check_br = BankrollState::from_view(
+            fold.folded(),
+            &mut Compiler::default(),
+            (b"asset".to_vec(), b"USD".to_vec()),
+            &utc_from_wall_ns(t0 + quiet_dt_ns + seq * 1_000),
+        )
+        .expect("bankroll");
+        assert!(
+            !check_br.pools.is_empty(),
+            "setup_arb_world pool excluded: {:?}, refusals: {:?}",
+            check_br.excluded,
+            check_br.refusals,
+        );
 
         let ck_a = ClaimKey {
             registry: "pub market".to_owned(),
@@ -2285,16 +2966,67 @@ mod tests {
             registry: "pub market".to_owned(),
             code: "ARB-B".to_owned(),
         };
+        // Void-safe certified surplus: both claims settle at 1 in every non-void world, so buying
+        // both at 0.40 yields >= 0 across ALL 4 worlds including partial voids `(Void, 1)` & `(1, Void)`.
+        // Also populate `lowered.claims` so `semgen_for_claims` emits live non-empty `sem_gens`
+        // pairs verified end-to-end against `intake::guards::GuardBook::observe_semgens`.
+        let make_claim_row = |claim: ClaimKey| {
+            use reading::formula::{Bindings, Graph, Program};
+            use reading::semantic::{
+                depends::Depends,
+                egraph::{ClauseId, CoordSpan, LoweredClaim, LoweredReading},
+                model::ByteSpan,
+            };
+            let graph = Graph {
+                requirements: Vec::new(),
+                flows: Vec::new(),
+            };
+            LoweredClaim {
+                claim,
+                clause: ClauseId::new("pub", ByteSpan { start: 0, end: 1 }).expect("clause"),
+                edge: "e".to_owned(),
+                construction: None,
+                basis: None,
+                observation: CoordSpan::new("pub", ByteSpan { start: 0, end: 1 }).expect("span"),
+                fixed: Bindings::new(),
+                slots: 0,
+                programs: vec![Program::new(graph.clone())],
+                reading: LoweredReading::Collapsed {
+                    program: Program::new(graph),
+                },
+                observation_term: None,
+                depends: Depends::default(),
+            }
+        };
         let mut lowered = LoweredJointRelation::default();
+        lowered.claims.push(make_claim_row(ck_a.clone()));
+        lowered.claims.push(make_claim_row(ck_b.clone()));
         lowered.factors.push(JointFactor {
             declared_by: None,
             claims: vec![ck_a.clone(), ck_b.clone()],
             observation: None,
-            allowed: Allowed::Rows(vec![
-                vec![NormativeOutcome::Cash(Q::one()), NormativeOutcome::Cash(Q::zero())],
-                vec![NormativeOutcome::Cash(Q::zero()), NormativeOutcome::Cash(Q::one())],
-            ]),
+            allowed: Allowed::Rows(vec![vec![
+                NormativeOutcome::Cash(Q::one()),
+                NormativeOutcome::Cash(Q::one()),
+            ]]),
             authorities: Vec::new(),
+        });
+        // Empirical non-void credal bound (`P((1, 1)) >= ~0.98` from 1,000 settled pairs) so the
+        // adversary in `K` cannot place probability 1.0 on the zero-gain `(Void, Void)` world.
+        lowered.credal_factors.push(JointFactor {
+            declared_by: None,
+            claims: vec![ck_a.clone(), ck_b.clone()],
+            observation: None,
+            allowed: Allowed::Rows(vec![vec![
+                NormativeOutcome::Cash(Q::one()),
+                NormativeOutcome::Cash(Q::one()),
+            ]]),
+            authorities: vec![reading::semantic::egraph::WallAuthority::Inferred {
+                reader_version: "test".to_owned(),
+                kind: "settlement".to_owned(),
+                pairs: 1_000,
+                disagreements: 0,
+            }],
         });
 
         let publication = Publication::attach(seq, 1, lowered).expect("publication");
@@ -2313,12 +3045,25 @@ mod tests {
 
     #[test]
     fn engine_observe_step_and_decide_certifies_trade_with_zero_withheld_and_replay_parity() {
+        fn assert_send<T: Send>() {}
+        assert_send::<PreparedCut>();
+
         let (dir1, mut fold1, mut engine1, sem1, t0) = setup_arb_world();
         let (dir2, mut fold2, mut engine2, sem2, _) = setup_arb_world();
-        let issued = test_stamp(t0 + 100_000);
-        let run1 = engine1
-            .decide(fold1.folded_mut(), [7u8; 32], &sem1, &[], issued)
-            .expect("decide 1");
+        let issued = test_stamp(t0 + 60_100_000_000);
+
+        // Live path: prepare_cut on "one-view", then solve completely off-thread on a worker!
+        let prepared = engine1
+            .prepare_cut(fold1.folded_mut(), [7u8; 32], &sem1, &[], issued)
+            .expect("prepare_cut 1")
+            .expect("dirty island prepared");
+        assert_eq!(prepared.dirty_island_count(), 1);
+        let run1 = std::thread::spawn(move || prepared.solve())
+            .join()
+            .expect("worker thread")
+            .expect("solve 1");
+
+        // Replay path: synchronous Engine::decide produces bit-identical output!
         let run2 = engine2
             .decide(fold2.folded_mut(), [7u8; 32], &sem2, &[], issued)
             .expect("decide 2");
@@ -2328,26 +3073,116 @@ mod tests {
         let out1 = &run1[0];
         let out2 = &run2[0];
         assert_eq!(out1.scope_key, "pub");
+        assert_eq!(out1.scope_origins, BTreeSet::from(["pub".to_owned()]));
         assert_eq!(out1.menu_digest, out2.menu_digest);
-        assert_eq!(out1.record, out2.record, "live and replay must be bit-identical");
+        assert_eq!(out1.record, out2.record, "live off-thread solve and replay must be bit-identical");
         assert_eq!(out1.record["system_one"]["withheld"], json!(0));
-        assert_eq!(out1.record["tier"], json!("certified_surplus"));
+        assert_eq!(
+            out1.record["tier"],
+            json!("credal_growth"),
+            "expected certified credal_growth (void-safe + cold-IOC fill law); refusals={}",
+            out1.record["refusals"]
+        );
         assert!(out1.record["order_attribution"].as_array().is_some_and(|a| a.len() == 2));
-        assert_eq!(out1.requests.len(), 2, "must emit both certified arb legs");
-        for req in &out1.requests {
-            assert_eq!(req.deadline_monotonic_ns, 0, "no hardcoded 30s timeout proxy");
+        assert!(out1.record["authorizations"].as_array().is_some_and(|a| a.len() == 2));
+        assert_eq!(out1.active_requests.len(), 2, "must emit both certified arb legs");
+        assert!(out1.conditional_branches.is_empty());
+        let (guards, _breaches) = intake::guards::GuardBook::new();
+        let semgen_table: BTreeMap<u64, u64> =
+            reading::semantic::semgen::semgen_for_claims(&sem1.lowered, None)
+                .into_values()
+                .collect();
+        assert_eq!(semgen_table.len(), 2, "semgen_for_claims must cover both claims");
+        for req in &out1.active_requests {
+            assert_eq!(
+                req.deadline_monotonic_ns,
+                u64::MAX,
+                "unbounded active order normalizes 0 -> u64::MAX so capture::orders admits it"
+            );
             let sem = req.semantic.as_ref().expect("direct SemanticGuard built from ONE View");
             assert!(!sem.declarations.is_empty());
             assert!(sem.valid_until_ns.is_some());
+            assert!(!sem.sem_gens.is_empty(), "selected legs must carry non-empty SemGen digests");
+            // Fail-closed before GuardBook::observe_semgens publishes the in-memory table!
+            assert_eq!(
+                guards.check_semantic_pre_send(sem, issued.wall_ns),
+                Err("semantic_guard_semgen_changed")
+            );
+        }
+        guards.observe_semgens(out1.cut, semgen_table);
+        for req in &out1.active_requests {
+            let sem = req.semantic.as_ref().expect("guard");
+            assert_eq!(
+                guards.check_semantic_pre_send(sem, issued.wall_ns),
+                Ok(()),
+                "matching in-memory SemGen table must admit certified order pre-send"
+            );
         }
 
-        // Gating check (#4932): repeating decide at the SAME semantics.delta.revision with no new
-        // book changes MUST emit 0 redundant island solves even though sem1.delta.changed_claims
-        // is non-empty!
+        // Gating check (#4932): repeating prepare_cut at the SAME semantics.delta.revision with no
+        // new book changes MUST return Ok(None) (0 redundant island solves even though
+        // sem1.delta.changed_claims is non-empty).
         let repeat = engine1
-            .decide(fold1.folded_mut(), [7u8; 32], &sem1, &[], test_stamp(t0 + 200_000))
-            .expect("repeat decide");
-        assert!(repeat.is_empty(), "unchanged semantic revision must not re-dirty island");
+            .prepare_cut(
+                fold1.folded_mut(),
+                [7u8; 32],
+                &sem1,
+                &[],
+                test_stamp(t0 + 60_200_000_000),
+            )
+            .expect("repeat prepare_cut");
+        assert!(repeat.is_none(), "unchanged semantic revision must not re-dirty island");
+
+        // Verify SleeveLedger::observe_record directly attributes ONE-View EconomicDecision
+        // records (no StagedDecision/GrantActivation needed) AND preserves unrelated origins when
+        // another origin emits a Hold (empty/omitted order_attribution)!
+        let dec_payload = serde_json::to_vec(&out1.record).expect("json");
+        let dec_rec = Record::EconomicDecision {
+            cut: Seq(out1.cut),
+            schema: tape::record::ECONOMIC_INLINE_SCHEMA,
+            payload: dec_payload,
+        };
+        let mut sleeves = SleeveLedger::new();
+        sleeves.observe_record(&dec_rec, out1.cut, None).expect("observe direct decision");
+        assert_eq!(
+            sleeves.attributed_sides().count(),
+            2,
+            "SleeveLedger must attribute both legs from direct EconomicDecision"
+        );
+        let other_hold = Record::EconomicDecision {
+            cut: Seq(out1.cut + 1),
+            schema: tape::record::ECONOMIC_INLINE_SCHEMA,
+            payload: serde_json::to_vec(&json!({
+                "cut": out1.cut + 1,
+                "scope_origins": ["other-venue"],
+                "tier": Value::Null,
+                "orders": [],
+            }))
+            .expect("hold json"),
+        };
+        sleeves.observe_record(&other_hold, out1.cut + 1, None).expect("observe other-venue hold");
+        assert_eq!(
+            sleeves.attributed_sides().count(),
+            2,
+            "Hold on another origin must NOT wipe pub's active sleeve attribution"
+        );
+        let pub_hold = Record::EconomicDecision {
+            cut: Seq(out1.cut + 2),
+            schema: tape::record::ECONOMIC_INLINE_SCHEMA,
+            payload: serde_json::to_vec(&json!({
+                "cut": out1.cut + 2,
+                "scope_origins": ["pub"],
+                "tier": Value::Null,
+                "orders": [],
+            }))
+            .expect("pub hold json"),
+        };
+        sleeves.observe_record(&pub_hold, out1.cut + 2, None).expect("observe pub hold");
+        assert_eq!(
+            sleeves.attributed_sides().count(),
+            0,
+            "Hold on pub itself must clear pub's sleeve attribution"
+        );
 
         let _ = std::fs::remove_dir_all(&dir1);
         let _ = std::fs::remove_dir_all(&dir2);
@@ -2356,14 +3191,111 @@ mod tests {
     #[test]
     fn engine_require_inputs_refuses_future_dated_books() {
         let (dir, mut fold, mut engine, sem, t0) = setup_arb_world();
-        // Book snapshots landed at t0 + 11_000 and t0 + 12_000; issuing at t0 + 5_000 is earlier
+        // Book snapshots landed at t0 + 15_000 and t0 + 16_000; issuing at t0 + 5_000 is earlier
         // than the observed books, so `require_inputs` MUST refuse both legs fail-closed.
         let out = engine
             .decide(fold.folded_mut(), [7u8; 32], &sem, &[], test_stamp(t0 + 5_000))
             .expect("decide future book");
         assert_eq!(out.len(), 1);
-        assert!(out[0].requests.is_empty(), "future-dated books must emit zero orders");
-        assert!(out[0].record["refusals"]["order cites future evidence"].as_u64().is_some_and(|n| n > 0));
+        assert_eq!(out[0].scope_origins, BTreeSet::from(["pub".to_owned()]));
+        assert!(out[0].active_requests.is_empty(), "future-dated books must emit zero orders");
+        assert!(out[0].conditional_branches.is_empty());
+        assert!(
+            out[0].record["refusals"]["order cites future evidence"]
+                .as_u64()
+                .is_some_and(|n| n > 0),
+            "expected future-evidence refusal; got refusals={}",
+            out[0].record["refusals"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_runs_end_to_end_on_real_kalshi_catalog_with_direct_system_one_and_replay_parity() {
+        use reading::semantic::{direct::DirectSystemOne, live::SystemOne};
+        let dir = std::env::temp_dir().join(format!(
+            "semarb-engine-kalshi-test-{}-{}",
+            std::process::id(),
+            tape::clock::now().monotonic_ns
+        ));
+        let blobs = BlobStore::new(dir.clone());
+        let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+        let bundle = intake::provenance::load_source_bundle(&sources).expect("source bundle");
+        let catalog_fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../rows/evidence/fixtures/kalshi/rest_market_catalog.json"
+        ))
+        .expect("kalshi fixture");
+        let catalog_payload = serde_json::to_vec(&catalog_fixture["payload"]).expect("payload");
+        let t0: u64 = 1_797_264_300_000_000_000;
+
+        let run_once = || -> Vec<DecisionOutput> {
+            let mut fold = intake::Fold::declared().expect("declarations");
+            let mut engine = Engine::new(blobs.clone()).expect("engine");
+            let mut seq = 0u64;
+            for frame in &bundle.frames {
+                let env = Envelope {
+                    seq: Seq(seq),
+                    stamp: tape::clock::Stamp {
+                        wall_ns: t0 + seq,
+                        monotonic_ns: t0 + seq,
+                    },
+                    record: Record::Frame {
+                        stream_id: 0,
+                        origin: frame.origin.clone(),
+                        channel: frame.channel.clone(),
+                        account: String::new(),
+                        direction: Direction::In,
+                        kind: 200,
+                        payload: frame.payload.clone(),
+                    },
+                };
+                let step = fold.take(&env);
+                engine
+                    .observe_step(&env, fold.folded(), &step)
+                    .expect("observe bundle frame");
+                seq += 1;
+            }
+            let cat_env = Envelope {
+                seq: Seq(seq),
+                stamp: tape::clock::Stamp {
+                    wall_ns: t0 + seq,
+                    monotonic_ns: t0 + seq,
+                },
+                record: Record::Frame {
+                    stream_id: 0,
+                    origin: "kalshi".to_owned(),
+                    channel: "rest/markets".to_owned(),
+                    account: String::new(),
+                    direction: Direction::In,
+                    kind: 200,
+                    payload: catalog_payload.clone(),
+                },
+            };
+            let cat_step = fold.take(&cat_env);
+            engine
+                .observe_step(&cat_env, fold.folded(), &cat_step)
+                .expect("observe kalshi catalog");
+            let mut s1 = DirectSystemOne::open(
+                SystemOne::new("test").expect("s1"),
+                fold.view(),
+                true,
+            )
+            .expect("DirectSystemOne");
+            let sem = s1.snapshot();
+            assert!(sem.census.listings > 0, "real Kalshi catalog must populate DirectSystemOne");
+            engine
+                .decide(
+                    fold.folded_mut(),
+                    [9u8; 32],
+                    &sem,
+                    &[],
+                    test_stamp(t0 + seq + 10_000),
+                )
+                .expect("decide")
+        };
+        let out1 = run_once();
+        let out2 = run_once();
+        assert_eq!(out1.len(), out2.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

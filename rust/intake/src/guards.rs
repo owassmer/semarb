@@ -9,17 +9,12 @@
 //! released with the breach, so it is sent once; a fill, a cancel or a close releases them too.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 
 use exact::name::{Party, Quantity, Scoped};
 use exact::num::{Cmp, Q};
-use tape::shm::semgen::SemGenReader;
 use view::{Event, GuardSource, LifecycleKind, Market, Op, QuoteGuard, SemanticGuard, Transition};
-
-// classified(measured_machine): 100 ms inode stat cadence for detecting catalog.semgen restart/growth without hot-path syscalls
-const SEMGEN_STAT_INTERVAL_NS: u64 = 100_000_000;
 
 /// A guard on a resting order, as the boundary that admitted the order registers it.
 #[derive(Clone)]
@@ -85,6 +80,11 @@ struct Index {
     halted: HashSet<view::Key>,
     /// Live governing-source digest observed on the catalog lane (`None` = `SourceUnavailable`).
     live_sources: HashMap<view::Key, Option<[u8; 32]>>,
+    /// In-memory `SemGen` table `(key_hash -> state_digest)` pushed directly from in-process
+    /// `DirectSystemOne` via [`GuardBook::observe_semgens`].
+    live_semgens: HashMap<u64, u64>,
+    /// Latest cut at which `observe_semgens` published an authoritative relational table.
+    semgen_cut: u64,
     /// Latest catalog/lane transition cut and wall clock observed.
     last_cut: u64,
     last_wall_ns: u64,
@@ -248,6 +248,13 @@ impl Index {
                 }
             }
         }
+        // Fail closed on relational `SemGen` guards: if the in-memory table has not yet published
+        // the key, or its digest differs from what the decision cited, refuse immediately.
+        for &(key_hash, expected) in &guard.sem_gens {
+            if self.live_semgens.get(&key_hash) != Some(&expected) {
+                return Err("semantic_guard_semgen_changed");
+            }
+        }
         Ok(())
     }
 
@@ -314,7 +321,7 @@ pub fn stream_breached(guard: &QuoteGuard, value: &Q) -> bool {
 }
 
 /// The guards of a capture's resting orders, shared by the boundary that registers them and the
-/// market/catalog lane that checks them.
+/// ONE canonical `View` + `Market` fold that checks them.
 pub struct GuardBook {
     index: Mutex<Index>,
     /// How many order guards are active (quote + semantic). A market-only step is skipped when 0.
@@ -324,14 +331,6 @@ pub struct GuardBook {
     /// Earliest `valid_until_ns` among active semantic guards (`u64::MAX` when none) for O(1)
     /// lock-free wall-clock checks in `capture::orders`.
     min_valid_until: AtomicU64,
-    /// Optional path to `catalog.semgen` SHM table for relational System One $\Gamma$ guards.
-    semgen_path: OnceLock<PathBuf>,
-    /// Lazily opened read-only `SemGenReader` (consistent lock order: `semgen` before `index`).
-    semgen: Mutex<Option<SemGenReader>>,
-    /// Last `SemGen` header revision checked against resting orders.
-    last_semgen_rev: AtomicU64,
-    /// Last wall-clock ns we checked `catalog.semgen` inode metadata for restart/growth.
-    last_semgen_stat_ns: AtomicU64,
     /// When `true`, authoritative merged standing-declaration digests are pushed directly from
     /// `View::semantic_declared` via [`Self::observe_declarations`] instead of reconstructing
     /// partial standing state on the market lane from post-restart events alone.
@@ -350,10 +349,6 @@ impl GuardBook {
             guarded: AtomicUsize::new(0),
             semgen_guarded: AtomicUsize::new(0),
             min_valid_until: AtomicU64::new(u64::MAX),
-            semgen_path: OnceLock::new(),
-            semgen: Mutex::new(None),
-            last_semgen_rev: AtomicU64::new(0),
-            last_semgen_stat_ns: AtomicU64::new(0),
             authoritative_decl: AtomicBool::new(false),
             breaches,
             wake: OnceLock::new(),
@@ -361,9 +356,43 @@ impl GuardBook {
         (Arc::new(book), received)
     }
 
-    /// Attach the tape's `catalog.semgen` path for lock-free relational semantic-generation checks.
-    pub fn attach_semgen(&self, path: PathBuf) {
-        let _ = self.semgen_path.set(path);
+    /// Replace the authoritative in-memory `SemGen` table (`key_hash -> state_digest`) directly
+    /// from in-process `DirectSystemOne` at `cut`, immediately breaching any resting order whose
+    /// `SemanticGuard.sem_gens` cites a missing or mutated digest (zero SHM, zero polling).
+    pub fn observe_semgens(&self, cut: u64, table: BTreeMap<u64, u64>) {
+        let mut index = self.lock();
+        index.last_cut = index.last_cut.max(cut);
+        index.semgen_cut = index.semgen_cut.max(cut);
+        index.live_semgens.clear();
+        index.live_semgens.reserve(table.len());
+        for (k, v) in table {
+            index.live_semgens.insert(k, v);
+        }
+        if index.by_semgen.is_empty() {
+            return;
+        }
+        let breached: Vec<Order> = index
+            .semantic_orders
+            .iter()
+            .filter(|(_, (_, guard))| {
+                guard
+                    .sem_gens
+                    .iter()
+                    .any(|&(key_hash, expected)| index.live_semgens.get(&key_hash) != Some(&expected))
+            })
+            .map(|(order, _)| order.clone())
+            .collect();
+        if breached.is_empty() {
+            return;
+        }
+        let breach_cut = cut.max(index.semgen_cut);
+        let sent = self.emit_breaches(&mut index, breached, breach_cut);
+        drop(index);
+        if sent {
+            if let Some(wake) = self.wake.get() {
+                wake();
+            }
+        }
     }
 
     /// Route `ListingDeclared` / `AgreementTerms` digest updates exclusively through
@@ -407,38 +436,6 @@ impl GuardBook {
             if let Some(wake) = self.wake.get() {
                 wake();
             }
-        }
-    }
-
-    fn ensure_semgen(
-        &self,
-        wall_ns: u64,
-        force_refresh: bool,
-    ) -> (MutexGuard<'_, Option<SemGenReader>>, bool) {
-        let mut guard = self.semgen.lock().expect("semgen reader poisoned");
-        let Some(path) = self.semgen_path.get() else {
-            return (guard, false);
-        };
-        let last_stat = self.last_semgen_stat_ns.load(Ordering::Acquire);
-        let due = force_refresh
-            || last_stat == 0
-            || wall_ns.checked_sub(last_stat).is_none_or(|dt| dt >= SEMGEN_STAT_INTERVAL_NS);
-        if !due {
-            return (guard, false);
-        }
-        self.last_semgen_stat_ns.store(wall_ns, Ordering::Release);
-        match guard.as_mut() {
-            Some(reader) => match reader.refresh() {
-                Ok(changed) => (guard, changed),
-                Err(_) => (guard, false),
-            },
-            None => match SemGenReader::open(path) {
-                Ok(reader) => {
-                    *guard = Some(reader);
-                    (guard, true)
-                }
-                Err(_) => (guard, false),
-            },
         }
     }
 
@@ -491,8 +488,8 @@ impl GuardBook {
     }
 
     /// Register a wire-speed [`SemanticGuard`] for a resting order. Atomically checks against
-    /// live catalog-lane state and `catalog.semgen` so any mutation arriving between pre-send and
-    /// registration fires an immediate [`GuardBreach`] with zero TOCTOU gap.
+    /// live catalog-lane state and the in-memory `SemGen` table so any mutation arriving between
+    /// pre-send and registration fires an immediate [`GuardBreach`] with zero TOCTOU gap.
     pub fn register_semantic(
         &self,
         client_order_id: String,
@@ -504,19 +501,9 @@ impl GuardBook {
             return;
         }
         let order = (origin, client_order_id);
-        // Lock order: `semgen` before `index` (matching `check_semgen`).
-        let semgen_breached = if !guard.sem_gens.is_empty() {
-            let (semgen_guard, _) = self.ensure_semgen(0, true);
-            semgen_guard.as_ref().is_some_and(|reader| {
-                reader.header().is_some_and(|h| h.published_cut > 0)
-                    && !reader.verify(&guard.sem_gens)
-            })
-        } else {
-            false
-        };
         let mut index = self.lock();
         let wall_ns = index.last_wall_ns;
-        if semgen_breached || index.check_semantic_against_live(&guard, wall_ns).is_err() {
+        if index.check_semantic_against_live(&guard, wall_ns).is_err() {
             let cut = index.last_cut;
             let _ = index.remove_any(&order);
             self.sync_atomics(&index);
@@ -532,8 +519,8 @@ impl GuardBook {
         self.sync_atomics(&index);
     }
 
-    /// Check a [`SemanticGuard`] pre-send against live catalog-lane mutations, `catalog.semgen`,
-    /// and `wall_ns`.
+    /// Check a [`SemanticGuard`] pre-send against live semantic state, the in-memory `SemGen`
+    /// table, and `wall_ns`. Fails closed on any missing or mismatched `sem_gens` digest.
     pub fn check_semantic_pre_send(
         &self,
         guard: &SemanticGuard,
@@ -545,66 +532,12 @@ impl GuardBook {
         if !guard.declarations.is_empty()
             || !guard.open_listings.is_empty()
             || !guard.sources.is_empty()
+            || !guard.sem_gens.is_empty()
         {
             let index = self.lock();
             index.check_semantic_against_live(guard, wall_ns)?;
         }
-        if !guard.sem_gens.is_empty() {
-            let (semgen_guard, _) = self.ensure_semgen(wall_ns, true);
-            if let Some(reader) = semgen_guard.as_ref() {
-                if reader.header().is_some_and(|h| h.published_cut > 0)
-                    && !reader.verify(&guard.sem_gens)
-                {
-                    return Err("semantic_guard_semgen_changed");
-                }
-            }
-        }
         Ok(())
-    }
-
-    /// Check resting orders bound to relational `SemGen` expectations against `catalog.semgen`.
-    /// Costs one atomic load (~2 ns) when `catalog.semgen` has not bumped its revision.
-    pub fn check_semgen(&self, wall_ns: u64, cut: u64) {
-        if self.guarded.load(Ordering::Acquire) == 0 || self.semgen_path.get().is_none() {
-            return;
-        }
-        let (semgen_guard, refreshed) = self.ensure_semgen(wall_ns, false);
-        let Some(reader) = semgen_guard.as_ref() else {
-            return;
-        };
-        let rev = reader.revision();
-        if !refreshed && rev == self.last_semgen_rev.load(Ordering::Acquire) {
-            return;
-        }
-        self.last_semgen_rev.store(rev, Ordering::Release);
-        let Some(header) = reader.header() else {
-            return;
-        };
-        if header.published_cut == 0 {
-            return;
-        }
-        let mut index = self.lock();
-        if index.by_semgen.is_empty() {
-            return;
-        }
-        let breached: Vec<Order> = index
-            .semantic_orders
-            .iter()
-            .filter(|(_, (_, guard))| !guard.sem_gens.is_empty() && !reader.verify(&guard.sem_gens))
-            .map(|(order, _)| order.clone())
-            .collect();
-        drop(semgen_guard);
-        if breached.is_empty() {
-            return;
-        }
-        let breach_cut = cut.max(header.published_cut);
-        let sent = self.emit_breaches(&mut index, breached, breach_cut);
-        drop(index);
-        if sent {
-            if let Some(wake) = self.wake.get() {
-                wake();
-            }
-        }
     }
 
     /// Check whether any active resting semantic guard's `valid_until_ns` has elapsed at `wall_ns`.
@@ -1455,6 +1388,105 @@ mod tests {
         assert_eq!(
             guards.check_semantic_pre_send(&guard, 200),
             Err("semantic_guard_declaration_changed")
+        );
+    }
+
+    #[test]
+    fn in_memory_semgens_fail_closed_when_unset_missing_or_mutated_and_breach_immediately() {
+        let (guards, breaches) = GuardBook::new();
+        let woken = Arc::new(AtomicUsize::new(0));
+        let woken_cb = Arc::clone(&woken);
+        guards.set_wake(Box::new(move || {
+            woken_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let k1 = 0x1111_2222_3333_4444u64;
+        let k2 = 0x5555_6666_7777_8888u64;
+        let d1 = 0xaaaa_bbbb_cccc_ddddu64;
+        let d1_new = 0x9999_8888_7777_6666u64;
+        let d2 = 0x1234_5678_9abc_def0u64;
+
+        let guard_k1 = SemanticGuard {
+            declarations: Vec::new(),
+            open_listings: Vec::new(),
+            sources: Vec::new(),
+            valid_until_ns: None,
+            sem_gens: vec![(k1, d1)],
+        };
+
+        // Adversarial 1: before `observe_semgens` has ever been called, pre-send MUST fail closed
+        // (zero silent `Ok(())` bypass!) and `register_semantic` MUST immediately fire a breach.
+        assert_eq!(
+            guards.check_semantic_pre_send(&guard_k1, 100),
+            Err("semantic_guard_semgen_changed")
+        );
+        guards.register_semantic(
+            "ord-unset".to_owned(),
+            "kalshi".to_owned(),
+            "acct-1".to_owned(),
+            guard_k1.clone(),
+        );
+        let b = breaches.try_recv().expect("unset semgen must breach immediately");
+        assert_eq!(b.client_order_id, "ord-unset");
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+
+        // Positive: publishing matching `SemGen` table admits pre-send and registers cleanly.
+        guards.observe_semgens(10, BTreeMap::from([(k1, d1)]));
+        assert_eq!(guards.check_semantic_pre_send(&guard_k1, 100), Ok(()));
+        guards.register_semantic(
+            "ord-live".to_owned(),
+            "kalshi".to_owned(),
+            "acct-1".to_owned(),
+            guard_k1.clone(),
+        );
+        assert!(breaches.try_recv().is_err());
+        assert!(guards.has_semgen_guards());
+
+        // Adversarial 2: unknown key fails closed while live key stays unaffected.
+        let guard_missing = SemanticGuard {
+            declarations: Vec::new(),
+            open_listings: Vec::new(),
+            sources: Vec::new(),
+            valid_until_ns: None,
+            sem_gens: vec![(k2, d2)],
+        };
+        assert_eq!(
+            guards.check_semantic_pre_send(&guard_missing, 100),
+            Err("semantic_guard_semgen_changed")
+        );
+
+        // Positive: adding an unrelated key `k2` while preserving `(k1, d1)` causes zero breach.
+        guards.observe_semgens(11, BTreeMap::from([(k1, d1), (k2, d2)]));
+        assert!(breaches.try_recv().is_err());
+        assert_eq!(guards.check_semantic_pre_send(&guard_missing, 100), Ok(()));
+        guards.register_semantic(
+            "ord-k2".to_owned(),
+            "kalshi".to_owned(),
+            "acct-1".to_owned(),
+            guard_missing.clone(),
+        );
+        assert!(breaches.try_recv().is_err());
+
+        // Adversarial 3: mutating `k1` immediately breaches `ord-live` at cut 12 without breaching `ord-k2`.
+        guards.observe_semgens(12, BTreeMap::from([(k1, d1_new), (k2, d2)]));
+        let b = breaches.try_recv().expect("mutated semgen must breach");
+        assert_eq!((b.client_order_id.as_str(), b.cut), ("ord-live", 12));
+        assert!(breaches.try_recv().is_err(), "unrelated resting order ord-k2 must stay alive");
+        assert_eq!(
+            guards.check_semantic_pre_send(&guard_k1, 100),
+            Err("semantic_guard_semgen_changed")
+        );
+        assert_eq!(guards.check_semantic_pre_send(&guard_missing, 100), Ok(()));
+
+        // Adversarial 4: evicting `k2` from the authoritative table immediately breaches `ord-k2`
+        // and fails pre-send closed.
+        guards.observe_semgens(13, BTreeMap::from([(k1, d1_new)]));
+        let b = breaches.try_recv().expect("evicted semgen key must breach");
+        assert_eq!((b.client_order_id.as_str(), b.cut), ("ord-k2", 13));
+        assert!(!guards.has_semgen_guards());
+        assert_eq!(
+            guards.check_semantic_pre_send(&guard_missing, 100),
+            Err("semantic_guard_semgen_changed")
         );
     }
 }
